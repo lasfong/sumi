@@ -1,99 +1,73 @@
-# Sumi Supercharts v2.0 — TradingView-Grade Quantitative Workstation (Rust + Tauri v2 + KLineChart v10)
+# Sumi Supercharts v3.1.0 — Quantitative Technical IDE & `KT01` Companion Workstation (Rust + Tauri v2 + KLineChart v10)
 
-Ứng dụng Desktop phân tích kỹ thuật, lọc cổ phiếu và kiểm định chiến lược định lượng **Sumi Supercharts v2.0** xây dựng trên kiến trúc **Tauri v2 + Cargo Workspace (`Rust >= 1.91`, Edition 2024) + React 19 + TypeScript + `klinecharts@10.1.1`**, hỗ trợ đa nền tảng **Windows 10/11 (`x86_64-pc-windows-msvc` / WebView2)** và **macOS (`aarch64` / `x86_64` / WKWebView)**.
+Ứng dụng Desktop chuyên sâu phân tích kỹ thuật, kiểm định chiến lược định lượng và cổng xác nhận **`KT01`** (**Sumi Supercharts v3.1.0**), hoạt động độc lập hoặc song hành tức thời (`< 10ms` Loopback IPC + `0-Login` dùng chung phiên Google SSO) cùng **Yumeko v3.2.0+** trên cả **macOS (`~/Applications/Sumi.app`)** và **Windows 10/11 (`x86_64-pc-windows-msvc` / WebView2)**.
 
 ---
 
-## 1. Cấu Trúc Dự Án
+## 1. Cấu Trúc Dự Án (5 Rust Crates + React 19 UI)
 
 ```text
 sumi/
-├── Cargo.toml                          # Virtual Cargo Workspace (resolver = "3")
+├── AGENTS.md                           # Quy tắc vận hành & ranh giới an toàn cho AI Agent
+├── Cargo.toml                          # Cargo Workspace v3.1.0 (Edition 2024, resolver = "3")
 ├── scripts/
-│   └── build_windows.ps1               # Đóng gói tự động 1 lệnh trên Windows 10/11 (MSVC / WebView2)
+│   ├── build-macos-app.sh              # Đóng gói & ký ad-hoc ~/Applications/Sumi.app + sumi CLI (sumi://)
+│   └── build-windows-app.ps1           # Đóng gói Portable/Installer trên Windows 10/11 + đăng ký sumi://
 ├── crates/
-│   ├── sumi-core/                      # Lõi định lượng thuần Rust (199 unit tests, zero GUI / WASM-safe)
-│   │   └── src/                        # OHLCV, CafeF 5-rule split norm, 24+ chỉ báo, 101 tín hiệu Scanner,
-│   │                                   # Backtest / Walk-Forward / Monte Carlo, Bar Replay nhân quả, Paper Broker VSD T+2
-│   ├── sumi-data/                      # Tầng dữ liệu thị trường Cache-First + CLI (sumi-data-cli)
-│   │   └── src/                        # tradingview-rs (rustls-tls thuần Rust), SQLite WAL WITHOUT ROWID (< 1ms),
-│   │                                   # TokenBucketRateLimiter, CafeFImporter (473 mã VN), Offline fallback
-│   └── sumi-desktop/                   # Ứng dụng Tauri v2 (47 IPC commands, Tauri Channels realtime, SQLite Workspace)
-├── ui/                                 # Giao diện Supercharts (React 19 + TypeScript + Tailwind CSS v4 + klinecharts v10.1.1)
-│   └── src/
-│       ├── chart/                      # KLineViewport v10, 37+ Overlays (Long/Short R:R, Ruler, Elliott, Gann, Fib...),
-│       │                               # 27 chỉ báo gốc + 5 chỉ báo định lượng (Ichimoku Kumo, SuperTrend, VWAP, ATR, StochRSI)
-│       ├── components/                 # TopHeader (38px), LeftDrawingRail (42px), RightWidgetBar, ReplayControlBar,
-│       │                               # Modals (<dialog> chuẩn), BottomTradingDock (Paper T+2 / WFO-MC / Screener 101)
-│       └── store/                      # Zustand state đồng bộ Multi-Chart (1 / 2v / 2h / 4 ô) & SQLite
-└── assets/fixtures/                    # Dữ liệu mẫu kiểm thử tự động
+│   ├── sumi-core/                      # Lõi định lượng thuần Rust (OHLCV, CafeF split norm, 27+ chỉ báo,
+│   │                                   # 123 tín hiệu QMV/VSA, Analog Cone, WFO/Monte Carlo, Paper Broker T+2)
+│   ├── sumi-data/                      # SQLite WAL WITHOUT ROWID (sumi_market.db), tradingview-rs (rustls-tls),
+│   │                                   # CafeF importer & đường dẫn đa nền tảng chuẩn hóa với Yumeko
+│   ├── sumi-yumeko-bridge/             # Cầu nối đọc SQLite Yumeko (100% Read-Only), ngữ cảnh Top-Down VM01->DM01,
+│   │                                   # chuỗi QMV Blackbox thật vs Proxy & xuất KT01GateVerdictV1 ký SHA-256
+│   ├── sumi-cli/                       # CLI `sumi` kèm máy chủ `sumi mcp` (5 công cụ định lượng JSON-RPC 2.0)
+│   └── sumi-desktop/                   # Ứng dụng Tauri v2: VaultEnvelopeV1 AES-256-GCM (0-Login Mac + Windows DPAPI),
+│                                       # đồng bộ đám mây Doraemi /sync/v1 & cầu nối hai chiều Yumeko <-> Sumi
+└── ui/                                 # Giao diện Supercharts (React 19 + TypeScript + Tailwind CSS v4 + klinecharts v10)
 ```
 
 ---
 
-## 2. Yêu Cầu Môi Trường
+## 2. Đóng Gói & Cài Đặt
 
-- **Windows 10/11 (`x86_64-pc-windows-msvc`):**
-  1. [Rust stable (`>= 1.91`)](https://rustup.rs) kèm **Visual Studio C++ Build Tools** (*Desktop development with C++* + Windows 10/11 SDK).
-  2. [Node.js LTS (`>= 20`)](https://nodejs.org).
-  3. `WebView2` (đã tích hợp sẵn mặc định trên Windows 10/11).
-  *(Lưu ý: Không cần cài CMake, Perl hay BoringSSL vì `tradingview-rs` được ghim `default-features = false, features = ["rustls-tls"]`).*
-- **macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`):**
-  1. Xcode Command Line Tools + Rust stable (`>= 1.91`).
-  2. Node.js LTS (`>= 20`).
+### Trên macOS (Apple Silicon / Intel)
 
----
+```bash
+# Đóng gói UI + Rust release (sumi-desktop + sumi CLI) và cài vào ~/Applications/Sumi.app
+./scripts/build-macos-app.sh
 
-## 3. Khởi Chạy & Đóng Gói Ứng Dụng
+# Tùy chọn xuất thêm file .dmg trong dist-macos/
+./scripts/build-macos-app.sh --dmg
+```
 
-### Trên Windows 10/11 (PowerShell)
+### Trên Windows 10/11 (PowerShell — Rust MSVC + Node.js 20+ + Edge WebView2)
 
 ```powershell
-# Cài dependencies UI, chạy toàn bộ kiểm định TypeScript + Clippy + Tests, đóng gói bộ cài (.exe / .msi / NSIS) và mở ứng dụng:
-powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Run
-
-# Build & chạy nhanh (bỏ qua bước chạy lại unit tests):
-powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -SkipTests -Run
-```
-
-Sản phẩm đóng gói được xuất ra tại `dist\SumiSupercharts-win64\`.
-
-### Trên macOS (Terminal)
-
-```bash
-# 1. Cài đặt gói giao diện và kiểm tra build Frontend
-npm --prefix ui install
-npm --prefix ui run build
-
-# 2. Chạy chế độ phát triển trực tiếp (Hot-reload Tauri v2 + Vite)
-cd crates/sumi-desktop && ../../ui/node_modules/.bin/tauri dev
-
-# 3. Đóng gói ứng dụng macOS (.app / .dmg)
-cd crates/sumi-desktop && ../../ui/node_modules/.bin/tauri build --bundles app,dmg
+# Đóng gói bản Portable + cài vào %LOCALAPPDATA%\Programs\Sumi + Shortcut + đăng ký sumi://
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-app.ps1 `
+  -InstallToLocalAppData `
+  -CreateDesktopShortcut `
+  -RegisterUriScheme
 ```
 
 ---
 
-## 4. Nạp Dữ Liệu Lịch Sử CafeF (Tùy Chọn — Khuyên Dùng Cho Offline & Toàn Sàn VN)
+## 3. Liên Kết Đôi `Yumeko ↔ Sumi` & Đồng Bộ Đám Mây `0-Login`
 
-- **Cách 1 (Tự động khi khởi động):** Đặt các file CSV của CafeF (`CafeF.SolieuGD.Adjusted*.csv`, `CafeF.INDEX*.csv`) vào thư mục `data/raw/cafef/` hoặc `work/CafeFData/` trước khi mở app lần đầu — ứng dụng sẽ tự động nạp toàn bộ 473+ mã vào kho SQLite cục bộ.
-- **Cách 2 (Trực tiếp trên Giao diện):** Nhấp biểu tượng **Kho Dữ Liệu SQLite** (cạnh nút Wifi góc phải trên cùng thanh Topbar), nhập đường dẫn thư mục chứa CSV CafeF (ví dụ `D:\CafeFData` hoặc `data/raw/cafef`) và bấm **"Nạp thư mục CafeF vào SQLite"**.
-- **Cách 3 (Qua CLI `sumi-data-cli`):**
-  ```bash
-  cargo run -p sumi-data --bin sumi-data-cli -- import-cafef --dir data/raw/cafef
-  ```
-- Ngay cả khi **chưa nạp CafeF**, khi có kết nối Internet ứng dụng vẫn tự động tải và lưu đệm dữ liệu từ `tradingview-rs` cho biểu đồ, Watchlist và rổ mã mặc định của bộ lọc Screener.
+- **`0-Login` Kho Phiên Chung (`VaultEnvelopeV1` `AES-256-GCM`):** Khi máy đã đăng nhập Google SSO trên `Yumeko v3.1+`, Sumi tự động giải mã kho phiên chung (`~/.config/yumeko/doraemi_sync.json` trên Mac hoặc `%APPDATA%\yumeko\doraemi_sync.json` bảo vệ bởi Windows DPAPI) để đẩy/kéo `sumi_workspace_bundle` & `sumi_kt01_verdict` qua `Doraemi /sync/v1` mà không cần đăng nhập lần thứ hai (vẫn có nút đăng nhập Google SSO độc lập khi máy chỉ cài riêng Sumi).
+- **Mở chéo `< 10ms`:** Từ Yumeko bấm **`Mở Sumi IDE`** (`⌥S`) để nhảy thẳng tới đồ thị mã & ngày `as_of`; từ Sumi bấm **`Hỏi Yumeko AI`** trên thanh Header để xuất bằng chứng `KT01` sang thẳng khung hội thoại của Yumeko.
+
+Xem chi tiết tại [docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md](docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md) và [docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md](docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md).
 
 ---
 
-## 5. Cổng Kiểm Định Chất Lượng
+## 4. Cổng Kiểm Định Chất Lượng Cục Bộ
 
 ```bash
-# Kiểm tra kiểu TypeScript & đóng gói giao diện
 npm --prefix ui run typecheck
+npm --prefix ui run test
 npm --prefix ui run build
 
-# Kiểm tra định dạng, Clippy không cảnh báo và chạy toàn bộ bộ kiểm thử (221 tests)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

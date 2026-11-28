@@ -1,6 +1,6 @@
-# Sumi Supercharts v3.0 — Hướng Dẫn Cài Đặt Đa Nền Tảng & Đồng Bộ Đa Máy (`macOS ↔ Windows PC`)
+# Sumi Supercharts v3.1 — Hướng Dẫn Cài Đặt Đa Nền Tảng & Đồng Bộ Đa Máy (`macOS ↔ Windows PC`)
 
-Sumi v3.0 áp dụng kiến trúc đường dẫn chuẩn đa nền tảng tương thích hoàn toàn với **Yumeko v3.0**, không phụ thuộc đường dẫn cục bộ trên máy phát triển và chạy sạch ngay trên máy cài mới (`Clean-Slate`).
+Sumi v3.1 áp dụng kiến trúc đường dẫn chuẩn đa nền tảng và kho phiên mã hóa `VaultEnvelopeV1` (`AES-256-GCM`) tương thích nhị phân 1–1 với **Yumeko v3.2+**, không phụ thuộc đường dẫn cục bộ trên máy phát triển và chạy sạch ngay trên máy cài mới (`Clean-Slate`).
 
 ---
 
@@ -23,7 +23,7 @@ Sumi v3.0 áp dụng kiến trúc đường dẫn chuẩn đa nền tảng tươ
 
 ### A. Trên macOS (Apple Silicon / Intel)
 ```bash
-# Cài đặt trực tiếp vào ~/Applications/Sumi Supercharts.app và đăng ký sumi://
+# Cài đặt trực tiếp vào ~/Applications/Sumi.app (kèm binary `sumi` CLI) và đăng ký sumi://
 bash scripts/build-macos-app.sh
 
 # Kèm đóng gói file .dmg phân phối trong dist-macos/
@@ -70,5 +70,6 @@ Hỗ trợ mọi dịch vụ đồng bộ tệp sẵn có: **iCloud Drive, OneDr
 - Bấm **Xuất `.sumi.json`** để tạo gói snapshot có ký SHA-256 trong `<SUMI_DATA_DIR>/exports/`.
 - Chuyển file sang máy còn lại và dùng ô **Nhập** để gộp an toàn (vẫn tự động tạo `.pre_sync.bak`).
 
-### Cách 3 — Hạ Tầng Doraemi OAuth 2.1 + PKCE (Sẵn Sàng Kích Hoạt)
-Sumi v3.0 đã cài sẵn lớp `DoraemiSyncTransport` (RFC 7636 PKCE `S256`). Khi bạn muốn đồng bộ trực tiếp lên server Doraemi chung với Yumeko, chỉ cần chạy file migration đề xuất tại `docs/architecture/DORAEMI_MIGRATION_0006_PROPOSAL.sql` trên máy chủ Doraemi.
+### Cách 3 — Đồng Bộ Đám Mây Trực Tiếp Qua `Doraemi /sync/v1` (`0-Login` Dùng Chung Google SSO Với Yumeko)
+- **Tự động nhận phiên `0-Login`:** Nếu trên máy Mac hoặc Windows bạn đã đăng nhập Google SSO trong **Yumeko (`v3.1+`)**, Sumi tự động giải mã tệp `doraemi_sync.json` (`VaultEnvelopeV1` `AES-256-GCM`, khóa `.vault_master_v1.key` `0600` trên Mac / `vault_master_v1.dpapi` Windows DPAPI) kèm cơ chế làm mới token an toàn đơn luồng (`Single-Flight Refresh`) — bạn bấm **Đẩy lên Doraemi** hoặc **Kéo & Gộp từ Doraemi** trong hộp thoại Đồng Bộ là chạy ngay không cần đăng nhập lại!
+- **Chế độ Độc lập (Máy chỉ cài Sumi):** Nếu máy chưa đăng nhập Yumeko, bấm **Đăng nhập Google SSO (Độc lập)** ngay trong hộp thoại Đồng Bộ của Sumi (`software_id = "vn.qmv.sumi.desktop"`, tự động Auto-Consent qua Cloudflare Zero Trust) để đồng bộ cả `sumi_workspace_bundle` lẫn các bản kết luận `sumi_kt01_verdict` (`Doraemi Migration 0006`).

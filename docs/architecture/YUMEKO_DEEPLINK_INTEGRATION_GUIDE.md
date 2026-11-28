@@ -1,27 +1,34 @@
-# Hướng Dẫn Tích Hợp Nút 1-Click *"Mở trên Sumi (`KT01`)"* từ Yumeko.app & `agy acp`
+# Giao Thức Cầu Nối Máy Trạm Đôi `Yumeko v3.2+ ↔ Sumi IDE v3.1+` & `sumi mcp`
 
-*(Theo Quyết định #2, repo `/Users/mizuhara/workspace/yumeko` được giữ **100% Read-Only** trong quá trình nâng cấp Sumi v3.0. Khi bạn sẵn sàng gắn nút mở trực tiếp từ `Yumeko.app`, chỉ cần thực hiện 3 bước ngắn dưới đây.)*
+*(Trạng thái: **ĐÃ KÍCH HOẠT CHÍNH THỨC HAI CHIỀU** trên cả `Yumeko v3.2.0` (`~/Applications/Yumeko.app`) và `Sumi v3.1.0` (`~/Applications/Sumi.app`) cho macOS & Windows 10/11).*
 
 ---
 
-## 1. Deep-Link URI Scheme (`sumi://inspect`)
+## 1. Chiều `Yumeko → Sumi` (`sumi://inspect` & Loopback `X-Sumi-Nonce`)
 
-Sumi v3.0 đã đăng ký chuẩn URI `sumi://` trên cả **macOS** (`CFBundleURLTypes` trong `scripts/build-macos-app.sh`) và **Windows 10/11** (`HKCU\Software\Classes\sumi` trong `scripts/build-windows-app.ps1`) kèm cơ chế **Single-Instance Loopback IPC** (`<SUMI_DATA_DIR>/runtime.lock`, quyền `0600`, xác thực `X-Sumi-Nonce`):
+Sumi v3.1 đăng ký chuẩn URI `sumi://` trên cả **macOS** (`CFBundleURLTypes` trong `scripts/build-macos-app.sh`) và **Windows 10/11** (`HKCU\Software\Classes\sumi` trong `scripts/build-windows-app.ps1`) kèm cơ chế **Single-Instance Loopback IPC** (`<SUMI_DATA_DIR>/runtime.lock`, quyền `0600`, so sánh hằng thời gian `X-Sumi-Nonce`):
 
 ```text
-sumi://inspect?symbol=FPT&as_of=2026-11-26&tf=1D&tab=yumeko
+sumi://inspect?symbol=FPT&as_of=2026-11-28&tf=1D&tab=yumeko
 ```
 
 | Tham số | Ý nghĩa | Ví dụ |
 |---|---|---|
 | `symbol` / `ticker` | Mã cổ phiếu (tự suy luận `HOSE/HNX/UPCOM` nếu không ghi sàn) | `FPT`, `HOSE:VCB`, `HNX:PVS` |
-| `as_of` | Khóa ngày chốt Point-in-Time (ưu tiên chuỗi `dnse_real` + ghép lịch sử dài hạn minh bạch) | `2026-11-26` |
+| `as_of` | Khóa ngày chốt Point-in-Time (ưu tiên chuỗi `dnse_real` + ghép lịch sử dài hạn minh bạch) | `2026-11-28` |
 | `tf` | Khung thời gian mặc định khi mở biểu đồ | `1D`, `1W`, `4h`, `1h`, `15m` |
 | `tab` | Mở thẳng tab tương ứng ở thanh bên phải | `yumeko`, `watchlist`, `alerts` |
 
-**Bên phía `Yumeko.app` (khi bạn muốn thêm nút 1-click sau này):**
-- Chỉ cần gọi `yumeko_types::open_url_in_system_browser(&format!("sumi://inspect?symbol={sym}&as_of={as_of}&tf=1D&tab=yumeko"))` từ một nút trong màn hình Báo cáo / Danh mục / Cơ hội.
-- Nếu Sumi đang chạy, cửa sổ Sumi sẽ tự nổi lên trước và chuyển thẳng sang mã + ngày chốt `as_of` đó mà **không** mở trùng 2 cửa sổ.
+**Đã tích hợp sẵn trong `Yumeko v3.2.0` (`crates/yumeko-app-service/src/sumi_companion.rs`):**
+- Nút **`Mở Sumi IDE`** (`⌥S`, `⌘K`, menu `@SYM`, và trên các màn hình `⌘1` / `⌘2` / `⌘3` / `⌘5`) gửi trực tiếp `POST /deeplink` kèm `X-Sumi-Nonce` tới tiến trình Sumi đang chạy (`< 10ms`, không mở trùng cửa sổ), hoặc tự khởi chạy `~/Applications/Sumi.app` / `%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe` nếu Sumi đang tắt.
+
+---
+
+## 1B. Chiều `Sumi → Yumeko` (`yumeko://ask` & Loopback `X-Yumeko-Nonce`)
+
+Khi bấm nút **`Hỏi Yumeko AI`** trên thanh `TopHeader` (hoặc trong `YumekoQmvPanel`) của Sumi:
+1. Sumi tự động đánh giá và xuất gói bằng chứng `KT01GateVerdictV1` có ký `SHA-256` vào `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/<SYM>_<sha8>.json`.
+2. Sumi gửi lệnh `yumeko://ask?symbol=FPT&tf=1D&as_of=2026-11-28&evidence=...` qua `<YUMEKO_DATA_DIR>/runtime.lock` (`X-Yumeko-Nonce`) để đánh thức cửa sổ `Yumeko.app`, nạp thẻ bằng chứng KT01 và điền sẵn câu hỏi đối chiếu tại màn hình `⌘1`.
 
 ---
 
