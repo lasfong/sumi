@@ -1457,9 +1457,9 @@ fn critic_r15_regression_wfo_and_portfolio_mc_fan_bar_index_alignment_and_seed_i
     let fan_wfo = mc_wfo.bar_fan.as_ref().expect("WFO bar_fan must exist");
     assert_eq!(fan_wfo.bar_count, btc.candles.len());
     assert_eq!(fan_wfo.causal_bar_count, btc.candles.len());
-    for i in 0..first_oos {
+    for (i, slot) in fan_wfo.p50.iter().enumerate().take(first_oos) {
         assert!(
-            fan_wfo.p50[i].is_none(),
+            slot.is_none(),
             "In-Sample bar {i} < {first_oos} must stay None in WFO Monte Carlo fan"
         );
     }
