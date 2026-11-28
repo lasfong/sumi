@@ -616,7 +616,14 @@ impl YumekoReadOnlyBridge {
         let as_of_ref = as_of_clean.as_deref();
 
         // 1. QMV_STOCK_BB (`technical_metrics`)
-        let tech_rows = query_decoded_qmv_rows(&conn, &schemas, "technical_metrics", Some(&sym), as_of_ref, 400)?;
+        let tech_rows = query_decoded_qmv_rows(
+            &conn,
+            &schemas,
+            "technical_metrics",
+            Some(&sym),
+            as_of_ref,
+            400,
+        )?;
         let mut stock_bb_by_date: BTreeMap<String, QmvStockBbPointDto> = BTreeMap::new();
         for row in tech_rows {
             let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
@@ -664,7 +671,8 @@ impl YumekoReadOnlyBridge {
         }
 
         // 2. QMV_ACTIVE_MONEY (`active_money` — Shark/Cáo, Wolf/Sói, Sheep/Thỏ)
-        let am_rows = query_decoded_qmv_rows(&conn, &schemas, "active_money", Some(&sym), as_of_ref, 400)?;
+        let am_rows =
+            query_decoded_qmv_rows(&conn, &schemas, "active_money", Some(&sym), as_of_ref, 400)?;
         let mut active_by_date: BTreeMap<String, QmvActiveMoneyPointDto> = BTreeMap::new();
         for row in am_rows {
             let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
@@ -691,7 +699,8 @@ impl YumekoReadOnlyBridge {
                     trend_shark: val_f64(&row.values, "TrendShark"),
                     trend_wolf: val_f64(&row.values, "TrendWolf"),
                     trend_sheep: val_f64(&row.values, "TrendSheep"),
-                    volume: val_f64(&row.values, "Volumn").or_else(|| val_f64(&row.values, "Volume")),
+                    volume: val_f64(&row.values, "Volumn")
+                        .or_else(|| val_f64(&row.values, "Volume")),
                 },
             );
         }
@@ -702,8 +711,13 @@ impl YumekoReadOnlyBridge {
         } else {
             "symbol_foreign_flow_current"
         };
-        let ff_entity = if sym == "VNINDEX" { None } else { Some(sym.as_str()) };
-        let ff_rows = query_decoded_qmv_rows(&conn, &schemas, ff_family, ff_entity, as_of_ref, 400)?;
+        let ff_entity = if sym == "VNINDEX" {
+            None
+        } else {
+            Some(sym.as_str())
+        };
+        let ff_rows =
+            query_decoded_qmv_rows(&conn, &schemas, ff_family, ff_entity, as_of_ref, 400)?;
         let mut ff_by_date: BTreeMap<String, QmvForeignFlowPointDto> = BTreeMap::new();
         for row in ff_rows {
             let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
@@ -718,8 +732,10 @@ impl YumekoReadOnlyBridge {
                 (Some(b), Some(s)) => Some(b - s),
                 _ => val_f64(&row.values, "TotalValue"),
             };
-            let buy_vol = val_f64(&row.values, "BuyVolumn").or_else(|| val_f64(&row.values, "BuyVolume"));
-            let sell_vol = val_f64(&row.values, "SellVolumn").or_else(|| val_f64(&row.values, "SellVolume"));
+            let buy_vol =
+                val_f64(&row.values, "BuyVolumn").or_else(|| val_f64(&row.values, "BuyVolume"));
+            let sell_vol =
+                val_f64(&row.values, "SellVolumn").or_else(|| val_f64(&row.values, "SellVolume"));
             let net_vol = match (buy_vol, sell_vol) {
                 (Some(b), Some(s)) => Some(b - s),
                 _ => val_f64(&row.values, "TotalVolumn"),
@@ -876,20 +892,26 @@ impl YumekoReadOnlyBridge {
             if row.content_date.as_deref() != Some(target_date.as_str()) {
                 continue;
             }
-            let Some(entity) = row.entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(entity) = row
+                .entity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             let sym = entity.to_ascii_uppercase();
-            map.entry(sym.clone()).or_insert_with(|| QmvScreenerSnapshotDto {
-                symbol: sym,
-                content_date: target_date.clone(),
-                tmc: val_f64(&row.values, "TMC"),
-                dspi: val_f64(&row.values, "DSPI"),
-                trading_score: val_f64(&row.values, "TradingScore"),
-                money_in_today: val_truthy(&row.values, "TIENVAO_TODAY"),
-                reversal_up_t_plus: val_truthy(&row.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
-                price_trend: val_str(&row.values, "PriceTrend"),
-            });
+            map.entry(sym.clone())
+                .or_insert_with(|| QmvScreenerSnapshotDto {
+                    symbol: sym,
+                    content_date: target_date.clone(),
+                    tmc: val_f64(&row.values, "TMC"),
+                    dspi: val_f64(&row.values, "DSPI"),
+                    trading_score: val_f64(&row.values, "TradingScore"),
+                    money_in_today: val_truthy(&row.values, "TIENVAO_TODAY"),
+                    reversal_up_t_plus: val_truthy(&row.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
+                    price_trend: val_str(&row.values, "PriceTrend"),
+                });
         }
         Ok(map)
     }
@@ -994,7 +1016,11 @@ impl YumekoReadOnlyBridge {
                 ) else {
                     continue;
                 };
-                if !(o.is_finite() && h.is_finite() && l.is_finite() && c.is_finite() && v.is_finite())
+                if !(o.is_finite()
+                    && h.is_finite()
+                    && l.is_finite()
+                    && c.is_finite()
+                    && v.is_finite())
                     || h < l
                     || v < 0.0
                 {
@@ -1177,9 +1203,7 @@ fn load_all_compact_schemas(conn: &Connection) -> BridgeResult<HashMap<String, C
         return Ok(map);
     }
     let mut stmt = conn.prepare("SELECT id, body FROM qmv_compact_schemas")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows.flatten() {
         if let Ok(parsed) = serde_json::from_str::<CompactSchemaWire>(&row.1) {
             map.insert(row.0, parsed);
@@ -1209,9 +1233,10 @@ fn query_decoded_qmv_rows(
                  ORDER BY content_date DESC, revision DESC LIMIT ?4",
             )?;
             let mut out = Vec::new();
-            let iter = stmt.query_map(params![family, ent.to_ascii_uppercase(), cut, lim], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
+            let iter = stmt
+                .query_map(params![family, ent.to_ascii_uppercase(), cut, lim], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
             for item in iter.flatten() {
                 out.push(item);
             }
@@ -1318,26 +1343,38 @@ fn load_vm01_market_context(
     schemas: &HashMap<String, CompactSchemaWire>,
     as_of: Option<&str>,
 ) -> BridgeResult<Vm01MarketContextDto> {
-    let sent_rows = query_decoded_qmv_rows(conn, schemas, "market_sentiment_current", None, as_of, 1)?;
+    let sent_rows =
+        query_decoded_qmv_rows(conn, schemas, "market_sentiment_current", None, as_of, 1)?;
     let market_sentiment = sent_rows.first().and_then(|r| val_f64(&r.values, "Value"));
     let mut effective_as_of = sent_rows.first().and_then(|r| r.content_date.clone());
 
-    let bb_rows = query_decoded_qmv_rows(conn, schemas, "bbmarket_v2_horizons_current", None, as_of, 10)?;
+    let bb_rows = query_decoded_qmv_rows(
+        conn,
+        schemas,
+        "bbmarket_v2_horizons_current",
+        None,
+        as_of,
+        10,
+    )?;
     let bb_pick = bb_rows
         .iter()
         .find(|r| {
-            r.entity
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case("VNINDEX") || e == "0000" || e.contains("MARKET"))
+            r.entity.as_deref().is_some_and(|e| {
+                e.eq_ignore_ascii_case("VNINDEX") || e == "0000" || e.contains("MARKET")
+            })
         })
         .or_else(|| bb_rows.first());
     if effective_as_of.is_none() {
         effective_as_of = bb_pick.and_then(|r| r.content_date.clone());
     }
 
-    let ff_rows = query_decoded_qmv_rows(conn, schemas, "market_foreign_flow_current", None, as_of, 1)?;
+    let ff_rows =
+        query_decoded_qmv_rows(conn, schemas, "market_foreign_flow_current", None, as_of, 1)?;
     let market_foreign_net_value = ff_rows.first().and_then(|r| {
-        match (val_f64(&r.values, "BuyValue"), val_f64(&r.values, "SellValue")) {
+        match (
+            val_f64(&r.values, "BuyValue"),
+            val_f64(&r.values, "SellValue"),
+        ) {
             (Some(b), Some(s)) => Some(b - s),
             _ => val_f64(&r.values, "TotalValue"),
         }
@@ -1440,7 +1477,8 @@ fn load_hp01_stock_blackbox(
     sym: &str,
     as_of: Option<&str>,
 ) -> BridgeResult<Option<QmvStockBlackboxSnapshotDto>> {
-    let tech_rows = query_decoded_qmv_rows(conn, schemas, "technical_metrics", Some(sym), as_of, 1)?;
+    let tech_rows =
+        query_decoded_qmv_rows(conn, schemas, "technical_metrics", Some(sym), as_of, 1)?;
     let Some(row) = tech_rows.into_iter().next() else {
         return Ok(None);
     };
@@ -1648,8 +1686,14 @@ fn load_dm01_real_holding(
             sha256_verified: sha_ok,
             quantity: qty,
             avg_cost_vnd: h.get("avg_cost").and_then(Value::as_f64).unwrap_or(0.0),
-            current_price_vnd: h.get("current_price").and_then(Value::as_f64).unwrap_or(0.0),
-            current_value_vnd: h.get("current_value").and_then(Value::as_f64).unwrap_or(0.0),
+            current_price_vnd: h
+                .get("current_price")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            current_value_vnd: h
+                .get("current_value")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
             unrealized_pnl_vnd: h
                 .get("unrealized_pnl")
                 .and_then(Value::as_f64)
@@ -1775,8 +1819,7 @@ fn val_f64(map: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
 
 fn val_i64(map: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
     let v = map.get(key)?;
-    v.as_i64()
-        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+    v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))
 }
 
 fn val_str(map: &BTreeMap<String, Value>, key: &str) -> Option<String> {

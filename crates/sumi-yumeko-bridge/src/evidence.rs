@@ -126,16 +126,22 @@ pub fn evaluate_kt01_gate(
         .map_or_else(|| last_date.format("%Y-%m-%d").to_string(), str::to_owned);
 
     // 1. Daily Structure & 123-Signal Matrix
-    let scan_d1 = evaluate_symbol_scan(&ticker.to_ascii_uppercase(), &sym, &exchange, Timeframe::D1, &candles_d1, None, 5);
+    let scan_d1 = evaluate_symbol_scan(
+        &ticker.to_ascii_uppercase(),
+        &sym,
+        &exchange,
+        Timeframe::D1,
+        &candles_d1,
+        None,
+        5,
+    );
     let matrix_d1 = PrecomputedCatalogMatrix::compute(&candles_d1);
     let profile = ConfluenceWeightProfile::Balanced;
     let health_d1 = matrix_d1
         .health_score_at(last_idx, profile)
         .ok()
         .filter(|v| v.is_finite());
-    let daily_regime = scan_d1
-        .as_ref()
-        .map_or(MarketRegime::Neutral, |r| r.regime);
+    let daily_regime = scan_d1.as_ref().map_or(MarketRegime::Neutral, |r| r.regime);
 
     let mut active_signals = Vec::new();
     for (idx, entry) in SIGNAL_CATALOG.iter().enumerate().rev() {
@@ -174,8 +180,12 @@ pub fn evaluate_kt01_gate(
                     / 20.0
             });
             Some(match sma20 {
-                Some(m20) if last_w > sma10 && sma10 >= m20 => "Tăng (1W > MA10W >= MA20W)".to_owned(),
-                Some(m20) if last_w < sma10 && sma10 < m20 => "Giảm (1W < MA10W < MA20W)".to_owned(),
+                Some(m20) if last_w > sma10 && sma10 >= m20 => {
+                    "Tăng (1W > MA10W >= MA20W)".to_owned()
+                }
+                Some(m20) if last_w < sma10 && sma10 < m20 => {
+                    "Giảm (1W < MA10W < MA20W)".to_owned()
+                }
                 _ if last_w >= sma10 => "Tích lũy / Hồi phục (1W >= MA10W)".to_owned(),
                 _ => "Điều chỉnh (1W < MA10W)".to_owned(),
             })
@@ -294,8 +304,8 @@ pub fn evaluate_kt01_gate(
     }
     let confidence_score = score.clamp(5.0, 98.0);
 
-    let overbought = rsi_14.is_some_and(|r| r >= 72.0)
-        || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0);
+    let overbought =
+        rsi_14.is_some_and(|r| r >= 72.0) || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0);
     let verdict = if daily_regime == MarketRegime::Downtrend || confidence_score < 42.0 {
         Kt01GateVerdict::Reject
     } else if overbought && confidence_score >= 55.0 {
@@ -306,8 +316,8 @@ pub fn evaluate_kt01_gate(
         Kt01GateVerdict::Watch
     };
 
-    let flow_provenance = topdown
-        .map_or_else(|| "local_proxy".to_owned(), |t| t.flow_provenance.clone());
+    let flow_provenance =
+        topdown.map_or_else(|| "local_proxy".to_owned(), |t| t.flow_provenance.clone());
     let mut caveats = topdown.map_or_else(Vec::new, |t| t.gaps.clone());
     caveats.push("advisory_only: Kết quả KT01 chỉ mang tính bằng chứng nghiên cứu định lượng, không phải lệnh đặt tự động.".to_owned());
 
@@ -326,17 +336,16 @@ pub fn evaluate_kt01_gate(
     }
 
     // Build wire-identical `TechnicalEvidenceBundleV1` (`yumeko_sumi_contract_v1`)
-    let evidence_bundle = build_technical_evidence_bundle(
-        &sym,
-        &pit_daily,
-        last_date,
-        qmv_bb,
-        &caveats,
-    )?;
+    let evidence_bundle =
+        build_technical_evidence_bundle(&sym, &pit_daily, last_date, qmv_bb, &caveats)?;
 
     let qmv_blackbox_snapshot = qmv_bb.and_then(|b| serde_json::to_value(b).ok());
     let generated_at_utc = Utc::now().to_rfc3339();
-    let verdict_id = format!("kt01_{}_{}", sym.to_ascii_lowercase(), as_of_str.replace('-', ""));
+    let verdict_id = format!(
+        "kt01_{}_{}",
+        sym.to_ascii_lowercase(),
+        as_of_str.replace('-', "")
+    );
 
     let mut result = KT01GateVerdictV1 {
         schema_version: SUMI_KT01_VERDICT_VERSION_V1.to_owned(),
@@ -748,10 +757,16 @@ mod tests {
             .collect();
 
         let verdict = evaluate_kt01_gate("HOSE:FPT", &bars, None, None, None, None).unwrap();
-        assert!(verdict.advisory_only, "Hard Guard: advisory_only MUST always be true");
+        assert!(
+            verdict.advisory_only,
+            "Hard Guard: advisory_only MUST always be true"
+        );
         assert_eq!(verdict.verdict_sha256.len(), 64);
         assert!(verdict.execution_levels.last_close_vnd > 100_000.0);
-        assert!(verdict.execution_levels.last_close_kvnd > 100.0 && verdict.execution_levels.last_close_kvnd < 300.0);
+        assert!(
+            verdict.execution_levels.last_close_kvnd > 100.0
+                && verdict.execution_levels.last_close_kvnd < 300.0
+        );
         assert!(verdict.evidence_bundle.as_ref().unwrap().validate().is_ok());
 
         let tmp = tempfile::tempdir().unwrap();
@@ -776,7 +791,14 @@ mod tests {
         let daily: Vec<OhlcvBar> = (0..60_i64)
             .map(|i| {
                 let p = 110_000.0 + (i as f64) * 200.0;
-                OhlcvBar::new(base_ms + i * 86_400_000, p, p + 500.0, p - 500.0, p, 1_000_000.0)
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p,
+                    p + 500.0,
+                    p - 500.0,
+                    p,
+                    1_000_000.0,
+                )
             })
             .collect();
         // Put 25 hourly bars strictly AFTER `as_of = 2026-06-01` (future!) and only 5 BEFORE -> must return `None`!

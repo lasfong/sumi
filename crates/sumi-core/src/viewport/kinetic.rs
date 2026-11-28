@@ -201,9 +201,7 @@ impl KineticAnimation {
             return false;
         }
 
-        if !self.damping_coeff.is_finite()
-            || self.damping_coeff <= 0.0
-            || self.damping_coeff >= 1.0
+        if !self.damping_coeff.is_finite() || self.damping_coeff <= 0.0 || self.damping_coeff >= 1.0
         {
             return false;
         }

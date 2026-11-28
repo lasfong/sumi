@@ -371,16 +371,18 @@ fn load_all_vn_series(db_path: &Path) -> (Vec<SymbolSeries>, Vec<Candle>, usize,
         if candles.len() < MIN_BARS_FOR_WFO {
             continue;
         }
-        let profile = lookup_qmv_profile(&sym).copied().unwrap_or(QmvSymbolProfile {
-            symbol: "OTHER",
-            sector_group: QmvSectorGroup::Group2OperatingCycle,
-            sector: QmvSector::OtherCyclical,
-            money_tier: QmvMoneyTier::Dt3,
-            in_qmv30: false,
-            in_qmv60: false,
-            in_yumeko_core10: false,
-            exact_yumeko_tier: false,
-        });
+        let profile = lookup_qmv_profile(&sym)
+            .copied()
+            .unwrap_or(QmvSymbolProfile {
+                symbol: "OTHER",
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                sector: QmvSector::OtherCyclical,
+                money_tier: QmvMoneyTier::Dt3,
+                in_qmv30: false,
+                in_qmv60: false,
+                in_yumeko_core10: false,
+                exact_yumeko_tier: false,
+            });
         if profile.money_tier == QmvMoneyTier::IndexOrOther {
             continue;
         }
@@ -574,7 +576,9 @@ fn summarize_group(
         let mut variant_counts: BTreeMap<String, usize> = BTreeMap::new();
 
         for e in &sym_evals {
-            *variant_counts.entry(e.last_winning_label.clone()).or_insert(0) += 1;
+            *variant_counts
+                .entry(e.last_winning_label.clone())
+                .or_insert(0) += 1;
             for tr in &e.oos_trade_records {
                 if tr.return_pct > 0.0 {
                     wins += 1;
@@ -609,7 +613,12 @@ fn summarize_group(
             0.0
         };
 
-        let mean_is_ret = mean_f64(&sym_evals.iter().map(|e| e.is_return_pct).collect::<Vec<_>>());
+        let mean_is_ret = mean_f64(
+            &sym_evals
+                .iter()
+                .map(|e| e.is_return_pct)
+                .collect::<Vec<_>>(),
+        );
         let mean_is_sh = mean_f64(&sym_evals.iter().map(|e| e.is_sharpe).collect::<Vec<_>>());
         let oos_rets: Vec<f64> = sym_evals.iter().map(|e| e.wfo_oos_return_pct).collect();
         let mean_oos_ret = mean_f64(&oos_rets);

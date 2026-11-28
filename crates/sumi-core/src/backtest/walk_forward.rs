@@ -10,9 +10,8 @@ use crate::scanner::{SessionDate, UniverseDefinition, UniverseMode, UniverseReso
 use super::engine::{
     BacktestRunOptions, PrecomputedFeatures, SimulationCarryState, compare_tearsheets_desc,
     is_bucket_incomplete_at_close_for_symbol, normalize_config_for_universe_feed,
-    run_backtest_with_options, run_pit_episodes_backtest,
-    simulate_window_with_carry_and_magnifier, slice_causal_series_for_symbol_and_options,
-    venue_allows_short_for_symbol,
+    run_backtest_with_options, run_pit_episodes_backtest, simulate_window_with_carry_and_magnifier,
+    slice_causal_series_for_symbol_and_options, venue_allows_short_for_symbol,
 };
 use super::metrics::{BacktestEquityPoint, BacktestTearsheet, BacktestTrade, compute_tearsheet};
 use super::strategy::{

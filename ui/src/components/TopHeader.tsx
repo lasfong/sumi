@@ -5,6 +5,7 @@ import {
   CandlestickChart,
   ChevronDown,
   Clock,
+  Cloud,
   Columns2,
   Database,
   Download,
@@ -16,6 +17,8 @@ import {
   Layers,
   LayoutGrid,
   LayoutPanelLeft,
+  LogIn,
+  LogOut,
   Moon,
   PanelBottom,
   PanelRight,
@@ -24,6 +27,7 @@ import {
   Rows2,
   Save,
   Search,
+  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -123,7 +127,10 @@ export const TopHeader: React.FC = () => {
   const [dataHubTab, setDataHubTab] = useState<'market' | 'sync'>('market')
   const [syncFolderInput, setSyncFolderInput] = useState('')
   const [importBundlePath, setImportBundlePath] = useState('')
+  const [doraemiUrlInput, setDoraemiUrlInput] = useState('https://ai.hieupb.io.vn')
   const [syncBusy, setSyncBusy] = useState(false)
+  const [askingYumeko, setAskingYumeko] = useState(false)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const headerRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -615,8 +622,41 @@ export const TopHeader: React.FC = () => {
         </button>
       </div>
 
-      {/* Right Cluster: Multi-Chart Layout + Saved Layouts + Online/Offline + Export + Theme + Panel Toggles */}
+      {/* Right Cluster: Ask Yumeko AI + Multi-Chart Layout + Saved Layouts + Online/Offline + Export + Theme + Panel Toggles */}
       <div className="flex items-center gap-0.5 shrink-0">
+        {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms) */}
+        <button
+          type="button"
+          disabled={askingYumeko}
+          className="tv-btn px-2 text-[11.5px] font-semibold"
+          style={{
+            backgroundColor: 'rgba(8, 153, 129, 0.14)',
+            color: '#089981',
+            border: '1px solid rgba(8, 153, 129, 0.35)',
+          }}
+          onClick={() => {
+            if (askingYumeko) return
+            setAskingYumeko(true)
+            void api
+              .yumekoAskAi(activePane.ticker, activePane.interval, yumekoAsOf)
+              .then((res) => {
+                if (res.verdictReceipt) {
+                  useWorkspaceStore.setState({ lastExportedReceipt: res.verdictReceipt })
+                  void useWorkspaceStore.getState().refreshExportedVerdicts()
+                }
+                pushToast('success', res.launch.message)
+              })
+              .catch((err) => pushToast('error', `Không thể mở Yumeko AI: ${String(err)}`))
+              .finally(() => setAskingYumeko(false))
+          }}
+          title="Xuất bằng chứng KT01 và mở thẳng khung Chat AI trên Yumeko.app"
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">{askingYumeko ? 'Đang gửi...' : 'Hỏi Yumeko AI'}</span>
+        </button>
+
+        <div className="tv-divider-v" />
+
         {/* Multi-Chart Layout Menu (1 / 2v / 2h / 4 + Sync) */}
         <div className="relative">
           <button
@@ -1260,23 +1300,153 @@ export const TopHeader: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Pre-wired Doraemi OAuth 2.1 + PKCE Transport Status */}
+                  {/* Active Doraemi OAuth 2.1 + PKCE Cloud Sync (0-Login Shared Vault + Standalone SSO) */}
                   {syncStatus?.doraemiTransport && (
                     <div
-                      className="p-2 rounded text-[10px] space-y-0.5 border-t"
-                      style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                      className="p-2.5 rounded text-[10.5px] space-y-2 border-t"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-panel)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-secondary)',
+                      }}
                     >
-                      <div className="flex items-center justify-between font-semibold">
-                        <span>Doraemi OAuth 2.1 + PKCE</span>
-                        <span style={{ color: syncStatus.doraemiTransport.readyForCloudPush ? 'var(--tv-up)' : '#FBC02D' }}>
+                      <div className="flex items-center justify-between gap-1 font-semibold">
+                        <span className="inline-flex items-center gap-1 text-[var(--tv-text-primary)]">
+                          <Cloud className="w-3.5 h-3.5 text-[#089981]" />
+                          <span>Doraemi Cloud Sync</span>
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[9.5px]"
+                          style={{
+                            backgroundColor: syncStatus.doraemiTransport.readyForCloudPush
+                              ? 'rgba(8, 153, 129, 0.16)'
+                              : 'rgba(251, 192, 45, 0.16)',
+                            color: syncStatus.doraemiTransport.readyForCloudPush ? 'var(--tv-up)' : '#FBC02D',
+                          }}
+                        >
                           {syncStatus.doraemiTransport.readyForCloudPush
-                            ? 'Sẵn sàng'
-                            : syncStatus.doraemiTransport.configured
-                              ? 'Đã nhận token · Chờ Migration 0006'
-                              : 'Chờ Migration 0006'}
+                            ? syncStatus.doraemiTransport.borrowedFromYumeko
+                              ? '0-Login · Vault Yumeko ✓'
+                              : 'Đã kết nối Sumi SSO ✓'
+                            : 'Chưa đăng nhập'}
                         </span>
                       </div>
-                      <div>{syncStatus.doraemiTransport.migration0006RequiredNote}</div>
+                      <div className="text-[10px] leading-snug">
+                        {syncStatus.doraemiTransport.migration0006RequiredNote}
+                      </div>
+                      {syncStatus.doraemiTransport.baseUrl && (
+                        <div className="text-[9.5px] font-mono truncate">
+                          Gateway: {syncStatus.doraemiTransport.baseUrl}
+                        </div>
+                      )}
+
+                      {syncStatus.doraemiTransport.readyForCloudPush ? (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              disabled={syncBusy}
+                              onClick={() => {
+                                setSyncBusy(true)
+                                void api
+                                  .syncDoraemiPushNow()
+                                  .then(async (res) => {
+                                    await refreshSyncStatus()
+                                    pushToast(
+                                      'success',
+                                      `Đã đẩy lên Doraemi (rev #${res.headRevisionSeq} · ${res.verdictsPushed} KT01 · SHA ${res.pushedSha256.slice(0, 8)})`,
+                                    )
+                                  })
+                                  .catch((err) => pushToast('error', String(err)))
+                                  .finally(() => setSyncBusy(false))
+                              }}
+                              className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                            >
+                              <Upload className="w-3 h-3" />
+                              <span>Đẩy Doraemi</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={syncBusy}
+                              onClick={() => {
+                                setSyncBusy(true)
+                                void api
+                                  .syncDoraemiPullNow()
+                                  .then(async (res) => {
+                                    await refreshSyncStatus()
+                                    if (res.merged) {
+                                      await bootstrap()
+                                    }
+                                    pushToast(
+                                      'success',
+                                      res.merged
+                                        ? `Đã kéo & gộp LWW từ Doraemi (rev #${res.headRevisionSeq}, ${res.mergeReport?.mergedDrawings ?? 0} hình vẽ, ${res.mergeReport?.mergedWatchlists ?? 0} WL)`
+                                        : `Doraemi chưa có bản sao lưu Sumi mới hơn (rev #${res.headRevisionSeq})`,
+                                    )
+                                  })
+                                  .catch((err) => pushToast('error', String(err)))
+                                  .finally(() => setSyncBusy(false))
+                              }}
+                              className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Kéo Doraemi</span>
+                            </button>
+                          </div>
+                          {!syncStatus.doraemiTransport.borrowedFromYumeko && (
+                            <button
+                              type="button"
+                              disabled={syncBusy}
+                              onClick={() => {
+                                setSyncBusy(true)
+                                void api
+                                  .syncDoraemiLogout()
+                                  .then(() => refreshSyncStatus())
+                                  .then(() => pushToast('info', 'Đã đăng xuất phiên Sumi độc lập'))
+                                  .catch((err) => pushToast('error', String(err)))
+                                  .finally(() => setSyncBusy(false))
+                              }}
+                              className="w-full flex items-center justify-center gap-1 py-1 rounded text-[10px] border cursor-pointer bg-transparent"
+                              style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                            >
+                              <LogOut className="w-3 h-3" />
+                              <span>Đăng xuất phiên Sumi riêng</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 pt-1">
+                          <input
+                            type="text"
+                            value={doraemiUrlInput}
+                            onChange={(e) => setDoraemiUrlInput(e.target.value)}
+                            placeholder="https://ai.hieupb.io.vn"
+                            className="w-full px-2 py-1 rounded text-[10.5px] outline-none"
+                            style={{
+                              backgroundColor: 'var(--tv-bg-input)',
+                              border: '1px solid var(--tv-border)',
+                              color: 'var(--tv-text-primary)',
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={syncBusy}
+                            onClick={() => {
+                              setSyncBusy(true)
+                              void api
+                                .syncDoraemiLoginOauth(doraemiUrlInput.trim() || null)
+                                .then(() => refreshSyncStatus())
+                                .then(() => pushToast('success', 'Đã đăng nhập Google SSO Doraemi thành công!'))
+                                .catch((err) => pushToast('error', String(err)))
+                                .finally(() => setSyncBusy(false))
+                            }}
+                            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <LogIn className="w-3.5 h-3.5" />
+                            <span>Đăng nhập Google SSO (vn.qmv.sumi.desktop)</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

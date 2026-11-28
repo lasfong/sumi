@@ -131,8 +131,14 @@ impl TradingViewFeed {
             (
                 "eps_ttm",
                 &[
-                    ("earnings_per_share_diluted", FinancialPeriod::TrailingTwelveMonths),
-                    ("earnings_per_share_basic", FinancialPeriod::TrailingTwelveMonths),
+                    (
+                        "earnings_per_share_diluted",
+                        FinancialPeriod::TrailingTwelveMonths,
+                    ),
+                    (
+                        "earnings_per_share_basic",
+                        FinancialPeriod::TrailingTwelveMonths,
+                    ),
                     ("earnings_per_share_diluted", FinancialPeriod::FiscalQuarter),
                 ],
             ),
@@ -157,10 +163,7 @@ impl TradingViewFeed {
                     ("price_earnings", FinancialPeriod::FiscalQuarter),
                 ],
             ),
-            (
-                "pb",
-                &[("price_book", FinancialPeriod::FiscalQuarter)],
-            ),
+            ("pb", &[("price_book", FinancialPeriod::FiscalQuarter)]),
             (
                 "net_income",
                 &[("net_income", FinancialPeriod::FiscalQuarter)],
@@ -290,7 +293,10 @@ impl TradingViewFeed {
                     continue;
                 }
                 Err(_) => {
-                    warn!(exchange = tv_exchange, "list_symbols timed out for exchange");
+                    warn!(
+                        exchange = tv_exchange,
+                        "list_symbols timed out for exchange"
+                    );
                     continue;
                 }
             };

@@ -4,6 +4,7 @@ import type {
   AlertTriggerLogRecord,
   AnalogConeQueryParams,
   AnalogConeResponseDto,
+  AskYumekoResponseDto,
   BarsPageResponse,
   BidirectionalFolderSyncResult,
   BrokerStateSnapshot,
@@ -14,6 +15,8 @@ import type {
   DataStatusResponse,
   DeepLinkPayload,
   DomLadderSnapshot,
+  DoraemiCloudPullResultDto,
+  DoraemiCloudPushResultDto,
   DoraemiTransportStatusDto,
   ExportBacktestHtmlResponse,
   ExportBundleResponse,
@@ -333,6 +336,32 @@ export async function syncFolderNow(folderPath?: string | null): Promise<Bidirec
 export async function syncGetDoraemiStatus(): Promise<DoraemiTransportStatusDto> {
   if (!isTauriRuntime()) return webFallbackApi.syncGetStatus().doraemiTransport
   return invoke<DoraemiTransportStatusDto>('sync_get_doraemi_status')
+}
+
+export async function syncDoraemiPushNow(): Promise<DoraemiCloudPushResultDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Đồng bộ đám mây Doraemi yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<DoraemiCloudPushResultDto>('sync_doraemi_push_now')
+}
+
+export async function syncDoraemiPullNow(): Promise<DoraemiCloudPullResultDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Đồng bộ đám mây Doraemi yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<DoraemiCloudPullResultDto>('sync_doraemi_pull_now')
+}
+
+export async function syncDoraemiLoginOauth(baseUrl?: string | null): Promise<DoraemiTransportStatusDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Đăng nhập Google SSO Doraemi yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<DoraemiTransportStatusDto>('sync_doraemi_login_oauth', { baseUrl: baseUrl ?? null })
+}
+
+export async function syncDoraemiLogout(): Promise<DoraemiTransportStatusDto> {
+  if (!isTauriRuntime()) return webFallbackApi.syncGetStatus().doraemiTransport
+  return invoke<DoraemiTransportStatusDto>('sync_doraemi_logout')
 }
 
 // ─── Workspace, Drawings, Indicators, Watchlists, Alerts ─────────────────────
@@ -987,6 +1016,21 @@ export async function yumekoVerifyResearchExport(dir: string): Promise<ResearchE
     }
   }
   return invoke<ResearchExportVerificationDto>('yumeko_verify_research_export', { dir })
+}
+
+export async function yumekoAskAi(
+  ticker: string,
+  interval?: string | null,
+  asOf?: string | null,
+): Promise<AskYumekoResponseDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Tính năng Hỏi Yumeko AI yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<AskYumekoResponseDto>('yumeko_ask_ai', {
+    ticker,
+    interval: interval ?? '1D',
+    asOf: asOf ?? null,
+  })
 }
 
 // ─── Wave 3: Market Breadth/RRG, Backtest Export, Sweep & Presets Battle ────

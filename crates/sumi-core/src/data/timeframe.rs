@@ -130,7 +130,10 @@ impl Timeframe {
     #[must_use]
     pub fn parse_label(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if matches!(trimmed, "1M" | "M" | "1mo" | "1MO" | "1month" | "month" | "monthly") {
+        if matches!(
+            trimmed,
+            "1M" | "M" | "1mo" | "1MO" | "1month" | "month" | "monthly"
+        ) {
             return Some(Self::MN1);
         }
         match trimmed.to_ascii_lowercase().as_str() {
@@ -734,7 +737,11 @@ mod v3_timeframe_tests {
             mk(day + 7 * 3_600, 107.0, 109.0, 106.0, 108.5, 50.0),
         ];
         let h4 = aggregate_ohlcv_vn_session_h4(&bars).unwrap();
-        assert_eq!(h4.len(), 2, "must produce exactly 1 morning bar + 1 afternoon bar");
+        assert_eq!(
+            h4.len(),
+            2,
+            "must produce exactly 1 morning bar + 1 afternoon bar"
+        );
         assert_eq!(h4[0].timestamp, day + 2 * 3_600);
         assert_eq!(h4[0].open, 100.0);
         assert_eq!(h4[0].high, 105.0);

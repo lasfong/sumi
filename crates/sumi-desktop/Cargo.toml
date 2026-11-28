@@ -27,6 +27,7 @@ base64 = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
+ring = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

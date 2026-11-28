@@ -1889,7 +1889,10 @@ fn limit_orders_fill_at_exact_limit_price_despite_nonzero_slippage_audit_fix_5()
     ];
     let mut cfg = zero_friction_config();
     cfg.slippage_bps = 50.0; // 0.50% slippage
-    assert!(!cfg.apply_slippage_to_limits, "strict limit price guarantee must be default");
+    assert!(
+        !cfg.apply_slippage_to_limits,
+        "strict limit price guarantee must be default"
+    );
 
     let mut session = TradingSession::new(cfg);
     session.reset_at(&candles, 0);

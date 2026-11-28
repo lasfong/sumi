@@ -434,7 +434,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call_resp["result"]["isError"], false);
-        assert_eq!(call_resp["result"]["structuredContent"]["verdict"]["advisoryOnly"], true);
+        assert_eq!(
+            call_resp["result"]["structuredContent"]["verdict"]["advisoryOnly"],
+            true
+        );
 
         // 4. tools/call -> sumi_export_kt01_verdict (no dropzone copy in test)
         let exp_resp: Value = serde_json::from_str(

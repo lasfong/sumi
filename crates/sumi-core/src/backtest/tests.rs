@@ -3712,7 +3712,10 @@ fn qmv_vn_microstructure_enforces_locked_ceiling_locked_floor_and_pit_t3_t2() {
     bars[15].close = 18_300.0; // Liquidity returns on Bar 15!
 
     let res_floor = run_backtest("HOSE:FPT", Timeframe::D1, &bars, &cfg, None);
-    let first_trade = res_floor.trades.first().expect("must execute deferred exit");
+    let first_trade = res_floor
+        .trades
+        .first()
+        .expect("must execute deferred exit");
     assert_eq!(first_trade.entry_bar_index, 11);
     assert_eq!(
         first_trade.exit_bar_index, 15,
@@ -3732,7 +3735,7 @@ fn wave5_pyramiding_scale_out_trailing_ma_kijun_and_bar_magnifier() {
         make_candle(base_ts, 99.0, 101.0, 98.0, 100.0),
         make_candle(base_ts + 86_400, 100.0, 101.0, 98.0, 100.0),
         make_candle(base_ts + 2 * 86_400, 100.0, 104.0, 99.0, 103.0), // Donchian(2) breakout!
-        make_candle(base_ts + 3 * 86_400, 100.0, 115.0, 93.0, 96.0),  // Fill Open=100; dual-touch SL & TP!
+        make_candle(base_ts + 3 * 86_400, 100.0, 115.0, 93.0, 96.0), // Fill Open=100; dual-touch SL & TP!
         make_candle(base_ts + 4 * 86_400, 96.0, 98.0, 95.0, 97.0),
     ];
     let day3_ts = base_ts + 3 * 86_400;
@@ -3812,7 +3815,11 @@ fn wave5_pyramiding_scale_out_trailing_ma_kijun_and_bar_magnifier() {
     mag_cfg.risk.scale_out_pct = Some(50.0);
     mag_cfg.commission_bps = 15.0;
     let res_scale = run_backtest("TEST", Timeframe::D1, &scale_candles, &mag_cfg, None);
-    assert_eq!(res_scale.trades.len(), 2, "must emit partial TP1 trade + final TP trade");
+    assert_eq!(
+        res_scale.trades.len(),
+        2,
+        "must emit partial TP1 trade + final TP trade"
+    );
     assert!((res_scale.trades[0].quantity - 50.0).abs() < 1e-6);
     assert!((res_scale.trades[1].quantity - 50.0).abs() < 1e-6);
     let sum_pnl: f64 = res_scale.trades.iter().map(|t| t.net_pnl).sum();

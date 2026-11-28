@@ -659,14 +659,14 @@ pub const HNX_LISTED_SYMBOLS: &[&str] = &[
 /// Strictly sorted official `UPCOM` (`±15%` daily band, `0.10 kVND` flat tick) ticker registry (`BUG-021`).
 pub const UPCOM_LISTED_SYMBOLS: &[&str] = &[
     "AAH", "AAS", "ABB", "ABI", "ABW", "ACM", "ACV", "AFX", "AGM", "AMS", "ATG", "AVG", "BCR",
-    "BGE", "BIG", "BMS", "BOT", "C4G", "CKA", "CLI", "CTX", "DCS", "DDG", "DDV", "DFF",
-    "DGT", "DHB", "DIC", "DRI", "DTI", "DTP", "DVN", "F88", "FOX", "FTM", "G20", "G36", "GCF",
-    "GDA", "GPC", "HBC", "HHG", "HIO", "HKB", "HNG", "HNM", "HSV", "HU4", "HVA", "HWS", "KHD",
-    "KLB", "KSV", "KVC", "LCM", "LMH", "LSG", "LTG", "MCH", "MEC", "MKP", "MML", "MPC", "MPT",
-    "MSR", "MVC", "NED", "OIL", "PAS", "PFL", "PIV", "POM", "POS", "PPH", "PSP", "PTV", "PVO",
-    "PVV", "PVX", "PXI", "PXL", "PXS", "PXT", "QBS", "QNS", "QTP", "RIC", "SBB", "SBS", "SCL",
-    "SDD", "SGP", "SRB", "STH", "TAR", "TCD", "TIN", "TSA", "TT6", "TTN", "TV1", "TVN", "UDJ",
-    "VAB", "VEA", "VGI", "VGT", "VHG", "VIW", "VKC", "VLB", "VLC", "VST", "VTD", "VVS", "XMC",
+    "BGE", "BIG", "BMS", "BOT", "C4G", "CKA", "CLI", "CTX", "DCS", "DDG", "DDV", "DFF", "DGT",
+    "DHB", "DIC", "DRI", "DTI", "DTP", "DVN", "F88", "FOX", "FTM", "G20", "G36", "GCF", "GDA",
+    "GPC", "HBC", "HHG", "HIO", "HKB", "HNG", "HNM", "HSV", "HU4", "HVA", "HWS", "KHD", "KLB",
+    "KSV", "KVC", "LCM", "LMH", "LSG", "LTG", "MCH", "MEC", "MKP", "MML", "MPC", "MPT", "MSR",
+    "MVC", "NED", "OIL", "PAS", "PFL", "PIV", "POM", "POS", "PPH", "PSP", "PTV", "PVO", "PVV",
+    "PVX", "PXI", "PXL", "PXS", "PXT", "QBS", "QNS", "QTP", "RIC", "SBB", "SBS", "SCL", "SDD",
+    "SGP", "SRB", "STH", "TAR", "TCD", "TIN", "TSA", "TT6", "TTN", "TV1", "TVN", "UDJ", "VAB",
+    "VEA", "VGI", "VGT", "VHG", "VIW", "VKC", "VLB", "VLC", "VST", "VTD", "VVS", "XMC",
 ];
 
 /// Acquisitions prior to `2022-08-29` followed the historical `T+3` morning (`09:00 ICT`) settlement cycle.

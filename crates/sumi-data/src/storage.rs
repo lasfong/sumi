@@ -145,7 +145,9 @@ impl SqliteMarketStore {
             .unwrap_or(0);
         if existing_version > 0
             && existing_version < SCHEMA_VERSION
-            && std::fs::metadata(&path_buf).map(|m| m.len() > 0).unwrap_or(false)
+            && std::fs::metadata(&path_buf)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
         {
             let mut backup_os = path_buf.as_os_str().to_os_string();
             backup_os.push(format!(".v{existing_version}.bak"));
@@ -669,7 +671,13 @@ impl SqliteMarketStore {
                         written_this_series += 1;
                     }
                     total_bars = total_bars.saturating_add(written_this_series);
-                    refresh_series_meta_tx(&tx, key, effective_source, Some(reached_start), now_ms)?;
+                    refresh_series_meta_tx(
+                        &tx,
+                        key,
+                        effective_source,
+                        Some(reached_start),
+                        now_ms,
+                    )?;
                 }
             }
             tx.commit()?;
@@ -1017,7 +1025,9 @@ impl SqliteMarketStore {
     }
 
     /// Bulk-loads all cached fundamental snapshots keyed by uppercase symbol (for fast Screener joins).
-    pub fn list_fundamentals_map(&self) -> Result<std::collections::HashMap<String, FundamentalSnapshot>> {
+    pub fn list_fundamentals_map(
+        &self,
+    ) -> Result<std::collections::HashMap<String, FundamentalSnapshot>> {
         let conn = self
             .conn
             .lock()
@@ -1569,7 +1579,8 @@ impl SqliteMarketStore {
     /// Computes EOD freshness across all cached Vietnam `1D` (`splits`) series relative to the
     /// expected latest Vietnam trading session (`Eliminates the Stale EOD Trap`).
     pub fn vn_freshness_summary(&self, now_utc_ms: i64) -> Result<VnFreshnessSummary> {
-        let (expected_date, expected_ms) = crate::paths::latest_expected_vn_trading_session_ms(now_utc_ms);
+        let (expected_date, expected_ms) =
+            crate::paths::latest_expected_vn_trading_session_ms(now_utc_ms);
         let conn = self
             .conn
             .lock()
@@ -1602,7 +1613,9 @@ impl SqliteMarketStore {
                 max_missing = max_missing.max(missing);
             }
         }
-        let newest_cached_date = timestamps.last().map(|&ts| crate::paths::format_ymd_utc(ts));
+        let newest_cached_date = timestamps
+            .last()
+            .map(|&ts| crate::paths::format_ymd_utc(ts));
         let median_cached_date = if total > 0 {
             Some(crate::paths::format_ymd_utc(timestamps[total / 2]))
         } else {
@@ -1667,7 +1680,8 @@ impl SqliteMarketStore {
                 ORDER BY exchange ASC, symbol ASC
                 "#,
             )?;
-            let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let iter =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut out = Vec::new();
             for item in iter {
                 let (ex, sym) = item?;
@@ -1680,7 +1694,9 @@ impl SqliteMarketStore {
 
         let mut stale = Vec::new();
         for sk in candidates {
-            let latest_opt = meta_map.get(&(sk.exchange.clone(), sk.symbol.clone())).copied();
+            let latest_opt = meta_map
+                .get(&(sk.exchange.clone(), sk.symbol.clone()))
+                .copied();
             let is_stale = match latest_opt {
                 None => true,
                 Some(ts) => crate::paths::count_missing_vn_sessions(ts, expected_session_ms) > 0,
@@ -1721,7 +1737,11 @@ impl SqliteMarketStore {
         )?;
         let pairs: Vec<(i64, f64, f64)> = stmt
             .query_map(params![&sym.exchange, &sym.symbol], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -2141,8 +2161,22 @@ mod tests {
         // Seed 3 historical CafeF bars at close = 100_000, vol = 1_000 -> turnover = 100_000_000
         let cf_bars = vec![
             OhlcvBar::new(t0, 100_000.0, 101_000.0, 99_000.0, 100_000.0, 1_000.0),
-            OhlcvBar::new(t0 + step, 100_000.0, 101_000.0, 99_000.0, 100_000.0, 1_000.0),
-            OhlcvBar::new(t0 + 2 * step, 100_000.0, 101_000.0, 99_000.0, 100_000.0, 1_000.0),
+            OhlcvBar::new(
+                t0 + step,
+                100_000.0,
+                101_000.0,
+                99_000.0,
+                100_000.0,
+                1_000.0,
+            ),
+            OhlcvBar::new(
+                t0 + 2 * step,
+                100_000.0,
+                101_000.0,
+                99_000.0,
+                100_000.0,
+                1_000.0,
+            ),
         ];
         store
             .upsert_bars(&key, &cf_bars, "cafef_adjusted", Some(true))
@@ -2150,8 +2184,22 @@ mod tests {
 
         // Split #1: TradingView arrives with overlap at t0+2*step at 50_000 (0.5x split!)
         let tv_split_1 = vec![
-            OhlcvBar::new(t0 + 2 * step, 50_000.0, 50_500.0, 49_500.0, 50_000.0, 2_000.0),
-            OhlcvBar::new(t0 + 3 * step, 50_000.0, 51_000.0, 49_000.0, 50_000.0, 2_000.0),
+            OhlcvBar::new(
+                t0 + 2 * step,
+                50_000.0,
+                50_500.0,
+                49_500.0,
+                50_000.0,
+                2_000.0,
+            ),
+            OhlcvBar::new(
+                t0 + 3 * step,
+                50_000.0,
+                51_000.0,
+                49_000.0,
+                50_000.0,
+                2_000.0,
+            ),
         ];
         store
             .upsert_bars(&key, &tv_split_1, "tradingview", None)
@@ -2165,7 +2213,14 @@ mod tests {
         // Split #2: 6 months later another 0.5x split arrives overlapping already-spliced t0+step!
         let tv_split_2 = vec![
             OhlcvBar::new(t0 + step, 25_000.0, 25_250.0, 24_750.0, 25_000.0, 4_000.0),
-            OhlcvBar::new(t0 + 2 * step, 25_000.0, 25_250.0, 24_750.0, 25_000.0, 4_000.0),
+            OhlcvBar::new(
+                t0 + 2 * step,
+                25_000.0,
+                25_250.0,
+                24_750.0,
+                25_000.0,
+                4_000.0,
+            ),
         ];
         store
             .upsert_bars(&key, &tv_split_2, "tradingview", None)
@@ -2201,8 +2256,12 @@ mod tests {
             OhlcvBar::new(t0 + step, 80_000.0, 80_000.0, 80_000.0, 80_000.0, 100.0),
             OhlcvBar::new(t0 + 2 * step, 80_000.0, 80_000.0, 80_000.0, 80_000.0, 100.0),
         ];
-        store.upsert_bars(&raw_key, &raw_bars, "cafef_raw", Some(true)).unwrap();
-        store.upsert_bars(&adj_key, &adj_bars, "cafef_adjusted", Some(true)).unwrap();
+        store
+            .upsert_bars(&raw_key, &raw_bars, "cafef_raw", Some(true))
+            .unwrap();
+        store
+            .upsert_bars(&adj_key, &adj_bars, "cafef_adjusted", Some(true))
+            .unwrap();
 
         let events = store.compute_corporate_events(&fpt).unwrap();
         assert_eq!(events.len(), 2);

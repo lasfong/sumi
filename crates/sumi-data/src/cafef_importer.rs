@@ -174,8 +174,7 @@ impl CafeFImporter {
                     continue;
                 };
 
-                let mut raw_bars: Vec<OhlcvBar> =
-                    Vec::with_capacity(rep.candles.len());
+                let mut raw_bars: Vec<OhlcvBar> = Vec::with_capacity(rep.candles.len());
                 for candle in &rep.candles {
                     let bar = OhlcvBar::from_core_candle(candle);
                     // Vietnamese exchanges (`HOSE`, `HNX`, `UPCOM`) never trade on Saturdays or Sundays;

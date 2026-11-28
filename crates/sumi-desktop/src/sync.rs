@@ -15,22 +15,26 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sumi_data::{
-    sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
-    write_private_file_0600, yumeko_config_dir,
+    open_url_in_system_browser, sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir,
+    sumi_data_dir, write_private_file_0600, yumeko_config_dir,
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
 use crate::error::{DesktopError, DesktopResult};
+use crate::vault::{read_vault_json_readonly, write_vault_json};
 use crate::workspace_db::{
     IndicatorTemplateRecord, JournalAnnotationRecord, KvRecord, PaneIndicatorsRecord,
     PriceAlertRecord, SavedDrawingRecord, SavedLayoutRecord, SavedReplaySessionRecord,
@@ -564,7 +568,11 @@ pub fn sync_bidirectional_folder(
     let mut merge_report = None;
     let mut pulled_and_merged = false;
     if let Some(remote_bundle) = transport.read_remote_bundle()? {
-        merge_report = Some(merge_bundle_into_store(workspace, &remote_bundle, data_dir)?);
+        merge_report = Some(merge_bundle_into_store(
+            workspace,
+            &remote_bundle,
+            data_dir,
+        )?);
         pulled_and_merged = true;
     }
 
@@ -632,11 +640,23 @@ pub fn maybe_run_auto_sync_on_launch(
 }
 
 // ============================================================================
-// Tier 2 Pre-Wired Transport: Doraemi OAuth 2.1 + PKCE (`S256`) `/sync/v1`
+// Tier 2 Active Cloud Transport: Doraemi OAuth 2.1 + PKCE (`S256`) `/sync/v1`
+// with 0-Login Shared `VaultEnvelopeV1` (`Yumeko <-> Sumi`) & Auto-Refresh
 // ============================================================================
 
 pub const DORAEMI_SUMI_WORKSPACE_ENTITY_KIND: &str = "sumi_workspace_bundle";
 pub const DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND: &str = "sumi_kt01_verdict";
+pub const DORAEMI_VAULT_AAD: &str = "doraemi_sync";
+pub const DORAEMI_DEFAULT_BASE_URL: &str = "https://ai.hieupb.io.vn";
+pub const DORAEMI_SUMI_OAUTH_SCOPES: &[&str] = &[
+    "market:read",
+    "knowledge:read",
+    "research:read",
+    "research:write",
+    "reports:read",
+    "reports:write",
+    "sync:rw",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkcePair {
@@ -661,18 +681,33 @@ pub fn generate_doraemi_pkce_pair() -> PkcePair {
     }
 }
 
+fn default_doraemi_auth_mode() -> String {
+    "oauth_pkce".to_owned()
+}
+
+/// Binary/schema-compatible with `yumeko-source-doraemi::DoraemiSyncCredentials` so Sumi can
+/// decrypt, borrow, and safely rotate tokens in Yumeko's shared `VaultEnvelopeV1` without
+/// losing any Yumeko fields (`client_id`, `scope`, `auth_mode`, `device_id`, `updated_at`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DoraemiSyncCredentials {
     pub base_url: String,
     #[serde(default)]
-    pub device_id: String,
-    #[serde(default)]
     pub access_token: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default = "default_doraemi_auth_mode")]
+    pub auth_mode: String,
     #[serde(default)]
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_scopes: Vec<String>,
 }
 
@@ -681,12 +716,15 @@ impl std::fmt::Debug for DoraemiSyncCredentials {
         f.debug_struct("DoraemiSyncCredentials")
             .field("base_url", &self.base_url)
             .field("device_id", &self.device_id)
+            .field("auth_mode", &self.auth_mode)
+            .field("client_id", &self.client_id.as_ref().map(|_| "[REDACTED]"))
             .field("access_token", &"[REDACTED]")
             .field(
                 "refresh_token",
                 &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
             .finish()
     }
 }
@@ -699,44 +737,132 @@ pub struct DoraemiTransportStatusDto {
     pub base_url: Option<String>,
     pub migration_0006_required_note: String,
     pub ready_for_cloud_push: bool,
+    #[serde(default)]
+    pub borrowed_from_yumeko: bool,
+    #[serde(default)]
+    pub vault_encrypted: bool,
+    #[serde(default)]
+    pub has_refresh_token: bool,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDoraemiSession {
+    pub creds: DoraemiSyncCredentials,
+    pub source_path: PathBuf,
+    pub borrowed_from_yumeko: bool,
+    pub vault_encrypted: bool,
+}
+
+fn credentials_have_active_auth(creds: &DoraemiSyncCredentials) -> bool {
+    let has_url = !creds.base_url.trim().is_empty();
+    let has_at = !creds.access_token.trim().is_empty();
+    let has_rt = creds
+        .refresh_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    has_url && (has_at || has_rt) && creds.auth_mode.trim() != "logged_out"
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn normalize_doraemi_base_url(raw: &str) -> DesktopResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_suffix("/mcp")
+        .or_else(|| trimmed.strip_suffix("/sync/v1"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if !(stripped.starts_with("http://") || stripped.starts_with("https://")) {
+        return Err(DesktopError::Validation(
+            "URL Doraemi phải bắt đầu bằng http:// hoặc https://".to_owned(),
+        ));
+    }
+    Ok(stripped.to_owned())
+}
+
+/// Resolves Doraemi credentials checking:
+/// 1. Explicit env override `DORAEMI_SYNC_CREDENTIALS_PATH` (if set and no explicit paths given)
+/// 2. Sumi standalone vault (`<SUMI_CONFIG_DIR>/doraemi_sync.json`) if active
+/// 3. Shared Yumeko `VaultEnvelopeV1` (`<YUMEKO_CONFIG_DIR>/doraemi_sync.json`, 0-Login!)
+pub fn resolve_doraemi_session_with_paths(
+    sumi_path: &Path,
+    yumeko_path: &Path,
+) -> Option<ResolvedDoraemiSession> {
+    let candidates = [(sumi_path, false), (yumeko_path, true)];
+    for (path, is_yumeko) in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok((creds, vault_encrypted)) =
+            read_vault_json_readonly::<DoraemiSyncCredentials>(path, DORAEMI_VAULT_AAD)
+            && credentials_have_active_auth(&creds)
+        {
+            return Some(ResolvedDoraemiSession {
+                creds,
+                source_path: path.to_path_buf(),
+                borrowed_from_yumeko: is_yumeko,
+                vault_encrypted,
+            });
+        }
+    }
+    None
+}
+
+fn default_credential_paths() -> (PathBuf, PathBuf) {
+    if let Ok(custom) = std::env::var("DORAEMI_SYNC_CREDENTIALS_PATH")
+        && !custom.trim().is_empty()
+    {
+        let p = PathBuf::from(custom.trim());
+        return (p.clone(), p);
+    }
+    (
+        sumi_config_dir().join("doraemi_sync.json"),
+        yumeko_config_dir().join("doraemi_sync.json"),
+    )
 }
 
 /// Inspects local Doraemi OAuth 2.1 credentials (0 network calls, zero secret disclosure),
-/// checking `~/.config/sumi/doraemi_sync.json` first and falling back read-only to
-/// `~/.config/yumeko/doraemi_sync.json` so Sumi immediately recognizes Yumeko's Doraemi setup.
+/// decrypting `VaultEnvelopeV1` (`yumeko_vault_v: 1`, `AES-256-GCM`, `ciphertext_b64`, macOS `0600`
+/// + Windows `DPAPI`) as well as legacy plaintext JSON.
 #[must_use]
-pub fn inspect_doraemi_transport_status() -> DoraemiTransportStatusDto {
-    let sumi_path = sumi_config_dir().join("doraemi_sync.json");
-    let yumeko_path = yumeko_config_dir().join("doraemi_sync.json");
-    let candidate = if sumi_path.is_file() {
-        Some(sumi_path)
-    } else if yumeko_path.is_file() {
-        Some(yumeko_path)
-    } else {
-        None
-    };
-
-    let note = "DoraemiSyncTransport (OAuth 2.1 + PKCE) đã cài sẵn trong Sumi. Khi áp dụng docs/architecture/DORAEMI_MIGRATION_0006_PROPOSAL.sql trên server Doraemi, Sumi có thể đẩy trực tiếp entity_kind='sumi_workspace_bundle' & 'sumi_kt01_verdict' lên /sync/v1.".to_owned();
-
-    if let Some(p) = candidate
-        && let Ok(raw) = fs::read_to_string(&p)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-    {
-        let base_url = val
-            .get("base_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let has_token = val
-            .get("access_token")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-            || val.get("ciphertext").is_some(); // Yumeko encrypted vault format
+pub fn inspect_doraemi_transport_status_with_paths(
+    sumi_path: &Path,
+    yumeko_path: &Path,
+) -> DoraemiTransportStatusDto {
+    if let Some(session) = resolve_doraemi_session_with_paths(sumi_path, yumeko_path) {
+        let has_rt = session
+            .creds
+            .refresh_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let note = if session.borrowed_from_yumeko {
+            "Đã tự động mượn phiên Google SSO từ Kho Phiên Chung Yumeko (VaultEnvelopeV1 AES-256-GCM · 0-Login). Sẵn sàng đẩy/kéo sumi_workspace_bundle & sumi_kt01_verdict qua Doraemi /sync/v1.".to_owned()
+        } else {
+            "Đã đăng nhập Doraemi OAuth 2.1 độc lập (vn.qmv.sumi.desktop). Sẵn sàng đồng bộ đám mây qua Doraemi /sync/v1 (Migration 0006).".to_owned()
+        };
         return DoraemiTransportStatusDto {
-            configured: base_url.is_some() || has_token,
-            source_file: Some(p.display().to_string()),
-            base_url,
+            configured: true,
+            source_file: Some(session.source_path.display().to_string()),
+            base_url: Some(session.creds.base_url),
             migration_0006_required_note: note,
-            ready_for_cloud_push: false,
+            ready_for_cloud_push: true,
+            borrowed_from_yumeko: session.borrowed_from_yumeko,
+            vault_encrypted: session.vault_encrypted,
+            has_refresh_token: has_rt,
+            auth_mode: Some(session.creds.auth_mode),
+            expires_at: session.creds.expires_at,
         };
     }
 
@@ -744,12 +870,199 @@ pub fn inspect_doraemi_transport_status() -> DoraemiTransportStatusDto {
         configured: false,
         source_file: None,
         base_url: None,
-        migration_0006_required_note: note,
+        migration_0006_required_note: "Chưa tìm thấy phiên Google SSO trong Kho Phiên Chung Yumeko hoặc Sumi. Hãy đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc bấm Đăng nhập Google SSO bên dưới.".to_owned(),
         ready_for_cloud_push: false,
+        borrowed_from_yumeko: false,
+        vault_encrypted: false,
+        has_refresh_token: false,
+        auth_mode: None,
+        expires_at: None,
     }
 }
 
-/// Pre-wired async HTTP client for Doraemi `/sync/v1/{status,push,pull}` (`rustls-tls`, zero redirects).
+#[must_use]
+pub fn inspect_doraemi_transport_status() -> DoraemiTransportStatusDto {
+    let (sumi_path, yumeko_path) = default_credential_paths();
+    inspect_doraemi_transport_status_with_paths(&sumi_path, &yumeko_path)
+}
+
+fn doraemi_refresh_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn token_needs_refresh(creds: &DoraemiSyncCredentials) -> bool {
+    let has_rt = creds
+        .refresh_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_rt {
+        return false;
+    }
+    if creds.access_token.trim().is_empty() {
+        return true;
+    }
+    if let Some(ref exp_raw) = creds.expires_at {
+        match parse_rfc3339_utc(exp_raw) {
+            Some(exp) => (exp - TimeDelta::seconds(60)) <= Utc::now(),
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
+async fn perform_oauth_refresh_locked(
+    session: &ResolvedDoraemiSession,
+) -> DesktopResult<ResolvedDoraemiSession> {
+    let rt = session
+        .creds
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DesktopError::Validation(
+                "Phiên OAuth Doraemi đã hết hạn và thiếu refresh_token. Vui lòng đăng nhập lại."
+                    .to_owned(),
+            )
+        })?;
+    let cid = session
+        .creds
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DesktopError::Validation(
+                "Thiếu client_id để tự làm mới phiên Doraemi. Vui lòng đăng nhập lại.".to_owned(),
+            )
+        })?;
+
+    let base_url = normalize_doraemi_base_url(&session.creds.base_url)?;
+    let token_url = format!("{base_url}/oauth/token");
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", cid)
+        .append_pair("refresh_token", rt)
+        .finish();
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+    let resp = http
+        .post(&token_url)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        )
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| DesktopError::Internal(format!("doraemi_oauth_refresh_network_error: {e}")))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    if !status.is_success() {
+        return Err(DesktopError::Internal(format!(
+            "Tự làm mới phiên Doraemi thất bại (HTTP {}). Vui lòng đăng nhập lại trên Yumeko hoặc Sumi.",
+            status.as_u16()
+        )));
+    }
+    let tok_json: Value = serde_json::from_str(&body)?;
+    let new_at = tok_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            DesktopError::Internal("refresh_response_missing_access_token".to_owned())
+        })?;
+    let new_rt = tok_json
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| session.creds.refresh_token.clone());
+    let expires_in = tok_json
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(900)
+        .max(30);
+    let expires_at = Some((Utc::now() + TimeDelta::seconds(expires_in)).to_rfc3339());
+    let new_scope = tok_json
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| session.creds.scope.clone());
+
+    let updated = DoraemiSyncCredentials {
+        base_url,
+        access_token: new_at,
+        refresh_token: new_rt,
+        client_id: session.creds.client_id.clone(),
+        expires_at,
+        scope: new_scope,
+        auth_mode: "oauth_pkce".to_owned(),
+        device_id: if session.creds.device_id.trim().is_empty() {
+            default_device_id()
+        } else {
+            session.creds.device_id.clone()
+        },
+        updated_at: Some(Utc::now().to_rfc3339()),
+        granted_scopes: session.creds.granted_scopes.clone(),
+    };
+
+    // Atomically re-seal as VaultEnvelopeV1 (`0600`) so both Yumeko and Sumi share the rotated token
+    write_vault_json(&session.source_path, DORAEMI_VAULT_AAD, &updated)?;
+    Ok(ResolvedDoraemiSession {
+        creds: updated,
+        source_path: session.source_path.clone(),
+        borrowed_from_yumeko: session.borrowed_from_yumeko,
+        vault_encrypted: true,
+    })
+}
+
+/// Resolves active Doraemi credentials (preferring Sumi standalone, falling back 0-login to
+/// Yumeko's shared `VaultEnvelopeV1`) and auto-refreshes if `expires_at` is within `< 60s`.
+pub async fn ensure_fresh_doraemi_session(
+    explicit_paths: Option<(&Path, &Path)>,
+    force_refresh: bool,
+) -> DesktopResult<ResolvedDoraemiSession> {
+    let (def_sumi, def_yumeko) = default_credential_paths();
+    let (sumi_p, yumeko_p) = explicit_paths.unwrap_or((&def_sumi, &def_yumeko));
+
+    let initial = resolve_doraemi_session_with_paths(sumi_p, yumeko_p).ok_or_else(|| {
+        DesktopError::Validation(
+            "Chưa có phiên đăng nhập Doraemi. Hãy đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc bấm Đăng nhập Google SSO ngay trong Sumi.".to_owned(),
+        )
+    })?;
+
+    if !force_refresh && !token_needs_refresh(&initial.creds) {
+        return Ok(initial);
+    }
+
+    let _guard = doraemi_refresh_mutex().lock().await;
+    // Re-read inside lock in case Yumeko or another concurrent request already rotated the token
+    let latest = resolve_doraemi_session_with_paths(sumi_p, yumeko_p).unwrap_or(initial);
+    if !force_refresh && !token_needs_refresh(&latest.creds) {
+        return Ok(latest);
+    }
+    perform_oauth_refresh_locked(&latest).await
+}
+
+/// Active async HTTP client for Doraemi `/sync/v1/{status,push,pull}` (`rustls-tls`, zero redirects).
 #[derive(Clone)]
 pub struct DoraemiSyncTransport {
     base_url: String,
@@ -759,12 +1072,7 @@ pub struct DoraemiSyncTransport {
 
 impl DoraemiSyncTransport {
     pub fn new(base_url: &str, bearer_token: &str, timeout: Duration) -> DesktopResult<Self> {
-        let normalized = base_url.trim().trim_end_matches('/').to_owned();
-        if !(normalized.starts_with("http://") || normalized.starts_with("https://")) {
-            return Err(DesktopError::Validation(
-                "URL Doraemi phải bắt đầu bằng http:// hoặc https://".to_owned(),
-            ));
-        }
+        let normalized = normalize_doraemi_base_url(base_url)?;
         let token = bearer_token.trim().to_owned();
         if token.is_empty() {
             return Err(DesktopError::Validation(
@@ -787,8 +1095,10 @@ impl DoraemiSyncTransport {
         let mut h = HeaderMap::new();
         h.insert(ACCEPT, HeaderValue::from_static("application/json"));
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let val = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))
-            .map_err(|_| DesktopError::Validation("Bearer token chứa ký tự không hợp lệ".to_owned()))?;
+        let val =
+            HeaderValue::from_str(&format!("Bearer {}", self.bearer_token)).map_err(|_| {
+                DesktopError::Validation("Bearer token chứa ký tự không hợp lệ".to_owned())
+            })?;
         h.insert(AUTHORIZATION, val);
         Ok(h)
     }
@@ -818,80 +1128,723 @@ impl DoraemiSyncTransport {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Pushes a verified `SumiWorkspaceBundleV1` as `entity_kind = "sumi_workspace_bundle"`
-    /// (requires `DORAEMI_MIGRATION_0006_PROPOSAL.sql` to be applied on Doraemi).
+    async fn push_items_raw(
+        &self,
+        device_id: &str,
+        items: Vec<Value>,
+    ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
+        let url = format!("{}/sync/v1/push", self.base_url);
+        let body = serde_json::json!({
+            "device_id": device_id,
+            "items": items,
+        });
+        let headers = self.auth_headers().map_err(|e| (None, e))?;
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                (
+                    None,
+                    DesktopError::Internal(format!("doraemi_sync_push_error: {e}")),
+                )
+            })?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| (Some(status), DesktopError::Internal(e.to_string())))?;
+        if !status.is_success() {
+            return Err((
+                Some(status),
+                DesktopError::Internal(format!(
+                    "Doraemi /sync/v1/push HTTP {}: {}",
+                    status.as_u16(),
+                    text.chars().take(240).collect::<String>()
+                )),
+            ));
+        }
+        serde_json::from_str(&text).map_err(|e| (Some(status), DesktopError::from(e)))
+    }
+
+    /// Pushes a verified `SumiWorkspaceBundleV1` as `entity_kind = "sumi_workspace_bundle"`.
     pub async fn push_workspace_bundle(
         &self,
         device_id: &str,
         bundle: &SumiWorkspaceBundleV1,
     ) -> DesktopResult<Value> {
         bundle.verify_integrity()?;
-        let url = format!("{}/sync/v1/push", self.base_url);
         let payload_json = serde_json::to_value(bundle)?;
         let payload_sha256 = canonical_sha256_value(&payload_json)?;
-        let body = serde_json::json!({
-            "device_id": device_id,
-            "items": [{
-                "entity_kind": DORAEMI_SUMI_WORKSPACE_ENTITY_KIND,
-                "entity_key": "workspace:default",
-                "as_of": Utc::now().format("%Y-%m-%d").to_string(),
-                "payload_json": payload_json,
-                "payload_sha256": payload_sha256,
-            }]
+        let item = serde_json::json!({
+            "entity_kind": DORAEMI_SUMI_WORKSPACE_ENTITY_KIND,
+            "entity_key": "workspace:default",
+            "as_of": Utc::now().format("%Y-%m-%d").to_string(),
+            "payload_json": payload_json,
+            "payload_sha256": payload_sha256,
         });
-        let resp = self
-            .http
-            .post(&url)
-            .headers(self.auth_headers()?)
-            .json(&body)
-            .send()
+        self.push_items_raw(device_id, vec![item])
             .await
-            .map_err(|e| DesktopError::Internal(format!("doraemi_sync_push_error: {e}")))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        if !status.is_success() {
-            return Err(DesktopError::Internal(format!(
-                "Doraemi /sync/v1/push HTTP {} (kiểm tra Migration 0006): {}",
-                status.as_u16(),
-                text.chars().take(240).collect::<String>()
-            )));
-        }
-        Ok(serde_json::from_str(&text)?)
+            .map_err(|(_, e)| e)
     }
 
-    /// Pulls `entity_kind = "sumi_workspace_bundle"` items from Doraemi `/sync/v1/pull`.
-    pub async fn pull_workspace_bundles(&self, since_seq: i64) -> DesktopResult<Value> {
+    /// Pushes a `KT01GateVerdictV1` JSON document as `entity_kind = "sumi_kt01_verdict"`.
+    pub async fn push_kt01_verdict(
+        &self,
+        device_id: &str,
+        entity_key: &str,
+        as_of: &str,
+        verdict_json: &Value,
+    ) -> DesktopResult<Value> {
+        let payload_sha256 = canonical_sha256_value(verdict_json)?;
+        let item = serde_json::json!({
+            "entity_kind": DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND,
+            "entity_key": entity_key,
+            "as_of": as_of,
+            "payload_json": verdict_json,
+            "payload_sha256": payload_sha256,
+        });
+        self.push_items_raw(device_id, vec![item])
+            .await
+            .map_err(|(_, e)| e)
+    }
+
+    async fn pull_workspace_bundles_raw(
+        &self,
+        since_seq: i64,
+    ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
         let mut parsed = url::Url::parse(&format!("{}/sync/v1/pull", self.base_url))
-            .map_err(|e| DesktopError::Validation(e.to_string()))?;
+            .map_err(|e| (None, DesktopError::Validation(e.to_string())))?;
         parsed
             .query_pairs_mut()
             .append_pair("since_seq", &since_seq.max(0).to_string())
             .append_pair("limit", "20")
             .append_pair("entity_kind", DORAEMI_SUMI_WORKSPACE_ENTITY_KIND);
+        let headers = self.auth_headers().map_err(|e| (None, e))?;
         let resp = self
             .http
             .get(parsed)
-            .headers(self.auth_headers()?)
+            .headers(headers)
             .send()
             .await
-            .map_err(|e| DesktopError::Internal(format!("doraemi_sync_pull_error: {e}")))?;
+            .map_err(|e| {
+                (
+                    None,
+                    DesktopError::Internal(format!("doraemi_sync_pull_error: {e}")),
+                )
+            })?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            .map_err(|e| (Some(status), DesktopError::Internal(e.to_string())))?;
         if !status.is_success() {
-            return Err(DesktopError::Internal(format!(
-                "Doraemi /sync/v1/pull HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(240).collect::<String>()
-            )));
+            return Err((
+                Some(status),
+                DesktopError::Internal(format!(
+                    "Doraemi /sync/v1/pull HTTP {}: {}",
+                    status.as_u16(),
+                    text.chars().take(240).collect::<String>()
+                )),
+            ));
         }
-        Ok(serde_json::from_str(&text)?)
+        serde_json::from_str(&text).map_err(|e| (Some(status), DesktopError::from(e)))
     }
+
+    /// Pulls `entity_kind = "sumi_workspace_bundle"` items from Doraemi `/sync/v1/pull`.
+    pub async fn pull_workspace_bundles(&self, since_seq: i64) -> DesktopResult<Value> {
+        self.pull_workspace_bundles_raw(since_seq)
+            .await
+            .map_err(|(_, e)| e)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoraemiCloudPushResultDto {
+    pub ok: bool,
+    pub base_url: String,
+    pub borrowed_from_yumeko: bool,
+    pub head_revision_seq: i64,
+    pub inserted: usize,
+    pub updated: usize,
+    pub skipped_identical: usize,
+    pub verdicts_pushed: usize,
+    pub pushed_sha256: String,
+    pub synced_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoraemiCloudPullResultDto {
+    pub ok: bool,
+    pub base_url: String,
+    pub borrowed_from_yumeko: bool,
+    pub head_revision_seq: i64,
+    pub pulled_items: usize,
+    pub merged: bool,
+    pub merge_report: Option<WorkspaceMergeReport>,
+    pub synced_at_ms: i64,
+}
+
+fn collect_recent_kt01_verdict_sync_items(data_dir: &Path, limit: usize) -> Vec<Value> {
+    let root = data_dir.join("kt01_verdicts");
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(days) = fs::read_dir(&root) {
+        for day_ent in days.flatten() {
+            let dp = day_ent.path();
+            if !dp.is_dir() {
+                continue;
+            }
+            let day_str = day_ent.file_name().to_string_lossy().to_string();
+            if let Ok(ents) = fs::read_dir(&dp) {
+                for fe in ents.flatten() {
+                    let p = fe.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                        files.push((day_str.clone(), p));
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = Vec::new();
+    for (day, p) in files.into_iter().take(limit) {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if !val.is_object() {
+            continue;
+        }
+        let sym = val
+            .get("symbol")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_ascii_uppercase();
+        let as_of = val
+            .get("as_of")
+            .or_else(|| val.get("asOf"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 10)
+            .unwrap_or(&day)
+            .to_owned();
+        if let Ok(sha) = canonical_sha256_value(&val) {
+            out.push(serde_json::json!({
+                "entity_kind": DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND,
+                "entity_key": format!("{as_of}:{sym}"),
+                "as_of": as_of,
+                "payload_json": val,
+                "payload_sha256": sha,
+            }));
+        }
+    }
+    out
+}
+
+/// Pushes current `SumiWorkspaceBundleV1` (and up to 5 latest local `KT01` verdicts) to
+/// `Doraemi /sync/v1/push` using the 0-login shared Yumeko vault or standalone Sumi OAuth session.
+pub async fn doraemi_cloud_push_workspace_and_verdicts(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiCloudPushResultDto> {
+    let mut cfg = load_sync_config(config_dir);
+    let bundle = SumiWorkspaceBundleV1::build_from_store(workspace, &cfg.device_id)?;
+    bundle.verify_integrity()?;
+    let payload_json = serde_json::to_value(&bundle)?;
+    let bundle_envelope_sha = canonical_sha256_value(&payload_json)?;
+
+    let mut items = vec![serde_json::json!({
+        "entity_kind": DORAEMI_SUMI_WORKSPACE_ENTITY_KIND,
+        "entity_key": "workspace:default",
+        "as_of": Utc::now().format("%Y-%m-%d").to_string(),
+        "payload_json": payload_json,
+        "payload_sha256": bundle_envelope_sha,
+    })];
+    let verdict_items = collect_recent_kt01_verdict_sync_items(data_dir, 5);
+    let verdicts_pushed = verdict_items.len();
+    items.extend(verdict_items);
+
+    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
+    let transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(20),
+    )?;
+
+    let resp = match transport
+        .push_items_raw(&cfg.device_id, items.clone())
+        .await
+    {
+        Ok(v) => v,
+        Err((Some(StatusCode::UNAUTHORIZED), _))
+            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+        {
+            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            let retry_transport = DoraemiSyncTransport::new(
+                &session.creds.base_url,
+                &session.creds.access_token,
+                Duration::from_secs(20),
+            )?;
+            retry_transport
+                .push_items_raw(&cfg.device_id, items)
+                .await
+                .map_err(|(_, e)| e)?
+        }
+        Err((_, e)) => return Err(e),
+    };
+
+    let now_ms = Utc::now().timestamp_millis();
+    cfg.last_synced_at_ms = Some(now_ms);
+    cfg.last_synced_sha256 = Some(bundle.payload_sha256.clone());
+    save_sync_config(config_dir, &cfg)?;
+
+    Ok(DoraemiCloudPushResultDto {
+        ok: resp.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        base_url: session.creds.base_url,
+        borrowed_from_yumeko: session.borrowed_from_yumeko,
+        head_revision_seq: resp
+            .get("head_revision_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        inserted: resp.get("inserted").and_then(Value::as_u64).unwrap_or(0) as usize,
+        updated: resp.get("updated").and_then(Value::as_u64).unwrap_or(0) as usize,
+        skipped_identical: resp
+            .get("skipped_identical")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        verdicts_pushed,
+        pushed_sha256: bundle.payload_sha256,
+        synced_at_ms: now_ms,
+    })
+}
+
+/// Pulls the latest `sumi_workspace_bundle` from `Doraemi /sync/v1/pull`, verifies canonical
+/// SHA-256 + `SumiWorkspaceBundleV1::verify_integrity()`, creates a rotating `.pre_sync.bak`,
+/// and performs LWW + Tombstone merge into `workspace`.
+pub async fn doraemi_cloud_pull_workspace(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiCloudPullResultDto> {
+    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
+    let transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(20),
+    )?;
+
+    let resp = match transport.pull_workspace_bundles_raw(0).await {
+        Ok(v) => v,
+        Err((Some(StatusCode::UNAUTHORIZED), _))
+            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+        {
+            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            let retry_transport = DoraemiSyncTransport::new(
+                &session.creds.base_url,
+                &session.creds.access_token,
+                Duration::from_secs(20),
+            )?;
+            retry_transport
+                .pull_workspace_bundles_raw(0)
+                .await
+                .map_err(|(_, e)| e)?
+        }
+        Err((_, e)) => return Err(e),
+    };
+
+    let head_revision_seq = resp
+        .get("head_revision_seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let pulled_items = items.len();
+
+    let mut latest_bundle: Option<SumiWorkspaceBundleV1> = None;
+    let mut latest_seq = -1_i64;
+    for item in &items {
+        if item.get("entity_kind").and_then(Value::as_str)
+            != Some(DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+        {
+            continue;
+        }
+        let seq = item
+            .get("revision_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if seq < latest_seq {
+            continue;
+        }
+        let Some(payload_val) = item.get("payload_json") else {
+            continue;
+        };
+        if let Some(expected_sha) = item.get("payload_sha256").and_then(Value::as_str) {
+            let computed = canonical_sha256_value(payload_val)?;
+            if computed != expected_sha.trim().to_ascii_lowercase() {
+                return Err(DesktopError::Validation(format!(
+                    "Lỗi toàn vẹn SHA-256 khi kéo gói Sumi từ Doraemi (expected {expected_sha}, computed {computed})"
+                )));
+            }
+        }
+        let parsed: SumiWorkspaceBundleV1 = serde_json::from_value(payload_val.clone())?;
+        parsed.verify_integrity()?;
+        latest_seq = seq;
+        latest_bundle = Some(parsed);
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let mut merge_report = None;
+    let mut merged = false;
+    if let Some(bundle) = latest_bundle {
+        let rep = merge_bundle_into_store(workspace, &bundle, data_dir)?;
+        let mut cfg = load_sync_config(config_dir);
+        cfg.last_synced_at_ms = Some(now_ms);
+        cfg.last_synced_sha256 = Some(bundle.payload_sha256);
+        save_sync_config(config_dir, &cfg)?;
+        merge_report = Some(rep);
+        merged = true;
+    }
+
+    Ok(DoraemiCloudPullResultDto {
+        ok: true,
+        base_url: session.creds.base_url,
+        borrowed_from_yumeko: session.borrowed_from_yumeko,
+        head_revision_seq,
+        pulled_items,
+        merged,
+        merge_report,
+        synced_at_ms: now_ms,
+    })
+}
+
+async fn wait_for_oauth_loopback_callback(
+    listener: tokio::net::TcpListener,
+    expected_state: String,
+    timeout: Duration,
+) -> DesktopResult<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(DesktopError::Internal(
+                "Hết thời gian chờ xác thực Google SSO trên trình duyệt (180s).".to_owned(),
+            ));
+        }
+        let Ok(accepted) = tokio::time::timeout(remaining, listener.accept()).await else {
+            return Err(DesktopError::Internal(
+                "Hết thời gian chờ xác thực Google SSO trên trình duyệt (180s).".to_owned(),
+            ));
+        };
+        let (mut stream, _) = accepted.map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mut buf = vec![0u8; 8_192];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_text.lines().next().unwrap_or("");
+        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+        if target.starts_with("/favicon") {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+        let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok();
+        let mut code: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut err_msg: Option<String> = None;
+        if let Some(u) = parsed {
+            for (k, v) in u.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => err_msg = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(err) = err_msg {
+            let html = "<!doctype html><html><body style='font-family:system-ui;padding:32px'><h2>Đăng nhập bị từ chối</h2><p>Bạn có thể đóng tab này và quay lại Sumi.</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Err(DesktopError::Validation(format!("OAuth bị từ chối: {err}")));
+        }
+        if state.as_deref() == Some(expected_state.as_str())
+            && let Some(auth_code) = code.filter(|c| !c.trim().is_empty())
+        {
+            let html = "<!doctype html><html><body style='font-family:system-ui;padding:32px'><h2>Đăng nhập Sumi thành công!</h2><p>Bạn có thể đóng tab này và quay lại cửa sổ Sumi Supercharts.</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return Ok(auth_code);
+        }
+    }
+}
+
+/// Fallback Google SSO OAuth 2.1 + PKCE (`S256`) login (`software_id = "vn.qmv.sumi.desktop"`)
+/// for standalone machines where Yumeko.app is not installed.
+pub async fn login_doraemi_oauth_standalone_with_opener<F>(
+    raw_base_url: Option<&str>,
+    device_id: Option<&str>,
+    explicit_sumi_cred_path: Option<&Path>,
+    callback_timeout: Duration,
+    opener: F,
+) -> DesktopResult<DoraemiTransportStatusDto>
+where
+    F: FnOnce(&str) -> DesktopResult<()>,
+{
+    let base_url = normalize_doraemi_base_url(
+        raw_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DORAEMI_DEFAULT_BASE_URL),
+    )?;
+    let eff_device = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(default_device_id);
+    let cred_path = explicit_sumi_cred_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| sumi_config_dir().join("doraemi_sync.json"));
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+    let meta_url = format!("{base_url}/.well-known/oauth-authorization-server");
+    let meta: Value = http
+        .get(&meta_url)
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .send()
+        .await
+        .map_err(|e| DesktopError::Internal(format!("doraemi_oauth_discovery_error: {e}")))?
+        .json()
+        .await
+        .map_err(|e| DesktopError::Internal(format!("doraemi_oauth_discovery_json: {e}")))?;
+
+    let reg_endpoint = meta
+        .get("registration_endpoint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            DesktopError::Internal(
+                "Máy chủ Doraemi không công bố registration_endpoint.".to_owned(),
+            )
+        })?;
+    let auth_endpoint = meta
+        .get("authorization_endpoint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DesktopError::Internal("Thiếu authorization_endpoint.".to_owned()))?;
+    let token_endpoint = meta
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DesktopError::Internal("Thiếu token_endpoint.".to_owned()))?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| DesktopError::Internal(format!("bind_oauth_loopback_failed: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| DesktopError::Internal(e.to_string()))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+    let scope_str = DORAEMI_SUMI_OAUTH_SCOPES.join(" ");
+
+    let dcr_payload = serde_json::json!({
+        "client_name": format!("Sumi Supercharts ({eff_device})"),
+        "redirect_uris": [&redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "scope": &scope_str,
+        "software_id": "vn.qmv.sumi.desktop",
+        "software_version": env!("CARGO_PKG_VERSION"),
+    });
+    let dcr_resp = http
+        .post(reg_endpoint)
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .json(&dcr_payload)
+        .send()
+        .await
+        .map_err(|e| DesktopError::Internal(format!("doraemi_dcr_error: {e}")))?;
+    if !dcr_resp.status().is_success() {
+        return Err(DesktopError::Internal(format!(
+            "Đăng ký OAuth client Sumi thất bại (HTTP {})",
+            dcr_resp.status().as_u16()
+        )));
+    }
+    let dcr_json: Value = dcr_resp
+        .json()
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let client_id = dcr_json
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| DesktopError::Internal("dcr_missing_client_id".to_owned()))?;
+
+    let pkce = generate_doraemi_pkce_pair();
+    let mut auth_url =
+        url::Url::parse(auth_endpoint).map_err(|e| DesktopError::Validation(e.to_string()))?;
+    {
+        let mut qp = auth_url.query_pairs_mut();
+        qp.append_pair("response_type", "code");
+        qp.append_pair("client_id", &client_id);
+        qp.append_pair("redirect_uri", &redirect_uri);
+        qp.append_pair("code_challenge", &pkce.code_challenge);
+        qp.append_pair("code_challenge_method", "S256");
+        qp.append_pair("state", &pkce.state);
+        qp.append_pair("scope", &scope_str);
+    }
+
+    let cb_handle = tokio::spawn(wait_for_oauth_loopback_callback(
+        listener,
+        pkce.state.clone(),
+        callback_timeout,
+    ));
+    if let Err(err) = opener(auth_url.as_str()) {
+        cb_handle.abort();
+        return Err(err);
+    }
+    let auth_code = cb_handle
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("code", &auth_code)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("code_verifier", &pkce.code_verifier)
+        .finish();
+    let tok_resp = http
+        .post(token_endpoint)
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        )
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| DesktopError::Internal(format!("doraemi_token_exchange_error: {e}")))?;
+    if !tok_resp.status().is_success() {
+        return Err(DesktopError::Internal(format!(
+            "Đổi mã OAuth thất bại (HTTP {})",
+            tok_resp.status().as_u16()
+        )));
+    }
+    let tok_json: Value = tok_resp
+        .json()
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let access_token = tok_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| DesktopError::Internal("missing_access_token".to_owned()))?;
+    let refresh_token = tok_json
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let expires_in = tok_json
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(900)
+        .max(30);
+    let expires_at = Some((Utc::now() + TimeDelta::seconds(expires_in)).to_rfc3339());
+    let granted_scope = tok_json
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(Some(scope_str));
+
+    let saved = DoraemiSyncCredentials {
+        base_url,
+        access_token,
+        refresh_token,
+        client_id: Some(client_id),
+        expires_at,
+        scope: granted_scope,
+        auth_mode: "oauth_pkce".to_owned(),
+        device_id: eff_device,
+        updated_at: Some(Utc::now().to_rfc3339()),
+        granted_scopes: Vec::new(),
+    };
+    write_vault_json(&cred_path, DORAEMI_VAULT_AAD, &saved)?;
+    let (_, yumeko_path) = default_credential_paths();
+    Ok(inspect_doraemi_transport_status_with_paths(
+        &cred_path,
+        &yumeko_path,
+    ))
+}
+
+pub async fn login_doraemi_oauth_standalone(
+    raw_base_url: Option<&str>,
+    device_id: Option<&str>,
+) -> DesktopResult<DoraemiTransportStatusDto> {
+    login_doraemi_oauth_standalone_with_opener(
+        raw_base_url,
+        device_id,
+        None,
+        Duration::from_secs(180),
+        |url| open_url_in_system_browser(url).map_err(|e| DesktopError::Internal(e.to_string())),
+    )
+    .await
+}
+
+/// Clears only Sumi's standalone Doraemi credential file (never touches Yumeko's shared vault).
+pub fn logout_sumi_standalone_doraemi(
+    explicit_sumi_cred_path: Option<&Path>,
+) -> DesktopResult<DoraemiTransportStatusDto> {
+    let sumi_path = explicit_sumi_cred_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| sumi_config_dir().join("doraemi_sync.json"));
+    if sumi_path.is_file() {
+        let _ = fs::remove_file(&sumi_path);
+    }
+    let (_, yumeko_path) = default_credential_paths();
+    Ok(inspect_doraemi_transport_status_with_paths(
+        &sumi_path,
+        &yumeko_path,
+    ))
 }
 
 /// Returns current status summary for the UI Sync & Data modal.
@@ -971,8 +1924,12 @@ mod tests {
         let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
 
         // Mac creates custom watchlist, drawing, layout, alert, journal note, and replay session
-        mac_ws.create_watchlist("wl_custom", "Săn Cổ Phiếu QMV").unwrap();
-        mac_ws.add_watchlist_symbol("wl_custom", "HOSE:FPT").unwrap();
+        mac_ws
+            .create_watchlist("wl_custom", "Săn Cổ Phiếu QMV")
+            .unwrap();
+        mac_ws
+            .add_watchlist_symbol("wl_custom", "HOSE:FPT")
+            .unwrap();
         mac_ws
             .upsert_drawing(SavedDrawingRecord {
                 id: "draw_avwap_1".to_owned(),
@@ -997,23 +1954,35 @@ mod tests {
             .unwrap();
 
         // Mac pushes to Cloud Sync Folder
-        let mac_sync = sync_bidirectional_folder(&mac_ws, &mac_data, &mac_cfg, &cloud_folder).unwrap();
+        let mac_sync =
+            sync_bidirectional_folder(&mac_ws, &mac_data, &mac_cfg, &cloud_folder).unwrap();
         assert!(!mac_sync.pulled_and_merged);
         assert_eq!(mac_sync.pushed_sha256.len(), 64);
 
         // Clean-Slate Windows PC pulls & merges from Cloud Sync Folder
-        let win_sync = sync_bidirectional_folder(&win_ws, &win_data, &win_cfg, &cloud_folder).unwrap();
+        let win_sync =
+            sync_bidirectional_folder(&win_ws, &win_data, &win_cfg, &cloud_folder).unwrap();
         assert!(win_sync.pulled_and_merged);
-        assert!(win_ws.list_watchlists().unwrap().iter().any(|w| w.id == "wl_custom"));
+        assert!(
+            win_ws
+                .list_watchlists()
+                .unwrap()
+                .iter()
+                .any(|w| w.id == "wl_custom")
+        );
         assert_eq!(win_ws.list_drawings("HOSE:FPT").unwrap().len(), 1);
         assert_eq!(win_ws.list_layouts().unwrap().len(), 1);
-        assert_eq!(win_ws.list_journal_annotations("HOSE:FPT").unwrap().len(), 1);
+        assert_eq!(
+            win_ws.list_journal_annotations("HOSE:FPT").unwrap().len(),
+            1
+        );
 
         // Windows deletes `draw_avwap_1` -> tombstone propagates back to Mac without resurrection!
         win_ws.delete_drawing("HOSE:FPT", "draw_avwap_1").unwrap();
         sync_bidirectional_folder(&win_ws, &win_data, &win_cfg, &cloud_folder).unwrap();
 
-        let mac_sync_2 = sync_bidirectional_folder(&mac_ws, &mac_data, &mac_cfg, &cloud_folder).unwrap();
+        let mac_sync_2 =
+            sync_bidirectional_folder(&mac_ws, &mac_data, &mac_cfg, &cloud_folder).unwrap();
         assert!(mac_sync_2.pulled_and_merged);
         assert!(
             mac_ws.list_drawings("HOSE:FPT").unwrap().is_empty(),
@@ -1067,8 +2036,12 @@ mod tests {
         let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
 
         // T1: Initial shared watchlist synced to both Machine A (Mac) and Machine B (Windows)
-        mac_ws.create_watchlist("wl_focus", "Rổ Trọng Điểm").unwrap();
-        mac_ws.add_watchlist_symbol("wl_focus", "###SECTION:Ngân Hàng").unwrap();
+        mac_ws
+            .create_watchlist("wl_focus", "Rổ Trọng Điểm")
+            .unwrap();
+        mac_ws
+            .add_watchlist_symbol("wl_focus", "###SECTION:Ngân Hàng")
+            .unwrap();
         mac_ws.add_watchlist_symbol("wl_focus", "HOSE:VCB").unwrap();
         sync_bidirectional_folder(&mac_ws, &mac_data, &mac_cfg, &cloud_folder).unwrap();
         sync_bidirectional_folder(&win_ws, &win_data, &win_cfg, &cloud_folder).unwrap();
@@ -1159,7 +2132,12 @@ mod tests {
             .into_iter()
             .find(|w| w.id == "wl_focus")
             .unwrap();
-        assert!(!after_rm.tickers.iter().any(|t| t.starts_with("###SECTION:")));
+        assert!(
+            !after_rm
+                .tickers
+                .iter()
+                .any(|t| t.starts_with("###SECTION:"))
+        );
 
         // Verify sensitive KV keys are stripped from sync bundles
         mac_ws
@@ -1220,7 +2198,7 @@ mod tests {
                 .iter()
                 .find(|f| f.ticker == "HOSE:FPT")
                 .map(|f| f.color.as_str()),
-                Some("red")
+            Some("red")
         );
         assert_eq!(win_ws.list_drawings("HOSE:FPT").unwrap().len(), 1);
 
@@ -1285,5 +2263,232 @@ mod tests {
         let mac_drws = mac_ws.list_drawings("HOSE:FPT").unwrap();
         assert_eq!(mac_drws.len(), 1);
         assert_eq!(mac_drws[0].points[0]["value"], json!(135.5));
+    }
+
+    #[tokio::test]
+    async fn v31_shared_yumeko_vault_zero_login_auto_refresh_and_cloud_push_pull_roundtrip() {
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sumi_cred = tmp.path().join("sumi_cfg/doraemi_sync.json");
+        let yumeko_cred = tmp.path().join("yumeko_cfg/doraemi_sync.json");
+        let mac_data = tmp.path().join("mac_data");
+        let mac_cfg = tmp.path().join("mac_cfg");
+        let win_data = tmp.path().join("win_data");
+        let win_cfg = tmp.path().join("win_cfg");
+        fs::create_dir_all(&mac_data).unwrap();
+        fs::create_dir_all(&mac_cfg).unwrap();
+        fs::create_dir_all(&win_data).unwrap();
+        fs::create_dir_all(&win_cfg).unwrap();
+
+        // Spawn local mock Doraemi server supporting POST /oauth/token, POST /sync/v1/push, GET /sync/v1/pull
+        let stored_items: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored_clone = Arc::clone(&stored_items);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = Arc::clone(&stored_clone);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end
+                            && buf.len() >= he + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(he) = header_end else {
+                        return;
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..he]);
+                    let first = hdr.lines().next().unwrap_or("");
+                    let body_bytes = &buf[he..buf.len().min(he + content_len)];
+                    let auth_ok = hdr.lines().any(|l| {
+                        l.to_ascii_lowercase()
+                            .contains("bearer drm_at_fresh_rotated")
+                    });
+
+                    let (status_line, resp_body) = if first.starts_with("POST /oauth/token") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "access_token": "drm_at_fresh_rotated",
+                                "refresh_token": "drm_rt_rotated_v2",
+                                "expires_in": 3600,
+                                "scope": "reports:read reports:write sync:rw"
+                            })
+                            .to_string(),
+                        )
+                    } else if !auth_ok {
+                        (
+                            "HTTP/1.1 401 Unauthorized",
+                            json!({"ok": false, "error_code": "UNAUTHORIZED"}).to_string(),
+                        )
+                    } else if first.starts_with("POST /sync/v1/push") {
+                        let req: Value = serde_json::from_slice(body_bytes).unwrap();
+                        let items = req["items"].as_array().cloned().unwrap_or_default();
+                        let mut guard = store.lock().unwrap();
+                        let count = items.len();
+                        for mut it in items {
+                            let next_seq = (guard.len() as i64) + 1;
+                            it["revision_seq"] = json!(next_seq);
+                            guard.push(it);
+                        }
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "ok": true,
+                                "inserted": count,
+                                "updated": 0,
+                                "skipped_identical": 0,
+                                "head_revision_seq": guard.len() as i64
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /sync/v1/pull") {
+                        let guard = store.lock().unwrap();
+                        let bundles: Vec<Value> = guard
+                            .iter()
+                            .filter(|it| it["entity_kind"] == DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+                            .cloned()
+                            .collect();
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "ok": true,
+                                "items": bundles,
+                                "head_revision_seq": guard.len() as i64
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Yumeko writes an encrypted VaultEnvelopeV1 with an EXPIRED access_token + valid refresh_token
+        let expired_creds = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "drm_at_expired_old".to_owned(),
+            refresh_token: Some("drm_rt_initial".to_owned()),
+            client_id: Some("cli_yumeko_shared".to_owned()),
+            expires_at: Some((Utc::now() - TimeDelta::minutes(5)).to_rfc3339()),
+            scope: Some("reports:read reports:write sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "yumeko-mac".to_owned(),
+            updated_at: None,
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &expired_creds).unwrap();
+
+        // 2. Sumi inspects shared vault (0-Login!) -> immediately configured & ready_for_cloud_push
+        let status = inspect_doraemi_transport_status_with_paths(&sumi_cred, &yumeko_cred);
+        assert!(status.configured);
+        assert!(status.ready_for_cloud_push);
+        assert!(status.borrowed_from_yumeko);
+        assert!(status.vault_encrypted);
+        assert!(status.has_refresh_token);
+        assert_eq!(status.base_url.as_deref(), Some(base_url.as_str()));
+
+        // 3. Machine A (Mac Sumi) creates watchlist + local KT01 verdict and pushes via Doraemi cloud sync
+        let mac_ws = WorkspaceStore::open(mac_data.join("sumi_workspace.db")).unwrap();
+        mac_ws
+            .create_watchlist("wl_cloud", "Doraemi Cloud WL")
+            .unwrap();
+        mac_ws.add_watchlist_symbol("wl_cloud", "HOSE:FPT").unwrap();
+        let verdict_dir = mac_data.join("kt01_verdicts/2026-11-28");
+        fs::create_dir_all(&verdict_dir).unwrap();
+        fs::write(
+            verdict_dir.join("FPT_deadbeef.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": "kt01_gate_verdict_v1",
+                "symbol": "FPT",
+                "as_of": "2026-11-28",
+                "verdict": "PASS"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let push_res = doraemi_cloud_push_workspace_and_verdicts(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(push_res.ok);
+        assert!(push_res.borrowed_from_yumeko);
+        assert_eq!(push_res.verdicts_pushed, 1);
+        assert_eq!(push_res.inserted, 2);
+
+        // Verify shared vault was atomically re-sealed with the rotated refresh_token
+        let (reloaded, still_enc): (DoraemiSyncCredentials, bool) =
+            read_vault_json_readonly(&yumeko_cred, DORAEMI_VAULT_AAD).unwrap();
+        assert!(still_enc);
+        assert_eq!(reloaded.access_token, "drm_at_fresh_rotated");
+        assert_eq!(reloaded.refresh_token.as_deref(), Some("drm_rt_rotated_v2"));
+        assert_eq!(reloaded.client_id.as_deref(), Some("cli_yumeko_shared"));
+
+        // 4. Clean-slate Machine B (Windows Sumi) pulls from Doraemi and merges watchlist cleanly
+        let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
+        let pull_res = doraemi_cloud_pull_workspace(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(pull_res.ok);
+        assert!(pull_res.merged);
+        assert_eq!(pull_res.pulled_items, 1);
+        assert!(
+            win_ws
+                .list_watchlists()
+                .unwrap()
+                .iter()
+                .any(|w| w.id == "wl_cloud" && w.tickers.contains(&"HOSE:FPT".to_owned()))
+        );
+
+        srv.abort();
     }
 }

@@ -436,7 +436,9 @@ pub async fn update_alert(
         }
         if let Some(tp) = target_price {
             if !tp.is_finite() {
-                return Err(DesktopError::Validation("Ngưỡng giá không hợp lệ".to_owned()));
+                return Err(DesktopError::Validation(
+                    "Ngưỡng giá không hợp lệ".to_owned(),
+                ));
             }
             alert.target_price = tp;
         }
@@ -562,7 +564,10 @@ pub async fn save_alert_delivery_config(
     Ok(out)
 }
 
-async fn dispatch_external_alert_channels(cfg: &AlertDeliveryConfig, alert: &PriceAlertRecord) -> Vec<&'static str> {
+async fn dispatch_external_alert_channels(
+    cfg: &AlertDeliveryConfig,
+    alert: &PriceAlertRecord,
+) -> Vec<&'static str> {
     let mut channels = vec!["in_app"];
     if cfg.os_notification_enabled {
         channels.push("os");
@@ -753,13 +758,28 @@ pub(crate) fn evaluate_indicator_alert_on_bars(
             match alert.condition.as_str() {
                 "cross_above" => prev < threshold && curr >= threshold,
                 "cross_below" => prev > threshold && curr <= threshold,
-                _ => (prev < threshold && curr >= threshold) || (prev > threshold && curr <= threshold),
+                _ => {
+                    (prev < threshold && curr >= threshold)
+                        || (prev > threshold && curr <= threshold)
+                }
             }
         }
         "MACD" => {
-            let fast = params.get("fast").and_then(Value::as_u64).unwrap_or(12).clamp(2, 60) as usize;
-            let slow = params.get("slow").and_then(Value::as_u64).unwrap_or(26).clamp(3, 120) as usize;
-            let sig = params.get("signal").and_then(Value::as_u64).unwrap_or(9).clamp(1, 50) as usize;
+            let fast = params
+                .get("fast")
+                .and_then(Value::as_u64)
+                .unwrap_or(12)
+                .clamp(2, 60) as usize;
+            let slow = params
+                .get("slow")
+                .and_then(Value::as_u64)
+                .unwrap_or(26)
+                .clamp(3, 120) as usize;
+            let sig = params
+                .get("signal")
+                .and_then(Value::as_u64)
+                .unwrap_or(9)
+                .clamp(1, 50) as usize;
             let out = compute_macd_slices(&closes, fast, slow, sig);
             let (Some(prev_h), Some(curr_h)) = (out.histogram[n - 2], out.histogram[n - 1]) else {
                 return false;
@@ -812,8 +832,10 @@ pub(crate) fn evaluate_indicator_alert_on_bars(
             let prev_pt = matrix.point_at_with_profile(entry_idx, n - 2, profile);
             match entry.output_type {
                 SignalOutputType::Bool => {
-                    let prev_on = prev_pt.is_some_and(|p| p.quality.is_valid() && p.bool_value == Some(true));
-                    let curr_on = curr_pt.is_some_and(|p| p.quality.is_valid() && p.bool_value == Some(true));
+                    let prev_on =
+                        prev_pt.is_some_and(|p| p.quality.is_valid() && p.bool_value == Some(true));
+                    let curr_on =
+                        curr_pt.is_some_and(|p| p.quality.is_valid() && p.bool_value == Some(true));
                     !prev_on && curr_on
                 }
                 SignalOutputType::Float => {
@@ -822,20 +844,31 @@ pub(crate) fn evaluate_indicator_alert_on_bars(
                         .and_then(Value::as_f64)
                         .unwrap_or(alert.target_price);
                     let (Some(pv), Some(cv)) = (
-                        prev_pt.filter(|p| p.quality.is_valid()).and_then(|p| p.float_value),
-                        curr_pt.filter(|p| p.quality.is_valid()).and_then(|p| p.float_value),
+                        prev_pt
+                            .filter(|p| p.quality.is_valid())
+                            .and_then(|p| p.float_value),
+                        curr_pt
+                            .filter(|p| p.quality.is_valid())
+                            .and_then(|p| p.float_value),
                     ) else {
                         return false;
                     };
                     match alert.condition.as_str() {
                         "cross_above" => pv < threshold && cv >= threshold,
                         "cross_below" => pv > threshold && cv <= threshold,
-                        _ => (pv < threshold && cv >= threshold) || (pv > threshold && cv <= threshold),
+                        _ => {
+                            (pv < threshold && cv >= threshold)
+                                || (pv > threshold && cv <= threshold)
+                        }
                     }
                 }
                 SignalOutputType::Enum => {
-                    let prev_d = prev_pt.filter(|p| p.quality.is_valid()).and_then(|p| p.direction);
-                    let curr_d = curr_pt.filter(|p| p.quality.is_valid()).and_then(|p| p.direction);
+                    let prev_d = prev_pt
+                        .filter(|p| p.quality.is_valid())
+                        .and_then(|p| p.direction);
+                    let curr_d = curr_pt
+                        .filter(|p| p.quality.is_valid())
+                        .and_then(|p| p.direction);
                     prev_d != curr_d && curr_d.is_some()
                 }
             }
@@ -874,7 +907,10 @@ pub(crate) fn evaluate_indicator_alert_on_bars(
             match alert.condition.as_str() {
                 "cross_above" => prev_h < threshold && curr_h >= threshold,
                 "cross_below" => prev_h > threshold && curr_h <= threshold,
-                _ => (prev_h < threshold && curr_h >= threshold) || (prev_h > threshold && curr_h <= threshold),
+                _ => {
+                    (prev_h < threshold && curr_h >= threshold)
+                        || (prev_h > threshold && curr_h <= threshold)
+                }
             }
         }
         _ => false,
@@ -889,7 +925,11 @@ fn parse_cross_dir(cond: &str) -> CrossDirection {
     }
 }
 
-fn alert_cooldown_elapsed(alert: &PriceAlertRecord, bar_ts_ms: i64, causal_bars: &[OhlcvBar]) -> bool {
+fn alert_cooldown_elapsed(
+    alert: &PriceAlertRecord,
+    bar_ts_ms: i64,
+    causal_bars: &[OhlcvBar],
+) -> bool {
     let Some(last_ts) = alert.last_fired_bar_ts else {
         return true;
     };
@@ -900,7 +940,10 @@ fn alert_cooldown_elapsed(alert: &PriceAlertRecord, bar_ts_ms: i64, causal_bars:
     if cd == 0 {
         return true;
     }
-    let bars_since = causal_bars.iter().filter(|b| b.timestamp > last_ts && b.timestamp <= bar_ts_ms).count();
+    let bars_since = causal_bars
+        .iter()
+        .filter(|b| b.timestamp > last_ts && b.timestamp <= bar_ts_ms)
+        .count();
     bars_since > cd
 }
 
@@ -932,8 +975,10 @@ pub async fn check_price_alerts(
             let crossed = match a.condition.as_str() {
                 "cross_above" => prev_price < level && current_price >= level,
                 "cross_below" => prev_price > level && current_price <= level,
-                _ => (prev_price < level && current_price >= level)
-                    || (prev_price > level && current_price <= level),
+                _ => {
+                    (prev_price < level && current_price >= level)
+                        || (prev_price > level && current_price <= level)
+                }
             };
             if crossed {
                 let next_status = if a.frequency == "once_per_bar_close" {
@@ -977,10 +1022,8 @@ pub async fn scan_watchlist_alerts(
     let store = state.market_store.clone();
     let fired = tokio::task::spawn_blocking(move || {
         let alerts = ws.list_alerts()?;
-        let armed: Vec<PriceAlertRecord> = alerts
-            .into_iter()
-            .filter(|a| a.status == "armed")
-            .collect();
+        let armed: Vec<PriceAlertRecord> =
+            alerts.into_iter().filter(|a| a.status == "armed").collect();
         let mut seen_pairs = std::collections::BTreeSet::new();
         for a in &armed {
             let iv_str = a.interval.as_deref().unwrap_or("1D").to_owned();
@@ -1115,7 +1158,8 @@ pub(crate) fn evaluate_bar_alerts_slice(
         return Vec::new();
     };
     let norm = ticker.trim().to_ascii_uppercase();
-    let prev_bar_ts = (causal_bars.len() >= 2).then(|| causal_bars[causal_bars.len() - 2].timestamp);
+    let prev_bar_ts =
+        (causal_bars.len() >= 2).then(|| causal_bars[causal_bars.len() - 2].timestamp);
     let mut fired = Vec::new();
     for mut a in alerts {
         if a.ticker != norm || a.status != "armed" {
@@ -1141,14 +1185,20 @@ pub(crate) fn evaluate_bar_alerts_slice(
                         .and_then(|pts| evaluate_drawing_line_price_at(&a, pts))
                         .unwrap_or(curr_target);
                     let adjusted_prev_close = curr_target + (prev_close - prev_target);
-                    evaluate_4_waypoint_cross(Some(adjusted_prev_close), &core_bar, curr_target, dir)
-                        .is_some()
+                    evaluate_4_waypoint_cross(
+                        Some(adjusted_prev_close),
+                        &core_bar,
+                        curr_target,
+                        dir,
+                    )
+                    .is_some()
                 } else {
                     false
                 }
             }
             "indicator" => evaluate_indicator_alert_on_bars(&a, causal_bars),
-            _ => evaluate_4_waypoint_cross(Some(prev_close), &core_bar, a.target_price, dir).is_some(),
+            _ => evaluate_4_waypoint_cross(Some(prev_close), &core_bar, a.target_price, dir)
+                .is_some(),
         };
         if crossed {
             let next_status = if a.frequency == "once_per_bar_close" {
@@ -1190,17 +1240,17 @@ pub async fn open_detached_window(
     let now_ms = chrono::Utc::now().timestamp_millis();
     let label = format!("chart_{now_ms}");
     let trimmed = ticker.trim();
-    let clean_ticker = if sumi_data::is_synthetic_expression(trimmed) || trimmed.starts_with("MÃ ẨN") {
-        trimmed.to_owned()
-    } else {
-        trimmed.to_ascii_uppercase()
-    };
+    let clean_ticker =
+        if sumi_data::is_synthetic_expression(trimmed) || trimmed.starts_with("MÃ ẨN") {
+            trimmed.to_owned()
+        } else {
+            trimmed.to_ascii_uppercase()
+        };
     let clean_iv = interval.trim().to_owned();
-    let encoded_ticker: String = url::form_urlencoded::byte_serialize(clean_ticker.as_bytes()).collect();
+    let encoded_ticker: String =
+        url::form_urlencoded::byte_serialize(clean_ticker.as_bytes()).collect();
     let encoded_iv: String = url::form_urlencoded::byte_serialize(clean_iv.as_bytes()).collect();
-    let url = format!(
-        "index.html?detached=1&ticker={encoded_ticker}&interval={encoded_iv}"
-    );
+    let url = format!("index.html?detached=1&ticker={encoded_ticker}&interval={encoded_iv}");
 
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(format!("Sumi Supercharts — {clean_ticker} ({clean_iv})"))
@@ -1292,14 +1342,8 @@ mod tests {
 
         let bar_at_20 = OhlcvBar::new(t0 + 20 * step, 118.0, 121.0, 117.0, 120.5, 1_000.0);
         // 1H bar MUST NOT trigger a 1D alert (`W6-09`)!
-        let wrong_iv = evaluate_bar_alerts_slice(
-            &ws,
-            "HOSE:FPT",
-            118.0,
-            &bar_at_20,
-            &[bar_at_20],
-            Some("1h"),
-        );
+        let wrong_iv =
+            evaluate_bar_alerts_slice(&ws, "HOSE:FPT", 118.0, &bar_at_20, &[bar_at_20], Some("1h"));
         assert!(wrong_iv.is_empty(), "1h bar must not trigger 1D alert");
 
         // Price staying strictly ABOVE a steeply rising trendline (119->120) must NOT falsely fire cross_above!
@@ -1318,14 +1362,8 @@ mod tests {
             "Price staying above rising sloped trendline must not trigger false cross_above"
         );
 
-        let fired = evaluate_bar_alerts_slice(
-            &ws,
-            "HOSE:FPT",
-            118.0,
-            &bar_at_20,
-            &[bar_at_20],
-            Some("1D"),
-        );
+        let fired =
+            evaluate_bar_alerts_slice(&ws, "HOSE:FPT", 118.0, &bar_at_20, &[bar_at_20], Some("1D"));
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].id, "al_draw");
 
@@ -1355,7 +1393,14 @@ mod tests {
                 OhlcvBar::new(t0 + i * step, c, c + 1.0, c - 1.0, c, 1_000.0)
             })
             .collect();
-        bars.push(OhlcvBar::new(t0 + 25 * step, 101.0, 115.0, 100.5, 114.0, 2_000.0));
+        bars.push(OhlcvBar::new(
+            t0 + 25 * step,
+            101.0,
+            115.0,
+            100.5,
+            114.0,
+            2_000.0,
+        ));
         let last = *bars.last().unwrap();
         let fired_ind = evaluate_bar_alerts_slice(&ws, "HOSE:FPT", 100.5, &last, &bars, Some("1D"));
         assert_eq!(fired_ind.len(), 1);

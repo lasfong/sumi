@@ -188,7 +188,9 @@ fn load_daily_bars_with_dnse_stitch(
             stitched.extend(dnse.sumi_bars);
             bars = stitched;
         } else if let Some(last_dnse) = dnse.sumi_bars.last()
-            && bars.last().is_none_or(|b| last_dnse.timestamp > b.timestamp)
+            && bars
+                .last()
+                .is_none_or(|b| last_dnse.timestamp > b.timestamp)
         {
             let last_local = bars.last().map_or(i64::MIN, |b| b.timestamp);
             bars.extend(
@@ -267,8 +269,12 @@ pub fn export_kt01_headless(
     data_dir_override: Option<&Path>,
 ) -> Result<ExportedVerdictReceipt, String> {
     let analysis = analyze_kt01_headless(ticker_raw, as_of, market_db_override, None)?;
-    export_kt01_verdict_to_disk(&analysis.verdict, data_dir_override, copy_to_yumeko_dropzone)
-        .map_err(|e| e.to_string())
+    export_kt01_verdict_to_disk(
+        &analysis.verdict,
+        data_dir_override,
+        copy_to_yumeko_dropzone,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn run_mtf_screen_headless(
@@ -401,9 +407,15 @@ pub fn run_mtf_screen_headless(
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
         let last_idx = candles.len() - 1;
-        let Some(scan) =
-            evaluate_symbol_scan(&h.ticker, &sym.symbol, &sym.exchange, Timeframe::D1, &candles, None, 5)
-        else {
+        let Some(scan) = evaluate_symbol_scan(
+            &h.ticker,
+            &sym.symbol,
+            &sym.exchange,
+            Timeframe::D1,
+            &candles,
+            None,
+            5,
+        ) else {
             continue;
         };
         let matrix = PrecomputedCatalogMatrix::compute(&candles);
@@ -438,21 +450,22 @@ pub fn run_mtf_screen_headless(
             continue;
         }
 
-        let (weekly_trend, weekly_regime_slug) = aggregate_ohlcv(&candles, Timeframe::D1, Timeframe::W1)
-            .ok()
-            .and_then(|w| {
-                if w.len() < 10 {
-                    return None;
-                }
-                let last_c = w.last()?.close;
-                let ma10: f64 = w[w.len() - 10..].iter().map(|b| b.close).sum::<f64>() / 10.0;
-                if last_c >= ma10 {
-                    Some(("1W Tăng/Tích lũy".to_owned(), "uptrend"))
-                } else {
-                    Some(("1W Điều chỉnh".to_owned(), "downtrend"))
-                }
-            })
-            .unwrap_or_else(|| ("—".to_owned(), "neutral"));
+        let (weekly_trend, weekly_regime_slug) =
+            aggregate_ohlcv(&candles, Timeframe::D1, Timeframe::W1)
+                .ok()
+                .and_then(|w| {
+                    if w.len() < 10 {
+                        return None;
+                    }
+                    let last_c = w.last()?.close;
+                    let ma10: f64 = w[w.len() - 10..].iter().map(|b| b.close).sum::<f64>() / 10.0;
+                    if last_c >= ma10 {
+                        Some(("1W Tăng/Tích lũy".to_owned(), "uptrend"))
+                    } else {
+                        Some(("1W Điều chỉnh".to_owned(), "downtrend"))
+                    }
+                })
+                .unwrap_or_else(|| ("—".to_owned(), "neutral"));
 
         if let Some(ref target_w) = weekly_target {
             let matched_w = match target_w.as_str() {
@@ -523,14 +536,21 @@ pub fn run_backtest_headless(
     market_db_override: Option<&Path>,
 ) -> Result<BacktestCliResponse, String> {
     let sym = parse_canonical_symbol(&params.ticker)?;
-    let iv: Interval = params.interval.parse().map_err(|e: sumi_data::DataError| e.to_string())?;
+    let iv: Interval = params
+        .interval
+        .parse()
+        .map_err(|e: sumi_data::DataError| e.to_string())?;
     let tf = iv.to_core_timeframe().unwrap_or(Timeframe::D1);
     let market_path = market_db_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_market_db_path);
     let store = SqliteMarketStore::open(&market_path).map_err(|e| e.to_string())?;
     let mut bars = store
-        .query_bars(&SeriesKey::new(&sym, iv, Adjustment::Splits), BarQueryMode::Init, 2_500)
+        .query_bars(
+            &SeriesKey::new(&sym, iv, Adjustment::Splits),
+            BarQueryMode::Init,
+            2_500,
+        )
         .map_err(|e| e.to_string())?
         .bars;
 

@@ -217,6 +217,51 @@ export interface DoraemiTransportStatusDto {
   baseUrl: string | null
   migration0006RequiredNote: string
   readyForCloudPush: boolean
+  borrowedFromYumeko?: boolean
+  vaultEncrypted?: boolean
+  hasRefreshToken?: boolean
+  authMode?: string | null
+  expiresAt?: string | null
+}
+
+export interface DoraemiCloudPushResultDto {
+  ok: boolean
+  baseUrl: string
+  borrowedFromYumeko: boolean
+  headRevisionSeq: number
+  inserted: number
+  updated: number
+  skippedIdentical: number
+  verdictsPushed: number
+  pushedSha256: string
+  syncedAtMs: number
+}
+
+export interface DoraemiCloudPullResultDto {
+  ok: boolean
+  baseUrl: string
+  borrowedFromYumeko: boolean
+  headRevisionSeq: number
+  pulledItems: number
+  merged: boolean
+  mergeReport: WorkspaceMergeReport | null
+  syncedAtMs: number
+}
+
+export interface YumekoLaunchResultDto {
+  launched: boolean
+  delivery: string
+  url: string
+  symbol: string
+  timeframe: string
+  asOf: string | null
+  evidencePath: string | null
+  message: string
+}
+
+export interface AskYumekoResponseDto {
+  launch: YumekoLaunchResultDto
+  verdictReceipt: ExportedVerdictReceipt | null
 }
 
 export interface SyncStatusDto {

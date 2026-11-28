@@ -527,7 +527,11 @@ impl StrategyParams {
             StrategyPresetKind::QmvMultiGateConfluence => format!(
                 "{}/4 Trụ·VNIDX={}·{}",
                 self.qmv_min_pillars,
-                if self.qmv_use_vnindex_gate { "ON" } else { "OFF" },
+                if self.qmv_use_vnindex_gate {
+                    "ON"
+                } else {
+                    "OFF"
+                },
                 if self.qmv_trail_mode == 0 {
                     "SL HỗTrợ+2/3"
                 } else {

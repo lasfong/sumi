@@ -277,13 +277,9 @@ pub(crate) async fn rescale_replay_broker_on_blind_reveal(
     broker.base_bars = raw_bars;
     broker.base_candles = raw_candles.clone();
     broker.cursor_index = cursor_idx;
-    broker.session.restore_session(
-        cfg,
-        start_idx,
-        rescaled_commands,
-        &raw_candles,
-        cursor_idx,
-    );
+    broker
+        .session
+        .restore_session(cfg, start_idx, rescaled_commands, &raw_candles, cursor_idx);
     build_broker_snapshot(state, &broker, true)
 }
 
@@ -533,7 +529,11 @@ pub(crate) fn persist_broker_snapshot(state: &AppState, broker: &PaperBrokerRunt
         order_types_meta: broker.order_types_meta.clone(),
     };
     if let Ok(val) = serde_json::to_value(&snap) {
-        let key = format!("paper_broker:{}:{}", broker.ticker, broker.interval.as_str());
+        let key = format!(
+            "paper_broker:{}:{}",
+            broker.ticker,
+            broker.interval.as_str()
+        );
         let _ = state.workspace.set_kv(&key, &val);
     }
 }
@@ -573,8 +573,8 @@ pub(crate) async fn restore_replay_broker_from_json(
     broker.base_candles = base_candles.clone();
     broker.cursor_index = cursor_idx;
 
-    if let Some(snap) = snap_json
-        .and_then(|v| serde_json::from_value::<PersistedBrokerSnapshot>(v.clone()).ok())
+    if let Some(snap) =
+        snap_json.and_then(|v| serde_json::from_value::<PersistedBrokerSnapshot>(v.clone()).ok())
     {
         let mut cfg = snap.config;
         cfg.venue = venue;
@@ -586,13 +586,9 @@ pub(crate) async fn restore_replay_broker_from_json(
         }
         broker.order_types_meta = snap.order_types_meta;
         let start_idx = snap.session_start_base_index.min(cursor_idx);
-        broker.session.restore_session(
-            cfg,
-            start_idx,
-            snap.commands,
-            &base_candles,
-            cursor_idx,
-        );
+        broker
+            .session
+            .restore_session(cfg, start_idx, snap.commands, &base_candles, cursor_idx);
     } else {
         let mut cfg = default_account_config_for_venue(venue, interval);
         cfg.sanitize();
@@ -606,13 +602,10 @@ pub(crate) async fn restore_replay_broker_from_json(
 
 /// Resolves the authoritative daily reference price (previous trading day's `1D` close)
 /// even when trading on intraday intervals (`15m`, `1h`, `4h`) (`BUG-009`).
-fn resolve_daily_reference_price(
-    state: &AppState,
-    broker: &PaperBrokerRuntime,
-    idx: usize,
-) -> f64 {
+fn resolve_daily_reference_price(state: &AppState, broker: &PaperBrokerRuntime, idx: usize) -> f64 {
     if broker.interval.is_intraday()
-        && let (Ok(sym), Some(cur_bar)) = (SymbolKey::parse(&broker.ticker), broker.base_bars.get(idx))
+        && let (Ok(sym), Some(cur_bar)) =
+            (SymbolKey::parse(&broker.ticker), broker.base_bars.get(idx))
     {
         // Compute start of current ICT trading day (UTC+7) in milliseconds.
         let ict_day = (cur_bar.timestamp.div_euclid(1_000) + 7 * 3_600).div_euclid(86_400);

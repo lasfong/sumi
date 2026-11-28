@@ -5492,10 +5492,8 @@ fn evaluate_compact_entry_at(
                         non_down += 1;
                     }
                 }
-                let fired = c.close > c_m3
-                    && non_down >= 2
-                    && rvol <= 0.68
-                    && close_location_01(c) >= 0.50;
+                let fired =
+                    c.close > c_m3 && non_down >= 2 && rvol <= 0.68 && close_location_01(c) >= 0.50;
                 CompactSignalPoint {
                     quality: SignalQuality::Valid,
                     bool_value: Some(fired),
@@ -5529,8 +5527,8 @@ fn evaluate_compact_entry_at(
                 ) if atr > atr_floor && candles[t - 1].low.is_finite() => {
                     let near_sup_prev = eval_sr_proximity(candles, bundle, t - 1, true)
                         .is_some_and(|(ok, _, _)| ok);
-                    let price_stopped_falling = c.low >= candles[t - 1].low - 0.15 * atr
-                        && c.close >= candles[t - 1].low;
+                    let price_stopped_falling =
+                        c.low >= candles[t - 1].low - 0.15 * atr && c.close >= candles[t - 1].low;
                     let vol_dried = rv_curr <= 0.85 && rv_prev <= 0.90;
                     let fired = (near_sup || near_sup_prev) && price_stopped_falling && vol_dried;
                     CompactSignalPoint {
@@ -5639,7 +5637,8 @@ fn evaluate_compact_entry_at(
                     else {
                         return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
                     };
-                    let fired = (p20 >= 70.0 && c20 < p20) || (p05 >= 75.0 && c05 < p05 && c20 >= 65.0);
+                    let fired =
+                        (p20 >= 70.0 && c20 < p20) || (p05 >= 75.0 && c05 < p05 && c20 >= 65.0);
                     CompactSignalPoint {
                         quality: SignalQuality::Valid,
                         bool_value: Some(fired),

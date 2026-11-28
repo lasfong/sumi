@@ -168,7 +168,11 @@ impl AnalogConeResponseDto {
     }
 }
 
-fn map_exchange_to_venue(exchange: &str, symbol: &str, store: &sumi_data::SqliteMarketStore) -> ExchangeVenue {
+fn map_exchange_to_venue(
+    exchange: &str,
+    symbol: &str,
+    store: &sumi_data::SqliteMarketStore,
+) -> ExchangeVenue {
     let Ok(key) = SymbolKey::new(exchange, symbol) else {
         return ExchangeVenue::Hose;
     };
@@ -184,7 +188,9 @@ fn map_exchange_to_venue(exchange: &str, symbol: &str, store: &sumi_data::Sqlite
 }
 
 /// Lazily initializes (or returns the cached `Arc<AnalogMemoryBank>`) from `SqliteMarketStore`.
-pub(crate) async fn get_or_build_analog_bank(state: &AppState) -> DesktopResult<Arc<AnalogMemoryBank>> {
+pub(crate) async fn get_or_build_analog_bank(
+    state: &AppState,
+) -> DesktopResult<Arc<AnalogMemoryBank>> {
     let target_epoch = state.analog_cache_epoch.load(Ordering::Acquire);
     if let Ok(guard) = state.analog_bank.read()
         && let Some(ref cached) = *guard
@@ -208,10 +214,7 @@ pub(crate) async fn get_or_build_analog_bank(state: &AppState) -> DesktopResult<
     if !state.is_offline() {
         let store_probe = state.market_store.clone();
         let vn_bar_total = tokio::task::spawn_blocking(move || {
-            store_probe
-                .stats()
-                .map(|s| s.total_bars)
-                .unwrap_or(0)
+            store_probe.stats().map(|s| s.total_bars).unwrap_or(0)
         })
         .await
         .unwrap_or(0);
@@ -243,51 +246,53 @@ pub(crate) async fn get_or_build_analog_bank(state: &AppState) -> DesktopResult<
     }
 
     let store = state.market_store.clone();
-    let (bank, total_bars, build_ms) = tokio::task::spawn_blocking(move || -> DesktopResult<(Arc<AnalogMemoryBank>, usize, u128)> {
-        let t0 = Instant::now();
-        let dump = store.load_vn_daily_universe_bars()?;
-        let (equity_series, vnindex_bars) = (dump.equities, dump.vnindex);
-        let total_bars = store.stats().map(|s| s.total_bars).unwrap_or(0);
+    let (bank, total_bars, build_ms) = tokio::task::spawn_blocking(
+        move || -> DesktopResult<(Arc<AnalogMemoryBank>, usize, u128)> {
+            let t0 = Instant::now();
+            let dump = store.load_vn_daily_universe_bars()?;
+            let (equity_series, vnindex_bars) = (dump.equities, dump.vnindex);
+            let total_bars = store.stats().map(|s| s.total_bars).unwrap_or(0);
 
-        let mut inputs = Vec::with_capacity(equity_series.len());
-        for (sym_key, bars) in equity_series {
-            if bars.len() <= 66 {
-                continue;
+            let mut inputs = Vec::with_capacity(equity_series.len());
+            for (sym_key, bars) in equity_series {
+                if bars.len() <= 66 {
+                    continue;
+                }
+                let venue = match sym_key.exchange.as_str() {
+                    "HNX" => ExchangeVenue::Hnx,
+                    "UPCOM" => ExchangeVenue::Upcom,
+                    _ => ExchangeVenue::Hose,
+                };
+                let candles: Vec<Candle> = bars
+                    .iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect();
+                inputs.push(AnalogSymbolInput {
+                    ticker: sym_key.ticker(),
+                    symbol: sym_key.symbol,
+                    venue,
+                    candles,
+                });
             }
-            let venue = match sym_key.exchange.as_str() {
-                "HNX" => ExchangeVenue::Hnx,
-                "UPCOM" => ExchangeVenue::Upcom,
-                _ => ExchangeVenue::Hose,
-            };
-            let candles: Vec<Candle> = bars
-                .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .collect();
-            inputs.push(AnalogSymbolInput {
-                ticker: sym_key.ticker(),
-                symbol: sym_key.symbol,
-                venue,
-                candles,
+
+            let vnindex_candles: Option<Vec<Candle>> = vnindex_bars.map(|bars| {
+                bars.iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect()
             });
-        }
 
-        let vnindex_candles: Option<Vec<Candle>> = vnindex_bars.map(|bars| {
-            bars.iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .collect()
-        });
-
-        let built = AnalogMemoryBank::build(
-            &inputs,
-            vnindex_candles.as_deref(),
-            AnalogBankConfig {
-                min_median_turnover_vnd: DEFAULT_MIN_MEDIAN_TURNOVER_VND,
-                price_unit: VnPriceUnit::RawVnd,
-            },
-        );
-        let elapsed_ms = t0.elapsed().as_millis();
-        Ok((Arc::new(built), total_bars, elapsed_ms))
-    })
+            let built = AnalogMemoryBank::build(
+                &inputs,
+                vnindex_candles.as_deref(),
+                AnalogBankConfig {
+                    min_median_turnover_vnd: DEFAULT_MIN_MEDIAN_TURNOVER_VND,
+                    price_unit: VnPriceUnit::RawVnd,
+                },
+            );
+            let elapsed_ms = t0.elapsed().as_millis();
+            Ok((Arc::new(built), total_bars, elapsed_ms))
+        },
+    )
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))??;
 
@@ -347,7 +352,9 @@ pub(crate) async fn compute_analog_cone_inner(
     as_of_timestamp_ms: Option<i64>,
 ) -> DesktopResult<AnalogConeResponseDto> {
     let iv: Interval = interval.parse()?;
-    let hz = horizon.unwrap_or(DEFAULT_ANALOG_HORIZON).clamp(1, MAX_ANALOG_HORIZON);
+    let hz = horizon
+        .unwrap_or(DEFAULT_ANALOG_HORIZON)
+        .clamp(1, MAX_ANALOG_HORIZON);
     let k = top_k.unwrap_or(DEFAULT_ANALOG_TOP_K).clamp(10, 250);
     let want_mkt = use_market_context.unwrap_or(true);
     let requested_profile = if want_mkt {
@@ -433,8 +440,11 @@ pub(crate) async fn compute_analog_cone_inner(
                 (None, rep_ms) => rep_ms,
                 (req_ms, None) => req_ms,
             };
-            let materialized =
-                crate::commands::replay::materialize_replay_bars(rt, Interval::D1, &state.market_store);
+            let materialized = crate::commands::replay::materialize_replay_bars(
+                rt,
+                Interval::D1,
+                &state.market_store,
+            );
             (true, materialized, locked_cut_ms)
         } else {
             (false, Vec::new(), as_of_timestamp_ms)
@@ -643,9 +653,17 @@ mod tests {
         );
 
         // 2. Live 1D query succeeds
-        let live_res = compute_analog_cone_inner(&state, "HOSE:FPT", "1D", Some(10), Some(60), Some(true), None)
-            .await
-            .unwrap();
+        let live_res = compute_analog_cone_inner(
+            &state,
+            "HOSE:FPT",
+            "1D",
+            Some(10),
+            Some(60),
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(live_res.supported_interval);
         assert!(!live_res.replay_locked);
         assert!(live_res.forecast.is_some());
@@ -786,9 +804,17 @@ mod tests {
 
         for item in rows {
             let (ex, sym, c) = item.unwrap();
-            if cur_key.as_ref().is_none_or(|(ce, cs)| ce != &ex || cs != &sym) {
+            if cur_key
+                .as_ref()
+                .is_none_or(|(ce, cs)| ce != &ex || cs != &sym)
+            {
                 let prev = cur_key.replace((ex, sym));
-                flush(prev, std::mem::take(&mut cur_candles), &mut inputs, &mut vnindex);
+                flush(
+                    prev,
+                    std::mem::take(&mut cur_candles),
+                    &mut inputs,
+                    &mut vnindex,
+                );
             }
             cur_candles.push(c);
         }
@@ -830,7 +856,10 @@ mod tests {
         }
         samples_us.sort_unstable();
         let median_us = samples_us[4];
-        println!("[AFC Real VN Market DB Benchmark] records={} median_latency_us={median_us}", bank.len());
+        println!(
+            "[AFC Real VN Market DB Benchmark] records={} median_latency_us={median_us}",
+            bank.len()
+        );
         if !cfg!(debug_assertions) {
             assert!(
                 median_us < 2_000,

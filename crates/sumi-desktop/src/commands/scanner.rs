@@ -335,12 +335,14 @@ pub async fn run_stock_screener(
                     _ => (None, Some(&["HOSE", "HNX", "UPCOM"][..])),
                 };
             let sql_limit = 5000;
-            let hits =
-                store_candidates.search_local_symbols(&q_upper_clone, ex_arg, sql_limit)?;
+            let hits = store_candidates.search_local_symbols(&q_upper_clone, ex_arg, sql_limit)?;
             let mut local: Vec<(SymbolKey, String)> = hits
                 .into_iter()
                 .filter(|h| {
-                    if h.market_type == "index" || h.market_type == "futures" || h.symbol.ends_with("F1!") {
+                    if h.market_type == "index"
+                        || h.market_type == "futures"
+                        || h.symbol.ends_with("F1!")
+                    {
                         return false;
                     }
                     if let Some(allowed) = allowed_exchanges {
@@ -455,12 +457,16 @@ pub async fn run_stock_screener(
         let local_funda_map = store_stage1.list_fundamentals_map().unwrap_or_default();
         let bridge = YumekoReadOnlyBridge::discover_default();
         let yumeko_val_map = bridge.read_latest_valuation_map(None).unwrap_or_default();
-        let yumeko_qmv_map = bridge.read_latest_qmv_screener_map(None).unwrap_or_default();
+        let yumeko_qmv_map = bridge
+            .read_latest_qmv_screener_map(None)
+            .unwrap_or_default();
 
         let max_pe = input.max_pe.filter(|v| v.is_finite() && *v > 0.0);
         let max_pb = input.max_pb.filter(|v| v.is_finite() && *v > 0.0);
         let min_roe = input.min_roe.filter(|v| v.is_finite());
-        let min_mcap_bn = input.min_market_cap_bn.filter(|v| v.is_finite() && *v > 0.0);
+        let min_mcap_bn = input
+            .min_market_cap_bn
+            .filter(|v| v.is_finite() && *v > 0.0);
         let only_money_in_today = input.only_money_in_today.unwrap_or(false);
         let min_qmv_tmc = input.min_qmv_tmc.filter(|v| v.is_finite());
         let min_qmv_dspi = input.min_qmv_dspi.filter(|v| v.is_finite());
@@ -503,7 +509,9 @@ pub async fn run_stock_screener(
             .money_tier_filter
             .as_deref()
             .and_then(QmvMoneyTier::parse_str)
-            .or_else(|| QmvMoneyTier::parse_str(&ex_upper).filter(|t| *t != QmvMoneyTier::IndexOrOther));
+            .or_else(|| {
+                QmvMoneyTier::parse_str(&ex_upper).filter(|t| *t != QmvMoneyTier::IndexOrOther)
+            });
         let price_tier_target = input
             .price_tier_filter
             .as_deref()
@@ -722,7 +730,13 @@ pub async fn run_stock_screener(
                         let avg_vol_20: Option<f64> = if last_idx >= 20 {
                             let v_sum: f64 = candles[last_idx - 20..last_idx]
                                 .iter()
-                                .map(|b| if b.volume.is_finite() { b.volume.max(0.0) } else { 0.0 })
+                                .map(|b| {
+                                    if b.volume.is_finite() {
+                                        b.volume.max(0.0)
+                                    } else {
+                                        0.0
+                                    }
+                                })
                                 .sum();
                             Some(v_sum / 20.0)
                         } else {
@@ -801,7 +815,10 @@ pub async fn run_stock_screener(
                                             if pos == 0 {
                                                 selected_signal_value = Some(
                                                     p.direction
-                                                        .map_or("ACTIVE", SignalDirection::short_label)
+                                                        .map_or(
+                                                            "ACTIVE",
+                                                            SignalDirection::short_label,
+                                                        )
                                                         .to_owned(),
                                                 );
                                             }
@@ -1060,7 +1077,9 @@ pub fn save_screen(
     let rec_id = id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("scr_{}", uuid::Uuid::new_v4().simple()));
-    state.workspace.save_screen(&rec_id, clean_name, &filter_json)
+    state
+        .workspace
+        .save_screen(&rec_id, clean_name, &filter_json)
 }
 
 #[tauri::command]
@@ -1077,8 +1096,16 @@ mod tests {
         let items = get_signal_catalog();
         assert_eq!(items.len(), 123);
         assert!(items.iter().any(|i| !i.label_vi.is_empty()));
-        assert!(items.iter().any(|i| i.id == "qmv.ichimoku_v7_bullish" && i.is_qmv_core));
-        assert!(items.iter().any(|i| i.id == "technical.psar_flip_bull" && !i.is_qmv_core));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.id == "qmv.ichimoku_v7_bullish" && i.is_qmv_core)
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.id == "technical.psar_flip_bull" && !i.is_qmv_core)
+        );
     }
 
     #[test]

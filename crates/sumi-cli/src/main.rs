@@ -178,7 +178,10 @@ fn run_sync_cmd(args: &[String]) -> ExitCode {
 
     let status = sync_status_headless(None, None);
     if want_json {
-        println!("{}", serde_json::to_string_pretty(&status).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_default()
+        );
     } else {
         println!("Sumi Workspace Sync Status");
         println!("  Device ID:         {}", status.device_id);
@@ -192,7 +195,10 @@ fn run_sync_cmd(args: &[String]) -> ExitCode {
             "  Last SHA-256:      {}",
             status.last_synced_sha256.as_deref().unwrap_or("—")
         );
-        println!("  Workspace DB:      {} (exists={})", status.workspace_db_path, status.workspace_db_exists);
+        println!(
+            "  Workspace DB:      {} (exists={})",
+            status.workspace_db_path, status.workspace_db_exists
+        );
         println!("  Pre-sync backups:  {}", status.pre_sync_backup_count);
     }
     ExitCode::SUCCESS
@@ -214,8 +220,8 @@ fn has_flag(args: &[String], names: &[&str]) -> bool {
 }
 
 fn run_kt01_cmd(args: &[String]) -> ExitCode {
-    let symbol = flag_val(args, &["--symbol", "-s", "--ticker"])
-        .unwrap_or_else(|| "HOSE:FPT".to_owned());
+    let symbol =
+        flag_val(args, &["--symbol", "-s", "--ticker"]).unwrap_or_else(|| "HOSE:FPT".to_owned());
     let as_of = flag_val(args, &["--as-of", "--as_of"]);
     let want_export = has_flag(args, &["--export", "-e"]);
     let want_json = has_flag(args, &["--json"]);
@@ -310,8 +316,8 @@ fn run_screen_cmd(args: &[String]) -> ExitCode {
 }
 
 fn run_backtest_cmd(args: &[String]) -> ExitCode {
-    let ticker = flag_val(args, &["--symbol", "-s", "--ticker"])
-        .unwrap_or_else(|| "HOSE:FPT".to_owned());
+    let ticker =
+        flag_val(args, &["--symbol", "-s", "--ticker"]).unwrap_or_else(|| "HOSE:FPT".to_owned());
     let preset = flag_val(args, &["--preset", "-p"]).unwrap_or_else(|| "qmv_s1".to_owned());
     let interval = flag_val(args, &["--interval", "--tf"]).unwrap_or_else(|| "1D".to_owned());
     let initial_cash = flag_val(args, &["--cash"])

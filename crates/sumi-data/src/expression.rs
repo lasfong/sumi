@@ -171,7 +171,9 @@ fn tokenize_expression(raw: &str) -> Result<Vec<Token>> {
     }
 
     if tokens.is_empty() {
-        return Err(DataError::InvalidSymbol("Công thức biểu đồ trống".to_owned()));
+        return Err(DataError::InvalidSymbol(
+            "Công thức biểu đồ trống".to_owned(),
+        ));
     }
     Ok(tokens)
 }
@@ -339,13 +341,9 @@ fn format_canonical(node: &ExprNode) -> String {
             let right_str = {
                 let s = format_canonical(right);
                 let rp = node_precedence(right);
-                let needs_parens =
-                    rp < parent_prec || (rp == parent_prec && matches!(op, BinOp::Sub | BinOp::Div));
-                if needs_parens {
-                    format!("({s})")
-                } else {
-                    s
-                }
+                let needs_parens = rp < parent_prec
+                    || (rp == parent_prec && matches!(op, BinOp::Sub | BinOp::Div));
+                if needs_parens { format!("({s})") } else { s }
             };
             let sym = match op {
                 BinOp::Add => "+",
@@ -422,7 +420,10 @@ fn eval_scalar(node: &ExprNode, vals: &HashMap<&SymbolKey, f64>) -> Option<f64> 
 fn eval_interval(node: &ExprNode, bounds: &HashMap<&SymbolKey, (f64, f64)>) -> Option<(f64, f64)> {
     match node {
         ExprNode::Number(v) => v.is_finite().then_some((*v, *v)),
-        ExprNode::Symbol(k) => bounds.get(k).copied().filter(|(lo, hi)| lo.is_finite() && hi.is_finite()),
+        ExprNode::Symbol(k) => bounds
+            .get(k)
+            .copied()
+            .filter(|(lo, hi)| lo.is_finite() && hi.is_finite()),
         ExprNode::Neg(inner) => {
             let (lo, hi) = eval_interval(inner, bounds)?;
             Some((-hi, -lo))

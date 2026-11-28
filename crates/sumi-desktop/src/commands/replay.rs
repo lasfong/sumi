@@ -152,10 +152,7 @@ pub(crate) fn materialize_replay_bars(
         .min(rt.base_bars.len().saturating_sub(1));
     let cutoff_ms = rt.base_bars[cutoff_idx].timestamp;
 
-    let active_blind = rt
-        .blind_drill
-        .as_ref()
-        .filter(|b| b.enabled && !b.revealed);
+    let active_blind = rt.blind_drill.as_ref().filter(|b| b.enabled && !b.revealed);
 
     if target_iv == rt.interval {
         return rt.base_bars[..=cutoff_idx].to_vec();
@@ -174,7 +171,9 @@ pub(crate) fn materialize_replay_bars(
                 .materialize_candles(&rt.base_candles, base_tf, target_tf)
                 .map(|cs| cs.iter().map(OhlcvBar::from_core_candle).collect())
                 .unwrap_or_default(),
-            _ if target_iv == Interval::MN1 => aggregate_monthly_causal(&rt.base_bars[..=cutoff_idx]),
+            _ if target_iv == Interval::MN1 => {
+                aggregate_monthly_causal(&rt.base_bars[..=cutoff_idx])
+            }
             _ => Vec::new(),
         };
 
@@ -197,9 +196,11 @@ pub(crate) fn materialize_replay_bars(
                 ) && !older.bars.is_empty()
                 {
                     let mut combined = match active_blind {
-                        Some(bd) => {
-                            scale_and_shift_ohlcv_bars(&older.bars, bd.price_scale, bd.time_shift_ms)
-                        }
+                        Some(bd) => scale_and_shift_ohlcv_bars(
+                            &older.bars,
+                            bd.price_scale,
+                            bd.time_shift_ms,
+                        ),
                         None => older.bars,
                     };
                     combined.extend(aggregated);
@@ -253,7 +254,8 @@ fn compute_stepped_bars_by_interval(
         if iv.duration_ms() > rt.interval.duration_ms() {
             // Fast tail window aggregation: take only the recent tail of base_candles needed
             // to cover at least 2 full buckets of `iv`, keeping single-step latency sub-millisecond!
-            let bars_per_bucket = (iv.duration_ms() / rt.interval.duration_ms().max(1)).max(1) as usize;
+            let bars_per_bucket =
+                (iv.duration_ms() / rt.interval.duration_ms().max(1)).max(1) as usize;
             let tail_len = (bars_per_bucket.saturating_mul(3)).clamp(24, 1_000);
             let start = cutoff_idx.saturating_add(1).saturating_sub(tail_len);
             let tail_candles = &rt.base_candles[start..=cutoff_idx];
@@ -668,7 +670,8 @@ pub async fn replay_reveal_blind_drill(
                     .min(raw_bars.len().saturating_sub(1));
                 rt.base_bars = raw_bars.clone();
                 rt.base_candles = raw_candles.clone();
-                rt.controller.jump_to_base_index(&rt.base_candles, cursor_idx);
+                rt.controller
+                    .jump_to_base_index(&rt.base_candles, cursor_idx);
                 restore = Some((
                     rt.ticker.clone(),
                     rt.interval,
@@ -682,24 +685,23 @@ pub async fn replay_reveal_blind_drill(
         restore
     };
 
-    let broker_snapshot = if let Some((real_ticker, iv, raw_bars, raw_candles, cursor_idx, scale)) =
-        reveal_restore
-    {
-        Some(
-            rescale_replay_broker_on_blind_reveal(
-                &state,
-                &real_ticker,
-                iv,
-                raw_bars,
-                raw_candles,
-                cursor_idx,
-                scale,
+    let broker_snapshot =
+        if let Some((real_ticker, iv, raw_bars, raw_candles, cursor_idx, scale)) = reveal_restore {
+            Some(
+                rescale_replay_broker_on_blind_reveal(
+                    &state,
+                    &real_ticker,
+                    iv,
+                    raw_bars,
+                    raw_candles,
+                    cursor_idx,
+                    scale,
+                )
+                .await?,
             )
-            .await?,
-        )
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let mut snap = replay_get_state(state).await?;
     snap.broker = broker_snapshot;
@@ -1117,9 +1119,7 @@ pub async fn save_replay_session(
     let (ticker, base_interval, tracked_intervals, cursor_timestamp_ms, speed_multiplier) = {
         let rg = state.replay.lock().await;
         let rt = rg.as_ref().ok_or_else(|| {
-            DesktopError::Validation(
-                "Chưa có phiên Bar Replay đang hoạt động để lưu".to_owned(),
-            )
+            DesktopError::Validation("Chưa có phiên Bar Replay đang hoạt động để lưu".to_owned())
         })?;
         guard_save_replay_session_allowed(rt)?;
         let idx = rt
@@ -1362,7 +1362,10 @@ mod tests {
             "forming 4h candle MUST NOT leak future bar 6 high=999.0 (got {})",
             h4[1].high
         );
-        assert!((h4[1].volume - 200.0).abs() < 1e-9, "partial 4h bar must sum only bars 4..=5 volume");
+        assert!(
+            (h4[1].volume - 200.0).abs() < 1e-9,
+            "partial 4h bar must sum only bars 4..=5 volume"
+        );
     }
 
     #[test]
@@ -1370,7 +1373,14 @@ mod tests {
         let base = 1_700_000_000_000_i64;
         let bars = vec![
             OhlcvBar::new(base, 120_000.0, 125_000.0, 118_000.0, 122_000.0, 500_000.0),
-            OhlcvBar::new(base + 86_400_000, 122_000.0, 130_000.0, 121_000.0, 125_000.0, 600_000.0),
+            OhlcvBar::new(
+                base + 86_400_000,
+                122_000.0,
+                130_000.0,
+                121_000.0,
+                125_000.0,
+                600_000.0,
+            ),
         ];
         let scale = 100.0 / bars[1].close;
         let scaled = scale_ohlcv_bars(&bars, scale);
@@ -1394,7 +1404,8 @@ mod tests {
     }
 
     #[test]
-    fn wave6_blind_drill_scales_1w_and_1h_shifts_timestamps_suppresses_real_alerts_and_blocks_save() {
+    fn wave6_blind_drill_scales_1w_and_1h_shifts_timestamps_suppresses_real_alerts_and_blocks_save()
+    {
         let store = SqliteMarketStore::open_in_memory().unwrap();
         let sym = SymbolKey::new("HOSE", "FPT").unwrap();
         let d1_key = SeriesKey::new(&sym, Interval::D1, Adjustment::Splits);
@@ -1430,7 +1441,9 @@ mod tests {
                 OhlcvBar::new(ts, 124_000.0, 126_000.0, 123_000.0, 125_000.0, 500_000.0)
             })
             .collect();
-        store.upsert_bars(&d1_key, &raw_d1, "test", Some(true)).unwrap();
+        store
+            .upsert_bars(&d1_key, &raw_d1, "test", Some(true))
+            .unwrap();
         // Seed 1H bar inside the replay window AND 1 future 1H bar beyond cutoff
         let cut_idx = 10_usize;
         let cut_real_ts = raw_d1[cut_idx].timestamp;
@@ -1438,8 +1451,22 @@ mod tests {
             .upsert_bars(
                 &h1_key,
                 &[
-                    OhlcvBar::new(cut_real_ts - 3_600_000, 124_500.0, 125_500.0, 124_000.0, 125_000.0, 80_000.0),
-                    OhlcvBar::new(cut_real_ts + 2 * 86_400_000, 150_000.0, 155_000.0, 149_000.0, 152_000.0, 90_000.0),
+                    OhlcvBar::new(
+                        cut_real_ts - 3_600_000,
+                        124_500.0,
+                        125_500.0,
+                        124_000.0,
+                        125_000.0,
+                        80_000.0,
+                    ),
+                    OhlcvBar::new(
+                        cut_real_ts + 2 * 86_400_000,
+                        150_000.0,
+                        155_000.0,
+                        149_000.0,
+                        152_000.0,
+                        90_000.0,
+                    ),
                 ],
                 "test",
                 Some(true),
@@ -1450,12 +1477,20 @@ mod tests {
         let time_shift_ms = compute_blind_time_shift_ms(raw_d1[0].timestamp);
         let scaled_d1 = scale_and_shift_ohlcv_bars(&raw_d1, price_scale, time_shift_ms);
         assert!(
-            scaled_d1[cut_idx].timestamp < Utc.with_ymd_and_hms(2005, 1, 1, 0, 0, 0).single().unwrap().timestamp_millis(),
+            scaled_d1[cut_idx].timestamp
+                < Utc
+                    .with_ymd_and_hms(2005, 1, 1, 0, 0, 0)
+                    .single()
+                    .unwrap()
+                    .timestamp_millis(),
             "Blind Drill timestamps must be shifted away from 2024 history"
         );
         assert!((scaled_d1[cut_idx].close - 100.0).abs() < 1e-6);
 
-        let base_candles: Vec<Candle> = scaled_d1.iter().map(|b| b.to_core_candle(Interval::D1)).collect();
+        let base_candles: Vec<Candle> = scaled_d1
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
         let mut ctrl = ReplayController::new();
         ctrl.start_at_base_index(&base_candles, cut_idx);
 
@@ -1524,6 +1559,9 @@ mod tests {
             &scaled_d1[..=cut_idx],
             Some("1D"),
         );
-        assert!(fired.is_empty(), "Real ticker alert must NEVER fire during unrevealed Blind Drill!");
+        assert!(
+            fired.is_empty(),
+            "Real ticker alert must NEVER fire during unrevealed Blind Drill!"
+        );
     }
 }

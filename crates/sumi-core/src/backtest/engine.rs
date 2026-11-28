@@ -475,13 +475,9 @@ impl PrecomputedFeatures {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
 
-        let sup_lookback = config
-            .risk
-            .support_stop_lookback
-            .or_else(|| {
-                (config.preset == StrategyPresetKind::QmvSupportVpa)
-                    .then_some(p.qmv_support_window)
-            });
+        let sup_lookback = config.risk.support_stop_lookback.or_else(|| {
+            (config.preset == StrategyPresetKind::QmvSupportVpa).then_some(p.qmv_support_window)
+        });
         let prior_support_low = if let Some(w) = sup_lookback.filter(|_| len > 0) {
             let lows: Vec<f64> = candles.iter().map(|c| c.low).collect();
             compute_prior_window_min(&lows, w)
@@ -618,7 +614,9 @@ pub fn run_backtest_with_options(
     config: &BacktestConfig,
     options: BacktestRunOptions,
 ) -> BacktestRunResult {
-    run_backtest_with_shared_catalog_and_magnifier(symbol, timeframe, candles, config, options, None, None)
+    run_backtest_with_shared_catalog_and_magnifier(
+        symbol, timeframe, candles, config, options, None, None,
+    )
 }
 
 /// Runs a deterministic strategy backtest with optional intrabar sub-bars for Bar Magnifier
@@ -1295,7 +1293,8 @@ pub fn run_pit_episodes_backtest(
         );
     }
 
-    let mut features = PrecomputedFeatures::build_with_shared_catalog(causal_candles, &clean_cfg, None);
+    let mut features =
+        PrecomputedFeatures::build_with_shared_catalog(causal_candles, &clean_cfg, None);
     if !symbol.trim().is_empty() {
         features.venue =
             ExchangeVenue::infer_from_symbol_and_preset(&symbol, DataSourcePreset::CustomFile);
@@ -1797,17 +1796,15 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
         let out_bar_idx = if use_absolute_indices { i } else { i - start };
         let valid_open = candle.open.is_finite() && candle.open > 0.0;
         let valid_close = candle.close.is_finite() && candle.close > 0.0;
-        let vn_band = causal_daily_band(features.venue, candles, i, config.enforce_vn_microstructure);
-        let locked_floor_no_bid = vn_band
-            .is_some_and(|b| is_session_locked_floor_no_bid(candle, b));
+        let vn_band =
+            causal_daily_band(features.venue, candles, i, config.enforce_vn_microstructure);
+        let locked_floor_no_bid =
+            vn_band.is_some_and(|b| is_session_locked_floor_no_bid(candle, b));
 
         // STEP A: Execute pending close-of-bar signal from `i - 1` at `Open[i]` (`BT-TIME-001`).
         if let Some(order) = pending_order.take() {
             match order {
-                PendingStrategyOrder::Exit {
-                    signal_bar,
-                    reason,
-                } => {
+                PendingStrategyOrder::Exit { signal_bar, reason } => {
                     if let Some(mut pos) = active_pos.take() {
                         let unlocked_qty = pos.unlocked_quantity_at(
                             i,
@@ -1822,10 +1819,8 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                             // Vietnam `trắng bên mua`: cannot sell into a locked-floor session; defer to next bar!
                             active_pos = Some(pos);
                             if i + 1 < end || allow_handoff_at_end {
-                                pending_order = Some(PendingStrategyOrder::Exit {
-                                    signal_bar,
-                                    reason,
-                                });
+                                pending_order =
+                                    Some(PendingStrategyOrder::Exit { signal_bar, reason });
                             } else {
                                 unexecuted_signals.push(UnexecutedSignal {
                                     signal_bar_index: out_bar_idx,
@@ -2647,7 +2642,13 @@ fn try_open_position_at_open(
         }
         let avg_vol_20: f64 = candles[fill_bar - 20..fill_bar]
             .iter()
-            .map(|b| if b.volume.is_finite() { b.volume.max(0.0) } else { 0.0 })
+            .map(|b| {
+                if b.volume.is_finite() {
+                    b.volume.max(0.0)
+                } else {
+                    0.0
+                }
+            })
             .sum::<f64>()
             / 20.0;
         if avg_vol_20 < config.min_entry_avg_vol_20 {
@@ -2924,7 +2925,13 @@ fn try_scale_in_position_at_open(
     if config.min_entry_avg_vol_20 > 0.0 && fill_bar_abs >= 20 {
         let avg_vol_20: f64 = candles[fill_bar_abs - 20..fill_bar_abs]
             .iter()
-            .map(|b| if b.volume.is_finite() { b.volume.max(0.0) } else { 0.0 })
+            .map(|b| {
+                if b.volume.is_finite() {
+                    b.volume.max(0.0)
+                } else {
+                    0.0
+                }
+            })
             .sum::<f64>()
             / 20.0;
         if avg_vol_20 < config.min_entry_avg_vol_20 {
@@ -3113,7 +3120,10 @@ fn ratchet_trailing_stop_post_close(
         let profit_span = pos.highest_since_entry - pos.entry_price;
         if profit_span >= min_profit_wave {
             let cand_2_3 = (pos.entry_price + (2.0 / 3.0) * profit_span).max(1.0e-8);
-            pos.trailing_stop = Some(pos.trailing_stop.map_or(cand_2_3, |prev| prev.max(cand_2_3)));
+            pos.trailing_stop = Some(
+                pos.trailing_stop
+                    .map_or(cand_2_3, |prev| prev.max(cand_2_3)),
+            );
         }
     }
 
@@ -3481,7 +3491,10 @@ fn evaluate_close_of_bar_order(
         // 4. Wave 5 Pyramiding (`max_pyramiding > 1`): allow same-direction scale-in tranche at `Open[i + 1]`.
         if config.risk.max_pyramiding > 1
             && pos.tranches.len() < config.risk.max_pyramiding
-            && i >= pos.tranches.last().map_or(pos.entry_bar_abs, |t| t.entry_bar_abs)
+            && i >= pos
+                .tranches
+                .last()
+                .map_or(pos.entry_bar_abs, |t| t.entry_bar_abs)
         {
             let same_side_entry = match pos.side {
                 PositionSide::Long => bull_entry,
@@ -3755,8 +3768,18 @@ fn evaluate_preset_signals_at_bar(
                 .copied()
                 .flatten()
                 .unwrap_or(kj);
-            let raw_sa = features.ichi_s3_raw_sa.get(i).copied().flatten().unwrap_or(sa);
-            let raw_sb = features.ichi_s3_raw_sb.get(i).copied().flatten().unwrap_or(sb);
+            let raw_sa = features
+                .ichi_s3_raw_sa
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or(sa);
+            let raw_sb = features
+                .ichi_s3_raw_sb
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or(sb);
             let past_c = candles[i - disp].close;
             let top = sa.max(sb);
             let bot = sa.min(sb);
@@ -3811,10 +3834,7 @@ fn evaluate_preset_signals_at_bar(
                 return (false, false, false, false);
             };
             let trend_ok = close >= m50 && m20 >= m50 * 0.99;
-            let turn_up = pf <= p.qmv_flow_low_zone
-                && cf > pf + 2.0
-                && cs >= ps
-                && cs >= 35.0;
+            let turn_up = pf <= p.qmv_flow_low_zone && cf > pf + 2.0 && cs >= ps && cs >= 35.0;
             let bull = trend_ok && turn_up && close > prev_close && close >= candles[i].open;
 
             let swing_exhausted =
@@ -3870,8 +3890,7 @@ fn evaluate_preset_signals_at_bar(
             (bull, false, long_exit, false)
         }
         StrategyPresetKind::QmvMultiGateConfluence => {
-            let (Some(matrix), Some(pbb)) = (&features.catalog_matrix, &features.proxy_bb)
-            else {
+            let (Some(matrix), Some(pbb)) = (&features.catalog_matrix, &features.proxy_bb) else {
                 return (false, false, false, false);
             };
             let vnidx_ok = if p.qmv_use_vnindex_gate {
@@ -3921,10 +3940,8 @@ fn evaluate_preset_signals_at_bar(
             let req = p.qmv_min_pillars.clamp(3, 4);
             let bull = pillar1_trend && score >= req && close > candles[i].open;
 
-            let vnidx_bear_shock = p.qmv_use_vnindex_gate
-                && !vnidx_ok
-                && close < m20
-                && close < candles[i].open;
+            let vnidx_bear_shock =
+                p.qmv_use_vnindex_gate && !vnidx_ok && close < m20 && close < candles[i].open;
             let trend_lost = close < m50 && close < candles[i].open;
             let climax_top = catalog_bool_at(matrix, "vsa.upthrust", i)
                 && causal_rvol_20_at(candles, i).unwrap_or(0.0) >= 2.2;
@@ -3973,7 +3990,13 @@ fn causal_rvol_20_at(candles: &[Candle], i: usize) -> Option<f64> {
     }
     let sum: f64 = candles[i - 20..i]
         .iter()
-        .map(|b| if b.volume.is_finite() { b.volume.max(0.0) } else { 0.0 })
+        .map(|b| {
+            if b.volume.is_finite() {
+                b.volume.max(0.0)
+            } else {
+                0.0
+            }
+        })
         .sum();
     if sum <= 0.0 {
         return None;

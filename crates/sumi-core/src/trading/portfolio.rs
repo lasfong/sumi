@@ -1017,7 +1017,10 @@ impl TradingSession {
 
         let reference_price = match req.kind {
             OrderKind::Market => {
-                if !candle.close.is_finite() || candle.close <= 0.0 || candle.close > MAX_ORDER_PRICE {
+                if !candle.close.is_finite()
+                    || candle.close <= 0.0
+                    || candle.close > MAX_ORDER_PRICE
+                {
                     return Err(TradingError::InvalidPrice(candle.close));
                 }
                 apply_slippage(candle.close, req.side, self.config.slippage_bps)
@@ -1172,7 +1175,11 @@ impl TradingSession {
             return Err(TradingError::InvalidPrice(new_price));
         }
         let (order_idx, order_side, order_qty, order_sl, order_tp, next_kind) = {
-            let Some((idx, order)) = self.orders.iter().enumerate().find(|(_, o)| o.id == order_id)
+            let Some((idx, order)) = self
+                .orders
+                .iter()
+                .enumerate()
+                .find(|(_, o)| o.id == order_id)
             else {
                 return Err(TradingError::OrderNotFound(order_id));
             };
@@ -1782,9 +1789,10 @@ impl TradingSession {
                         // Re-evaluate pessimistic SL-before-TP (`DEF-005`) if a pending order
                         // opened a new position mid-bar whose SL & TP are BOTH touched by this bar!
                         if !had_position_before
-                            && let Some((sl, tp, pos_side)) = self.open_position.as_ref().and_then(|p| {
-                                Some((p.stop_loss?, p.take_profit?, p.side))
-                            })
+                            && let Some((sl, tp, pos_side)) = self
+                                .open_position
+                                .as_ref()
+                                .and_then(|p| Some((p.stop_loss?, p.take_profit?, p.side)))
                         {
                             let dual_hit = match pos_side {
                                 PositionSide::Long => {
@@ -1938,13 +1946,12 @@ impl TradingSession {
         }
         // Audit Fix #5: `Limit` orders must never fill worse than their limit price unless
         // the caller explicitly enables `apply_slippage_to_limits` for stress testing.
-        let exec_price = if matches!(kind, OrderKind::Limit { .. })
-            && !self.config.apply_slippage_to_limits
-        {
-            raw_trigger_price
-        } else {
-            apply_slippage(raw_trigger_price, side, self.config.slippage_bps)
-        };
+        let exec_price =
+            if matches!(kind, OrderKind::Limit { .. }) && !self.config.apply_slippage_to_limits {
+                raw_trigger_price
+            } else {
+                apply_slippage(raw_trigger_price, side, self.config.slippage_bps)
+            };
         match self.validate_execution_capacity(side, qty, exec_price) {
             Err(err) => {
                 self.orders[ord_idx].status = OrderStatus::Rejected {

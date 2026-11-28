@@ -6,10 +6,13 @@ use tauri::State;
 use crate::error::{DesktopError, DesktopResult};
 use crate::state::AppState;
 use crate::sync::{
-    BidirectionalFolderSyncResult, DoraemiTransportStatusDto, SumiWorkspaceBundleV1, SyncStatusDto,
-    WorkspaceMergeReport, default_export_bundle_path, get_sync_status,
-    inspect_doraemi_transport_status, load_sync_config, merge_bundle_into_store,
-    read_bundle_verified, save_sync_config, sync_bidirectional_folder, write_bundle_atomic,
+    BidirectionalFolderSyncResult, DoraemiCloudPullResultDto, DoraemiCloudPushResultDto,
+    DoraemiTransportStatusDto, SumiWorkspaceBundleV1, SyncStatusDto, WorkspaceMergeReport,
+    default_export_bundle_path, doraemi_cloud_pull_workspace,
+    doraemi_cloud_push_workspace_and_verdicts, get_sync_status, inspect_doraemi_transport_status,
+    load_sync_config, login_doraemi_oauth_standalone, logout_sumi_standalone_doraemi,
+    merge_bundle_into_store, read_bundle_verified, save_sync_config, sync_bidirectional_folder,
+    write_bundle_atomic,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,4 +154,38 @@ pub async fn sync_folder_now(
 #[tauri::command]
 pub async fn sync_get_doraemi_status() -> DesktopResult<DoraemiTransportStatusDto> {
     Ok(inspect_doraemi_transport_status())
+}
+
+#[tauri::command]
+pub async fn sync_doraemi_push_now(
+    state: State<'_, AppState>,
+) -> DesktopResult<DoraemiCloudPushResultDto> {
+    let ws = state.workspace.clone();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    doraemi_cloud_push_workspace_and_verdicts(&ws, &data_dir, &config_dir, None).await
+}
+
+#[tauri::command]
+pub async fn sync_doraemi_pull_now(
+    state: State<'_, AppState>,
+) -> DesktopResult<DoraemiCloudPullResultDto> {
+    let ws = state.workspace.clone();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    doraemi_cloud_pull_workspace(&ws, &data_dir, &config_dir, None).await
+}
+
+#[tauri::command]
+pub async fn sync_doraemi_login_oauth(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+) -> DesktopResult<DoraemiTransportStatusDto> {
+    let cfg = load_sync_config(&state.config_dir);
+    login_doraemi_oauth_standalone(base_url.as_deref(), Some(&cfg.device_id)).await
+}
+
+#[tauri::command]
+pub async fn sync_doraemi_logout() -> DesktopResult<DoraemiTransportStatusDto> {
+    logout_sumi_standalone_doraemi(None)
 }

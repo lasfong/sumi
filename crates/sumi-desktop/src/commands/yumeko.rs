@@ -9,6 +9,7 @@ use sumi_yumeko_bridge::{
 use tauri::State;
 
 use crate::commands::analog_cone::compute_analog_cone;
+use crate::deeplink::{YumekoLaunchResultDto, launch_or_focus_yumeko, normalize_plain_symbol};
 use crate::error::{DesktopError, DesktopResult};
 use crate::state::AppState;
 
@@ -193,4 +194,67 @@ pub async fn yumeko_verify_research_export(
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskYumekoResponseDto {
+    pub launch: YumekoLaunchResultDto,
+    pub verdict_receipt: Option<ExportedVerdictReceipt>,
+}
+
+/// 1-click "Hỏi Yumeko AI (KT01)": exports fresh `KT01GateVerdictV1` into
+/// `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/<SYM>_<sha8>.json` (non-fatal if bars are sparse)
+/// and focuses/launches `Yumeko.app` / `yumeko-desktop.exe` over loopback IPC or URL scheme.
+#[tauri::command]
+pub async fn yumeko_ask_ai(
+    state: State<'_, AppState>,
+    ticker: String,
+    interval: Option<String>,
+    as_of: Option<String>,
+) -> DesktopResult<AskYumekoResponseDto> {
+    let tf = interval
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1D")
+        .to_owned();
+
+    // Attempt full KT01 verdict export into Yumeko's evidence dropzone first
+    let verdict_receipt =
+        yumeko_export_kt01_verdict(state.clone(), ticker.clone(), as_of.clone(), Some(true))
+            .await
+            .ok();
+
+    let eff_sym = verdict_receipt
+        .as_ref()
+        .map(|r| r.verdict.symbol.clone())
+        .unwrap_or_else(|| normalize_plain_symbol(&ticker));
+    let eff_as_of = verdict_receipt
+        .as_ref()
+        .map(|r| r.verdict.as_of.clone())
+        .or(as_of);
+    let evidence_path = verdict_receipt.as_ref().and_then(|r| {
+        r.yumeko_dropzone_path
+            .clone()
+            .or_else(|| Some(r.json_path.clone()))
+    });
+
+    let launch = tokio::task::spawn_blocking(move || {
+        launch_or_focus_yumeko(
+            &eff_sym,
+            &tf,
+            eff_as_of.as_deref(),
+            evidence_path.as_deref(),
+            None,
+        )
+        .map_err(DesktopError::Internal)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    Ok(AskYumekoResponseDto {
+        launch,
+        verdict_receipt,
+    })
 }

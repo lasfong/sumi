@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    Sumi Supercharts v3.0 — Windows 10/11 (x64 WebView2) Portable + Installer Build Script
+    Sumi Supercharts v3.1 — Windows 10/11 (x64 WebView2) Portable + Installer Build Script
 .DESCRIPTION
     Mirrors Yumeko's `scripts/build-windows-app.ps1` architecture:
     - Clean-slate compatible (requires only Rust MSVC toolchain + Node.js >= 20; zero hardcoded paths)
-    - Produces portable package in `dist-windows\Sumi\` + `Sumi-Supercharts-v3.0.0-windows-x64.zip`
+    - Produces portable package in `dist-windows\Sumi\` + `Sumi-Supercharts-v3.1.0-windows-x64.zip`
     - Generates `sumi.cmd` launcher & optional desktop shortcut / `%LOCALAPPDATA%\Programs\Sumi` install
     - Registers `HKCU\Software\Classes\sumi` URI scheme (`sumi://inspect?...`) without admin rights
     - Optional `-BuildInstaller` invokes `tauri build` for NSIS / MSI installers.
@@ -27,7 +27,7 @@ $StageDir = Join-Path $DistRoot "Sumi"
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.0.0" }
+$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.1.0" }
 
 Write-Host "==> Building Sumi Supercharts v$Version for Windows x64" -ForegroundColor Cyan
 
@@ -80,6 +80,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 $DesktopExe = Join-Path $TargetDir "release\sumi-desktop.exe"
 if (-not (Test-Path $DesktopExe)) { throw "Missing release executable: $DesktopExe" }
+Copy-Item $DesktopExe (Join-Path $StageDir "sumi-desktop.exe")
 Copy-Item $DesktopExe (Join-Path $StageDir "Sumi Supercharts.exe")
 
 $CliExe = Join-Path $TargetDir "release\sumi.exe"

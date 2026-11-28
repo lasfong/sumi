@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Star,
 } from 'lucide-react'
 import * as api from '../api/tauri'
@@ -59,8 +60,26 @@ export const YumekoQmvPanel: React.FC = () => {
   const [exportCheckDir, setExportCheckDir] = useState('')
   const [exportCheckRes, setExportCheckRes] = useState<ResearchExportVerificationDto | null>(null)
   const [checkingDir, setCheckingDir] = useState(false)
+  const [askingYumeko, setAskingYumeko] = useState(false)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+
+  const handleAskYumekoAi = async () => {
+    if (askingYumeko || !activePane) return
+    setAskingYumeko(true)
+    try {
+      const res = await api.yumekoAskAi(activePane.ticker, activePane.interval, yumekoAsOf)
+      if (res.verdictReceipt) {
+        useWorkspaceStore.setState({ lastExportedReceipt: res.verdictReceipt })
+        void useWorkspaceStore.getState().refreshExportedVerdicts()
+      }
+      pushToast('success', res.launch.message)
+    } catch (err) {
+      pushToast('error', `Không thể mở Yumeko AI: ${String(err)}`)
+    } finally {
+      setAskingYumeko(false)
+    }
+  }
   const replay = useWorkspaceStore((s) => s.replay)
   if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
     return (
@@ -253,15 +272,27 @@ export const YumekoQmvPanel: React.FC = () => {
             advisory_only
           </span>
         </div>
-        <button
-          type="button"
-          disabled={exportingKt01}
-          onClick={() => void exportActiveKt01Verdict(true)}
-          className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-60"
-        >
-          <FileCheck2 className="w-3.5 h-3.5" />
-          <span>{exportingKt01 ? 'Đang tính MTF + AFC + SHA-256...' : 'Đánh giá & Xuất KT01 Verdict'}</span>
-        </button>
+        <div className="grid grid-cols-1 gap-1.5">
+          <button
+            type="button"
+            disabled={exportingKt01}
+            onClick={() => void exportActiveKt01Verdict(true)}
+            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-60"
+          >
+            <FileCheck2 className="w-3.5 h-3.5" />
+            <span>{exportingKt01 ? 'Đang tính MTF + AFC + SHA-256...' : 'Đánh giá & Xuất KT01 Verdict'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={askingYumeko}
+            onClick={() => void handleAskYumekoAi()}
+            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-60"
+            title="Tự xuất bằng chứng KT01 ra thư mục chung và bật thẳng cửa sổ Chat AI của Yumeko.app"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>{askingYumeko ? 'Đang gửi sang Yumeko AI...' : 'Hỏi Yumeko AI (Gửi KT01)'}</span>
+          </button>
+        </div>
 
         {lastExportedReceipt && (
           <div

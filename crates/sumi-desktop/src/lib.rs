@@ -5,6 +5,7 @@ pub mod deeplink;
 pub mod error;
 pub mod state;
 pub mod sync;
+pub mod vault;
 pub mod workspace_db;
 
 use tauri::Manager;
@@ -74,13 +75,17 @@ pub fn run() {
             commands::market::get_corporate_events,
             commands::market::get_symbol_fundamentals,
             commands::market::get_compare_series,
-            // Cross-Device Workspace Sync v1 (Mac <-> Windows PC, .sumi.json + Folder Merge + Doraemi Status)
+            // Cross-Device Workspace Sync v1/v2 (Mac <-> Windows PC, .sumi.json + Folder Merge + Doraemi Cloud Sync)
             commands::sync::sync_get_status,
             commands::sync::sync_export_bundle,
             commands::sync::sync_import_bundle,
             commands::sync::sync_configure_folder,
             commands::sync::sync_folder_now,
             commands::sync::sync_get_doraemi_status,
+            commands::sync::sync_doraemi_push_now,
+            commands::sync::sync_doraemi_pull_now,
+            commands::sync::sync_doraemi_login_oauth,
+            commands::sync::sync_doraemi_logout,
             // Workspace, Layouts, Drawings, Indicators, Watchlists, Alerts
             commands::workspace::load_workspace_bootstrap,
             commands::workspace::save_workspace_settings,
@@ -167,13 +172,14 @@ pub fn run() {
             commands::scanner::delete_screen,
             // AFC — Analog Forecast Cone (Dual-Horizon PIT Probability Fan)
             commands::analog_cone::compute_analog_cone,
-            // Yumeko v3.0 Read-Only Top-Down Bridge & KT01 Evidence Exporter (Wave 2)
+            // Yumeko v3.1 Companion Bridge & KT01 Evidence Exporter
             commands::yumeko::yumeko_get_bridge_status,
             commands::yumeko::yumeko_get_topdown_context,
             commands::yumeko::yumeko_get_qmv_series,
             commands::yumeko::yumeko_export_kt01_verdict,
             commands::yumeko::yumeko_list_exported_verdicts,
             commands::yumeko::yumeko_verify_research_export,
+            commands::yumeko::yumeko_ask_ai,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");
@@ -351,7 +357,8 @@ mod tests {
             )
             .unwrap();
             let ws = WorkspaceStore::open(&legacy_ws_path).unwrap();
-            ws.create_watchlist("wl_legacy_test", "Legacy Test").unwrap();
+            ws.create_watchlist("wl_legacy_test", "Legacy Test")
+                .unwrap();
         }
 
         let receipt = crate::state::migrate_legacy_databases_into(&target_dir, Some(&legacy_dir))

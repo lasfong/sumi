@@ -342,7 +342,8 @@ pub fn sqlite_backup_atomic(source_db: &Path, target_db: &Path) -> Result<Sqlite
             let backup = Backup::new(&src_conn, &mut dst_conn)?;
             backup.run_to_completion(256, Duration::from_millis(5), None)?;
         }
-        let integrity: String = dst_conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+        let integrity: String =
+            dst_conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
         if !integrity.eq_ignore_ascii_case("ok") {
             let _ = fs::remove_file(&tmp_target);
             return Err(DataError::Storage(format!(
@@ -461,12 +462,10 @@ pub fn count_missing_vn_sessions(cached_latest_ms: i64, expected_latest_ms: i64)
 #[must_use]
 pub fn format_ymd_utc(ts_ms: i64) -> String {
     let secs = ts_ms.div_euclid(1_000);
-    Utc.timestamp_opt(secs, 0)
-        .single()
-        .map_or_else(
-            || NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().to_string(),
-            |d| d.format("%Y-%m-%d").to_string(),
-        )
+    Utc.timestamp_opt(secs, 0).single().map_or_else(
+        || NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().to_string(),
+        |d| d.format("%Y-%m-%d").to_string(),
+    )
 }
 
 #[cfg(test)]

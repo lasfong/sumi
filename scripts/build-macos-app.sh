@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v3.0 — macOS .app / .dmg Release Packager
+# Sumi Supercharts v3.1 — macOS .app / .dmg Release Packager
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
 #   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary
-#   - Packages `Sumi Supercharts.app` with `CFBundleURLTypes` (`sumi://` URI scheme)
+#   - Packages `Sumi.app` with `CFBundleURLTypes` (`sumi://` URI scheme)
 #   - Applies ad-hoc `codesign --force --deep --sign -` (no Apple Developer ID needed)
-#   - Installs to `~/Applications/Sumi Supercharts.app` & registers Spotlight / LaunchServices
+#   - Installs to `~/Applications/Sumi.app` & registers Spotlight / LaunchServices
 #   - Optional `--dmg` creates a compressed distributable `.dmg` in `dist-macos/`
 #   - Zero hardcoded user paths; runs on any Apple Silicon or Intel Mac.
 # ==============================================================================
@@ -14,7 +14,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APP_NAME="Sumi Supercharts"
+APP_NAME="Sumi"
+DISPLAY_NAME="Sumi Supercharts"
 BUNDLE_ID="com.sumi.supercharts"
 INSTALL_DIR="${HOME}/Applications"
 DIST_DIR="${REPO_ROOT}/dist-macos"
@@ -48,8 +49,8 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-3.0.0}"
-echo "==> Building ${APP_NAME} v${VERSION} for macOS ($(uname -m))"
+VERSION="${VERSION:-3.1.0}"
+echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."
 npm --prefix "${REPO_ROOT}/ui" ci --no-audit --no-fund >/dev/null 2>&1 || npm --prefix "${REPO_ROOT}/ui" install --no-audit --no-fund
@@ -143,10 +144,17 @@ codesign --force --deep --sign - "${STAGE_APP}"
 
 if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   mkdir -p "${INSTALL_DIR}"
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  # Remove legacy v3.0 bundle name so Spotlight & LaunchServices point cleanly to ~/Applications/Sumi.app
+  if [[ -d "${INSTALL_DIR}/Sumi Supercharts.app" ]]; then
+    if [[ -x "${LSREGISTER}" ]]; then
+      "${LSREGISTER}" -u "${INSTALL_DIR}/Sumi Supercharts.app" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${INSTALL_DIR}/Sumi Supercharts.app"
+  fi
   rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
   cp -R "${STAGE_APP}" "${INSTALL_DIR}/${APP_NAME}.app"
   # Register URI handler (`sumi://`) with macOS LaunchServices
-  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -f "${INSTALL_DIR}/${APP_NAME}.app" || true
   fi

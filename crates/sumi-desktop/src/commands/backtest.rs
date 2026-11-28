@@ -10,8 +10,8 @@ use sumi_core::backtest::{
     StrategyDirectionMode, StrategyParams, StrategyPresetKind, SweepRankingMetric, SweepVariantRow,
     WalkForwardConfig, WalkForwardFoldResult, WalkForwardVerdict,
     compute_advanced_tearsheet_analytics, render_backtest_report_html, run_all_presets_battle,
-    run_backtest_with_magnifier, run_monte_carlo_bootstrap,
-    run_parameter_sweep, run_portfolio_backtest, run_walk_forward_validation_with_magnifier,
+    run_backtest_with_magnifier, run_monte_carlo_bootstrap, run_parameter_sweep,
+    run_portfolio_backtest, run_walk_forward_validation_with_magnifier,
 };
 use sumi_core::data::{DataSourcePreset, Timeframe, WatchlistFeedEntry};
 use sumi_core::model::Candle;
@@ -598,7 +598,9 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
     cfg
 }
 
-fn load_vnindex_non_downtrend_days(state: &AppState) -> Option<std::sync::Arc<std::collections::BTreeSet<i64>>> {
+fn load_vnindex_non_downtrend_days(
+    state: &AppState,
+) -> Option<std::sync::Arc<std::collections::BTreeSet<i64>>> {
     let key = SymbolKey::parse("HOSE:VNINDEX").ok()?;
     let series = SeriesKey::new(&key, Interval::D1, Adjustment::Splits);
     let res = state
@@ -801,9 +803,9 @@ fn load_intrabar_magnifier_candles(
     let first_ms = outer_candles
         .first()
         .map_or(0, |c| c.timestamp.saturating_mul(1_000));
-    let last_ms = outer_candles
-        .last()
-        .map_or(i64::MAX, |c| c.timestamp.saturating_add(86_400).saturating_mul(1_000));
+    let last_ms = outer_candles.last().map_or(i64::MAX, |c| {
+        c.timestamp.saturating_add(86_400).saturating_mul(1_000)
+    });
 
     for sub_iv in [Interval::H1, Interval::M15] {
         let series = SeriesKey::new(&sym, sub_iv, Adjustment::Splits);
@@ -1122,9 +1124,9 @@ pub async fn run_strategy_portfolio(
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("inverse_vol" | "inv_vol") => PortfolioWeightingMode::CausalInverseVolatility {
-            lookback_bars: 20,
-        },
+        Some("inverse_vol" | "inv_vol") => {
+            PortfolioWeightingMode::CausalInverseVolatility { lookback_bars: 20 }
+        }
         _ => PortfolioWeightingMode::EqualWeight,
     };
 
@@ -1200,10 +1202,7 @@ pub struct ExportBacktestHtmlResponse {
 }
 
 fn parse_ranking_metric(raw: Option<&str>) -> SweepRankingMetric {
-    match raw
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("return" | "total_return") => SweepRankingMetric::TotalReturnPct,
         Some("calmar") => SweepRankingMetric::CalmarRatio,
         Some("profit_factor" | "pf") => SweepRankingMetric::ProfitFactor,

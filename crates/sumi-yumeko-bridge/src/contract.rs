@@ -10,7 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sumi_data::{OhlcvBar, canonicalize_bar_timestamp_ms, Interval};
+use sumi_data::{Interval, OhlcvBar, canonicalize_bar_timestamp_ms};
 use thiserror::Error;
 
 pub const SUMI_CONTRACT_VERSION_V1: &str = "yumeko_sumi_contract_v1";

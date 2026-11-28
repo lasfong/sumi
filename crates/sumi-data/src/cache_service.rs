@@ -285,7 +285,9 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
             .query_cache_with_ram(&req.key, req.mode, req.limit)
             .await?;
         if cached.bars.is_empty()
-            && let Some(rolled) = self.try_rollup_from_local_cache(&req.key, req.mode, req.limit).await?
+            && let Some(rolled) = self
+                .try_rollup_from_local_cache(&req.key, req.mode, req.limit)
+                .await?
         {
             cached = rolled;
         }
@@ -1019,11 +1021,8 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
                 if raw.bars.is_empty() {
                     continue;
                 }
-                let candles: Vec<sumi_core::model::Candle> = raw
-                    .bars
-                    .iter()
-                    .map(|b| b.to_core_candle(src_iv))
-                    .collect();
+                let candles: Vec<sumi_core::model::Candle> =
+                    raw.bars.iter().map(|b| b.to_core_candle(src_iv)).collect();
 
                 let aggregated = if target_tf == sumi_core::data::Timeframe::H4 && is_vn_exchange {
                     sumi_core::data::aggregate_ohlcv_vn_session_h4(&candles)
@@ -1674,7 +1673,11 @@ mod tests {
             .get_bars(&BarsRequest::init(mn1_key, 100))
             .await
             .expect("offline 1M rollup");
-        assert_eq!(mn1_page.bars.len(), 3, "Jan + Feb + Mar 2025 => 3 monthly bars");
+        assert_eq!(
+            mn1_page.bars.len(),
+            3,
+            "Jan + Feb + Mar 2025 => 3 monthly bars"
+        );
         assert!((mn1_page.bars.last().unwrap().close - d1_bars.last().unwrap().close).abs() < 1e-6);
     }
 }

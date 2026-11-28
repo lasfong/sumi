@@ -814,8 +814,8 @@ pub(crate) fn compute_trade_plan_inner(
         entry_timestamp: effective_entry_secs,
     };
 
-    let plan =
-        compute_trade_plan(&core_in).map_err(|e| DesktopError::Validation(e.message().to_owned()))?;
+    let plan = compute_trade_plan(&core_in)
+        .map_err(|e| DesktopError::Validation(e.message().to_owned()))?;
 
     Ok(TradePlanResponseDto {
         ticker: if is_masked_blind {
@@ -1123,10 +1123,7 @@ pub async fn compute_replay_debrief_cmd(
     let idx = broker
         .cursor_index
         .min(broker.base_candles.len().saturating_sub(1));
-    let mark_price = broker
-        .base_candles
-        .get(idx)
-        .map_or(0.0, |c| c.close);
+    let mark_price = broker.base_candles.get(idx).map_or(0.0, |c| c.close);
     let cutoff = replay_linked
         .then(|| broker.base_candles.get(idx).map(|c| c.timestamp))
         .flatten();
@@ -1195,7 +1192,14 @@ mod tests {
         let bars: Vec<OhlcvBar> = (0..40_i64)
             .map(|i| {
                 let p = 98.0 + (i as f64) * 0.15;
-                OhlcvBar::new(base_ms + i * 86_400_000, p - 0.5, p + 1.0, p - 1.0, p, 250_000.0)
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 0.5,
+                    p + 1.0,
+                    p - 1.0,
+                    p,
+                    250_000.0,
+                )
             })
             .collect();
         let res = compute_volume_structure_from_bars(
@@ -1208,9 +1212,14 @@ mod tests {
             Some(bars[5].timestamp),
         );
         assert_eq!(res.ticker, "MÃ ẨN #4242");
-        let vp = res.volume_profile.expect("volume profile computed on Blind Drill alias");
+        let vp = res
+            .volume_profile
+            .expect("volume profile computed on Blind Drill alias");
         assert!(vp.poc_price > 95.0 && vp.poc_price < 110.0);
-        assert!(!res.avwap.is_empty(), "AVWAP computed cleanly on Blind Drill alias");
+        assert!(
+            !res.avwap.is_empty(),
+            "AVWAP computed cleanly on Blind Drill alias"
+        );
     }
 
     #[test]

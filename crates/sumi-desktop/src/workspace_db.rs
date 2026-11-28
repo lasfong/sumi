@@ -427,8 +427,14 @@ impl WorkspaceStore {
     }
 
     fn default_qmv_watchlists() -> Vec<(&'static str, &'static str, i32, Vec<String>)> {
-        let qmv30: Vec<String> = QMV30_SYMBOLS.iter().map(|s| qmv_prefixed_ticker(s)).collect();
-        let qmv60: Vec<String> = QMV60_SYMBOLS.iter().map(|s| qmv_prefixed_ticker(s)).collect();
+        let qmv30: Vec<String> = QMV30_SYMBOLS
+            .iter()
+            .map(|s| qmv_prefixed_ticker(s))
+            .collect();
+        let qmv60: Vec<String> = QMV60_SYMBOLS
+            .iter()
+            .map(|s| qmv_prefixed_ticker(s))
+            .collect();
         let core10: Vec<String> = YUMEKO_CORE10_SYMBOLS
             .iter()
             .map(|s| qmv_prefixed_ticker(s))
@@ -454,12 +460,7 @@ impl WorkspaceStore {
                 2,
                 core10,
             ),
-            (
-                "wl_qmv_dt1",
-                "Dòng Tiền Loại 1 (DT1 — Tạo Lập)",
-                3,
-                dt1,
-            ),
+            ("wl_qmv_dt1", "Dòng Tiền Loại 1 (DT1 — Tạo Lập)", 3, dt1),
             (
                 "wl_vn_indices",
                 "Chỉ Số & Rào Chắn Thị Trường VN",
@@ -1025,9 +1026,8 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
-        let mut stmt = conn.prepare(
-            "SELECT ticker, color, updated_at_ms FROM symbol_flags ORDER BY ticker ASC",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT ticker, color, updated_at_ms FROM symbol_flags ORDER BY ticker ASC")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(SymbolFlagRecord {
@@ -1049,10 +1049,9 @@ impl WorkspaceStore {
             ));
         }
         let updated_at_ms = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+            let conn = self.conn.lock().map_err(|_| {
+                DesktopError::Internal("workspace sqlite mutex poisoned".to_owned())
+            })?;
             Self::next_causal_ts_locked(&conn, "symbol_flag", &norm_ticker)
         };
         let rec = SymbolFlagRecord {
@@ -1209,7 +1208,9 @@ impl WorkspaceStore {
                 Ok(PriceAlertRecord {
                     id: r.get(0)?,
                     ticker: r.get(1)?,
-                    alert_kind: r.get::<_, Option<String>>(2)?.unwrap_or_else(default_alert_kind),
+                    alert_kind: r
+                        .get::<_, Option<String>>(2)?
+                        .unwrap_or_else(default_alert_kind),
                     condition: r.get(3)?,
                     target_price: r.get(4)?,
                     interval: r.get(5)?,
@@ -1366,7 +1367,10 @@ impl WorkspaceStore {
         Ok(log)
     }
 
-    pub fn list_alert_trigger_logs(&self, limit: usize) -> DesktopResult<Vec<AlertTriggerLogRecord>> {
+    pub fn list_alert_trigger_logs(
+        &self,
+        limit: usize,
+    ) -> DesktopResult<Vec<AlertTriggerLogRecord>> {
         let conn = self
             .conn
             .lock()
@@ -1937,10 +1941,7 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    pub fn get_replay_session(
-        &self,
-        id: &str,
-    ) -> DesktopResult<Option<SavedReplaySessionRecord>> {
+    pub fn get_replay_session(&self, id: &str) -> DesktopResult<Option<SavedReplaySessionRecord>> {
         let conn = self
             .conn
             .lock()
@@ -2054,9 +2055,8 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
-        let mut stmt = conn.prepare(
-            "SELECT key, value_json, updated_at_ms FROM kv_store ORDER BY key ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT key, value_json, updated_at_ms FROM kv_store ORDER BY key ASC")?;
         let rows = stmt
             .query_map([], |r| {
                 let raw: String = r.get(1)?;
@@ -2071,7 +2071,12 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    pub fn set_kv_with_ts(&self, key: &str, value: &Value, updated_at_ms: i64) -> DesktopResult<()> {
+    pub fn set_kv_with_ts(
+        &self,
+        key: &str,
+        value: &Value,
+        updated_at_ms: i64,
+    ) -> DesktopResult<()> {
         let conn = self
             .conn
             .lock()
@@ -2143,8 +2148,14 @@ impl WorkspaceStore {
                 pane_id,
                 group_id,
                 points: serde_json::from_str(&points_raw)?,
-                styles: styles_raw.as_deref().map(serde_json::from_str).transpose()?,
-                extend_data: extend_raw.as_deref().map(serde_json::from_str).transpose()?,
+                styles: styles_raw
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                extend_data: extend_raw
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 lock,
                 visible,
                 mode,
@@ -2231,7 +2242,10 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    pub fn upsert_journal_annotation_with_ts(&self, rec: &JournalAnnotationRecord) -> DesktopResult<()> {
+    pub fn upsert_journal_annotation_with_ts(
+        &self,
+        rec: &JournalAnnotationRecord,
+    ) -> DesktopResult<()> {
         let conn = self
             .conn
             .lock()
@@ -2269,7 +2283,11 @@ impl WorkspaceStore {
 
     /// LWW-guarded full watchlist upsert preserving Unicode `###SECTION:...` casing (`W6-02`).
     /// Returns `Ok(true)` if inserted/updated, or `Ok(false)` if local `updated_at_ms` is strictly newer.
-    pub fn upsert_watchlist_full(&self, group: &WatchlistGroup, updated_at_ms: i64) -> DesktopResult<bool> {
+    pub fn upsert_watchlist_full(
+        &self,
+        group: &WatchlistGroup,
+        updated_at_ms: i64,
+    ) -> DesktopResult<bool> {
         let mut conn = self
             .conn
             .lock()
@@ -2376,7 +2394,10 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    pub fn save_indicator_template_with_ts(&self, tpl: &IndicatorTemplateRecord) -> DesktopResult<()> {
+    pub fn save_indicator_template_with_ts(
+        &self,
+        tpl: &IndicatorTemplateRecord,
+    ) -> DesktopResult<()> {
         let conn = self
             .conn
             .lock()
@@ -2393,12 +2414,21 @@ impl WorkspaceStore {
                 updated_at_ms = excluded.updated_at_ms
             WHERE excluded.updated_at_ms >= indicator_templates.updated_at_ms
             "#,
-            params![&tpl.id, &tpl.name, &tpl.description, json_str, tpl.updated_at_ms],
+            params![
+                &tpl.id,
+                &tpl.name,
+                &tpl.description,
+                json_str,
+                tpl.updated_at_ms
+            ],
         )?;
         Ok(())
     }
 
-    pub fn save_replay_session_with_ts(&self, session: &SavedReplaySessionRecord) -> DesktopResult<()> {
+    pub fn save_replay_session_with_ts(
+        &self,
+        session: &SavedReplaySessionRecord,
+    ) -> DesktopResult<()> {
         let conn = self
             .conn
             .lock()
@@ -2473,10 +2503,9 @@ impl WorkspaceStore {
     ) -> DesktopResult<SavedScreenRecord> {
         let clean_id = id.trim().to_owned();
         let now_ms = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+            let conn = self.conn.lock().map_err(|_| {
+                DesktopError::Internal("workspace sqlite mutex poisoned".to_owned())
+            })?;
             Self::next_causal_ts_locked(&conn, "saved_screen", &clean_id)
         };
         let rec = SavedScreenRecord {
@@ -2651,7 +2680,11 @@ mod tests {
 
         // Saved Screener Presets (v6, Wave 4) roundtrip + tombstone
         let scr = store
-            .save_screen("scr_1", "QMV30 Breakout", &json!({"exchangeFilter": "QMV30", "maxPe": 15}))
+            .save_screen(
+                "scr_1",
+                "QMV30 Breakout",
+                &json!({"exchangeFilter": "QMV30", "maxPe": 15}),
+            )
             .unwrap();
         assert_eq!(scr.name, "QMV30 Breakout");
         assert_eq!(store.list_saved_screens().unwrap().len(), 1);
@@ -2666,7 +2699,9 @@ mod tests {
         );
 
         // Wave 5 Watchlist Pro (v7): rename, reorder (including ###SECTION headers), symbol flags + tombstone
-        store.rename_watchlist("wl_qmv30", "QMV30 Core Pro").unwrap();
+        store
+            .rename_watchlist("wl_qmv30", "QMV30 Core Pro")
+            .unwrap();
         let renamed = store.list_watchlists().unwrap();
         assert_eq!(renamed[0].name, "QMV30 Core Pro");
 

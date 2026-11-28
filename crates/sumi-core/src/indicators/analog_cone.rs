@@ -399,11 +399,7 @@ impl Aabb20 {
     }
 
     #[inline]
-    fn lower_bound_dist_sq(
-        &self,
-        q: &[f32; ANALOG_CONE_DIM],
-        w: &[f32; ANALOG_CONE_DIM],
-    ) -> f32 {
+    fn lower_bound_dist_sq(&self, q: &[f32; ANALOG_CONE_DIM], w: &[f32; ANALOG_CONE_DIM]) -> f32 {
         let mut acc = 0.0_f32;
         for d in 0..ANALOG_CONE_DIM {
             let qd = q[d];
@@ -414,10 +410,7 @@ impl Aabb20 {
     }
 }
 
-fn kd_partition_in_place(
-    slice: &mut [(AnalogEntryMeta, [f32; ANALOG_CONE_DIM])],
-    depth: usize,
-) {
+fn kd_partition_in_place(slice: &mut [(AnalogEntryMeta, [f32; ANALOG_CONE_DIM])], depth: usize) {
     if slice.len() <= KD_LEAF_SIZE {
         return;
     }
@@ -1227,8 +1220,11 @@ impl AnalogMemoryBank {
         // All 20 causal features have exact finite support `<= 60` bars (`Donchian 60D`, `ProxyBB T50` + 1 prev close, `YZ20`),
         // so slicing the trailing 66 bars produces 100% bit-identical features in `< 20 µs`.
         let tail_start = causal_q.len().saturating_sub(ANALOG_CONE_WARMUP_BARS + 1);
-        let (q_feats_vec, q_yz_vec) =
-            compute_symbol_features_with_context(&causal_q[tail_start..], &self.market_context, false);
+        let (q_feats_vec, q_yz_vec) = compute_symbol_features_with_context(
+            &causal_q[tail_start..],
+            &self.market_context,
+            false,
+        );
         let q_last_idx = q_feats_vec.len() - 1;
         let q_raw = q_feats_vec[q_last_idx].ok_or(AnalogConeError::InsufficientQueryHistory {
             available: q_end,
@@ -1254,7 +1250,10 @@ impl AnalogMemoryBank {
         let sqs = &self.prefix_sum_sq[pit_upper];
 
         let effective_profile = if cfg.weight_profile == AnalogWeightProfile::MarketAware
-            && (!self.has_vnindex || !venue.is_vn_cash_equity() && venue != ExchangeVenue::Vn30Futures && venue != ExchangeVenue::VnIndexBenchmark)
+            && (!self.has_vnindex
+                || !venue.is_vn_cash_equity()
+                    && venue != ExchangeVenue::Vn30Futures
+                    && venue != ExchangeVenue::VnIndexBenchmark)
         {
             AnalogWeightProfile::EndogenousOnly
         } else {
@@ -1300,15 +1299,14 @@ impl AnalogMemoryBank {
                 continue;
             }
             let max_bar_excl = (ts_cut - req_offset) as u32;
-            let settled_end = sym
-                .valid_bar_indices
-                .partition_point(|&b| b < max_bar_excl);
+            let settled_end = sym.valid_bar_indices.partition_point(|&b| b < max_bar_excl);
             pit_settled_count += settled_end;
 
             if settled_end > 0 {
-                let fast_bar_min = sym.timestamps[..ts_cut].partition_point(|&ts| ts < fast_min_ts) as u32;
-                let fast_v_start = sym.valid_bar_indices[..settled_end]
-                    .partition_point(|&b| b < fast_bar_min);
+                let fast_bar_min =
+                    sym.timestamps[..ts_cut].partition_point(|&ts| ts < fast_min_ts) as u32;
+                let fast_v_start =
+                    sym.valid_bar_indices[..settled_end].partition_point(|&b| b < fast_bar_min);
                 fast_settled_count += settled_end - fast_v_start;
             }
         }
@@ -1403,7 +1401,8 @@ impl AnalogMemoryBank {
         project_ohlc_paths_in_place(&mut deep_paths, anchor_close, venue, resolved_unit);
 
         // 8. Precompute statutory cumulative floor/ceiling envelope for steps `1..=H`.
-        let cum_bands = compute_cumulative_venue_bands(venue, anchor_close, resolved_unit, cfg.horizon);
+        let cum_bands =
+            compute_cumulative_venue_bands(venue, anchor_close, resolved_unit, cfg.horizon);
 
         // 9. Extract weighted quantiles `P10, P25, P50, P75, P90` at each step `1..=H`.
         let qs = [0.10, 0.25, 0.50, 0.75, 0.90];
@@ -1476,10 +1475,7 @@ impl AnalogMemoryBank {
             if term_ret_pct > 3.0 {
                 gain3_w += w;
             }
-            let min_low = path
-                .iter()
-                .map(|b| b.low)
-                .fold(f64::INFINITY, f64::min);
+            let min_low = path.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
             let min_low_pct = ((min_low / anchor_close) - 1.0) * 100.0;
             if min_low_pct <= -6.0 {
                 tail6_w += w;
@@ -1865,7 +1861,11 @@ pub fn project_ohlc_paths_to_venue(
         .collect();
     project_ohlc_paths_in_place(&mut sim, anchor_close, venue, resolved_unit);
     sim.into_iter()
-        .map(|p| p.into_iter().map(|b| (b.open, b.high, b.low, b.close)).collect())
+        .map(|p| {
+            p.into_iter()
+                .map(|b| (b.open, b.high, b.low, b.close))
+                .collect()
+        })
         .collect()
 }
 
@@ -1883,9 +1883,10 @@ fn compute_cumulative_venue_bands(
     let mut out = Vec::with_capacity(horizon);
 
     for _ in 0..horizon {
-        let next_floor = compute_daily_price_band_with_resolved_unit(venue, floor_ref, resolved_unit)
-            .map(|b| b.floor_price)
-            .unwrap_or(floor_ref);
+        let next_floor =
+            compute_daily_price_band_with_resolved_unit(venue, floor_ref, resolved_unit)
+                .map(|b| b.floor_price)
+                .unwrap_or(floor_ref);
         let next_ceil = compute_daily_price_band_with_resolved_unit(venue, ceil_ref, resolved_unit)
             .map(|b| b.ceiling_price)
             .unwrap_or(ceil_ref);
@@ -2013,17 +2014,87 @@ mod tests {
 
     fn build_sample_universe(bars: usize) -> (Vec<AnalogSymbolInput>, Vec<Candle>) {
         let specs = [
-            ("HOSE:FPT", "FPT", ExchangeVenue::Hose, 92_000.0, 2_400_000.0, 101),
-            ("HOSE:VCB", "VCB", ExchangeVenue::Hose, 86_000.0, 1_500_000.0, 202),
-            ("HOSE:HPG", "HPG", ExchangeVenue::Hose, 27_500.0, 14_000_000.0, 303),
-            ("HOSE:SSI", "SSI", ExchangeVenue::Hose, 31_200.0, 9_500_000.0, 404),
-            ("HOSE:HAG", "HAG", ExchangeVenue::Hose, 8_800.0, 7_200_000.0, 505),
-            ("HNX:SHS", "SHS", ExchangeVenue::Hnx, 15_400.0, 8_000_000.0, 606),
-            ("HNX:PVS", "PVS", ExchangeVenue::Hnx, 38_600.0, 4_200_000.0, 707),
-            ("UPCOM:ACV", "ACV", ExchangeVenue::Upcom, 98_500.0, 650_000.0, 808),
-            ("UPCOM:BSR", "BSR", ExchangeVenue::Upcom, 21_400.0, 6_800_000.0, 909),
+            (
+                "HOSE:FPT",
+                "FPT",
+                ExchangeVenue::Hose,
+                92_000.0,
+                2_400_000.0,
+                101,
+            ),
+            (
+                "HOSE:VCB",
+                "VCB",
+                ExchangeVenue::Hose,
+                86_000.0,
+                1_500_000.0,
+                202,
+            ),
+            (
+                "HOSE:HPG",
+                "HPG",
+                ExchangeVenue::Hose,
+                27_500.0,
+                14_000_000.0,
+                303,
+            ),
+            (
+                "HOSE:SSI",
+                "SSI",
+                ExchangeVenue::Hose,
+                31_200.0,
+                9_500_000.0,
+                404,
+            ),
+            (
+                "HOSE:HAG",
+                "HAG",
+                ExchangeVenue::Hose,
+                8_800.0,
+                7_200_000.0,
+                505,
+            ),
+            (
+                "HNX:SHS",
+                "SHS",
+                ExchangeVenue::Hnx,
+                15_400.0,
+                8_000_000.0,
+                606,
+            ),
+            (
+                "HNX:PVS",
+                "PVS",
+                ExchangeVenue::Hnx,
+                38_600.0,
+                4_200_000.0,
+                707,
+            ),
+            (
+                "UPCOM:ACV",
+                "ACV",
+                ExchangeVenue::Upcom,
+                98_500.0,
+                650_000.0,
+                808,
+            ),
+            (
+                "UPCOM:BSR",
+                "BSR",
+                ExchangeVenue::Upcom,
+                21_400.0,
+                6_800_000.0,
+                909,
+            ),
             // Illiquid micro-cap shell (< 2B VND/day: 5,000 VND * 10,000 = 50M VND/day) -> MUST be filtered out!
-            ("UPCOM:PENNY", "PENNY", ExchangeVenue::Upcom, 5_000.0, 10_000.0, 999),
+            (
+                "UPCOM:PENNY",
+                "PENNY",
+                ExchangeVenue::Upcom,
+                5_000.0,
+                10_000.0,
+                999,
+            ),
         ];
 
         let universe: Vec<AnalogSymbolInput> = specs
@@ -2225,10 +2296,10 @@ mod tests {
         let bank = AnalogMemoryBank::build(&universe, Some(&vnindex), AnalogBankConfig::default());
 
         let targets: [(&str, ExchangeVenue, f64); 5] = [
-            ("HOSE:FPT", ExchangeVenue::Hose, 0.07),   // >= 50,000 VND tier (100 VND tick)
-            ("HOSE:HPG", ExchangeVenue::Hose, 0.07),   // 10,000..50,000 VND tier (50 VND tick)
-            ("HOSE:HAG", ExchangeVenue::Hose, 0.07),   // < 10,000 VND tier (10 VND tick)
-            ("HNX:SHS", ExchangeVenue::Hnx, 0.10),     // HNX ±10% (100 VND tick)
+            ("HOSE:FPT", ExchangeVenue::Hose, 0.07), // >= 50,000 VND tier (100 VND tick)
+            ("HOSE:HPG", ExchangeVenue::Hose, 0.07), // 10,000..50,000 VND tier (50 VND tick)
+            ("HOSE:HAG", ExchangeVenue::Hose, 0.07), // < 10,000 VND tier (10 VND tick)
+            ("HNX:SHS", ExchangeVenue::Hnx, 0.10),   // HNX ±10% (100 VND tick)
             ("UPCOM:ACV", ExchangeVenue::Upcom, 0.15), // UPCOM ±15% (100 VND tick)
         ];
 
@@ -2334,7 +2405,11 @@ mod tests {
         .candles;
 
         let bank = AnalogMemoryBank::build(&universe, Some(&vnindex), AnalogBankConfig::default());
-        assert!(bank.len() >= 20_000, "expected >= 20k records, got {}", bank.len());
+        assert!(
+            bank.len() >= 20_000,
+            "expected >= 20k records, got {}",
+            bank.len()
+        );
 
         let target = &universe[0];
         let cfg = AnalogConeConfig::default();

@@ -13,7 +13,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sumi_data::{infer_vn_exchange_for_ticker, sumi_data_dir, write_private_file_0600};
+use sumi_data::{
+    infer_vn_exchange_for_ticker, sumi_data_dir, write_private_file_0600, yumeko_data_dir,
+};
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 use uuid::Uuid;
@@ -141,7 +143,9 @@ fn lock_path_for(data_dir: &Path) -> PathBuf {
 /// Attempts to forward a `sumi://` URI to an already-running Sumi Desktop instance over loopback.
 /// Returns `true` if delivered and acknowledged (`200 OK`), meaning the secondary process can exit.
 pub fn try_forward_to_running_instance(raw_url: &str, data_dir: Option<&Path>) -> bool {
-    let dir = data_dir.map(Path::to_path_buf).unwrap_or_else(sumi_data_dir);
+    let dir = data_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(sumi_data_dir);
     let lp = lock_path_for(&dir);
     let Ok(raw) = fs::read_to_string(&lp) else {
         return false;
@@ -221,6 +225,20 @@ pub fn dispatch_deeplink_payload(app: &AppHandle, payload: DeepLinkPayload) {
     }
 }
 
+#[must_use]
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn handle_ipc_connection(mut stream: TcpStream, expected_nonce: &str, app: &AppHandle) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -254,7 +272,7 @@ fn handle_ipc_connection(mut stream: TcpStream, expected_nonce: &str, app: &AppH
         }
     }
 
-    if provided_nonce != expected_nonce {
+    if !constant_time_eq_str(&provided_nonce, expected_nonce) {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
         return;
     }
@@ -279,6 +297,267 @@ fn handle_ipc_connection(mut stream: TcpStream, expected_nonce: &str, app: &AppH
     }
 }
 
+// ============================================================================
+// Companion Bridge (Sumi -> Yumeko.app): `yumeko://ask?...` & Loopback IPC
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YumekoLaunchResultDto {
+    pub launched: bool,
+    pub delivery: String,
+    pub url: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub as_of: Option<String>,
+    pub evidence_path: Option<String>,
+    pub message: String,
+}
+
+#[must_use]
+pub fn normalize_plain_symbol(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if let Some((_, sym)) = trimmed.split_once(':') {
+        sym.trim().to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Builds a canonical `yumeko://ask?symbol=FPT&tf=1D&as_of=...&evidence=...` URI.
+#[must_use]
+pub fn build_yumeko_ask_url(
+    symbol: &str,
+    timeframe: &str,
+    as_of: Option<&str>,
+    evidence_path: Option<&str>,
+) -> String {
+    let clean_sym = normalize_plain_symbol(symbol);
+    let clean_tf = timeframe.trim();
+    let eff_tf = if clean_tf.is_empty() { "1D" } else { clean_tf };
+    let mut u = Url::parse("yumeko://ask").expect("static valid url");
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.append_pair("symbol", &clean_sym);
+        qp.append_pair("tf", eff_tf);
+        if let Some(d) = as_of.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("as_of", d);
+        }
+        if let Some(ev) = evidence_path.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("evidence", ev);
+        }
+    }
+    u.to_string()
+}
+
+/// Attempts to deliver a `yumeko://ask?...` command directly to an already-running Yumeko Desktop
+/// loopback listener (`<YUMEKO_DATA_DIR>/runtime.lock` with `X-Yumeko-Nonce`, `< 10ms`).
+pub fn try_forward_to_running_yumeko(
+    raw_url: &str,
+    symbol: &str,
+    timeframe: &str,
+    as_of: Option<&str>,
+    evidence_path: Option<&str>,
+    yumeko_data_dir_override: Option<&Path>,
+) -> bool {
+    let dir = yumeko_data_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(yumeko_data_dir);
+    let lp = lock_path_for(&dir);
+    let Ok(raw) = fs::read_to_string(&lp) else {
+        return false;
+    };
+    let Ok(rec) = serde_json::from_str::<RuntimeLockRecord>(&raw) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+
+    let body = serde_json::json!({
+        "url": raw_url,
+        "symbol": normalize_plain_symbol(symbol),
+        "timeframe": timeframe,
+        "as_of": as_of,
+        "evidence_path": evidence_path,
+    })
+    .to_string();
+    let req = format!(
+        "POST /deeplink HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Yumeko-Nonce: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        rec.port,
+        rec.nonce,
+        body.len(),
+        body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.starts_with("HTTP/1.1 200")
+}
+
+#[cfg(target_os = "macos")]
+fn try_spawn_yumeko_os(raw_url: &str) -> Result<String, String> {
+    let home = sumi_data::user_home_dir();
+    let candidates = [
+        home.join("Applications").join("Yumeko.app"),
+        PathBuf::from("/Applications/Yumeko.app"),
+    ];
+    for app_path in candidates {
+        if app_path.exists() {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(&app_path)
+                .arg("--args")
+                .arg(raw_url)
+                .status()
+                .map_err(|e| format!("Không thể khởi chạy {}: {e}", app_path.display()))?;
+            if status.success() {
+                return Ok(format!("macos_bundle:{}", app_path.display()));
+            }
+        }
+    }
+    // Fallback to LaunchServices `yumeko://` scheme
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(raw_url)
+        .status()
+        .map_err(|e| format!("Không thể mở yumeko:// qua LaunchServices: {e}"))?;
+    if status.success() {
+        Ok("macos_url_scheme".to_owned())
+    } else {
+        Err(
+            "Chưa tìm thấy ~/Applications/Yumeko.app. Hãy cài đặt Yumeko (chạy ./scripts/build-macos-app.sh bên kho yumeko).".to_owned(),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_spawn_yumeko_os(raw_url: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_appdata).join("Programs").join("Yumeko");
+        for exe_name in ["yumeko-desktop.exe", "Yumeko.exe"] {
+            let exe = base.join(exe_name);
+            if exe.is_file() {
+                std::process::Command::new(&exe)
+                    .arg(raw_url)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Không thể khởi chạy {}: {e}", exe.display()))?;
+                return Ok(format!("windows_exe:{}", exe.display()));
+            }
+        }
+    }
+
+    let status = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", raw_url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Không thể mở yumeko:// trên Windows: {e}"))?;
+    if status.success() {
+        Ok("windows_url_scheme".to_owned())
+    } else {
+        Err(
+            "Chưa tìm thấy %LOCALAPPDATA%\\Programs\\Yumeko\\yumeko-desktop.exe. Hãy cài đặt Yumeko bằng build-windows-app.ps1.".to_owned(),
+        )
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn try_spawn_yumeko_os(raw_url: &str) -> Result<String, String> {
+    if std::process::Command::new("yumeko-desktop")
+        .arg(raw_url)
+        .spawn()
+        .is_ok()
+    {
+        return Ok("linux_bin".to_owned());
+    }
+    let status = std::process::Command::new("xdg-open")
+        .arg(raw_url)
+        .status()
+        .map_err(|e| format!("Không thể mở yumeko://: {e}"))?;
+    if status.success() {
+        Ok("linux_url_scheme".to_owned())
+    } else {
+        Err("Không tìm thấy yumeko-desktop trên máy.".to_owned())
+    }
+}
+
+/// Focuses an already-running `Yumeko.app` / `yumeko-desktop.exe` over authenticated loopback IPC
+/// (`<YUMEKO_DATA_DIR>/runtime.lock` + `X-Yumeko-Nonce`), or launches the installed bundle if stopped.
+pub fn launch_or_focus_yumeko(
+    symbol: &str,
+    timeframe: &str,
+    as_of: Option<&str>,
+    verdict_path_opt: Option<&str>,
+    yumeko_data_dir_override: Option<&Path>,
+) -> Result<YumekoLaunchResultDto, String> {
+    let clean_sym = normalize_plain_symbol(symbol);
+    if clean_sym.is_empty() {
+        return Err("Thiếu mã cổ phiếu để gửi sang Yumeko AI.".to_owned());
+    }
+    let clean_tf = if timeframe.trim().is_empty() {
+        "1D".to_owned()
+    } else {
+        timeframe.trim().to_owned()
+    };
+    let clean_as_of = as_of
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let clean_ev = verdict_path_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let url = build_yumeko_ask_url(
+        &clean_sym,
+        &clean_tf,
+        clean_as_of.as_deref(),
+        clean_ev.as_deref(),
+    );
+
+    if try_forward_to_running_yumeko(
+        &url,
+        &clean_sym,
+        &clean_tf,
+        clean_as_of.as_deref(),
+        clean_ev.as_deref(),
+        yumeko_data_dir_override,
+    ) {
+        return Ok(YumekoLaunchResultDto {
+            launched: true,
+            delivery: "loopback".to_owned(),
+            url,
+            symbol: clean_sym.clone(),
+            timeframe: clean_tf,
+            as_of: clean_as_of,
+            evidence_path: clean_ev,
+            message: format!(
+                "Đã gửi luận điểm KT01 @{clean_sym} và bật cửa sổ Yumeko AI lên tiền cảnh."
+            ),
+        });
+    }
+
+    let delivery = try_spawn_yumeko_os(&url)?;
+    Ok(YumekoLaunchResultDto {
+        launched: true,
+        delivery,
+        url,
+        symbol: clean_sym.clone(),
+        timeframe: clean_tf,
+        as_of: clean_as_of,
+        evidence_path: clean_ev,
+        message: format!("Đã khởi chạy Yumeko.app với luận điểm KT01 @{clean_sym}."),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +579,90 @@ mod tests {
         assert!(p2.as_of.is_none());
 
         assert!(parse_sumi_deeplink("https://example.com").is_none());
+    }
+
+    #[test]
+    fn launch_or_focus_yumeko_forwards_authenticated_loopback_request_with_nonce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let nonce = "test_yumeko_nonce_abcdef123456";
+
+        let lock = RuntimeLockRecord {
+            pid: std::process::id(),
+            port,
+            nonce: nonce.to_owned(),
+            started_at_ms: 1_764_300_000_000,
+        };
+        fs::write(
+            tmp.path().join(RUNTIME_LOCK_FILE),
+            serde_json::to_vec_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+
+        let srv_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            let mut got_nonce = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("x-yumeko-nonce") {
+                        got_nonce = v.trim().to_owned();
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            (req_line, got_nonce, String::from_utf8(body).unwrap())
+        });
+
+        let res = launch_or_focus_yumeko(
+            "HOSE:FPT",
+            "1D",
+            Some("2026-11-28"),
+            Some("/tmp/sumi_evidence/2026-11-28/FPT_12345678.json"),
+            Some(tmp.path()),
+        )
+        .expect("loopback delivery must succeed");
+
+        assert!(res.launched);
+        assert_eq!(res.delivery, "loopback");
+        assert_eq!(res.symbol, "FPT");
+        assert!(res.url.starts_with("yumeko://ask?"));
+
+        let (req_line, got_nonce, body_str) = srv_handle.join().unwrap();
+        assert!(req_line.starts_with("POST /deeplink HTTP/1.1"));
+        assert_eq!(got_nonce, nonce);
+        let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(parsed["symbol"], "FPT");
+        assert_eq!(parsed["timeframe"], "1D");
+        assert_eq!(parsed["as_of"], "2026-11-28");
+        assert_eq!(
+            parsed["evidence_path"],
+            "/tmp/sumi_evidence/2026-11-28/FPT_12345678.json"
+        );
+    }
+
+    #[test]
+    fn constant_time_nonce_eq_rejects_empty_and_mismatch() {
+        assert!(!constant_time_eq_str("", ""));
+        assert!(!constant_time_eq_str("short", "longer"));
+        assert!(!constant_time_eq_str("sumi_nonce_111", "sumi_nonce_112"));
+        assert!(constant_time_eq_str(
+            "sumi_nonce_verify_998877",
+            "sumi_nonce_verify_998877"
+        ));
     }
 }

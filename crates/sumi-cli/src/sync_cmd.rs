@@ -14,8 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sumi_data::{
-    sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
-    write_private_file_0600,
+    sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir, write_private_file_0600,
 };
 
 pub const SUMI_WORKSPACE_BUNDLE_SCHEMA_V1: &str = "sumi_workspace_bundle_v1";
@@ -657,14 +656,20 @@ fn merge_bundle_into_conn(
     }
     if let Some(arr) = bundle.payload.get("tombstones").and_then(Value::as_array) {
         for t in arr {
-            let Some(kind) = t.get("entityKind").and_then(Value::as_str) else { continue };
-            let Some(key) = t.get("entityKey").and_then(Value::as_str) else { continue };
+            let Some(kind) = t.get("entityKind").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(key) = t.get("entityKey").and_then(Value::as_str) else {
+                continue;
+            };
             let ts = t.get("deletedAtMs").and_then(Value::as_i64).unwrap_or(0);
             let _ = tx.execute(
                 "INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)",
                 params![kind, key, ts],
             );
-            let entry = tomb_map.entry((kind.to_owned(), key.to_owned())).or_insert(0);
+            let entry = tomb_map
+                .entry((kind.to_owned(), key.to_owned()))
+                .or_insert(0);
             if ts > *entry {
                 *entry = ts;
             }
@@ -746,7 +751,9 @@ fn merge_bundle_into_conn(
     // Merge KV
     if let Some(arr) = bundle.payload.get("kvEntries").and_then(Value::as_array) {
         for kv in arr {
-            let Some(k) = kv.get("key").and_then(Value::as_str) else { continue };
+            let Some(k) = kv.get("key").and_then(Value::as_str) else {
+                continue;
+            };
             if is_secret_kv_key(k) {
                 continue;
             }
@@ -764,7 +771,9 @@ fn merge_bundle_into_conn(
     // Merge Watchlists (strict per-watchlist LWW using `updatedAtMs` + Unicode `###SECTION:` preservation!)
     if let Some(arr) = bundle.payload.get("watchlists").and_then(Value::as_array) {
         for wl in arr {
-            let Some(id) = wl.get("id").and_then(Value::as_str) else { continue };
+            let Some(id) = wl.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             let name = wl.get("name").and_then(Value::as_str).unwrap_or(id);
             let sort_order = wl.get("sortOrder").and_then(Value::as_i64).unwrap_or(0) as i32;
             let wl_ts = wl.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
@@ -789,8 +798,11 @@ fn merge_bundle_into_conn(
                 params![id, name, sort_order, wl_ts],
             )
             .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM watchlist_items WHERE watchlist_id = ?1", params![id])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM watchlist_items WHERE watchlist_id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
             if let Some(tickers) = wl.get("tickers").and_then(Value::as_array) {
                 for (idx, t) in tickers.iter().enumerate() {
                     if let Some(raw_t) = t.as_str() {
@@ -811,7 +823,9 @@ fn merge_bundle_into_conn(
     // Merge Layouts
     if let Some(arr) = bundle.payload.get("layouts").and_then(Value::as_array) {
         for lay in arr {
-            let Some(id) = lay.get("id").and_then(Value::as_str) else { continue };
+            let Some(id) = lay.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             let name = lay.get("name").and_then(Value::as_str).unwrap_or(id);
             let ts = lay.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
             if is_tombstoned("layout", id, ts) {
@@ -830,19 +844,36 @@ fn merge_bundle_into_conn(
     // Merge Drawings
     if let Some(arr) = bundle.payload.get("drawings").and_then(Value::as_array) {
         for d in arr {
-            let Some(id) = d.get("id").and_then(Value::as_str) else { continue };
-            let Some(ticker_raw) = d.get("ticker").and_then(Value::as_str) else { continue };
+            let Some(id) = d.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(ticker_raw) = d.get("ticker").and_then(Value::as_str) else {
+                continue;
+            };
             let ticker = ticker_raw.trim().to_ascii_uppercase();
             let ts = d.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
             if is_tombstoned("drawing", &format!("{ticker}::{id}"), ts) {
                 continue;
             }
             let name = d.get("name").and_then(Value::as_str).unwrap_or("segment");
-            let pane_id = d.get("paneId").and_then(Value::as_str).unwrap_or("candle_pane");
-            let group_id = d.get("groupId").and_then(Value::as_str).unwrap_or("user_drawings");
-            let pts = serde_json::to_string(d.get("points").unwrap_or(&Value::Null)).unwrap_or_else(|_| "[]".to_owned());
-            let sty = d.get("styles").filter(|v| !v.is_null()).and_then(|v| serde_json::to_string(v).ok());
-            let ext = d.get("extendData").filter(|v| !v.is_null()).and_then(|v| serde_json::to_string(v).ok());
+            let pane_id = d
+                .get("paneId")
+                .and_then(Value::as_str)
+                .unwrap_or("candle_pane");
+            let group_id = d
+                .get("groupId")
+                .and_then(Value::as_str)
+                .unwrap_or("user_drawings");
+            let pts = serde_json::to_string(d.get("points").unwrap_or(&Value::Null))
+                .unwrap_or_else(|_| "[]".to_owned());
+            let sty = d
+                .get("styles")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok());
+            let ext = d
+                .get("extendData")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok());
             let lock = i64::from(d.get("lock").and_then(Value::as_bool).unwrap_or(false));
             let vis = i64::from(d.get("visible").and_then(Value::as_bool).unwrap_or(true));
             let mode = d.get("mode").and_then(Value::as_str).unwrap_or("normal");
@@ -857,8 +888,12 @@ fn merge_bundle_into_conn(
     // Merge Symbol Flags
     if let Some(arr) = bundle.payload.get("symbolFlags").and_then(Value::as_array) {
         for fl in arr {
-            let Some(tk) = fl.get("ticker").and_then(Value::as_str) else { continue };
-            let Some(col) = fl.get("color").and_then(Value::as_str) else { continue };
+            let Some(tk) = fl.get("ticker").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(col) = fl.get("color").and_then(Value::as_str) else {
+                continue;
+            };
             let ts = fl.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
             if is_tombstoned("symbol_flag", tk, ts) {
                 continue;
@@ -874,7 +909,9 @@ fn merge_bundle_into_conn(
     // Merge Saved Screens
     if let Some(arr) = bundle.payload.get("savedScreens").and_then(Value::as_array) {
         for sc in arr {
-            let Some(id) = sc.get("id").and_then(Value::as_str) else { continue };
+            let Some(id) = sc.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             let name = sc.get("name").and_then(Value::as_str).unwrap_or(id);
             let ts = sc.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
             if is_tombstoned("saved_screen", id, ts) {
@@ -994,7 +1031,10 @@ pub fn sync_import_headless(
     data_dir_override: Option<&Path>,
 ) -> Result<CliMergeReport, String> {
     if !bundle_path.is_file() {
-        return Err(format!("Không tìm thấy tệp đồng bộ: {}", bundle_path.display()));
+        return Err(format!(
+            "Không tìm thấy tệp đồng bộ: {}",
+            bundle_path.display()
+        ));
     }
     let raw = fs::read_to_string(bundle_path).map_err(|e| e.to_string())?;
     let bundle: BundleEnvelope = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -1113,13 +1153,9 @@ mod tests {
         assert_eq!(imp.merged_watchlists, 1);
 
         // Bidirectional cloud folder sync
-        let push_a = sync_folder_now_headless(
-            Some(&cloud),
-            Some(&ws_a),
-            Some(tmp.path()),
-            Some(&cfg_a),
-        )
-        .unwrap();
+        let push_a =
+            sync_folder_now_headless(Some(&cloud), Some(&ws_a), Some(tmp.path()), Some(&cfg_a))
+                .unwrap();
         assert!(!push_a.pulled_and_merged);
         let pull_b =
             sync_folder_now_headless(Some(&cloud), Some(&ws_b), Some(&data_b), Some(&cfg_b))

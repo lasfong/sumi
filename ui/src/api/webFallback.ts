@@ -356,8 +356,13 @@ export const webFallbackApi = {
         sourceFile: null,
         baseUrl: null,
         migration0006RequiredNote:
-          'Doraemi OAuth 2.1 + PKCE transport đã sẵn sàng — dùng Local Cloud Folder Sync hoặc .sumi.json cho đến khi kích hoạt Migration 0006.',
+          'Chưa tìm thấy phiên Google SSO trong Kho Phiên Chung Yumeko hoặc Sumi. Hãy đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc bấm Đăng nhập Google SSO bên dưới.',
         readyForCloudPush: false,
+        borrowedFromYumeko: false,
+        vaultEncrypted: false,
+        hasRefreshToken: false,
+        authMode: null,
+        expiresAt: null,
       },
     }
   },

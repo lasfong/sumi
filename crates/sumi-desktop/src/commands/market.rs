@@ -374,7 +374,11 @@ pub(crate) fn synthesize_expression_symbol(parsed: &ParsedExpression) -> Resolve
         symbol: parsed.canonical.clone(),
         description: format!("Biểu đồ Công thức Tổng hợp: {}", parsed.canonical),
         market_type: "spread".to_owned(),
-        currency: if is_ratio { "RATIO".to_owned() } else { "PTS".to_owned() },
+        currency: if is_ratio {
+            "RATIO".to_owned()
+        } else {
+            "PTS".to_owned()
+        },
         timezone: "Asia/Ho_Chi_Minh".to_owned(),
         session: "0900-1500".to_owned(),
         price_precision: precision,
@@ -419,11 +423,9 @@ pub(crate) async fn load_expression_bars(
         let req = BarsRequest::init(sk, fetch_limit);
         let mut bars = match svc.get_bars_instant(&req).await {
             Ok(p) if !p.bars.is_empty() => p.bars,
-            _ if !state.is_offline() => svc
-                .get_bars(&req)
-                .await
-                .map(|p| p.bars)
-                .unwrap_or_default(),
+            _ if !state.is_offline() => {
+                svc.get_bars(&req).await.map(|p| p.bars).unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         if let Some(cut) = cutoff_ms {
@@ -588,9 +590,21 @@ pub async fn resolve_symbol(
                     } else {
                         0.0
                     };
-                    (Some(l.close), Some(p.close), Some(chg), Some(pct), Some(l.volume))
+                    (
+                        Some(l.close),
+                        Some(p.close),
+                        Some(chg),
+                        Some(pct),
+                        Some(l.volume),
+                    )
                 }
-                (None, Some(l)) => (Some(l.close), Some(l.open), Some(l.close - l.open), Some(0.0), Some(l.volume)),
+                (None, Some(l)) => (
+                    Some(l.close),
+                    Some(l.open),
+                    Some(l.close - l.open),
+                    Some(0.0),
+                    Some(l.volume),
+                ),
                 _ => (None, None, None, None, None),
             };
             let display = if bd.revealed {
@@ -625,7 +639,9 @@ pub async fn resolve_symbol(
     if is_synthetic_expression(&ticker) {
         let parsed = parse_expression(&ticker)?;
         let resolved = synthesize_expression_symbol(&parsed);
-        let bars = load_expression_bars(&state, &parsed, Interval::D1, Adjustment::Splits, 60, None).await?;
+        let bars =
+            load_expression_bars(&state, &parsed, Interval::D1, Adjustment::Splits, 60, None)
+                .await?;
         let (last_price, prev_close, change, change_percent, volume) = match bars.as_slice() {
             [.., prev, last] => {
                 let chg = last.close - prev.close;
@@ -634,9 +650,21 @@ pub async fn resolve_symbol(
                 } else {
                     0.0
                 };
-                (Some(last.close), Some(prev.close), Some(chg), Some(pct), Some(last.volume))
+                (
+                    Some(last.close),
+                    Some(prev.close),
+                    Some(chg),
+                    Some(pct),
+                    Some(last.volume),
+                )
             }
-            [only] => (Some(only.close), Some(only.open), Some(only.close - only.open), Some(0.0), Some(only.volume)),
+            [only] => (
+                Some(only.close),
+                Some(only.open),
+                Some(only.close - only.open),
+                Some(0.0),
+                Some(only.volume),
+            ),
             [] => (None, None, None, None, None),
         };
         return Ok(ResolvedSymbolResponse {
@@ -1419,44 +1447,53 @@ pub async fn get_watchlist_snapshots(
                 .map(|r| r.bars)
                 .unwrap_or_default();
 
-            let (last_price, prev_close, open, high, low, change, change_percent, volume, timestamp_ms) =
-                match bars.as_slice() {
-                    [.., prev, last] => {
-                        let chg = last.close - prev.close;
-                        let pct = if prev.close.abs() > 1e-9 {
-                            (chg / prev.close) * 100.0
-                        } else {
-                            0.0
-                        };
-                        (
-                            Some(last.close),
-                            Some(prev.close),
-                            Some(last.open),
-                            Some(last.high),
-                            Some(last.low),
-                            Some(chg),
-                            Some(pct),
-                            Some(last.volume),
-                            Some(last.timestamp),
-                        )
-                    }
-                    [only] => (
-                        Some(only.close),
-                        Some(only.open),
-                        Some(only.open),
-                        Some(only.high),
-                        Some(only.low),
-                        Some(only.close - only.open),
-                        if only.open.abs() > 1e-9 {
-                            Some(((only.close - only.open) / only.open) * 100.0)
-                        } else {
-                            Some(0.0)
-                        },
-                        Some(only.volume),
-                        Some(only.timestamp),
-                    ),
-                    [] => (None, None, None, None, None, None, None, None, None),
-                };
+            let (
+                last_price,
+                prev_close,
+                open,
+                high,
+                low,
+                change,
+                change_percent,
+                volume,
+                timestamp_ms,
+            ) = match bars.as_slice() {
+                [.., prev, last] => {
+                    let chg = last.close - prev.close;
+                    let pct = if prev.close.abs() > 1e-9 {
+                        (chg / prev.close) * 100.0
+                    } else {
+                        0.0
+                    };
+                    (
+                        Some(last.close),
+                        Some(prev.close),
+                        Some(last.open),
+                        Some(last.high),
+                        Some(last.low),
+                        Some(chg),
+                        Some(pct),
+                        Some(last.volume),
+                        Some(last.timestamp),
+                    )
+                }
+                [only] => (
+                    Some(only.close),
+                    Some(only.open),
+                    Some(only.open),
+                    Some(only.high),
+                    Some(only.low),
+                    Some(only.close - only.open),
+                    if only.open.abs() > 1e-9 {
+                        Some(((only.close - only.open) / only.open) * 100.0)
+                    } else {
+                        Some(0.0)
+                    },
+                    Some(only.volume),
+                    Some(only.timestamp),
+                ),
+                [] => (None, None, None, None, None, None, None, None, None),
+            };
 
             let vn_band = compute_vn_band_from_bars(&sym_info, &bars);
             out.push(WatchlistQuoteSnapshot {
@@ -1775,7 +1812,12 @@ pub async fn get_corporate_events(
         let bridge = YumekoReadOnlyBridge::discover_default();
         if let Ok(ctx) = bridge.load_topdown_context(&sym.ticker(), None) {
             for q in ctx.dn01_valuations {
-                let Some(date_str) = q.content_date.as_deref().map(str::trim).filter(|s| s.len() >= 10) else {
+                let Some(date_str) = q
+                    .content_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.len() >= 10)
+                else {
                     continue;
                 };
                 let iso = &date_str[..10];
@@ -2076,7 +2118,11 @@ pub async fn get_symbol_fundamentals(
         business_description: local_snap
             .as_ref()
             .and_then(|s| s.business_description.clone())
-            .or_else(|| sym_cached.as_ref().and_then(|s| s.business_description.clone())),
+            .or_else(|| {
+                sym_cached
+                    .as_ref()
+                    .and_then(|s| s.business_description.clone())
+            }),
         quarterly_valuations: valuations,
     })
 }
@@ -2128,7 +2174,9 @@ pub async fn get_compare_series(
                     let req = BarsRequest::init(SeriesKey::new(s, iv, adj), bar_limit);
                     let mut bars = match svc.get_bars_instant(&req).await {
                         Ok(p) if !p.bars.is_empty() => p.bars,
-                        _ if !offline => svc.get_bars(&req).await.map(|p| p.bars).unwrap_or_default(),
+                        _ if !offline => {
+                            svc.get_bars(&req).await.map(|p| p.bars).unwrap_or_default()
+                        }
                         _ => Vec::new(),
                     };
                     if let Some(cut) = eff_cut {
