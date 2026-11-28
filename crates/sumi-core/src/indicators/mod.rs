@@ -637,8 +637,14 @@ impl SeriesBlockIndex {
         }
         let first_blk = start / Self::BLOCK_SIZE;
         let last_blk = (end - 1) / Self::BLOCK_SIZE;
-        for blk_idx in first_blk..=last_blk {
-            if let Some(blk) = &self.blocks[blk_idx] {
+        for (blk_idx, blk_opt) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .take(last_blk + 1)
+            .skip(first_blk)
+        {
+            if let Some(blk) = blk_opt {
                 if blk.first_idx >= start && blk.first_idx < end {
                     return Some(blk.first_idx);
                 }

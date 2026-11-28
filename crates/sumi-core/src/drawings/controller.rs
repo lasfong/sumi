@@ -609,10 +609,7 @@ impl DrawingStore {
             self.active_tool = DrawingTool::Select;
             return true;
         }
-        if self.selected_id.take().is_some() {
-            return true;
-        }
-        false
+        self.selected_id.take().is_some()
     }
 
     /// Cancels only transient placement/drag state (e.g. on dataset reload) while keeping committed drawings.

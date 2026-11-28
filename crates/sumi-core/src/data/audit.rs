@@ -411,10 +411,7 @@ pub fn is_us_nyse_holiday_ymd(year: i32, month: u32, day: u32) -> bool {
         return true;
     }
     // 10. Thanksgiving Day (4th Thursday of November):
-    if month == 11 && wd == 3 && (22..=28).contains(&day) {
-        return true;
-    }
-    false
+    month == 11 && wd == 3 && (22..=28).contains(&day)
 }
 
 #[inline]
