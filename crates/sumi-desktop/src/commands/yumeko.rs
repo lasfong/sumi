@@ -59,6 +59,64 @@ pub async fn yumeko_get_qmv_series(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+/// Resolves Replay-aware `(effective_as_of, is_blind_masked)` so `KT01` & `Hỏi Yumeko AI`:
+/// 1. Fail closed while `True Blind Replay Drill` is unrevealed (`HIGH-03`, zero symbol/date leak).
+/// 2. Automatically lock `as_of` to the active historical Replay cursor date (VN `UTC+7`) when
+///    `as_of` was not explicitly supplied via deep-link (`HIGH-03`, zero future bar leak).
+async fn resolve_replay_aware_as_of_and_blind_guard(
+    state: &AppState,
+    raw_ticker: &str,
+    explicit_as_of: Option<String>,
+) -> DesktopResult<Option<String>> {
+    if raw_ticker.trim().starts_with("MÃ ẨN") {
+        return Err(DesktopError::Validation(
+            "Chế độ Luyện Mù đang ẩn danh tính mã — hãy lật mở mã thật trước khi xuất KT01 hoặc hỏi Yumeko AI."
+                .to_owned(),
+        ));
+    }
+    let rg = state.replay.lock().await;
+    if let Some(rt) = rg.as_ref()
+        && rt.controller.is_active()
+    {
+        if rt
+            .blind_drill
+            .as_ref()
+            .is_some_and(|b| b.enabled && !b.revealed)
+        {
+            return Err(DesktopError::Validation(
+                "Chế độ Luyện Mù đang ẩn danh tính mã — hãy lật mở mã thật trước khi xuất KT01 hoặc hỏi Yumeko AI."
+                    .to_owned(),
+            ));
+        }
+        if explicit_as_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            let idx = rt
+                .controller
+                .base_cursor_index
+                .min(rt.base_bars.len().saturating_sub(1));
+            let ts_ms = rt
+                .raw_base_bars
+                .as_ref()
+                .and_then(|raw| raw.get(idx))
+                .or_else(|| rt.base_bars.get(idx))
+                .map(|b| b.timestamp);
+            if let Some(ms) = ts_ms
+                && let Some(vn_tz) = chrono::FixedOffset::east_opt(7 * 3_600)
+                && let Some(dt) = chrono::TimeZone::timestamp_millis_opt(&vn_tz, ms).single()
+            {
+                return Ok(Some(dt.format("%Y-%m-%d").to_string()));
+            }
+        }
+    }
+    Ok(explicit_as_of
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
 /// Evaluates the full `KT01` Confirmation Gate (`1W / 1D / 1H` + QMV Blackbox + AFC + SL/TP)
 /// and exports a SHA-256 pinned `KT01GateVerdictV1` + `TechnicalEvidenceBundleV1` (`.json` + `.md`).
 #[tauri::command]
@@ -68,13 +126,23 @@ pub async fn yumeko_export_kt01_verdict(
     as_of: Option<String>,
     copy_to_yumeko_dropzone: Option<bool>,
 ) -> DesktopResult<ExportedVerdictReceipt> {
-    let sym_key = SymbolKey::parse(&ticker)?;
+    let effective_as_of =
+        resolve_replay_aware_as_of_and_blind_guard(&state, &ticker, as_of).await?;
+    let primary_sym = normalize_plain_symbol(&ticker);
+    let sym_target = if ticker.contains('/')
+        || ticker.contains('*')
+        || ticker.contains('+')
+        || ticker.contains('(')
+    {
+        primary_sym
+    } else {
+        ticker.clone()
+    };
+    let sym_key = SymbolKey::parse(&sym_target)?;
     let canonical_ticker = sym_key.ticker();
-    let as_of_cutoff_ms = as_of
+    let as_of_cutoff_ms = effective_as_of
         .as_deref()
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
-        .and_then(|d| d.and_hms_opt(23, 59, 59))
-        .map(|dt| dt.and_utc().timestamp_millis());
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
 
     // Optional AFC summary (non-fatal if bars insufficient)
     let afc_summary: Option<Kt01AfcSummary> = compute_analog_cone(
@@ -105,6 +173,7 @@ pub async fn yumeko_export_kt01_verdict(
     let store = state.market_store.clone();
     let data_dir = state.data_dir.clone();
     let want_dropzone = copy_to_yumeko_dropzone.unwrap_or(true);
+    let as_of = effective_as_of;
 
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
@@ -213,6 +282,9 @@ pub async fn yumeko_ask_ai(
     interval: Option<String>,
     as_of: Option<String>,
 ) -> DesktopResult<AskYumekoResponseDto> {
+    // Hard-block during unrevealed Blind Replay Drill and resolve active Replay cursor date (`HIGH-03`)
+    let resolved_as_of = resolve_replay_aware_as_of_and_blind_guard(&state, &ticker, as_of).await?;
+
     let tf = interval
         .as_deref()
         .map(str::trim)
@@ -221,10 +293,14 @@ pub async fn yumeko_ask_ai(
         .to_owned();
 
     // Attempt full KT01 verdict export into Yumeko's evidence dropzone first
-    let verdict_receipt =
-        yumeko_export_kt01_verdict(state.clone(), ticker.clone(), as_of.clone(), Some(true))
-            .await
-            .ok();
+    let verdict_receipt = yumeko_export_kt01_verdict(
+        state.clone(),
+        ticker.clone(),
+        resolved_as_of.clone(),
+        Some(true),
+    )
+    .await
+    .ok();
 
     let eff_sym = verdict_receipt
         .as_ref()
@@ -233,7 +309,7 @@ pub async fn yumeko_ask_ai(
     let eff_as_of = verdict_receipt
         .as_ref()
         .map(|r| r.verdict.as_of.clone())
-        .or(as_of);
+        .or(resolved_as_of);
     let evidence_path = verdict_receipt.as_ref().and_then(|r| {
         r.yumeko_dropzone_path
             .clone()

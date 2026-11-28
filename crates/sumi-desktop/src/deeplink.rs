@@ -140,8 +140,63 @@ fn lock_path_for(data_dir: &Path) -> PathBuf {
     data_dir.join(RUNTIME_LOCK_FILE)
 }
 
+/// Checks whether a local OS process `pid` is still alive so stale `runtime.lock` files left behind
+/// after a crash never misidentify a reused ephemeral TCP port as Sumi/Yumeko (`MED-03`).
+#[must_use]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut core::ffi::c_void;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            false
+        } else {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            true
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        true
+    }
+}
+
+/// Removes `<data_dir>/runtime.lock` on clean shutdown if and only if owned by the current PID.
+pub fn cleanup_runtime_lock_if_owned(data_dir: &Path) {
+    let lp = lock_path_for(data_dir);
+    if let Ok(raw) = fs::read_to_string(&lp)
+        && let Ok(rec) = serde_json::from_str::<RuntimeLockRecord>(&raw)
+        && rec.pid == std::process::id()
+    {
+        let _ = fs::remove_file(&lp);
+    }
+}
+
 /// Attempts to forward a `sumi://` URI to an already-running Sumi Desktop instance over loopback.
-/// Returns `true` if delivered and acknowledged (`200 OK`), meaning the secondary process can exit.
+/// Returns `true` if delivered and acknowledged (`200 OK` + Sumi ACK), meaning the secondary process can exit.
 pub fn try_forward_to_running_instance(raw_url: &str, data_dir: Option<&Path>) -> bool {
     let dir = data_dir
         .map(Path::to_path_buf)
@@ -153,6 +208,10 @@ pub fn try_forward_to_running_instance(raw_url: &str, data_dir: Option<&Path>) -
     let Ok(rec) = serde_json::from_str::<RuntimeLockRecord>(&raw) else {
         return false;
     };
+    if !is_pid_alive(rec.pid) {
+        let _ = fs::remove_file(&lp);
+        return false;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(450)) else {
         return false;
@@ -174,6 +233,7 @@ pub fn try_forward_to_running_instance(raw_url: &str, data_dir: Option<&Path>) -
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
     resp.starts_with("HTTP/1.1 200")
+        && (resp.contains("\"app\":\"sumi\"") || resp.ends_with("\r\n\r\nOK"))
 }
 
 /// Starts the authenticated loopback listener on `127.0.0.1:0`, writes `runtime.lock` (`0600`),
@@ -200,7 +260,11 @@ pub fn start_single_instance_ipc_listener(app: AppHandle, data_dir: PathBuf) {
         .name("sumi-ipc-loopback".to_owned())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                handle_ipc_connection(stream, &nonce, &app);
+                let nonce_cl = nonce.clone();
+                let app_cl = app.clone();
+                let _ = std::thread::spawn(move || {
+                    handle_ipc_connection(stream, &nonce_cl, &app_cl);
+                });
             }
         })
         .ok();
@@ -291,7 +355,13 @@ fn handle_ipc_connection(mut stream: TcpStream, expected_nonce: &str, app: &AppH
         && let Some(payload) = parse_sumi_deeplink(&raw_url)
     {
         dispatch_deeplink_payload(app, payload);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        let ack = b"{\"ok\":true,\"app\":\"sumi\"}";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            ack.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(ack);
     } else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
     }
@@ -314,9 +384,27 @@ pub struct YumekoLaunchResultDto {
     pub message: String,
 }
 
+/// Extracts a clean primary symbol from either a standard ticker (`"HOSE:FPT"`) or a synthetic
+/// spread/ratio expression (`"(HOSE:FPT / HOSE:VCB) * 100"` -> `"FPT"`, `LOW-01`).
 #[must_use]
 pub fn normalize_plain_symbol(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_uppercase();
+    for token in
+        trimmed.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '/' | '*' | '+' | ','))
+    {
+        let tok = token.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let candidate = if let Some((_, sym)) = tok.split_once(':') {
+            sym.trim()
+        } else {
+            tok
+        };
+        if candidate.chars().any(|c| c.is_ascii_alphabetic()) {
+            return candidate.to_owned();
+        }
+    }
     if let Some((_, sym)) = trimmed.split_once(':') {
         sym.trim().to_owned()
     } else {
@@ -370,6 +458,10 @@ pub fn try_forward_to_running_yumeko(
     let Ok(rec) = serde_json::from_str::<RuntimeLockRecord>(&raw) else {
         return false;
     };
+    if !is_pid_alive(rec.pid) {
+        let _ = fs::remove_file(&lp);
+        return false;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
         return false;
@@ -398,6 +490,7 @@ pub fn try_forward_to_running_yumeko(
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
     resp.starts_with("HTTP/1.1 200")
+        && (resp.contains("\"app\":\"yumeko\"") || resp.ends_with("\r\n\r\nOK"))
 }
 
 #[cfg(target_os = "macos")]
@@ -664,5 +757,30 @@ mod tests {
             "sumi_nonce_verify_998877",
             "sumi_nonce_verify_998877"
         ));
+    }
+
+    #[test]
+    fn normalize_plain_symbol_extracts_primary_leg_and_dead_pid_lock_is_cleaned() {
+        assert_eq!(normalize_plain_symbol("HOSE:FPT"), "FPT");
+        assert_eq!(normalize_plain_symbol("HOSE:FPT / HOSE:VCB"), "FPT");
+        assert_eq!(normalize_plain_symbol("(HNX:PVS / HOSE:GAS) * 100"), "PVS");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lp = tmp.path().join(RUNTIME_LOCK_FILE);
+        let stale = RuntimeLockRecord {
+            pid: 999_999_999,
+            port: 65_432,
+            nonce: "dead_nonce".to_owned(),
+            started_at_ms: 1,
+        };
+        fs::write(&lp, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+        assert!(!try_forward_to_running_instance(
+            "sumi://inspect?symbol=FPT",
+            Some(tmp.path())
+        ));
+        assert!(
+            !lp.exists(),
+            "stale runtime.lock with dead PID must be removed automatically"
+        );
     }
 }

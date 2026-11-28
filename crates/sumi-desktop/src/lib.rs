@@ -184,17 +184,21 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");
 
-    app.run(|app_handle, event| {
+    app.run(|app_handle, event| match event {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let tauri::RunEvent::Opened { urls } = event {
+        tauri::RunEvent::Opened { urls } => {
             for url in urls {
                 if let Some(payload) = deeplink::parse_sumi_deeplink(url.as_str()) {
                     deeplink::dispatch_deeplink_payload(app_handle, payload);
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (app_handle, event);
+        tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                deeplink::cleanup_runtime_lock_if_owned(&state.data_dir);
+            }
+        }
+        _ => {}
     });
 }
 

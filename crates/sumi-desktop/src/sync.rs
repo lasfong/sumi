@@ -912,6 +912,52 @@ fn token_needs_refresh(creds: &DoraemiSyncCredentials) -> bool {
     }
 }
 
+struct RefreshFileLockGuard {
+    lock_path: PathBuf,
+}
+
+impl RefreshFileLockGuard {
+    async fn acquire(cred_path: &Path) -> Option<Self> {
+        let lock_path = cred_path.with_extension("json.refresh.lock");
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        for _ in 0..40 {
+            if let Ok(meta) = fs::metadata(&lock_path)
+                && let Ok(modified) = meta.modified()
+                && modified.elapsed().unwrap_or_default() > Duration::from_secs(20)
+            {
+                let _ = fs::remove_file(&lock_path);
+            }
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = std::io::Write::write_all(
+                        &mut f,
+                        format!("{}", std::process::id()).as_bytes(),
+                    );
+                    return Some(Self { lock_path });
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for RefreshFileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
 async fn perform_oauth_refresh_locked(
     session: &ResolvedDoraemiSession,
 ) -> DesktopResult<ResolvedDoraemiSession> {
@@ -971,6 +1017,22 @@ async fn perform_oauth_refresh_locked(
         .await
         .map_err(|e| DesktopError::Internal(e.to_string()))?;
     if !status.is_success() {
+        // Cross-process rotation recovery (`MED-02`): if sibling `Yumeko.app` just rotated a
+        // single-use refresh token into the shared vault file, adopt the fresh token cleanly!
+        if let Ok((reloaded, enc)) = read_vault_json_readonly::<DoraemiSyncCredentials>(
+            &session.source_path,
+            DORAEMI_VAULT_AAD,
+        ) && reloaded.access_token.trim() != session.creds.access_token.trim()
+            && !reloaded.access_token.trim().is_empty()
+            && !token_needs_refresh(&reloaded)
+        {
+            return Ok(ResolvedDoraemiSession {
+                creds: reloaded,
+                source_path: session.source_path.clone(),
+                borrowed_from_yumeko: session.borrowed_from_yumeko,
+                vault_encrypted: enc,
+            });
+        }
         return Err(DesktopError::Internal(format!(
             "Tự làm mới phiên Doraemi thất bại (HTTP {}). Vui lòng đăng nhập lại trên Yumeko hoặc Sumi.",
             status.as_u16()
@@ -1006,6 +1068,11 @@ async fn perform_oauth_refresh_locked(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| session.creds.scope.clone());
+    let preserved_auth_mode = if session.creds.auth_mode.trim().is_empty() {
+        "oauth_pkce".to_owned()
+    } else {
+        session.creds.auth_mode.clone()
+    };
 
     let updated = DoraemiSyncCredentials {
         base_url,
@@ -1014,7 +1081,7 @@ async fn perform_oauth_refresh_locked(
         client_id: session.creds.client_id.clone(),
         expires_at,
         scope: new_scope,
-        auth_mode: "oauth_pkce".to_owned(),
+        auth_mode: preserved_auth_mode,
         device_id: if session.creds.device_id.trim().is_empty() {
             default_device_id()
         } else {
@@ -1054,7 +1121,8 @@ pub async fn ensure_fresh_doraemi_session(
     }
 
     let _guard = doraemi_refresh_mutex().lock().await;
-    // Re-read inside lock in case Yumeko or another concurrent request already rotated the token
+    let _file_lock = RefreshFileLockGuard::acquire(&initial.source_path).await;
+    // Re-read inside both intra-process & cross-process locks in case Yumeko already rotated the token
     let latest = resolve_doraemi_session_with_paths(sumi_p, yumeko_p).unwrap_or(initial);
     if !force_refresh && !token_needs_refresh(&latest.creds) {
         return Ok(latest);
@@ -1275,6 +1343,10 @@ pub struct DoraemiCloudPushResultDto {
     pub verdicts_pushed: usize,
     pub pushed_sha256: String,
     pub synced_at_ms: i64,
+    #[serde(default)]
+    pub pulled_and_merged_before_push: bool,
+    #[serde(default)]
+    pub merge_report: Option<WorkspaceMergeReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1350,14 +1422,97 @@ fn collect_recent_kt01_verdict_sync_items(data_dir: &Path, limit: usize) -> Vec<
     out
 }
 
-/// Pushes current `SumiWorkspaceBundleV1` (and up to 5 latest local `KT01` verdicts) to
-/// `Doraemi /sync/v1/push` using the 0-login shared Yumeko vault or standalone Sumi OAuth session.
+fn extract_latest_verified_remote_bundle(
+    pull_resp: &Value,
+) -> DesktopResult<Option<SumiWorkspaceBundleV1>> {
+    let items = pull_resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut latest_bundle: Option<SumiWorkspaceBundleV1> = None;
+    let mut latest_seq = -1_i64;
+    for item in &items {
+        if item.get("entity_kind").and_then(Value::as_str)
+            != Some(DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+        {
+            continue;
+        }
+        let seq = item
+            .get("revision_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if seq < latest_seq {
+            continue;
+        }
+        let Some(payload_val) = item.get("payload_json") else {
+            continue;
+        };
+        if let Some(expected_sha) = item.get("payload_sha256").and_then(Value::as_str) {
+            let computed = canonical_sha256_value(payload_val)?;
+            if computed != expected_sha.trim().to_ascii_lowercase() {
+                return Err(DesktopError::Validation(format!(
+                    "Lỗi toàn vẹn SHA-256 khi kéo gói Sumi từ Doraemi (expected {expected_sha}, computed {computed})"
+                )));
+            }
+        }
+        let parsed: SumiWorkspaceBundleV1 = serde_json::from_value(payload_val.clone())?;
+        parsed.verify_integrity()?;
+        latest_seq = seq;
+        latest_bundle = Some(parsed);
+    }
+    Ok(latest_bundle)
+}
+
+/// Synchronizes (`Pull -> Verify SHA-256 -> Backup -> LWW + Tombstone Merge -> Export -> Push`)
+/// `SumiWorkspaceBundleV1` (plus up to 5 latest local `KT01` verdicts) with `Doraemi /sync/v1`
+/// so pushing from Machine B never overwrites unmerged edits pushed earlier by Machine A (`HIGH-01`).
 pub async fn doraemi_cloud_push_workspace_and_verdicts(
     workspace: &WorkspaceStore,
     data_dir: &Path,
     config_dir: &Path,
     explicit_cred_paths: Option<(&Path, &Path)>,
 ) -> DesktopResult<DoraemiCloudPushResultDto> {
+    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
+    let mut transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(20),
+    )?;
+
+    // 1. Pull & merge any existing remote `sumi_workspace_bundle` FIRST so peer edits are never overwritten!
+    let pull_resp = match transport.pull_workspace_bundles_raw(0).await {
+        Ok(v) => v,
+        Err((Some(StatusCode::UNAUTHORIZED), _))
+            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+        {
+            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            transport = DoraemiSyncTransport::new(
+                &session.creds.base_url,
+                &session.creds.access_token,
+                Duration::from_secs(20),
+            )?;
+            transport
+                .pull_workspace_bundles_raw(0)
+                .await
+                .map_err(|(_, e)| e)?
+        }
+        Err((_, e)) => return Err(e),
+    };
+
+    let mut pulled_and_merged_before_push = false;
+    let mut merge_report = None;
+    if let Some(remote_bundle) = extract_latest_verified_remote_bundle(&pull_resp)? {
+        let pre_cfg = load_sync_config(config_dir);
+        let pre_local = SumiWorkspaceBundleV1::build_from_store(workspace, &pre_cfg.device_id)?;
+        if remote_bundle.payload_sha256 != pre_local.payload_sha256 {
+            let rep = merge_bundle_into_store(workspace, &remote_bundle, data_dir)?;
+            merge_report = Some(rep);
+            pulled_and_merged_before_push = true;
+        }
+    }
+
+    // 2. Build merged canonical bundle & push atomically alongside recent KT01 verdicts
     let mut cfg = load_sync_config(config_dir);
     let bundle = SumiWorkspaceBundleV1::build_from_store(workspace, &cfg.device_id)?;
     bundle.verify_integrity()?;
@@ -1374,13 +1529,6 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
     let verdict_items = collect_recent_kt01_verdict_sync_items(data_dir, 5);
     let verdicts_pushed = verdict_items.len();
     items.extend(verdict_items);
-
-    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
-    let transport = DoraemiSyncTransport::new(
-        &session.creds.base_url,
-        &session.creds.access_token,
-        Duration::from_secs(20),
-    )?;
 
     let resp = match transport
         .push_items_raw(&cfg.device_id, items.clone())
@@ -1426,6 +1574,8 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
         verdicts_pushed,
         pushed_sha256: bundle.payload_sha256,
         synced_at_ms: now_ms,
+        pulled_and_merged_before_push,
+        merge_report,
     })
 }
 
@@ -2468,9 +2618,18 @@ mod tests {
         assert_eq!(reloaded.refresh_token.as_deref(), Some("drm_rt_rotated_v2"));
         assert_eq!(reloaded.client_id.as_deref(), Some("cli_yumeko_shared"));
 
-        // 4. Clean-slate Machine B (Windows Sumi) pulls from Doraemi and merges watchlist cleanly
+        // 4. Clean-slate Machine B (Windows Sumi) adds its OWN watchlist (`wl_win_local`) and calls
+        // `doraemi_cloud_push_workspace_and_verdicts` directly BEFORE manual pull (`HIGH-01`):
+        // MUST pull & merge Machine A's `wl_cloud` first instead of overwriting it on Doraemi!
         let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
-        let pull_res = doraemi_cloud_pull_workspace(
+        win_ws
+            .create_watchlist("wl_win_local", "Windows Local WL")
+            .unwrap();
+        win_ws
+            .add_watchlist_symbol("wl_win_local", "HOSE:VCB")
+            .unwrap();
+
+        let win_push = doraemi_cloud_push_workspace_and_verdicts(
             &win_ws,
             &win_data,
             &win_cfg,
@@ -2478,16 +2637,39 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(pull_res.ok);
-        assert!(pull_res.merged);
-        assert_eq!(pull_res.pulled_items, 1);
+        assert!(win_push.ok);
         assert!(
-            win_ws
-                .list_watchlists()
-                .unwrap()
-                .iter()
-                .any(|w| w.id == "wl_cloud" && w.tickers.contains(&"HOSE:FPT".to_owned()))
+            win_push.pulled_and_merged_before_push,
+            "Machine B push must pull & merge Machine A's cloud bundle before pushing"
         );
+        let win_wls = win_ws.list_watchlists().unwrap();
+        assert!(
+            win_wls
+                .iter()
+                .any(|w| w.id == "wl_cloud" && w.tickers.contains(&"HOSE:FPT".to_owned())),
+            "Machine B must retain Machine A's wl_cloud"
+        );
+        assert!(
+            win_wls
+                .iter()
+                .any(|w| w.id == "wl_win_local" && w.tickers.contains(&"HOSE:VCB".to_owned())),
+            "Machine B must retain its own wl_win_local"
+        );
+
+        // 5. Machine A pulls back from Doraemi -> receives Machine B's `wl_win_local` while keeping `wl_cloud`!
+        let mac_pull = doraemi_cloud_pull_workspace(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(mac_pull.ok);
+        assert!(mac_pull.merged);
+        let mac_wls = mac_ws.list_watchlists().unwrap();
+        assert!(mac_wls.iter().any(|w| w.id == "wl_cloud"));
+        assert!(mac_wls.iter().any(|w| w.id == "wl_win_local"));
 
         srv.abort();
     }

@@ -212,6 +212,45 @@ fn load_or_create_windows_dpapi_key(
     None
 }
 
+#[cfg(target_os = "macos")]
+fn try_load_macos_yumeko_keychain_key() -> Option<[u8; 32]> {
+    let use_keychain = std::env::var("YUMEKO_MACOS_KEYCHAIN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if !use_keychain {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "vn.qmv.yumeko.vault",
+            "-a",
+            "master-key-v1",
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(raw.trim().trim_end_matches('='))
+        .ok()?;
+    if decoded.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&decoded);
+        return Some(arr);
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_load_macos_yumeko_keychain_key() -> Option<[u8; 32]> {
+    None
+}
+
 #[cfg(not(target_os = "windows"))]
 fn load_or_create_windows_dpapi_key(
     _config_dir: &Path,
@@ -277,6 +316,8 @@ fn resolve_vault_key_for_path(
     let resolved =
         if let Some(os_key) = load_or_create_windows_dpapi_key(&owner_cfg_dir, create_if_missing) {
             os_key
+        } else if in_yumeko_cfg && let Some(kc_key) = try_load_macos_yumeko_keychain_key() {
+            kc_key
         } else {
             let key_path: PathBuf = owner_cfg_dir.join(".vault_master_v1.key");
             if create_if_missing {

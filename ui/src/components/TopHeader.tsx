@@ -131,6 +131,9 @@ export const TopHeader: React.FC = () => {
   const [syncBusy, setSyncBusy] = useState(false)
   const [askingYumeko, setAskingYumeko] = useState(false)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const isBlindMasked = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
   const headerRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -624,18 +627,18 @@ export const TopHeader: React.FC = () => {
 
       {/* Right Cluster: Ask Yumeko AI + Multi-Chart Layout + Saved Layouts + Online/Offline + Export + Theme + Panel Toggles */}
       <div className="flex items-center gap-0.5 shrink-0">
-        {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms) */}
+        {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms; locked in Blind Drill) */}
         <button
           type="button"
-          disabled={askingYumeko}
-          className="tv-btn px-2 text-[11.5px] font-semibold"
+          disabled={askingYumeko || isBlindMasked}
+          className="tv-btn px-2 text-[11.5px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           style={{
             backgroundColor: 'rgba(8, 153, 129, 0.14)',
             color: '#089981',
             border: '1px solid rgba(8, 153, 129, 0.35)',
           }}
           onClick={() => {
-            if (askingYumeko) return
+            if (askingYumeko || isBlindMasked) return
             setAskingYumeko(true)
             void api
               .yumekoAskAi(activePane.ticker, activePane.interval, yumekoAsOf)
@@ -649,10 +652,16 @@ export const TopHeader: React.FC = () => {
               .catch((err) => pushToast('error', `Không thể mở Yumeko AI: ${String(err)}`))
               .finally(() => setAskingYumeko(false))
           }}
-          title="Xuất bằng chứng KT01 và mở thẳng khung Chat AI trên Yumeko.app"
+          title={
+            isBlindMasked
+              ? 'Chế độ Luyện Mù đang ẩn mã thật — hãy Lật mở mã thật trước khi hỏi Yumeko AI'
+              : 'Xuất bằng chứng KT01 và mở thẳng khung Chat AI trên Yumeko.app'
+          }
         >
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden md:inline">{askingYumeko ? 'Đang gửi...' : 'Hỏi Yumeko AI'}</span>
+          <span className="hidden md:inline">
+            {isBlindMasked ? 'Đã khóa (Luyện Mù)' : askingYumeko ? 'Đang gửi...' : 'Hỏi Yumeko AI'}
+          </span>
         </button>
 
         <div className="tv-divider-v" />
@@ -1352,9 +1361,12 @@ export const TopHeader: React.FC = () => {
                                   .syncDoraemiPushNow()
                                   .then(async (res) => {
                                     await refreshSyncStatus()
+                                    if (res.pulledAndMergedBeforePush) {
+                                      await bootstrap()
+                                    }
                                     pushToast(
                                       'success',
-                                      `Đã đẩy lên Doraemi (rev #${res.headRevisionSeq} · ${res.verdictsPushed} KT01 · SHA ${res.pushedSha256.slice(0, 8)})`,
+                                      `${res.pulledAndMergedBeforePush ? 'Đã kéo gộp & đẩy' : 'Đã đẩy'} lên Doraemi (rev #${res.headRevisionSeq} · ${res.verdictsPushed} KT01 · SHA ${res.pushedSha256.slice(0, 8)})`,
                                     )
                                   })
                                   .catch((err) => pushToast('error', String(err)))

@@ -235,6 +235,8 @@ export interface DoraemiCloudPushResultDto {
   verdictsPushed: number
   pushedSha256: string
   syncedAtMs: number
+  pulledAndMergedBeforePush?: boolean
+  mergeReport?: WorkspaceMergeReport | null
 }
 
 export interface DoraemiCloudPullResultDto {

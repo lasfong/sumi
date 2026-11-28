@@ -143,22 +143,33 @@ echo "==> [4/4] Applying ad-hoc codesign..."
 codesign --force --deep --sign - "${STAGE_APP}"
 
 if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
-  mkdir -p "${INSTALL_DIR}"
+  mkdir -p "${INSTALL_DIR}" "${HOME}/.local/bin"
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-  # Remove legacy v3.0 bundle name so Spotlight & LaunchServices point cleanly to ~/Applications/Sumi.app
-  if [[ -d "${INSTALL_DIR}/Sumi Supercharts.app" ]]; then
-    if [[ -x "${LSREGISTER}" ]]; then
-      "${LSREGISTER}" -u "${INSTALL_DIR}/Sumi Supercharts.app" >/dev/null 2>&1 || true
+  # Remove legacy v2.x/v3.0 bundle names in both ~/Applications and /Applications so Spotlight &
+  # LaunchServices point exclusively to ~/Applications/Sumi.app (`MED-01` split-brain prevention).
+  for legacy_app in "${INSTALL_DIR}/Sumi Supercharts.app" "/Applications/Sumi Supercharts.app"; do
+    if [[ -d "${legacy_app}" ]]; then
+      if [[ -x "${LSREGISTER}" ]]; then
+        "${LSREGISTER}" -u "${legacy_app}" >/dev/null 2>&1 || true
+      fi
+      if [[ -w "$(dirname "${legacy_app}")" ]]; then
+        rm -rf "${legacy_app}" || true
+      else
+        echo "==> [Notice] Legacy bundle still exists at '${legacy_app}' (directory not writable in current session); remove manually with: rm -rf \"${legacy_app}\""
+      fi
     fi
-    rm -rf "${INSTALL_DIR}/Sumi Supercharts.app"
-  fi
+  done
   rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
   cp -R "${STAGE_APP}" "${INSTALL_DIR}/${APP_NAME}.app"
+  # Keep `~/.local/bin/sumi` CLI binary in lockstep with `Sumi.app/Contents/MacOS/sumi` (`MED-01`)
+  cp "${CLI_BIN_PATH}" "${HOME}/.local/bin/sumi"
+  chmod +x "${HOME}/.local/bin/sumi"
+  codesign --force --sign - "${HOME}/.local/bin/sumi" >/dev/null 2>&1 || true
   # Register URI handler (`sumi://`) with macOS LaunchServices
   if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -f "${INSTALL_DIR}/${APP_NAME}.app" || true
   fi
-  echo "==> Installed to ${INSTALL_DIR}/${APP_NAME}.app"
+  echo "==> Installed to ${INSTALL_DIR}/${APP_NAME}.app and ${HOME}/.local/bin/sumi"
 fi
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
