@@ -224,6 +224,135 @@ impl CafeFImporter {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+
+    /// Imports strictly `CafeF.SolieuGD.Raw*.csv` files into `Adjustment::Unadjusted` without
+    /// re-parsing or overwriting already-imported `Splits` / `Index` tables.
+    pub fn import_raw_only_dir(
+        &self,
+        dir: impl AsRef<Path>,
+        store: &SqliteMarketStore,
+    ) -> Result<Option<CafeFImportSummary>> {
+        let dir_path = dir.as_ref();
+        if !dir_path.is_dir() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let mut raw_files: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir_path)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && classify_cafef_filename(name) == Some(CafeFFileKind::RawStocks)
+            {
+                raw_files.push(path);
+            }
+        }
+        raw_files.sort();
+        if raw_files.is_empty() {
+            return Ok(None);
+        }
+
+        let mut files_processed = Vec::with_capacity(raw_files.len());
+        let mut seen_symbols: HashSet<String> = HashSet::new();
+        let mut total_series = 0_usize;
+        let mut total_bars_written = 0_usize;
+        let mut quarantined_rows = 0_usize;
+
+        for path in raw_files {
+            let file_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("CafeF.SolieuGD.Raw.csv")
+                .to_owned();
+            let csv_text = std::fs::read_to_string(&path)?;
+            let opts = DataLoadOptions {
+                envelope_policy: OhlcEnvelopePolicy::CafeFSplitAware,
+                invalid_row_policy: InvalidRowPolicy::QuarantineRow,
+                price_multiplier: self.config.stock_price_multiplier,
+                ..DataLoadOptions::default()
+            };
+            let reports = load_ohlcv_csv_multi_symbol(&csv_text, &opts).map_err(|e| {
+                DataError::Import(format!(
+                    "failed parsing CafeF Raw file '{file_label}': {e:?}"
+                ))
+            })?;
+
+            let mut series_batches: Vec<(SeriesKey, Vec<OhlcvBar>, String)> =
+                Vec::with_capacity(reports.len());
+            let mut symbol_metas: Vec<ResolvedSymbol> = Vec::with_capacity(reports.len());
+
+            for rep in reports {
+                quarantined_rows = quarantined_rows.saturating_add(rep.quarantined_row_count);
+                if rep.candles.is_empty() {
+                    continue;
+                }
+                let raw_sym = normalize_cafef_ticker(&rep.symbol, false);
+                let exchange = infer_vn_exchange_for_ticker(&raw_sym, false);
+                let Ok(sym_key) = SymbolKey::new(exchange, &raw_sym) else {
+                    continue;
+                };
+                let mut raw_bars: Vec<OhlcvBar> = Vec::with_capacity(rep.candles.len());
+                for candle in &rep.candles {
+                    let bar = OhlcvBar::from_core_candle(candle);
+                    if is_vn_weekend_timestamp_ms(bar.timestamp) {
+                        quarantined_rows = quarantined_rows.saturating_add(1);
+                        continue;
+                    }
+                    raw_bars.push(bar);
+                }
+                let bars = normalize_bars(raw_bars);
+                if bars.is_empty() {
+                    continue;
+                }
+                seen_symbols.insert(sym_key.ticker());
+                let series_key = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
+                series_batches.push((series_key, bars, "cafef_raw".to_owned()));
+                symbol_metas.push(ResolvedSymbol::from_cafef_vn_ticker(
+                    &sym_key.exchange,
+                    &sym_key.symbol,
+                    false,
+                ));
+            }
+
+            let written =
+                store.bulk_import_series_and_symbols(&series_batches, &symbol_metas, true)?;
+            total_series = total_series.saturating_add(series_batches.len());
+            total_bars_written = total_bars_written.saturating_add(written);
+            files_processed.push(file_label.clone());
+            info!(
+                file = %file_label,
+                series = series_batches.len(),
+                bars = written,
+                "backfilled CafeF Raw (Adjustment::Unadjusted) archive into SQLite cache"
+            );
+        }
+
+        Ok(Some(CafeFImportSummary {
+            files_processed,
+            distinct_symbols: seen_symbols.len(),
+            total_series,
+            total_bars_written,
+            quarantined_rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }))
+    }
+
+    /// Ensures `store` contains at least `min_series` `Adjustment::Unadjusted` (`CafeF Raw`) series;
+    /// if fewer exist, automatically backfills from `CafeF.SolieuGD.Raw*.csv` inside `dir`.
+    pub fn ensure_raw_unadjusted_in_store(
+        &self,
+        dir: impl AsRef<Path>,
+        store: &SqliteMarketStore,
+        min_series: usize,
+    ) -> Result<Option<CafeFImportSummary>> {
+        if store.count_series_by_adjustment(Adjustment::Unadjusted)? >= min_series {
+            return Ok(None);
+        }
+        self.import_raw_only_dir(dir, store)
+    }
 }
 
 fn classify_cafef_filename(name: &str) -> Option<CafeFFileKind> {
@@ -334,5 +463,58 @@ mod tests {
             .unwrap()
             .expect("ACV resolved offline");
         assert_eq!(acv_meta.vn_price_band.unwrap().label, "±15%");
+    }
+
+    #[test]
+    fn ensure_raw_unadjusted_backfills_raw_when_only_adjusted_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CafeF.SolieuGD.Adjusted.Upto06112026.csv"),
+            "<Ticker>,<DTYYYYMMDD>,<Open>,<High>,<Low>,<Close>,<Volume>\n\
+             MST,20221104,4.2,4.4,4.1,4.3,1500000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("CafeF.SolieuGD.Raw.Upto06112026.csv"),
+            "<Ticker>,<DTYYYYMMDD>,<Open>,<High>,<Low>,<Close>,<Volume>\n\
+             MST,20221104,8.4,8.8,8.2,8.6,750000\n",
+        )
+        .unwrap();
+
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        // Simulate legacy import where `include_raw` was false
+        let legacy_importer = CafeFImporter::new(CafeFImportConfig {
+            include_raw: false,
+            ..CafeFImportConfig::default()
+        });
+        legacy_importer.import_dir(dir.path(), &store).unwrap();
+        assert_eq!(
+            store
+                .count_series_by_adjustment(Adjustment::Unadjusted)
+                .unwrap(),
+            0
+        );
+
+        // Now run `ensure_raw_unadjusted_in_store` -> must backfill `CafeF.SolieuGD.Raw`
+        let importer = CafeFImporter::default();
+        let backfilled = importer
+            .ensure_raw_unadjusted_in_store(dir.path(), &store, 1)
+            .unwrap()
+            .expect("raw series backfilled");
+        assert_eq!(backfilled.total_series, 1);
+        assert_eq!(
+            store
+                .count_series_by_adjustment(Adjustment::Unadjusted)
+                .unwrap(),
+            1
+        );
+
+        // Second invocation is an instant idempotent no-op
+        assert!(
+            importer
+                .ensure_raw_unadjusted_in_store(dir.path(), &store, 1)
+                .unwrap()
+                .is_none()
+        );
     }
 }

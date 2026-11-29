@@ -3,6 +3,7 @@ export interface IndicatorCatalogEntry {
   titleVi: string
   category:
     | 'QMV Cốt lõi'
+    | 'Price Action (Medio/Nukida)'
     | 'Yumeko QMV Thật'
     | 'Cơ bản DN01'
     | 'Xu hướng'
@@ -23,6 +24,95 @@ export interface IndicatorCatalogEntry {
 
 export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
   // ─── 11 Chỉ Báo Chuẩn QMV Cốt Lõi (Mặc định mở) ──────────────────────────
+  {
+    name: 'PA_MEDIO_KEYLEVEL',
+    titleVi: 'Cấu Trúc & Keylevel Quan Trọng Medio (48 Bài)',
+    category: 'Price Action (Medio/Nukida)',
+    tier: 'core',
+    isMain: true,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: ['Keylevel Quan Trọng', 'Keylevel Sóng Hồi', 'Hợp lưu Kim Cương Fibo 0.5–0.618'],
+    description: 'Máy trạng thái nhân quả 48 bài Medio: Keylevel quan trọng, 8 bộ lọc nhiễu (2-Bar False Break, GAP lấp ngay), CHoCH sóng hồi & cảnh báo TH4',
+  },
+  {
+    name: 'PA_NUKIDA_123BO',
+    titleVi: 'Mẫu Hình Đảo Chiều & Tiếp Diễn Nukida 123BO (26 Bài)',
+    category: 'Price Action (Medio/Nukida)',
+    tier: 'core',
+    isMain: true,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: ['Đường Chạm Ngang 123BO', 'SL Điểm 3', 'Nhãn 1 - 1\' - 2 - 3 - BO'],
+    description: 'Nhận diện nhân quả O(1) mẫu hình 1-1\'-2-3-Đường chạm-BO hai chiều Long/Short, kiểm toán Điểm 3 [50%..100%] & tự hủy Limit lỡ tàu >= 1.5R',
+  },
+  {
+    name: 'QMV_MERGED_VPA',
+    titleVi: 'Nến Ghép Động & VPA Chuỗi T+3 QMV (SMA5)',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: false,
+    defaultParams: [5],
+    paramLabels: ['Chu kỳ SMA KL'],
+    lineLabels: ['Khối lượng', 'SMA KL 5', 'Nhãn Spring / UT / Kill / 2A-2 / Cây thông Noel'],
+    description: 'Ghép nến động 2–3 phiên tại vùng cản/hỗ trợ, đường chuẩn SMA(Vol, 5), dò Spring/Upthrust/Kill/Tiết cung 2A-2 & cảnh báo Cây thông Noel',
+  },
+  {
+    name: 'QMV_GHOST_MERGED_CANDLE',
+    titleVi: 'Bóng Mờ Nến Ghép Động 2–3 Phiên QMV (Trên Khung Giá)',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: true,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: ['Khung Cụm 2–3 Phiên', 'Thân Nến Ghép Mờ (G2/G3)', 'Nhãn +SPR / +UT'],
+    description: 'Vẽ hộp nét đứt bao cụm 2–3 nến kèm bóng mờ thân nến ghép động ngay trên khung giá tại Vùng Hỗ trợ/Kháng cự đặc biệt',
+  },
+  {
+    name: 'QMV_ZONE_3TOUCH',
+    titleVi: 'Vùng Cản Gọt Râu & Đếm 3 Chạm QMV (R:R Nhân Quả)',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: true,
+    defaultParams: [55],
+    paramLabels: ['Cửa sổ cấu trúc'],
+    lineLabels: ['Kháng cự gọt râu', 'Hỗ trợ gọt râu', 'Chặn lãi 2/3 sóng'],
+    description: 'Gọt râu hoảng loạn theo ATR, đếm nhân quả Chạm #1/#2/#3 (Quá tam ba bận), chặn lãi 2/3 sóng & tính R:R tức thời',
+  },
+  {
+    name: 'QMV_SMART_MONEY_CYCLE',
+    titleVi: 'Sơ Đồ 9 Nút Chu Kỳ Làm Giá QMV (0..8 · Hộp 2 vs Hộp 7)',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: false,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: ['Nút Chu Kỳ (0..8)'],
+    description: 'Máy trạng thái nhân quả 9 nút chu kỳ Cáo–Thỏ (tách biệt chặt Hộp 2 Tái tích lũy với Hộp 7 Tái phân phối sau gãy nền Nút 6)',
+  },
+  {
+    name: 'QMV_REGIME_RIBBON_DIV',
+    titleVi: 'Chuyển Mạch Xu Hướng/Sideways & Phân Kỳ 3 Đáy QMV',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: false,
+    defaultParams: [14],
+    paramLabels: ['Chu kỳ RSI/CCI'],
+    lineLabels: ['RSI(14)', 'CCI Quy Chiếu', 'Nhãn Phân Kỳ Đáy / 3 Đáy'],
+    description: 'Tự khóa bán non RSI>70 khi Uptrend, tắt giao cắt MA khi Sideways, kết hợp dò phân kỳ 2–3 đáy xác nhận nhân quả',
+  },
+  {
+    name: 'QMV_BLACKBOX_PROXY',
+    titleVi: 'QMV Blackbox Proxy v2 (TMC/TMA20/50 + Z50_Safe + 0–5★)',
+    category: 'QMV Cốt lõi',
+    tier: 'core',
+    isMain: false,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: ['TMC', 'TMA20', 'TMA50'],
+    description: 'Bản nâng cấp v2 bất đối xứng Cầu/Cung (alpha=1.15), giảm chấn Z50_Safe chống bẫy biên độ chết & chấm điểm 0–5★ Tốt hơn/Kém hơn',
+    isOhlcvProxy: true,
+  },
   {
     name: 'AFC',
     titleVi: 'Nón Xác Suất Tương Đồng Lịch Sử (AFC)',

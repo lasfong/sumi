@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use sumi_data::{
     Adjustment, BarQueryMode, BarsRequest, CafeFImportConfig, CafeFImportSummary, CafeFImporter,
     CorporateEventMarker, DataSourceOrigin, Interval, LiveQuote, OhlcvBar, ParsedExpression,
-    ResolvedSymbol, SeriesKey, StoreStats, SymbolKey, SymbolSearchResult, VietnamPriceBand,
-    VnFreshnessSummary, compute_rebased_comparison_series, evaluate_expression_ohlcv,
-    is_synthetic_expression, latest_expected_vn_trading_session_ms, parse_expression,
+    PrewarmConfig, PrewarmReportDto, ResolvedSymbol, SeriesKey, StoreStats, SymbolKey,
+    SymbolSearchResult, VietnamPriceBand, VnFreshnessSummary, compute_rebased_comparison_series,
+    default_priority_prewarm_tickers, evaluate_expression_ohlcv, is_synthetic_expression,
+    latest_expected_vn_trading_session_ms, parse_expression, prewarm_priority_universe,
     yumeko_data_dir,
 };
 use sumi_yumeko_bridge::{ValuationQuarterDto, YumekoReadOnlyBridge};
@@ -509,8 +510,14 @@ pub async fn search_symbols(
 
     // 2. Local SQLite symbols (473+ CafeF Vietnamese equities/indices + cached remote symbols).
     let store = state.market_store.clone();
-    let q_for_db = q_trimmed.clone();
-    let ex_for_db = exchange_filter.map(str::to_owned);
+    let (q_for_db, parsed_ex) = match q_trimmed.split_once(':') {
+        Some((ex_part, sym_part)) if !ex_part.trim().is_empty() && !sym_part.trim().is_empty() => (
+            sym_part.trim().to_owned(),
+            Some(ex_part.trim().to_ascii_uppercase()),
+        ),
+        _ => (q_trimmed.clone(), None),
+    };
+    let ex_for_db = exchange_filter.map(str::to_owned).or(parsed_ex);
     let local_hits = tokio::task::spawn_blocking(move || {
         store.search_local_symbols(&q_for_db, ex_for_db.as_deref(), max_items * 2)
     })
@@ -2228,4 +2235,39 @@ pub async fn get_compare_series(
         base_ticker,
         series,
     })
+}
+
+/// Pre-warms multi-timeframe (`5m, 15m, 30m, 1H, 1W`) history for `HOSE:VNINDEX`, `HOSE:VN30`,
+/// `HNX:VN30F1!`, and `QMV60` (offline-safe graceful degradation).
+#[tauri::command]
+pub async fn prewarm_priority_intraday(
+    state: State<'_, AppState>,
+    intervals: Option<Vec<String>>,
+    max_tickers: Option<usize>,
+    min_bars: Option<usize>,
+) -> DesktopResult<PrewarmReportDto> {
+    let svc = state.active_market_service();
+    let parsed_ivs: Vec<Interval> = match intervals {
+        Some(list) if !list.is_empty() => {
+            let mut out = Vec::with_capacity(list.len());
+            for raw in list {
+                out.push(raw.parse::<Interval>()?);
+            }
+            out
+        }
+        _ => sumi_data::DEFAULT_PREWARM_INTERVALS.to_vec(),
+    };
+    let mut tickers = default_priority_prewarm_tickers();
+    if let Some(cap) = max_tickers {
+        tickers.truncate(cap.max(1));
+    }
+    let cfg = PrewarmConfig {
+        tickers,
+        intervals: parsed_ivs,
+        min_bars_per_series: min_bars.unwrap_or(300).max(20),
+        adjustment: Adjustment::Splits,
+    };
+    prewarm_priority_universe(&svc, &cfg)
+        .await
+        .map_err(DesktopError::from)
 }

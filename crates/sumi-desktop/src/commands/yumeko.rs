@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use sumi_data::{Adjustment, BarQueryMode, Interval, SeriesKey, SymbolKey};
 use sumi_yumeko_bridge::{
+    BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
     ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, QmvRealChartSeriesDto,
     ResearchExportVerificationDto, TopDownSymbolContextDto, YumekoBridgeStatus,
     YumekoReadOnlyBridge, evaluate_kt01_gate, export_kt01_verdict_to_disk, list_exported_verdicts,
@@ -333,4 +334,62 @@ pub async fn yumeko_ask_ai(
         launch,
         verdict_receipt,
     })
+}
+
+/// Evaluates Point-in-Time Corporate Safety Gate (`"Không được chết"` 5 criteria + `Beneish M-Score`).
+#[tauri::command]
+pub async fn yumeko_get_corporate_safety(
+    state: State<'_, AppState>,
+    ticker: String,
+    as_of: Option<String>,
+) -> DesktopResult<CorporateSafetyAuditDto> {
+    let eff_as_of = resolve_replay_aware_as_of_and_blind_guard(&state, &ticker, as_of).await?;
+    tokio::task::spawn_blocking(move || {
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        bridge
+            .evaluate_corporate_safety_gate(&ticker, eff_as_of.as_deref())
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+/// Reads Yumeko's full `division_current` (`qmv_division_daily`, `> 1,000` symbols) map read-only.
+#[tauri::command]
+pub async fn yumeko_get_division_map(
+    as_of: Option<String>,
+) -> DesktopResult<std::collections::HashMap<String, DivisionSymbolEntryDto>> {
+    tokio::task::spawn_blocking(move || {
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        bridge
+            .read_division_daily_map(as_of.as_deref())
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+/// Runs empirical parameter calibration between Yumeko's `qmv_real` Blackbox series and Sumi's OHLCV Proxy.
+#[tauri::command]
+pub async fn yumeko_calibrate_blackbox_proxy(
+    state: State<'_, AppState>,
+    ticker: String,
+    as_of: Option<String>,
+) -> DesktopResult<BlackboxCalibrationReportDto> {
+    let eff_as_of = resolve_replay_aware_as_of_and_blind_guard(&state, &ticker, as_of).await?;
+    let sym_key = SymbolKey::parse(&ticker)?;
+    let store = state.market_store.clone();
+    tokio::task::spawn_blocking(move || {
+        let d1_key = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
+        let local_bars = store
+            .query_bars(&d1_key, BarQueryMode::Init, 500)
+            .map(|r| r.bars)
+            .unwrap_or_default();
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        bridge
+            .calibrate_blackbox_proxy(&ticker, &local_bars, eff_as_of.as_deref())
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }

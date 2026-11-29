@@ -404,6 +404,32 @@ impl WorkspaceStore {
                 color         TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS nukida_journal_audits (
+                ticker                         TEXT NOT NULL,
+                trade_id                       INTEGER NOT NULL,
+                entry_trigger                  TEXT NOT NULL DEFAULT 'market_close',
+                internal_factors_mask          INTEGER NOT NULL DEFAULT 0,
+                external_factors_mask          INTEGER NOT NULL DEFAULT 0,
+                mfe_max_r_before_sl            REAL NOT NULL DEFAULT 0.0,
+                realized_r                     REAL NOT NULL DEFAULT 0.0,
+                net_pnl                        REAL NOT NULL DEFAULT 0.0,
+                is_rule_violation_quarantined  INTEGER NOT NULL DEFAULT 0,
+                violation_reason               TEXT NOT NULL DEFAULT '',
+                updated_at_ms                  INTEGER NOT NULL,
+                PRIMARY KEY (ticker, trade_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS dojo_static_samples (
+                id                TEXT PRIMARY KEY,
+                alias_or_ticker   TEXT NOT NULL,
+                cursor_bar_index  INTEGER NOT NULL,
+                pattern_tag       TEXT NOT NULL,
+                entry_mode        TEXT NOT NULL,
+                estimated_rr      REAL NOT NULL,
+                note              TEXT NOT NULL DEFAULT '',
+                created_at_ms     INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -1518,6 +1544,192 @@ impl WorkspaceStore {
             checklist_json,
             updated_at_ms: now_ms,
         })
+    }
+
+    /// Purges all persisted journal annotations and Nukida rule-violation audits for `ticker`
+    /// when resetting the Paper Broker account (`BUG-V32-018`), keeping `PaperBroker Journal`
+    /// and `Twin-Track Arena` quarantined trade counts 100% synchronized.
+    pub fn clear_broker_journal_state_for_ticker(&self, ticker: &str) -> DesktopResult<()> {
+        let normalized = ticker.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        conn.execute(
+            "DELETE FROM journal_annotations WHERE UPPER(ticker) = ?1",
+            params![&normalized],
+        )?;
+        conn.execute(
+            "DELETE FROM nukida_journal_audits WHERE UPPER(ticker) = ?1",
+            params![&normalized],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_nukida_audit(
+        &self,
+        raw: sumi_core::journal::NukidaFactorAuditRecord,
+    ) -> DesktopResult<sumi_core::journal::NukidaFactorAuditRecord> {
+        let mut rec = raw.sanitized();
+        rec.ticker = rec.ticker.trim().to_ascii_uppercase();
+        rec.updated_at_ms = chrono::Utc::now().timestamp_millis();
+        let trig_str = match rec.entry_trigger {
+            sumi_core::journal::NukidaEntryTriggerKind::Early => "early",
+            sumi_core::journal::NukidaEntryTriggerKind::MarketClose => "market_close",
+            sumi_core::journal::NukidaEntryTriggerKind::LimitRetest => "limit_retest",
+        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        conn.execute(
+            r#"
+            INSERT INTO nukida_journal_audits (
+                ticker, trade_id, entry_trigger, internal_factors_mask, external_factors_mask,
+                mfe_max_r_before_sl, realized_r, net_pnl, is_rule_violation_quarantined,
+                violation_reason, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(ticker, trade_id) DO UPDATE SET
+                entry_trigger = excluded.entry_trigger,
+                internal_factors_mask = excluded.internal_factors_mask,
+                external_factors_mask = excluded.external_factors_mask,
+                mfe_max_r_before_sl = excluded.mfe_max_r_before_sl,
+                realized_r = excluded.realized_r,
+                net_pnl = excluded.net_pnl,
+                is_rule_violation_quarantined = excluded.is_rule_violation_quarantined,
+                violation_reason = excluded.violation_reason,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![
+                &rec.ticker,
+                rec.trade_id as i64,
+                trig_str,
+                i64::from(rec.internal_factors_mask),
+                i64::from(rec.external_factors_mask),
+                rec.mfe_max_r_before_sl,
+                rec.realized_r,
+                rec.net_pnl,
+                i64::from(rec.is_rule_violation_quarantined),
+                &rec.violation_reason,
+                rec.updated_at_ms,
+            ],
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_nukida_audits(
+        &self,
+        ticker: &str,
+    ) -> DesktopResult<Vec<sumi_core::journal::NukidaFactorAuditRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let norm = ticker.trim().to_ascii_uppercase();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT trade_id, ticker, entry_trigger, internal_factors_mask, external_factors_mask,
+                   mfe_max_r_before_sl, realized_r, net_pnl, is_rule_violation_quarantined,
+                   violation_reason, updated_at_ms
+            FROM nukida_journal_audits
+            WHERE ticker = ?1
+            ORDER BY trade_id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![norm], |r| {
+                let trig_raw: String = r.get(2)?;
+                let entry_trigger = match trig_raw.as_str() {
+                    "early" => sumi_core::journal::NukidaEntryTriggerKind::Early,
+                    "limit_retest" => sumi_core::journal::NukidaEntryTriggerKind::LimitRetest,
+                    _ => sumi_core::journal::NukidaEntryTriggerKind::MarketClose,
+                };
+                Ok(sumi_core::journal::NukidaFactorAuditRecord {
+                    trade_id: r.get::<_, i64>(0)?.max(0) as u64,
+                    ticker: r.get(1)?,
+                    entry_trigger,
+                    internal_factors_mask: (r.get::<_, i64>(3)? & 0x7F) as u8,
+                    external_factors_mask: (r.get::<_, i64>(4)? & 0x3F) as u8,
+                    mfe_max_r_before_sl: r.get(5)?,
+                    realized_r: r.get(6)?,
+                    net_pnl: r.get(7)?,
+                    is_rule_violation_quarantined: r.get::<_, i64>(8)? != 0,
+                    violation_reason: r.get(9)?,
+                    updated_at_ms: r.get(10)?,
+                }
+                .sanitized())
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_dojo_static_sample(
+        &self,
+        sample: &sumi_core::dojo::DojoStaticSampleTag,
+    ) -> DesktopResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        conn.execute(
+            r#"
+            INSERT INTO dojo_static_samples (
+                id, alias_or_ticker, cursor_bar_index, pattern_tag, entry_mode, estimated_rr, note, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                pattern_tag = excluded.pattern_tag,
+                entry_mode = excluded.entry_mode,
+                estimated_rr = excluded.estimated_rr,
+                note = excluded.note
+            "#,
+            params![
+                &sample.id,
+                &sample.alias_or_ticker,
+                sample.cursor_bar_index as i64,
+                &sample.pattern_tag,
+                &sample.entry_mode,
+                sample.estimated_rr,
+                &sample.note,
+                sample.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dojo_static_samples(
+        &self,
+        limit: usize,
+    ) -> DesktopResult<Vec<sumi_core::dojo::DojoStaticSampleTag>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, alias_or_ticker, cursor_bar_index, pattern_tag, entry_mode, estimated_rr, note, created_at_ms
+            FROM dojo_static_samples
+            ORDER BY created_at_ms DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 500) as i64], |r| {
+                Ok(sumi_core::dojo::DojoStaticSampleTag {
+                    id: r.get(0)?,
+                    alias_or_ticker: r.get(1)?,
+                    cursor_bar_index: r.get::<_, i64>(2)?.max(0) as usize,
+                    pattern_tag: r.get(3)?,
+                    entry_mode: r.get(4)?,
+                    estimated_rr: r.get(5)?,
+                    note: r.get(6)?,
+                    created_at_ms: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ─── Indicator Templates (QMV Workstation v2.2) ──────────────────────────

@@ -1,8 +1,10 @@
-import React from 'react'
+import React, { useEffect, useRef } from 'react'
 import { Briefcase, CalendarClock, CheckCircle2, FileCheck2, Sparkles, Star } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
 
 export const TopDownContextStrip: React.FC = () => {
+  const panes = useWorkspaceStore((s) => s.panes)
+  const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const yumekoStatus = useWorkspaceStore((s) => s.yumekoStatus)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const yumekoContext = useWorkspaceStore((s) => s.yumekoContext)
@@ -11,7 +13,21 @@ export const TopDownContextStrip: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const setYumekoAsOf = useWorkspaceStore((s) => s.setYumekoAsOf)
   const setRightTab = useWorkspaceStore((s) => s.setRightTab)
+  const loadYumekoForActiveTicker = useWorkspaceStore((s) => s.loadYumekoForActiveTicker)
   const exportActiveKt01Verdict = useWorkspaceStore((s) => s.exportActiveKt01Verdict)
+  const requestSeqRef = useRef(0)
+
+  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+
+  useEffect(() => {
+    const tk = activePane?.ticker
+    if (!tk) return
+    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+    const seq = ++requestSeqRef.current
+    void loadYumekoForActiveTicker().finally(() => {
+      if (seq !== requestSeqRef.current) return
+    })
+  }, [activePane?.ticker, yumekoAsOf, replay?.active, loadYumekoForActiveTicker])
 
   // Suppress upstream Top-Down spoilers while an unrevealed True Blind Replay Drill is active!
   if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
@@ -29,7 +45,7 @@ export const TopDownContextStrip: React.FC = () => {
   return (
     <div
       aria-label="Ngữ cảnh QMV Top-Down từ Yumeko"
-      className="flex items-center justify-between gap-2 px-2 shrink-0 overflow-x-auto select-none text-[10.5px] tabular-nums"
+      className="flex items-center justify-between gap-2 px-2 shrink-0 overflow-hidden select-none text-[10.5px] tabular-nums"
       style={{
         height: 26,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -37,14 +53,14 @@ export const TopDownContextStrip: React.FC = () => {
         color: 'var(--tv-text-secondary)',
       }}
     >
-      <div className="flex items-center gap-2 min-w-0 whitespace-nowrap">
+      <div className="flex items-center gap-2 flex-1 min-w-0 overflow-x-auto no-scrollbar whitespace-nowrap">
         <button
           type="button"
           onClick={() => setRightTab('yumeko')}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
           style={{
             backgroundColor: yumekoStatus?.available ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.14)',
-            color: yumekoStatus?.available ? '#089981' : '#FBC02D',
+            color: yumekoStatus?.available ? '#089981' : 'var(--tv-warn-text)',
           }}
           title={
             yumekoStatus?.available
@@ -61,7 +77,7 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)]"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
             style={{ color: 'var(--tv-text-primary)' }}
             title="VM01: Tâm lý & Chu kỳ Dòng tiền Thị trường (Yumeko Blackbox)"
           >
@@ -81,10 +97,10 @@ export const TopDownContextStrip: React.FC = () => {
         <button
           type="button"
           onClick={() => setRightTab('yumeko')}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 cursor-pointer"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
           style={{
             backgroundColor: isReal ? 'rgba(8, 153, 129, 0.13)' : 'rgba(251, 192, 45, 0.12)',
-            color: isReal ? '#089981' : '#FBC02D',
+            color: isReal ? '#089981' : 'var(--tv-warn-text)',
           }}
           title={
             isReal
@@ -105,7 +121,7 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)]"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
             style={{ color: 'var(--tv-text-primary)' }}
             title={`DN01 CSTC kỳ ${latestVal.period}`}
           >
@@ -122,7 +138,7 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: 'rgba(8, 153, 129, 0.18)',
               color: '#089981',
@@ -140,7 +156,7 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
               color: 'var(--tv-accent)',
@@ -151,11 +167,14 @@ export const TopDownContextStrip: React.FC = () => {
             <span>Theo dõi ★</span>
           </button>
         )}
-        {yumekoLoading && <span className="text-[10px] opacity-70">Đang nạp...</span>}
+        {yumekoLoading && <span className="text-[10px] opacity-70 shrink-0">Đang nạp...</span>}
       </div>
 
-      {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export */}
-      <div className="flex items-center gap-1.5 shrink-0">
+      {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-2) */}
+      <div
+        className="flex items-center gap-1.5 shrink-0 pl-2"
+        style={{ borderLeft: '1px solid var(--tv-border)' }}
+      >
         <label className="inline-flex items-center gap-1" title="Khóa mốc Point-in-Time as_of đồng bộ với Yumeko">
           <CalendarClock className="w-3 h-3 shrink-0" />
           <span className="text-[10px]">as_of:</span>

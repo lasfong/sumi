@@ -168,10 +168,99 @@ pub struct AppState {
     pub analog_build_lock: Mutex<()>,
     /// Monotonic invalidation counter bumped whenever CafeF archives are imported.
     pub analog_cache_epoch: AtomicU64,
+    /// Warm in-RAM cache for Yumeko auxiliary maps & pre-evaluated VN screener snapshots (`BUG-V32-010`).
+    pub screener_cache: Arc<std::sync::RwLock<crate::commands::scanner::ScreenerRuntimeCache>>,
     /// Queued cold-start deep-link (`sumi://...`) held until React mounts and drains it (`W6-01`).
     pub pending_deeplink: std::sync::Mutex<Option<crate::deeplink::DeepLinkPayload>>,
     /// Flipped to `true` once the frontend attaches its `sumi:deeplink` listener and calls `take_pending_deeplink`.
     pub frontend_ready: AtomicBool,
+    /// Persistent pooled `agy acp` stdio worker (`Sumi Agent` M6–M7).
+    pub agent_acp_worker: Arc<sumi_agent_acp::PooledAgyAcpWorker>,
+    /// Isolated pooled `agy acp` worker with zero DB-reading MCP tools for Blind Drill (`FIX-05`).
+    pub agent_blind_acp_worker: Arc<sumi_agent_acp::PooledAgyAcpWorker>,
+    /// Resolved absolute path to the `sumi` CLI binary used by `sumi mcp`.
+    pub resolved_sumi_mcp_bin: PathBuf,
+}
+
+/// Resolves the `sumi` executable powering `sumi mcp` deterministically across macOS/Windows/dev
+/// bundles (`FIX-05`):
+/// 1. `SUMI_CLI_BIN` environment variable override
+/// 2. Sibling binary beside `std::env::current_exe()` (plus parent dir when inside `deps/` or `.app/Contents/Resources/`)
+/// 3. `CARGO_TARGET_DIR/{release,debug}`, workspace `target/{release,debug}`, or `$HOME/.cache/cargo-target/{release,debug}`
+/// 4. System `PATH` lookup
+/// 5. Bare `"sumi"` fallback
+#[must_use]
+pub fn resolve_sumi_mcp_executable() -> PathBuf {
+    let bin_name = if cfg!(windows) { "sumi.exe" } else { "sumi" };
+
+    if let Ok(raw) = std::env::var("SUMI_CLI_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let sibling = exe_dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        // When running under `cargo test`, `current_exe()` is inside `<target>/<profile>/deps/`
+        if exe_dir.file_name().and_then(|s| s.to_str()) == Some("deps")
+            && let Some(parent) = exe_dir.parent()
+        {
+            let parent_bin = parent.join(bin_name);
+            if parent_bin.is_file() {
+                return parent_bin;
+            }
+        }
+        // macOS `.app/Contents/MacOS/sumi-desktop` -> check `../Resources/sumi` as well
+        if let Some(contents_dir) = exe_dir.parent() {
+            let res_bin = contents_dir.join("Resources").join(bin_name);
+            if res_bin.is_file() {
+                return res_bin;
+            }
+        }
+    }
+
+    let mut target_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(ctd) = std::env::var("CARGO_TARGET_DIR") {
+        let trimmed = ctd.trim();
+        if !trimmed.is_empty() {
+            target_roots.push(PathBuf::from(trimmed));
+        }
+    }
+    for anc in workspace_ancestor_dirs() {
+        let t = anc.join("target");
+        if !target_roots.contains(&t) {
+            target_roots.push(t);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let cache_target = PathBuf::from(home).join(".cache").join("cargo-target");
+        if !target_roots.contains(&cache_target) {
+            target_roots.push(cache_target);
+        }
+    }
+    for root in target_roots {
+        for profile in ["release", "debug"] {
+            let cand = root.join(profile).join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+
+    if let Some(found) = sumi_agent_acp::find_agy_in_path("sumi") {
+        return found;
+    }
+
+    PathBuf::from(bin_name)
 }
 
 impl AppState {
@@ -192,6 +281,36 @@ impl AppState {
         let market_service = MarketDataService::new(tv_feed, market_store.clone(), policy);
         let (bar_updates_tx, _) = broadcast::channel(512);
 
+        let acp_cwd = data_dir.join("acp-workspace");
+        let _ = std::fs::create_dir_all(&acp_cwd);
+        let resolved_sumi_mcp_bin = resolve_sumi_mcp_executable();
+        let mcp_spec = sumi_agent_acp::McpServerStdioSpec {
+            name: "sumi-mcp".to_owned(),
+            command: resolved_sumi_mcp_bin.display().to_string(),
+            args: vec!["mcp".to_owned()],
+            env: vec![
+                sumi_agent_acp::EnvVarPair {
+                    name: "SUMI_DATA_DIR".to_owned(),
+                    value: data_dir.display().to_string(),
+                },
+                sumi_agent_acp::EnvVarPair {
+                    name: "SUMI_MARKET_DB".to_owned(),
+                    value: market_db_path.display().to_string(),
+                },
+            ],
+        };
+        let agent_acp_worker = Arc::new(sumi_agent_acp::PooledAgyAcpWorker::new(
+            acp_cwd.clone(),
+            vec![mcp_spec],
+        ));
+        let blind_cwd = data_dir.join("acp-blind-sandbox");
+        let _ = std::fs::create_dir_all(&blind_cwd);
+        // Zero raw-DB MCP servers mounted in Blind Drill sandbox -> 0% chance of leaking ticker identity!
+        let agent_blind_acp_worker = Arc::new(sumi_agent_acp::PooledAgyAcpWorker::new(
+            blind_cwd,
+            Vec::new(),
+        ));
+
         Ok(Self {
             market_service,
             market_store,
@@ -210,8 +329,14 @@ impl AppState {
             analog_bank: std::sync::RwLock::new(None),
             analog_build_lock: Mutex::new(()),
             analog_cache_epoch: AtomicU64::new(1),
+            screener_cache: Arc::new(std::sync::RwLock::new(
+                crate::commands::scanner::ScreenerRuntimeCache::default(),
+            )),
             pending_deeplink: std::sync::Mutex::new(None),
             frontend_ready: AtomicBool::new(false),
+            agent_acp_worker,
+            agent_blind_acp_worker,
+            resolved_sumi_mcp_bin,
         })
     }
 
@@ -221,6 +346,9 @@ impl AppState {
         self.analog_cache_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.analog_bank.write() {
             *guard = None;
+        }
+        if let Ok(mut guard) = self.screener_cache.write() {
+            guard.clear();
         }
     }
 
@@ -424,11 +552,35 @@ fn seed_candidate_roots() -> Vec<PathBuf> {
 /// Windows PCs, which hydrate directly via Yumeko Read-Only + TradingView Catalog/EOD sync!).
 fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
     let symbol_count = market_store.stats().map(|s| s.total_symbols).unwrap_or(0);
+    let roots = seed_candidate_roots();
+
     if symbol_count >= 100 {
+        // Milestone M1: Even if `Splits` was already seeded earlier, ensure `Adjustment::Unadjusted`
+        // (`CafeF Raw`) is present (`>= 50` series) for historical `Trà đá (< 10,000 VND)` face-value filtering!
+        let unadj_count = market_store
+            .count_series_by_adjustment(sumi_data::Adjustment::Unadjusted)
+            .unwrap_or(0);
+        if unadj_count < 50 {
+            let importer = CafeFImporter::default();
+            for root in &roots {
+                for rel in ["data/raw/cafef", "cafef"] {
+                    let candidate = root.join(rel);
+                    if let Ok(Some(summary)) =
+                        importer.ensure_raw_unadjusted_in_store(&candidate, market_store, 50)
+                    {
+                        info!(
+                            dir = %candidate.display(),
+                            raw_series = summary.total_series,
+                            raw_bars = summary.total_bars_written,
+                            "auto-backfilled missing CafeF Raw (Unadjusted) face-value series"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         return;
     }
-
-    let roots = seed_candidate_roots();
 
     // 1. Prefer merging an already-seeded SQLite market DB (instant ~300ms for 473 symbols / 950k bars).
     for root in &roots {
@@ -491,6 +643,37 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
                 }
                 return;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_05_resolve_sumi_mcp_executable_finds_real_or_env_binary() {
+        let resolved = resolve_sumi_mcp_executable();
+        let file_name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        assert!(
+            file_name == "sumi" || file_name == "sumi.exe",
+            "Resolved binary must be named `sumi` / `sumi.exe`, got {:?}",
+            resolved
+        );
+        // When `sumi` has been built in the cargo target directory, `resolve_sumi_mcp_executable`
+        // MUST locate the actual executable file on disk rather than falling back to bare `"sumi"`!
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent().and_then(Path::parent)
+            && parent.join(file_name).is_file()
+        {
+            assert!(
+                resolved.is_file(),
+                "Expected resolve_sumi_mcp_executable() to locate built sibling binary, got {:?}",
+                resolved
+            );
         }
     }
 }

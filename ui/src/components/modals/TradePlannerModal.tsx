@@ -21,6 +21,7 @@ export const TradePlannerModal: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
+  const createNewAlert = useWorkspaceStore((s) => s.createNewAlert)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
@@ -164,9 +165,57 @@ export const TradePlannerModal: React.FC = () => {
         takeProfit: plan.snappedTarget,
       })
       setBrokerSnapshot(updated)
+      if (plan.breakeven1rTriggerPrice && plan.venue === 'VN30F') {
+        await createNewAlert(
+          ticker,
+          plan.side === 'SHORT' ? 'cross_below' : 'cross_above',
+          plan.breakeven1rTriggerPrice,
+          `S11 Phái sinh đạt +1.0R (${plan.breakeven1rTriggerPrice.toFixed(1)}) — Dời SL về Hòa vốn!`,
+        )
+      }
       pushToast(
         'success',
         `Đã gửi lệnh ${plan.side === 'SHORT' ? 'BÁN' : 'MUA'} LO ${plan.plannedQuantity.toLocaleString('en-US')} ${ticker} @ ${plan.snappedEntry.toLocaleString('en-US')} (SL ${plan.snappedStop.toLocaleString('en-US')} / TP ${plan.snappedTarget.toLocaleString('en-US')})`,
+      )
+      closeTradePlanner()
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleSendThreeTranches = async () => {
+    if (!plan || !plan.trancheTickets || plan.trancheTickets.length === 0) return
+    setSubmitting(true)
+    try {
+      let latestSnap = null
+      for (const tk of plan.trancheTickets) {
+        if (tk.quantity <= 0) continue
+        latestSnap = await api.brokerSubmitOrder({
+          ticker,
+          interval: activePane.interval,
+          side: plan.side === 'SHORT' ? 'SELL' : 'BUY',
+          vnOrderType: tk.orderType as 'LO' | 'STOP',
+          quantity: tk.quantity,
+          price: tk.triggerPrice,
+          stopLoss: tk.stopLoss,
+          takeProfit: tk.takeProfit,
+        })
+      }
+      if (latestSnap) setBrokerSnapshot(latestSnap)
+      const isBlindUnrevealed = Boolean(replay?.blindDrill?.enabled && !replay.blindDrill.revealed)
+      if (!isBlindUnrevealed) {
+        await createNewAlert(
+          ticker,
+          'cross_below',
+          plan.snappedStop,
+          `Chuông kiểm định T+3 / Keylevel SL (${plan.snappedStop.toLocaleString('en-US')}) — đánh giá giữ kho hay Time-Stop!`,
+        )
+      }
+      pushToast(
+        'success',
+        `Đã rải ${plan.trancheTickets.length} phiếu đi vốn 1/3 QMV (${plan.plannedQuantity.toLocaleString('en-US')} CP) + cài chuông T+3 / SL`,
       )
       closeTradePlanner()
     } catch (err) {
@@ -349,8 +398,54 @@ export const TradePlannerModal: React.FC = () => {
               <div>Giá trị giải ngân: <strong style={{ color: 'var(--tv-text-primary)' }}>{fmtMoney(plan.positionNotional, isVnd)}</strong></div>
             </div>
 
+            {/* Milestone M5: Mandatory RR > 1.0 Gate + 3-Tranche QMV / VN30F 1R Breakdown */}
+            <div
+              className="p-2.5 rounded space-y-1.5 text-[11px] tabular-nums"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold">
+                  Cổng Tiền Kiểm QMV × Nukida:{' '}
+                  <strong style={{ color: plan.netRMultiple > 1 ? '#089981' : '#F23645' }}>
+                    {plan.netRMultiple > 1 ? 'ĐẠT CỔNG RR > 1.0 ✓' : 'KHÔNG ĐẠT RR > 1.0 (BẮT BUỘC ĐIỀU CHỈNH ENTRY/SL)'}
+                  </strong>
+                </span>
+                {plan.breakeven1rTriggerPrice != null && (
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>
+                    Mốc +1R dời BE: <strong>{plan.breakeven1rTriggerPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong>
+                    {plan.runaway15rCancelPrice != null && (
+                      <> · Hủy Limit ≥1.5R: <strong>{plan.runaway15rCancelPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></>
+                    )}
+                  </span>
+                )}
+              </div>
+              {plan.trancheTickets && plan.trancheTickets.length > 0 && (
+                <div className="space-y-1 pt-1" style={{ borderTop: '1px solid var(--tv-border)' }}>
+                  {plan.trancheTickets.map((tk) => (
+                    <div key={tk.trancheIndex} className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong className="text-[#2962FF]">{tk.labelVi}</strong>:{' '}
+                        <strong>{tk.quantity.toLocaleString('en-US')}</strong> ({tk.orderType} @{' '}
+                        {tk.triggerPrice.toLocaleString('en-US')})
+                      </span>
+                      <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        {tk.roleNoteVi}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {plan.warnings.length > 0 && (
-              <div className="p-2.5 rounded space-y-1 text-[11px]" style={{ backgroundColor: 'rgba(251, 192, 45, 0.12)', border: '1px solid rgba(251, 192, 45, 0.45)', color: '#FBC02D' }}>
+              <div
+                className="p-2.5 rounded space-y-1 text-[11px]"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 12%, var(--tv-bg-panel))',
+                  border: '1px solid color-mix(in srgb, var(--tv-warn-text) 45%, transparent)',
+                  color: 'var(--tv-warn-text)',
+                }}
+              >
                 {plan.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -370,14 +465,26 @@ export const TradePlannerModal: React.FC = () => {
         <button type="button" className="tv-btn px-3 py-1.5 text-[12px]" onClick={closeTradePlanner}>
           Đóng
         </button>
+        {plan?.trancheTickets && plan.trancheTickets.length >= 2 && (
+          <button
+            type="button"
+            disabled={!plan || plan.plannedQuantity <= 0 || plan.netRMultiple <= 1 || submitting}
+            onClick={() => void handleSendThreeTranches()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
+            title="Rải tự động 3 phiếu lệnh 1/3 (LO + STOP gia tăng) chẵn lô 100 + cài chuông T+3"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Chia 3 Lô 1/3 + Chuông T+3</span>
+          </button>
+        )}
         <button
           type="button"
-          disabled={!plan || plan.plannedQuantity <= 0 || submitting}
+          disabled={!plan || plan.plannedQuantity <= 0 || plan.netRMultiple <= 1 || submitting}
           onClick={() => void handleSendToPaperBroker()}
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
         >
           <Send className="w-3.5 h-3.5" />
-          <span>{submitting ? 'Đang gửi...' : 'Gửi lệnh LO + SL/TP vào Paper Broker'}</span>
+          <span>{submitting ? 'Đang gửi...' : 'Gửi lệnh LO + SL/TP'}</span>
         </button>
       </div>
     </dialog>

@@ -5,9 +5,10 @@ import { INDICATOR_COLOR_PALETTE, useWorkspaceStore } from '../../store/workspac
 
 const CATEGORIES = [
   'Tất cả',
+  'Price Action (Medio/Nukida)',
+  'QMV Cốt lõi',
   'Yumeko QMV Thật',
   'Cơ bản DN01',
-  'QMV Cốt lõi',
   'Xu hướng',
   'Dao động',
   'Khối lượng',

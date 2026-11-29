@@ -22,6 +22,8 @@ import type {
   SavedLayoutRecord,
   SavedReplaySessionRecord,
   SavedScreenRecord,
+  StrategyBacktestResponse,
+  StrategyPresetSlug,
   SymbolFundamentalsResponse,
   SyncProgressPayload,
   SyncStatusDto,
@@ -187,11 +189,13 @@ export interface WorkspaceState {
   // Jump-to-timestamp command & Strategy Backtest chart overlay
   scrollToTimestampCmd: { slotId: string; timestampMs: number; nonce: number } | null
   backtestOverlay: BacktestChartOverlayState | null
+  agentBacktestSync: { preset: StrategyPresetSlug; result: StrategyBacktestResponse; nonce: number } | null
 
   // Panels layout
   rightPanelOpen: boolean
   rightPanelWidth: number
-  rightTab: 'watchlist' | 'alerts' | 'objects' | 'yumeko'
+  rightTab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko'
+  restoreRightPanelAfterAgent: boolean
   bottomDockOpen: boolean
   bottomDockMaximized: boolean
   bottomDockHeight: number
@@ -222,7 +226,7 @@ export interface WorkspaceState {
   indicatorUndoStack: Array<{ slotId: string; indicators: SavedIndicatorSpec[] }>
   indicatorRedoStack: Array<{ slotId: string; indicators: SavedIndicatorSpec[] }>
 
-  // Modals
+  // Modals & Sumi Agent Drawer (M6–M7)
   symbolSearchOpen: boolean
   symbolSearchInitialQuery: string
   indicatorsModalOpen: boolean
@@ -230,6 +234,8 @@ export interface WorkspaceState {
   tradePlannerOpen: boolean
   tradePlannerDraft: TradePlannerDraft | null
   debriefModalOpen: boolean
+  sumiAgentOpen: boolean
+  sumiAgentWidth: number
 
   // Watchlists, live quotes, alerts, layouts, data status
   watchlists: WatchlistGroup[]
@@ -249,6 +255,7 @@ export interface WorkspaceState {
 
   // Causal Bar Replay state
   replay: ReplaySnapshotResponse | null
+  preBlindDrillState: { slotId: string; ticker: string; interval: IntervalKey; showVnBands: boolean } | null
   replaySelectingCut: boolean
   replayPlaying: boolean
   replayBlindMode: boolean
@@ -300,6 +307,7 @@ export interface WorkspaceState {
 
   scrollActiveChartToTimestamp: (timestampMs: number) => void
   setBacktestOverlay: (overlay: BacktestChartOverlayState | null) => void
+  setAgentBacktestSync: (preset: StrategyPresetSlug, result: StrategyBacktestResponse) => void
   toggleBacktestOverlayVisible: () => void
   submitQuickLimitOrder: (
     ticker: string,
@@ -311,11 +319,14 @@ export interface WorkspaceState {
 
   setRightPanelOpen: (open: boolean) => void
   setRightPanelWidth: (width: number) => void
-  setRightTab: (tab: 'watchlist' | 'alerts' | 'objects' | 'yumeko') => void
+  setRightTab: (tab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko') => void
   setBottomDockOpen: (open: boolean) => void
   setBottomDockMaximized: (max: boolean) => void
   setBottomDockHeight: (height: number) => void
   setBottomDockTab: (tab: BottomDockTab) => void
+  setSumiAgentOpen: (open: boolean) => void
+  toggleSumiAgentDrawer: () => void
+  setSumiAgentWidth: (width: number) => void
 
   // Yumeko Top-Down Bridge & Deep-Link actions (Wave 2)
   refreshYumekoStatus: () => Promise<void>
@@ -414,7 +425,7 @@ export interface WorkspaceState {
   setReplaySelectingCut: (selecting: boolean) => void
   setReplayBlindMode: (blind: boolean) => void
   startReplay: (cutTimestampMs?: number | null) => Promise<void>
-  startRandomBlindDrill: () => Promise<void>
+  startRandomBlindDrill: (theme?: string) => Promise<void>
   revealBlindDrill: () => Promise<void>
   stepReplay: (delta: number) => Promise<void>
   jumpReplay: (targetTimestampMs: number) => Promise<void>
@@ -486,6 +497,8 @@ function schedulePersistSettings(state: WorkspaceState): void {
 let inFlightBrokerKey: string | null = null
 let inFlightBrokerPromise: Promise<void> | null = null
 let yumekoRequestSeq = 0
+let brokerRequestSeq = 0
+const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1600
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   initialized: false,
@@ -507,10 +520,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   scrollToTimestampCmd: null,
   backtestOverlay: null,
+  agentBacktestSync: null,
 
   rightPanelOpen: true,
   rightPanelWidth: 288,
   rightTab: 'watchlist',
+  restoreRightPanelAfterAgent: false,
   bottomDockOpen: true,
   bottomDockMaximized: false,
   bottomDockHeight: 276,
@@ -545,6 +560,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   tradePlannerOpen: false,
   tradePlannerDraft: null,
   debriefModalOpen: false,
+  sumiAgentOpen: false,
+  sumiAgentWidth: 360,
 
   watchlists: [],
   activeWatchlistId: 'wl_qmv30',
@@ -562,6 +579,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   eodSyncProgress: null,
 
   replay: null,
+  preBlindDrillState: null,
   replaySelectingCut: false,
   replayPlaying: false,
   replayBlindMode: true,
@@ -1017,6 +1035,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setBacktestOverlay: (backtestOverlay) => set({ backtestOverlay }),
+  setAgentBacktestSync: (preset, result) =>
+    set((s) => ({
+      agentBacktestSync: {
+        preset,
+        result,
+        nonce: (s.agentBacktestSync?.nonce ?? 0) + 1,
+      },
+    })),
   toggleBacktestOverlayVisible: () =>
     set((s) =>
       s.backtestOverlay
@@ -1102,14 +1128,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setRightPanelOpen: (rightPanelOpen) => {
-    set({ rightPanelOpen })
+    set((s) => ({
+      rightPanelOpen,
+      sumiAgentOpen: rightPanelOpen && isCompactViewport() ? false : s.sumiAgentOpen,
+      restoreRightPanelAfterAgent: false,
+    }))
     schedulePersistSettings(get())
   },
   setRightPanelWidth: (width) => {
     set({ rightPanelWidth: Math.max(220, Math.min(460, Math.round(width))) })
     schedulePersistSettings(get())
   },
-  setRightTab: (rightTab) => set({ rightTab, rightPanelOpen: true }),
+  setRightTab: (rightTab) =>
+    set((s) => ({
+      rightTab,
+      rightPanelOpen: true,
+      sumiAgentOpen: isCompactViewport() ? false : s.sumiAgentOpen,
+      restoreRightPanelAfterAgent: false,
+    })),
 
   refreshYumekoStatus: async () => {
     try {
@@ -1136,6 +1172,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
     if (!activePane) return
     const ticker = activePane.ticker
+    if (ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
+    if (state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed) return
     const asOf = state.yumekoAsOf
     const reqSeq = ++yumekoRequestSeq
     set({ yumekoLoading: true })
@@ -1725,11 +1763,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  startRandomBlindDrill: async () => {
+  startRandomBlindDrill: async (theme) => {
     try {
-      const snap = await api.replayStartRandomBlindDrill('1D')
       const slot = get().activeSlotId
+      const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
+      const savedOrigin =
+        curPane && !curPane.ticker.startsWith('MÃ ẨN')
+          ? {
+              slotId: curPane.slotId,
+              ticker: curPane.ticker,
+              interval: curPane.interval,
+              showVnBands: curPane.showVnBands,
+            }
+          : get().preBlindDrillState
+      const snap = await api.replayStartRandomBlindDrill('1D', null, theme ?? null)
       set((s) => ({
+        preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
         panes: s.panes.map((p) =>
           p.slotId === slot
             ? { ...p, ticker: snap.ticker, interval: '1D', showVnBands: false }
@@ -1765,6 +1814,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             bd.realTicker.startsWith('UPCOM:')),
       )
       set((s) => ({
+        preBlindDrillState: null,
         replay: snap,
         replayPlaying: false,
         replayBlindMode: false,
@@ -1860,16 +1910,43 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   stopReplay: async () => {
     await api.replayStop()
-    set((s) => ({
-      replay: null,
-      replaySelectingCut: false,
-      replayPlaying: false,
-      replaySteppedBar: null,
-      replayStepEvent: null,
-      replayResetNonce: s.replayResetNonce + 1,
-    }))
+    set((s) => {
+      const restore = s.preBlindDrillState
+      const fallbackTicker =
+        restore?.ticker ??
+        s.panes.find((p) => !p.ticker.startsWith('MÃ ẨN'))?.ticker ??
+        'HOSE:FPT'
+      const fallbackIsVn =
+        fallbackTicker.startsWith('HOSE:') ||
+        fallbackTicker.startsWith('HNX:') ||
+        fallbackTicker.startsWith('UPCOM:')
+      return {
+        replay: null,
+        preBlindDrillState: null,
+        panes: s.panes.map((p) => {
+          if (restore && p.slotId === restore.slotId && p.ticker.startsWith('MÃ ẨN')) {
+            return {
+              ...p,
+              ticker: restore.ticker,
+              interval: restore.interval,
+              showVnBands: restore.showVnBands,
+            }
+          }
+          if (p.ticker.startsWith('MÃ ẨN')) {
+            return { ...p, ticker: fallbackTicker, showVnBands: fallbackIsVn }
+          }
+          return p
+        }),
+        replaySelectingCut: false,
+        replayPlaying: false,
+        replaySteppedBar: null,
+        replayStepEvent: null,
+        replayResetNonce: s.replayResetNonce + 1,
+      }
+    })
     void api.broadcastSyncEvent('sumi:sync_replay', { action: 'stop', snapshot: null })
     await get().refreshBroker()
+    void get().loadYumekoForActiveTicker()
     get().pushToast('info', 'Đã thoát Bar Replay — khôi phục dữ liệu đầy đủ & sổ lệnh Live nguyên vẹn')
   },
 
@@ -1944,14 +2021,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   applyRemoteReplaySync: (payload) => {
     if (payload.action === 'stop' || !payload.snapshot) {
-      set((s) => ({
-        replay: null,
-        replaySelectingCut: false,
-        replayPlaying: false,
-        replaySteppedBar: null,
-        replayStepEvent: null,
-        replayResetNonce: s.replayResetNonce + 1,
-      }))
+      set((s) => {
+        const restore = s.preBlindDrillState
+        const fallbackTicker =
+          restore?.ticker ??
+          s.panes.find((p) => !p.ticker.startsWith('MÃ ẨN'))?.ticker ??
+          'HOSE:FPT'
+        return {
+          replay: null,
+          preBlindDrillState: null,
+          panes: s.panes.map((p) =>
+            p.ticker.startsWith('MÃ ẨN')
+              ? { ...p, ticker: fallbackTicker, showVnBands: fallbackTicker.startsWith('HOSE:') || fallbackTicker.startsWith('HNX:') || fallbackTicker.startsWith('UPCOM:') }
+              : p,
+          ),
+          replaySelectingCut: false,
+          replayPlaying: false,
+          replaySteppedBar: null,
+          replayStepEvent: null,
+          replayResetNonce: s.replayResetNonce + 1,
+        }
+      })
       return
     }
     const snap = payload.snapshot
@@ -1974,16 +2064,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   // ─── Paper Broker ──────────────────────────────────────────────────────────
 
   refreshBroker: async () => {
-    const activePane = get().panes.find((p) => p.slotId === get().activeSlotId) ?? get().panes[0]
+    const state = get()
+    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    if (activePane.ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
     const key = `${activePane.ticker.toUpperCase()}|${activePane.interval}`
     if (inFlightBrokerKey === key && inFlightBrokerPromise) {
       return inFlightBrokerPromise
     }
     inFlightBrokerKey = key
+    const reqSeq = ++brokerRequestSeq
     const p = (async () => {
       try {
         const snap = await api.brokerGetState(activePane.ticker, activePane.interval)
-        set({ broker: snap })
+        if (reqSeq === brokerRequestSeq) {
+          set({ broker: snap })
+        }
       } catch {
         // ignore if chart has no cached bars yet
       } finally {
@@ -2123,4 +2218,43 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  setSumiAgentOpen: (open) =>
+    set((s) => {
+      if (open) {
+        if (isCompactViewport() && s.rightPanelOpen) {
+          return {
+            sumiAgentOpen: true,
+            rightPanelOpen: false,
+            restoreRightPanelAfterAgent: true,
+          }
+        }
+        return { sumiAgentOpen: true }
+      }
+      return {
+        sumiAgentOpen: false,
+        rightPanelOpen: s.restoreRightPanelAfterAgent ? true : s.rightPanelOpen,
+        restoreRightPanelAfterAgent: false,
+      }
+    }),
+  toggleSumiAgentDrawer: () =>
+    set((s) => {
+      const nextOpen = !s.sumiAgentOpen
+      if (nextOpen) {
+        if (isCompactViewport() && s.rightPanelOpen) {
+          return {
+            sumiAgentOpen: true,
+            rightPanelOpen: false,
+            restoreRightPanelAfterAgent: true,
+          }
+        }
+        return { sumiAgentOpen: true }
+      }
+      return {
+        sumiAgentOpen: false,
+        rightPanelOpen: s.restoreRightPanelAfterAgent ? true : s.rightPanelOpen,
+        restoreRightPanelAfterAgent: false,
+      }
+    }),
+  setSumiAgentWidth: (width) => set({ sumiAgentWidth: Math.max(320, Math.min(540, Math.round(width))) }),
 }))

@@ -31,6 +31,10 @@ pub enum BacktestExitReason {
     MarginLiquidation,
     /// Point-in-time (`PIT`) constituent exit / delisting settlement on final active bar close.
     UniverseRemoval,
+    /// QMV `T+3/T+4` Time-Stop when a breakout/setup stalls and fails to progress after settlement (`TEST-QMV-RR-AND-TIMESTOP`).
+    SetupExpiredTimeStop,
+    /// QMV `Cut 1/2` rescue selling ONLY settled tranches when support breaks during multi-tranche scaling (`TEST-QMV-TRANCHE-T2-CUT-HALF`).
+    PartialSupportRescue,
 }
 
 impl BacktestExitReason {
@@ -46,6 +50,8 @@ impl BacktestExitReason {
             Self::MaxBarsExit => "MaxBars",
             Self::MarginLiquidation => "Liq",
             Self::UniverseRemoval => "PITExit",
+            Self::SetupExpiredTimeStop => "TimeStop",
+            Self::PartialSupportRescue => "Cut1/2",
         }
     }
 }
@@ -110,6 +116,8 @@ pub enum UnfilledReason {
     LimitLocked,
     /// 20-session average liquidity was below `min_entry_avg_vol_20` threshold.
     IlliquidBar,
+    /// Pre-trade causal Reward-to-Risk ratio failed `min_pretrade_rr` (e.g. `RR <= 1.0`, `TEST-QMV-RR-AND-TIMESTOP`).
+    InsufficientRewardRisk,
 }
 
 impl UnfilledReason {
@@ -123,6 +131,7 @@ impl UnfilledReason {
             Self::InvalidCandlePrice => "BadPrice",
             Self::LimitLocked => "LimitLock",
             Self::IlliquidBar => "LowLiq",
+            Self::InsufficientRewardRisk => "LowRR",
         }
     }
 }

@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
@@ -28,6 +28,11 @@ use crate::contract::{
     Basis, BridgeResult, CandleBarV1, CandleSeriesV1, HistoricalMode, QuantityUnit,
     SUMI_CONTRACT_VERSION_V1, TimeframeV1, candle_series_v1_to_sumi_bars, canonical_sha256_value,
     normalize_price_to_sumi_vnd, parse_provider_price_unit, sha256_str_hex, strip_exchange_prefix,
+};
+use crate::corporate_safety::{
+    BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
+    calibrate_blackbox_proxy_series, evaluate_corporate_safety_ro, open_strict_readonly_sqlite,
+    read_corporate_safety_map_ro, read_division_daily_map_ro,
 };
 
 // ============================================================================
@@ -201,6 +206,8 @@ pub struct TopDownSymbolContextDto {
     pub dm01_yumeko_watchlist: Option<Dm01WatchlistEntryDto>,
     pub episodic_theses: Vec<EpisodicThesisDto>,
     pub dnse_pit_available: bool,
+    #[serde(default)]
+    pub dn01_safety_audit: Option<CorporateSafetyAuditDto>,
     pub gaps: Vec<String>,
 }
 
@@ -338,7 +345,9 @@ impl YumekoReadOnlyBridge {
     }
 
     /// Auto-discovers Yumeko's cross-platform `yumeko-app.sqlite` via `YUMEKO_SQLITE_PATH` or
-    /// `sumi_data::yumeko_data_dir()` (`~/.local/share/yumeko` on macOS/Linux, `%LOCALAPPDATA%\yumeko\data` on Windows).
+    /// `sumi_data::yumeko_data_dir()` (`~/.local/share/yumeko` on macOS/Linux, `%LOCALAPPDATA%\yumeko\data` on Windows),
+    /// plus optional `qmv-shared.sqlite` via `YUMEKO_QMV_SHARED_SQLITE`, `<YUMEKO_DATA_DIR>/qmv-shared.sqlite`,
+    /// or a co-located sibling `yumeko/data/qmv-shared.sqlite` directory (0% hardcoded personal paths).
     #[must_use]
     pub fn discover_default() -> Self {
         let sqlite_path = std::env::var("YUMEKO_SQLITE_PATH")
@@ -352,7 +361,21 @@ impl YumekoReadOnlyBridge {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_file());
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let cand = yumeko_data_dir().join("qmv-shared.sqlite");
+                cand.is_file().then_some(cand)
+            })
+            .or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                for anc in cwd.ancestors().take(4) {
+                    let cand = anc.join("yumeko").join("data").join("qmv-shared.sqlite");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            });
         Self {
             sqlite_path,
             qmv_shared_path,
@@ -366,21 +389,20 @@ impl YumekoReadOnlyBridge {
 
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.sqlite_path.is_file()
+        self.sqlite_path.is_file() || self.qmv_shared_path.as_ref().is_some_and(|p| p.is_file())
     }
 
     /// Opens `yumeko-app.sqlite` in **strict read-only mode** (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
     pub fn open_readonly_conn(&self) -> BridgeResult<Option<Connection>> {
-        if !self.sqlite_path.is_file() {
-            return Ok(None);
+        open_strict_readonly_sqlite(&self.sqlite_path)
+    }
+
+    /// Opens optional `qmv-shared.sqlite` in **strict read-only mode** (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+    pub fn open_readonly_qmv_shared_conn(&self) -> BridgeResult<Option<Connection>> {
+        match self.qmv_shared_path.as_deref() {
+            Some(p) => open_strict_readonly_sqlite(p),
+            None => Ok(None),
         }
-        let conn = Connection::open_with_flags(
-            &self.sqlite_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.pragma_update(None, "query_only", "ON")?;
-        let _ = conn.pragma_update(None, "busy_timeout", 3_000_i64);
-        Ok(Some(conn))
     }
 
     /// Inspects Yumeko DB availability, latest PIT `as_of` dates, and table coverage.
@@ -457,11 +479,23 @@ impl YumekoReadOnlyBridge {
             "personal_portfolio_snapshots",
             "SELECT COUNT(*) FROM personal_portfolio_snapshots",
         )?;
-        let watchlist_symbols_count = count_query(
-            &conn,
-            "yr_personal_watchlist",
-            "SELECT COUNT(DISTINCT symbol) FROM yr_personal_watchlist",
-        )?;
+        let watchlist_symbols_count = if table_exists(&conn, "yr_personal_watchlist")? {
+            if table_has_column(&conn, "yr_personal_watchlist", "deleted_at") {
+                count_query(
+                    &conn,
+                    "yr_personal_watchlist",
+                    "SELECT COUNT(DISTINCT symbol) FROM yr_personal_watchlist WHERE deleted_at IS NULL",
+                )?
+            } else {
+                count_query(
+                    &conn,
+                    "yr_personal_watchlist",
+                    "SELECT COUNT(DISTINCT symbol) FROM yr_personal_watchlist",
+                )?
+            }
+        } else {
+            0
+        };
 
         Ok(YumekoBridgeStatus {
             available: true,
@@ -521,6 +555,7 @@ impl YumekoReadOnlyBridge {
                 dm01_yumeko_watchlist: None,
                 episodic_theses: Vec::new(),
                 dnse_pit_available: false,
+                dn01_safety_audit: None,
                 gaps: vec![
                     "yumeko_db_absent_clean_slate: Sử dụng dữ liệu biểu đồ cục bộ & chỉ báo OHLCV Proxy."
                         .to_owned(),
@@ -564,6 +599,13 @@ impl YumekoReadOnlyBridge {
         // 6. Check if DNSE OHLCV PIT series is present
         let dnse_pit_available = has_dnse_price_history(&conn, &sym)?;
 
+        // 7. DN01 Corporate Safety Gate ("Không được chết" + Beneish M-Score)
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        let dn01_safety_audit =
+            evaluate_corporate_safety_ro(Some(&conn), shared_conn.as_ref(), &sym, as_of_ref)
+                .ok()
+                .filter(|a| a.data_available);
+
         let effective_as_of = hp01_blackbox
             .as_ref()
             .map(|b| b.content_date.clone())
@@ -583,8 +625,59 @@ impl YumekoReadOnlyBridge {
             dm01_yumeko_watchlist,
             episodic_theses,
             dnse_pit_available,
+            dn01_safety_audit,
             gaps,
         })
+    }
+
+    /// Evaluates the 5-criterion `"Không được chết"` gate + `Beneish M-Score` for `ticker_or_symbol`
+    /// strictly read-only at optional Point-in-Time cutoff `as_of`.
+    pub fn evaluate_corporate_safety_gate(
+        &self,
+        ticker_or_symbol: &str,
+        as_of: Option<&str>,
+    ) -> BridgeResult<CorporateSafetyAuditDto> {
+        let primary = self.open_readonly_conn()?;
+        let shared = self.open_readonly_qmv_shared_conn()?;
+        evaluate_corporate_safety_ro(primary.as_ref(), shared.as_ref(), ticker_or_symbol, as_of)
+    }
+
+    /// Bulk-evaluates Corporate Safety Gates across all symbols in Yumeko's PIT financial snapshots.
+    pub fn read_corporate_safety_map(
+        &self,
+        as_of: Option<&str>,
+    ) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
+        let primary = self.open_readonly_conn()?;
+        let shared = self.open_readonly_qmv_shared_conn()?;
+        read_corporate_safety_map_ro(primary.as_ref(), shared.as_ref(), as_of)
+    }
+
+    /// Bulk-reads Yumeko's full `division_current` (`qmv_division_daily`, `> 1,000` symbols) table
+    /// strictly read-only for 9-Ball Rotation Matrix & `Trà đá` tiering.
+    pub fn read_division_daily_map(
+        &self,
+        as_of: Option<&str>,
+    ) -> BridgeResult<HashMap<String, DivisionSymbolEntryDto>> {
+        let primary = self.open_readonly_conn()?;
+        let shared = self.open_readonly_qmv_shared_conn()?;
+        read_division_daily_map_ro(primary.as_ref(), shared.as_ref(), as_of)
+    }
+
+    /// Calibrates Sumi's causal `OHLCV` Blackbox Proxy against Yumeko's authentic `qmv_real`
+    /// `QmvStockBbPointDto` series for `ticker_or_symbol`.
+    pub fn calibrate_blackbox_proxy(
+        &self,
+        ticker_or_symbol: &str,
+        local_bars: &[OhlcvBar],
+        as_of: Option<&str>,
+    ) -> BridgeResult<BlackboxCalibrationReportDto> {
+        let real = self.load_qmv_stock_series(ticker_or_symbol, as_of)?;
+        Ok(calibrate_blackbox_proxy_series(
+            ticker_or_symbol,
+            as_of,
+            &real.stock_bb,
+            local_bars,
+        ))
     }
 
     /// Loads authentic QMV Blackbox time series (`QMV_STOCK_BB`, `QMV_ACTIVE_MONEY`, `QMV_FOREIGN_FLOW`)
@@ -783,6 +876,8 @@ impl YumekoReadOnlyBridge {
     }
 
     /// Bulk-reads the latest DN01 quarterly valuation snapshot per symbol (read-only) for fast Screener joins.
+    /// Enforces strict Point-in-Time (`observed_as_of <= as_of`, `+45d` conservative BCTC lag when
+    /// `content_date` is NULL/empty) and numeric `(fiscal_year DESC, fiscal_quarter DESC)` ordering (`DELTA-07`).
     pub fn read_latest_valuation_map(
         &self,
         as_of: Option<&str>,
@@ -796,45 +891,126 @@ impl YumekoReadOnlyBridge {
         let as_of_clean = as_of
             .map(str::trim)
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
-        let sql = if as_of_clean.is_some() {
-            "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-             FROM symbol_valuation_snapshots
-             WHERE content_date IS NULL OR content_date <= ?1
-             ORDER BY period DESC, COALESCE(content_date, '') DESC"
+        let has_pit_cols = table_has_column(&conn, "symbol_valuation_snapshots", "observed_as_of")
+            && table_has_column(&conn, "symbol_valuation_snapshots", "fiscal_year")
+            && table_has_column(&conn, "symbol_valuation_snapshots", "fiscal_quarter");
+
+        let mut candidates: Vec<(String, i32, i32, String, ValuationQuarterDto)> = Vec::new();
+        if has_pit_cols {
+            let sql = if as_of_clean.is_some() {
+                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                        fiscal_year, fiscal_quarter, observed_as_of
+                 FROM symbol_valuation_snapshots
+                 WHERE observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?1
+                 ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            } else {
+                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                        fiscal_year, fiscal_quarter, observed_as_of
+                 FROM symbol_valuation_snapshots
+                 ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map_pit = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ValuationQuarterDto {
+                        period: r.get(1)?,
+                        content_date: r.get(2)?,
+                        source_family: r.get(3)?,
+                        pe: r.get(4)?,
+                        pb: r.get(5)?,
+                        ps: r.get(6)?,
+                        ev_ebitda: r.get(7)?,
+                        eps: r.get(8)?,
+                        bvps: r.get(9)?,
+                        roe: r.get(10)?,
+                        roa: r.get(11)?,
+                        debt_to_equity: r.get(12)?,
+                    },
+                    r.get::<_, Option<i32>>(13)?,
+                    r.get::<_, Option<i32>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                ))
+            };
+            let collected: Vec<_> = if let Some(cut) = as_of_clean {
+                stmt.query_map(params![cut], map_pit)?.flatten().collect()
+            } else {
+                stmt.query_map([], map_pit)?.flatten().collect()
+            };
+            for (sym, dto, fy_col, fq_col, obs_col) in collected {
+                if let Some(cut) = as_of_clean
+                    && !valuation_row_visible_as_of(
+                        &dto.period,
+                        dto.content_date.as_deref(),
+                        fy_col,
+                        fq_col,
+                        obs_col.as_deref(),
+                        cut,
+                    )
+                {
+                    continue;
+                }
+                let (fy, fq) = fy_col
+                    .zip(fq_col)
+                    .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
+                    .unwrap_or((0, 0));
+                let obs_tie = obs_col
+                    .or_else(|| dto.content_date.clone())
+                    .unwrap_or_default();
+                candidates.push((sym, fy, fq, obs_tie, dto));
+            }
         } else {
-            "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-             FROM symbol_valuation_snapshots
-             ORDER BY period DESC, COALESCE(content_date, '') DESC"
-        };
-        let mut stmt = conn.prepare(sql)?;
+            let mut stmt = conn.prepare(
+                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
+                 FROM symbol_valuation_snapshots",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ValuationQuarterDto {
+                        period: r.get(1)?,
+                        content_date: r.get(2)?,
+                        source_family: r.get(3)?,
+                        pe: r.get(4)?,
+                        pb: r.get(5)?,
+                        ps: r.get(6)?,
+                        ev_ebitda: r.get(7)?,
+                        eps: r.get(8)?,
+                        bvps: r.get(9)?,
+                        roe: r.get(10)?,
+                        roa: r.get(11)?,
+                        debt_to_equity: r.get(12)?,
+                    },
+                ))
+            })?;
+            for (sym, dto) in rows.flatten() {
+                if let Some(cut) = as_of_clean
+                    && !valuation_row_visible_as_of(
+                        &dto.period,
+                        dto.content_date.as_deref(),
+                        None,
+                        None,
+                        None,
+                        cut,
+                    )
+                {
+                    continue;
+                }
+                let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
+                let obs_tie = dto.content_date.clone().unwrap_or_default();
+                candidates.push((sym, fy, fq, obs_tie, dto));
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
         let mut map = HashMap::new();
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, ValuationQuarterDto)> {
-            Ok((
-                r.get::<_, String>(0)?,
-                ValuationQuarterDto {
-                    period: r.get(1)?,
-                    content_date: r.get(2)?,
-                    source_family: r.get(3)?,
-                    pe: r.get(4)?,
-                    pb: r.get(5)?,
-                    ps: r.get(6)?,
-                    ev_ebitda: r.get(7)?,
-                    eps: r.get(8)?,
-                    bvps: r.get(9)?,
-                    roe: r.get(10)?,
-                    roa: r.get(11)?,
-                    debt_to_equity: r.get(12)?,
-                },
-            ))
-        };
-        if let Some(cut) = as_of_clean {
-            for item in stmt.query_map(params![cut], map_row)?.flatten() {
-                map.entry(item.0).or_insert(item.1);
-            }
-        } else {
-            for item in stmt.query_map([], map_row)?.flatten() {
-                map.entry(item.0).or_insert(item.1);
-            }
+        for (sym, _fy, _fq, _obs, dto) in candidates {
+            map.entry(sym).or_insert(dto);
         }
         Ok(map)
     }
@@ -1572,6 +1748,130 @@ fn load_hp01_stock_blackbox(
     }))
 }
 
+fn parse_fiscal_period_year_quarter(period: &str) -> Option<(i32, i32)> {
+    let clean = period.trim().to_ascii_uppercase();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(rest) = clean.strip_prefix('Q') {
+        let mut chars = rest.chars();
+        if let Some(q_ch) = chars.next()
+            && ('1'..='4').contains(&q_ch)
+        {
+            let q = (q_ch as u8 - b'0') as i32;
+            let tail = chars.as_str().trim_start_matches(['/', '-', ' ', '_', '.']);
+            if tail.len() >= 4
+                && let Ok(yr) = tail[..4].parse::<i32>()
+                && (1990..=2100).contains(&yr)
+            {
+                return Some((yr, q));
+            }
+        }
+    }
+    if clean.len() >= 4
+        && let Ok(yr) = clean[..4].parse::<i32>()
+        && (1990..=2100).contains(&yr)
+    {
+        let tail = clean[4..].trim_start_matches(['/', '-', ' ', '_', '.']);
+        if tail.is_empty() {
+            return Some((yr, 0));
+        }
+        if let Some(q_tail) = tail.strip_prefix('Q')
+            && let Some(q_ch) = q_tail.chars().next()
+            && ('1'..='4').contains(&q_ch)
+        {
+            return Some((yr, (q_ch as u8 - b'0') as i32));
+        }
+        return Some((yr, 0));
+    }
+    for prefix in ["FY", "YEAR", "NAM", "NĂM"] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            let tail = rest.trim_start_matches(['/', '-', ' ', '_', '.']);
+            if tail.len() >= 4
+                && let Ok(yr) = tail[..4].parse::<i32>()
+                && (1990..=2100).contains(&yr)
+            {
+                return Some((yr, 0));
+            }
+        }
+    }
+    None
+}
+
+fn fiscal_period_end_date(year: i32, quarter: i32) -> String {
+    match quarter {
+        1 => format!("{year:04}-03-31"),
+        2 => format!("{year:04}-06-30"),
+        3 => format!("{year:04}-09-30"),
+        _ => format!("{year:04}-12-31"),
+    }
+}
+
+fn fiscal_period_conservative_release_date(year: i32, quarter: i32) -> String {
+    let pe = fiscal_period_end_date(year, quarter);
+    if let Ok(d) = NaiveDate::parse_from_str(&pe, "%Y-%m-%d")
+        && let Some(lagged) = d.checked_add_days(chrono::Days::new(45))
+    {
+        return lagged.format("%Y-%m-%d").to_string();
+    }
+    pe
+}
+
+fn compute_valuation_pit_metadata(
+    period: &str,
+    content_date: Option<&str>,
+) -> (Option<i32>, Option<i32>, Option<String>) {
+    let parsed_pq = parse_fiscal_period_year_quarter(period);
+    let fy = parsed_pq.map(|(y, _)| y);
+    let fq = parsed_pq.map(|(_, q)| q);
+    let valid_cd = content_date
+        .map(str::trim)
+        .filter(|s| s.len() >= 10 && NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").is_ok())
+        .map(|s| s[..10].to_owned());
+    let period_end = parsed_pq.map(|(y, q)| fiscal_period_end_date(y, q));
+    let conservative_lagged = parsed_pq.map(|(y, q)| fiscal_period_conservative_release_date(y, q));
+    let observed = match (valid_cd, period_end, conservative_lagged) {
+        (Some(cd), Some(pe), _) => Some(if cd >= pe { cd } else { pe }),
+        (Some(cd), None, _) => Some(cd),
+        (None, _, Some(lagged)) => Some(lagged),
+        (None, _, None) => None,
+    };
+    (fy, fq, observed)
+}
+
+fn valuation_row_visible_as_of(
+    period: &str,
+    content_date: Option<&str>,
+    fiscal_year: Option<i32>,
+    fiscal_quarter: Option<i32>,
+    observed_as_of: Option<&str>,
+    cut: &str,
+) -> bool {
+    let (def_fy, def_fq, def_obs) = compute_valuation_pit_metadata(period, content_date);
+    let fy = fiscal_year.or(def_fy);
+    let fq = fiscal_quarter.or(def_fq);
+    if let (Some(y), Some(q)) = (fy, fq) {
+        let pe = fiscal_period_end_date(y, q);
+        if pe.as_str() > cut {
+            return false;
+        }
+    }
+    let col_obs = observed_as_of
+        .map(str::trim)
+        .filter(|s| s.len() >= 10 && NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").is_ok())
+        .map(|s| s[..10].to_owned());
+    let effective_obs = match (col_obs, def_obs) {
+        (Some(co), Some(do_str)) => Some(if co >= do_str { co } else { do_str }),
+        (Some(co), None) => Some(co),
+        (None, Some(do_str)) => Some(do_str),
+        (None, None) => None,
+    };
+    match effective_obs {
+        Some(obs) => obs.as_str() <= cut,
+        None => false,
+    }
+}
+
 fn load_dn01_valuations(
     conn: &Connection,
     sym: &str,
@@ -1580,49 +1880,131 @@ fn load_dn01_valuations(
     if !table_exists(conn, "symbol_valuation_snapshots")? {
         return Ok(Vec::new());
     }
-    let mut rows_out = Vec::new();
-    let sql = if as_of.is_some() {
-        "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-         FROM symbol_valuation_snapshots
-         WHERE UPPER(symbol) = ?1 AND (content_date IS NULL OR content_date <= ?2)
-         ORDER BY period DESC LIMIT 16"
-    } else {
-        "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-         FROM symbol_valuation_snapshots
-         WHERE UPPER(symbol) = ?1
-         ORDER BY period DESC LIMIT 16"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let mut seen_periods = BTreeSet::new();
-    let map_val = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ValuationQuarterDto> {
-        Ok(ValuationQuarterDto {
-            period: r.get(0)?,
-            content_date: r.get(1)?,
-            source_family: r.get(2)?,
-            pe: r.get(3)?,
-            pb: r.get(4)?,
-            ps: r.get(5)?,
-            ev_ebitda: r.get(6)?,
-            eps: r.get(7)?,
-            bvps: r.get(8)?,
-            roe: r.get(9)?,
-            roa: r.get(10)?,
-            debt_to_equity: r.get(11)?,
-        })
-    };
-    if let Some(cut) = as_of {
-        let iter = stmt.query_map(params![sym, cut], map_val)?;
-        for item in iter.flatten() {
-            if seen_periods.insert(item.period.clone()) && rows_out.len() < 8 {
-                rows_out.push(item);
+    let as_of_clean = as_of
+        .map(str::trim)
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+    let has_pit_cols = table_has_column(conn, "symbol_valuation_snapshots", "observed_as_of")
+        && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_year")
+        && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_quarter");
+
+    let mut candidates: Vec<(i32, i32, String, ValuationQuarterDto)> = Vec::new();
+    if has_pit_cols {
+        let sql = if as_of_clean.is_some() {
+            "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                    fiscal_year, fiscal_quarter, observed_as_of
+             FROM symbol_valuation_snapshots
+             WHERE UPPER(symbol) = ?1
+               AND observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?2
+             ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+        } else {
+            "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                    fiscal_year, fiscal_quarter, observed_as_of
+             FROM symbol_valuation_snapshots
+             WHERE UPPER(symbol) = ?1
+             ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_val = |r: &rusqlite::Row<'_>| {
+            Ok((
+                ValuationQuarterDto {
+                    period: r.get(0)?,
+                    content_date: r.get(1)?,
+                    source_family: r.get(2)?,
+                    pe: r.get(3)?,
+                    pb: r.get(4)?,
+                    ps: r.get(5)?,
+                    ev_ebitda: r.get(6)?,
+                    eps: r.get(7)?,
+                    bvps: r.get(8)?,
+                    roe: r.get(9)?,
+                    roa: r.get(10)?,
+                    debt_to_equity: r.get(11)?,
+                },
+                r.get::<_, Option<i32>>(12)?,
+                r.get::<_, Option<i32>>(13)?,
+                r.get::<_, Option<String>>(14)?,
+            ))
+        };
+        let collected: Vec<_> = if let Some(cut) = as_of_clean {
+            stmt.query_map(params![sym, cut], map_val)?
+                .flatten()
+                .collect()
+        } else {
+            stmt.query_map(params![sym], map_val)?.flatten().collect()
+        };
+        for (dto, fy_col, fq_col, obs_col) in collected {
+            if let Some(cut) = as_of_clean
+                && !valuation_row_visible_as_of(
+                    &dto.period,
+                    dto.content_date.as_deref(),
+                    fy_col,
+                    fq_col,
+                    obs_col.as_deref(),
+                    cut,
+                )
+            {
+                continue;
             }
+            let (fy, fq) = fy_col
+                .zip(fq_col)
+                .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
+                .unwrap_or((0, 0));
+            let obs_tie = obs_col
+                .or_else(|| dto.content_date.clone())
+                .unwrap_or_default();
+            candidates.push((fy, fq, obs_tie, dto));
         }
     } else {
-        let iter = stmt.query_map(params![sym], map_val)?;
-        for item in iter.flatten() {
-            if seen_periods.insert(item.period.clone()) && rows_out.len() < 8 {
-                rows_out.push(item);
+        let mut stmt = conn.prepare(
+            "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
+             FROM symbol_valuation_snapshots
+             WHERE UPPER(symbol) = ?1",
+        )?;
+        let rows = stmt.query_map(params![sym], |r| {
+            Ok(ValuationQuarterDto {
+                period: r.get(0)?,
+                content_date: r.get(1)?,
+                source_family: r.get(2)?,
+                pe: r.get(3)?,
+                pb: r.get(4)?,
+                ps: r.get(5)?,
+                ev_ebitda: r.get(6)?,
+                eps: r.get(7)?,
+                bvps: r.get(8)?,
+                roe: r.get(9)?,
+                roa: r.get(10)?,
+                debt_to_equity: r.get(11)?,
+            })
+        })?;
+        for dto in rows.flatten() {
+            if let Some(cut) = as_of_clean
+                && !valuation_row_visible_as_of(
+                    &dto.period,
+                    dto.content_date.as_deref(),
+                    None,
+                    None,
+                    None,
+                    cut,
+                )
+            {
+                continue;
             }
+            let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
+            let obs_tie = dto.content_date.clone().unwrap_or_default();
+            candidates.push((fy, fq, obs_tie, dto));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let mut rows_out = Vec::new();
+    let mut seen_periods = BTreeSet::new();
+    for (_fy, _fq, _obs, item) in candidates {
+        if seen_periods.insert(item.period.clone()) && rows_out.len() < 8 {
+            rows_out.push(item);
         }
     }
     Ok(rows_out)
@@ -1713,6 +2095,36 @@ fn load_dm01_real_holding(
     Ok(None)
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+        return false;
+    };
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .map(|it| it.flatten().any(|c| c == column))
+        .unwrap_or(false)
+}
+
+fn watchlist_kvnd_to_sumi_vnd(raw: f64, sym: &str) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return raw;
+    }
+    if crate::contract::is_index_or_futures_symbol(sym) {
+        return raw;
+    }
+    // Yumeko stores `yr_personal_watchlist.{target_buy, invalidation_level}` in kVND (`140.0` = `140,000 VND`).
+    // Guard against double-scaling if a legacy row already stored raw VND (`>= 5_000.0`).
+    if raw < 5_000.0 {
+        crate::contract::normalize_price_to_sumi_vnd(
+            raw,
+            crate::contract::QuantityUnit::ThousandVnd,
+            sym,
+        )
+    } else {
+        raw
+    }
+}
+
 fn load_dm01_watchlist_entry(
     conn: &Connection,
     sym: &str,
@@ -1720,26 +2132,31 @@ fn load_dm01_watchlist_entry(
     if !table_exists(conn, "yr_personal_watchlist")? {
         return Ok(None);
     }
+    let has_deleted = table_has_column(conn, "yr_personal_watchlist", "deleted_at");
+    let sql = if has_deleted {
+        "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+         FROM yr_personal_watchlist
+         WHERE UPPER(symbol) = ?1 AND deleted_at IS NULL
+         ORDER BY updated_at DESC LIMIT 1"
+    } else {
+        "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+         FROM yr_personal_watchlist
+         WHERE UPPER(symbol) = ?1
+         ORDER BY updated_at DESC LIMIT 1"
+    };
     let row = conn
-        .query_row(
-            "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-             FROM yr_personal_watchlist
-             WHERE UPPER(symbol) = ?1
-             ORDER BY updated_at DESC LIMIT 1",
-            params![sym],
-            |r| {
-                let target_buy: Option<f64> = r.get(3)?;
-                let inv_level: Option<f64> = r.get(4)?;
-                Ok(Dm01WatchlistEntryDto {
-                    symbol: r.get(0)?,
-                    strategy_tag: r.get(1)?,
-                    note: r.get(2)?,
-                    target_buy_vnd: target_buy,
-                    invalidation_level_vnd: inv_level,
-                    updated_at: r.get(5)?,
-                })
-            },
-        )
+        .query_row(sql, params![sym], |r| {
+            let target_buy: Option<f64> = r.get(3)?;
+            let inv_level: Option<f64> = r.get(4)?;
+            Ok(Dm01WatchlistEntryDto {
+                symbol: r.get(0)?,
+                strategy_tag: r.get(1)?,
+                note: r.get(2)?,
+                target_buy_vnd: target_buy.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
+                invalidation_level_vnd: inv_level.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
+                updated_at: r.get(5)?,
+            })
+        })
         .ok();
     Ok(row)
 }
@@ -1749,6 +2166,53 @@ fn load_episodic_theses(
     sym: &str,
     as_of: Option<&str>,
 ) -> BridgeResult<Vec<EpisodicThesisDto>> {
+    let mut out = Vec::new();
+
+    // Primary canonical thesis ledger: Yumeko Layer 3 Bi-Temporal `yr_symbol_theses` (`ISS-34`)
+    if table_exists(conn, "yr_symbol_theses")? {
+        let sql = if as_of.is_some() {
+            "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
+             FROM yr_symbol_theses
+             WHERE UPPER(symbol) = ?1
+               AND as_of <= ?2
+               AND (status = 'open' OR (valid_to IS NOT NULL AND valid_to > ?2))
+             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+             LIMIT 5"
+        } else {
+            "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
+             FROM yr_symbol_theses
+             WHERE UPPER(symbol) = ?1
+               AND status <> 'superseded'
+             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+             LIMIT 5"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_th = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EpisodicThesisDto> {
+            Ok(EpisodicThesisDto {
+                decision_id: r.get(0)?,
+                as_of: r.get(1)?,
+                function_name: r.get(2)?,
+                gate_step: r.get(3)?,
+                stance: r.get(4)?,
+                confidence: r.get(5)?,
+                thesis_summary: r.get(6)?,
+            })
+        };
+        if let Some(cut) = as_of {
+            for item in stmt.query_map(params![sym, cut], map_th)?.flatten() {
+                out.push(item);
+            }
+        } else {
+            for item in stmt.query_map(params![sym], map_th)?.flatten() {
+                out.push(item);
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // Graceful legacy fallback only when `yr_symbol_theses` is absent or empty
     if !table_exists(conn, "yr_episodic_decisions")? {
         return Ok(Vec::new());
     }
@@ -1775,7 +2239,6 @@ fn load_episodic_theses(
             thesis_summary: r.get(6)?,
         })
     };
-    let mut out = Vec::new();
     if let Some(cut) = as_of {
         for item in stmt.query_map(params![sym, cut], map_ep)?.flatten() {
             out.push(item);
@@ -1912,8 +2375,8 @@ mod tests {
     #[test]
     fn real_yumeko_db_readonly_integration_if_present_on_host() {
         let bridge = YumekoReadOnlyBridge::discover_default();
-        if !bridge.is_available() {
-            // Clean-Slate CI environment: skip gracefully.
+        if !bridge.sqlite_path().is_file() {
+            // Clean-Slate CI / isolated temp data-dir environment: skip gracefully.
             return;
         }
         let status = bridge.get_status().expect("real status");
@@ -1945,5 +2408,261 @@ mod tests {
         assert!(qmv_series.is_provider_proprietary);
         assert!(!qmv_series.stock_bb.is_empty());
         assert!(!qmv_series.active_money.is_empty());
+    }
+
+    #[test]
+    fn loads_bitemporal_yr_symbol_theses_and_converts_watchlist_kvnd_to_vnd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("synthetic_yumeko_v33.sqlite");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute_batch(
+                "CREATE TABLE yr_personal_watchlist (
+                    owner_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    strategy_tag TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    target_buy REAL,
+                    invalidation_level REAL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                CREATE TABLE yr_symbol_theses (
+                    thesis_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    stance TEXT NOT NULL,
+                    confidence TEXT NOT NULL,
+                    gate_step TEXT,
+                    thesis_summary TEXT NOT NULL,
+                    valid_from TEXT NOT NULL,
+                    valid_to TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE yr_episodic_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    symbol TEXT,
+                    as_of TEXT NOT NULL,
+                    function_name TEXT NOT NULL,
+                    gate_step TEXT,
+                    stance TEXT NOT NULL,
+                    confidence TEXT NOT NULL,
+                    thesis_summary TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+
+            // Watchlist stored in kVND (`140.0` kVND = `140,000 VND`, `126.5` kVND = `126,500 VND`)
+            rw.execute(
+                "INSERT INTO yr_personal_watchlist
+                 (owner_id, symbol, strategy_tag, note, target_buy, invalidation_level, created_at, updated_at, deleted_at)
+                 VALUES ('owner-1', 'FPT', 'dt1_leader', 'Canh mua vung ho tro', 140.0, 126.5, '2026-11-20', '2026-11-25', NULL)",
+                [],
+            )
+            .unwrap();
+            // Deleted tombstone watchlist row MUST be ignored
+            rw.execute(
+                "INSERT INTO yr_personal_watchlist
+                 (owner_id, symbol, strategy_tag, note, target_buy, invalidation_level, created_at, updated_at, deleted_at)
+                 VALUES ('owner-1', 'VCB', 'deleted', 'Da xoa', 90.0, 82.0, '2026-11-20', '2026-11-26', '2026-11-26T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+
+            // Insert BOTH `yr_symbol_theses` AND stale `yr_episodic_decisions` — bridge MUST read `yr_symbol_theses`!
+            rw.execute(
+                "INSERT INTO yr_symbol_theses
+                 (thesis_id, owner_id, symbol, as_of, run_id, role, stance, confidence, gate_step, thesis_summary, valid_from, valid_to, status, created_at)
+                 VALUES
+                 ('thesis:FPT:2026-11-24', 'owner-1', 'FPT', '2026-11-24', 'r1', 'holding', 'hold_core_favorable', 'high', 'portfolio_fit_gate', 'Luan diem bi-temporal chinh thuc FPT', '2026-11-24', NULL, 'open', '2026-11-24T09:00:00Z'),
+                 ('thesis:FPT:2026-10-01', 'owner-1', 'FPT', '2026-10-01', 'r0', 'holding', 'hold_monitor', 'medium', 'portfolio_fit_gate', 'Luan diem cu da bi thay the', '2026-10-01', '2026-11-24', 'superseded', '2026-10-01T09:00:00Z')",
+                [],
+            )
+            .unwrap();
+            rw.execute(
+                "INSERT INTO yr_episodic_decisions
+                 (decision_id, symbol, as_of, function_name, gate_step, stance, confidence, thesis_summary, recorded_at)
+                 VALUES ('ep_legacy_fpt', 'FPT', '2026-11-24', 'portfolio', 'portfolio_fit_gate', 'legacy_stub', 'low', 'Van mau cu', '2026-11-24T09:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let bridge = YumekoReadOnlyBridge::new(db_path, None);
+        let ctx = bridge
+            .load_topdown_context("HOSE:FPT", Some("2026-11-25"))
+            .expect("load FPT context");
+
+        let wl = ctx
+            .dm01_yumeko_watchlist
+            .expect("FPT watchlist entry must load");
+        assert!(
+            (wl.target_buy_vnd.unwrap() - 140_000.0).abs() < 1e-6,
+            "140.0 kVND must convert to 140,000.0 VND, got {:?}",
+            wl.target_buy_vnd
+        );
+        assert!(
+            (wl.invalidation_level_vnd.unwrap() - 126_500.0).abs() < 1e-6,
+            "126.5 kVND must convert to 126,500.0 VND, got {:?}",
+            wl.invalidation_level_vnd
+        );
+
+        assert_eq!(ctx.episodic_theses.len(), 1);
+        assert_eq!(ctx.episodic_theses[0].decision_id, "thesis:FPT:2026-11-24");
+        assert_eq!(ctx.episodic_theses[0].stance, "hold_core_favorable");
+        assert!(
+            ctx.episodic_theses[0]
+                .thesis_summary
+                .contains("Luan diem bi-temporal chinh thuc FPT")
+        );
+
+        // Deleted VCB watchlist row must NOT be returned nor counted in status (`DELTA-07`)
+        let vcb_ctx = bridge
+            .load_topdown_context("HOSE:VCB", Some("2026-11-25"))
+            .expect("load VCB context");
+        assert!(vcb_ctx.dm01_yumeko_watchlist.is_none());
+        let st = bridge.get_status().expect("status");
+        assert_eq!(
+            st.watchlist_symbols_count, 1,
+            "deleted VCB tombstone MUST NOT be counted in watchlist_symbols_count"
+        );
+    }
+
+    #[test]
+    fn delta07_valuation_pit_firewall_45d_lag_and_fiscal_quarter_sort_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("delta07_pit_valuations.sqlite");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute_batch(
+                "CREATE TABLE symbol_valuation_snapshots (
+                    snapshot_key TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    period TEXT NOT NULL,
+                    content_date TEXT,
+                    source_family TEXT NOT NULL,
+                    pe REAL, pb REAL, ps REAL, ev_ebitda REAL, eps REAL, bvps REAL,
+                    roe REAL, roa REAL, debt_to_equity REAL,
+                    fiscal_year INTEGER,
+                    fiscal_quarter INTEGER,
+                    observed_as_of TEXT
+                );",
+            )
+            .unwrap();
+            for (k, period, cdate, fy, fq, obs, pe) in [
+                (
+                    "fpt_2025q4",
+                    "Q4/2025",
+                    Some("2026-01-25"),
+                    Some(2025),
+                    Some(4),
+                    Some("2026-01-25"),
+                    18.0,
+                ),
+                (
+                    "fpt_2026q1",
+                    "Q1/2026",
+                    Some("2026-04-20"),
+                    Some(2026),
+                    Some(1),
+                    Some("2026-04-20"),
+                    19.0,
+                ),
+                (
+                    "fpt_2026q2",
+                    "Q2/2026",
+                    Some("2026-07-22"),
+                    Some(2026),
+                    Some(2),
+                    Some("2026-07-22"),
+                    20.0,
+                ),
+                // Q3/2026 with NULL content_date -> conservative +45d lag (`2026-11-14`), even if unmigrated `observed_as_of` was `2026-09-30`!
+                (
+                    "fpt_2026q3_null",
+                    "Q3/2026",
+                    None,
+                    Some(2026),
+                    Some(3),
+                    Some("2026-09-30"),
+                    21.5,
+                ),
+                // Future Q4/2026 with NULL content_date MUST NEVER leak!
+                (
+                    "fpt_2026q4_future",
+                    "Q4/2026",
+                    None,
+                    Some(2026),
+                    Some(4),
+                    Some("2027-02-14"),
+                    999.0,
+                ),
+                // Unparseable period with NULL content_date MUST NEVER leak on historical `as_of`!
+                ("fpt_mystery_null", "UNKNOWN", None, None, None, None, 888.0),
+            ] {
+                rw.execute(
+                    "INSERT INTO symbol_valuation_snapshots
+                     (snapshot_key, owner_id, symbol, period, content_date, source_family, pe, fiscal_year, fiscal_quarter, observed_as_of)
+                     VALUES (?1, 'owner-1', 'FPT', ?2, ?3, 'cstc', ?4, ?5, ?6, ?7)",
+                    params![k, period, cdate, pe, fy, fq, obs],
+                )
+                .unwrap();
+            }
+        }
+
+        let bridge = YumekoReadOnlyBridge::new(db_path, None);
+
+        // 1. At `2026-11-20` (`>= 2026-11-14`), Q3/2026 MUST sort BEFORE Q4/2025 (`Q3/2026 -> Q2/2026 -> Q1/2026 -> Q4/2025`),
+        //    while Q4/2026 (`999.0`) and UNKNOWN (`888.0`) are strictly blocked!
+        let ctx_nov = bridge
+            .load_topdown_context("HOSE:FPT", Some("2026-11-20"))
+            .unwrap();
+        let periods_nov: Vec<&str> = ctx_nov
+            .dn01_valuations
+            .iter()
+            .map(|v| v.period.as_str())
+            .collect();
+        assert_eq!(
+            periods_nov,
+            vec!["Q3/2026", "Q2/2026", "Q1/2026", "Q4/2025"],
+            "Q3/2026 must sort before Q4/2025 numerically"
+        );
+        let map_nov = bridge
+            .read_latest_valuation_map(Some("2026-11-20"))
+            .unwrap();
+        assert_eq!(map_nov["FPT"].period, "Q3/2026");
+
+        // 2. At `2026-10-12` (early October, before `2026-11-14` +45d lag!), Q3/2026 with NULL `content_date` MUST NOT leak!
+        let ctx_oct = bridge
+            .load_topdown_context("HOSE:FPT", Some("2026-10-12"))
+            .unwrap();
+        let periods_oct: Vec<&str> = ctx_oct
+            .dn01_valuations
+            .iter()
+            .map(|v| v.period.as_str())
+            .collect();
+        assert_eq!(periods_oct, vec!["Q2/2026", "Q1/2026", "Q4/2025"]);
+        let map_oct = bridge
+            .read_latest_valuation_map(Some("2026-10-12"))
+            .unwrap();
+        assert_eq!(map_oct["FPT"].period, "Q2/2026");
+
+        // 3. At `2026-06-08`, Q2/2026 (`2026-07-22`) MUST NOT leak -> latest is Q1/2026 (`Q1/2026 -> Q4/2025`)!
+        let ctx_jun = bridge
+            .load_topdown_context("HOSE:FPT", Some("2026-06-08"))
+            .unwrap();
+        let periods_jun: Vec<&str> = ctx_jun
+            .dn01_valuations
+            .iter()
+            .map(|v| v.period.as_str())
+            .collect();
+        assert_eq!(periods_jun, vec!["Q1/2026", "Q4/2025"]);
     }
 }

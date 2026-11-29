@@ -14,6 +14,7 @@ use std::path::Path;
 use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Digest;
 use sumi_core::data::{Timeframe, aggregate_ohlcv};
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
@@ -498,6 +499,7 @@ pub fn export_kt01_verdict_to_disk(
     let markdown = render_kt01_markdown(verdict);
     write_atomic(&json_path, json_pretty.as_bytes())?;
     write_atomic(&md_path, markdown.as_bytes())?;
+    let _ = write_or_update_export_manifest(&out_dir, &verdict.as_of);
 
     let mut yumeko_dropzone_path = None;
     if copy_to_yumeko_dropzone {
@@ -507,6 +509,7 @@ pub fn export_kt01_verdict_to_disk(
             let drop_md = drop_dir.join(format!("{stem}.md"));
             if write_atomic(&drop_json, json_pretty.as_bytes()).is_ok() {
                 let _ = write_atomic(&drop_md, markdown.as_bytes());
+                let _ = write_or_update_export_manifest(&drop_dir, &verdict.as_of);
                 yumeko_dropzone_path = Some(drop_json.display().to_string());
             }
         }
@@ -519,6 +522,48 @@ pub fn export_kt01_verdict_to_disk(
         yumeko_dropzone_path,
         markdown_summary: markdown,
     })
+}
+
+/// Atomically writes/updates `manifest.json` inside an evidence export directory (`<as_of>/`)
+/// using the exact `{ as_of, files: [{ path, sha256, bytes }] }` contract verified by
+/// `YumekoReadOnlyBridge::verify_research_export_dir` (`BUG-V32-015`).
+pub fn write_or_update_export_manifest(dir: &Path, as_of: &str) -> BridgeResult<()> {
+    let mut file_entries: Vec<(String, String, usize)> = Vec::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname == "manifest.json" || fname.contains(".tmp.") || fname.starts_with('.') {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let sha_hex = hex::encode(sha2::Sha256::digest(&bytes));
+        file_entries.push((fname.to_owned(), sha_hex, bytes.len()));
+    }
+    file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let files_json: Vec<serde_json::Value> = file_entries
+        .into_iter()
+        .map(|(rel, sha256, len)| {
+            json!({
+                "path": rel,
+                "sha256": sha256,
+                "bytes": len,
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "schema_version": "sumi_kt01_export_manifest_v1",
+        "as_of": as_of,
+        "generated_at_utc": Utc::now().to_rfc3339(),
+        "files": files_json,
+    });
+    let pretty = serde_json::to_string_pretty(&manifest)?;
+    write_atomic(&dir.join("manifest.json"), pretty.as_bytes())
 }
 
 /// Lists recently exported KT01 verdicts from `<sumi_data_dir>/kt01_verdicts/`.
@@ -771,9 +816,21 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let receipt = export_kt01_verdict_to_disk(&verdict, Some(tmp.path()), false).unwrap();
-        assert!(PathBuf::from(&receipt.json_path).is_file());
+        let json_pb = PathBuf::from(&receipt.json_path);
+        assert!(json_pb.is_file());
         assert!(PathBuf::from(&receipt.markdown_path).is_file());
         assert!(receipt.markdown_summary.contains("HOSE:FPT"));
+
+        // BUG-V32-015: Exported directory MUST contain valid `manifest.json` passing `verify_research_export_dir`!
+        let export_dir = json_pb.parent().unwrap();
+        let verified = crate::YumekoReadOnlyBridge::verify_research_export_dir(export_dir).unwrap();
+        assert!(verified.manifest_found);
+        assert!(
+            verified.valid,
+            "manifest verification failed: {:?}",
+            verified.failed_files
+        );
+        assert!(verified.verified_files >= 2);
 
         let listed = list_exported_verdicts(Some(tmp.path()), 10).unwrap();
         assert_eq!(listed.len(), 1);

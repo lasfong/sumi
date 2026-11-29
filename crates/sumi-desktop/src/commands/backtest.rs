@@ -1,17 +1,20 @@
 use chrono::{Datelike, FixedOffset, TimeZone};
 use serde::{Deserialize, Serialize};
 use sumi_core::backtest::{
-    BacktestConfig, BacktestEquityPoint, BacktestRunOptions, BacktestTearsheet, BacktestTrade,
-    ConfluenceThresholdGate, CustomSignalRuleSpec, DEFAULT_MONTE_CARLO_SEED, DirectionalRuleLeg,
-    FloatCmpOp, LogicalCombinator, MonteCarloConfig, MonteCarloRiskMetrics, MonteCarloValidity,
-    OpenBacktestPosition, PortfolioConstituentAttribution, PortfolioUniverseFilter,
-    PortfolioWeightingMode, PositionSizingMode, PresetBattleRow, QuantileEnvelope5,
-    RobustnessVerdict, SignalClause, SignalClauseGroup, SignalPredicate, StopTakeConfig,
-    StrategyDirectionMode, StrategyParams, StrategyPresetKind, SweepRankingMetric, SweepVariantRow,
-    WalkForwardConfig, WalkForwardFoldResult, WalkForwardVerdict,
-    compute_advanced_tearsheet_analytics, render_backtest_report_html, run_all_presets_battle,
+    AblationStudyReport, BacktestConfig, BacktestEquityPoint, BacktestRunOptions,
+    BacktestTearsheet, BacktestTrade, ConfluenceThresholdGate, CustomSignalRuleSpec,
+    DEFAULT_MONTE_CARLO_SEED, DirectionalRuleLeg, FloatCmpOp, LogicalCombinator, MfeOptimalRReport,
+    MonteCarloConfig, MonteCarloRiskMetrics, MonteCarloValidity, OpenBacktestPosition,
+    PortfolioConstituentAttribution, PortfolioUniverseFilter, PortfolioWeightingMode,
+    PositionSizingMode, PresetBattleRow, QuantileEnvelope5, RobustnessVerdict, SignalClause,
+    SignalClauseGroup, SignalPredicate, SixPartInventoryConfig, SixPartInventoryReport,
+    StopTakeConfig, StrategyDirectionMode, StrategyParams, StrategyPresetKind, SweepRankingMetric,
+    SweepVariantRow, TwoWayDerivativesConfig, TwoWayDerivativesReport, WalkForwardConfig,
+    WalkForwardFoldResult, WalkForwardVerdict, compute_advanced_tearsheet_analytics,
+    compute_mfe_optimal_r_table, render_backtest_report_html, run_all_presets_battle,
     run_backtest_with_magnifier, run_monte_carlo_bootstrap, run_parameter_sweep,
-    run_portfolio_backtest, run_walk_forward_validation_with_magnifier,
+    run_portfolio_backtest, run_qmv_pa_ablation_study, run_six_part_inventory_sim,
+    run_two_way_derivatives_s11, run_walk_forward_validation_with_magnifier,
 };
 use sumi_core::data::{DataSourcePreset, Timeframe, WatchlistFeedEntry};
 use sumi_core::model::Candle;
@@ -155,6 +158,17 @@ pub struct StrategyBacktestInput {
     pub trailing_kijun_period: Option<usize>,
     #[serde(default)]
     pub use_bar_magnifier: Option<bool>,
+    // Milestone M4 Unified Risk & Playbook Controls
+    #[serde(default)]
+    pub min_pretrade_rr: Option<f64>,
+    #[serde(default)]
+    pub setup_time_stop_bars: Option<usize>,
+    #[serde(default)]
+    pub cut_half_rescue_on_support_break: Option<bool>,
+    #[serde(default)]
+    pub medio_keylevel_trailing: Option<bool>,
+    #[serde(default)]
+    pub auto_breakeven_at_1r: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,6 +227,7 @@ pub struct StrategyBacktestResponse {
     pub trades: Vec<StrategyTradeDto>,
     pub monthly_returns: Vec<MonthlyReturnCellDto>,
     pub bar_magnifier_bars: usize,
+    pub mfe_optimal_r: MfeOptimalRReport,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -434,6 +449,11 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
         "qmv_s6" | "qmv_s6_multigate" | "qmv_multigate_confluence" => {
             StrategyPresetKind::QmvMultiGateConfluence
         }
+        "qmv_s7" | "qmv_s7_bb15_pullback" => StrategyPresetKind::QmvTrendPullbackBb15,
+        "qmv_s8" | "qmv_s8_breakout_2a2" => StrategyPresetKind::QmvBreakoutRetest2A2,
+        "pa_s9_medio" | "pa_s9" => StrategyPresetKind::PaMedioPullbackChoch,
+        "pa_s10_tam_hop" | "pa_s10" => StrategyPresetKind::UnifiedTamHop123Bo,
+        "pa_s11_two_way" | "pa_s11" => StrategyPresetKind::PaTwoWayDerivatives,
         "rsi_mean_rev" | "rsi" => StrategyPresetKind::RsiMeanReversion,
         "macd" => StrategyPresetKind::MacdMomentum,
         "bb_squeeze" | "bb" => StrategyPresetKind::BollingerSqueezeBreakout,
@@ -551,6 +571,11 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
         trailing_ma_period: input.trailing_ma_period.filter(|&p| p >= 5),
         trailing_kijun_period: input.trailing_kijun_period.filter(|&p| p >= 5),
         use_bar_magnifier: input.use_bar_magnifier.unwrap_or(false),
+        min_pretrade_rr: input.min_pretrade_rr.filter(|v| v.is_finite() && *v > 0.1),
+        setup_time_stop_bars: input.setup_time_stop_bars.filter(|&b| b >= 2),
+        cut_half_rescue_on_support_break: input.cut_half_rescue_on_support_break.unwrap_or(false),
+        medio_keylevel_trailing: input.medio_keylevel_trailing.unwrap_or(false),
+        auto_breakeven_at_1r: input.auto_breakeven_at_1r.unwrap_or(false),
         ..StopTakeConfig::default()
     };
 
@@ -876,6 +901,8 @@ pub async fn run_strategy_backtest(
         report.config.preset.full_label().to_owned()
     };
     let monthly_returns = compute_monthly_returns(&report.equity_curve, &report.trades);
+    let mfe_optimal_r =
+        compute_mfe_optimal_r_table(&report.trades, input.stop_loss_pct.unwrap_or(7.0));
 
     Ok(StrategyBacktestResponse {
         ticker: report.symbol,
@@ -891,6 +918,7 @@ pub async fn run_strategy_backtest(
         trades: map_trades(&report.trades),
         monthly_returns,
         bar_magnifier_bars: magnifier_bars,
+        mfe_optimal_r,
     })
 }
 
@@ -1362,6 +1390,11 @@ fn preset_kind_to_slug(kind: StrategyPresetKind) -> &'static str {
         StrategyPresetKind::QmvDualCycleFlow => "qmv_s4",
         StrategyPresetKind::QmvCongestionBreakout => "qmv_s5",
         StrategyPresetKind::QmvMultiGateConfluence => "qmv_s6",
+        StrategyPresetKind::QmvTrendPullbackBb15 => "qmv_s7",
+        StrategyPresetKind::QmvBreakoutRetest2A2 => "qmv_s8",
+        StrategyPresetKind::PaMedioPullbackChoch => "pa_s9_medio",
+        StrategyPresetKind::UnifiedTamHop123Bo => "pa_s10_tam_hop",
+        StrategyPresetKind::PaTwoWayDerivatives => "pa_s11_two_way",
         StrategyPresetKind::SmaEmaTrendCross => "sma_ema",
         StrategyPresetKind::RsiMeanReversion => "rsi_mean_rev",
         StrategyPresetKind::MacdMomentum => "macd",
@@ -1370,6 +1403,180 @@ fn preset_kind_to_slug(kind: StrategyPresetKind) -> &'static str {
         StrategyPresetKind::RsiBollingerConfluence => "rsi_bb",
         StrategyPresetKind::CustomSignalRules => "custom",
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SixPartInventoryInputDto {
+    pub ticker: String,
+    pub interval: Option<String>,
+    pub initial_shares: Option<f64>,
+    pub core_parts_of_6: Option<u8>,
+    pub z50_sell_zone: Option<f64>,
+    pub z50_buyback_zone: Option<f64>,
+    pub from_timestamp_ms: Option<i64>,
+    pub to_timestamp_ms: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn run_six_part_inventory_cmd(
+    state: State<'_, AppState>,
+    input: SixPartInventoryInputDto,
+) -> DesktopResult<SixPartInventoryReport> {
+    let iv_str = input.interval.as_deref().unwrap_or("1D");
+    let (_, _, _, candles) = load_backtest_candles(
+        &state,
+        &input.ticker,
+        iv_str,
+        2_500,
+        input.from_timestamp_ms,
+        input.to_timestamp_ms,
+    )
+    .await?;
+    let cfg = SixPartInventoryConfig {
+        initial_shares: input.initial_shares.unwrap_or(6_000.0).max(600.0),
+        core_parts_of_6: input.core_parts_of_6.unwrap_or(4).clamp(4, 5),
+        z50_sell_zone: input.z50_sell_zone.unwrap_or(72.0).clamp(55.0, 95.0),
+        z50_buyback_zone: input.z50_buyback_zone.unwrap_or(34.0).clamp(10.0, 50.0),
+        ..SixPartInventoryConfig::default()
+    };
+    tokio::task::spawn_blocking(move || run_six_part_inventory_sim(&candles, cfg))
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn run_strategy_ablation_cmd(
+    state: State<'_, AppState>,
+    input: StrategyBacktestInput,
+) -> DesktopResult<AblationStudyReport> {
+    let max_bars = input.max_bars.unwrap_or(2_500).clamp(60, 5_000);
+    let (ticker, _, tf, candles) = load_backtest_candles(
+        &state,
+        &input.ticker,
+        &input.interval,
+        max_bars,
+        input.from_timestamp_ms,
+        input.to_timestamp_ms,
+    )
+    .await?;
+    let mut cfg = build_backtest_config(&input);
+    if cfg.enforce_vn_microstructure {
+        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
+    }
+    tokio::task::spawn_blocking(move || run_qmv_pa_ablation_study(&ticker, tf, &candles, &cfg))
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoWayDerivativesInputDto {
+    pub ticker: String,
+    pub ltf_interval: Option<String>,
+    pub htf_interval: Option<String>,
+    pub initial_nav: Option<f64>,
+    pub risk_pct_per_trade: Option<f64>,
+    pub contract_multiplier: Option<f64>,
+    pub tick_size: Option<f64>,
+    pub daily_loss_limit_r: Option<f64>,
+    pub auto_breakeven_at_1r: Option<bool>,
+    pub use_retest_limit_with_1_5r_cancel: Option<bool>,
+    pub target_rr: Option<f64>,
+    pub from_timestamp_ms: Option<i64>,
+    pub to_timestamp_ms: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn run_two_way_derivatives_cmd(
+    state: State<'_, AppState>,
+    input: TwoWayDerivativesInputDto,
+) -> DesktopResult<TwoWayDerivativesReport> {
+    let ltf_str = input.ltf_interval.as_deref().unwrap_or("15m");
+    let htf_str = input.htf_interval.as_deref().unwrap_or("1H");
+    let primary_ltf = load_backtest_candles(
+        &state,
+        &input.ticker,
+        ltf_str,
+        4_000,
+        input.from_timestamp_ms,
+        input.to_timestamp_ms,
+    )
+    .await;
+
+    // Offline / Daily-only fallback (`BUG-V32-019`): when intraday `15m`/`1H` is unavailable
+    // (`< 30` bars, e.g. `HNX:VN30F1!` offline), automatically fall back to `1D` + causal `1W`!
+    let (ltf_tf, ltf_candles, effective_htf_str) = match primary_ltf {
+        Ok((_, _, tf, cs)) if cs.len() >= 30 => (tf, cs, htf_str),
+        _ if !ltf_str.eq_ignore_ascii_case("1D") => {
+            let (_, _, tf_d1, cs_d1) = load_backtest_candles(
+                &state,
+                &input.ticker,
+                "1D",
+                4_000,
+                input.from_timestamp_ms,
+                input.to_timestamp_ms,
+            )
+            .await?;
+            (tf_d1, cs_d1, "1W")
+        }
+        Ok((_, _, tf, cs)) => (tf, cs, htf_str),
+        Err(err) => return Err(err),
+    };
+
+    let htf_tf = effective_htf_str
+        .parse::<Interval>()
+        .ok()
+        .and_then(|iv| iv.to_core_timeframe())
+        .unwrap_or(if ltf_tf.seconds() >= 86_400 {
+            Timeframe::W1
+        } else {
+            Timeframe::H1
+        });
+    let htf_candles = if effective_htf_str.eq_ignore_ascii_case("1W") && ltf_tf == Timeframe::D1 {
+        sumi_core::data::aggregate_ohlcv(&ltf_candles, Timeframe::D1, Timeframe::W1)
+            .unwrap_or_else(|_| ltf_candles.clone())
+    } else {
+        match load_backtest_candles(
+            &state,
+            &input.ticker,
+            effective_htf_str,
+            2_000,
+            input.from_timestamp_ms,
+            input.to_timestamp_ms,
+        )
+        .await
+        {
+            Ok((_, _, _, hc)) if hc.len() >= 10 => hc,
+            _ => sumi_core::data::aggregate_ohlcv(&ltf_candles, ltf_tf, htf_tf)
+                .unwrap_or_else(|_| ltf_candles.clone()),
+        }
+    };
+    let upper = input.ticker.to_ascii_uppercase();
+    let is_vn30f = upper.contains("VN30F") || upper.contains("VN301!");
+    let cfg = TwoWayDerivativesConfig {
+        initial_nav: input
+            .initial_nav
+            .unwrap_or(if is_vn30f { 500_000_000.0 } else { 100_000.0 }),
+        risk_pct_per_trade: input.risk_pct_per_trade.unwrap_or(1.0).clamp(0.25, 3.0),
+        contract_multiplier: input.contract_multiplier.unwrap_or(if is_vn30f {
+            100_000.0
+        } else {
+            1.0
+        }),
+        tick_size: input.tick_size.unwrap_or(0.1),
+        fee_per_contract: if is_vn30f { 5_000.0 } else { 0.5 },
+        slippage_points: 0.1,
+        daily_loss_limit_r: input.daily_loss_limit_r.unwrap_or(2.0).clamp(1.0, 5.0),
+        auto_breakeven_at_1r: input.auto_breakeven_at_1r.unwrap_or(true),
+        use_retest_limit_with_1_5r_cancel: input.use_retest_limit_with_1_5r_cancel.unwrap_or(false),
+        target_rr: input.target_rr.unwrap_or(2.5).clamp(1.2, 8.0),
+    };
+    tokio::task::spawn_blocking(move || {
+        run_two_way_derivatives_s11(&ltf_candles, ltf_tf, &htf_candles, htf_tf, cfg)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))
 }
 
 /// Runs head-to-head All-Presets Battle across all built-in QMV S1–S6 and Baseline strategies.
@@ -1488,6 +1695,11 @@ mod tests {
             trailing_ma_period: None,
             trailing_kijun_period: None,
             use_bar_magnifier: None,
+            min_pretrade_rr: None,
+            setup_time_stop_bars: None,
+            cut_half_rescue_on_support_break: None,
+            medio_keylevel_trailing: None,
+            auto_breakeven_at_1r: None,
         }
     }
 

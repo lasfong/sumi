@@ -322,17 +322,24 @@ def step_pa_nukida_123bo_causal(t, O, H, L, C, V, medio_state, qmv_vpa_opt, para
 
     # -------------------------------------------------------------------------
     # BƯỚC 2: Dò Nhân quả Bộ Điểm (1 -> 1' -> 2 -> 3) & Đường Chạm Ngang (Bài 06..11)
-    # (Minh họa chiều LONG 123BO; chiều SHORT 123BO đối xứng hoàn toàn!)
+    # - Duy trì CausalSwingBuffer O(1) chứa tối đa 8 cực trị địa phương đã xác nhận nhân quả trong cửa sổ
+    #   max_pattern_bars (mặc định 60 nến) để tổng độ phức tạp toàn chuỗi giữ nghiêm O(N)!
+    # - Bất biến thứ tự chỉ số bắt buộc: p1.idx < p1_prime.idx < p2.idx < p3.idx <= t.
+    # (Minh họa chiều LONG 123BO; chiều SHORT 123BO đối xứng hoàn toàn:
+    #  touch_line = min(p1.low, p2.low), eff_sl = p3.high + pad, valid_bo: C[t] < touch_line & lower_wick <= 0.35!)
     # -------------------------------------------------------------------------
     active_setup = None
-    candidate = find_latest_causal_123_long_candidate(O, H, L, C, t, max_span=params.max_pattern_bars)
+    candidate = find_latest_causal_123_long_candidate_from_swing_ring(
+        state.causal_swing_ring, O, H, L, C, t, max_span=params.max_pattern_bars
+    )
     if candidate is not None:
         p1, p1_prime, p2, p3 = candidate.p1, candidate.p1_prime, candidate.p2, candidate.p3
+        assert p1.idx < p1_prime.idx < p2.idx < p3.idx <= t
         touch_line = max(p1.high, p2.high)                    # Đường chạm NGANG tuyệt đối (Bài 06)
         depth_1p = touch_line - p1_prime.low
 
-        # Kiểm tra 3 Điều kiện Hình học Cứng của Nukida:
-        cond_no_premature_close = all(C[k] <= p1.high for k in range(p1.idx + 1, candidate.search_end))
+        # Kiểm tra 3 Điều kiện Hình học Cứng của Nukida (trước nến hiện tại t):
+        cond_no_premature_close = all(C[k] <= p1.high for k in range(p1.idx + 1, t))
         equal_diff_ratio = abs(p1.high - p2.high) / max(depth_1p, eps)
         cond_equal_peaks = (equal_diff_ratio <= params.max_peak_diff_ratio)       # <= 1/5 = 0.20 (Bài 06)
 
@@ -408,7 +415,7 @@ def step_pa_nukida_123bo_causal(t, O, H, L, C, V, medio_state, qmv_vpa_opt, para
             )
 
             # 2) Breakout Bar chuẩn (Bài 09): Đóng cửa trên Đường chạm (và trên râu quét ngắn nếu có), không bị rút râu trên dài!
-            max_prior_wick = max(H[p1.idx:t])
+            max_prior_wick = max(H[p1.idx:t]) if t > p1.idx else p1.high
             upper_wick_ratio = (H[t] - C[t]) / max(H[t] - L[t], eps)
             valid_bo_candle = (
                 C[t] > max(touch_line, max_prior_wick if max_prior_wick <= touch_line + 0.25 * depth_1p else touch_line)
@@ -539,7 +546,10 @@ $$\land\; \big(V_{p_3} \le 0.90 \, \overline{V}_{5, p_3}\big) \;\land\; \text{nu
    - **Cầu dao bảo vệ tâm lý hàng ngày (`Nukida Bài 22`):** Tối đa `3 lệnh / ngày`; nếu trong ngày thua **`-2R`** (hoặc thua 2 lệnh liên tiếp) $\rightarrow$ **khóa giao dịch nghỉ hết ngày hôm đó**!
 
 ### Lớp 2 — Công thức Định lượng Nhân quả (`sumi-core::backtest` — `PaS11TwoWayDerivatives`)
-1. **Tín hiệu `LONG` và `SHORT` đối xứng nhân quả tại nến `t` (`PositionSide::{Long, Short}`):**
+1. **Bất biến Căn chỉnh Đa khung Nhân quả (`Causal HTF Alignment`) & Vi cấu trúc `VN30F1M`:**
+   - Tại thời điểm đóng cây nến khung thực thi `LTF` (`15m` hoặc `5m`) thứ `t` (`ltf_close_ts`), trạng thái `htf_medio` bắt buộc chỉ đọc từ **cây nến khung lớn `HTF` (`1H` hoặc `4H`) gần nhất ĐÃ ĐÓNG CỬA HOÀN TOÀN (`htf_close_ts <= ltf_close_ts`, tận dụng `is_bucket_incomplete_at_close_for_symbol` trong `sumi-core`)** — tuyệt đối không đọc cây nến `1H` đang hình thành dở dang!
+   - Trên `ExchangeVenue::Vn30Futures` (`HNX:VN30F1!`), áp dụng chuẩn vi cấu trúc HNX: hệ số nhân hợp đồng `Multiplier = 100_000.0 VND/điểm`, bước giá `tick_size = 0.1 điểm`, kiểm tra ký quỹ ban đầu (`initial_margin_pct`, mặc định `18.5%`) trước khi mở vị thế.
+2. **Tín hiệu `LONG` và `SHORT` đối xứng nhân quả tại nến `t` (`PositionSide::{Long, Short}`):**
    - **Long Signal:**
      $$\text{Long\_S11}_t \iff \Big[\big(\text{htf\_medio}.\text{trend\_dir}_t = +1 \land \neg \text{htf\_medio}.\text{in\_no\_mans\_land}_t\big) \;\lor\; \big(\text{nukida}.\text{finger\_pattern}_t \land \text{nukida}.\text{room\_to\_opp\_r}_t \ge 2.5\big)\Big]$$
      $$\land\; (\text{nukida}.\text{side} = \text{LONG}) \;\land\; (\text{nukida}.\text{is\_compressed}) \;\land\; (\text{nukida}.\text{room\_to\_opp\_r}_t \ge 2.0) \;\land\; (\text{nukida}.\text{market\_bo\_trigger}_t \lor \text{nukida}.\text{limit\_filled}_t)$$

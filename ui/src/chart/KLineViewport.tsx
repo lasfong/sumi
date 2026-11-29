@@ -259,7 +259,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const dragBeforeRef = useRef<Map<string, SavedDrawingRecord>>(new Map())
   const undoStackRef = useRef<UndoEntry[]>([])
   const redoStackRef = useRef<UndoEntry[]>([])
-  const historyLimitRef = useRef<number>(600)
+  const historyLimitRef = useRef<number>(1000)
   const pendingScrollTsRef = useRef<number | null>(null)
 
   const [vnBand, setVnBand] = useState<VnBandLevels | null>(null)
@@ -979,7 +979,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (!tickerChanged && !intervalChanged && !adjChanged) return
 
     appliedPaneRef.current = { ticker: pane.ticker, interval: pane.interval, adjustment: curAdj }
-    historyLimitRef.current = 600
+    historyLimitRef.current = 1000
 
     if (tickerChanged) {
       precisionSyncedTickerRef.current = null
@@ -1085,6 +1085,17 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (!desiredMap.has(specId)) {
         chart.removeIndicator({ id: tracked.klineId, paneId: tracked.paneId })
         activeMap.delete(specId)
+      }
+    }
+    // Sweep any orphan KLineChart sub-pane indicators not present in `activeMap` (`BUG-V32-018`)
+    const trackedKlineIds = new Set(Array.from(activeMap.values()).map((v) => v.klineId))
+    for (const liveInd of chart.getIndicators()) {
+      if (
+        liveInd.paneId !== 'candle_pane' &&
+        !trackedKlineIds.has(liveInd.id) &&
+        !desiredMap.has(liveInd.id)
+      ) {
+        chart.removeIndicator({ id: liveInd.id, paneId: liveInd.paneId })
       }
     }
 
@@ -2476,8 +2487,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {/* Bottom-Right TradingView ADJ/RAW & Corporate Events Bar (v3.0 Wave 1) */}
-        <div className="absolute bottom-7 right-16 z-10 flex items-center gap-1 text-[10px]">
+        {/* Bottom-Right TradingView ADJ/RAW & Corporate Events Bar (v3.0 Wave 1, `BUG-V32-013` >=10px gap) */}
+        <div className="absolute bottom-7 right-16 z-10 flex items-center gap-2.5 text-[10px]">
           {corpEvents.length > 0 && ['1D', '1W', '1M'].includes(pane.interval) && (
             <button
               type="button"
@@ -2510,7 +2521,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   ? 'var(--tv-accent-soft)'
                   : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
               borderColor: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-border)',
-              color: curAdj === 'splits' ? 'var(--tv-accent)' : '#FBC02D',
+              color: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-warn-text)',
             }}
             title={
               curAdj === 'splits'

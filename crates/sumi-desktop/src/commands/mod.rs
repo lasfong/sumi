@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod analog_cone;
 pub mod analytics;
 pub mod backtest;

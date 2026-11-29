@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Award, CheckCircle2, AlertTriangle, Info, ShieldAlert, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
-import type { SessionDebriefReport } from '../../types/market'
+import type { DojoDisciplineScorecardDto, SessionDebriefReport } from '../../types/market'
 
 export const SessionDebriefModal: React.FC = () => {
   const open = useWorkspaceStore((s) => s.debriefModalOpen)
@@ -15,6 +15,7 @@ export const SessionDebriefModal: React.FC = () => {
   const dialogRef = useRef<HTMLDialogElement | null>(null)
 
   const [report, setReport] = useState<SessionDebriefReport | null>(null)
+  const [dojoCard, setDojoCard] = useState<DojoDisciplineScorecardDto | null>(null)
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
@@ -23,10 +24,16 @@ export const SessionDebriefModal: React.FC = () => {
     if (open) {
       if (!dlg.open) dlg.showModal()
       setLoading(true)
-      void api
-        .computeReplayDebrief(replay?.ticker || activePane.ticker, (replay?.interval as typeof activePane.interval) || activePane.interval)
-        .then(setReport)
-        .catch(() => setReport(null))
+      const targetTicker = replay?.ticker || activePane.ticker
+      const targetIv = (replay?.interval as typeof activePane.interval) || activePane.interval
+      void Promise.all([
+        api.computeReplayDebrief(targetTicker, targetIv).catch(() => null),
+        api.evaluateDojoScorecard(targetTicker, targetIv).catch(() => null),
+      ])
+        .then(([rep, sc]) => {
+          setReport(rep)
+          setDojoCard(sc)
+        })
         .finally(() => setLoading(false))
     } else if (dlg.open) {
       dlg.close()
@@ -69,7 +76,7 @@ export const SessionDebriefModal: React.FC = () => {
               Tổng Kết Phiên Luyện Tập & Kỷ Luật Thực Thi — {report?.symbol ?? activePane.ticker}
             </h2>
             <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-              Báo cáo huấn luyện nhân quả `SessionDebriefReport` (Tuân thủ SL, Chi phí Sai lầm & Hiệu suất Setup)
+              Báo cáo huấn luyện nhân quả (Tuân thủ Cắt lỗ SL, Chi phí Sai lầm & Hiệu suất Setup)
             </div>
           </div>
         </div>
@@ -90,6 +97,61 @@ export const SessionDebriefModal: React.FC = () => {
         ) : (
           <>
             {/* KPI Grid */}
+            {dojoCard && (
+              <div
+                className="p-3 rounded space-y-2 tabular-nums"
+                style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="px-2.5 py-0.5 rounded text-[14px] font-extrabold"
+                      style={{
+                        backgroundColor: dojoCard.totalScore100 >= 80 ? 'rgba(8, 153, 129, 0.2)' : 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                        color: dojoCard.totalScore100 >= 80 ? '#089981' : 'var(--tv-warn-text)',
+                      }}
+                    >
+                      Hạng {dojoCard.grade} · {dojoCard.totalScore100}/100đ
+                    </span>
+                    <span className="text-[12px] font-semibold">
+                      Giám Khảo Kỷ Luật QMV × Medio × Nukida Dojo
+                    </span>
+                  </div>
+                  <span className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    5 trụ cột × 20đ ({dojoCard.evaluatedTrades} vị thế)
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[10.5px]">
+                  <div className="p-1.5 rounded" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>SL & RR&gt;1</div>
+                    <strong>{dojoCard.slAndRrGateScore20}/20</strong>
+                  </div>
+                  <div className="p-1.5 rounded" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Cấu trúc Medio</div>
+                    <strong>{dojoCard.structureKeylevelScore20}/20</strong>
+                  </div>
+                  <div className="p-1.5 rounded" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>VPA / Hộp đen</div>
+                    <strong>{dojoCard.vpaFlowTimingScore20}/20</strong>
+                  </div>
+                  <div className="p-1.5 rounded" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Đi vốn & T+2</div>
+                    <strong>{dojoCard.lotAndT2SizingScore20}/20</strong>
+                  </div>
+                  <div className="p-1.5 rounded" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Quản trị thoát</div>
+                    <strong>{dojoCard.exitExecutionScore20}/20</strong>
+                  </div>
+                </div>
+                {dojoCard.violationsVi.length > 0 && (
+                  <div className="text-[11px] space-y-0.5 text-[#F23645]">
+                    {dojoCard.violationsVi.map((v, i) => (
+                      <div key={i}>• {v}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
               <div className="p-2.5 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                 <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Net PnL ({report.closed_trades} lệnh)</div>
@@ -122,7 +184,7 @@ export const SessionDebriefModal: React.FC = () => {
                         ? 'var(--tv-text-secondary)'
                         : report.sl_adherence_pct >= 80
                           ? 'var(--tv-up)'
-                          : '#FBC02D',
+                          : 'var(--tv-warn-text)',
                   }}
                 >
                   {report.sl_adherence_pct != null ? `${report.sl_adherence_pct.toFixed(0)}%` : '—'}
@@ -155,7 +217,7 @@ export const SessionDebriefModal: React.FC = () => {
                       : c.severity === 'Critical'
                         ? { color: '#F23645', bg: 'rgba(242, 54, 69, 0.12)', Icon: ShieldAlert }
                         : c.severity === 'Caution'
-                          ? { color: '#FBC02D', bg: 'rgba(251, 192, 45, 0.12)', Icon: AlertTriangle }
+                          ? { color: 'var(--tv-warn-text)', bg: 'color-mix(in srgb, var(--tv-warn-text) 12%, transparent)', Icon: AlertTriangle }
                           : { color: '#2962FF', bg: 'rgba(41, 98, 255, 0.12)', Icon: Info }
                   const Icon = tone.Icon
                   return (

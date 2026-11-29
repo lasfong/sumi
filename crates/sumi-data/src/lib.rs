@@ -16,6 +16,7 @@ pub mod error;
 pub mod expression;
 pub mod logging;
 pub mod paths;
+pub mod prewarm;
 pub mod provider;
 pub mod ram_cache;
 pub mod rate_limit;
@@ -36,6 +37,10 @@ pub use paths::{
     latest_expected_vn_trading_session_ms, legacy_sumi_app_data_dirs, open_url_in_system_browser,
     sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
     user_home_dir, write_private_file_0600, yumeko_config_dir, yumeko_data_dir,
+};
+pub use prewarm::{
+    DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, default_priority_prewarm_tickers,
+    prewarm_priority_universe,
 };
 pub use provider::{BarSubscription, MarketDataProvider, QuoteSubscription};
 pub use ram_cache::{RamCacheStats, SeriesRamCache};

@@ -51,6 +51,24 @@ function fmtMoney(v: number, isVnd: boolean): string {
   return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
+function snapMarkPriceToVenueTick(rawPrice: number, venue?: string): number {
+  if (!Number.isFinite(rawPrice) || rawPrice <= 0) return rawPrice
+  const v = (venue ?? 'Hose').toUpperCase()
+  let tick = 0
+  if (v === 'HOSE' || v === 'HSX') {
+    tick = rawPrice < 10_000 ? 10 : rawPrice < 50_000 ? 50 : 100
+  } else if (v === 'HNX' || v === 'UPCOM') {
+    tick = 100
+  } else if (v === 'VN30F' || v === 'VN30FUTURES') {
+    tick = 0.1
+  } else if (v === 'USEQUITIES' || v === 'US') {
+    tick = 0.01
+  }
+  if (tick <= 0) return rawPrice
+  const snapped = Math.round(rawPrice / tick) * tick
+  return tick < 1 ? Number(snapped.toFixed(tick < 0.1 ? 2 : 1)) : Math.round(snapped)
+}
+
 function fmtTs(secs: number): string {
   if (!secs) return '—'
   return new Date(secs * 1000).toLocaleString('vi-VN', {
@@ -90,6 +108,17 @@ export const PaperBrokerTab: React.FC = () => {
   const [domSnap, setDomSnap] = useState<DomLadderSnapshot | null>(null)
   const [domLoading, setDomLoading] = useState(false)
   const [journalStats, setJournalStats] = useState<JournalAnalyticsResponseDto | null>(null)
+  const [nukidaDrafts, setNukidaDrafts] = useState<
+    Record<
+      number,
+      {
+        entryTrigger: string
+        mfeMaxR: string
+        factorCount: string
+        quarantined: boolean
+      }
+    >
+  >({})
 
   const isIndexTicker = (() => {
     const sym = (activePane.ticker.split(':')[1] ?? activePane.ticker).toUpperCase()
@@ -113,7 +142,7 @@ export const PaperBrokerTab: React.FC = () => {
   // entering/stepping/jumping Bar Replay (`BUG-034` + `BUG-041`)!
   useEffect(() => {
     if (!broker || broker.markPrice <= 0) return
-    setPrice(String(broker.markPrice))
+    setPrice(String(snapMarkPriceToVenueTick(broker.markPrice, broker.venue)))
     const upper = broker.ticker.toUpperCase()
     if (upper.includes('VN30F') || upper.includes('VN301!')) {
       setQty('1')
@@ -125,14 +154,14 @@ export const PaperBrokerTab: React.FC = () => {
       setQty('10')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [broker?.ticker, broker?.boardLot])
+  }, [broker?.ticker, broker?.boardLot, broker?.venue])
 
   useEffect(() => {
     if (!broker || broker.markPrice <= 0) return
     if (broker.replayLinked) {
-      setPrice(String(broker.markPrice))
+      setPrice(String(snapMarkPriceToVenueTick(broker.markPrice, broker.venue)))
     }
-  }, [broker?.replayLinked, broker?.markPrice, broker?.markTimestampMs])
+  }, [broker?.replayLinked, broker?.markPrice, broker?.markTimestampMs, broker?.venue])
 
   useEffect(() => {
     if (subTab !== 'dom') return
@@ -283,10 +312,29 @@ export const PaperBrokerTab: React.FC = () => {
       draft.note,
       draft.checklist,
     )
+    const nd = nukidaDrafts[tradeId]
+    if (nd) {
+      const fCnt = Math.max(0, Math.min(13, Number(nd.factorCount) || 7))
+      const intMask = (1 << Math.min(7, fCnt)) - 1
+      const extMask = (1 << Math.max(0, fCnt - 7)) - 1
+      const closedItem = broker?.closedTrades.find((c) => c.trade.trade_id === tradeId)
+      await api.upsertNukidaJournalAudit({
+        ticker: activePane.ticker,
+        tradeId,
+        entryTrigger: nd.entryTrigger,
+        internalFactorsMask: intMask,
+        externalFactorsMask: extMask,
+        mfeMaxRBeforeSl: Math.min(10, Math.max(0, Number(nd.mfeMaxR) || 0)),
+        realizedR: closedItem?.trade.r_multiple ?? 0,
+        netPnl: closedItem?.trade.net_pnl ?? 0,
+        isRuleViolationQuarantined: nd.quarantined,
+        violationReason: nd.quarantined ? draft.note || 'Vào sai quy tắc' : '',
+      })
+    }
     await refreshBroker()
     const stats = await api.brokerGetJournalAnalytics(activePane.ticker, activePane.interval).catch(() => null)
     if (stats) setJournalStats(stats)
-    pushToast('success', `Đã lưu nhật ký (Setup / Sai lầm / Checklist) cho lệnh #${tradeId}`)
+    pushToast('success', `Đã lưu nhật ký & kiểm toán Nukida cho lệnh #${tradeId}`)
   }
 
   const contractMult =
@@ -1079,6 +1127,39 @@ export const PaperBrokerTab: React.FC = () => {
                   </div>
                 )}
 
+                {/* Milestone M5: Nukida Method vs "Vào sai quy tắc" Quarantine Separation Banner */}
+                {journalStats?.nukidaStats && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded text-[10.5px] tabular-nums"
+                    style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="font-semibold text-[#089981]">
+                        Phương Pháp Chuẩn ({journalStats.nukidaStats.validTradeCount} lệnh hợp lệ):
+                      </span>
+                      <span>
+                        Win%: <strong>{journalStats.nukidaStats.validWinRatePct.toFixed(1)}%</strong>
+                      </span>
+                      <span>
+                        E[R]:{' '}
+                        <strong>
+                          {journalStats.nukidaStats.validExpectancyR != null
+                            ? `${journalStats.nukidaStats.validExpectancyR >= 0 ? '+' : ''}${journalStats.nukidaStats.validExpectancyR.toFixed(2)}R`
+                            : '—'}
+                        </strong>
+                      </span>
+                      <span>
+                        Optimal Fixed R: <strong className="text-[#2962FF]">{journalStats.nukidaStats.optimalFixedR.toFixed(1)}R</strong>
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: 'rgba(242, 54, 69, 0.14)', color: '#F23645' }}>
+                        Cách ly "Vào sai quy tắc": {journalStats.nukidaStats.quarantinedTradeCount} lệnh (Rò rỉ kỷ luật: -{fmtMoney(journalStats.nukidaStats.disciplineLeakCostAbs, isVnd)})
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 <table className="tv-table tabular-nums">
                   <caption className="sr-only-live">Nhật ký giao dịch MAE, MFE, Setup, Sai lầm và Checklist</caption>
                   <thead>
@@ -1194,6 +1275,75 @@ export const PaperBrokerTab: React.FC = () => {
                                     )
                                   })}
                                 </div>
+                                {(() => {
+                                  const nd = nukidaDrafts[t.trade_id] ?? {
+                                    entryTrigger: 'Market',
+                                    mfeMaxR: (Math.max(0, item.mfePct) / 2.5).toFixed(1),
+                                    factorCount: '8',
+                                    quarantined: draft.mistake === 'FomoChase' || draft.mistake === 'CounterTrendImpulse',
+                                  }
+                                  return (
+                                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                                      <select
+                                        aria-label={`Cò vào lệnh Nukida #${t.trade_id}`}
+                                        value={nd.entryTrigger}
+                                        onChange={(e) =>
+                                          setNukidaDrafts((m) => ({
+                                            ...m,
+                                            [t.trade_id]: { ...nd, entryTrigger: e.target.value },
+                                          }))
+                                        }
+                                        className="px-1 py-0.5 rounded text-[9.5px] outline-none"
+                                        style={{
+                                          backgroundColor: 'var(--tv-bg-input)',
+                                          color: 'var(--tv-text-primary)',
+                                          border: '1px solid var(--tv-border)',
+                                        }}
+                                      >
+                                        <option value="Early">Early</option>
+                                        <option value="Market">Market BO</option>
+                                        <option value="Limit">Limit 123</option>
+                                      </select>
+                                      <input
+                                        type="number"
+                                        step="0.5"
+                                        min="0"
+                                        max="10"
+                                        title="Max R (MFE trước SL, trần 10R)"
+                                        value={nd.mfeMaxR}
+                                        onChange={(e) =>
+                                          setNukidaDrafts((m) => ({
+                                            ...m,
+                                            [t.trade_id]: { ...nd, mfeMaxR: e.target.value },
+                                          }))
+                                        }
+                                        className="w-11 px-1 py-0.5 rounded text-[9.5px] tabular-nums outline-none no-spinner"
+                                        style={{
+                                          backgroundColor: 'var(--tv-bg-input)',
+                                          color: 'var(--tv-text-primary)',
+                                          border: '1px solid var(--tv-border)',
+                                        }}
+                                      />
+                                      <label
+                                        className="flex items-center gap-0.5 text-[9.5px] font-semibold cursor-pointer select-none"
+                                        style={{ color: nd.quarantined ? '#F23645' : 'var(--tv-text-secondary)' }}
+                                        title="Gắn cờ Vào sai quy tắc để tách khỏi hiệu suất phương pháp"
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={nd.quarantined}
+                                          onChange={(e) =>
+                                            setNukidaDrafts((m) => ({
+                                              ...m,
+                                              [t.trade_id]: { ...nd, quarantined: e.target.checked },
+                                            }))
+                                          }
+                                        />
+                                        Sai quy tắc
+                                      </label>
+                                    </div>
+                                  )
+                                })()}
                               </td>
                               <td>
                                 <div className="flex items-center gap-1">

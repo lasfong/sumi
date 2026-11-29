@@ -75,6 +75,7 @@ pub fn run() {
             commands::market::get_corporate_events,
             commands::market::get_symbol_fundamentals,
             commands::market::get_compare_series,
+            commands::market::prewarm_priority_intraday,
             // Cross-Device Workspace Sync v1/v2 (Mac <-> Windows PC, .sumi.json + Folder Merge + Doraemi Cloud Sync)
             commands::sync::sync_get_status,
             commands::sync::sync_export_bundle,
@@ -157,6 +158,9 @@ pub fn run() {
             commands::backtest::export_backtest_report_html,
             commands::backtest::run_strategy_parameter_sweep,
             commands::backtest::run_strategy_presets_battle,
+            commands::backtest::run_six_part_inventory_cmd,
+            commands::backtest::run_strategy_ablation_cmd,
+            commands::backtest::run_two_way_derivatives_cmd,
             // Wave 3 Analytics: Breadth & RRG, Volume Structure, Trade Planner, Synthetic DOM, Journal & Debrief
             commands::analytics::get_market_breadth_and_rrg,
             commands::analytics::compute_volume_structure,
@@ -164,6 +168,12 @@ pub fn run() {
             commands::analytics::compute_dom_ladder_cmd,
             commands::analytics::broker_get_journal_analytics,
             commands::analytics::compute_replay_debrief_cmd,
+            commands::analytics::compute_qmv_pa_copilot_cmd,
+            commands::analytics::upsert_nukida_journal_audit_cmd,
+            commands::analytics::evaluate_dojo_scorecard_cmd,
+            commands::analytics::list_dojo_themes_cmd,
+            commands::analytics::save_dojo_static_sample_cmd,
+            commands::analytics::list_dojo_static_samples_cmd,
             // Stock Screener (123 Signals + MTF 1W/1D/1H + Fundamentals + Saved Screens)
             commands::scanner::get_signal_catalog,
             commands::scanner::run_stock_screener,
@@ -180,6 +190,19 @@ pub fn run() {
             commands::yumeko::yumeko_list_exported_verdicts,
             commands::yumeko::yumeko_verify_research_export,
             commands::yumeko::yumeko_ask_ai,
+            commands::yumeko::yumeko_get_corporate_safety,
+            commands::yumeko::yumeko_get_division_map,
+            commands::yumeko::yumeko_calibrate_blackbox_proxy,
+            // Sumi Agent v3.2 Co-Pilot, Autonomous Dojo Sparring, Twin-Track Arena & WFO Skill Lab (M6–M7)
+            commands::agent::agent_get_status_cmd,
+            commands::agent::agent_chat_turn_cmd,
+            commands::agent::agent_run_dojo_sparring_cmd,
+            commands::agent::agent_run_arena_duel_cmd,
+            commands::agent::agent_list_skills_and_proposals_cmd,
+            commands::agent::agent_view_skill_cmd,
+            commands::agent::agent_propose_wfo_skill_cmd,
+            commands::agent::agent_review_skill_proposal_cmd,
+            commands::agent::agent_rollback_learned_skill_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");

@@ -3925,3 +3925,178 @@ fn wave5_pyramiding_scale_out_trailing_ma_kijun_and_bar_magnifier() {
         "Post-close MA/Kijun trailing stop must trigger TrailingStop exit when uptrend breaks"
     );
 }
+
+#[test]
+fn test_qmv_tranche_t2_cut_half() {
+    // Mandatory Invariant #4 (`TEST-QMV-TRANCHE-T2-CUT-HALF`):
+    // 1. Multi-tranche `T+2` lot ledger: Tranche 1 fills at Bar 3 (`unlock = 5`), Tranche 2 fills at Bar 4 (`unlock = 6`).
+    //    Bar 4 closes with a sharp red support breakdown (`Close = 95.0 < avg_entry * 0.975`).
+    //    At `Open[5]`, `Cut 1/2` rescue (`BacktestExitReason::PartialSupportRescue`) sells ONLY settled Tranche 1 (`100` shares)
+    //    and strictly preserves `T+1`-locked Tranche 2 (`100` shares, `unlock_bar_abs == 6`)!
+    let base_ts = 1_700_000_000_i64; // Post 2022-08-29 VSD T+2 regime
+    let candles = vec![
+        mk_candle(base_ts, 99.0, 100.0, 98.0, 99.5, 50_000.0),
+        mk_candle(base_ts + 86_400, 99.5, 100.0, 98.5, 99.5, 50_000.0),
+        // Bar 2: Breakout > 100.0 -> queues Tranche 1 for Open[3]
+        mk_candle(base_ts + 2 * 86_400, 100.0, 103.0, 99.5, 102.0, 80_000.0),
+        // Bar 3: Tranche 1 fills at Open=100.0 (100 shares, unlock=5); Close=104.0 > 103.0 -> queues Tranche 2 for Open[4]
+        mk_candle(base_ts + 3 * 86_400, 100.0, 105.0, 99.8, 104.0, 90_000.0),
+        // Bar 4: Tranche 2 fills at Open=100.0 (100 shares, unlock=6); red breakdown to Close=95.0 -> queues Cut 1/2 for Open[5]
+        mk_candle(base_ts + 4 * 86_400, 100.0, 101.0, 94.5, 95.0, 120_000.0),
+        // Bar 5: Open=95.0 -> Tranche 1 is unlocked (5 >= 5), Tranche 2 is T+1 locked (5 < 6)!
+        mk_candle(base_ts + 5 * 86_400, 95.0, 96.5, 94.8, 96.0, 60_000.0),
+    ];
+
+    let cfg = BacktestConfig {
+        preset: StrategyPresetKind::DonchianAtrBreakout,
+        params: StrategyParams {
+            donchian_entry_period: 2,
+            donchian_exit_period: 20,
+            ..StrategyParams::default()
+        },
+        sizing: PositionSizingMode::FixedNotional(20_000.0), // 2 tranches -> 10_000 / 100 = 100 shares each
+        risk: StopTakeConfig {
+            stop_loss_pct: None,
+            take_profit_pct: None,
+            min_holding_bars: 2,
+            max_pyramiding: 2,
+            cut_half_rescue_on_support_break: true,
+            ..StopTakeConfig::default()
+        },
+        initial_cash: 100_000.0,
+        commission_bps: 15.0,
+        tax_sell_bps: 10.0,
+        slippage_bps: 0.0,
+        lot_step: 100.0,
+        enforce_vn_microstructure: true,
+        min_entry_avg_vol_20: 0.0,
+        in_sample_split_pct: None,
+        ..BacktestConfig::default()
+    };
+
+    let res = run_backtest("HOSE:FPT", Timeframe::D1, &candles, &cfg, None);
+    assert_eq!(
+        res.trades.len(),
+        1,
+        "Cut 1/2 at Bar 5 must emit exactly 1 partial rescue trade on unlocked Tranche 1"
+    );
+    assert_eq!(
+        res.trades[0].exit_reason,
+        BacktestExitReason::PartialSupportRescue
+    );
+    assert!((res.trades[0].quantity - 100.0).abs() < 1e-6);
+    assert_eq!(res.trades[0].exit_bar_index, 5);
+
+    let rem = res
+        .open_position
+        .as_ref()
+        .expect("T+1 locked Tranche 2 must remain open and untouched");
+    assert!((rem.quantity - 100.0).abs() < 1e-6);
+    assert_eq!(rem.tranches.len(), 1);
+    assert_eq!(rem.tranches[0].entry_bar_abs, 4);
+    assert_eq!(rem.tranches[0].unlock_bar_abs, 6);
+
+    // 2. Verify Six-Part Inventory Simulator (`4/6` Core + `2/6` Rotating) & Two-Way Derivatives Engine (`S11`):
+    let feed = load_bundled_watchlist_universe();
+    let fpt = feed.iter().find(|f| f.symbol == "FPT").expect("FPT");
+    let six_rep =
+        super::run_six_part_inventory_sim(&fpt.candles, super::SixPartInventoryConfig::default());
+    assert!((six_rep.core_shares - 4_000.0).abs() < 1e-6);
+    assert!((six_rep.rotating_shares - 2_000.0).abs() < 1e-6);
+    assert_eq!(six_rep.equity_curve.len(), fpt.candles.len());
+
+    let btc = feed
+        .iter()
+        .find(|f| f.symbol == "BTCUSDT")
+        .expect("BTCUSDT");
+    let htf = crate::data::aggregate_ohlcv(&btc.candles, Timeframe::M15, Timeframe::H1).unwrap();
+    let deriv_rep = super::run_two_way_derivatives_s11(
+        &btc.candles,
+        Timeframe::M15,
+        &htf,
+        Timeframe::H1,
+        super::TwoWayDerivativesConfig {
+            contract_multiplier: 1.0,
+            tick_size: 0.1,
+            fee_per_contract: 1.0,
+            ..super::TwoWayDerivativesConfig::default()
+        },
+    );
+    assert_eq!(deriv_rep.equity_curve.len(), btc.candles.len());
+}
+
+#[test]
+fn test_qmv_rr_and_timestop() {
+    // Mandatory Invariant #5 (`TEST-QMV-RR-AND-TIMESTOP`):
+    // Part A: Pre-trade `RR <= 1.0` (`SL = 8%`, `TP = 6%` -> `RR = 0.75 <= 1.0`) MUST reject entry with `InsufficientRewardRisk`.
+    let base_ts = 1_700_000_000_i64;
+    let candles = vec![
+        mk_candle(base_ts, 99.0, 100.0, 98.5, 99.5, 50_000.0),
+        mk_candle(base_ts + 86_400, 99.5, 100.0, 99.0, 99.5, 50_000.0),
+        // Bar 2: Bullish breakout > 100 -> signals Long Entry for Open[3]
+        mk_candle(base_ts + 2 * 86_400, 100.0, 102.5, 99.5, 102.0, 80_000.0),
+        // Bars 3..8: Stagnant sideways drift around entry_price = 100.0!
+        mk_candle(base_ts + 3 * 86_400, 100.0, 100.4, 99.6, 100.0, 40_000.0),
+        mk_candle(base_ts + 4 * 86_400, 100.0, 100.3, 99.5, 99.9, 35_000.0),
+        mk_candle(base_ts + 5 * 86_400, 99.9, 100.2, 99.4, 99.8, 30_000.0),
+        mk_candle(base_ts + 6 * 86_400, 99.8, 100.1, 99.3, 99.7, 30_000.0),
+        mk_candle(base_ts + 7 * 86_400, 99.7, 100.0, 99.2, 99.6, 30_000.0),
+    ];
+
+    let bad_rr_cfg = BacktestConfig {
+        preset: StrategyPresetKind::DonchianAtrBreakout,
+        params: StrategyParams {
+            donchian_entry_period: 2,
+            donchian_exit_period: 20,
+            ..StrategyParams::default()
+        },
+        risk: StopTakeConfig {
+            stop_loss_pct: Some(8.0),
+            take_profit_pct: Some(6.0), // RR = 0.75 <= 1.0!
+            min_pretrade_rr: Some(1.0),
+            min_holding_bars: 2,
+            ..StopTakeConfig::default()
+        },
+        initial_cash: 100_000.0,
+        slippage_bps: 0.0,
+        lot_step: 100.0,
+        enforce_vn_microstructure: false,
+        in_sample_split_pct: None,
+        ..BacktestConfig::default()
+    };
+    let rejected = run_backtest("TEST_RR", Timeframe::D1, &candles, &bad_rr_cfg, None);
+    assert!(
+        rejected.trades.is_empty(),
+        "Entry with RR <= 1.0 must be blocked before opening"
+    );
+    assert!(
+        rejected
+            .unexecuted_signals
+            .iter()
+            .any(|u| u.reason == UnfilledReason::InsufficientRewardRisk),
+        "Blocked trade must record UnfilledReason::InsufficientRewardRisk"
+    );
+
+    // Part B: With `TP = 16%` (`RR = 2.0 > 1.0`) and `setup_time_stop_bars = Some(3)`,
+    // trade enters at Bar 3 (`100.0`), stagnates through T+3 (`Close[5] = 99.8`), and exits at `Open[6]` with `SetupExpiredTimeStop`!
+    let mut ts_cfg = bad_rr_cfg;
+    ts_cfg.risk.take_profit_pct = Some(16.0);
+    ts_cfg.risk.setup_time_stop_bars = Some(3);
+
+    let timed_out = run_backtest("TEST_TS", Timeframe::D1, &candles, &ts_cfg, None);
+    assert_eq!(timed_out.trades.len(), 1);
+    assert_eq!(timed_out.trades[0].entry_bar_index, 3);
+    assert_eq!(timed_out.trades[0].exit_bar_index, 6);
+    assert_eq!(
+        timed_out.trades[0].exit_reason,
+        BacktestExitReason::SetupExpiredTimeStop,
+        "Stagnant T+3 setup must exit with SetupExpiredTimeStop"
+    );
+
+    // Also verify MFE Optimal R table & Ablation Study run deterministically:
+    let mfe_rep = super::compute_mfe_optimal_r_table(&timed_out.trades, 8.0);
+    assert_eq!(mfe_rep.sample_size, 1);
+    assert_eq!(mfe_rep.rows.len(), 9);
+    let abl = super::run_qmv_pa_ablation_study("TEST_TS", Timeframe::D1, &candles, &ts_cfg);
+    assert_eq!(abl.variants.len(), 5);
+}

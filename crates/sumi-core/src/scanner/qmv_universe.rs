@@ -335,13 +335,13 @@ pub const YUMEKO_CORE10_SYMBOLS: [&str; 10] = [
     "BID", "FPT", "MBB", "SAB", "SSI", "TCX", "VCB", "VCI", "VNM", "VTP",
 ];
 
-/// Sumi-covered `DT1` institutional/leader stocks (64 symbols).
-pub const QMV_DT1_SUMI_SYMBOLS: [&str; 64] = [
-    "BID", "BSR", "BVH", "CII", "CTG", "DBC", "DCM", "DGC", "DGW", "ELC", "FCN", "FPT", "FTS",
-    "GAS", "GEX", "GMD", "GVR", "HAH", "HCM", "HDB", "HDG", "HHV", "HPG", "HVN", "IDC", "KBC",
-    "KDH", "KSB", "MBB", "MBS", "MSN", "MWG", "NLG", "NT2", "PC1", "PDR", "PET", "PLX", "PNJ",
-    "PVD", "PVS", "PVT", "SAB", "SBT", "SHS", "SSI", "STH", "TCB", "TCH", "TPB", "VCB", "VCI",
-    "VGC", "VGI", "VHM", "VIC", "VJC", "VND", "VNM", "VOS", "VPB", "VRE", "VSC", "YEG",
+/// Sumi-covered `DT1` institutional/leader stocks (53 symbols).
+pub const QMV_DT1_SUMI_SYMBOLS: [&str; 53] = [
+    "ACB", "BID", "BSR", "BVH", "BWE", "CTG", "DCM", "DGC", "DGW", "DHG", "DPM", "FPT", "GAS",
+    "GEX", "GMD", "GVR", "HAH", "HCM", "HDB", "HPG", "HVN", "IDC", "KBC", "LPB", "MBB", "MSN",
+    "MWG", "NT2", "PLX", "PNJ", "POW", "PVD", "PVS", "PVT", "REE", "SAB", "SHB", "SSB", "SSI",
+    "STB", "TCB", "TPB", "VCB", "VCI", "VHM", "VIB", "VIC", "VJC", "VND", "VNM", "VPB", "VRE",
+    "VTP",
 ];
 
 /// Sorted QMV symbol taxonomy table (1036 symbols; binary-searchable in `O(log N)`).
@@ -358,7 +358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AAH",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -368,7 +368,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AAM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -418,7 +418,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ABC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -460,7 +460,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "ACB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -498,7 +498,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ADG",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -538,7 +538,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AGE",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -548,7 +548,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AGF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -568,7 +568,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AGM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -598,7 +598,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AIG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -648,7 +648,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "APC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -658,7 +658,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "APF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -698,7 +698,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "APP",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -738,7 +738,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ASP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -748,7 +748,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ATA",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -768,7 +768,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "AVG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -808,7 +808,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BCA",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -848,7 +848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BCM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -878,7 +878,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BFC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -908,7 +908,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BHN",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -958,7 +958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BKC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -968,7 +968,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BKG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -978,7 +978,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BLF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -998,7 +998,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BMC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1008,7 +1008,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BMD",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1028,7 +1028,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BMJ",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1048,7 +1048,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BMP",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1088,7 +1088,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BQB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1098,7 +1098,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BRR",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1118,7 +1118,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BSL",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1128,7 +1128,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BSQ",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1148,7 +1148,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BTB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1168,7 +1168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BTP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1188,7 +1188,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BVG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1228,9 +1228,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "BWE",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
-        money_tier: QmvMoneyTier::Dt3,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -1268,7 +1268,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CAD",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1288,7 +1288,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CAP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1298,7 +1298,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CAR",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1308,7 +1308,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CAT",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1318,7 +1318,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CBI",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1368,7 +1368,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CCS",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1418,7 +1418,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CHP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1470,7 +1470,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "CII",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -1508,7 +1508,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CKD",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1548,7 +1548,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CMG",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -1558,7 +1558,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CMM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1578,7 +1578,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CMX",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1598,7 +1598,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CNG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1628,7 +1628,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CPA",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1638,7 +1638,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CPC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1738,7 +1738,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "CTF",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -1838,7 +1838,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DAD",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -1868,9 +1868,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DBC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -1938,7 +1938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DCM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -2080,7 +2080,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "DHG",
         sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
-        money_tier: QmvMoneyTier::Dt3,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -2088,7 +2088,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DHM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2178,7 +2178,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DMN",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2188,7 +2188,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DNN",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2208,7 +2208,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DNW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2250,7 +2250,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "DPM",
         sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -2298,7 +2298,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DRL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2308,7 +2308,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DS3",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2348,7 +2348,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DSN",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2358,7 +2358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DSP",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2418,7 +2418,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DTK",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2428,7 +2428,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DTL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2508,7 +2508,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "DWC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2548,7 +2548,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "EAD",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2578,7 +2578,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "EIC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2588,7 +2588,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "EID",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2598,9 +2598,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ELC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -2690,7 +2690,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "FCN",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -2698,7 +2698,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "FCS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2748,7 +2748,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "FOC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2758,7 +2758,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "FOX",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -2768,7 +2768,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "FPT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -2810,7 +2810,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "FTS",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Brokerage,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -2838,7 +2838,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GAS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -2848,7 +2848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GCF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2888,7 +2888,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GDW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -2938,7 +2938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GHC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3048,7 +3048,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GVR",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
@@ -3058,7 +3058,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "GVT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3088,7 +3088,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HAD",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3098,7 +3098,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HAG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -3128,7 +3128,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HAP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3148,7 +3148,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HAX",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -3168,7 +3168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HBE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3178,7 +3178,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HBH",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3198,7 +3198,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HCD",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3270,7 +3270,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "HDG",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::RealEstate,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -3278,7 +3278,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HEV",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3288,7 +3288,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HGM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3330,7 +3330,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "HHV",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -3348,7 +3348,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HII",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3378,7 +3378,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HJS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3398,7 +3398,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HKT",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3408,7 +3408,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HLB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3428,7 +3428,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HMG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3458,7 +3458,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HNA",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3478,7 +3478,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HNM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3528,7 +3528,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HPH",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3568,7 +3568,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HRC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3628,7 +3628,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HTL",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3728,7 +3728,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HVN",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
@@ -3738,7 +3738,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "HVT",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3788,7 +3788,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "IDC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -3818,7 +3818,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "IDV",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3828,7 +3828,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "IFS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3868,7 +3868,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "INN",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3888,7 +3888,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "IRC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3898,7 +3898,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ISH",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3918,7 +3918,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ITD",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3958,7 +3958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "JOS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -3988,7 +3988,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KBC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
@@ -3998,7 +3998,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KCB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4020,7 +4020,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "KDH",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::RealEstate,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: true,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -4048,7 +4048,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KHP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4058,7 +4058,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KHS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4098,9 +4098,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KSB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -4118,7 +4118,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KSE",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4138,7 +4138,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KST",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4158,7 +4158,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KTS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4168,7 +4168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "KVC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4228,7 +4228,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LAS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -4238,7 +4238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LAW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4258,7 +4258,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LBE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4308,7 +4308,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LCM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4328,7 +4328,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LCW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4358,7 +4358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LDW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4418,7 +4418,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LHG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -4458,7 +4458,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LKW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4488,7 +4488,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LMC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4518,7 +4518,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LNC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4540,7 +4540,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "LPB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -4598,7 +4598,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LTC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4608,7 +4608,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LTG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4628,7 +4628,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "LYF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4658,7 +4658,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MAS",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4688,7 +4688,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MBN",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4700,7 +4700,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "MBS",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Brokerage,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -4718,7 +4718,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MC3",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4738,7 +4738,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MCD",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4748,7 +4748,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MCF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4768,7 +4768,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MCH",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -4828,7 +4828,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MDA",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4838,7 +4838,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MDC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4848,7 +4848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MDF",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4908,7 +4908,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MEL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4928,7 +4928,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MFS",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4938,7 +4938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MGC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4968,7 +4968,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MH3",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -4998,7 +4998,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MHP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5008,7 +5008,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MHY",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5038,7 +5038,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MIM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5068,7 +5068,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MLC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5078,7 +5078,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MLS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5088,7 +5088,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MML",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -5108,7 +5108,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MND",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5118,7 +5118,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MPC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5138,7 +5138,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MPY",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5148,7 +5148,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MQB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5158,7 +5158,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MQN",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5228,7 +5228,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5238,7 +5238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5248,7 +5248,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5258,7 +5258,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTH",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5268,7 +5268,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5278,7 +5278,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5308,7 +5308,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTV",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5318,7 +5318,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MTX",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5328,7 +5328,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MVB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5368,7 +5368,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MXC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5378,7 +5378,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "MZG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -5408,7 +5408,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NAF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -5438,7 +5438,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NAS",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5448,7 +5448,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NAU",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5468,7 +5468,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NAW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5488,7 +5488,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NBC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5498,7 +5498,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NBE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5508,7 +5508,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NBP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5528,7 +5528,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NBT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5538,7 +5538,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NBW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5548,7 +5548,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NCG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5558,7 +5558,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NCP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5568,7 +5568,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NCS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5588,7 +5588,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ND2",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5608,7 +5608,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NDF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5648,7 +5648,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NDW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5698,7 +5698,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NFC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5708,7 +5708,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NGC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5778,7 +5778,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NHV",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5810,7 +5810,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "NLG",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::RealEstate,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -5818,7 +5818,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NLS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5828,7 +5828,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NNB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5838,7 +5838,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NNQ",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5848,7 +5848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NNT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5878,7 +5878,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NQB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5888,7 +5888,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NQN",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5898,7 +5898,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NQT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5918,7 +5918,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NS2",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5928,7 +5928,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NSC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5938,7 +5938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NSG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5958,7 +5958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NSL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5968,7 +5968,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NSS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -5988,7 +5988,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NT2",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
@@ -6008,7 +6008,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NTC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6028,7 +6028,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NTH",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6068,7 +6068,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NTW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6078,7 +6078,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "NUE",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6148,7 +6148,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "OCH",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6158,7 +6158,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ODE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6188,7 +6188,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ONE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6198,7 +6198,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ONW",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6238,7 +6238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PAI",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6268,7 +6268,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PAS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6278,7 +6278,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PAT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6310,7 +6310,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "PC1",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -6338,7 +6338,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PCE",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6348,7 +6348,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PCF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6358,7 +6358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PCG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6418,7 +6418,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PDC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6440,7 +6440,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "PDR",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::RealEstate,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -6468,7 +6468,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PEC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6478,7 +6478,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PEG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6510,7 +6510,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "PET",
         sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::Retail,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -6538,7 +6538,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PGC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6548,7 +6548,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PGD",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6568,7 +6568,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PGN",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6578,7 +6578,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PGS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6638,7 +6638,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PHR",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: true,
@@ -6658,7 +6658,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PIA",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6668,7 +6668,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PIC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6688,7 +6688,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PIS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6728,7 +6728,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PJS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6768,7 +6768,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PLC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -6818,7 +6818,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PMB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6848,7 +6848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PMG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6858,7 +6858,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PMJ",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6888,7 +6888,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PMT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6898,7 +6898,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PNC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6908,7 +6908,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PND",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6958,7 +6958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "POM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6978,7 +6978,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "POT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6988,7 +6988,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "POV",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -6998,9 +6998,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "POW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -7008,7 +7008,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PPC",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -7078,7 +7078,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PPY",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7118,7 +7118,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PRO",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7128,7 +7128,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PRT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7168,7 +7168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PSE",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7208,7 +7208,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PSL",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7238,7 +7238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PSW",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7348,7 +7348,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PTP",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7458,7 +7458,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PVG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7658,7 +7658,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "PYU",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7678,7 +7678,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QBS",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7718,7 +7718,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QHW",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7788,7 +7788,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QNU",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7798,7 +7798,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QNW",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7808,7 +7808,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QPH",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7828,7 +7828,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QST",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7848,7 +7848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "QTP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -7880,7 +7880,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "REE",
         sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -7898,7 +7898,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "RTB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7918,7 +7918,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "S4A",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7938,7 +7938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SAB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -7948,7 +7948,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SAF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7958,7 +7958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SAM",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7978,7 +7978,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SB1",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -7998,7 +7998,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SBG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -8008,7 +8008,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SBL",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8018,7 +8018,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SBR",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8038,9 +8038,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SBT",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8168,7 +8168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SEA",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8178,7 +8178,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SED",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8248,7 +8248,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SGT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8258,7 +8258,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SHA",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8270,7 +8270,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "SHB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8318,7 +8318,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SHP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8330,7 +8330,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "SHS",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Brokerage,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8358,7 +8358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SIV",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8428,7 +8428,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SKH",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8438,7 +8438,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SKN",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8458,7 +8458,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SMN",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8468,7 +8468,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SMT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8478,7 +8478,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SNZ",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8540,7 +8540,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "SSB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8558,7 +8558,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "ST8",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8570,7 +8570,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "STB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -8578,7 +8578,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "STC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8588,9 +8588,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "STH",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8658,7 +8658,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "SZE",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8740,7 +8740,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "TCH",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::RealEstate,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -8858,7 +8858,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TDM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8868,7 +8868,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TDP",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8878,7 +8878,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TDS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8938,7 +8938,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "THN",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8948,7 +8948,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "THT",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8958,7 +8958,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "THU",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8968,7 +8968,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TID",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -8978,7 +8978,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TIE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9068,7 +9068,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TMB",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9088,7 +9088,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TMT",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9098,7 +9098,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TNC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9138,7 +9138,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TNS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9208,7 +9208,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TRC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -9238,7 +9238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TSC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9248,7 +9248,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TSD",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9268,7 +9268,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TTA",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -9328,7 +9328,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TTN",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -9348,7 +9348,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "TTS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9488,7 +9488,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "UDL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9508,7 +9508,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "UNI",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9518,7 +9518,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "V68",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9538,7 +9538,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VAF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9638,7 +9638,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VCP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9758,7 +9758,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VFG",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9788,9 +9788,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VGC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: false,
@@ -9808,9 +9808,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VGI",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -9818,7 +9818,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VGL",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9848,7 +9848,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VGS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -9898,7 +9898,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VHF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9928,7 +9928,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VHI",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9960,7 +9960,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "VIB",
         sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::Banking,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -9978,7 +9978,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VID",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -9988,7 +9988,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VIE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10018,7 +10018,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VIM",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10048,7 +10048,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VIR",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10058,7 +10058,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VIS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10098,7 +10098,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VJC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -10108,7 +10108,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VKC",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10118,7 +10118,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VKD",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10128,7 +10128,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VKP",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10138,7 +10138,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VLA",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10158,7 +10158,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VLC",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10168,7 +10168,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VLF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10188,7 +10188,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VLP",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10198,7 +10198,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VLS",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10208,7 +10208,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VMA",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10238,7 +10238,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VMG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10248,7 +10248,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VMK",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group3Defensive,
         sector: QmvSector::UtilitiesDefensive,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10328,7 +10328,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VNG",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10358,7 +10358,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VNM",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt1,
         in_qmv30: true,
@@ -10380,7 +10380,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "VOS",
         sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -10398,7 +10398,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VPG",
-        sector_group: QmvSectorGroup::Group2OperatingCycle,
+        sector_group: QmvSectorGroup::Group1FinancialLeverage,
         sector: QmvSector::ConstructionSteel,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10428,7 +10428,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VPL",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -10438,7 +10438,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VPR",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10470,7 +10470,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "VSC",
         sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,
@@ -10478,7 +10478,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VSF",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10498,7 +10498,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VSN",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10528,7 +10528,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VTE",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::TechnologyTelecom,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10538,7 +10538,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VTG",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10590,7 +10590,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
         symbol: "VTP",
         sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::IndustrialLogistics,
-        money_tier: QmvMoneyTier::Dt2,
+        money_tier: QmvMoneyTier::Dt1,
         in_qmv30: false,
         in_qmv60: true,
         in_yumeko_core10: true,
@@ -10608,7 +10608,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "VTZ",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OilGasChemicals,
         money_tier: QmvMoneyTier::Dt2,
         in_qmv30: false,
@@ -10638,7 +10638,7 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "WSB",
-        sector_group: QmvSectorGroup::Group1FinancialLeverage,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::ConsumerFnb,
         money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
@@ -10698,9 +10698,9 @@ pub static QMV_SYMBOL_PROFILES: [QmvSymbolProfile; 1036] = [
     },
     QmvSymbolProfile {
         symbol: "YEG",
-        sector_group: QmvSectorGroup::Group3Defensive,
+        sector_group: QmvSectorGroup::Group2OperatingCycle,
         sector: QmvSector::OtherCyclical,
-        money_tier: QmvMoneyTier::Dt1,
+        money_tier: QmvMoneyTier::Dt3,
         in_qmv30: false,
         in_qmv60: false,
         in_yumeko_core10: false,

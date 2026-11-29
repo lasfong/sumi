@@ -582,3 +582,465 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         z50_horizons,
     }
 }
+
+// ─── QMV Blackbox Proxy v2 (`QMV_BLACKBOX_PROXY` — Milestone M2) ─────────────
+
+/// Four-phase QMV Money-Flow status (`TMC` vs `TMA20` vs `TMA50`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvBbStatus {
+    /// `TMC >= TMA20` while `TMA20 <= TMA50`: Dòng tiền duy trì gom hàng ở đáy/tái tích lũy.
+    TienDuyTri,
+    /// `TMC > TMA20 > TMA50`: Dòng tiền khỏe xác nhận đẩy giá.
+    TienKhoe,
+    /// `TMC <= TMA20` while `TMA20 >= TMA50`: Dòng tiền bão hòa / suy yếu trên vùng đỉnh.
+    TienBaoHoa,
+    /// `TMC < TMA20 < TMA50`: Dòng tiền yếu / thoát hàng.
+    #[default]
+    TienYeu,
+}
+
+impl QmvBbStatus {
+    #[inline]
+    #[must_use]
+    pub const fn label_vi(self) -> &'static str {
+        match self {
+            Self::TienDuyTri => "Tiền Duy Trì",
+            Self::TienKhoe => "Tiền Khỏe",
+            Self::TienBaoHoa => "Tiền Bão Hòa",
+            Self::TienYeu => "Tiền Yếu",
+        }
+    }
+}
+
+/// Momentum modifier attached to QMV `0..=5★` stock rating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvStarMomentum {
+    TotHon,
+    #[default]
+    OnDinh,
+    KemHon,
+}
+
+impl QmvStarMomentum {
+    #[inline]
+    #[must_use]
+    pub const fn label_vi(self) -> &'static str {
+        match self {
+            Self::TotHon => "Tốt hơn",
+            Self::OnDinh => "Ổn định",
+            Self::KemHon => "Kém hơn",
+        }
+    }
+}
+
+/// QMV Bullish Action Signals (`Tín hiệu Mua 1..4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvBullSignal {
+    Signal1EarlyBottomTurn,
+    Signal2TPlusConfirm,
+    Signal3SwingMarkup,
+    Signal4FullConfluence,
+}
+
+/// QMV Bearish Action Signals (`Tín hiệu Bán 1..3` — QMV strictly has NO Bearish Signal 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvBearSignal {
+    Bear1SaturationWarning,
+    Bear2SupportBreak,
+    Bear3FullDistributionExit,
+}
+
+/// Single-bar evaluation of `QMV_BLACKBOX_PROXY` v2 (`TMC/TMA20/TMA50`, `DSPI`, `MPICP`, `Z50_Safe`, `0–5★`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QmvBlackboxBarV2 {
+    pub bar_index: usize,
+    pub timestamp: i64,
+    pub tmc: f64,
+    pub tma20: f64,
+    pub tma50: f64,
+    pub bb_status: QmvBbStatus,
+    /// Asymmetric spread `SP = TM_norm - TS_norm` in `[-100.0, +100.0]`.
+    pub sp_spread: f64,
+    /// Demand-Supply Pressure Index `DSPI` in `[-1.0, +1.0]`.
+    pub dspi: f64,
+    /// Medium-term Institutional Participation `MPICP` in `[0.0, 100.0]`.
+    pub mpicp: f64,
+    /// Damped 50-bar normalized `T+` cycle (`[0.0, 100.0]`) immune to Dead-Amplitude & High-Anchor traps.
+    pub z50_safe_t05: f64,
+    /// Damped 50-bar normalized `Swing` cycle (`[0.0, 100.0]`).
+    pub z50_safe_t20: f64,
+    /// `true` iff `Z50_Safe` genuinely turns upward out of `[15..38]` with active volume/amplitude (`Uốn lên T+`).
+    pub uon_len_t_plus: bool,
+    pub stars: u8,
+    pub star_momentum: QmvStarMomentum,
+    pub bull_signal: Option<QmvBullSignal>,
+    pub bear_signal: Option<QmvBearSignal>,
+}
+
+/// Complete causal `QMV_BLACKBOX_PROXY` v2 series output (`O(N)`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QmvBlackboxSeriesV2 {
+    pub demand_asymmetry: f64,
+    pub bars: Vec<QmvBlackboxBarV2>,
+}
+
+/// Computes damped 50-bar min-max normalization (`Z50_Safe`) solving both:
+/// 1. **Dead-Amplitude Trap (`TEST-QMV-Z50-DEAD-SPAN`):** When 50-bar raw range `hi - lo` or price
+///    amplitude is dead (`raw_span < min_effective_span` or `price_rel_range < 0.03`), blends toward
+///    equilibrium `50.0` using `effective_span = raw_span.max(min_effective_span)` so tiny `[0.001..0.003]`
+///    ticks NEVER blow up to `Z50 = 100.0`!
+/// 2. **High-Anchor Trap:** Caps outlier single-bar spikes using mean + `2.2 * std` upper/lower anchors
+///    so one historical climax bar 45 sessions ago cannot pin genuine recoveries near `0`.
+#[must_use]
+pub fn compute_damped_z50_series(
+    raw_values: &[Option<f64>],
+    candles: &[Candle],
+    min_effective_span: f64,
+) -> Vec<f64> {
+    let n = raw_values.len().min(candles.len());
+    let mut out = Vec::with_capacity(n);
+    const WIN: usize = 50;
+    let span_floor = min_effective_span.max(12.0);
+
+    for t in 0..n {
+        let Some(curr) = raw_values[t].filter(|v| v.is_finite()) else {
+            out.push(50.0);
+            continue;
+        };
+        let w_start = (t + 1).saturating_sub(WIN);
+        let mut sum = 0.0_f64;
+        let mut sq_sum = 0.0_f64;
+        let mut cnt = 0_usize;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut p_lo = f64::INFINITY;
+        let mut p_hi = f64::NEG_INFINITY;
+
+        for k in w_start..=t {
+            if let Some(v) = raw_values[k].filter(|x| x.is_finite()) {
+                sum += v;
+                sq_sum += v * v;
+                cnt += 1;
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let c = &candles[k];
+            if c.low.is_finite() && c.high.is_finite() {
+                p_lo = p_lo.min(c.low);
+                p_hi = p_hi.max(c.high);
+            }
+        }
+
+        if cnt < 5 || !min_v.is_finite() || !max_v.is_finite() {
+            out.push(50.0);
+            continue;
+        }
+
+        let mean = sum / (cnt as f64);
+        let var = (sq_sum / (cnt as f64) - mean * mean).max(0.0);
+        let std_dev = var.sqrt();
+
+        // High-Anchor / Low-Anchor Winsorized bounds prevent a single 1-day anomaly from distorting 50 bars
+        let anchored_hi = if std_dev > 1.0e-6 {
+            max_v.min(mean + 2.25 * std_dev).max(mean + 0.5 * std_dev)
+        } else {
+            max_v
+        };
+        let anchored_lo = if std_dev > 1.0e-6 {
+            min_v.max(mean - 2.25 * std_dev).min(mean - 0.5 * std_dev)
+        } else {
+            min_v
+        };
+
+        let raw_span = (anchored_hi - anchored_lo).max(0.0);
+        let eff_span = raw_span.max(span_floor);
+        let mid = 0.5 * (anchored_hi + anchored_lo);
+        let z_damped = (50.0 + 100.0 * (curr - mid) / eff_span).clamp(0.0, 100.0);
+
+        // Additional price-deadness attenuation when 50-bar price range is `< 3.0%` of midpoint price
+        let p_mid = (0.5 * (p_hi + p_lo)).max(1.0e-9);
+        let price_rel_span = if p_hi >= p_lo && p_lo.is_finite() {
+            (p_hi - p_lo) / p_mid
+        } else {
+            0.0
+        };
+        let activity_weight =
+            (price_rel_span / 0.035).clamp(0.0, 1.0) * (raw_span / span_floor).clamp(0.0, 1.0);
+        let z_safe = 50.0 + activity_weight * (z_damped - 50.0);
+        out.push(z_safe.clamp(0.0, 100.0));
+    }
+
+    out
+}
+
+/// Evaluates `QMV_BLACKBOX_PROXY` v2 causally in $O(N)$ linear time.
+#[must_use]
+pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> QmvBlackboxSeriesV2 {
+    let n = candles.len();
+    let alpha_cfg = if demand_asymmetry.is_finite() {
+        demand_asymmetry.clamp(0.85, 1.60)
+    } else {
+        1.15
+    };
+    if n == 0 {
+        return QmvBlackboxSeriesV2 {
+            demand_asymmetry: alpha_cfg,
+            bars: Vec::new(),
+        };
+    }
+
+    let base_v1 = compute_proxy_bb_series(candles);
+    let z50_safe_t05 = compute_damped_z50_series(&base_v1.t05_values, candles, 14.0);
+    let z50_safe_t20 = compute_damped_z50_series(&base_v1.t20_values, candles, 12.0);
+
+    let mut tmc = vec![0.0_f64; n];
+    let mut tma20 = vec![0.0_f64; n];
+    let mut tma50 = vec![0.0_f64; n];
+    let mut dm_norm_arr = vec![50.0_f64; n];
+    let mut ds_norm_arr = vec![50.0_f64; n];
+    let mut vol_sum20 = 0.0_f64;
+    let mut val_sum20 = 0.0_f64;
+    let mut dm_sum10 = 0.0_f64;
+    let mut ds_sum10 = 0.0_f64;
+    let mut tmc_sum20 = 0.0_f64;
+    let mut tmc_sum50 = 0.0_f64;
+    let mut val_hist = vec![0.0_f64; n];
+    let mut dm_hist = vec![0.0_f64; n];
+    let mut ds_hist = vec![0.0_f64; n];
+
+    for t in 0..n {
+        let c = &candles[t];
+        let vol = if c.volume.is_finite() && c.volume >= 0.0 {
+            c.volume
+        } else {
+            0.0
+        };
+        let typ = ((c.high + c.low + 2.0 * c.close) * 0.25).max(0.0);
+        let val = if typ.is_finite() { typ * vol } else { 0.0 };
+        val_hist[t] = val;
+
+        vol_sum20 += vol;
+        val_sum20 += val;
+        if t >= 20 {
+            let old_v = candles[t - 20].volume.max(0.0);
+            if old_v.is_finite() {
+                vol_sum20 = (vol_sum20 - old_v).max(0.0);
+            }
+            val_sum20 = (val_sum20 - val_hist[t - 20]).max(0.0);
+        }
+        let win20 = (t + 1).min(20) as f64;
+        let vol_ma20 = (vol_sum20 / win20).max(1.0e-9);
+        let val_ma20 = (val_sum20 / win20).max(1.0e-9);
+
+        if t > 0 {
+            let prev_c = candles[t - 1].close;
+            let tr_hi = c.high.max(prev_c);
+            let tr_lo = c.low.min(prev_c);
+            let tr = (tr_hi - tr_lo).max(1.0e-9);
+            let clv = ((c.close - tr_lo) - (tr_hi - c.close)) / tr;
+            let ret = (c.close - prev_c) / prev_c.max(1.0e-9);
+            let demand_drive = 0.65 * clv + 0.35 * (ret / 0.035).tanh();
+            let eff_alpha = if demand_drive >= 0.0 { alpha_cfg } else { 1.0 };
+            let dm_raw = (val / val_ma20) * eff_alpha * demand_drive.max(0.0);
+            let upper_wick_pen = if vol > 1.2 * vol_ma20 {
+                (c.high - c.close).max(0.0) / tr
+            } else {
+                0.0
+            };
+            let supply_drive = 0.55 * (-clv).max(0.0)
+                + 0.45 * upper_wick_pen
+                + 0.25
+                    * (vol / vol_ma20 - 1.0).max(0.0)
+                    * if c.close <= prev_c { 1.0 } else { 0.3 };
+            let ds_raw = (vol / vol_ma20) * supply_drive.max(0.0);
+
+            dm_hist[t] = dm_raw;
+            ds_hist[t] = ds_raw;
+            tmc[t] = tmc[t - 1] + (dm_raw - 0.88 * ds_raw) * 10.0;
+        }
+
+        dm_sum10 += dm_hist[t];
+        ds_sum10 += ds_hist[t];
+        if t >= 10 {
+            dm_sum10 = (dm_sum10 - dm_hist[t - 10]).max(0.0);
+            ds_sum10 = (ds_sum10 - ds_hist[t - 10]).max(0.0);
+        }
+        let tot10 = (dm_sum10 + ds_sum10).max(1.0e-9);
+        dm_norm_arr[t] = (100.0 * dm_sum10 / tot10).clamp(0.0, 100.0);
+        ds_norm_arr[t] = (100.0 * ds_sum10 / tot10).clamp(0.0, 100.0);
+
+        tmc_sum20 += tmc[t];
+        tmc_sum50 += tmc[t];
+        if t >= 20 {
+            tmc_sum20 -= tmc[t - 20];
+        }
+        if t >= 50 {
+            tmc_sum50 -= tmc[t - 50];
+        }
+        tma20[t] = tmc_sum20 / ((t + 1).min(20) as f64);
+        tma50[t] = tmc_sum50 / ((t + 1).min(50) as f64);
+    }
+
+    let mut bars = Vec::with_capacity(n);
+    for t in 0..n {
+        let bb_status = if tmc[t] > tma20[t] && tma20[t] > tma50[t] {
+            QmvBbStatus::TienKhoe
+        } else if tmc[t] >= tma20[t] && tma20[t] <= tma50[t] {
+            QmvBbStatus::TienDuyTri
+        } else if tmc[t] <= tma20[t] && tma20[t] >= tma50[t] {
+            QmvBbStatus::TienBaoHoa
+        } else {
+            QmvBbStatus::TienYeu
+        };
+
+        let sp_spread = (dm_norm_arr[t] - ds_norm_arr[t]).clamp(-100.0, 100.0);
+        let dspi = (sp_spread / 100.0).clamp(-1.0, 1.0);
+        let mpicp = (0.55 * z50_safe_t20[t] + 0.45 * (50.0 + 0.5 * sp_spread)).clamp(0.0, 100.0);
+
+        let prev_z05 = t.checked_sub(1).map_or(50.0, |i| z50_safe_t05[i]);
+        let prev2_z05 = t.checked_sub(2).map_or(50.0, |i| z50_safe_t05[i]);
+        let uon_len_t_plus = t >= 20
+            && prev_z05 <= 38.0
+            && prev_z05 <= prev2_z05 + 0.5
+            && z50_safe_t05[t] >= prev_z05 + 3.5
+            && z50_safe_t05[t] < 65.0
+            && dspi > -0.35;
+
+        // 0..=5★ QMV rating + Momentum (`Tốt hơn / Ổn định / Kém hơn`)
+        let mut raw_stars = 0_i32;
+        if matches!(bb_status, QmvBbStatus::TienDuyTri | QmvBbStatus::TienKhoe) {
+            raw_stars += 1;
+        }
+        if bb_status == QmvBbStatus::TienKhoe {
+            raw_stars += 1;
+        }
+        if dspi > 0.05 {
+            raw_stars += 1;
+        }
+        if mpicp >= 52.0 {
+            raw_stars += 1;
+        }
+        if z50_safe_t20[t] >= 45.0 && z50_safe_t05[t] <= 82.0 {
+            raw_stars += 1;
+        }
+        let stars = raw_stars.clamp(0, 5) as u8;
+
+        let prev_dspi = t.checked_sub(3).map_or(dspi, |i| {
+            ((dm_norm_arr[i] - ds_norm_arr[i]) / 100.0).clamp(-1.0, 1.0)
+        });
+        let star_momentum = if dspi >= prev_dspi + 0.06 && z50_safe_t05[t] >= prev_z05 {
+            QmvStarMomentum::TotHon
+        } else if dspi <= prev_dspi - 0.06 && z50_safe_t05[t] <= prev_z05 {
+            QmvStarMomentum::KemHon
+        } else {
+            QmvStarMomentum::OnDinh
+        };
+
+        let bull_signal = if stars >= 5 && uon_len_t_plus {
+            Some(QmvBullSignal::Signal4FullConfluence)
+        } else if bb_status == QmvBbStatus::TienKhoe
+            && t >= 1
+            && tmc[t - 1] <= tma20[t - 1]
+            && dspi > 0.10
+        {
+            Some(QmvBullSignal::Signal3SwingMarkup)
+        } else if uon_len_t_plus
+            && matches!(bb_status, QmvBbStatus::TienDuyTri | QmvBbStatus::TienKhoe)
+        {
+            Some(QmvBullSignal::Signal2TPlusConfirm)
+        } else if uon_len_t_plus {
+            Some(QmvBullSignal::Signal1EarlyBottomTurn)
+        } else {
+            None
+        };
+
+        let bear_signal = if bb_status == QmvBbStatus::TienYeu
+            && t >= 1
+            && tmc[t - 1] >= tma50[t - 1]
+            && dspi < -0.15
+        {
+            Some(QmvBearSignal::Bear3FullDistributionExit)
+        } else if bb_status == QmvBbStatus::TienBaoHoa
+            && t >= 1
+            && tmc[t - 1] > tma20[t - 1]
+            && dspi < 0.0
+        {
+            Some(QmvBearSignal::Bear2SupportBreak)
+        } else if prev_z05 >= 78.0 && z50_safe_t05[t] <= prev_z05 - 4.0 {
+            Some(QmvBearSignal::Bear1SaturationWarning)
+        } else {
+            None
+        };
+
+        bars.push(QmvBlackboxBarV2 {
+            bar_index: t,
+            timestamp: candles[t].timestamp,
+            tmc: tmc[t],
+            tma20: tma20[t],
+            tma50: tma50[t],
+            bb_status,
+            sp_spread,
+            dspi,
+            mpicp,
+            z50_safe_t05: z50_safe_t05[t],
+            z50_safe_t20: z50_safe_t20[t],
+            uon_len_t_plus,
+            stars,
+            star_momentum,
+            bull_signal,
+            bear_signal,
+        });
+    }
+
+    QmvBlackboxSeriesV2 {
+        demand_asymmetry: alpha_cfg,
+        bars,
+    }
+}
+
+#[cfg(test)]
+mod qmv_bb_v2_tests {
+    use super::*;
+
+    /// Mandatory Invariant #3: `TEST-QMV-Z50-DEAD-SPAN`
+    #[test]
+    fn test_qmv_z50_dead_span() {
+        // 60 illiquid dead-range sessions oscillating microscopically by `[0.001 .. 0.003]` around 10.000
+        let candles: Vec<Candle> = (0..60_usize)
+            .map(|i| {
+                let micro = 0.001 + ((i % 3) as f64) * 0.001;
+                Candle {
+                    timestamp: 1_700_000_000 + (i as i64) * 86_400,
+                    date_label: format!("2025-01-{:02}", (i % 28) + 1),
+                    open: 10.000,
+                    high: 10.000 + micro,
+                    low: 10.000 - 0.001,
+                    close: 10.000 + micro,
+                    volume: 500.0,
+                }
+            })
+            .collect();
+
+        let bb_v2 = compute_qmv_blackbox_v2(&candles, 1.15);
+        assert_eq!(bb_v2.bars.len(), 60);
+        for pt in &bb_v2.bars[20..] {
+            assert!(
+                pt.z50_safe_t05 < 60.0,
+                "Dead-span bar {} blew up to Z50_Safe = {}",
+                pt.bar_index,
+                pt.z50_safe_t05
+            );
+            assert!(
+                !pt.uon_len_t_plus,
+                "Dead-span bar {} falsely fired uon_len_t_plus!",
+                pt.bar_index
+            );
+        }
+    }
+}

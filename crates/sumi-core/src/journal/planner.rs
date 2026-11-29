@@ -34,6 +34,7 @@ pub enum PlanWarning {
     CappedByMaxPositionPct { max_position_pct: f64 },
     InsufficientRiskForBoardLot { min_lot: f64, single_lot_risk: f64 },
     NegativeNetRewardAfterFriction,
+    RewardRiskBelowMinimumOne { net_r_multiple: f64 },
 }
 
 impl PlanWarning {
@@ -41,43 +42,45 @@ impl PlanWarning {
     pub fn description(self) -> String {
         match self {
             Self::ShortDisallowedOnVenue => {
-                "Short selling is disabled on VN cash equity venues (HOSE/HNX/UPCOM).".to_owned()
+                "Sàn cơ sở Việt Nam (HOSE/HNX/UPCOM) không cho phép bán khống (Short).".to_owned()
             }
             Self::EntryAboveDailyCeiling { ceiling } => {
                 format!(
-                    "Entry exceeds today's statutory ceiling ({ceiling:.2}); order would reject."
+                    "Giá vào lệnh vượt giá trần quy định hôm nay ({ceiling:.2}); lệnh sẽ bị sàn từ chối."
                 )
             }
             Self::EntryBelowDailyFloor { floor } => {
-                format!("Entry is below today's statutory floor ({floor:.2}); order would reject.")
+                format!(
+                    "Giá vào lệnh thấp hơn giá sàn quy định hôm nay ({floor:.2}); lệnh sẽ bị sàn từ chối."
+                )
             }
             Self::StopBelowDailyFloorGapRisk { floor } => {
                 format!(
-                    "Stop lies below today's floor ({floor:.2}): locked-floor liquidity / T+2 overnight gap risk."
+                    "Mốc cắt lỗ nằm dưới giá sàn hôm nay ({floor:.2}): rủi ro khóa sàn trắng bên mua & trượt GAP T+2."
                 )
             }
             Self::StopAboveDailyCeilingGapRisk { ceiling } => {
                 format!(
-                    "Short stop lies above today's ceiling ({ceiling:.2}): locked-ceiling squeeze risk."
+                    "Mốc cắt lỗ vị thế Short vượt giá trần hôm nay ({ceiling:.2}): rủi ro khóa trần ép mua lại."
                 )
             }
             Self::TargetAboveDailyCeilingMultiSession { ceiling } => {
                 format!(
-                    "Target exceeds today's ceiling ({ceiling:.2}): requires multi-session hold (T+2)."
+                    "Mục tiêu chốt lời vượt trần phiên hôm nay ({ceiling:.2}): cần nắm giữ qua nhiều phiên (T+2)."
                 )
             }
             Self::TargetBelowDailyFloorMultiSession { floor } => {
                 format!(
-                    "Short target lies below today's floor ({floor:.2}): requires multi-session hold."
+                    "Mục tiêu chốt lời Short thấp hơn giá sàn hôm nay ({floor:.2}): cần giữ qua nhiều phiên."
                 )
             }
             Self::CappedByAvailableCash => {
-                "Position size capped by available buying power / margin rather than risk budget."
+                "Khối lượng lệnh bị giới hạn bởi sức mua / ký quỹ khả dụng thay vì hạn mức rủi ro."
                     .to_owned()
             }
             Self::CappedByMaxPositionPct { max_position_pct } => {
                 format!(
-                    "Position size capped by max concentration limit ({max_position_pct:.1}% of equity)."
+                    "Khối lượng lệnh bị giới hạn bởi trần tỷ trọng tối đa ({max_position_pct:.1}% NAV)."
                 )
             }
             Self::InsufficientRiskForBoardLot {
@@ -85,12 +88,17 @@ impl PlanWarning {
                 single_lot_risk,
             } => {
                 format!(
-                    "1 board lot ({min_lot:.0}) risks {single_lot_risk:.2}, exceeding max risk budget (qty = 0)."
+                    "1 lô tối thiểu ({min_lot:.0}) chịu rủi ro {single_lot_risk:.2}, vượt hạn mức rủi ro cho phép (KL = 0)."
                 )
             }
             Self::NegativeNetRewardAfterFriction => {
-                "Net reward at target is <= 0 after round-trip commission, sell tax, and slippage."
+                "Lợi nhuận ròng tại TP <= 0 sau khi trừ phí giao dịch hai chiều, thuế bán và trượt giá."
                     .to_owned()
+            }
+            Self::RewardRiskBelowMinimumOne { net_r_multiple } => {
+                format!(
+                    "Cảnh báo Kỷ luật QMV × Nukida: Net R:R ({net_r_multiple:.2}R) <= 1.0R — không đạt cổng tối thiểu RR > 1.0."
+                )
             }
         }
     }
@@ -529,6 +537,8 @@ pub fn compute_trade_plan(input: &TradePlanInput) -> Result<TradePlanComputed, T
     }
     if reward_per_unit_net <= 0.0 {
         warnings.push(PlanWarning::NegativeNetRewardAfterFriction);
+    } else if net_r_multiple <= 1.0 + 1.0e-9 {
+        warnings.push(PlanWarning::RewardRiskBelowMinimumOne { net_r_multiple });
     }
 
     let settlement_timestamp = input
@@ -565,4 +575,105 @@ pub fn compute_trade_plan(input: &TradePlanInput) -> Result<TradePlanComputed, T
         affordable: planned_quantity > 0.0 && !short_disallowed,
         warnings,
     })
+}
+
+/// Actionable per-tranche order ticket generated by `compute_qmv_tranche_tickets` (`Milestone M5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrancheOrderTicket {
+    pub tranche_index: usize,
+    pub label_vi: String,
+    pub order_type: String,
+    pub quantity: f64,
+    pub trigger_price: f64,
+    pub stop_loss: f64,
+    pub take_profit: f64,
+    pub role_note_vi: String,
+}
+
+/// Builds QMV's canonical `1/3 – 1/3 – 1/3` board-lot-rounded tranche tickets for VN Cash Equities
+/// (or a single risk-sized `1%–2% NAV` contract ticket with `+1R BE` metadata for `VN30F1!` / Crypto).
+#[must_use]
+pub fn compute_qmv_tranche_tickets(plan: &TradePlanComputed) -> Vec<TrancheOrderTicket> {
+    if plan.planned_quantity <= 0.0 {
+        return Vec::new();
+    }
+    let unit = VnPriceUnit::Auto.resolve_for_venue(plan.venue, plan.snapped_entry);
+    if plan.venue.is_vn_cash_equity() {
+        let total_lots = (plan.planned_quantity / 100.0).floor().max(0.0) as usize;
+        if total_lots == 0 {
+            return Vec::new();
+        }
+        if total_lots < 3 {
+            return vec![TrancheOrderTicket {
+                tranche_index: 1,
+                label_vi: "Lô Duy Nhất (100% KL kế hoạch)".to_owned(),
+                order_type: "LO".to_owned(),
+                quantity: (total_lots * 100) as f64,
+                trigger_price: plan.snapped_entry,
+                stop_loss: plan.snapped_stop,
+                take_profit: plan.snapped_target,
+                role_note_vi: "Vốn nhỏ (< 300 CP) — đi 1 lô chẵn 100 duy nhất kèm SL cứng"
+                    .to_owned(),
+            }];
+        }
+        let base_lots = total_lots / 3;
+        let rem = total_lots % 3;
+        let l1 = (base_lots + usize::from(rem >= 1)) * 100;
+        let l2 = (base_lots + usize::from(rem >= 2)) * 100;
+        let l3 = base_lots * 100;
+        let p1 = plan.snapped_entry;
+        let p2 = snap_to_nearest_tick(plan.snapped_entry * 1.015, plan.venue, unit);
+        let p3 = snap_to_nearest_tick(plan.snapped_entry * 1.03, plan.venue, unit);
+        vec![
+            TrancheOrderTicket {
+                tranche_index: 1,
+                label_vi: "Lô 1/3 · Thăm Dò Tại Nền / Keylevel".to_owned(),
+                order_type: "LO".to_owned(),
+                quantity: l1 as f64,
+                trigger_price: p1,
+                stop_loss: plan.snapped_stop,
+                take_profit: plan.snapped_target,
+                role_note_vi: "Vị thế lấy vị thế mở đường (lấy lợi thế T+2 về tài khoản trước)"
+                    .to_owned(),
+            },
+            TrancheOrderTicket {
+                tranche_index: 2,
+                label_vi: "Lô 2/3 · Gia Tăng Xác Nhận VPA (+1.5%)".to_owned(),
+                order_type: "STOP".to_owned(),
+                quantity: l2 as f64,
+                trigger_price: p2,
+                stop_loss: plan.snapped_stop,
+                take_profit: plan.snapped_target,
+                role_note_vi: "Chỉ khớp khi Cầu chủ động đẩy giá xác nhận đúng hướng".to_owned(),
+            },
+            TrancheOrderTicket {
+                tranche_index: 3,
+                label_vi: "Lô 3/3 · Đủ Kho Bứt Phá (+3.0%)".to_owned(),
+                order_type: "STOP".to_owned(),
+                quantity: l3 as f64,
+                trigger_price: p3,
+                stop_loss: plan.snapped_stop,
+                take_profit: plan.snapped_target,
+                role_note_vi: "Hoàn tất 3/3 kho khi Breakout thực sự (Lô 1 đã sẵn sàng về T+2)"
+                    .to_owned(),
+            },
+        ]
+    } else {
+        let risk_pts = (plan.snapped_entry - plan.snapped_stop).abs();
+        let be_1r = plan.snapped_entry + plan.side.sign() * risk_pts;
+        vec![TrancheOrderTicket {
+            tranche_index: 1,
+            label_vi: format!(
+                "Hợp đồng T+0 ({}) · Định cỡ theo 1R",
+                plan.venue.short_label()
+            ),
+            order_type: "LO".to_owned(),
+            quantity: plan.planned_quantity,
+            trigger_price: plan.snapped_entry,
+            stop_loss: plan.snapped_stop,
+            take_profit: plan.snapped_target,
+            role_note_vi: format!("Tự động nhắc dời SL về Hòa vốn khi giá chạm {be_1r:.2} (+1.0R)"),
+        }]
+    }
 }

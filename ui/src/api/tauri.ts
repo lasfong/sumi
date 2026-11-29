@@ -1,19 +1,30 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type {
+  AblationStudyReport,
+  AgentChatTurnInputDto,
+  AgentChatTurnResponseDto,
+  AgentSkillLabSnapshotDto,
   AlertDeliveryConfig,
   AlertTriggerLogRecord,
   AnalogConeQueryParams,
   AnalogConeResponseDto,
   AskYumekoResponseDto,
+  AutonomousDojoSparringReportDto,
   BarsPageResponse,
   BidirectionalFolderSyncResult,
+  BlackboxCalibrationReportDto,
   BrokerStateSnapshot,
   CafeFImportSummary,
   ChecklistState,
   CompareSeriesResponse,
   CorporateEventMarker,
+  CorporateSafetyAuditDto,
   DataStatusResponse,
   DeepLinkPayload,
+  DivisionSymbolEntryDto,
+  DojoDisciplineScorecardDto,
+  DojoScenarioThemeMetaDto,
+  DojoStaticSampleTagDto,
   DomLadderSnapshot,
   DoraemiCloudPullResultDto,
   DoraemiCloudPushResultDto,
@@ -22,6 +33,7 @@ import type {
   ExportBundleResponse,
   ExportedVerdictListItem,
   ExportedVerdictReceipt,
+  HumanVsAgentArenaReportDto,
   IndicatorTemplateRecord,
   IntervalKey,
   JournalAnalyticsResponseDto,
@@ -29,11 +41,14 @@ import type {
   LiveQuote,
   MarketBreadthRrgResponse,
   MonteCarloResponse,
+  NukidaFactorAuditRecordDto,
   ParameterSweepResponseDto,
   PortfolioBacktestInput,
   PortfolioBacktestResponse,
   PresetsBattleResponseDto,
+  PrewarmReportDto,
   PriceAlertRecord,
+  QmvPaCopilotResponseDto,
   QmvRealChartSeriesDto,
   ReplaySnapshotResponse,
   ResearchExportVerificationDto,
@@ -45,11 +60,17 @@ import type {
   SavedScreenRecord,
   SessionDebriefReport,
   SignalCatalogItemDto,
+  SixPartInventoryInputDto,
+  SixPartInventoryReport,
+  SkillEvolutionProposalDto,
+  SkillLedgerEventDto,
+  SkillViewDto,
   StockScreenerInput,
   StockScreenerResponse,
   StrategyBacktestInput,
   StrategyBacktestResponse,
   SubmitPaperOrderInput,
+  SumiAgentStatusDto,
   SymbolFlagRecord,
   SymbolFundamentalsResponse,
   SymbolSearchResult,
@@ -58,6 +79,8 @@ import type {
   TopDownSymbolContextDto,
   TradePlanRequestDto,
   TradePlanResponseDto,
+  TwoWayDerivativesInputDto,
+  TwoWayDerivativesReport,
   VnUniverseSyncSummary,
   WalkForwardResponse,
   WatchlistGroup,
@@ -69,7 +92,20 @@ import type {
 import { webFallbackApi } from './webFallback'
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+  if (typeof window !== 'undefined') {
+    const win = window as unknown as Record<string, unknown>
+    if ('__TAURI_INTERNALS__' in window) {
+      win.__SUMI_QA_REAL_IPC_CALLS__ = Number(win.__SUMI_QA_REAL_IPC_CALLS__ ?? 0) + 1
+      return true
+    }
+    win.__SUMI_QA_FALLBACK_CALLS__ = Number(win.__SUMI_QA_FALLBACK_CALLS__ ?? 0) + 1
+    if (win.__SUMI_QA_FORBID_WEB_FALLBACK__ === true) {
+      throw new Error(
+        '[QA_POISON_PILL] Phát hiện gọi nhầm sang webFallback.ts (mock data)! Môi trường QA bắt buộc định tuyến 100% qua Real Rust Tauri IPC.',
+      )
+    }
+  }
+  return false
 }
 
 // ─── Market Data & Real-Time Channels ────────────────────────────────────────
@@ -696,11 +732,13 @@ export async function replayStart(
 export async function replayStartRandomBlindDrill(
   interval: IntervalKey = '1D',
   seed?: number | null,
+  theme?: string | null,
 ): Promise<ReplaySnapshotResponse> {
   if (!isTauriRuntime()) return webFallbackApi.replayStartRandomBlindDrill(interval)
   return invoke<ReplaySnapshotResponse>('replay_start_random_blind_drill', {
     interval,
     seed: seed ?? null,
+    theme: theme ?? null,
   })
 }
 
@@ -1137,4 +1175,218 @@ export async function deleteScreen(id: string): Promise<void> {
     return
   }
   await invoke<void>('delete_screen', { id })
+}
+
+// ─── Milestone M1: Intraday Pre-warm, Corporate Safety & Division Map ───────
+
+export async function prewarmPriorityIntraday(opts?: {
+  intervals?: string[]
+  maxTickers?: number
+  minBars?: number
+}): Promise<PrewarmReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.prewarmPriorityIntraday()
+  return invoke<PrewarmReportDto>('prewarm_priority_intraday', {
+    intervals: opts?.intervals ?? null,
+    maxTickers: opts?.maxTickers ?? null,
+    minBars: opts?.minBars ?? null,
+  })
+}
+
+export async function yumekoGetCorporateSafety(
+  ticker: string,
+  asOf?: string | null,
+): Promise<CorporateSafetyAuditDto> {
+  if (!isTauriRuntime()) return webFallbackApi.yumekoGetCorporateSafety(ticker, asOf ?? null)
+  return invoke<CorporateSafetyAuditDto>('yumeko_get_corporate_safety', {
+    ticker,
+    asOf: asOf ?? null,
+  })
+}
+
+export async function yumekoGetDivisionMap(
+  asOf?: string | null,
+): Promise<Record<string, DivisionSymbolEntryDto>> {
+  if (!isTauriRuntime()) return webFallbackApi.yumekoGetDivisionMap(asOf ?? null)
+  return invoke<Record<string, DivisionSymbolEntryDto>>('yumeko_get_division_map', {
+    asOf: asOf ?? null,
+  })
+}
+
+export async function yumekoCalibrateBlackboxProxy(
+  ticker: string,
+  asOf?: string | null,
+): Promise<BlackboxCalibrationReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.yumekoCalibrateBlackboxProxy(ticker, asOf ?? null)
+  return invoke<BlackboxCalibrationReportDto>('yumeko_calibrate_blackbox_proxy', {
+    ticker,
+    asOf: asOf ?? null,
+  })
+}
+
+export async function computeQmvPaCopilot(
+  ticker: string,
+  interval: IntervalKey | string,
+  asOfDate?: string | null,
+): Promise<QmvPaCopilotResponseDto> {
+  if (!isTauriRuntime()) return webFallbackApi.computeQmvPaCopilot(ticker, String(interval))
+  return invoke<QmvPaCopilotResponseDto>('compute_qmv_pa_copilot_cmd', {
+    ticker,
+    interval: String(interval),
+    asOfDate: asOfDate ?? null,
+  })
+}
+
+export async function runSixPartInventory(
+  input: SixPartInventoryInputDto,
+): Promise<SixPartInventoryReport> {
+  if (!isTauriRuntime()) return webFallbackApi.runSixPartInventory(input)
+  return invoke<SixPartInventoryReport>('run_six_part_inventory_cmd', { input })
+}
+
+export async function runStrategyAblation(
+  input: StrategyBacktestInput,
+): Promise<AblationStudyReport> {
+  if (!isTauriRuntime()) return webFallbackApi.runStrategyAblation(input)
+  return invoke<AblationStudyReport>('run_strategy_ablation_cmd', { input })
+}
+
+export async function runTwoWayDerivatives(
+  input: TwoWayDerivativesInputDto,
+): Promise<TwoWayDerivativesReport> {
+  if (!isTauriRuntime()) return webFallbackApi.runTwoWayDerivatives(input)
+  return invoke<TwoWayDerivativesReport>('run_two_way_derivatives_cmd', { input })
+}
+
+export async function upsertNukidaJournalAudit(input: {
+  ticker: string
+  tradeId: number
+  entryTrigger?: string
+  internalFactorsMask?: number
+  externalFactorsMask?: number
+  mfeMaxRBeforeSl?: number
+  realizedR?: number
+  netPnl?: number
+  isRuleViolationQuarantined: boolean
+  violationReason?: string
+}): Promise<NukidaFactorAuditRecordDto> {
+  if (!isTauriRuntime()) return webFallbackApi.upsertNukidaJournalAudit(input)
+  return invoke<NukidaFactorAuditRecordDto>('upsert_nukida_journal_audit_cmd', { input })
+}
+
+export async function evaluateDojoScorecard(
+  ticker: string,
+  interval: IntervalKey,
+): Promise<DojoDisciplineScorecardDto> {
+  if (!isTauriRuntime()) return webFallbackApi.evaluateDojoScorecard()
+  return invoke<DojoDisciplineScorecardDto>('evaluate_dojo_scorecard_cmd', { ticker, interval })
+}
+
+export async function listDojoThemes(): Promise<DojoScenarioThemeMetaDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.listDojoThemes()
+  return invoke<DojoScenarioThemeMetaDto[]>('list_dojo_themes_cmd')
+}
+
+export async function saveDojoStaticSample(params: {
+  aliasOrTicker: string
+  cursorBarIndex: number
+  patternTag: string
+  entryMode: string
+  estimatedRr: number
+  note?: string
+}): Promise<DojoStaticSampleTagDto> {
+  if (!isTauriRuntime()) return webFallbackApi.saveDojoStaticSample(params)
+  return invoke<DojoStaticSampleTagDto>('save_dojo_static_sample_cmd', {
+    aliasOrTicker: params.aliasOrTicker,
+    cursorBarIndex: params.cursorBarIndex,
+    patternTag: params.patternTag,
+    entryMode: params.entryMode,
+    estimatedRr: params.estimatedRr,
+    note: params.note ?? null,
+  })
+}
+
+export async function listDojoStaticSamples(limit = 100): Promise<DojoStaticSampleTagDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.listDojoStaticSamples()
+  return invoke<DojoStaticSampleTagDto[]>('list_dojo_static_samples_cmd', { limit })
+}
+
+// ─── Sumi Agent v3.2 (Milestones M6 & M7: ACP Co-Pilot, Dojo Sparring, Arena & WFO Skill Lab) ─
+
+export async function agentGetStatus(): Promise<SumiAgentStatusDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentGetStatus()
+  return invoke<SumiAgentStatusDto>('agent_get_status_cmd')
+}
+
+export async function agentChatTurn(input: AgentChatTurnInputDto): Promise<AgentChatTurnResponseDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentChatTurn(input)
+  return invoke<AgentChatTurnResponseDto>('agent_chat_turn_cmd', { input })
+}
+
+export async function agentRunDojoSparring(params?: {
+  ticker?: string | null
+  theme?: string | null
+  scenarios?: number
+}): Promise<AutonomousDojoSparringReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentRunDojoSparring(params?.scenarios ?? 3)
+  return invoke<AutonomousDojoSparringReportDto>('agent_run_dojo_sparring_cmd', {
+    ticker: params?.ticker ?? null,
+    theme: params?.theme ?? null,
+    scenarios: params?.scenarios ?? 5,
+  })
+}
+
+export async function agentRunArenaDuel(params: {
+  ticker: string
+  interval: IntervalKey | string
+  useJournalTrades?: boolean
+  userPlaybook?: string | null
+  agentPlaybook?: string | null
+  asOfDate?: string | null
+}): Promise<HumanVsAgentArenaReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentRunArenaDuel(params.ticker, String(params.interval))
+  return invoke<HumanVsAgentArenaReportDto>('agent_run_arena_duel_cmd', {
+    ticker: params.ticker,
+    interval: String(params.interval),
+    useJournalTrades: Boolean(params.useJournalTrades),
+    userPlaybook: params.userPlaybook ?? null,
+    agentPlaybook: params.agentPlaybook ?? null,
+    asOfDate: params.asOfDate ?? null,
+  })
+}
+
+export async function agentListSkillsAndProposals(): Promise<AgentSkillLabSnapshotDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentListSkillsAndProposals()
+  return invoke<AgentSkillLabSnapshotDto>('agent_list_skills_and_proposals_cmd')
+}
+
+export async function agentViewSkill(skillName: string): Promise<SkillViewDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentViewSkill(skillName)
+  return invoke<SkillViewDto>('agent_view_skill_cmd', { skillName })
+}
+
+export async function agentProposeWfoSkill(params: {
+  skillName: string
+  ticker: string
+  playbook: string
+  patchMarkdown: string
+}): Promise<SkillEvolutionProposalDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Kiểm định WFO 5-Fold cho kỹ năng mới yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<SkillEvolutionProposalDto>('agent_propose_wfo_skill_cmd', params)
+}
+
+export async function agentReviewSkillProposal(
+  proposalId: string,
+  approve: boolean,
+): Promise<SkillLedgerEventDto | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<SkillLedgerEventDto | null>('agent_review_skill_proposal_cmd', { proposalId, approve })
+}
+
+export async function agentRollbackLearnedSkill(skillName: string): Promise<SkillLedgerEventDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Hoàn tác SHA-256 yêu cầu Sumi Desktop runtime')
+  }
+  return invoke<SkillLedgerEventDto>('agent_rollback_learned_skill_cmd', { skillName })
 }

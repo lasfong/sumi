@@ -4066,22 +4066,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sumi-agent-acp"
+version = "3.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sumi-data",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "sumi-agent-memory"
+version = "3.2.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sumi-data",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "sumi-cli"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
  "serde",
  "serde_json",
+ "sumi-agent-acp",
+ "sumi-agent-memory",
  "sumi-core",
  "sumi-data",
  "sumi-yumeko-bridge",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "sumi-core"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "log",
  "serde",
@@ -4090,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-data"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4116,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-desktop"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4127,6 +4159,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sumi-agent-acp",
+ "sumi-agent-memory",
  "sumi-cli",
  "sumi-core",
  "sumi-data",
@@ -4144,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-yumeko-bridge"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "hex",

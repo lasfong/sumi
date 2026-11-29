@@ -729,9 +729,9 @@ impl SessionDebriefReport {
             None => {
                 callouts.push(CoachingCallout {
                     severity: CoachingSeverity::Neutral,
-                    title: "No Positions Opened Yet".to_owned(),
+                    title: "Chưa mở vị thế giao dịch nào".to_owned(),
                     detail: format!(
-                        "0 positions opened ({} bar decision notes logged). Initial Stop-Loss adherence is N/A until an entry executes.",
+                        "0 vị thế được mở ({} ghi chú quyết định nến đã lưu). Tỷ lệ tuân thủ cắt lỗ ban đầu (SL) sẽ được chấm ngay khi khớp lệnh.",
                         visible_notes.len()
                     ),
                 });
@@ -748,9 +748,9 @@ impl SessionDebriefReport {
                 };
                 callouts.push(CoachingCallout {
                     severity: CoachingSeverity::Critical,
-                    title: format!("Initial Stop-Loss Adherence {pct_label} (< 80% Target)"),
+                    title: format!("Tuân thủ Cắt lỗ ban đầu {pct_label} (< 80% chuẩn kỷ luật)"),
                     detail: format!(
-                        "{naked} of {} opened position(s) entered without an initial protective Stop-Loss. Post-entry bracket edits never mask naked opens.",
+                        "{naked}/{} vị thế mở lệnh không gắn sẵn Cắt lỗ (SL) bảo vệ ngay từ đầu. Bổ sung SL sau khi khớp không xóa được lỗi vào lệnh trần.",
                         m.total_opened_positions
                     ),
                 });
@@ -758,9 +758,9 @@ impl SessionDebriefReport {
             Some(pct) if (pct - 100.0).abs() <= 1e-6 => {
                 callouts.push(CoachingCallout {
                     severity: CoachingSeverity::Positive,
-                    title: "100% Initial Stop-Loss Discipline".to_owned(),
+                    title: "Kỷ luật Cắt lỗ ban đầu đạt tuyệt đối 100%".to_owned(),
                     detail: format!(
-                        "All {} opened position(s) carried a valid initial Stop-Loss at execution.",
+                        "Toàn bộ {} vị thế mở mới đều gắn sẵn mốc Cắt lỗ (SL) hợp lệ ngay thời điểm khớp lệnh.",
                         m.total_opened_positions
                     ),
                 });
@@ -768,9 +768,9 @@ impl SessionDebriefReport {
             Some(pct) => {
                 callouts.push(CoachingCallout {
                     severity: CoachingSeverity::Caution,
-                    title: format!("Initial Stop-Loss Adherence {pct:.0}%"),
+                    title: format!("Tỷ lệ tuân thủ Cắt lỗ ban đầu: {pct:.0}%"),
                     detail: format!(
-                        "{} / {} opened position(s) included an initial Stop-Loss at entry.",
+                        "{}/{} vị thế mở mới có gắn sẵn Cắt lỗ (SL) ngay tại điểm vào lệnh.",
                         m.sl_adherent_positions, m.total_opened_positions
                     ),
                 });
@@ -788,12 +788,12 @@ impl SessionDebriefReport {
                     CoachingSeverity::Caution
                 },
                 title: format!(
-                    "Primary Leak: {} ({} trade(s))",
+                    "Rò rỉ kỷ luật chính: {} ({} lệnh)",
                     worst_mk.mistake.short_label(),
                     worst_mk.trade_count
                 ),
                 detail: format!(
-                    "Adverse loss cost {:.2} (net PnL impact {:+.2}). Eliminate this pattern to lift session expectancy.",
+                    "Chi phí thiệt hại {:.2} (tác động PnL ròng {:+.2}). Triệt tiêu lỗi hành vi này sẽ cải thiện trực tiếp kỳ vọng phiên.",
                     worst_mk.adverse_cost_abs, worst_mk.net_pnl_impact
                 ),
             });
@@ -806,17 +806,17 @@ impl SessionDebriefReport {
             callouts.push(CoachingCallout {
                 severity: CoachingSeverity::Positive,
                 title: format!(
-                    "Top Setup Edge: {} ({:.0}% WR)",
+                    "Setup hiệu quả nhất: {} (Thắng {:.0}%)",
                     best_setup.setup.short_label(),
                     best_setup.win_rate_pct
                 ),
                 detail: format!(
-                    "{} trade(s) generated {:+.2} net PnL{}.",
+                    "{} lệnh mang lại {:+.2} lợi nhuận ròng{}.",
                     best_setup.trade_count,
                     best_setup.net_pnl,
                     best_setup
                         .avg_r
-                        .map_or_else(String::new, |r| format!(" (Avg {r:+.2}R)"))
+                        .map_or_else(String::new, |r| format!(" (TB {r:+.2}R)"))
                 ),
             });
         }
@@ -824,8 +824,10 @@ impl SessionDebriefReport {
         if m.max_drawdown_pct >= 10.0 {
             callouts.push(CoachingCallout {
                 severity: CoachingSeverity::Caution,
-                title: format!("Elevated Session Drawdown ({:.2}%)", m.max_drawdown_pct),
-                detail: "Peak-to-trough equity drawdown exceeded 10%; consider tighter per-trade risk sizing.".to_owned(),
+                title: format!("Sụt giảm vốn phiên cao ({:.2}%)", m.max_drawdown_pct),
+                detail:
+                    "Mức sụt giảm đỉnh-đáy vượt 10%; nên hạ tỷ lệ rủi ro mỗi lệnh về 0.5%–1.0% NAV."
+                        .to_owned(),
             });
         }
 

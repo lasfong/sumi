@@ -10,6 +10,8 @@ pub mod breadth;
 pub mod catalog;
 pub mod engine;
 pub mod proxy_bb;
+pub mod qmv_9ball;
+pub mod qmv_breadth;
 pub mod qmv_universe;
 #[cfg(test)]
 mod tests;
@@ -46,6 +48,14 @@ pub use proxy_bb::{
     MarketBBSessionPoint, MarketPublicationStatus, PROXY_BB_FIXED_BOUNDS_HINT,
     PROXY_BB_METHODOLOGY_VERSION, PROXY_BB_REFERENCE_LEVELS, ProxyBBBarPoint, ProxyBBHorizonPoint,
     ProxyBBSeriesOutput, compute_proxy_bb_series, decompose_bar_ohlcv_proxy,
+};
+pub use qmv_9ball::{
+    BoCungDetection, NineBallCellSnapshot, NineBallRotationReport, compute_qmv_9ball_rotation,
+    compute_qmv_topdown_radar, detect_bo_cung_manipulation,
+};
+pub use qmv_breadth::{
+    MarketExposureCeiling, MarketSentimentState, QmvMarketBreadthBbReport, QmvUniverseSymbolFeed,
+    compute_qmv_market_breadth_bb,
 };
 pub use qmv_universe::{
     QMV_DT1_SUMI_SYMBOLS, QMV_SYMBOL_PROFILES, QMV30_SYMBOLS, QMV60_SYMBOLS, QmvLiquidityTier,

@@ -27,6 +27,7 @@ import {
   Rows2,
   Save,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Sun,
@@ -75,6 +76,8 @@ export const TopHeader: React.FC = () => {
   const eodSyncProgress = useWorkspaceStore((s) => s.eodSyncProgress)
   const rightPanelOpen = useWorkspaceStore((s) => s.rightPanelOpen)
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
+  const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
 
@@ -117,7 +120,7 @@ export const TopHeader: React.FC = () => {
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const activeCompares = compareTickersBySlot[activePane.slotId] ?? []
   const [openMenu, setOpenMenu] = useState<
-    'interval' | 'style' | 'templates' | 'layout' | 'saved' | 'data' | 'compare' | null
+    'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | null
   >(null)
   const [compareInput, setCompareInput] = useState('')
   const [layoutNameInput, setLayoutNameInput] = useState('')
@@ -177,8 +180,8 @@ export const TopHeader: React.FC = () => {
         borderBottom: '1px solid var(--tv-border)',
       }}
     >
-      {/* Left Cluster: Brand + Symbol Search + Timeframes + Style + Indicators + Replay */}
-      <div className="flex items-center gap-0.5 min-w-0">
+      {/* Left Cluster: Brand + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
+      <div className="flex items-center gap-0.5 flex-1 min-w-0 pr-1">
         {/* Symbol Search Trigger */}
         <button
           type="button"
@@ -355,8 +358,8 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
-        {/* Quick Timeframe Pills */}
-        <div className="flex items-center gap-0.5">
+        {/* Quick Timeframe Pills (`15m · 1H · 1D · 1W` + active badge + full dropdown) */}
+        <div className="flex items-center gap-0.5 shrink-0">
           {QUICK_INTERVALS.map((iv) => (
             <button
               key={iv}
@@ -368,12 +371,24 @@ export const TopHeader: React.FC = () => {
               {iv === '1h' ? '1H' : iv === '4h' ? '4H' : iv}
             </button>
           ))}
+          {!QUICK_INTERVALS.includes(activePane.interval) && (
+            <button
+              type="button"
+              className="tv-btn px-1.5 text-[11.5px]"
+              data-active={true}
+              onClick={() => setOpenMenu(openMenu === 'interval' ? null : 'interval')}
+              title="Khung thời gian đang chọn"
+            >
+              {activePane.interval === '4h' ? '4H' : activePane.interval}
+            </button>
+          )}
           <div className="relative">
             <button
               type="button"
               className="tv-btn px-1"
               onClick={() => setOpenMenu(openMenu === 'interval' ? null : 'interval')}
               title="Tất cả khung thời gian"
+              aria-label="Tất cả khung thời gian"
             >
               <ChevronDown className="w-3.5 h-3.5" style={{ color: 'var(--tv-text-secondary)' }} />
             </button>
@@ -488,7 +503,75 @@ export const TopHeader: React.FC = () => {
               }}
             >
               <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
-                Mẫu chỉ báo ({indicatorTemplates.length})
+                04 Mẫu Thực Chiến Chuẩn Tam Hợp (1-Click)
+              </div>
+              <div className="space-y-1 pb-1.5 border-b" style={{ borderColor: 'var(--tv-border)' }}>
+                {[
+                  {
+                    id: 'builtin_qmv_t1',
+                    name: 'T1 · QMV Core VPA & Vùng 3 Chạm',
+                    description: 'MA(20/50/200) + Vùng 3 Chạm + VPA SMA5 + BB Proxy v2',
+                    indicators: [
+                      { id: 't1_ma', name: 'MA', paneId: 'candle_pane', isMain: true, calcParams: [20, 50, 200], visible: true },
+                      { id: 't1_zn', name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [55], visible: true },
+                      { id: 't1_gh', name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't1_vp', name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
+                      { id: 't1_bb', name: 'QMV_BLACKBOX_PROXY', paneId: 'pane_qmv_bb', isMain: false, calcParams: [], visible: true },
+                    ],
+                  },
+                  {
+                    id: 'builtin_qmv_t2',
+                    name: 'T2 · Xu Hướng & Mây Ichimoku V7 (6-18-36)',
+                    description: 'Ichimoku(6,18,36,18) + BOLL(20,2) + VOL(5,20) + RS VNINDEX',
+                    indicators: [
+                      { id: 't2_ic', name: 'ICHIMOKU', paneId: 'candle_pane', isMain: true, calcParams: [6, 18, 36, 18], visible: true },
+                      { id: 't2_bl', name: 'BOLL', paneId: 'candle_pane', isMain: true, calcParams: [20, 2], visible: true },
+                      { id: 't2_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
+                      { id: 't2_rs', name: 'RS_VNINDEX', paneId: 'pane_rs', isMain: false, calcParams: [20], visible: true },
+                    ],
+                  },
+                  {
+                    id: 'builtin_qmv_t3',
+                    name: 'T3 · Đáy An Toàn & Phân Kỳ 3 Đáy',
+                    description: 'BOLL(15,2) + Vùng 3 Chạm + Chế Độ/Phân Kỳ QMV + MACD',
+                    indicators: [
+                      { id: 't3_bl', name: 'BOLL', paneId: 'candle_pane', isMain: true, calcParams: [15, 2], visible: true },
+                      { id: 't3_zn', name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [55], visible: true },
+                      { id: 't3_rg', name: 'QMV_REGIME_RIBBON_DIV', paneId: 'pane_qmv_reg', isMain: false, calcParams: [14], visible: true },
+                      { id: 't3_mc', name: 'MACD', paneId: 'pane_macd', isMain: false, calcParams: [12, 26, 9], visible: true },
+                    ],
+                  },
+                  {
+                    id: 'builtin_qmv_t4',
+                    name: 'T4 · Tam Hợp PA Medio + Nukida 123BO + SMA5',
+                    description: 'Medio Keylevel + Nukida 123BO + QMV VPA SMA5 + Chu Kỳ Nút 0..8',
+                    indicators: [
+                      { id: 't4_md', name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't4_nk', name: 'PA_NUKIDA_123BO', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't4_gh', name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't4_vp', name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
+                      { id: 't4_cy', name: 'QMV_SMART_MONEY_CYCLE', paneId: 'pane_qmv_cyc', isMain: false, calcParams: [], visible: true },
+                    ],
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      applyIndicatorTemplate({ ...preset, updatedAtMs: Date.now() })
+                      setOpenMenu(null)
+                    }}
+                    className="w-full text-left px-2 py-1.5 rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer"
+                  >
+                    <div className="text-[11.5px] font-semibold" style={{ color: 'var(--tv-cyan-text)' }}>{preset.name}</div>
+                    <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {preset.description}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                Mẫu cá nhân đã lưu ({indicatorTemplates.length})
               </div>
               <div className="flex gap-1">
                 <input
@@ -571,62 +654,134 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
-        {/* Scale Quick Toggles (Normal / % / Log) */}
-        <div className="hidden lg:flex items-center gap-0.5">
-          {SCALE_OPTIONS.map((sc) => (
-            <button
-              key={sc.key}
-              type="button"
-              className="tv-btn px-1.5 text-[11px]"
-              data-active={activePane.priceScale === sc.key}
-              onClick={() => setActivePriceScale(sc.key)}
-              title={sc.label}
+        {/* Compact Axis, VN Bands, Session Breaks & Timezone Menu (`BUG-V32-006`) */}
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            className="tv-btn px-1.5 text-[11px]"
+            data-active={openMenu === 'axis' || activePane.priceScale !== 'normal'}
+            onClick={() => setOpenMenu(openMenu === 'axis' ? null : 'axis')}
+            title="Cài đặt Thang giá (TĐ / % / Log), Biên độ Trần/TC/Sàn, Vạch Phiên & Múi giờ"
+            aria-label="Cài đặt Trục giá và Phiên giao dịch"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Trục &amp; Phiên</span>
+            <ChevronDown className="w-3 h-3" style={{ color: 'var(--tv-text-secondary)' }} />
+          </button>
+          {openMenu === 'axis' && (
+            <div
+              className="absolute left-0 top-[34px] w-64 rounded-md p-2.5 shadow-2xl z-50 space-y-2.5 text-[11.5px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+              }}
             >
-              {sc.short}
-            </button>
-          ))}
+              <div className="space-y-1">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                  Thang trục giá Y
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {SCALE_OPTIONS.map((sc) => (
+                    <button
+                      key={sc.key}
+                      type="button"
+                      onClick={() => setActivePriceScale(sc.key)}
+                      className="py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
+                      style={{
+                        backgroundColor: activePane.priceScale === sc.key ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+                        borderColor: activePane.priceScale === sc.key ? 'var(--tv-accent)' : 'var(--tv-border)',
+                        color: activePane.priceScale === sc.key ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                      }}
+                      title={sc.label}
+                    >
+                      {sc.short}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {isVn && (
+                <div className="space-y-1.5 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                    Vi cấu trúc Sàn Việt Nam
+                  </div>
+                  <label className="flex items-center justify-between cursor-pointer py-0.5">
+                    <span>
+                      Biên độ{' '}
+                      <strong style={{ color: 'var(--tv-vn-ceil)' }}>Trần</strong> /{' '}
+                      <strong style={{ color: 'var(--tv-vn-ref)' }}>TC</strong> /{' '}
+                      <strong style={{ color: 'var(--tv-vn-floor)' }}>Sàn</strong>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={activePane.showVnBands}
+                      onChange={toggleActiveVnBands}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between cursor-pointer py-0.5">
+                    <span>Vạch tách Phiên (09:00 / 13:00 / ATC)</span>
+                    <input
+                      type="checkbox"
+                      checked={showVnSessionBreaks}
+                      onChange={toggleVnSessionBreaks}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="space-y-1.5 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                <label className="flex items-center justify-between cursor-pointer py-0.5">
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="w-3 h-3" />
+                    <span>Đếm ngược đóng nến</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={activePane.showCountdown}
+                    onChange={toggleActiveCountdown}
+                  />
+                </label>
+
+                <div className="flex items-center justify-between gap-1 pt-0.5">
+                  <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <Globe className="w-3 h-3" />
+                    <span>Múi giờ:</span>
+                  </span>
+                  <select
+                    aria-label="Chuyển đổi múi giờ biểu đồ"
+                    value={timezoneMode}
+                    onChange={(e) => {
+                      const next = e.target.value as TimezoneMode
+                      setTimezoneMode(next)
+                      pushToast(
+                        'info',
+                        next === 'Asia/Ho_Chi_Minh'
+                          ? 'Múi giờ biểu đồ: UTC+7 (Giờ Việt Nam)'
+                          : next === 'Etc/UTC'
+                            ? 'Múi giờ biểu đồ: UTC (Quốc tế)'
+                            : 'Múi giờ biểu đồ: Tự động theo sàn',
+                      )
+                    }}
+                    className="px-1.5 py-0.5 rounded text-[11px] outline-none"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-input)',
+                      color: 'var(--tv-text-primary)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <option value="auto">Tự động (Auto TZ)</option>
+                    <option value="Asia/Ho_Chi_Minh">UTC+7 (Việt Nam)</option>
+                    <option value="Etc/UTC">UTC (Quốc tế)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
-
-        {/* VN Ceiling/Ref/Floor Band Toggle & VN Intraday Session Breaks Toggle */}
-        {isVn && (
-          <>
-            <button
-              type="button"
-              className="hidden xl:inline-flex tv-btn px-1.5 text-[11px]"
-              data-active={activePane.showVnBands}
-              onClick={toggleActiveVnBands}
-              title="Hiện/Ẩn biên độ Trần / Tham chiếu / Sàn Việt Nam"
-            >
-              <span style={{ color: 'var(--tv-vn-ceil)' }}>T</span>/
-              <span style={{ color: 'var(--tv-vn-ref)' }}>TC</span>/
-              <span style={{ color: 'var(--tv-vn-floor)' }}>S</span>
-            </button>
-            <button
-              type="button"
-              className="hidden xl:inline-flex tv-btn px-1.5 text-[10.5px]"
-              data-active={showVnSessionBreaks}
-              aria-pressed={showVnSessionBreaks}
-              onClick={toggleVnSessionBreaks}
-              title="Hiện/Ẩn vạch tách phiên Sáng 09:00 / Chiều 13:00 / ATC 14:30 trên khung Intraday VN"
-            >
-              Phiên
-            </button>
-          </>
-        )}
-
-        <button
-          type="button"
-          className="hidden xl:inline-flex tv-icon-btn"
-          data-active={activePane.showCountdown}
-          onClick={toggleActiveCountdown}
-          title="Đếm ngược đóng nến trên trục giá"
-        >
-          <Clock className="w-3.5 h-3.5" />
-        </button>
       </div>
 
       {/* Right Cluster: Ask Yumeko AI + Multi-Chart Layout + Saved Layouts + Online/Offline + Export + Theme + Panel Toggles */}
-      <div className="flex items-center gap-0.5 shrink-0">
+      <div className="flex items-center gap-0.5 shrink-0 pl-1">
         {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms; locked in Blind Drill) */}
         <button
           type="button"
@@ -853,32 +1008,6 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
-        {/* Timezone Switcher (`Auto` -> `UTC+7 VN` -> `UTC`, fixes `BUG-031`) */}
-        <button
-          type="button"
-          className="tv-btn px-1.5 text-[10.5px] tabular-nums"
-          aria-label="Chuyển đổi múi giờ biểu đồ"
-          onClick={() => {
-            const order: TimezoneMode[] = ['auto', 'Asia/Ho_Chi_Minh', 'Etc/UTC']
-            const next = order[(order.indexOf(timezoneMode) + 1) % order.length]
-            setTimezoneMode(next)
-            pushToast(
-              'info',
-              next === 'Asia/Ho_Chi_Minh'
-                ? 'Múi giờ biểu đồ: UTC+7 (Giờ Việt Nam)'
-                : next === 'Etc/UTC'
-                  ? 'Múi giờ biểu đồ: UTC (Quốc tế)'
-                  : 'Múi giờ biểu đồ: Tự động theo sàn',
-            )
-          }}
-          title="Đổi múi giờ biểu đồ (Tự động / UTC+7 Việt Nam / UTC)"
-        >
-          <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">
-            {timezoneMode === 'Asia/Ho_Chi_Minh' ? 'UTC+7' : timezoneMode === 'Etc/UTC' ? 'UTC' : 'Auto TZ'}
-          </span>
-        </button>
-
         {/* Export PNG */}
         <button
           type="button"
@@ -916,7 +1045,7 @@ export const TopHeader: React.FC = () => {
             }
           >
             {dataStatus?.offlineMode ? (
-              <WifiOff aria-hidden="true" className="w-4 h-4 text-[#FBC02D]" />
+              <WifiOff aria-hidden="true" className="w-4 h-4" style={{ color: 'var(--tv-warn-text)' }} />
             ) : (
               <Wifi aria-hidden="true" className="w-4 h-4 text-[#089981]" />
             )}
@@ -964,7 +1093,7 @@ export const TopHeader: React.FC = () => {
                   className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                   style={{
                     backgroundColor: dataStatus?.offlineMode ? 'rgba(251, 192, 45, 0.16)' : 'var(--tv-up-soft)',
-                    color: dataStatus?.offlineMode ? '#FBC02D' : 'var(--tv-up)',
+                    color: dataStatus?.offlineMode ? 'var(--tv-warn-text)' : 'var(--tv-up)',
                   }}
                 >
                   {dataStatus?.offlineMode ? 'OFFLINE' : 'ONLINE + CACHE'}
@@ -994,14 +1123,14 @@ export const TopHeader: React.FC = () => {
                           <span
                             className="font-semibold"
                             style={{
-                              color: dataStatus.freshness.stale_series > 0 ? '#FBC02D' : 'var(--tv-up)',
+                              color: dataStatus.freshness.stale_series > 0 ? 'var(--tv-warn-text)' : 'var(--tv-up)',
                             }}
                           >
                             {dataStatus.freshness.fresh_series}/{dataStatus.freshness.total_vn_d1_series} mới
                           </span>
                         </div>
                         {dataStatus.freshness.stale_series > 0 && (
-                          <div className="text-[10px] mt-0.5" style={{ color: '#FBC02D' }}>
+                          <div className="text-[10px] mt-0.5" style={{ color: 'var(--tv-warn-text)' }}>
                             {dataStatus.freshness.stale_series} mã VN cũ (trung vị {dataStatus.freshness.median_latest_date ?? '—'})
                           </div>
                         )}
@@ -1497,6 +1626,21 @@ export const TopHeader: React.FC = () => {
           title="Ẩn/Hiện Bảng Watchlist & Chi tiết mã bên phải"
         >
           <PanelRight className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={toggleSumiAgentDrawer}
+          data-active={sumiAgentOpen}
+          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
+          style={{
+            backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+            borderColor: 'rgba(41, 98, 255, 0.45)',
+            color: sumiAgentOpen ? '#FFFFFF' : '#2962FF',
+          }}
+          title="Mở/Đóng Cộng sự AI Sumi Agent (⌘J / Ctrl+J)"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>Sumi AI</span>
         </button>
       </div>
     </header>

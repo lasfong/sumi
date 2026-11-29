@@ -45,7 +45,7 @@ export const BottomTradingDock: React.FC = () => {
         className="flex items-center justify-between px-2 shrink-0"
         style={{ height: 32, borderBottom: bottomDockOpen ? '1px solid var(--tv-border)' : 'none' }}
       >
-        <div role="tablist" aria-label="Các công cụ giao dịch" className="flex items-center h-full gap-1 overflow-x-auto">
+        <div role="tablist" aria-label="Các công cụ giao dịch" className="flex items-center h-full gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
           {DOCK_TABS.map(({ id, label, Icon }) => (
             <button
               key={id}

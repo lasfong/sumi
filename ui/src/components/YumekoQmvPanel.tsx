@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Briefcase,
@@ -31,7 +31,7 @@ function verdictStyle(v: Kt01GateVerdict): { bg: string; color: string } {
     case 'PASS':
       return { bg: 'rgba(8, 153, 129, 0.2)', color: '#089981' }
     case 'WAIT_PULLBACK':
-      return { bg: 'rgba(251, 192, 45, 0.2)', color: '#FBC02D' }
+      return { bg: 'rgba(251, 192, 45, 0.2)', color: 'var(--tv-warn-text)' }
     case 'REJECT':
       return { bg: 'rgba(242, 54, 69, 0.2)', color: '#F23645' }
     default:
@@ -61,34 +61,59 @@ export const YumekoQmvPanel: React.FC = () => {
   const [exportCheckRes, setExportCheckRes] = useState<ResearchExportVerificationDto | null>(null)
   const [checkingDir, setCheckingDir] = useState(false)
   const [askingYumeko, setAskingYumeko] = useState(false)
+  const requestSeqRef = useRef(0)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const replay = useWorkspaceStore((s) => s.replay)
+
+  useEffect(() => {
+    const tk = activePane?.ticker
+    if (!tk) return
+    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+    const seq = ++requestSeqRef.current
+    void loadYumekoForActiveTicker().finally(() => {
+      if (seq !== requestSeqRef.current) return
+    })
+  }, [activePane?.ticker, yumekoAsOf, replay?.active, loadYumekoForActiveTicker])
 
   const handleAskYumekoAi = async () => {
     if (askingYumeko || !activePane) return
+    if (activePane.ticker.startsWith('MÃ ẨN') && !replay?.active) return
+    const seq = ++requestSeqRef.current
     setAskingYumeko(true)
     try {
       const res = await api.yumekoAskAi(activePane.ticker, activePane.interval, yumekoAsOf)
+      if (seq !== requestSeqRef.current) return
       if (res.verdictReceipt) {
         useWorkspaceStore.setState({ lastExportedReceipt: res.verdictReceipt })
         void useWorkspaceStore.getState().refreshExportedVerdicts()
       }
       pushToast('success', res.launch.message)
     } catch (err) {
+      if (seq !== requestSeqRef.current) return
       pushToast('error', `Không thể mở Yumeko AI: ${String(err)}`)
     } finally {
-      setAskingYumeko(false)
+      if (seq === requestSeqRef.current) {
+        setAskingYumeko(false)
+      }
     }
   }
-  const replay = useWorkspaceStore((s) => s.replay)
+
   if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
     return (
       <div className="flex flex-col items-center justify-center flex-1 p-4 text-center gap-2 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-        <div className="font-semibold text-[12.5px]" style={{ color: 'var(--tv-text-primary)' }}>
-          Chế độ Luyện Mù đang ẩn ngữ cảnh Yumeko
+        <div
+          className="px-2.5 py-1.5 rounded font-bold text-[11.5px]"
+          style={{
+            backgroundColor: 'rgba(251, 192, 45, 0.14)',
+            border: '1px solid rgba(180, 83, 9, 0.35)',
+            color: 'var(--tv-warn-text)',
+          }}
+        >
+          🔒 Đang Thi Mù Dojo — Ẩn Danh Mục Chống Lộ Đề
         </div>
         <p className="m-0">
-          Toàn bộ dữ liệu cơ bản, Blackbox và danh tính mã đang được khóa để đảm bảo phản xạ Price Action thuần khiết. Nhấn "Lật mở mã thật" trên thanh Replay để xem kết quả.
+          Toàn bộ dữ liệu cơ bản, Blackbox và danh tính mã đang được khóa để đảm bảo phản xạ Price Action thuần khiết. Nhấn &ldquo;Lật Mở Mã Thật&rdquo; trên thanh Replay để xem kết quả.
         </p>
       </div>
     )
@@ -163,7 +188,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <div className="flex items-center gap-1.5 min-w-0">
             <ShieldCheck
               className="w-3.5 h-3.5 shrink-0"
-              style={{ color: yumekoStatus?.available ? '#089981' : '#FBC02D' }}
+              style={{ color: yumekoStatus?.available ? '#089981' : 'var(--tv-warn-text)' }}
             />
             <span className="font-semibold text-[11.5px] truncate">
               Yumeko Top-Down ({yumekoContext?.symbol ?? activePane.ticker.split(':')[1] ?? activePane.ticker})
@@ -187,7 +212,7 @@ export const YumekoQmvPanel: React.FC = () => {
             className="px-1.5 py-0.5 rounded font-semibold"
             style={{
               backgroundColor: isReal ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.16)',
-              color: isReal ? '#089981' : '#FBC02D',
+              color: isReal ? '#089981' : 'var(--tv-warn-text)',
             }}
           >
             {isReal ? '✓ QMV Blackbox Thật' : '⚠ OHLCV Proxy Fallback'}

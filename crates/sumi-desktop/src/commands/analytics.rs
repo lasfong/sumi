@@ -16,7 +16,10 @@ use sumi_core::indicators::{
 };
 use sumi_core::journal::{
     ChecklistState, JournalAnalytics, JournalEntry, JournalEntrySource, JournalEntryStatus,
-    MistakeTag, SetupTag, TradeJournalStore, TradePlanInput, VnPriceUnit, compute_trade_plan,
+    MistakeTag, NukidaEntryTriggerKind, NukidaFactorAuditRecord, NukidaQuarantineStatsReport,
+    SetupTag, TradeJournalStore, TradePlanInput, TrancheOrderTicket, VnPriceUnit,
+    add_vn_trading_days, compute_nukida_quarantined_journal_stats, compute_qmv_tranche_tickets,
+    compute_trade_plan,
 };
 use sumi_core::model::Candle;
 use sumi_core::scanner::breadth::{
@@ -729,6 +732,11 @@ pub struct TradePlanResponseDto {
     pub net_r_multiple: f64,
     pub required_win_rate_pct: f64,
     pub settlement_timestamp_ms: Option<i64>,
+    pub t3_review_timestamp_ms: Option<i64>,
+    pub rr_gate_passed: bool,
+    pub breakeven_1r_trigger_price: f64,
+    pub runaway_1_5r_cancel_price: f64,
+    pub tranche_tickets: Vec<TrancheOrderTicket>,
     pub affordable: bool,
     pub warnings: Vec<String>,
 }
@@ -817,6 +825,16 @@ pub(crate) fn compute_trade_plan_inner(
     let plan = compute_trade_plan(&core_in)
         .map_err(|e| DesktopError::Validation(e.message().to_owned()))?;
 
+    let tranche_tickets = compute_qmv_tranche_tickets(&plan);
+    let risk_pts = (plan.snapped_entry - plan.snapped_stop).abs();
+    let breakeven_1r_trigger_price = plan.snapped_entry + plan.side.sign() * risk_pts;
+    let runaway_1_5r_cancel_price = plan.snapped_entry + plan.side.sign() * 1.5 * risk_pts;
+    let t3_review_timestamp_ms = if is_masked_blind || !venue.is_vn_cash_equity() {
+        None
+    } else {
+        effective_entry_secs.map(|ts| add_vn_trading_days(ts, 3) * 1_000)
+    };
+
     Ok(TradePlanResponseDto {
         ticker: if is_masked_blind {
             trimmed_ticker.to_owned()
@@ -852,6 +870,11 @@ pub(crate) fn compute_trade_plan_inner(
         } else {
             plan.settlement_timestamp.map(|s| s * 1_000)
         },
+        t3_review_timestamp_ms,
+        rr_gate_passed: plan.net_r_multiple > 1.0,
+        breakeven_1r_trigger_price,
+        runaway_1_5r_cancel_price,
+        tranche_tickets,
         affordable: plan.affordable,
         warnings: plan.warnings.into_iter().map(|w| w.description()).collect(),
     })
@@ -999,6 +1022,8 @@ pub struct JournalAnalyticsResponseDto {
     pub ticker: String,
     pub analytics: JournalAnalytics,
     pub equity_points: Vec<JournalEquityPointDto>,
+    pub nukida_stats: NukidaQuarantineStatsReport,
+    pub nukida_audits: Vec<NukidaFactorAuditRecord>,
 }
 
 fn hydrate_journal_entries(
@@ -1105,7 +1130,173 @@ pub async fn broker_get_journal_analytics(
         ticker: broker.ticker.clone(),
         analytics,
         equity_points,
+        nukida_stats: {
+            // Merge persisted Nukida audits with un-audited closed trades (defaulting to non-quarantined)
+            let saved_map: HashMap<u64, NukidaFactorAuditRecord> = state
+                .workspace
+                .list_nukida_audits(&broker.ticker)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.trade_id, r))
+                .collect();
+            let anns: HashMap<u64, crate::workspace_db::JournalAnnotationRecord> = state
+                .workspace
+                .list_journal_annotations(&broker.ticker)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.trade_id, a))
+                .collect();
+            let merged: Vec<NukidaFactorAuditRecord> = broker
+                .session
+                .closed_trades()
+                .iter()
+                .map(|tr| {
+                    if let Some(mut s) = saved_map.get(&tr.trade_id).cloned() {
+                        s.net_pnl = tr.net_pnl;
+                        s.realized_r = tr.r_multiple.unwrap_or(s.realized_r);
+                        s
+                    } else {
+                        let mistake_q = anns
+                            .get(&tr.trade_id)
+                            .is_some_and(|a| !a.mistake_tag.is_empty() && a.mistake_tag != "None");
+                        let est_r = tr.r_multiple.unwrap_or(tr.return_pct / 4.0);
+                        NukidaFactorAuditRecord {
+                            trade_id: tr.trade_id,
+                            ticker: broker.ticker.clone(),
+                            entry_trigger: NukidaEntryTriggerKind::MarketClose,
+                            internal_factors_mask: 0b0000_1111,
+                            external_factors_mask: 0b0000_0111,
+                            mfe_max_r_before_sl: est_r.max(0.0).clamp(0.0, 10.0),
+                            realized_r: est_r,
+                            net_pnl: tr.net_pnl,
+                            is_rule_violation_quarantined: mistake_q,
+                            violation_reason: String::new(),
+                            updated_at_ms: 0,
+                        }
+                    }
+                })
+                .collect();
+            compute_nukida_quarantined_journal_stats(&merged)
+        },
+        nukida_audits: state
+            .workspace
+            .list_nukida_audits(&broker.ticker)
+            .unwrap_or_default(),
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertNukidaAuditInputDto {
+    pub ticker: String,
+    pub trade_id: u64,
+    pub entry_trigger: Option<String>,
+    pub internal_factors_mask: Option<u8>,
+    pub external_factors_mask: Option<u8>,
+    pub mfe_max_r_before_sl: Option<f64>,
+    pub realized_r: Option<f64>,
+    pub net_pnl: Option<f64>,
+    pub is_rule_violation_quarantined: bool,
+    pub violation_reason: Option<String>,
+}
+
+#[tauri::command]
+pub async fn upsert_nukida_journal_audit_cmd(
+    state: State<'_, AppState>,
+    input: UpsertNukidaAuditInputDto,
+) -> DesktopResult<NukidaFactorAuditRecord> {
+    let entry_trigger = match input
+        .entry_trigger
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("early") => NukidaEntryTriggerKind::Early,
+        Some("limit" | "limit_retest" | "limitretest") => NukidaEntryTriggerKind::LimitRetest,
+        _ => NukidaEntryTriggerKind::MarketClose,
+    };
+    let rec = NukidaFactorAuditRecord {
+        trade_id: input.trade_id,
+        ticker: input.ticker,
+        entry_trigger,
+        internal_factors_mask: input.internal_factors_mask.unwrap_or(0),
+        external_factors_mask: input.external_factors_mask.unwrap_or(0),
+        mfe_max_r_before_sl: input.mfe_max_r_before_sl.unwrap_or(0.0),
+        realized_r: input.realized_r.unwrap_or(0.0),
+        net_pnl: input.net_pnl.unwrap_or(0.0),
+        is_rule_violation_quarantined: input.is_rule_violation_quarantined,
+        violation_reason: input.violation_reason.unwrap_or_default(),
+        updated_at_ms: 0,
+    };
+    state.workspace.upsert_nukida_audit(rec)
+}
+
+#[tauri::command]
+pub async fn evaluate_dojo_scorecard_cmd(
+    state: State<'_, AppState>,
+    ticker: String,
+    interval: String,
+) -> DesktopResult<sumi_core::dojo::DojoDisciplineScorecard> {
+    let replay_linked = ensure_broker_synced(&state, &ticker, &interval).await?;
+    let broker = if replay_linked {
+        state.replay_broker.lock().await
+    } else {
+        state.broker.lock().await
+    };
+    let idx = broker
+        .cursor_index
+        .min(broker.base_candles.len().saturating_sub(1));
+    Ok(sumi_core::dojo::evaluate_dojo_discipline_score(
+        &broker.base_candles,
+        idx,
+        broker.session.config.initial_cash,
+        broker.session.closed_trades(),
+        broker.session.open_position(),
+    ))
+}
+
+#[tauri::command]
+pub async fn list_dojo_themes_cmd() -> DesktopResult<Vec<sumi_core::dojo::DojoScenarioThemeMetaDto>>
+{
+    Ok(sumi_core::dojo::DojoScenarioTheme::ALL
+        .iter()
+        .map(|t| t.meta())
+        .collect())
+}
+
+#[tauri::command]
+pub async fn save_dojo_static_sample_cmd(
+    state: State<'_, AppState>,
+    alias_or_ticker: String,
+    cursor_bar_index: usize,
+    pattern_tag: String,
+    entry_mode: String,
+    estimated_rr: f64,
+    note: Option<String>,
+) -> DesktopResult<sumi_core::dojo::DojoStaticSampleTag> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let sample = sumi_core::dojo::DojoStaticSampleTag {
+        id: format!("dojo_smp_{now_ms}"),
+        alias_or_ticker: alias_or_ticker.trim().to_owned(),
+        cursor_bar_index,
+        pattern_tag,
+        entry_mode,
+        estimated_rr: estimated_rr.clamp(0.0, 20.0),
+        note: note.unwrap_or_default(),
+        created_at_ms: now_ms,
+    };
+    state.workspace.save_dojo_static_sample(&sample)?;
+    Ok(sample)
+}
+
+#[tauri::command]
+pub async fn list_dojo_static_samples_cmd(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> DesktopResult<Vec<sumi_core::dojo::DojoStaticSampleTag>> {
+    state
+        .workspace
+        .list_dojo_static_samples(limit.unwrap_or(100))
 }
 
 #[tauri::command]
@@ -1141,6 +1332,270 @@ pub async fn compute_replay_debrief_cmd(
         idx,
         cutoff,
     ))
+}
+
+// ============================================================================
+// 6. Unified QMV × Medio × Nukida Chart Co-Pilot & Fox DNA (`Milestone M2`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QmvPaCopilotResponseDto {
+    pub ticker: String,
+    pub interval: String,
+    pub blind_masked: bool,
+    pub replay_locked: bool,
+    pub diagnosis: Option<sumi_core::fox_dna::QmvPaUnifiedDiagnosis>,
+}
+
+/// Computes the Unified `QMV × Medio × Nukida` Diagnosis + `Fox DNA` strictly causally (`<= cutoff`).
+/// When `True Blind Replay Drill` is unrevealed, runs exclusively on the normalized blind bars
+/// (`vnindex = None`, `unadjusted_close = None`) with zero ticker, date, or fundamental spoiler!
+#[tauri::command]
+pub async fn compute_qmv_pa_copilot_cmd(
+    state: State<'_, AppState>,
+    ticker: String,
+    interval: String,
+    as_of_date: Option<String>,
+) -> DesktopResult<QmvPaCopilotResponseDto> {
+    let iv: Interval = interval.parse()?;
+
+    // 1. Active Bar Replay / Blind Drill causal guard BEFORE `SymbolKey::parse`
+    let replay_hit: Option<(String, bool, Vec<OhlcvBar>)> = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().and_then(|rt| {
+            if !rt.controller.is_active() {
+                return None;
+            }
+            if let Some(ref bd) = rt.blind_drill
+                && bd.enabled
+                && !bd.revealed
+                && (bd.alias_code == ticker || rt.ticker.eq_ignore_ascii_case(&ticker))
+            {
+                let bars =
+                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                return Some((bd.alias_code.clone(), true, bars));
+            }
+            if rt.ticker.eq_ignore_ascii_case(ticker.trim()) {
+                let bars =
+                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                return Some((rt.ticker.clone(), false, bars));
+            }
+            None
+        })
+    };
+
+    if let Some((disp_ticker, blind_masked, bars)) = replay_hit {
+        let iv_str = iv.as_str().to_owned();
+        let store = state.market_store.clone();
+        return tokio::task::spawn_blocking(move || {
+            let candles: Vec<Candle> = bars.iter().map(|b| b.to_core_candle(iv)).collect();
+            let vni_candles: Option<Vec<Candle>> = if blind_masked {
+                None
+            } else {
+                let vni_sym = SymbolKey::new("HOSE", "VNINDEX").ok();
+                let cutoff_ms = bars.last().map(|b| b.timestamp);
+                vni_sym.and_then(|vk| {
+                    let mode = match cutoff_ms {
+                        Some(cut) => BarQueryMode::Forward {
+                            before_ms: cut.saturating_add(1),
+                        },
+                        None => BarQueryMode::Init,
+                    };
+                    store
+                        .query_bars(&SeriesKey::new(&vk, iv, Adjustment::Splits), mode, 400)
+                        .ok()
+                        .map(|p| p.bars.iter().map(|b| b.to_core_candle(iv)).collect())
+                })
+            };
+            let venue_limit = if blind_masked {
+                0.0
+            } else if disp_ticker.starts_with("HNX:VN30F") {
+                0.07
+            } else if disp_ticker.starts_with("HNX:") {
+                0.10
+            } else if disp_ticker.starts_with("UPCOM:") {
+                0.15
+            } else if disp_ticker.starts_with("HOSE:") {
+                0.07
+            } else {
+                0.0
+            };
+            let is_replay_t0 = !blind_masked
+                && (disp_ticker.contains("VN30F")
+                    || disp_ticker.contains("VN100F")
+                    || disp_ticker.starts_with("BINANCE:")
+                    || disp_ticker.starts_with("OKX:")
+                    || disp_ticker.starts_with("BYBIT:"));
+            let diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+                (!blind_masked).then_some(disp_ticker.as_str()),
+                &candles,
+                vni_candles.as_deref(),
+                None,
+                venue_limit,
+                None,
+                is_replay_t0,
+            );
+            Ok(QmvPaCopilotResponseDto {
+                ticker: disp_ticker,
+                interval: iv_str,
+                blind_masked,
+                replay_locked: true,
+                diagnosis,
+            })
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    }
+
+    // 2. Synthetic formula expressions
+    if sumi_data::is_synthetic_expression(&ticker) {
+        let parsed = sumi_data::parse_expression(&ticker)?;
+        let bars = crate::commands::market::load_expression_bars(
+            &state,
+            &parsed,
+            iv,
+            Adjustment::Splits,
+            400,
+            None,
+        )
+        .await?;
+        let candles: Vec<Candle> = bars.iter().map(|b| b.to_core_candle(iv)).collect();
+        let diagnosis =
+            sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis(&candles, None, None, 0.0);
+        return Ok(QmvPaCopilotResponseDto {
+            ticker: parsed.canonical,
+            interval: iv.as_str().to_owned(),
+            blind_masked: false,
+            replay_locked: false,
+            diagnosis,
+        });
+    }
+
+    // 3. Standard symbol path (honoring optional `as_of_date` PIT lock)
+    let sym = SymbolKey::parse(&ticker)?;
+    let store = state.market_store.clone();
+    let norm_ticker = sym.ticker();
+    let iv_str = iv.as_str().to_owned();
+    let cutoff_ms = as_of_date
+        .as_deref()
+        .map(str::trim)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|d| d.and_hms_opt(23, 59, 59))
+        .map(|dt| dt.and_utc().timestamp_millis());
+
+    tokio::task::spawn_blocking(move || {
+        let mode = match cutoff_ms {
+            Some(cut) => BarQueryMode::Forward {
+                before_ms: cut.saturating_add(1),
+            },
+            None => BarQueryMode::Init,
+        };
+        let mut bars = store
+            .query_bars(&SeriesKey::new(&sym, iv, Adjustment::Splits), mode, 1_000)
+            .map(|p| p.bars)
+            .unwrap_or_default();
+
+        // BUG-V32-009: Align `1D` bar source 1:1 with `market::get_bars` (including verified `dnse_real`
+        // fresh/PIT bars from `YumekoReadOnlyBridge`) so Canvas TS and Rust Co-Pilot always evaluate
+        // the exact same 1,000-bar sequence (zero 1-bar discrepancy on `HOSE:VCB`, etc.)!
+        if iv == Interval::D1 {
+            let pit_as_of = as_of_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+            if let Ok(Some(dnse)) = bridge.load_dnse_ohlcv_series(&norm_ticker, pit_as_of)
+                && !dnse.sumi_bars.is_empty()
+            {
+                if pit_as_of.is_some() {
+                    let first_dnse_ts = dnse.sumi_bars.first().unwrap().timestamp;
+                    let mut stitched: Vec<OhlcvBar> = bars
+                        .into_iter()
+                        .filter(|b| b.timestamp < first_dnse_ts)
+                        .collect();
+                    stitched.extend(dnse.sumi_bars);
+                    if let Some(cut) = cutoff_ms {
+                        stitched.retain(|b| b.timestamp <= cut);
+                    }
+                    let start = stitched.len().saturating_sub(1_000);
+                    bars = stitched[start..].to_vec();
+                } else if let Some(last_dnse) = dnse.sumi_bars.last()
+                    && bars
+                        .last()
+                        .is_none_or(|b| last_dnse.timestamp > b.timestamp)
+                {
+                    let last_local = bars.last().map_or(i64::MIN, |b| b.timestamp);
+                    bars.extend(
+                        dnse.sumi_bars
+                            .into_iter()
+                            .filter(|b| b.timestamp > last_local),
+                    );
+                    let start = bars.len().saturating_sub(1_000);
+                    if start > 0 {
+                        bars.drain(..start);
+                    }
+                }
+            }
+        }
+        let candles: Vec<Candle> = bars.iter().map(|b| b.to_core_candle(iv)).collect();
+
+        let vni_candles: Option<Vec<Candle>> = SymbolKey::new("HOSE", "VNINDEX")
+            .ok()
+            .and_then(|vk| {
+                store
+                    .query_bars(&SeriesKey::new(&vk, iv, Adjustment::Splits), mode, 1_000)
+                    .ok()
+                    .map(|p| p.bars.iter().map(|b| b.to_core_candle(iv)).collect())
+            })
+            .filter(|v: &Vec<Candle>| v.len() >= 25);
+
+        let unadj_close = store
+            .query_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+                mode,
+                1,
+            )
+            .ok()
+            .and_then(|p| p.bars.last().map(|b| b.close));
+
+        let is_deriv_t0 = sym.symbol.starts_with("VN30F")
+            || sym.symbol.ends_with("F1!")
+            || matches!(
+                sym.exchange.as_str(),
+                "BINANCE" | "BYBIT" | "OKX" | "CRYPTO"
+            );
+        let venue_limit = match sym.exchange.as_str() {
+            "HOSE" => 0.07,
+            "HNX" if sym.symbol.starts_with("VN30F") => 0.07,
+            "HNX" => 0.10,
+            "UPCOM" => 0.15,
+            _ => 0.0,
+        };
+        let known_tier = (!is_deriv_t0)
+            .then(|| lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier))
+            .flatten();
+
+        let diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+            Some(sym.symbol.as_str()),
+            &candles,
+            vni_candles.as_deref(),
+            unadj_close,
+            venue_limit,
+            known_tier,
+            is_deriv_t0,
+        );
+
+        Ok(QmvPaCopilotResponseDto {
+            ticker: norm_ticker,
+            interval: iv_str,
+            blind_masked: false,
+            replay_locked: cutoff_ms.is_some(),
+            diagnosis,
+        })
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
 #[cfg(test)]

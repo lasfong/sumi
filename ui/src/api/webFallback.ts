@@ -522,6 +522,10 @@ export const webFallbackApi = {
   },
 
   replayRevealBlindDrill(): ReplaySnapshotResponse {
+    const prevAlias = webReplay?.ticker ?? 'MÃ ẨN'
+    if (webReplay) {
+      webReplay.ticker = 'HOSE:FPT'
+    }
     return {
       active: Boolean(webReplay),
       status: 'Paused',
@@ -536,7 +540,7 @@ export const webFallbackApi = {
       broker: null,
       blindDrill: {
         enabled: true,
-        aliasCode: webReplay?.ticker ?? 'MÃ ẨN',
+        aliasCode: prevAlias,
         priceScale: 1,
         revealed: true,
         realTicker: 'HOSE:FPT',
@@ -896,6 +900,11 @@ export const webFallbackApi = {
       qmv_s4: 'QMV S4 — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)',
       qmv_s5: 'QMV S5 — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên',
       qmv_s6: 'QMV S6 — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)',
+      qmv_s7: 'QMV S7 — Mua Chỉnh Sóng Đẹp Tụt Dải BB(15, 2) Lần 2',
+      qmv_s8: 'QMV S8 — Vượt Nền & Retest Đổi Vai Kháng Cự -> Hỗ Trợ (2A2)',
+      pa_s9_medio: 'Medio PA S9 — Đón Kết Thúc Sóng Hồi (CHoCH) Tại Keylevel Vàng',
+      pa_s10_tam_hop: 'Tam Hợp S10 — Medio Keylevel × VPA Cạn Cung × Nukida 123BO',
+      pa_s11_two_way: 'Phái Sinh S11 — Medio Đa Khung × Nukida 123BO 2 Chiều (T+0)',
       sma_ema: 'SMA/EMA Trend Crossover',
       rsi_mean_rev: 'RSI Mean Reversion',
       macd: 'MACD Momentum',
@@ -1021,6 +1030,21 @@ export const webFallbackApi = {
       robustness: 'Robust',
       equityCurve,
       trades,
+      mfeOptimalR: {
+        sampleSize: trades.length,
+        optimalTargetR: 2.5,
+        maxExpectedNetR: 0.62,
+        medianMfeR: 2.3,
+        rows: [1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].map((targetR) => {
+          const hitRatePct = Math.max(8, 78 - targetR * 7.2)
+          return {
+            targetR,
+            hitCount: Math.round((trades.length * hitRatePct) / 100),
+            hitRatePct,
+            expectedNetR: (hitRatePct / 100) * targetR - (1 - hitRatePct / 100),
+          }
+        }),
+      },
     }
   },
 
@@ -1091,6 +1115,9 @@ export const webFallbackApi = {
       { id: 'vol.rvol_spike_2x', astAlias: 'vol_2x', labelEn: 'Volume Spike >= 2.0x', labelVi: 'Đột biến Khối lượng >= 2.0x', description: 'Relative volume surge above 2x 20-bar mean', category: 'volume', categoryLabel: 'Relative Volume', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20 },
       { id: 'ichi.kumo_breakout', astAlias: 'kumo_brk', labelEn: 'Ichimoku Kumo Breakout', labelVi: 'Phá vỡ Đám mây Ichimoku (Kumo)', description: 'Close breaks above Senkou Span A & B cloud', category: 'ichimoku', categoryLabel: 'Ichimoku Kinko Hyo', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 52 },
       { id: 'pattern.bb_squeeze_breakout', astAlias: 'bb_sqz_brk', labelEn: 'Bollinger Squeeze Breakout', labelVi: 'Bứt phá Nén Bollinger Bands', description: 'Volatility expansion breakout', category: 'pattern', categoryLabel: 'Candlestick & Volatility Patterns', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20 },
+      { id: 'qmv.v2.blackbox_star_4plus', astAlias: 'qmv_bb_4star', labelEn: 'QMV Blackbox >= 4 Stars Improving', labelVi: 'QMV Hộp Đen ≥ 4★ + Tốt Hơn', description: 'Asymmetric QMV Blackbox v2 >= 4 stars', category: 'flow', categoryLabel: 'Order Flow Proxy', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 25, isQmvCore: true, isOhlcvProxy: true },
+      { id: 'pa.medio_pullback_end_choch', astAlias: 'medio_choch', labelEn: 'Medio PA Pullback Ended CHoCH', labelVi: 'Medio PA — Kết Thúc Sóng Hồi (CHoCH)', description: 'Medio Important Keylevel CHoCH', category: 'structure', categoryLabel: 'Market & Candle Structure', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 15, isQmvCore: true },
+      { id: 'pa.nukida_123bo_bull_trigger', astAlias: 'nukida_123bo', labelEn: 'Nukida PA 123BO Bullish Breakout', labelVi: 'Nukida PA — Phá Vỡ 123BO Mua + VPA SMA5', description: 'Validated 1-1prime-2-3-BO Long', category: 'pattern', categoryLabel: 'Candlestick & Volatility Patterns', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20, isQmvCore: true },
     ]
   },
 
@@ -1098,21 +1125,34 @@ export const webFallbackApi = {
     const q = (input.searchQuery ?? '').trim().toUpperCase()
     const ex = input.exchangeFilter.toUpperCase()
     const regimeTarget = (input.regimeFilter ?? '').trim().toLowerCase()
-    const rows = CURATED_SYMBOLS.filter((s) => s.marketType === 'stock')
+    const sgTarget = (input.sectorGroupFilter ?? '').trim().toUpperCase()
+    const mtTarget = (input.moneyTierFilter ?? '').trim().toUpperCase()
+    const ptTarget = (input.priceTierFilter ?? '').trim().toUpperCase()
+    const hideBoCung = Boolean(input.hideBoCung)
+    const groups = ['GROUP_1', 'GROUP_2', 'GROUP_3']
+    const tiers = ['DT1', 'DT2', 'DT3']
+
+    const allRows = CURATED_SYMBOLS.filter((s) => s.marketType === 'stock')
       .filter((s) => {
         if (ex === 'WATCHLIST') return !input.tickers?.length || input.tickers.includes(s.ticker)
-        if (ex === 'ALL') return ['HOSE', 'HNX', 'UPCOM'].includes(s.exchange)
+        if (['ALL', 'ALL_VN', 'QMV60', 'QMV30', 'DT1', 'DT2', 'DT3'].includes(ex)) {
+          return ['HOSE', 'HNX', 'UPCOM'].includes(s.exchange)
+        }
         return s.exchange === ex
       })
-      .filter((s) => !q || s.symbol.includes(q) || s.description.toUpperCase().includes(q))
       .map((s, idx) => {
         const res = this.resolveSymbol(s.ticker)
+        const closePx = res.lastPrice ?? s.basePrice
+        const sg = groups[idx % 3]
+        const mt = tiers[idx % 3]
+        const isBoCung = idx % 11 === 10
+        const stars = 2 + (idx % 4)
         return {
           ticker: s.ticker,
           exchange: s.exchange,
           symbol: s.symbol,
           description: s.description,
-          lastClose: res.lastPrice ?? s.basePrice,
+          lastClose: closePx,
           changePct: res.changePercent ?? 0,
           lastVolume: res.volume ?? 1500000,
           rvol20: 1.1 + ((idx * 37) % 18) / 10,
@@ -1124,18 +1164,123 @@ export const webFallbackApi = {
           healthScore: 35 + ((idx * 23) % 55),
           bullishSignals: 3 + (idx % 6),
           bearishSignals: idx % 3,
-          matchedSignals: ['Giao cắt Vàng SMA20/EMA50', 'Phá vỡ Đám mây Ichimoku'],
+          matchedSignals: ['QMV Hộp Đen ≥ 4★ + Tốt Hơn', 'Medio PA — Kết Thúc Sóng Hồi'],
           selectedSignalValue: input.signalId ? 'BULL' : null,
           lastTimestampMs: Date.now(),
+          qmvSectorGroup: sg,
+          qmvSectorLabel: sg === 'GROUP_1' ? 'Ngân hàng' : sg === 'GROUP_2' ? 'Công nghệ' : 'Điện & Tiện ích',
+          moneyTier: mt,
+          priceTier: closePx < 10_000 ? 'UNDER_10K' : 'OVER_50K',
+          starRating: stars,
+          starMomentum: stars >= 4 ? 'Tốt hơn' : 'Ổn định',
+          isBoCung,
+          boCungScore: isBoCung ? 74 : 18,
+          rawUnadjustedClose: closePx,
+          isPennyUnder10kRaw: closePx < 10_000,
+          safetyPassed: true,
+          safetySummary: 'Đạt chuẩn an toàn',
+          beneishMScore: -2.48,
+          beneishManipulatorRisk: false,
+          paMedioTrend: 'UP',
+          paNukidaSignal: idx % 4 === 0 ? '123BO_LONG' : null,
         }
       })
-      .filter((r) => !regimeTarget || r.regime.toLowerCase() === regimeTarget)
+
+    let boCungHiddenCount = 0
+    const rows = allRows.filter((r) => {
+      if (r.isBoCung && hideBoCung) {
+        boCungHiddenCount += 1
+        return false
+      }
+      if (q && !r.symbol.includes(q) && !r.description.toUpperCase().includes(q)) return false
+      if (regimeTarget && r.regime.toLowerCase() !== regimeTarget) return false
+      if (sgTarget && r.qmvSectorGroup !== sgTarget) return false
+      if (mtTarget && r.moneyTier !== mtTarget) return false
+      if (ptTarget && r.priceTier !== ptTarget) return false
+      return true
+    })
+
+    const cells = groups.flatMap((g) =>
+      tiers.map((t) => {
+        const sub = allRows.filter((r) => r.qmvSectorGroup === g && r.moneyTier === t)
+        const inflowPct = sub.length ? 62 : 0
+        return {
+          cellId: `${g}_${t}`,
+          sectorGroup: g,
+          moneyTier: t,
+          labelVi: `${g.replace('GROUP_', 'NN')} · ${t}`,
+          symbolCount: sub.length,
+          activeInflowCount: Math.ceil(sub.length * 0.62),
+          inflowPct,
+          avgStarRating: 3.6,
+          improvingCount: Math.ceil(sub.length * 0.5),
+          avgRet5dPct: 2.4,
+          flowAccel5d: 8.5,
+          heatScore: 28,
+          quadrantState: t === 'DT1' ? 'LEADING' : 'IMPROVING',
+          topTickers: sub.slice(0, 3).map((x) => x.symbol),
+        }
+      }),
+    )
+
     return {
-      totalCatalogSignals: 101,
-      scannedSymbols: rows.length,
+      totalCatalogSignals: 135,
+      scannedSymbols: allRows.length,
       matchedSymbols: rows.length,
-      elapsedMs: 14,
+      elapsedMs: 11,
       rows,
+      boCungHiddenCount,
+      replayLocked: false,
+      blindMasked: false,
+      marketBreadthBb: {
+        evaluatedTimestamp: Math.floor(Date.now() / 1000),
+        participatingCount: allRows.length,
+        bbs20Pct: 64.5,
+        bbs50Pct: 58.2,
+        bbs200Pct: 61.0,
+        bbs20Slope5d: 6.4,
+        mbaInflowPct: 61.5,
+        mbzFlowZ50: 62.0,
+        saturationWarning: false,
+        postDistributionBullTrap: false,
+        dt3OverheatWarning: false,
+        guardChangeRedAlert: false,
+        sentiment: 'BroadExpansion',
+        sentimentCode: 'BROAD_EXPANSION',
+        sentimentLabelVi: 'Lan tỏa Đồng thuận Sóng tăng',
+        exposureCeiling: 'FullThreeThirds',
+        exposureCode: '3/3',
+        exposureLabelVi: '3/3 Đồng thuận Sóng (Full 3 lô)',
+        maxExposurePct: 100,
+        headlineVi: 'Lan tỏa Đồng thuận Sóng tăng · BBS20 65% / BBS50 58% · Trần tỷ trọng 3/3',
+      },
+      nineBallRotation: {
+        evaluatedTimestamp: Math.floor(Date.now() / 1000),
+        cells,
+        pennyCell: {
+          cellId: 'PENNY_UNDER_10K',
+          sectorGroup: 'ALL',
+          moneyTier: 'PENNY',
+          labelVi: 'Ô thứ 10 · Trà đá (< 10.000đ)',
+          symbolCount: allRows.filter((r) => r.isPennyUnder10kRaw).length,
+          activeInflowCount: 0,
+          inflowPct: 25,
+          avgStarRating: 2.1,
+          improvingCount: 0,
+          avgRet5dPct: 0.4,
+          flowAccel5d: -2.0,
+          heatScore: -8,
+          quadrantState: 'LAGGING',
+          topTickers: [],
+        },
+        dt1InflowPct: 68,
+        dt2InflowPct: 60,
+        dt3InflowPct: 45,
+        dt3OverheatWarning: false,
+        guardChangeRedAlert: false,
+        leadingBallId: 'GROUP_1_DT1',
+        alertBannerVi: null,
+      },
     }
   },
 
@@ -1451,9 +1596,78 @@ export const webFallbackApi = {
       dn01Valuations: [],
       dm01RealHolding: null,
       dm01YumekoWatchlist: null,
+      dn01SafetyAudit: null,
       episodicTheses: [],
       dnsePitAvailable: false,
       gaps: ['Chưa kết nối Yumeko SQLite cục bộ — đang chạy chế độ độc lập (OHLCV Proxy).'],
+    }
+  },
+
+  prewarmPriorityIntraday() {
+    return {
+      requestedSeries: 315,
+      alreadyWarmSeries: 315,
+      fetchedSeries: 0,
+      totalBarsCached: 94500,
+      skippedOffline: 0,
+      failedSeries: 0,
+      errors: [],
+      elapsedMs: 8,
+    }
+  },
+
+  yumekoGetCorporateSafety(ticker: string, asOf: string | null) {
+    const sym = ticker.includes(':') ? ticker.split(':')[1] : ticker
+    return {
+      symbol: sym.toUpperCase(),
+      asOf,
+      dataAvailable: false,
+      periodsEvaluated: 0,
+      antiDelisting: {
+        passed: true,
+        lossTwoConsecutiveYears: false,
+        retainedDeficitExceedsCapital: false,
+        negativeBookEquity: false,
+        tradingRestrictionOrAuditWarning: false,
+        roeNegativeFiveYears: false,
+        failedReasons: [],
+      },
+      beneish: {
+        mScore: null,
+        zone: 'insufficient_data' as const,
+        dsri: null,
+        gmi: null,
+        aqi: null,
+        sgi: null,
+        depi: null,
+        sgai: null,
+        lvgi: null,
+        tata: null,
+        isPartialProxy: true,
+        redFlags: [],
+      },
+      allowInvesting: true,
+      allowSwingTrading: true,
+      allowPennySpeculation: true,
+    }
+  },
+
+  yumekoGetDivisionMap(_asOf: string | null) {
+    return {}
+  },
+
+  yumekoCalibrateBlackboxProxy(ticker: string, asOf: string | null) {
+    const sym = ticker.includes(':') ? ticker.split(':')[1] : ticker
+    return {
+      symbol: sym.toUpperCase(),
+      asOf,
+      overlappingDays: 0,
+      tmcDirectionAgreementPct: 0,
+      dspiPearsonCorr: 0,
+      bbStatusMatchPct: 0,
+      recommendedDemandAsymmetry: 1.15,
+      gridScores: [],
+      note: 'Web Preview — cần kết nối Yumeko SQLite thật để hiệu chuẩn tham số.',
     }
   },
 
@@ -1585,8 +1799,61 @@ export const webFallbackApi = {
       netRMultiple: netProfit / Math.max(1, actualRisk),
       requiredWinRatePct: 100 / (1 + Math.max(0.1, netProfit / Math.max(1, actualRisk))),
       settlementTimestampMs: Date.now() + 2 * 86_400_000,
+      t3ReviewTimestampMs: Date.now() + 3 * 86_400_000,
+      rrGatePassed: netProfit / Math.max(1, actualRisk) > 1.0,
+      breakeven1rTriggerPrice: input.entryPrice + (input.side === 'LONG' ? 1 : -1) * riskPerShare,
+      runaway15rCancelPrice: input.entryPrice + (input.side === 'LONG' ? 1.5 : -1.5) * riskPerShare,
+      trancheTickets:
+        qty >= 300
+          ? [
+              {
+                trancheIndex: 1,
+                labelVi: 'Lô 1/3 · Thăm Dò Tại Nền / Keylevel',
+                orderType: 'LO',
+                quantity: Math.ceil(qty / 300) * 100,
+                triggerPrice: input.entryPrice,
+                stopLoss: input.stopLoss,
+                takeProfit: input.targetPrice,
+                roleNoteVi: 'Vị thế lấy lợi thế T+2 về tài khoản trước',
+              },
+              {
+                trancheIndex: 2,
+                labelVi: 'Lô 2/3 · Gia Tăng Xác Nhận VPA (+1.5%)',
+                orderType: 'STOP',
+                quantity: Math.floor(qty / 300) * 100,
+                triggerPrice: Math.round((input.entryPrice * 1.015) / 100) * 100,
+                stopLoss: input.stopLoss,
+                takeProfit: input.targetPrice,
+                roleNoteVi: 'Khớp khi Cầu chủ động đẩy giá xác nhận',
+              },
+              {
+                trancheIndex: 3,
+                labelVi: 'Lô 3/3 · Đủ Kho Bứt Phá (+3.0%)',
+                orderType: 'STOP',
+                quantity: qty - Math.ceil(qty / 300) * 100 - Math.floor(qty / 300) * 100,
+                triggerPrice: Math.round((input.entryPrice * 1.03) / 100) * 100,
+                stopLoss: input.stopLoss,
+                takeProfit: input.targetPrice,
+                roleNoteVi: 'Hoàn tất 3/3 kho khi Breakout thực sự',
+              },
+            ]
+          : [
+              {
+                trancheIndex: 1,
+                labelVi: 'Lô Duy Nhất (100% KL kế hoạch)',
+                orderType: 'LO',
+                quantity: qty,
+                triggerPrice: input.entryPrice,
+                stopLoss: input.stopLoss,
+                takeProfit: input.targetPrice,
+                roleNoteVi: 'Vốn nhỏ (< 300 CP) — đi 1 lô chẵn 100 kèm SL cứng',
+              },
+            ],
       affordable: notional <= input.availableCash,
-      warnings: [],
+      warnings:
+        netProfit / Math.max(1, actualRisk) <= 1.0
+          ? ['Cảnh báo Kỷ luật QMV × Nukida: Net R:R <= 1.0R — không đạt cổng tối thiểu RR > 1.0.']
+          : [],
     }
   },
 
@@ -1657,6 +1924,30 @@ export const webFallbackApi = {
         setup_attribution: [],
       },
       equityPoints: [],
+      nukidaStats: {
+        validTradeCount: webBrokerClosed.length,
+        validWinCount: webBrokerClosed.filter((t) => t.trade.net_pnl > 0).length,
+        validLossCount: webBrokerClosed.filter((t) => t.trade.net_pnl < 0).length,
+        validWinRatePct: webBrokerClosed.length
+          ? (webBrokerClosed.filter((t) => t.trade.net_pnl > 0).length / webBrokerClosed.length) * 100
+          : 0,
+        validNetPnl: webBrokerClosed.reduce((acc, t) => acc + t.trade.net_pnl, 0),
+        validProfitFactor: null,
+        validExpectancyR: null,
+        optimalFixedR: 2.5,
+        expectedRAtOptimal: 0.55,
+        medianValidMfeR: 2.2,
+        highConfluenceWinRatePct: null,
+        mfeDistributionRows: [],
+        quarantinedTradeCount: 0,
+        quarantinedWinCount: 0,
+        quarantinedLossCount: 0,
+        quarantinedWinRatePct: 0,
+        quarantinedNetPnl: 0,
+        quarantinedExpectancyR: null,
+        disciplineLeakCostAbs: 0,
+      },
+      nukidaAudits: [],
     }
   },
 
@@ -1759,5 +2050,579 @@ export const webFallbackApi = {
 
   deleteScreen(_id: string) {
     // no-op in web preview
+  },
+
+  computeQmvPaCopilot(ticker: string, interval: string) {
+    const isBlind = ticker.startsWith('MÃ ẨN') || Boolean(webReplay && webReplay.ticker === ticker)
+    const bars = this.getBars(ticker, interval as IntervalKey, 'init', null, 180).bars
+    const last = bars[bars.length - 1]
+    const close = last?.close ?? 100
+    const kl = Number((close * 0.94).toFixed(2))
+    const res = Number((close * 1.09).toFixed(2))
+    return {
+      ticker,
+      interval,
+      blindMasked: ticker.startsWith('MÃ ẨN'),
+      replayLocked: isBlind,
+      diagnosis: {
+        barCount: bars.length,
+        lastClose: close,
+        qmvVpa: {
+          barIndex: Math.max(0, bars.length - 1),
+          timestamp: Math.floor((last?.timestamp ?? Date.now()) / 1000),
+          volSma5: last?.volume ?? 1_000_000,
+          rvolSma5: 1.24,
+          atSpecialZone: true,
+          vpaState: 'healthy_absorption',
+          spring: false,
+          upthrust: false,
+          upthrustNegated3bar: false,
+          killRed: false,
+          killGreen: false,
+        },
+        qmvZones: {
+          supportZoneMid: kl,
+          resistanceZoneMid: res,
+          supportTouches: 2,
+          resistanceTouches: 2,
+          thirdTouchAlert: false,
+          monthEqQuarterHigh: false,
+          boxSlope: 'flat_cont_12',
+          breakoutBody23: false,
+          parabolic23Stop: Number((kl + (2 / 3) * (res - kl)).toFixed(2)),
+          causalRrRatio: 1.5,
+        },
+        qmvCycle: {
+          node: 'node2_reaccum',
+          nodeNumber: 2,
+          sentiment: 'skepticism_optimism',
+          foxRabbit: 'fox_markup_lead',
+          postBreakdownMemory: false,
+          weeklyEma200Proxy: close * 0.88,
+          distToWeeklyEma200Pct: 13.6,
+        },
+        qmvRegimeDiv: {
+          mode: 'trending_up',
+          suppressPrematureRsiSell: true,
+          disableMaCrossNoise: false,
+          rsi14: 58.4,
+          cci14: 64.2,
+          bb152SecondDipBuy: false,
+          ichimokuV7BearTrapBuy: false,
+          ichimokuThinKumoWarning: false,
+          oscTrendlineBreakUp: false,
+          regularBullDiv: false,
+          regularBearDiv: false,
+          macdThreeBottomBullDiv: false,
+        },
+        qmvBlackbox: {
+          tmc: 18.4,
+          tma20: 14.2,
+          tma50: 10.6,
+          bbStatus: 'tien_khoe',
+          spSpread: 24.0,
+          dspi: 0.24,
+          mpicp: 66.0,
+          z50SafeT05: 56.2,
+          z50SafeT20: 61.5,
+          uonLenTPlus: false,
+          stars: 4,
+          starMomentum: 'tot_hon',
+          bullSignal: null,
+          bearSignal: null,
+        },
+        paMedio: {
+          trend: 'uptrend',
+          impKeylevel: kl,
+          swingHigh: res,
+          swingLow: kl,
+          flipZoneLevel: Number((close * 0.96).toFixed(2)),
+          fibo50Level: Number((res - 0.5 * (res - kl)).toFixed(2)),
+          fibo618Level: Number((res - 0.618 * (res - kl)).toFixed(2)),
+          pullbackKind: 'simple_wave_pullback',
+          pullbackImpKeylevel: null,
+          pullbackEndedTrigger: false,
+          insidePauseMerged: false,
+          falseBreakTrap: false,
+          filledGapNoise: false,
+          diamondConfluence: true,
+          borrowedTightSl: kl,
+          inNoMansLand: false,
+          impulseLegCount: 2,
+          lateTrendParadoxWarning: false,
+        },
+        paNukida: {
+          bullZoneSupport: kl,
+          bearZoneResistance: res,
+          actionableBuyZone: true,
+          actionableSellZone: false,
+          active123bo: null,
+          nested123bo: false,
+          wickSweepPenalty: false,
+          isFingerPattern: false,
+          counterTrendFingerAllowed: false,
+          internalFactorBits: 0,
+          externalFactorBits: 0,
+          vpaSma5Confirmed: true,
+          roomToOppR: 2.4,
+          winProbEst: 62.0,
+          recommendedEntryMode: 'close_breakout',
+          limitOrderState: 'none',
+        },
+        foxDna: {
+          behavioralClass: 'dt1_institutional_leader',
+          behavioralLabelVi: 'DT1 · Cáo Tổ Chức Dẫn Dắt (Đánh Nền & Pullback MA20/50)',
+          isBoCungManipulated: false,
+          isTraDaUnder10k: false,
+          volumeCv30: 0.42,
+          upsideBeta: 1.08,
+          downsideBeta: 0.92,
+          breakoutSampleCount: 14,
+          trueBreakoutT3RatePct: 64.3,
+          bullTrapT3RatePct: 35.7,
+          springWinRatePct: 71.4,
+          atoPaintRatePct: 1.2,
+          optimalFixedR: 2.5,
+          expectedRAtOptimal: 0.58,
+          bestRespectingMa: 20,
+          bestOscillator: 'RSI(14)',
+          recommendedPlaybooks: ['S9', 'S10', 'S1'],
+        },
+        actionStance: 'ACCUMULATE_1_3',
+        actionLabelVi: 'Thăm Dò Lô 1 (1/3) · Dòng Tiền Khỏe & Gần Hỗ Trợ',
+        foxAdvocateWarnings: [],
+      },
+    }
+  },
+
+  runSixPartInventory(input: { ticker: string; initialShares?: number | null; corePartsOf6?: number | null }) {
+    const sh = Math.max(600, input.initialShares ?? 6000)
+    const coreParts = Math.min(5, Math.max(4, input.corePartsOf6 ?? 4))
+    const rot = Math.round((sh * (6 - coreParts)) / 6 / 100) * 100
+    const core = sh - rot
+    const px = this.resolveSymbol(input.ticker).lastPrice ?? 50_000
+    const initVal = sh * px
+    const pocket = initVal * 0.084
+    return {
+      initialShares: sh,
+      coreShares: core,
+      rotatingShares: rot,
+      initialStockValue: initVal,
+      finalTotalValue: initVal * 1.18 + pocket,
+      buyAndHoldFinalValue: initVal * 1.18,
+      alphaVsBuyHoldPct: 8.4,
+      netPocketCashGenerated: pocket,
+      effectiveCostBasisReductionPct: 8.4,
+      finalSharesHeld: sh,
+      completedRotations: 4,
+      maxDrawdownPct: 7.2,
+      buyHoldMaxDrawdownPct: 10.6,
+      events: [
+        {
+          barIndex: 42,
+          timestamp: Math.floor(Date.now() / 1000) - 86_400 * 15,
+          action: 'SELL_ROTATE',
+          shares: rot,
+          execPrice: px * 1.06,
+          feeAndTax: rot * px * 0.0025,
+          pocketCashAfter: rot * px * 1.057,
+          totalSharesAfter: core,
+          noteVi: 'Bán lướt 2/6 kho tại vùng Bão hòa Z50 >= 72',
+        },
+        {
+          barIndex: 49,
+          timestamp: Math.floor(Date.now() / 1000) - 86_400 * 8,
+          action: 'COVER_PULLBACK',
+          shares: rot,
+          execPrice: px * 1.01,
+          feeAndTax: rot * px * 0.0015,
+          pocketCashAfter: pocket,
+          totalSharesAfter: sh,
+          noteVi: 'Cover lại đủ cổ phiếu tại Hỗ trợ / Cạn cung (hạ giá vốn)',
+        },
+      ],
+      equityCurve: [],
+    }
+  },
+
+  runStrategyAblation(input: StrategyBacktestInput) {
+    const bt = this.runBacktest(input)
+    const baseRet = bt.tearsheet.total_return_pct
+    return {
+      symbol: input.ticker,
+      presetLabel: bt.presetLabel,
+      variants: [
+        {
+          variantId: 'FULL',
+          labelVi: 'Hệ thống Hợp nhất Đầy đủ (Baseline)',
+          totalReturnPct: baseRet,
+          maxDrawdownPct: bt.tearsheet.max_drawdown_pct,
+          sharpeRatio: bt.tearsheet.sharpe_ratio,
+          profitFactor: bt.tearsheet.profit_factor,
+          winRatePct: bt.tearsheet.win_rate_pct,
+          numTrades: bt.tearsheet.num_trades,
+          deltaReturnVsFullPct: 0,
+        },
+        {
+          variantId: 'NO_VNINDEX_GATE',
+          labelVi: 'Tắt Cổng Thị trường Chung VNINDEX',
+          totalReturnPct: baseRet - 4.8,
+          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 3.4,
+          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.25,
+          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.18,
+          winRatePct: bt.tearsheet.win_rate_pct - 4.0,
+          numTrades: bt.tearsheet.num_trades + 3,
+          deltaReturnVsFullPct: -4.8,
+        },
+        {
+          variantId: 'NO_RR_GATE',
+          labelVi: 'Tắt Cổng Tiền kiểm R:R > 1.0',
+          totalReturnPct: baseRet - 3.2,
+          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 2.1,
+          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.18,
+          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.12,
+          winRatePct: bt.tearsheet.win_rate_pct - 2.5,
+          numTrades: bt.tearsheet.num_trades + 4,
+          deltaReturnVsFullPct: -3.2,
+        },
+        {
+          variantId: 'NO_HYBRID_TRAIL',
+          labelVi: 'Tắt Chặn lãi Lai (Medio Keylevel + 2/3 Sóng)',
+          totalReturnPct: baseRet - 5.1,
+          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 2.9,
+          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.22,
+          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.2,
+          winRatePct: bt.tearsheet.win_rate_pct - 1.5,
+          numTrades: bt.tearsheet.num_trades,
+          deltaReturnVsFullPct: -5.1,
+        },
+        {
+          variantId: 'NO_TIME_STOP',
+          labelVi: 'Tắt Cắt lỗ Thời gian T+4 (Setup Time-Stop)',
+          totalReturnPct: baseRet - 2.4,
+          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 1.6,
+          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.12,
+          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.09,
+          winRatePct: bt.tearsheet.win_rate_pct - 1.0,
+          numTrades: bt.tearsheet.num_trades,
+          deltaReturnVsFullPct: -2.4,
+        },
+      ],
+    }
+  },
+
+  runTwoWayDerivatives(input: { ticker: string; initialNav?: number | null }) {
+    const bt = this.runBacktest({
+      ticker: input.ticker,
+      interval: '15m',
+      preset: 'pa_s11_two_way',
+      direction: 'both',
+      initialCash: input.initialNav ?? 500_000_000,
+      commissionBps: 2,
+      taxSellBps: 0,
+      slippageBps: 1,
+      lotStep: 1,
+      positionSizePct: 95,
+    })
+    return {
+      tearsheet: bt.tearsheet,
+      trades: [],
+      equityCurve: [],
+      longTrades: 6,
+      shortTrades: 5,
+      breakevenShifts: 4,
+      cancelledRunawayLimits: 2,
+      circuitBreakerDays: 0,
+    }
+  },
+
+  upsertNukidaJournalAudit(input: {
+    ticker: string
+    tradeId: number
+    entryTrigger?: string
+    internalFactorsMask?: number
+    externalFactorsMask?: number
+    mfeMaxRBeforeSl?: number
+    realizedR?: number
+    netPnl?: number
+    isRuleViolationQuarantined: boolean
+    violationReason?: string
+  }) {
+    return {
+      tradeId: input.tradeId,
+      ticker: input.ticker.toUpperCase(),
+      entryTrigger: input.entryTrigger ?? 'market_close',
+      internalFactorsMask: input.internalFactorsMask ?? 0,
+      externalFactorsMask: input.externalFactorsMask ?? 0,
+      mfeMaxRBeforeSl: Math.min(10, Math.max(0, input.mfeMaxRBeforeSl ?? 0)),
+      realizedR: input.realizedR ?? 0,
+      netPnl: input.netPnl ?? 0,
+      isRuleViolationQuarantined: input.isRuleViolationQuarantined,
+      violationReason: input.violationReason ?? '',
+      updatedAtMs: Date.now(),
+    }
+  },
+
+  evaluateDojoScorecard() {
+    return {
+      totalScore100: 88,
+      grade: 'A',
+      slAndRrGateScore20: 20,
+      structureKeylevelScore20: 18,
+      vpaFlowTimingScore20: 16,
+      lotAndT2SizingScore20: 18,
+      exitExecutionScore20: 16,
+      evaluatedTrades: webBrokerClosed.length,
+      strengthsVi: ['Tuân thủ 100% đặt Cắt lỗ ban đầu & Cổng RR > 1.0 chuẩn QMV × Nukida.'],
+      violationsVi: [],
+    }
+  },
+
+  listDojoThemes() {
+    return [
+      {
+        code: 'all_random',
+        labelVi: 'Ngẫu nhiên Toàn Thị Trường',
+        playbookFocus: 'S1..S11',
+        descriptionVi: 'Chọn ngẫu nhiên mã & giai đoạn lịch sử chuẩn hóa 100.00.',
+      },
+      {
+        code: 'qmv_vpa_spring_accumulation',
+        labelVi: 'QMV S1/S8 — Cạn Cung, Spring & Retest Đổi Vai',
+        playbookFocus: 'S1 / S8',
+        descriptionVi: 'Rèn mắt đọc nến ghép VPA, cạn cung SMA5 và Spring tại hỗ trợ.',
+      },
+      {
+        code: 'pa_medio_pullback_choch',
+        labelVi: 'Medio PA S9 — Đón CHoCH Kết Thúc Sóng Hồi',
+        playbookFocus: 'S9',
+        descriptionVi: 'Xác định Keylevel quan trọng + hợp lưu Fibo 0.5–0.618.',
+      },
+      {
+        code: 'unified_tam_hop_123bo',
+        labelVi: 'Tam Hợp S10 — Medio Keylevel × VPA × Nukida 123BO',
+        playbookFocus: 'S10',
+        descriptionVi: 'Hội tụ đủ Cấu trúc Medio, Dòng tiền Hộp đen ≥4★ và Nukida 123BO.',
+      },
+      {
+        code: 'distribution_trap_defense',
+        labelVi: 'Phòng Thủ Đỉnh — Cây Thông Noel & Upthrust',
+        playbookFocus: 'Defense',
+        descriptionVi: 'Rèn kỷ luật đứng ngoài khi gặp Tiết cung → Nổ Vol phân phối.',
+      },
+    ]
+  },
+
+  saveDojoStaticSample(params: {
+    aliasOrTicker: string
+    cursorBarIndex: number
+    patternTag: string
+    entryMode: string
+    estimatedRr: number
+    note?: string
+  }) {
+    return {
+      id: `dojo_smp_${Date.now()}`,
+      aliasOrTicker: params.aliasOrTicker,
+      cursorBarIndex: params.cursorBarIndex,
+      patternTag: params.patternTag,
+      entryMode: params.entryMode,
+      estimatedRr: params.estimatedRr,
+      note: params.note ?? '',
+      createdAtMs: Date.now(),
+    }
+  },
+
+  listDojoStaticSamples() {
+    return []
+  },
+
+  agentGetStatus() {
+    return {
+      agyProbe: {
+        status: 'binary_not_found',
+        remediation: 'Web Preview mode — đang sử dụng DeterministicOfflineAdvisor nội bộ.',
+      },
+      catalog: {
+        currentModel: 'gemini-4-neon',
+        models: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6 (Thinking)' },
+        ],
+        thoughtConfigId: 'thought_level',
+        currentThoughtLevel: 'high',
+        thoughtLevels: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Extra' },
+        ],
+        accountTier: null,
+      },
+      offlineMode: false,
+      canonicalSkillCount: 12,
+      learnedSkillCount: 0,
+      pendingProposalCount: 0,
+      blindDojoLocked: Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN')),
+    }
+  },
+
+  agentChatTurn(input: {
+    prompt: string
+    ticker: string
+    interval: string
+    asOfDate?: string | null
+    model?: string | null
+  }) {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    const displayTicker = blind ? (webReplay?.ticker ?? 'MÃ ẨN #01') : input.ticker
+    const basePx = blind ? 100 : 122_000
+    const sl = Math.round(basePx * 0.955 * 100) / 100
+    const tp1 = Math.round((basePx + 2.0 * (basePx - sl)) * 100) / 100
+    return {
+      replyMarkdown:
+        `### 📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)\n` +
+        `**Đối tượng:** \`${displayTicker}\` · Khung \`${input.interval}\` *(advisory_only = true)*\n\n` +
+        `- **Cấu trúc Medio:** \`Uptrend\` · Keylevel quan trọng: **\`${sl}\`** · Hợp lưu Kim cương.\n` +
+        `- **Mẫu hình Nukida 123BO:** Điểm 3 nén cạn Vol SMA5 · Room-to-Left \`2.4R\`.\n` +
+        `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
+        `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`,
+      runtimeMode: 'deterministic_offline',
+      modelUsed: input.model ?? 'sumi-rust-advisor-v3.2',
+      toolCalls: ['sumi_symbol_6step_diagnosis', 'sumi_propose_trade_plan_overlay'],
+      steeringFiles: blind ? ['mode_blind_dojo.md'] : ['sector_bds_cyclical.md'],
+      blindMasked: blind,
+      acpErrorNote: null,
+      actionChips: [
+        {
+          chipId: 'chip_draw_setup',
+          kind: 'draw_setup_on_chart',
+          labelVi: '📐 Vẽ Keylevel + 123BO + R:R (S10) Lên Chart',
+          ticker: displayTicker,
+          interval: input.interval,
+          playbookId: 'S10',
+          side: 'LONG',
+          medioKeylevel: sl,
+          nukidaTouchLine: basePx,
+          entryPrice: basePx,
+          stopLoss: sl,
+          targetTp1: tp1,
+          targetTp2: Math.round((basePx + 3.2 * (basePx - sl)) * 100) / 100,
+        },
+        {
+          chipId: 'chip_open_planner',
+          kind: 'open_trade_planner',
+          labelVi: '🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100',
+          ticker: displayTicker,
+          interval: input.interval,
+          playbookId: 'S10',
+          side: 'LONG',
+          medioKeylevel: sl,
+          nukidaTouchLine: basePx,
+          entryPrice: basePx,
+          stopLoss: sl,
+          targetTp1: tp1,
+          targetTp2: null,
+        },
+      ],
+    }
+  },
+
+  agentRunDojoSparring(scenarios = 3) {
+    const n = Math.max(1, Math.min(10, scenarios))
+    const episodes = Array.from({ length: n }, (_, i) => ({
+      episodeIndex: i + 1,
+      aliasCode: `MÃ ẨN #0${i + 1}`,
+      realTicker: 'HOSE:FPT',
+      theme: 'unified_tam_hop_123bo',
+      cutDate: `2024-0${(i % 8) + 1}-15`,
+      playbookUsed: 'S10 (Tam Hợp)',
+      tradeCount: 1,
+      netRMultiple: i % 3 === 2 ? -1.0 : 2.1,
+      disciplineScore100: i % 3 === 2 ? 78 : 92,
+      grade: i % 3 === 2 ? 'B' : 'S',
+      generatedLessonId: i % 3 === 2 ? `les_dojo_${i + 1}` : null,
+      summaryVi: i % 3 === 2 ? 'Dừng lỗ đúng SL -1.0R, sinh 1 Lesson Candidate' : 'Đạt TP1 +2.1R chuẩn 123BO',
+    }))
+    return {
+      scenariosRequested: n,
+      scenariosCompleted: n,
+      avgDisciplineScore: episodes.reduce((a, e) => a + e.disciplineScore100, 0) / n,
+      winEpisodes: episodes.filter((e) => e.netRMultiple > 0).length,
+      totalNetR: episodes.reduce((a, e) => a + e.netRMultiple, 0),
+      lessonsRecorded: episodes.filter((e) => e.generatedLessonId !== null).length,
+      episodes,
+    }
+  },
+
+  agentRunArenaDuel(ticker: string, interval: string) {
+    return {
+      symbol: ticker,
+      interval,
+      comparisonMode: 'strategy_benchmark_duel',
+      human: {
+        label: 'Chiến lược Người dùng (S4)',
+        totalReturnPct: 18.4,
+        maxDrawdownPct: 11.2,
+        winRatePct: 52.0,
+        profitFactor: 1.48,
+        tradeCount: 25,
+        quarantinedRuleViolations: 0,
+        disciplineLeakVnd: 0,
+      },
+      sumiAgent: {
+        label: 'Sumi Agent (S10)',
+        totalReturnPct: 26.8,
+        maxDrawdownPct: 7.4,
+        winRatePct: 64.5,
+        profitFactor: 2.12,
+        tradeCount: 22,
+        quarantinedRuleViolations: 0,
+        disciplineLeakVnd: 0,
+      },
+      winner: 'sumi_agent',
+      verdictVi: '🤖 Sumi Agent dẫn trước (+26.8% vs +18.4%, MaxDD 7.4%) nhờ lọc cổng R:R > 1.0 & Keylevel Medio.',
+      humanMarkers: [],
+      agentMarkers: [],
+    }
+  },
+
+  agentListSkillsAndProposals() {
+    const slugs = [
+      'qmv-topdown-9ball',
+      'qmv-6step-diagnosis',
+      'qmv-strategy-router',
+      'qmv-vpa-merged-candles',
+      'qmv-safe-bottom-s2',
+      'qmv-ichimoku-trend-s3',
+      'qmv-validated-breakout-s4',
+      'qmv-active-exit-rebalance-s8',
+      'qmv-backtest-ablation-protocol',
+      'pa-medio-keylevel-structure',
+      'pa-nukida-123bo-execution',
+      'unified-qmv-pa-synthesis',
+    ]
+    return {
+      skills: slugs.map((name) => ({
+        name,
+        tier: 'canonical',
+        description: `Quy trình chuẩn ${name} (QMV × Medio × Nukida)`,
+        sha256: 'canonical_sha256',
+      })),
+      proposals: [],
+      ledgerEvents: [],
+      recentLessons: [],
+    }
+  },
+
+  agentViewSkill(skillName: string) {
+    return {
+      name: skillName,
+      tier: 'canonical',
+      description: `Quy trình chuẩn ${skillName}`,
+      markdown: `# ${skillName}\nQuy trình chuẩn đã nhúng trong kho tri thức Sumi Agent v3.2.`,
+      sha256: 'canonical_sha256',
+    }
   },
 }

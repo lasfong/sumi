@@ -9,6 +9,7 @@ import { BottomTradingDock } from './components/BottomTradingDock'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
 import { ReplayControlBar } from './components/ReplayControlBar'
 import { RightWidgetBar } from './components/RightWidgetBar'
+import { SumiAgentDrawer } from './components/SumiAgentDrawer'
 import { TopDownContextStrip } from './components/TopDownContextStrip'
 import { TopHeader } from './components/TopHeader'
 import { IndicatorsModal } from './components/modals/IndicatorsModal'
@@ -33,6 +34,7 @@ export const App: React.FC = () => {
   const watchlists = useWorkspaceStore((s) => s.watchlists)
   const activeWatchlistId = useWorkspaceStore((s) => s.activeWatchlistId)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
+  const replay = useWorkspaceStore((s) => s.replay)
   const toasts = useWorkspaceStore((s) => s.toasts)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
@@ -162,6 +164,13 @@ export const App: React.FC = () => {
   // 3. Global TradingView Hotkeys (type any letter -> Symbol Search, Alt+T/H/V/F -> Draw, Space -> Replay)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Milestone M6: Global `⌘J` / `Ctrl+J` toggles Sumi Agent Co-Pilot Drawer anywhere!
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        useWorkspaceStore.getState().toggleSumiAgentDrawer()
+        return
+      }
+
       const target = e.target as HTMLElement | null
       const inInput =
         target &&
@@ -268,7 +277,13 @@ export const App: React.FC = () => {
     }
   }, [draggingHandle, setRightPanelWidth, setBottomDockHeight])
 
+  const isBlindDrillUnrevealed = Boolean(replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed)
+
   const visiblePanes = useMemo(() => {
+    if (isBlindDrillUnrevealed) {
+      const active = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+      return active ? [active] : panes.slice(0, 1)
+    }
     if (gridLayout === '1') return panes.slice(0, 1)
     if (maximizedSlotId) {
       const target = panes.find((p) => p.slotId === maximizedSlotId)
@@ -277,10 +292,10 @@ export const App: React.FC = () => {
     if (gridLayout === '2v' || gridLayout === '2h') return panes.slice(0, 2)
     if (gridLayout === '3') return panes.slice(0, 3)
     return panes.slice(0, 4)
-  }, [gridLayout, panes, maximizedSlotId])
+  }, [isBlindDrillUnrevealed, activeSlotId, gridLayout, panes, maximizedSlotId])
 
   const effectiveGridClass =
-    gridLayout === '1' || (maximizedSlotId && visiblePanes.length === 1)
+    isBlindDrillUnrevealed || gridLayout === '1' || (maximizedSlotId && visiblePanes.length === 1)
       ? 'grid-cols-1 grid-rows-1'
       : gridLayout === '2v'
         ? 'grid-cols-2 grid-rows-1'
@@ -375,6 +390,9 @@ export const App: React.FC = () => {
 
         {/* Right Widgetbar (Watchlist Realtime + VN Symbol Detail + Price Alerts) */}
         {rightPanelOpen && <RightWidgetBar />}
+
+        {/* Sumi Agent v3.2 Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
+        <SumiAgentDrawer />
       </div>
 
       {/* Native <dialog> Modals */}
@@ -398,13 +416,13 @@ export const App: React.FC = () => {
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: `1px solid ${
-                  t.kind === 'error'
-                    ? '#F23645'
-                    : t.kind === 'success'
-                      ? '#089981'
-                      : t.kind === 'warning'
-                        ? '#FBC02D'
-                        : 'var(--tv-accent)'
+                    t.kind === 'error'
+                      ? '#F23645'
+                      : t.kind === 'success'
+                        ? '#089981'
+                        : t.kind === 'warning'
+                          ? 'var(--tv-warn-text)'
+                          : 'var(--tv-accent)'
                 }`,
                 color: 'var(--tv-text-primary)',
               }}

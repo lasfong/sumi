@@ -46,10 +46,20 @@ pub enum StrategyPresetKind {
     QmvCongestionBreakout,
     /// S6: QMV Hội Tụ Đa Cổng 3 Trụ Cột (`Xu hướng + Dòng tiền Proxy + VPA/Ichimoku/Phân kỳ`).
     QmvMultiGateConfluence,
+    /// S7: QMV Mua Chỉnh Sóng Tăng (`BB(15,2)` Tụt Dải Lần 2 / Phân Kỳ Ẩn + Khóa Bán Non `RSI > 70`).
+    QmvTrendPullbackBb15,
+    /// S8: QMV Vượt Cản & Retest Đỉnh Cũ Cạn Cung `2A-2` (`1/3 -> 2/3 -> 3/3`).
+    QmvBreakoutRetest2A2,
+    /// S9: Medio Keylevel — Kết Thúc Sóng Hồi (`CHoCH`) Tại Hợp Lưu Kim Cương (`Đỉnh Cũ == Fibo 0.5–0.618`).
+    PaMedioPullbackChoch,
+    /// S10: Chiến Lược "Tam Hợp" Chủ Lực (`QMV Blackbox >=3★ + Medio Keylevel + Nukida 123BO + Vol SMA5`).
+    UnifiedTamHop123Bo,
+    /// S11: Thuần Price Action Đa Khung Đánh 2 Chiều `T+0` (`Medio Keylevel + Nukida 123BO Long & Short`).
+    PaTwoWayDerivatives,
 }
 
 impl StrategyPresetKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 18] = [
         Self::SmaEmaTrendCross,
         Self::RsiMeanReversion,
         Self::MacdMomentum,
@@ -63,16 +73,26 @@ impl StrategyPresetKind {
         Self::QmvDualCycleFlow,
         Self::QmvCongestionBreakout,
         Self::QmvMultiGateConfluence,
+        Self::QmvTrendPullbackBb15,
+        Self::QmvBreakoutRetest2A2,
+        Self::PaMedioPullbackChoch,
+        Self::UnifiedTamHop123Bo,
+        Self::PaTwoWayDerivatives,
     ];
 
-    /// The 6 canonical QMV trading methodology strategies (`S1..S6`).
-    pub const QMV_PLAYBOOKS: [Self; 6] = [
+    /// The 11 canonical Unified QMV × Medio × Nukida playbooks (`S1..S11`).
+    pub const QMV_PLAYBOOKS: [Self; 11] = [
         Self::QmvSupportVpa,
         Self::QmvSafeBottomDiv,
         Self::QmvIchimokuV7,
         Self::QmvDualCycleFlow,
         Self::QmvCongestionBreakout,
         Self::QmvMultiGateConfluence,
+        Self::QmvTrendPullbackBb15,
+        Self::QmvBreakoutRetest2A2,
+        Self::PaMedioPullbackChoch,
+        Self::UnifiedTamHop123Bo,
+        Self::PaTwoWayDerivatives,
     ];
 
     /// Returns `true` when this preset evaluates [`PrecomputedCatalogMatrix`] signals.
@@ -87,6 +107,11 @@ impl StrategyPresetKind {
                 | Self::QmvDualCycleFlow
                 | Self::QmvCongestionBreakout
                 | Self::QmvMultiGateConfluence
+                | Self::QmvTrendPullbackBb15
+                | Self::QmvBreakoutRetest2A2
+                | Self::PaMedioPullbackChoch
+                | Self::UnifiedTamHop123Bo
+                | Self::PaTwoWayDerivatives
         )
     }
 
@@ -107,6 +132,11 @@ impl StrategyPresetKind {
             Self::QmvDualCycleFlow => "S4 · Chu Kỳ Dòng Tiền",
             Self::QmvCongestionBreakout => "S5 · Tắc Nghẽn Bứt Phá",
             Self::QmvMultiGateConfluence => "S6 · Hội Tụ Đa Cổng",
+            Self::QmvTrendPullbackBb15 => "S7 · Mua Chỉnh BB(15,2)",
+            Self::QmvBreakoutRetest2A2 => "S8 · Vượt Cản Retest 2A-2",
+            Self::PaMedioPullbackChoch => "S9 · Medio Keylevel CHoCH",
+            Self::UnifiedTamHop123Bo => "S10 · Tam Hợp QMV×PA 123BO",
+            Self::PaTwoWayDerivatives => "S11 · PA 2 Chiều VN30F/T+0",
         }
     }
 
@@ -127,6 +157,19 @@ impl StrategyPresetKind {
             Self::QmvDualCycleFlow => "S4 · QMV Vòng Quay Kép Dòng Tiền (OHLCV Proxy)",
             Self::QmvCongestionBreakout => "S5 · QMV Tiết Cung & Tắc Nghẽn Bứt Phá",
             Self::QmvMultiGateConfluence => "S6 · QMV Hội Tụ Đa Cổng 3 Trụ Cột",
+            Self::QmvTrendPullbackBb15 => {
+                "S7 · QMV Mua Chỉnh Sóng Tăng BB(15,2) Lần 2 & Phân Kỳ Ẩn"
+            }
+            Self::QmvBreakoutRetest2A2 => "S8 · QMV Vượt Cản & Retest Đỉnh Cũ Cạn Cung 2A-2",
+            Self::PaMedioPullbackChoch => {
+                "S9 · Medio PA Kết Thúc Sóng Hồi (CHoCH) Hợp Lưu Kim Cương"
+            }
+            Self::UnifiedTamHop123Bo => {
+                "S10 · Tam Hợp Chủ Lực (QMV Hộp Đen + Medio Keylevel + Nukida 123BO)"
+            }
+            Self::PaTwoWayDerivatives => {
+                "S11 · Thuần PA Medio × Nukida 123BO Đánh 2 Chiều T+0 (VN30F/Crypto)"
+            }
         }
     }
 
@@ -166,6 +209,21 @@ impl StrategyPresetKind {
             }
             Self::QmvMultiGateConfluence => {
                 "Hội tụ Chế độ TT VNINDEX + Dòng tiền Proxy + Tín hiệu VPA/Ichimoku/Phân kỳ"
+            }
+            Self::QmvTrendPullbackBb15 => {
+                "Uptrend trên MA50 + BB(15,2) tụt dải dưới lần 2 / Phân kỳ ẩn -> Khóa bán non RSI>70"
+            }
+            Self::QmvBreakoutRetest2A2 => {
+                "Vượt kháng cự 2/3 thân nến -> Retest đỉnh cũ cạn cung 2A-2 -> Scale-in 3 lô"
+            }
+            Self::PaMedioPullbackChoch => {
+                "Uptrend Medio + Sóng hồi về Đỉnh cũ == Fibo 0.5–0.618 + CHoCH -> Dời SL theo Keylevel"
+            }
+            Self::UnifiedTamHop123Bo => {
+                "QMV >=3★ Tốt hơn + Thuận Keylevel Medio + Kích hoạt 123BO Nukida + Vol > SMA5"
+            }
+            Self::PaTwoWayDerivatives => {
+                "Medio Keylevel + Nukida 123BO Long & Short 2 chiều T+0 -> Dời Hòa vốn ở +1R"
             }
         }
     }
@@ -538,6 +596,17 @@ impl StrategyParams {
                     "FixedSL"
                 }
             ),
+            StrategyPresetKind::QmvTrendPullbackBb15 => {
+                format!("BB(15,2)·Dip2·RVOL>={:.1}", self.qmv_rvol_confirm)
+            }
+            StrategyPresetKind::QmvBreakoutRetest2A2 => {
+                format!("Retest2A2·RVOL>={:.1}", self.qmv_rvol_confirm)
+            }
+            StrategyPresetKind::PaMedioPullbackChoch => "Medio·Keylevel+CHoCH".to_owned(),
+            StrategyPresetKind::UnifiedTamHop123Bo => {
+                format!("TamHop(QMV+Medio+123BO)·RVOL>={:.1}", self.qmv_rvol_confirm)
+            }
+            StrategyPresetKind::PaTwoWayDerivatives => "PA·Medio×123BO·2Way·+1R-BE".to_owned(),
         }
     }
 }
@@ -570,6 +639,21 @@ pub struct StopTakeConfig {
     pub trailing_kijun_period: Option<usize>,
     /// When `true` and intrabar sub-bars are supplied, resolves dual-touch SL/TP bars chronologically.
     pub use_bar_magnifier: bool,
+    /// Milestone M4: Pre-trade causal `Reward / Risk` gate (`Some(1.0)` rejects entries with `RR <= 1.0`).
+    #[serde(default)]
+    pub min_pretrade_rr: Option<f64>,
+    /// Milestone M4: QMV `T+3/T+4` Setup Time-Stop (`Some(4)` exits stalled breakouts that fail to gain after `N` bars).
+    #[serde(default)]
+    pub setup_time_stop_bars: Option<usize>,
+    /// Milestone M4: `Cut 1/2` rescue selling ONLY settled tranches when support breaks during multi-tranche scaling.
+    #[serde(default)]
+    pub cut_half_rescue_on_support_break: bool,
+    /// Milestone M4: Hybrid structural trailing stop ratcheting to Medio's `imp_keylevel` (combined with `2/3` wave).
+    #[serde(default)]
+    pub medio_keylevel_trailing: bool,
+    /// Milestone M4: Auto-shifts protective Stop-Loss to `entry_price` once unrealized profit reaches `+1.0R`.
+    #[serde(default)]
+    pub auto_breakeven_at_1r: bool,
 }
 
 impl Default for StopTakeConfig {
@@ -590,6 +674,11 @@ impl Default for StopTakeConfig {
             trailing_ma_period: None,
             trailing_kijun_period: None,
             use_bar_magnifier: false,
+            min_pretrade_rr: None,
+            setup_time_stop_bars: None,
+            cut_half_rescue_on_support_break: false,
+            medio_keylevel_trailing: false,
+            auto_breakeven_at_1r: false,
         }
     }
 }
@@ -608,6 +697,8 @@ impl StopTakeConfig {
         self.tp1_pct = sanitize_opt_range(self.tp1_pct, 0.5, 200.0);
         self.trailing_ma_period = self.trailing_ma_period.map(|p| p.clamp(5, 200));
         self.trailing_kijun_period = self.trailing_kijun_period.map(|p| p.clamp(5, 120));
+        self.min_pretrade_rr = sanitize_opt_range(self.min_pretrade_rr, 0.2, 10.0);
+        self.setup_time_stop_bars = self.setup_time_stop_bars.map(|b| b.clamp(2, 30));
         if let Some(max_h) = self.max_holding_bars {
             let clean = max_h.clamp(1, 10_000).max(self.min_holding_bars.max(1));
             self.max_holding_bars = Some(clean);
@@ -908,7 +999,7 @@ impl ConfluenceThresholdGate {
             self.min_score = Some(hi);
             self.max_score = Some(lo);
         }
-        let max_cnt = SIGNAL_CATALOG.len() as u8;
+        let max_cnt = SIGNAL_CATALOG.len().min(u8::MAX as usize) as u8;
         self.min_bullish_signals = self.min_bullish_signals.min(max_cnt);
         self.min_bearish_signals = self.min_bearish_signals.min(max_cnt);
     }
@@ -1421,6 +1512,94 @@ impl BacktestConfig {
             self.params.summary_for_preset(self.preset)
         }
     }
+
+    /// Builds a doctrinally calibrated Vietnam-market configuration for any of the 11 Unified
+    /// QMV × Medio × Nukida playbooks (`S1..S11`):
+    /// - Removes artificial fixed `12%` TP caps (`take_profit_pct = None`) so secular compounders run.
+    /// - Enables QMV 3-tranche capital scaling (`max_pyramiding = 3`) & `Cut 1/2` support rescue.
+    /// - Applies realistic Vietnam spot friction (`15 bps` commission, `10 bps` sell tax, `T+2`, `100`-share lot)
+    ///   and structural trailing stops (`MA50 / Kijun(18) / max(Medio Keylevel, 2/3 Wave)`).
+    #[must_use]
+    pub fn for_qmv_playbook(preset: StrategyPresetKind, initial_cash: f64) -> Self {
+        let mut cfg = Self {
+            preset,
+            initial_cash,
+            commission_bps: 15.0,
+            tax_sell_bps: 10.0,
+            slippage_bps: 10.0,
+            lot_step: 100.0,
+            enforce_vn_microstructure: true,
+            min_entry_avg_vol_20: 10_000.0,
+            ..Self::default()
+        };
+        cfg.risk.take_profit_pct = None;
+        cfg.risk.take_profit_rr_mult = None;
+        cfg.risk.max_holding_bars = None;
+        cfg.risk.min_holding_bars = 2;
+        cfg.risk.max_pyramiding = 3;
+        cfg.risk.cut_half_rescue_on_support_break = true;
+        cfg.risk.qmv_wave_trailing_2_3 = true;
+        cfg.risk.stop_loss_pct = Some(8.0);
+
+        match preset {
+            StrategyPresetKind::QmvSupportVpa => {
+                cfg.risk.support_stop_lookback = Some(20);
+                cfg.risk.trailing_ma_period = Some(50);
+            }
+            StrategyPresetKind::QmvSafeBottomDiv => {
+                cfg.risk.stop_loss_pct = Some(9.0);
+                cfg.risk.support_stop_lookback = Some(15);
+                cfg.risk.trailing_ma_period = None;
+            }
+            StrategyPresetKind::QmvIchimokuV7 => {
+                cfg.risk.stop_loss_pct = Some(8.5);
+                cfg.risk.trailing_ma_period = None;
+                cfg.risk.medio_keylevel_trailing = false;
+            }
+            StrategyPresetKind::QmvDualCycleFlow => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.trailing_ma_period = None;
+            }
+            StrategyPresetKind::QmvCongestionBreakout => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.support_stop_lookback = Some(15);
+                cfg.risk.trailing_ma_period = None;
+            }
+            StrategyPresetKind::QmvMultiGateConfluence => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.support_stop_lookback = Some(20);
+                cfg.risk.trailing_ma_period = None;
+            }
+            StrategyPresetKind::QmvTrendPullbackBb15 => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.trailing_ma_period = None;
+                cfg.risk.medio_keylevel_trailing = false;
+            }
+            StrategyPresetKind::QmvBreakoutRetest2A2 => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.support_stop_lookback = Some(20);
+                cfg.risk.medio_keylevel_trailing = false;
+            }
+            StrategyPresetKind::PaMedioPullbackChoch => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.medio_keylevel_trailing = false;
+            }
+            StrategyPresetKind::UnifiedTamHop123Bo => {
+                cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.medio_keylevel_trailing = false;
+                cfg.risk.min_pretrade_rr = Some(1.0);
+            }
+            StrategyPresetKind::PaTwoWayDerivatives => {
+                cfg.risk.stop_loss_pct = Some(7.0);
+                cfg.risk.medio_keylevel_trailing = true;
+                cfg.risk.auto_breakeven_at_1r = true;
+                cfg.risk.min_pretrade_rr = Some(1.0);
+            }
+            _ => {}
+        }
+        cfg.sanitize();
+        cfg
+    }
 }
 
 /// Objective metric used to rank deterministic parameter sweep variants.
@@ -1625,11 +1804,14 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
                     let mut cfg = clean_base.clone();
                     cfg.params.qmv_div_osc = osc;
                     cfg.params.qmv_confirm_mode = cfm;
-                    cfg.risk.support_stop_lookback = Some(10);
+                    cfg.risk.support_stop_lookback = Some(15);
                     cfg.risk.qmv_wave_trailing_2_3 = true;
-                    cfg.risk.stop_loss_pct = Some(7.0);
-                    cfg.risk.take_profit_pct = Some(18.0);
-                    cfg.risk.max_holding_bars = Some(28);
+                    cfg.risk.trailing_ma_period = Some(50);
+                    cfg.risk.max_pyramiding = cfg.risk.max_pyramiding.max(3);
+                    cfg.risk.cut_half_rescue_on_support_break = true;
+                    cfg.risk.stop_loss_pct = Some(8.5);
+                    cfg.risk.take_profit_pct = None;
+                    cfg.risk.max_holding_bars = None;
                     cfg.sanitize();
                     out.push((cfg.param_summary(), cfg));
                 }
@@ -1710,6 +1892,32 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
                         cfg.sanitize();
                         out.push((cfg.param_summary(), cfg));
                     }
+                }
+            }
+        }
+        StrategyPresetKind::QmvTrendPullbackBb15
+        | StrategyPresetKind::QmvBreakoutRetest2A2
+        | StrategyPresetKind::PaMedioPullbackChoch
+        | StrategyPresetKind::UnifiedTamHop123Bo
+        | StrategyPresetKind::PaTwoWayDerivatives => {
+            for &rv in &[1.05_f64, 1.25, 1.50] {
+                for &(sl, trail_kl) in &[(6.5_f64, true), (8.0, true), (7.5, false)] {
+                    let mut cfg = clean_base.clone();
+                    cfg.params.qmv_rvol_confirm = rv;
+                    cfg.risk.stop_loss_pct = Some(sl);
+                    cfg.risk.take_profit_pct = None;
+                    cfg.risk.max_holding_bars = None;
+                    cfg.risk.max_pyramiding = cfg.risk.max_pyramiding.max(3);
+                    cfg.risk.cut_half_rescue_on_support_break = true;
+                    cfg.risk.medio_keylevel_trailing = trail_kl;
+                    cfg.risk.qmv_wave_trailing_2_3 = true;
+                    cfg.risk.auto_breakeven_at_1r =
+                        clean_base.preset == StrategyPresetKind::PaTwoWayDerivatives;
+                    cfg.sanitize();
+                    out.push((
+                        format!("{}·SL{sl:.1}·KL={trail_kl}", cfg.param_summary()),
+                        cfg,
+                    ));
                 }
             }
         }

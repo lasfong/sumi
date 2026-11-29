@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
@@ -20,6 +20,7 @@ import {
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type {
+  AblationStudyReport,
   CustomClauseInput,
   MonteCarloResponse,
   MonthlyReturnCellDto,
@@ -29,14 +30,27 @@ import type {
   QuantileEnvelope5,
   RuleGroupInput,
   SignalCatalogItemDto,
+  SixPartInventoryReport,
   StrategyBacktestInput,
   StrategyBacktestResponse,
   StrategyEquityPointDto,
   StrategyPresetSlug,
+  TwoWayDerivativesReport,
   WalkForwardResponse,
 } from '../../types/market'
 
-type TesterView = 'overview' | 'trades' | 'portfolio' | 'wfo' | 'mc' | 'sweep' | 'battle'
+type TesterView =
+  | 'overview'
+  | 'trades'
+  | 'mfe'
+  | 'ablation'
+  | 'six_part'
+  | 'derivatives'
+  | 'portfolio'
+  | 'wfo'
+  | 'mc'
+  | 'sweep'
+  | 'battle'
 
 function MonteCarloFanChart({ envelopes, initialCash }: { envelopes: QuantileEnvelope5[]; initialCash: number }) {
   if (envelopes.length < 2) return null
@@ -77,13 +91,18 @@ function MonteCarloFanChart({ envelopes, initialCash }: { envelopes: QuantileEnv
 }
 
 const QMV_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
-  { key: 'qmv_s1', label: '★ QMV S1 — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
-  { key: 'qmv_s2', label: '★ QMV S2 — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)' },
-  { key: 'qmv_s3', label: '★ QMV S3 — Xu Hướng Mây Ichimoku V7 (6-18-36)' },
-  { key: 'qmv_s4', label: '★ QMV S4 — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
-  { key: 'qmv_s5', label: '★ QMV S5 — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
-  { key: 'qmv_s6', label: '★ QMV S6 — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)' },
-  { key: 'custom', label: '✦ Tự thiết kế Quy tắc Tín hiệu QMV' },
+  { key: 'qmv_s1', label: '★ S1 QMV — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
+  { key: 'qmv_s2', label: '★ S2 QMV — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)' },
+  { key: 'qmv_s3', label: '★ S3 QMV — Xu Hướng Mây Ichimoku V7 (6-18-36)' },
+  { key: 'qmv_s4', label: '★ S4 QMV — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
+  { key: 'qmv_s5', label: '★ S5 QMV — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
+  { key: 'qmv_s6', label: '★ S6 QMV — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)' },
+  { key: 'qmv_s7', label: '★ S7 QMV — Mua Chỉnh Sóng Đẹp Tụt Dải BB(15, 2) Lần 2' },
+  { key: 'qmv_s8', label: '★ S8 QMV — Vượt Nền & Retest Đổi Vai Kháng Cự → Hỗ Trợ (2A2)' },
+  { key: 'pa_s9_medio', label: '◆ S9 Medio PA — Đón Kết Thúc Sóng Hồi (CHoCH) Tại Keylevel Vàng' },
+  { key: 'pa_s10_tam_hop', label: '◆ S10 Tam Hợp — Medio Keylevel × VPA Cạn Cung × Nukida 123BO' },
+  { key: 'pa_s11_two_way', label: '◆ S11 Phái Sinh/Crypto — Medio Đa Khung × Nukida 123BO 2 Chiều (T+0)' },
+  { key: 'custom', label: '✦ Tự thiết kế Quy tắc Tín hiệu (135 Tín hiệu QMV × PA)' },
 ]
 
 const BASELINE_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
@@ -268,7 +287,9 @@ export const StrategyTesterTab: React.FC = () => {
   const watchlists = useWorkspaceStore((s) => s.watchlists)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const replay = useWorkspaceStore((s) => s.replay)
+  const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const backtestOverlay = useWorkspaceStore((s) => s.backtestOverlay)
+  const agentBacktestSync = useWorkspaceStore((s) => s.agentBacktestSync)
   const scrollActiveChartToTimestamp = useWorkspaceStore((s) => s.scrollActiveChartToTimestamp)
   const setBacktestOverlay = useWorkspaceStore((s) => s.setBacktestOverlay)
   const toggleBacktestOverlayVisible = useWorkspaceStore((s) => s.toggleBacktestOverlayVisible)
@@ -334,6 +355,21 @@ export const StrategyTesterTab: React.FC = () => {
   const [scaleOutPct, setScaleOutPct] = useState('50')
   const [trailingStopMode, setTrailingStopMode] = useState<'none' | 'atr' | 'ma20' | 'kijun18'>('none')
   const [useBarMagnifier, setUseBarMagnifier] = useState(false)
+  // Milestone M4 Unified Risk Discipline & Simulators
+  const [enforceMinRrGate, setEnforceMinRrGate] = useState(true)
+  const [setupTimeStopEnabled, setSetupTimeStopEnabled] = useState(true)
+  const [cutHalfRescueEnabled, setCutHalfRescueEnabled] = useState(true)
+  const [medioKeylevelTrail, setMedioKeylevelTrail] = useState(true)
+  const [autoBreakeven1R, setAutoBreakeven1R] = useState(false)
+  const [sixPartShares, setSixPartShares] = useState('6000')
+  const [sixPartCore, setSixPartCore] = useState<'4' | '5'>('4')
+  const [s11Pair, setS11Pair] = useState<'15m_1H' | '5m_15m' | '1H_1D' | '1D_1W'>('15m_1H')
+  const [showConfigPopover, setShowConfigPopover] = useState(false)
+  const configPopoverRef = useRef<HTMLDivElement | null>(null)
+  const configBtnRef = useRef<HTMLButtonElement | null>(null)
+  const [ablationResult, setAblationResult] = useState<AblationStudyReport | null>(null)
+  const [sixPartResult, setSixPartResult] = useState<SixPartInventoryReport | null>(null)
+  const [derivResult, setDerivResult] = useState<TwoWayDerivativesReport | null>(null)
 
   // Portfolio Multi-Symbol Backtest state (supports QMV Groups & Watchlists)
   const [portfolioTarget, setPortfolioTarget] = useState<string>('QMV:QMV30')
@@ -343,6 +379,37 @@ export const StrategyTesterTab: React.FC = () => {
   useEffect(() => {
     void api.getSignalCatalog().then(setSignalCatalog).catch(() => {})
   }, [])
+
+  useEffect(() => {
+    if (!agentBacktestSync) return
+    setPreset(agentBacktestSync.preset)
+    setBtResult(agentBacktestSync.result)
+    setView('overview')
+  }, [agentBacktestSync])
+
+  useEffect(() => {
+    if (!showConfigPopover) return
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node
+      if (
+        configPopoverRef.current &&
+        !configPopoverRef.current.contains(t) &&
+        configBtnRef.current &&
+        !configBtnRef.current.contains(t)
+      ) {
+        setShowConfigPopover(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowConfigPopover(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showConfigPopover])
 
   const qmvCatalogSignals = useMemo(
     () => signalCatalog.filter((s) => s.isQmvCore !== false),
@@ -379,7 +446,9 @@ export const StrategyTesterTab: React.FC = () => {
   const [minHold, setMinHold] = useState('2')
 
   const [view, setView] = useState<TesterView>('overview')
-  const [running, setRunning] = useState<'bt' | 'wfo' | 'mc' | 'pf' | 'sweep' | 'battle' | 'export' | null>(null)
+  const [running, setRunning] = useState<
+    'bt' | 'wfo' | 'mc' | 'pf' | 'sweep' | 'battle' | 'export' | 'ablation' | 'six_part' | 'deriv' | null
+  >(null)
   const [btResult, setBtResult] = useState<StrategyBacktestResponse | null>(null)
   const [wfoResult, setWfoResult] = useState<WalkForwardResponse | null>(null)
   const [mcResult, setMcResult] = useState<MonteCarloResponse | null>(null)
@@ -396,7 +465,7 @@ export const StrategyTesterTab: React.FC = () => {
     !isVn30f &&
     (upperTicker.startsWith('HOSE:') || upperTicker.startsWith('HNX:') || upperTicker.startsWith('UPCOM:'))
   const isVn = isVnStock || isVn30f
-  const isQmvPreset = preset.startsWith('qmv_')
+  const isQmvPreset = preset.startsWith('qmv_') || preset.startsWith('pa_')
 
   useEffect(() => {
     if (isVn30f) {
@@ -495,6 +564,11 @@ export const StrategyTesterTab: React.FC = () => {
       trailingMaPeriod: trailingStopMode === 'ma20' ? 20 : null,
       trailingKijunPeriod: trailingStopMode === 'kijun18' ? 18 : null,
       useBarMagnifier,
+      minPretradeRr: isQmvPreset && enforceMinRrGate ? 1.0 : null,
+      setupTimeStopBars: isQmvPreset && setupTimeStopEnabled ? 4 : null,
+      cutHalfRescueOnSupportBreak: isQmvPreset && cutHalfRescueEnabled,
+      medioKeylevelTrailing: isQmvPreset && medioKeylevelTrail,
+      autoBreakevenAt1r: autoBreakeven1R || isVn30f,
       customRules:
         preset === 'custom'
           ? {
@@ -619,6 +693,77 @@ export const StrategyTesterTab: React.FC = () => {
     }
   }
 
+  const handleRunAblation = async () => {
+    setRunning('ablation')
+    try {
+      const res = await api.runStrategyAblation(buildInput())
+      setAblationResult(res)
+      setView('ablation')
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setRunning(null)
+    }
+  }
+
+  const handleRunSixPart = async () => {
+    setRunning('six_part')
+    try {
+      const res = await api.runSixPartInventory({
+        ticker: activePane.ticker,
+        interval: activePane.interval,
+        initialShares: Math.max(600, Number(sixPartShares) || 6000),
+        corePartsOf6: Number(sixPartCore) || 4,
+        fromTimestampMs: parseDateStartMs(fromDate),
+        toTimestampMs: parseDateEndMs(toDate),
+      })
+      setSixPartResult(res)
+      setView('six_part')
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setRunning(null)
+    }
+  }
+
+  const handleRunDerivatives = async () => {
+    setRunning('deriv')
+    const targetTk = isVnStock ? 'HNX:VN30F1!' : activePane.ticker
+    const pairMap: Record<typeof s11Pair, { ltf: string; htf: string }> = {
+      '15m_1H': { ltf: '15m', htf: '1H' },
+      '5m_15m': { ltf: '5m', htf: '15m' },
+      '1H_1D': { ltf: '1h', htf: '1D' },
+      '1D_1W': { ltf: '1D', htf: '1W' },
+    }
+    const chosen = pairMap[s11Pair]
+    // Auto-fallback to causal `1D + 1W` when offline and `VN30F1!` lacks intraday cache (`BUG-V32-019`)
+    const useOfflineDailyFallback =
+      Boolean(dataStatus?.offlineMode) &&
+      targetTk.toUpperCase().includes('VN30F') &&
+      (s11Pair === '15m_1H' || s11Pair === '5m_15m')
+    const effectiveLtf = useOfflineDailyFallback ? '1D' : chosen.ltf
+    const effectiveHtf = useOfflineDailyFallback ? '1W' : chosen.htf
+    if (useOfflineDailyFallback) {
+      setS11Pair('1D_1W')
+    }
+    try {
+      const res = await api.runTwoWayDerivatives({
+        ticker: targetTk,
+        ltfInterval: effectiveLtf as '15m' | '5m' | '1h' | '1D',
+        htfInterval: effectiveHtf as '1H' | '15m' | '1D' | '1W',
+        initialNav: Number(initialCash) || 500_000_000,
+        fromTimestampMs: parseDateStartMs(fromDate),
+        toTimestampMs: parseDateEndMs(toDate),
+      })
+      setDerivResult(res)
+      setView('derivatives')
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setRunning(null)
+    }
+  }
+
   const handleExportHtml = async () => {
     setRunning('export')
     try {
@@ -641,17 +786,17 @@ export const StrategyTesterTab: React.FC = () => {
   const ts = btResult?.tearsheet
 
   return (
-    <div className="flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Row 1: QMV Strategy Playbook Selector + Risk & Date Controls + Action Buttons */}
+    <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
+      {/* Row 1 (34px): Compact Strategy Selector + Run Backtest + Config & Playbook Popover + KPI Strip + HTML Export */}
       <div
-        className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 shrink-0"
+        className="h-[34px] flex items-center gap-1.5 px-2.5 shrink-0 flex-nowrap overflow-x-auto no-scrollbar"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
         <select
           aria-label="Playbook Chiến lược QMV"
           value={preset}
           onChange={(e) => setPreset(e.target.value as StrategyPresetSlug)}
-          className="px-2 py-1 rounded text-[11.5px] font-semibold outline-none max-w-[310px]"
+          className="h-[24px] px-1.5 rounded text-[11px] font-semibold outline-none max-w-[235px] shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-input)',
             color: 'var(--tv-text-primary)',
@@ -679,7 +824,7 @@ export const StrategyTesterTab: React.FC = () => {
             aria-label="Chiều chiến lược"
             value={direction}
             onChange={(e) => setDirection(e.target.value as 'long' | 'short' | 'both')}
-            className="px-1.5 py-1 rounded text-[11px] outline-none"
+            className="h-[24px] px-1.5 rounded text-[10.5px] outline-none shrink-0"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -692,965 +837,129 @@ export const StrategyTesterTab: React.FC = () => {
           </select>
         )}
 
-        {/* Date Range Filter */}
-        <div className="flex items-center gap-1 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-          <Calendar className="w-3 h-3 shrink-0" />
-          <input
-            type="date"
-            aria-label="Từ ngày Backtest"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-            title="Từ ngày (để trống = toàn bộ lịch sử)"
-            className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          />
-          <span>→</span>
-          <input
-            type="date"
-            aria-label="Đến ngày Backtest"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-            title="Đến ngày (để trống = hiện tại)"
-            className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          />
-          {replay?.active && (
-            <button
-              type="button"
-              onClick={handleUseReplayRange}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer"
-              style={{
-                backgroundColor: 'var(--tv-accent-soft)',
-                borderColor: 'var(--tv-accent)',
-                color: 'var(--tv-accent)',
-              }}
-              title="Lấy khoảng thời gian theo mốc Bar Replay hiện tại"
-            >
-              <Scissors className="w-2.5 h-2.5" />
-              <span>Theo Replay</span>
-            </button>
-          )}
-        </div>
-
-        <label className="flex items-center gap-1 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-          <span>SL/TP %</span>
-          <input
-            type="number"
-            step="0.5"
-            value={stopLossPct}
-            onChange={(e) => setStopLossPct(e.target.value)}
-            className="w-12 px-1 py-0.5 rounded text-[11px] tabular-nums text-center no-spinner"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          />
-          <input
-            type="number"
-            step="0.5"
-            value={takeProfitPct}
-            onChange={(e) => setTakeProfitPct(e.target.value)}
-            className="w-12 px-1 py-0.5 rounded text-[11px] tabular-nums text-center no-spinner"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          />
-        </label>
-
-        <div className="flex items-center gap-1 ml-auto">
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunBacktest()}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
-          >
-            <Play className="w-3 h-3" />
-            <span>{running === 'bt' ? 'Đang chạy...' : 'Backtest'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunPortfolio()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-            title="Chạy Backtest phân nhóm trên Rổ QMV30 / QMV60 / DT1-3 / Ngành"
-          >
-            <Briefcase className="w-3 h-3" />
-            <span>{running === 'pf' ? 'Nhóm...' : 'Phân nhóm QMV'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunWfo()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-            title="Walk-Forward 5-Fold Out-of-Sample chống Overfitting"
-          >
-            <BarChart3 className="w-3 h-3" />
-            <span>{running === 'wfo' ? 'WFO...' : 'WFO 5-Fold'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunMc()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-            title="Monte Carlo 2,000 kịch bản đánh giá VaR95 / CVaR95"
-          >
-            <Dice5 className="w-3 h-3" />
-            <span>{running === 'mc' ? 'MC...' : 'Monte Carlo'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunSweep()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-            title="Quét lưới tham số tối ưu cho chiến lược đang chọn"
-          >
-            <SlidersHorizontal className="w-3 h-3" />
-            <span>{running === 'sweep' ? 'Quét...' : 'Tối ưu'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleRunBattle()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-            title="Đấu trường xếp hạng toàn bộ 12 chiến lược QMV S1–S6 & Tham chiếu"
-          >
-            <Swords className="w-3 h-3" />
-            <span>{running === 'battle' ? 'Đấu...' : 'Đấu trường'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={running !== null}
-            onClick={() => void handleExportHtml()}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: '#089981' }}
-            title="Xuất báo cáo định lượng chuẩn HTML / In PDF (kèm biểu đồ SVG & RunManifest)"
-          >
-            <Download className="w-3 h-3" />
-            <span>{running === 'export' ? 'Đang xuất...' : 'HTML/PDF'}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Row 1b: Empirically Validated Stage-4 WFO Optimal Playbooks per QMV Group */}
-      <div
-        className="flex flex-wrap items-center gap-1.5 px-3 py-1 shrink-0 text-[10.5px]"
-        style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
-      >
-        <span className="font-semibold text-[#2962FF]">Playbook WFO Tối ưu:</span>
         <button
           type="button"
-          onClick={() => {
-            setPreset('qmv_s3')
-            setQmvIchiVariant('1')
-            setQmvRvolConfirm('1.2')
-            setQmvTrailMode('0')
-            setQmvUseVnindexGate(true)
-            setUseSupportStop(true)
-            setQmvWaveTrailing23(true)
-            setStopLossPct('8.5')
-            setTakeProfitPct('')
-            setPortfolioTarget('QMV:QMV30')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS QMV30: +34.6% · MC ProbProfit 65.0% · VaR95 DD chỉ -7.7%"
+          disabled={running !== null}
+          onClick={() => void handleRunBacktest()}
+          className="h-[24px] flex items-center gap-1 px-2.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
         >
-          QMV30 VaR Thấp (S3 · Ichi 3-6-18)
+          <Play className="w-3 h-3 shrink-0" />
+          <span>{running === 'bt' ? 'Đang chạy...' : 'Backtest'}</span>
+        </button>
+
+        <button
+          ref={configBtnRef}
+          type="button"
+          aria-expanded={showConfigPopover}
+          onClick={() => setShowConfigPopover((v) => !v)}
+          className="h-[24px] flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor: showConfigPopover ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+            borderColor: showConfigPopover ? 'var(--tv-accent)' : 'var(--tv-border)',
+            color: showConfigPopover ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+          }}
+          title="Mở bảng Cấu hình Tham số, Kỷ luật QMV, Pyramiding, Ngày kiểm định & Playbook WFO tối ưu"
+        >
+          <SlidersHorizontal className="w-3 h-3 shrink-0" />
+          <span>⚙ Cấu hình &amp; Playbook</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={running !== null}
+          onClick={() => void handleRunPortfolio()}
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+          title="Chạy Backtest phân nhóm trên Rổ QMV30 / QMV60 / DT1-3 / Ngành"
+        >
+          <Briefcase className="w-3 h-3 shrink-0" />
+          <span>{running === 'pf' ? 'Nhóm...' : 'Phân nhóm QMV'}</span>
         </button>
         <button
           type="button"
-          onClick={() => {
-            setPreset('qmv_s2')
-            setQmvDivOsc('3')
-            setQmvConfirmMode('1')
-            setQmvUseVnindexGate(true)
-            setUseSupportStop(true)
-            setQmvWaveTrailing23(true)
-            setStopLossPct('7.0')
-            setTakeProfitPct('18')
-            setPortfolioTarget('QMV:CORE10')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS Yumeko Core 10: Win Rate 56.8% · PF 1.70 · Max DD -9.6% (Cấm áp dụng cho DT3/Trà đá!)"
+          disabled={running !== null}
+          onClick={() => void handleRunWfo()}
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+          title="Walk-Forward 5-Fold Out-of-Sample chống Overfitting"
         >
-          Core10 Bắt Đáy (S2 · CCI14)
+          <BarChart3 className="w-3 h-3 shrink-0" />
+          <span>{running === 'wfo' ? 'WFO...' : 'WFO 5-Fold'}</span>
         </button>
         <button
           type="button"
-          onClick={() => {
-            setPreset('qmv_s5')
-            setMaxSqueezeBwPct('12')
-            setQmvRvolConfirm('1.6')
-            setQmvUseVnindexGate(true)
-            setUseSupportStop(true)
-            setQmvWaveTrailing23(true)
-            setStopLossPct('8.0')
-            setTakeProfitPct('')
-            setPortfolioTarget('QMV:CORE10')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS Core10/QMV30: PF_IV +49.7% · MC ProbProfit 67.2% · PF 1.59"
+          disabled={running !== null}
+          onClick={() => void handleRunMc()}
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+          title="Monte Carlo 2,000 kịch bản đánh giá VaR95 / CVaR95"
         >
-          Vượt Tắc Nghẽn (S5 · RVol≥1.6)
+          <Dice5 className="w-3 h-3 shrink-0" />
+          <span>{running === 'mc' ? 'MC...' : 'Monte Carlo'}</span>
         </button>
         <button
           type="button"
-          onClick={() => {
-            setPreset('qmv_s6')
-            setQmvMinPillars('3')
-            setQmvIchiVariant('0')
-            setQmvTrailMode('0')
-            setQmvUseVnindexGate(true)
-            setUseSupportStop(true)
-            setQmvWaveTrailing23(true)
-            setStopLossPct('8.0')
-            setTakeProfitPct('')
-            setPortfolioTarget('QMV:SECTOR:TECH_TELECOM')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS Công nghệ & Bán lẻ: PF_IV +47.8%..+60.2% · Sharpe 0.57 · PF 1.48"
+          disabled={running !== null}
+          onClick={() => void handleRunSweep()}
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+          title="Quét lưới tham số tối ưu cho chiến lược đang chọn"
         >
-          Công Nghệ & Bán Lẻ (S6 · 3/4 Trụ)
+          <SlidersHorizontal className="w-3 h-3 shrink-0" />
+          <span>{running === 'sweep' ? 'Quét...' : 'Tối ưu'}</span>
         </button>
         <button
           type="button"
-          onClick={() => {
-            setPreset('bb_squeeze')
-            setBbPeriod('30')
-            setBbStdMult('1.8')
-            setMaxSqueezeBwPct('10')
-            setStopLossPct('7.0')
-            setTakeProfitPct('')
-            setPortfolioTarget('QMV:SECTOR:BANKING')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS Ngân hàng: OOS Mean +21.1% (Med +14.9%) · PF_IV +25.7% · MC ProbProfit 60.6%"
+          disabled={running !== null}
+          onClick={() => void handleRunBattle()}
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+          title="Đấu trường xếp hạng toàn bộ chiến lược QMV & Tham chiếu"
         >
-          Ngân Hàng Nén (BB 30, 1.8)
+          <Swords className="w-3 h-3 shrink-0" />
+          <span>{running === 'battle' ? 'Đấu...' : 'Đấu trường'}</span>
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setPreset('sma_ema')
-            setFastSma('30')
-            setSlowEma('50')
-            setStopLossPct('8.0')
-            setTakeProfitPct('')
-            setPortfolioTarget('QMV:SECTOR:BROKERAGE')
-            setPortfolioWeighting('inverse_vol')
-          }}
-          className="px-2 py-0.5 rounded border cursor-pointer"
-          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="WFO OOS Chứng khoán / BĐS / Thép / KCN: PF_IV +56%..+178% · Bắt buộc phân bổ 1/σ (InverseVol20)"
-        >
-          Sóng Dài CK/Thép/KCN (SMA30/EMA50)
-        </button>
-      </div>
-
-      {/* Row 1c: Wave 5 Strategy Tester 2.0 Risk Controls (Pyramiding / TP1 Scale-out / Trailing / Bar Magnifier) */}
-      <div
-        className="flex flex-wrap items-center gap-2.5 px-3 py-1 shrink-0 text-[10.5px] tabular-nums"
-        style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)', color: 'var(--tv-text-secondary)' }}
-      >
-        <label className="flex items-center gap-1" title="Chia lệnh mua thêm cùng chiều (tối đa 5 đợt, tuân thủ FIFO T+2 từng đợt)">
-          <span>Pyramiding:</span>
-          <select
-            aria-label="Số đợt Pyramiding"
-            value={maxPyramiding}
-            onChange={(e) => setMaxPyramiding(e.target.value)}
-            className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          >
-            <option value="1">1 lệnh (Tắt)</option>
-            <option value="2">2 đợt</option>
-            <option value="3">3 đợt</option>
-            <option value="4">4 đợt</option>
-            <option value="5">5 đợt</option>
-          </select>
-        </label>
-
-        <label className="inline-flex items-center gap-1 cursor-pointer select-none" title="Chốt lời một phần vị thế tại mục tiêu TP1 và giữ phần còn lại chạy tiếp">
-          <input
-            type="checkbox"
-            checked={scaleOutEnabled}
-            onChange={(e) => setScaleOutEnabled(e.target.checked)}
-            className="m-0"
-          />
-          <span>Chốt lời TP1:</span>
-        </label>
-        {scaleOutEnabled && (
-          <div className="flex items-center gap-1">
-            <input
-              type="number"
-              step="1"
-              min="1"
-              value={tp1Pct}
-              onChange={(e) => setTp1Pct(e.target.value)}
-              aria-label="Mục tiêu TP1 %"
-              className="w-11 px-1 py-0.5 rounded text-center no-spinner"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-            />
-            <span>% chốt</span>
-            <input
-              type="number"
-              step="5"
-              min="10"
-              max="90"
-              value={scaleOutPct}
-              onChange={(e) => setScaleOutPct(e.target.value)}
-              aria-label="Tỷ lệ khối lượng chốt TP1 %"
-              className="w-11 px-1 py-0.5 rounded text-center no-spinner"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-            />
-            <span>% KL</span>
-          </div>
-        )}
-
-        <label className="flex items-center gap-1" title="Chặn lãi tự động sau đóng nến (Zero-Lookahead Post-Close Trailing Stop)">
-          <span>Trailing:</span>
-          <select
-            aria-label="Chế độ Trailing Stop"
-            value={trailingStopMode}
-            onChange={(e) => setTrailingStopMode(e.target.value as 'none' | 'atr' | 'ma20' | 'kijun18')}
-            className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          >
-            <option value="none">Tắt</option>
-            <option value="atr">ATR(14) × 2.0</option>
-            <option value="ma20">MA20 Post-Close</option>
-            <option value="kijun18">Kijun(18) Post-Close</option>
-          </select>
-        </label>
-
-        <label
-          className="inline-flex items-center gap-1 cursor-pointer select-none ml-auto"
-          title="Bar Magnifier: dùng nến con 1H/15m trong bộ nhớ để xác định chính xác SL hay TP chạm trước trên cây nến ngày biên độ rộng"
-        >
-          <input
-            type="checkbox"
-            checked={useBarMagnifier}
-            onChange={(e) => setUseBarMagnifier(e.target.checked)}
-            className="m-0"
-          />
-          <span style={{ color: useBarMagnifier ? '#2962FF' : undefined, fontWeight: useBarMagnifier ? 600 : 400 }}>
-            Bar Magnifier (1H)
-          </span>
-          {btResult && (btResult.barMagnifierBars ?? 0) > 0 && (
-            <span className="px-1 rounded text-[9.5px] bg-[#2962FF]/20 text-[#2962FF]">
-              {btResult.barMagnifierBars} sub-bars
-            </span>
-          )}
-        </label>
-      </div>
-
-      {/* Row 2: QMV Playbook Dynamic Parameters & Risk Guards */}
-      {isQmvPreset && (
-        <div
-          className="flex flex-wrap items-center gap-2 px-3 py-1 shrink-0 text-[11px]"
-          style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
-        >
-          <span className="inline-flex items-center gap-1 font-semibold text-[#089981]">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Kỷ luật QMV:</span>
-          </span>
-
-          <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Khóa mua mới khi HOSE:VNINDEX rơi vào trạng thái Downtrend (Close < MA50 & MA20 < MA50)">
-            <input type="checkbox" checked={qmvUseVnindexGate} onChange={(e) => setQmvUseVnindexGate(e.target.checked)} className="m-0" />
-            <span>Cổng VNINDEX</span>
-          </label>
-
-          <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Đặt điểm cắt lỗ cứng ngay dưới đáy hỗ trợ gần nhất (kết hợp trần lỗ SL%)">
-            <input type="checkbox" checked={useSupportStop} onChange={(e) => setUseSupportStop(e.target.checked)} className="m-0" />
-            <span>SL Đáy hỗ trợ</span>
-          </label>
-
-          <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Quy tắc giữ 2/3 biên độ sóng QMV: khóa lợi nhuận tại Đáy + 2/3*(Đỉnh - Đáy) khi sóng >= 1.8 ATR">
-            <input type="checkbox" checked={qmvWaveTrailing23} onChange={(e) => setQmvWaveTrailing23(e.target.checked)} className="m-0" />
-            <span>Giữ 2/3 sóng</span>
-          </label>
-
-          {(preset === 'qmv_s1' || useSupportStop) && (
-            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>Đáy (p):</span>
-              <select
-                value={qmvSupportWindow}
-                onChange={(e) => setQmvSupportWindow(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              >
-                <option value="10">10 phiên</option>
-                <option value="20">20 phiên</option>
-                <option value="50">50 phiên</option>
-              </select>
-            </label>
-          )}
-
-          {(preset === 'qmv_s1' || preset === 'qmv_s3' || preset === 'qmv_s5') && (
-            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>RVol ≥</span>
-              <input
-                type="number"
-                step="0.1"
-                value={qmvRvolConfirm}
-                onChange={(e) => setQmvRvolConfirm(e.target.value)}
-                className="w-12 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              />
-            </label>
-          )}
-
-          {preset === 'qmv_s2' && (
-            <>
-              <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>Phân kỳ:</span>
-                <select
-                  value={qmvDivOsc}
-                  onChange={(e) => setQmvDivOsc(e.target.value)}
-                  className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                >
-                  <option value="3">Hợp lưu RSI / MACD / CCI</option>
-                  <option value="0">RSI(14)</option>
-                  <option value="1">MACD(12,26,9)</option>
-                  <option value="2">CCI(14)</option>
-                </select>
-              </label>
-              <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>Xác nhận:</span>
-                <select
-                  value={qmvConfirmMode}
-                  onChange={(e) => setQmvConfirmMode(e.target.value)}
-                  className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                >
-                  <option value="0">Vượt High nến đảo chiều</option>
-                  <option value="1">Lấy lại đường MA20</option>
-                </select>
-              </label>
-            </>
-          )}
-
-          {(preset === 'qmv_s3' || preset === 'qmv_s6') && (
-            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>Ichimoku:</span>
-              <select
-                value={qmvIchiVariant}
-                onChange={(e) => setQmvIchiVariant(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              >
-                <option value="0">Chuẩn QMV V7 (6-18-36)</option>
-                <option value="1">Ngắn hạn QMV (3-6-18)</option>
-                <option value="2">Cổ điển (9-26-52)</option>
-              </select>
-            </label>
-          )}
-
-          {preset === 'qmv_s4' && (
-            <>
-              <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>Cặp chu kỳ Proxy:</span>
-                <select
-                  value={qmvFlowHorizonPair}
-                  onChange={(e) => setQmvFlowHorizonPair(e.target.value)}
-                  className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                >
-                  <option value="0">T+2 (5p) & Sóng (20p)</option>
-                  <option value="1">T+ (3p) & Ngắn (10p)</option>
-                  <option value="2">Ngắn (10p) & Trung (50p)</option>
-                </select>
-              </label>
-              <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>Duy trì / Bão hòa:</span>
-                <input
-                  type="number"
-                  value={qmvFlowLowZone}
-                  onChange={(e) => setQmvFlowLowZone(e.target.value)}
-                  className="w-11 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                />
-                <input
-                  type="number"
-                  value={qmvFlowHighZone}
-                  onChange={(e) => setQmvFlowHighZone(e.target.value)}
-                  className="w-11 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                />
-              </label>
-            </>
-          )}
-
-          {preset === 'qmv_s6' && (
-            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>Hội tụ tối thiểu:</span>
-              <select
-                value={qmvMinPillars}
-                onChange={(e) => setQmvMinPillars(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              >
-                <option value="3">≥ 3 / 4 trụ cột QMV</option>
-                <option value="4">Đủ 4 / 4 trụ cột QMV</option>
-              </select>
-            </label>
-          )}
-
-          <label className="flex items-center gap-1 ml-auto" style={{ color: 'var(--tv-text-secondary)' }}>
-            <span>Dời thoát:</span>
-            <select
-              value={qmvTrailMode}
-              onChange={(e) => setQmvTrailMode(e.target.value)}
-              className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-            >
-              <option value="0">Gãy MA20 + Áp lực bán</option>
-              <option value="1">Gãy Kijun (18)</option>
-              <option value="2">Đảo chiều Dòng tiền 70–80</option>
-            </select>
-          </label>
-        </div>
-      )}
-
-      {/* Row 2b: Baseline Strategy Parameters (when a baseline reference preset is selected) */}
-      {!isQmvPreset && preset !== 'custom' && (
-        <div
-          className="flex flex-wrap items-center gap-2 px-3 py-1 shrink-0 text-[11px] tabular-nums"
-          style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)', color: 'var(--tv-text-secondary)' }}
-        >
-          {preset === 'sma_ema' && (
-            <label className="flex items-center gap-1">
-              <span>SMA / EMA:</span>
-              <input type="number" value={fastSma} onChange={(e) => setFastSma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={slowEma} onChange={(e) => setSlowEma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-          {preset === 'rsi_mean_rev' && (
-            <label className="flex items-center gap-1">
-              <span>RSI / OS / OB:</span>
-              <input type="number" value={rsiPeriod} onChange={(e) => setRsiPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={rsiOversold} onChange={(e) => setRsiOversold(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={rsiOverbought} onChange={(e) => setRsiOverbought(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-          {preset === 'macd' && (
-            <label className="flex items-center gap-1">
-              <span>MACD / EMA:</span>
-              <input type="number" value={macdFast} onChange={(e) => setMacdFast(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={macdSlow} onChange={(e) => setMacdSlow(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={macdSignal} onChange={(e) => setMacdSignal(e.target.value)} className="w-10 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={macdTrendEma} onChange={(e) => setMacdTrendEma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-          {preset === 'bb_squeeze' && (
-            <label className="flex items-center gap-1">
-              <span>BB / Std / Sqz%:</span>
-              <input type="number" value={bbPeriod} onChange={(e) => setBbPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" step="0.1" value={bbStdMult} onChange={(e) => setBbStdMult(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" step="0.5" value={maxSqueezeBwPct} onChange={(e) => setMaxSqueezeBwPct(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-          {preset === 'donchian_atr' && (
-            <label className="flex items-center gap-1">
-              <span>Donchian Vào / Ra:</span>
-              <input type="number" value={donchianEntry} onChange={(e) => setDonchianEntry(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={donchianExit} onChange={(e) => setDonchianExit(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-          {preset === 'rsi_bb' && (
-            <label className="flex items-center gap-1">
-              <span>RSI / BB / Std:</span>
-              <input type="number" value={rsiPeriod} onChange={(e) => setRsiPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" value={bbPeriod} onChange={(e) => setBbPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-              <input type="number" step="0.1" value={bbStdMult} onChange={(e) => setBbStdMult(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
-            </label>
-          )}
-        </div>
-      )}
-
-      {/* Custom QMV Signal Rule Builder Panel — Wave 5 Full 2-Tier AND/OR 4-Leg Engine */}
-      {preset === 'custom' && (() => {
-        const legState = ruleLegs[activeRuleLeg]
-        const updateLeg = (next: { interOp: 'and' | 'or'; groups: RuleGroupInput[] }) => {
-          setRuleLegs((prev) => ({ ...prev, [activeRuleLeg]: next }))
-        }
-        const catalogList = signalCatalog.length > 0 ? signalCatalog : qmvCatalogSignals
-        return (
-          <div
-            className="flex flex-col gap-1.5 px-3 py-1.5 shrink-0 text-[11px]"
-            style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
-          >
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center gap-1 font-semibold text-[#2962FF]">
-                <SlidersHorizontal className="w-3 h-3" />
-                <span>Rule Engine (123 tín hiệu):</span>
-              </span>
-              <input
-                aria-label="Tên chiến lược QMV tự thiết kế"
-                type="text"
-                value={customRuleName}
-                onChange={(e) => setCustomRuleName(e.target.value)}
-                className="w-40 px-1.5 py-0.5 rounded text-[11px] outline-none"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              />
-              {(
-                [
-                  { id: 'long_entry', label: 'Vào Long' },
-                  { id: 'long_exit', label: 'Thoát Long' },
-                  ...(direction !== 'long'
-                    ? [
-                        { id: 'short_entry' as const, label: 'Vào Short' },
-                        { id: 'short_exit' as const, label: 'Thoát Short' },
-                      ]
-                    : []),
-                ] as const
-              ).map((leg) => (
-                <button
-                  key={leg.id}
-                  type="button"
-                  onClick={() => setActiveRuleLeg(leg.id)}
-                  className="px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
-                  style={{
-                    backgroundColor: activeRuleLeg === leg.id ? 'var(--tv-accent)' : 'var(--tv-bg-elevated)',
-                    borderColor: activeRuleLeg === leg.id ? 'var(--tv-accent)' : 'var(--tv-border)',
-                    color: activeRuleLeg === leg.id ? '#FFFFFF' : 'var(--tv-text-secondary)',
-                  }}
-                >
-                  {leg.label} ({ruleLegs[leg.id].groups.reduce((s, g) => s + g.clauses.length, 0)})
-                </button>
-              ))}
-
-              {legState.groups.length > 1 && (
-                <label className="flex items-center gap-1 text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                  <span>Liên nhóm:</span>
-                  <select
-                    value={legState.interOp}
-                    onChange={(e) => updateLeg({ ...legState, interOp: e.target.value as 'and' | 'or' })}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold outline-none"
-                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                  >
-                    <option value="and">AND (Tất cả nhóm)</option>
-                    <option value="or">OR (Bất kỳ nhóm)</option>
-                  </select>
-                </label>
-              )}
-
-              {legState.groups.length < 4 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateLeg({
-                      ...legState,
-                      groups: [
-                        ...legState.groups,
-                        { combinator: 'and', clauses: [{ catalogId: 'qmv.vsa_support_dry_up', boolExpected: true }] },
-                      ],
-                    })
-                  }
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer"
-                  style={{ backgroundColor: 'transparent', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Nhóm ({legState.groups.length}/4)</span>
-                </button>
-              )}
-
-              <label className="flex items-center gap-1 ml-auto" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>Điểm SK ≥</span>
-                <input
-                  type="number"
-                  placeholder="Tắt"
-                  value={minHealthScore}
-                  onChange={(e) => setMinHealthScore(e.target.value)}
-                  className="w-12 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner outline-none"
-                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                />
-              </label>
-            </div>
-
-            {legState.groups.length === 0 ? (
-              <div className="text-[10.5px] italic" style={{ color: 'var(--tv-text-secondary)' }}>
-                Nhánh này chưa có nhóm điều kiện nào — nhấn "+ Nhóm" để thêm điều kiện tín hiệu.
-              </div>
-            ) : (
-              <div className="flex flex-col gap-1">
-                {legState.groups.map((grp, gIdx) => (
-                  <div
-                    key={gIdx}
-                    className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded"
-                    style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
-                  >
-                    <span className="text-[10px] font-bold text-[#2962FF]">G{gIdx + 1}</span>
-                    <select
-                      aria-label={`Toán tử nhóm ${gIdx + 1}`}
-                      value={grp.combinator ?? 'and'}
-                      onChange={(e) =>
-                        updateLeg({
-                          ...legState,
-                          groups: legState.groups.map((g, i) =>
-                            i === gIdx ? { ...g, combinator: e.target.value as 'and' | 'or' } : g,
-                          ),
-                        })
-                      }
-                      className="px-1 py-0.5 rounded text-[10px] font-semibold outline-none"
-                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                    >
-                      <option value="and">AND</option>
-                      <option value="or">OR</option>
-                    </select>
-
-                    {grp.clauses.map((clause, cIdx) => {
-                      const floatMode = isFloatSignal(clause.catalogId)
-                      return (
-                        <div
-                          key={cIdx}
-                          className="flex items-center gap-1 px-1.5 py-0.5 rounded"
-                          style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
-                        >
-                          <select
-                            aria-label={`Tín hiệu G${gIdx + 1}-${cIdx + 1}`}
-                            value={clause.catalogId}
-                            onChange={(e) => {
-                              const nextId = e.target.value
-                              const nextFloat = isFloatSignal(nextId)
-                              const nextClause: CustomClauseInput = nextFloat
-                                ? { catalogId: nextId, op: '>=', threshold: 1.3 }
-                                : { catalogId: nextId, boolExpected: true }
-                              updateLeg({
-                                ...legState,
-                                groups: legState.groups.map((g, gi) =>
-                                  gi === gIdx
-                                    ? { ...g, clauses: g.clauses.map((c, ci) => (ci === cIdx ? nextClause : c)) }
-                                    : g,
-                                ),
-                              })
-                            }}
-                            className="max-w-[185px] bg-transparent text-[10.5px] outline-none"
-                            style={{ color: 'var(--tv-text-primary)' }}
-                          >
-                            {catalogList.length === 0 ? (
-                              <option value={clause.catalogId}>{clause.catalogId}</option>
-                            ) : (
-                              catalogList.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.labelVi} ({s.outputType})
-                                </option>
-                              ))
-                            )}
-                          </select>
-                          {floatMode ? (
-                            <>
-                              <select
-                                value={clause.op ?? '>='}
-                                onChange={(e) =>
-                                  updateLeg({
-                                    ...legState,
-                                    groups: legState.groups.map((g, gi) =>
-                                      gi === gIdx
-                                        ? {
-                                            ...g,
-                                            clauses: g.clauses.map((c, ci) =>
-                                              ci === cIdx ? { ...c, op: e.target.value as CustomClauseInput['op'] } : c,
-                                            ),
-                                          }
-                                        : g,
-                                    ),
-                                  })
-                                }
-                                className="px-1 py-0.2 rounded text-[10px] outline-none"
-                                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                              >
-                                <option value=">">&gt;</option>
-                                <option value=">=">&ge;</option>
-                                <option value="<">&lt;</option>
-                                <option value="<=">&le;</option>
-                                <option value="cross_above">Cắt lên</option>
-                                <option value="cross_below">Cắt xuống</option>
-                              </select>
-                              <input
-                                type="number"
-                                step="0.1"
-                                value={clause.threshold ?? 1.0}
-                                onChange={(e) =>
-                                  updateLeg({
-                                    ...legState,
-                                    groups: legState.groups.map((g, gi) =>
-                                      gi === gIdx
-                                        ? {
-                                            ...g,
-                                            clauses: g.clauses.map((c, ci) =>
-                                              ci === cIdx ? { ...c, threshold: Number(e.target.value) } : c,
-                                            ),
-                                          }
-                                        : g,
-                                    ),
-                                  })
-                                }
-                                className="w-11 px-1 py-0.2 rounded text-[10px] text-center tabular-nums no-spinner outline-none"
-                                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                              />
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateLeg({
-                                  ...legState,
-                                  groups: legState.groups.map((g, gi) =>
-                                    gi === gIdx
-                                      ? {
-                                          ...g,
-                                          clauses: g.clauses.map((c, ci) =>
-                                            ci === cIdx ? { ...c, boolExpected: !(c.boolExpected ?? true) } : c,
-                                          ),
-                                        }
-                                      : g,
-                                  ),
-                                })
-                              }
-                              className="px-1 py-0 rounded text-[9.5px] font-semibold border-0 cursor-pointer"
-                              style={{
-                                backgroundColor:
-                                  (clause.boolExpected ?? true) ? 'rgba(8, 153, 129, 0.16)' : 'rgba(242, 54, 69, 0.16)',
-                                color: (clause.boolExpected ?? true) ? '#089981' : '#F23645',
-                              }}
-                              title="Nhấn để đảo TRUE / FALSE"
-                            >
-                              {(clause.boolExpected ?? true) ? 'TRUE' : 'FALSE'}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextGroups = legState.groups
-                                .map((g, gi) =>
-                                  gi === gIdx ? { ...g, clauses: g.clauses.filter((_, ci) => ci !== cIdx) } : g,
-                                )
-                                .filter((g) => g.clauses.length > 0)
-                              updateLeg({ ...legState, groups: nextGroups })
-                            }}
-                            className="p-0.5 rounded bg-transparent border-0 cursor-pointer"
-                            style={{ color: 'var(--tv-text-secondary)' }}
-                            aria-label="Xóa điều kiện"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      )
-                    })}
-
-                    {grp.clauses.length < 6 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateLeg({
-                            ...legState,
-                            groups: legState.groups.map((g, gi) =>
-                              gi === gIdx
-                                ? { ...g, clauses: [...g.clauses, { catalogId: 'volume.relative_volume', op: '>=', threshold: 1.3 }] }
-                                : g,
-                            ),
-                          })
-                        }
-                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
-                        style={{ backgroundColor: 'transparent', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-                      >
-                        <Plus className="w-2.5 h-2.5" />
-                        <span>+ Tín hiệu</span>
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )
-      })()}
-
-      {/* Sub-view Switcher & Tearsheet Summary Strip */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1 shrink-0"
-        style={{ minHeight: 32, borderBottom: '1px solid var(--tv-border)' }}
-      >
-        <div role="tablist" aria-label="Chế độ xem Strategy Tester" className="flex items-center h-7 gap-1">
-          {(
-            [
-              { id: 'overview', label: 'Tổng quan & IS/OOS' },
-              { id: 'trades', label: `Danh sách lệnh (${btResult?.trades.length ?? 0})` },
-              {
-                id: 'portfolio',
-                label: portfolioResult
-                  ? `Phân nhóm QMV (${portfolioResult.constituentCount} mã)`
-                  : 'Phân nhóm QMV (Rổ / Ngành / DT)',
-              },
-              { id: 'wfo', label: 'Walk-Forward (WFO)' },
-              { id: 'mc', label: 'Monte Carlo (Fan/VaR)' },
-              { id: 'sweep', label: 'Tối ưu Tham số' },
-              { id: 'battle', label: 'Đấu trường Chiến lược' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={view === t.id}
-              className="tv-tab text-[11px] px-2"
-              onClick={() => setView(t.id)}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
 
         {ts && (
-          <div className="flex items-center gap-2.5 text-[11px] tabular-nums">
+          <div className="flex items-center gap-2 text-[10.5px] tabular-nums shrink-0 whitespace-nowrap pl-1 ml-auto">
             {ts.low_sample_warning && (
               <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: '#FBC02D' }}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                style={{ backgroundColor: 'rgba(251, 192, 45, 0.16)', color: 'var(--tv-warn-text)' }}
                 title="Cỡ mẫu ít (< 30 lệnh) — rủi ro nhiễu thống kê cao, nên kiểm định trên Phân nhóm QMV (Portfolio)"
               >
-                <AlertTriangle className="w-3 h-3" />
-                <span>Ít lệnh ({ts.num_trades})</span>
+                <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                <span>Ít ({ts.num_trades})</span>
               </span>
             )}
             {backtestOverlay && (
               <button
                 type="button"
                 onClick={toggleBacktestOverlayVisible}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium border cursor-pointer"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer shrink-0"
                 style={{
                   backgroundColor: backtestOverlay.visible ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: backtestOverlay.visible ? 'var(--tv-accent)' : 'var(--tv-border)',
                   color: backtestOverlay.visible ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                 }}
               >
-                {backtestOverlay.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                {backtestOverlay.visible ? <Eye className="w-2.5 h-2.5" /> : <EyeOff className="w-2.5 h-2.5" />}
                 <span>{backtestOverlay.visible ? 'Tín hiệu nến' : 'Đã ẩn'}</span>
               </button>
             )}
             <span>
-              <span style={{ color: 'var(--tv-text-secondary)' }}>LN Ròng: </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>LN: </span>
               <strong style={{ color: ts.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
                 {ts.total_return_pct >= 0 ? '+' : ''}
-                {ts.total_return_pct.toFixed(2)}%
+                {ts.total_return_pct.toFixed(1)}%
               </strong>
             </span>
             <span>
-              <span style={{ color: 'var(--tv-text-secondary)' }}>Max DD: </span>
-              <strong style={{ color: 'var(--tv-down)' }}>-{ts.max_drawdown_pct.toFixed(2)}%</strong>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>DD: </span>
+              <strong style={{ color: 'var(--tv-down)' }}>-{ts.max_drawdown_pct.toFixed(1)}%</strong>
             </span>
             <span>
-              <span style={{ color: 'var(--tv-text-secondary)' }}>Sharpe: </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>SR: </span>
               <strong>{ts.sharpe_ratio != null ? ts.sharpe_ratio.toFixed(2) : '—'}</strong>
             </span>
             <span>
@@ -1659,7 +968,7 @@ export const StrategyTesterTab: React.FC = () => {
             </span>
             {btResult?.robustness && (
               <span
-                className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 {btResult.robustness}
@@ -1667,6 +976,902 @@ export const StrategyTesterTab: React.FC = () => {
             )}
           </div>
         )}
+
+        <button
+          type="button"
+          disabled={running !== null}
+          onClick={() => void handleExportHtml()}
+          className={`h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-semibold border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap ${ts ? '' : 'ml-auto'}`}
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: '#089981' }}
+          title="Xuất báo cáo định lượng chuẩn HTML / In PDF (kèm biểu đồ SVG & RunManifest)"
+        >
+          <Download className="w-3 h-3 shrink-0" />
+          <span>{running === 'export' ? 'Đang xuất...' : 'HTML'}</span>
+        </button>
+      </div>
+
+      {/* Floating Popover: Cấu hình & Playbook WFO (0px layout impact when closed) */}
+      {showConfigPopover && (
+        <div
+          ref={configPopoverRef}
+          role="dialog"
+          aria-label="Cấu hình & Playbook WFO"
+          className="absolute left-2 right-2 top-[35px] z-30 max-h-[205px] overflow-y-auto tv-scroll rounded-md shadow-xl p-2.5 space-y-2 text-[10.5px]"
+          style={{
+            backgroundColor: 'var(--tv-bg-elevated)',
+            border: '1px solid var(--tv-border)',
+          }}
+        >
+          {/* Date Range + SL/TP % + Replay Range */}
+          <div className="flex flex-wrap items-center gap-2 pb-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+            <div className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+              <Calendar className="w-3 h-3 shrink-0" />
+              <span>Khoảng ngày:</span>
+              <input
+                type="date"
+                aria-label="Từ ngày Backtest"
+                value={fromDate}
+                onChange={(e) => setFromDate(e.target.value)}
+                title="Từ ngày (để trống = toàn bộ lịch sử)"
+                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              />
+              <span>→</span>
+              <input
+                type="date"
+                aria-label="Đến ngày Backtest"
+                value={toDate}
+                onChange={(e) => setToDate(e.target.value)}
+                title="Đến ngày (để trống = hiện tại)"
+                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              />
+              {replay?.active && (
+                <button
+                  type="button"
+                  onClick={handleUseReplayRange}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--tv-accent-soft)',
+                    borderColor: 'var(--tv-accent)',
+                    color: 'var(--tv-accent)',
+                  }}
+                  title="Lấy khoảng thời gian theo mốc Bar Replay hiện tại"
+                >
+                  <Scissors className="w-2.5 h-2.5" />
+                  <span>Theo Replay</span>
+                </button>
+              )}
+            </div>
+
+            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+              <span>SL / TP %:</span>
+              <input
+                type="number"
+                step="0.5"
+                value={stopLossPct}
+                onChange={(e) => setStopLossPct(e.target.value)}
+                className="w-12 px-1 py-0.5 rounded text-[10.5px] tabular-nums text-center no-spinner"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              />
+              <input
+                type="number"
+                step="0.5"
+                value={takeProfitPct}
+                onChange={(e) => setTakeProfitPct(e.target.value)}
+                className="w-12 px-1 py-0.5 rounded text-[10.5px] tabular-nums text-center no-spinner"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowConfigPopover(false)}
+              className="ml-auto px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+            >
+              Đóng ✕
+            </button>
+          </div>
+
+          {/* Playbook WFO Tối ưu */}
+          <div className="flex flex-wrap items-center gap-1.5 pb-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+            <span className="font-semibold text-[#2962FF]">Playbook WFO Tối ưu:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('qmv_s3')
+                setQmvIchiVariant('1')
+                setQmvRvolConfirm('1.2')
+                setQmvTrailMode('0')
+                setQmvUseVnindexGate(true)
+                setUseSupportStop(true)
+                setQmvWaveTrailing23(true)
+                setStopLossPct('8.5')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:QMV30')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS QMV30: +34.6% · MC ProbProfit 65.0% · VaR95 DD chỉ -7.7%"
+            >
+              QMV30 VaR Thấp (S3 · Ichi 3-6-18)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('qmv_s2')
+                setQmvDivOsc('3')
+                setQmvConfirmMode('1')
+                setQmvUseVnindexGate(true)
+                setUseSupportStop(true)
+                setQmvWaveTrailing23(true)
+                setStopLossPct('7.0')
+                setTakeProfitPct('18')
+                setPortfolioTarget('QMV:CORE10')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS Yumeko Core 10: Win Rate 56.8% · PF 1.70 · Max DD -9.6% (Cấm áp dụng cho DT3/Trà đá!)"
+            >
+              Core10 Bắt Đáy (S2 · CCI14)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('qmv_s5')
+                setMaxSqueezeBwPct('12')
+                setQmvRvolConfirm('1.6')
+                setQmvUseVnindexGate(true)
+                setUseSupportStop(true)
+                setQmvWaveTrailing23(true)
+                setStopLossPct('8.0')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:CORE10')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS Core10/QMV30: PF_IV +49.7% · MC ProbProfit 67.2% · PF 1.59"
+            >
+              Vượt Tắc Nghẽn (S5 · RVol≥1.6)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('qmv_s6')
+                setQmvMinPillars('3')
+                setQmvIchiVariant('0')
+                setQmvTrailMode('0')
+                setQmvUseVnindexGate(true)
+                setUseSupportStop(true)
+                setQmvWaveTrailing23(true)
+                setStopLossPct('8.0')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:SECTOR:TECH_TELECOM')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS Công nghệ & Bán lẻ: PF_IV +47.8%..+60.2% · Sharpe 0.57 · PF 1.48"
+            >
+              Công Nghệ &amp; Bán Lẻ (S6 · 3/4 Trụ)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('bb_squeeze')
+                setBbPeriod('30')
+                setBbStdMult('1.8')
+                setMaxSqueezeBwPct('10')
+                setStopLossPct('7.0')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:SECTOR:BANKING')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS Ngân hàng: OOS Mean +21.1% (Med +14.9%) · PF_IV +25.7% · MC ProbProfit 60.6%"
+            >
+              Ngân Hàng Nén (BB 30, 1.8)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('sma_ema')
+                setFastSma('30')
+                setSlowEma('50')
+                setStopLossPct('8.0')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:SECTOR:BROKERAGE')
+                setPortfolioWeighting('inverse_vol')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer"
+              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+              title="WFO OOS Chứng khoán / BĐS / Thép / KCN: PF_IV +56%..+178% · Bắt buộc phân bổ 1/σ (InverseVol20)"
+            >
+              Sóng Dài CK/Thép/KCN (SMA30/EMA50)
+            </button>
+          </div>
+
+          {/* Pyramiding / TP1 Scale-out / Trailing / Bar Magnifier */}
+          <div
+            className="flex flex-wrap items-center gap-2.5 pb-1.5 tabular-nums"
+            style={{ borderBottom: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+          >
+            <label className="flex items-center gap-1" title="Chia lệnh mua thêm cùng chiều (tối đa 5 đợt, tuân thủ FIFO T+2 từng đợt)">
+              <span>Pyramiding:</span>
+              <select
+                aria-label="Số đợt Pyramiding"
+                value={maxPyramiding}
+                onChange={(e) => setMaxPyramiding(e.target.value)}
+                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              >
+                <option value="1">1 lệnh (Tắt)</option>
+                <option value="2">2 đợt</option>
+                <option value="3">3 đợt</option>
+                <option value="4">4 đợt</option>
+                <option value="5">5 đợt</option>
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1 cursor-pointer select-none" title="Chốt lời một phần vị thế tại mục tiêu TP1 và giữ phần còn lại chạy tiếp">
+              <input
+                type="checkbox"
+                checked={scaleOutEnabled}
+                onChange={(e) => setScaleOutEnabled(e.target.checked)}
+                className="m-0"
+              />
+              <span>Chốt lời TP1:</span>
+            </label>
+            {scaleOutEnabled && (
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  value={tp1Pct}
+                  onChange={(e) => setTp1Pct(e.target.value)}
+                  aria-label="Mục tiêu TP1 %"
+                  className="w-11 px-1 py-0.5 rounded text-center no-spinner"
+                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                />
+                <span>% chốt</span>
+                <input
+                  type="number"
+                  step="5"
+                  min="10"
+                  max="90"
+                  value={scaleOutPct}
+                  onChange={(e) => setScaleOutPct(e.target.value)}
+                  aria-label="Tỷ lệ khối lượng chốt TP1 %"
+                  className="w-11 px-1 py-0.5 rounded text-center no-spinner"
+                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                />
+                <span>% KL</span>
+              </div>
+            )}
+
+            <label className="flex items-center gap-1" title="Chặn lãi tự động sau đóng nến (Zero-Lookahead Post-Close Trailing Stop)">
+              <span>Trailing:</span>
+              <select
+                aria-label="Chế độ Trailing Stop"
+                value={trailingStopMode}
+                onChange={(e) => setTrailingStopMode(e.target.value as 'none' | 'atr' | 'ma20' | 'kijun18')}
+                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+              >
+                <option value="none">Tắt</option>
+                <option value="atr">ATR(14) × 2.0</option>
+                <option value="ma20">MA20 Post-Close</option>
+                <option value="kijun18">Kijun(18) Post-Close</option>
+              </select>
+            </label>
+
+            <label
+              className="inline-flex items-center gap-1 cursor-pointer select-none ml-auto"
+              title="Bar Magnifier: dùng nến con 1H/15m trong bộ nhớ để xác định chính xác SL hay TP chạm trước trên cây nến ngày biên độ rộng"
+            >
+              <input
+                type="checkbox"
+                checked={useBarMagnifier}
+                onChange={(e) => setUseBarMagnifier(e.target.checked)}
+                className="m-0"
+              />
+              <span style={{ color: useBarMagnifier ? '#2962FF' : undefined, fontWeight: useBarMagnifier ? 600 : 400 }}>
+                Bar Magnifier (1H)
+              </span>
+              {btResult && (btResult.barMagnifierBars ?? 0) > 0 && (
+                <span className="px-1 rounded text-[9.5px] bg-[#2962FF]/20 text-[#2962FF]">
+                  {btResult.barMagnifierBars} sub-bars
+                </span>
+              )}
+            </label>
+          </div>
+
+          {/* QMV Playbook Dynamic Parameters & Risk Guards */}
+          {isQmvPreset && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 font-semibold text-[#089981]">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Kỷ luật QMV:</span>
+              </span>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Khóa mua mới khi HOSE:VNINDEX rơi vào trạng thái Downtrend (Close < MA50 & MA20 < MA50)">
+                <input type="checkbox" checked={qmvUseVnindexGate} onChange={(e) => setQmvUseVnindexGate(e.target.checked)} className="m-0" />
+                <span>Cổng VNINDEX</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Đặt điểm cắt lỗ cứng ngay dưới đáy hỗ trợ gần nhất (kết hợp trần lỗ SL%)">
+                <input type="checkbox" checked={useSupportStop} onChange={(e) => setUseSupportStop(e.target.checked)} className="m-0" />
+                <span>SL Đáy hỗ trợ</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Quy tắc giữ 2/3 biên độ sóng QMV: khóa lợi nhuận tại Đáy + 2/3*(Đỉnh - Đáy) khi sóng >= 1.8 ATR">
+                <input type="checkbox" checked={qmvWaveTrailing23} onChange={(e) => setQmvWaveTrailing23(e.target.checked)} className="m-0" />
+                <span>Giữ 2/3 sóng</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Cổng tiền kiểm R:R > 1.0 bắt buộc trước khi vào lệnh">
+                <input type="checkbox" checked={enforceMinRrGate} onChange={(e) => setEnforceMinRrGate(e.target.checked)} className="m-0" />
+                <span>Cổng RR &gt; 1.0</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Cắt lỗ thời gian T+4 nếu điểm nổ ỳ ạch không sinh lãi">
+                <input type="checkbox" checked={setupTimeStopEnabled} onChange={(e) => setSetupTimeStopEnabled(e.target.checked)} className="m-0" />
+                <span>Time-Stop T+4</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Cứu hộ cắt 1/2 phần cổ phiếu đã khả dụng T+2 khi thủng hỗ trợ, không động vào lô T+1 đang kẹt">
+                <input type="checkbox" checked={cutHalfRescueEnabled} onChange={(e) => setCutHalfRescueEnabled(e.target.checked)} className="m-0" />
+                <span>Cut 1/2 T+2</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Chặn lãi lai max(Keylevel quan trọng Medio, 2/3 Sóng Parabolic)">
+                <input type="checkbox" checked={medioKeylevelTrail} onChange={(e) => setMedioKeylevelTrail(e.target.checked)} className="m-0" />
+                <span>Trail Medio KL</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Tự dời cắt lỗ về Hòa vốn (Breakeven) khi đạt +1R">
+                <input type="checkbox" checked={autoBreakeven1R} onChange={(e) => setAutoBreakeven1R(e.target.checked)} className="m-0" />
+                <span>BE +1R</span>
+              </label>
+
+              {(preset === 'qmv_s1' || useSupportStop) && (
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>Đáy (p):</span>
+                  <select
+                    value={qmvSupportWindow}
+                    onChange={(e) => setQmvSupportWindow(e.target.value)}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <option value="10">10 phiên</option>
+                    <option value="20">20 phiên</option>
+                    <option value="50">50 phiên</option>
+                  </select>
+                </label>
+              )}
+
+              {(preset === 'qmv_s1' || preset === 'qmv_s3' || preset === 'qmv_s5') && (
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>RVol ≥</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={qmvRvolConfirm}
+                    onChange={(e) => setQmvRvolConfirm(e.target.value)}
+                    className="w-12 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  />
+                </label>
+              )}
+
+              {preset === 'qmv_s2' && (
+                <>
+                  <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>Phân kỳ:</span>
+                    <select
+                      value={qmvDivOsc}
+                      onChange={(e) => setQmvDivOsc(e.target.value)}
+                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    >
+                      <option value="3">Hợp lưu RSI / MACD / CCI</option>
+                      <option value="0">RSI(14)</option>
+                      <option value="1">MACD(12,26,9)</option>
+                      <option value="2">CCI(14)</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>Xác nhận:</span>
+                    <select
+                      value={qmvConfirmMode}
+                      onChange={(e) => setQmvConfirmMode(e.target.value)}
+                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    >
+                      <option value="0">Vượt High nến đảo chiều</option>
+                      <option value="1">Lấy lại đường MA20</option>
+                    </select>
+                  </label>
+                </>
+              )}
+
+              {(preset === 'qmv_s3' || preset === 'qmv_s6') && (
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>Ichimoku:</span>
+                  <select
+                    value={qmvIchiVariant}
+                    onChange={(e) => setQmvIchiVariant(e.target.value)}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <option value="0">Chuẩn QMV V7 (6-18-36)</option>
+                    <option value="1">Ngắn hạn QMV (3-6-18)</option>
+                    <option value="2">Cổ điển (9-26-52)</option>
+                  </select>
+                </label>
+              )}
+
+              {preset === 'qmv_s4' && (
+                <>
+                  <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>Cặp chu kỳ Proxy:</span>
+                    <select
+                      value={qmvFlowHorizonPair}
+                      onChange={(e) => setQmvFlowHorizonPair(e.target.value)}
+                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    >
+                      <option value="0">T+2 (5p) &amp; Sóng (20p)</option>
+                      <option value="1">T+ (3p) &amp; Ngắn (10p)</option>
+                      <option value="2">Ngắn (10p) &amp; Trung (50p)</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>Duy trì / Bão hòa:</span>
+                    <input
+                      type="number"
+                      value={qmvFlowLowZone}
+                      onChange={(e) => setQmvFlowLowZone(e.target.value)}
+                      className="w-11 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    />
+                    <input
+                      type="number"
+                      value={qmvFlowHighZone}
+                      onChange={(e) => setQmvFlowHighZone(e.target.value)}
+                      className="w-11 px-1 py-0.5 rounded text-[10.5px] text-center tabular-nums no-spinner"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    />
+                  </label>
+                </>
+              )}
+
+              {preset === 'qmv_s6' && (
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>Hội tụ tối thiểu:</span>
+                  <select
+                    value={qmvMinPillars}
+                    onChange={(e) => setQmvMinPillars(e.target.value)}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <option value="3">≥ 3 / 4 trụ cột QMV</option>
+                    <option value="4">Đủ 4 / 4 trụ cột QMV</option>
+                  </select>
+                </label>
+              )}
+
+              <label className="flex items-center gap-1 ml-auto" style={{ color: 'var(--tv-text-secondary)' }}>
+                <span>Dời thoát:</span>
+                <select
+                  value={qmvTrailMode}
+                  onChange={(e) => setQmvTrailMode(e.target.value)}
+                  className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                >
+                  <option value="0">Gãy MA20 + Áp lực bán</option>
+                  <option value="1">Gãy Kijun (18)</option>
+                  <option value="2">Đảo chiều Dòng tiền 70–80</option>
+                </select>
+              </label>
+            </div>
+          )}
+
+          {/* Baseline Strategy Parameters */}
+          {!isQmvPreset && preset !== 'custom' && (
+            <div className="flex flex-wrap items-center gap-2 tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+              {preset === 'sma_ema' && (
+                <label className="flex items-center gap-1">
+                  <span>SMA / EMA:</span>
+                  <input type="number" value={fastSma} onChange={(e) => setFastSma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={slowEma} onChange={(e) => setSlowEma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+              {preset === 'rsi_mean_rev' && (
+                <label className="flex items-center gap-1">
+                  <span>RSI / OS / OB:</span>
+                  <input type="number" value={rsiPeriod} onChange={(e) => setRsiPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={rsiOversold} onChange={(e) => setRsiOversold(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={rsiOverbought} onChange={(e) => setRsiOverbought(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+              {preset === 'macd' && (
+                <label className="flex items-center gap-1">
+                  <span>MACD / EMA:</span>
+                  <input type="number" value={macdFast} onChange={(e) => setMacdFast(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={macdSlow} onChange={(e) => setMacdSlow(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={macdSignal} onChange={(e) => setMacdSignal(e.target.value)} className="w-10 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={macdTrendEma} onChange={(e) => setMacdTrendEma(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+              {preset === 'bb_squeeze' && (
+                <label className="flex items-center gap-1">
+                  <span>BB / Std / Sqz%:</span>
+                  <input type="number" value={bbPeriod} onChange={(e) => setBbPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" step="0.1" value={bbStdMult} onChange={(e) => setBbStdMult(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" step="0.5" value={maxSqueezeBwPct} onChange={(e) => setMaxSqueezeBwPct(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+              {preset === 'donchian_atr' && (
+                <label className="flex items-center gap-1">
+                  <span>Donchian Vào / Ra:</span>
+                  <input type="number" value={donchianEntry} onChange={(e) => setDonchianEntry(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={donchianExit} onChange={(e) => setDonchianExit(e.target.value)} className="w-12 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+              {preset === 'rsi_bb' && (
+                <label className="flex items-center gap-1">
+                  <span>RSI / BB / Std:</span>
+                  <input type="number" value={rsiPeriod} onChange={(e) => setRsiPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" value={bbPeriod} onChange={(e) => setBbPeriod(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                  <input type="number" step="0.1" value={bbStdMult} onChange={(e) => setBbStdMult(e.target.value)} className="w-11 px-1 py-0.5 rounded text-center no-spinner" style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }} />
+                </label>
+              )}
+            </div>
+          )}
+
+          {/* Custom QMV Signal Rule Builder */}
+          {preset === 'custom' && (() => {
+            const legState = ruleLegs[activeRuleLeg]
+            const updateLeg = (next: { interOp: 'and' | 'or'; groups: RuleGroupInput[] }) => {
+              setRuleLegs((prev) => ({ ...prev, [activeRuleLeg]: next }))
+            }
+            const catalogList = signalCatalog.length > 0 ? signalCatalog : qmvCatalogSignals
+            return (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#2962FF]">
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>Rule Engine (135 tín hiệu):</span>
+                  </span>
+                  <input
+                    aria-label="Tên chiến lược QMV tự thiết kế"
+                    type="text"
+                    value={customRuleName}
+                    onChange={(e) => setCustomRuleName(e.target.value)}
+                    className="w-40 px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  />
+                  {(
+                    [
+                      { id: 'long_entry', label: 'Vào Long' },
+                      { id: 'long_exit', label: 'Thoát Long' },
+                      ...(direction !== 'long'
+                        ? [
+                            { id: 'short_entry' as const, label: 'Vào Short' },
+                            { id: 'short_exit' as const, label: 'Thoát Short' },
+                          ]
+                        : []),
+                    ] as const
+                  ).map((leg) => (
+                    <button
+                      key={leg.id}
+                      type="button"
+                      onClick={() => setActiveRuleLeg(leg.id)}
+                      className="px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer"
+                      style={{
+                        backgroundColor: activeRuleLeg === leg.id ? 'var(--tv-accent)' : 'var(--tv-bg-panel)',
+                        borderColor: activeRuleLeg === leg.id ? 'var(--tv-accent)' : 'var(--tv-border)',
+                        color: activeRuleLeg === leg.id ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                      }}
+                    >
+                      {leg.label} ({ruleLegs[leg.id].groups.reduce((s, g) => s + g.clauses.length, 0)})
+                    </button>
+                  ))}
+
+                  {legState.groups.length > 1 && (
+                    <label className="flex items-center gap-1 text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <span>Liên nhóm:</span>
+                      <select
+                        value={legState.interOp}
+                        onChange={(e) => updateLeg({ ...legState, interOp: e.target.value as 'and' | 'or' })}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold outline-none"
+                        style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                      >
+                        <option value="and">AND (Tất cả nhóm)</option>
+                        <option value="or">OR (Bất kỳ nhóm)</option>
+                      </select>
+                    </label>
+                  )}
+
+                  {legState.groups.length < 4 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateLeg({
+                          ...legState,
+                          groups: [
+                            ...legState.groups,
+                            { combinator: 'and', clauses: [{ catalogId: 'qmv.vsa_support_dry_up', boolExpected: true }] },
+                          ],
+                        })
+                      }
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
+                      style={{ backgroundColor: 'transparent', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Nhóm ({legState.groups.length}/4)</span>
+                    </button>
+                  )}
+
+                  <label className="flex items-center gap-1 ml-auto" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>Điểm SK ≥</span>
+                    <input
+                      type="number"
+                      placeholder="Tắt"
+                      value={minHealthScore}
+                      onChange={(e) => setMinHealthScore(e.target.value)}
+                      className="w-12 px-1 py-0.5 rounded text-[10px] text-center tabular-nums no-spinner outline-none"
+                      style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                    />
+                  </label>
+                </div>
+
+                {legState.groups.length === 0 ? (
+                  <div className="text-[10px] italic" style={{ color: 'var(--tv-text-secondary)' }}>
+                    Nhánh này chưa có nhóm điều kiện nào — nhấn &ldquo;+ Nhóm&rdquo; để thêm điều kiện tín hiệu.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1">
+                    {legState.groups.map((grp, gIdx) => (
+                      <div
+                        key={gIdx}
+                        className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded"
+                        style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
+                      >
+                        <span className="text-[10px] font-bold text-[#2962FF]">G{gIdx + 1}</span>
+                        <select
+                          aria-label={`Toán tử nhóm ${gIdx + 1}`}
+                          value={grp.combinator ?? 'and'}
+                          onChange={(e) =>
+                            updateLeg({
+                              ...legState,
+                              groups: legState.groups.map((g, i) =>
+                                i === gIdx ? { ...g, combinator: e.target.value as 'and' | 'or' } : g,
+                              ),
+                            })
+                          }
+                          className="px-1 py-0.5 rounded text-[10px] font-semibold outline-none"
+                          style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                        >
+                          <option value="and">AND</option>
+                          <option value="or">OR</option>
+                        </select>
+
+                        {grp.clauses.map((clause, cIdx) => {
+                          const floatMode = isFloatSignal(clause.catalogId)
+                          return (
+                            <div
+                              key={cIdx}
+                              className="flex items-center gap-1 px-1.5 py-0.5 rounded"
+                              style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+                            >
+                              <select
+                                aria-label={`Tín hiệu G${gIdx + 1}-${cIdx + 1}`}
+                                value={clause.catalogId}
+                                onChange={(e) => {
+                                  const nextId = e.target.value
+                                  const nextFloat = isFloatSignal(nextId)
+                                  const nextClause: CustomClauseInput = nextFloat
+                                    ? { catalogId: nextId, op: '>=', threshold: 1.3 }
+                                    : { catalogId: nextId, boolExpected: true }
+                                  updateLeg({
+                                    ...legState,
+                                    groups: legState.groups.map((g, gi) =>
+                                      gi === gIdx
+                                        ? { ...g, clauses: g.clauses.map((c, ci) => (ci === cIdx ? nextClause : c)) }
+                                        : g,
+                                    ),
+                                  })
+                                }}
+                                className="max-w-[185px] bg-transparent text-[10px] outline-none"
+                                style={{ color: 'var(--tv-text-primary)' }}
+                              >
+                                {catalogList.length === 0 ? (
+                                  <option value={clause.catalogId}>{clause.catalogId}</option>
+                                ) : (
+                                  catalogList.map((s) => (
+                                    <option key={s.id} value={s.id}>
+                                      {s.labelVi} ({s.outputType})
+                                    </option>
+                                  ))
+                                )}
+                              </select>
+                              {floatMode ? (
+                                <>
+                                  <select
+                                    value={clause.op ?? '>='}
+                                    onChange={(e) =>
+                                      updateLeg({
+                                        ...legState,
+                                        groups: legState.groups.map((g, gi) =>
+                                          gi === gIdx
+                                            ? {
+                                                ...g,
+                                                clauses: g.clauses.map((c, ci) =>
+                                                  ci === cIdx ? { ...c, op: e.target.value as CustomClauseInput['op'] } : c,
+                                                ),
+                                              }
+                                            : g,
+                                        ),
+                                      })
+                                    }
+                                    className="px-1 py-0.2 rounded text-[10px] outline-none"
+                                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                                  >
+                                    <option value=">">&gt;</option>
+                                    <option value=">=">&ge;</option>
+                                    <option value="<">&lt;</option>
+                                    <option value="<=">&le;</option>
+                                    <option value="cross_above">Cắt lên</option>
+                                    <option value="cross_below">Cắt xuống</option>
+                                  </select>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    value={clause.threshold ?? 1.0}
+                                    onChange={(e) =>
+                                      updateLeg({
+                                        ...legState,
+                                        groups: legState.groups.map((g, gi) =>
+                                          gi === gIdx
+                                            ? {
+                                                ...g,
+                                                clauses: g.clauses.map((c, ci) =>
+                                                  ci === cIdx ? { ...c, threshold: Number(e.target.value) } : c,
+                                                ),
+                                              }
+                                            : g,
+                                        ),
+                                      })
+                                    }
+                                    className="w-11 px-1 py-0.2 rounded text-[10px] text-center tabular-nums no-spinner outline-none"
+                                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                                  />
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateLeg({
+                                      ...legState,
+                                      groups: legState.groups.map((g, gi) =>
+                                        gi === gIdx
+                                          ? {
+                                              ...g,
+                                              clauses: g.clauses.map((c, ci) =>
+                                                ci === cIdx ? { ...c, boolExpected: !(c.boolExpected ?? true) } : c,
+                                              ),
+                                            }
+                                          : g,
+                                      ),
+                                    })
+                                  }
+                                  className="px-1 py-0 rounded text-[9.5px] font-semibold border-0 cursor-pointer"
+                                  style={{
+                                    backgroundColor:
+                                      (clause.boolExpected ?? true) ? 'rgba(8, 153, 129, 0.16)' : 'rgba(242, 54, 69, 0.16)',
+                                    color: (clause.boolExpected ?? true) ? '#089981' : '#F23645',
+                                  }}
+                                  title="Nhấn để đảo TRUE / FALSE"
+                                >
+                                  {(clause.boolExpected ?? true) ? 'TRUE' : 'FALSE'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextGroups = legState.groups
+                                    .map((g, gi) =>
+                                      gi === gIdx ? { ...g, clauses: g.clauses.filter((_, ci) => ci !== cIdx) } : g,
+                                    )
+                                    .filter((g) => g.clauses.length > 0)
+                                  updateLeg({ ...legState, groups: nextGroups })
+                                }}
+                                className="p-0.5 rounded bg-transparent border-0 cursor-pointer"
+                                style={{ color: 'var(--tv-text-secondary)' }}
+                                aria-label="Xóa điều kiện"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )
+                        })}
+
+                        {grp.clauses.length < 6 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateLeg({
+                                ...legState,
+                                groups: legState.groups.map((g, gi) =>
+                                  gi === gIdx
+                                    ? { ...g, clauses: [...g.clauses, { catalogId: 'volume.relative_volume', op: '>=', threshold: 1.3 }] }
+                                    : g,
+                                ),
+                              })
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
+                            style={{ backgroundColor: 'transparent', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                          >
+                            <Plus className="w-2.5 h-2.5" />
+                            <span>+ Tín hiệu</span>
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+        </div>
+      )}
+
+      {/* Row 2 (28px): Single-line Sub-view Switcher */}
+      <div
+        className="h-[28px] flex items-center px-2 shrink-0 flex-nowrap overflow-x-auto no-scrollbar"
+        style={{ borderBottom: '1px solid var(--tv-border)' }}
+      >
+        <div role="tablist" aria-label="Chế độ xem Strategy Tester" className="flex items-center h-full gap-0.5 flex-nowrap">
+          {(
+            [
+              { id: 'overview', label: 'Tổng quan & IS/OOS' },
+              { id: 'trades', label: `Lệnh (${btResult?.trades.length ?? 0})` },
+              { id: 'mfe', label: 'Max R (MFE)' },
+              { id: 'ablation', label: 'Ablation' },
+              { id: 'six_part', label: 'Đảo Kho 6 Phần' },
+              { id: 'derivatives', label: 'Phái Sinh S11' },
+              {
+                id: 'portfolio',
+                label: portfolioResult
+                  ? `Phân nhóm (${portfolioResult.constituentCount})`
+                  : 'Phân nhóm QMV',
+              },
+              { id: 'wfo', label: 'WFO 5-Fold' },
+              { id: 'mc', label: 'Monte Carlo' },
+              { id: 'sweep', label: 'Tối ưu' },
+              { id: 'battle', label: 'Đấu trường' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={view === t.id}
+              className="tv-tab text-[10.5px] px-2 h-full shrink-0 whitespace-nowrap"
+              onClick={() => setView(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Main Content */}
@@ -1749,8 +1954,292 @@ export const StrategyTesterTab: React.FC = () => {
                 </div>
               </div>
             </div>
+            {btResult?.openPosition?.tranches && btResult.openPosition.tranches.length > 0 && (
+              <div
+                className="rounded p-2 text-[10.5px] tabular-nums"
+                style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+              >
+                <div className="font-semibold mb-1 text-[#089981]">
+                  Sổ Cái Đa Lô T+2/T+3 Đang Mở ({btResult.openPosition.tranches.length} lô · Tổng {btResult.openPosition.quantity.toLocaleString('en-US')} CP)
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {btResult.openPosition.tranches.map((tr) => (
+                    <span
+                      key={tr.tranche_index}
+                      className="px-2 py-0.5 rounded border"
+                      style={{ borderColor: 'var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
+                    >
+                      Lô #{tr.tranche_index}: <strong>{tr.qty.toLocaleString('en-US')}</strong> · Nến vào #{tr.entry_bar_abs} → Mở khóa T+ #{tr.unlock_bar_abs}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {btResult?.monthlyReturns && btResult.monthlyReturns.length > 0 && (
               <MonthlyReturnsHeatmap cells={btResult.monthlyReturns} />
+            )}
+          </div>
+        )}
+
+        {view === 'mfe' && (
+          <div className="space-y-2">
+            {!btResult?.mfeOptimalR || btResult.mfeOptimalR.sampleSize === 0 ? (
+              <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                Chạy Backtest trước để tính bảng phân phối thực nghiệm <strong>Max R (MFE)</strong> chuẩn Nukida và chọn đích chốt lời <strong>Optimal Fixed R</strong>.
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-4 p-2 rounded text-[11.5px] tabular-nums" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <span>Mẫu thống kê: <strong>{btResult.mfeOptimalR.sampleSize} lệnh</strong> (cắt trần 10R chống ngoại lai)</span>
+                  <span>Đích Fixed R tối ưu: <strong className="text-[#089981]">{btResult.mfeOptimalR.optimalTargetR.toFixed(1)}R</strong></span>
+                  <span>Kỳ vọng ròng tối đa: <strong style={{ color: btResult.mfeOptimalR.maxExpectedNetR >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>{btResult.mfeOptimalR.maxExpectedNetR >= 0 ? '+' : ''}{btResult.mfeOptimalR.maxExpectedNetR.toFixed(2)}R / lệnh</strong></span>
+                  <span>Trung vị MFE: <strong>{btResult.mfeOptimalR.medianMfeR.toFixed(2)}R</strong></span>
+                </div>
+                <table className="tv-table tabular-nums">
+                  <thead>
+                    <tr>
+                      <th scope="col">Mục tiêu chốt lời (Fixed R)</th>
+                      <th scope="col" className="text-right">Số lệnh chạm đích</th>
+                      <th scope="col" className="text-right">Xác suất chạm (%)</th>
+                      <th scope="col" className="text-right">Kỳ vọng Toán học E[R]</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {btResult.mfeOptimalR.rows.map((r) => {
+                      const isBest = Math.abs(r.targetR - btResult.mfeOptimalR!.optimalTargetR) < 1e-6
+                      return (
+                        <tr key={r.targetR} style={isBest ? { backgroundColor: 'rgba(8, 153, 129, 0.12)' } : undefined}>
+                          <td className="font-bold">
+                            {r.targetR.toFixed(1)}R {isBest && <span className="text-[#089981] ml-1">★ Tối ưu</span>}
+                          </td>
+                          <td className="text-right">{r.hitCount}</td>
+                          <td className="text-right">{r.hitRatePct.toFixed(1)}%</td>
+                          <td className="text-right font-semibold" style={{ color: r.expectedNetR >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                            {r.expectedNetR >= 0 ? '+' : ''}{r.expectedNetR.toFixed(2)}R
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </>
+            )}
+          </div>
+        )}
+
+        {view === 'ablation' && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>
+                Kiểm định Tách lớp (Ablation): tắt lần lượt từng bộ lọc kỷ luật QMV × Medio × Nukida để đo giá trị đóng góp thực.
+              </span>
+              <button
+                type="button"
+                disabled={running !== null}
+                onClick={() => void handleRunAblation()}
+                className="px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+              >
+                {running === 'ablation' ? 'Đang tách lớp...' : 'Chạy Ablation 5 Biến Thể'}
+              </button>
+            </div>
+            {!ablationResult ? (
+              <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                Nhấn "Chạy Ablation 5 Biến Thể" để kiểm chứng đóng góp của Cổng VNINDEX, Cổng RR &gt; 1.0, Chặn lãi Lai và Time-Stop T+4.
+              </div>
+            ) : (
+              <table className="tv-table tabular-nums">
+                <thead>
+                  <tr>
+                    <th scope="col">Cấu hình Kiểm định</th>
+                    <th scope="col" className="text-right">LN Ròng %</th>
+                    <th scope="col" className="text-right">Chênh lệch vs Đầy đủ</th>
+                    <th scope="col" className="text-right">Max DD</th>
+                    <th scope="col" className="text-right">Win% (Lệnh)</th>
+                    <th scope="col" className="text-right">PF</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ablationResult.variants.map((v) => (
+                    <tr key={v.variantId}>
+                      <td className="font-semibold">{v.labelVi}</td>
+                      <td className="text-right font-bold" style={{ color: v.totalReturnPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                        {v.totalReturnPct >= 0 ? '+' : ''}{v.totalReturnPct.toFixed(2)}%
+                      </td>
+                      <td className="text-right" style={{ color: v.deltaReturnVsFullPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                        {v.deltaReturnVsFullPct >= 0 ? '+' : ''}{v.deltaReturnVsFullPct.toFixed(2)}%
+                      </td>
+                      <td className="text-right text-[#F23645]">-{v.maxDrawdownPct.toFixed(2)}%</td>
+                      <td className="text-right">{v.winRatePct.toFixed(1)}% ({v.numTrades})</td>
+                      <td className="text-right">{v.profitFactor != null ? v.profitFactor.toFixed(2) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {view === 'six_part' && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2.5 p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+              <label className="flex items-center gap-1">
+                <span>Kho cổ phiếu gốc:</span>
+                <input
+                  type="number"
+                  step={600}
+                  value={sixPartShares}
+                  onChange={(e) => setSixPartShares(e.target.value)}
+                  className="w-20 px-1.5 py-0.5 rounded text-center tabular-nums no-spinner"
+                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                <span>Tỷ lệ Giữ kho / Xoay vòng:</span>
+                <select
+                  value={sixPartCore}
+                  onChange={(e) => setSixPartCore(e.target.value as '4' | '5')}
+                  className="px-2 py-0.5 rounded outline-none"
+                  style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                >
+                  <option value="4">4/6 Kho Lõi + 2/6 Đảo kho</option>
+                  <option value="5">5/6 Kho Lõi + 1/6 Đảo kho</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                disabled={running !== null}
+                onClick={() => void handleRunSixPart()}
+                className="px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+              >
+                {running === 'six_part' ? 'Đang mô phỏng...' : 'Mô Phỏng Đảo Kho 6 Phần vs Buy & Hold'}
+              </button>
+            </div>
+            {!sixPartResult ? (
+              <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                Mô phỏng phương pháp <strong>Đảo Kho 6 Phần QMV</strong>: giữ nguyên 4–5/6 cổ phiếu dài hạn, lướt 1–2/6 hạ giá vốn và cover bắt buộc khi vượt cản.
+              </div>
+            ) : (
+              <div className="space-y-2 tabular-nums text-[11px]">
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                  <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Kho Lõi / Đảo</div>
+                    <div className="font-bold">{sixPartResult.coreShares.toLocaleString('en-US')} / {sixPartResult.rotatingShares.toLocaleString('en-US')} CP</div>
+                  </div>
+                  <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Alpha vs Buy & Hold</div>
+                    <div className="font-bold text-[14px]" style={{ color: sixPartResult.alphaVsBuyHoldPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                      {sixPartResult.alphaVsBuyHoldPct >= 0 ? '+' : ''}{sixPartResult.alphaVsBuyHoldPct.toFixed(2)}%
+                    </div>
+                  </div>
+                  <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Tiền đút túi hạ giá vốn</div>
+                    <div className="font-bold">{Math.round(sixPartResult.netPocketCashGenerated).toLocaleString('en-US')} đ</div>
+                  </div>
+                  <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Vòng đảo hoàn tất</div>
+                    <div className="font-bold">{sixPartResult.completedRotations} vòng · Giữ {sixPartResult.finalSharesHeld.toLocaleString('en-US')} CP</div>
+                  </div>
+                  <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                    <div style={{ color: 'var(--tv-text-secondary)' }}>Max DD (Đảo vs B&H)</div>
+                    <div className="font-bold text-[#F23645]">-{sixPartResult.maxDrawdownPct.toFixed(1)}% vs -{sixPartResult.buyHoldMaxDrawdownPct.toFixed(1)}%</div>
+                  </div>
+                </div>
+                {sixPartResult.events.length > 0 && (
+                  <table className="tv-table">
+                    <thead>
+                      <tr>
+                        <th>Nến</th>
+                        <th>Hành động</th>
+                        <th className="text-right">KL</th>
+                        <th className="text-right">Giá khớp</th>
+                        <th className="text-right">Tiền tích lũy</th>
+                        <th>Diễn giải QMV</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sixPartResult.events.slice(-12).map((ev, idx) => (
+                        <tr key={`${ev.barIndex}_${idx}`}>
+                          <td>#{ev.barIndex}</td>
+                          <td className="font-bold" style={{ color: ev.action === 'SELL_ROTATE' ? 'var(--tv-warn-text)' : '#089981' }}>{ev.action}</td>
+                          <td className="text-right">{ev.shares.toLocaleString('en-US')}</td>
+                          <td className="text-right">{ev.execPrice.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
+                          <td className="text-right">{Math.round(ev.pocketCashAfter).toLocaleString('en-US')}</td>
+                          <td>{ev.noteVi}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {view === 'derivatives' && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>
+                Playbook <strong>S11 Phái Sinh / Crypto 2 Chiều (T+0)</strong>: Căn chỉnh nhân quả <code>HTF Medio Keylevel</code> × <code>LTF Nukida 123BO</code>, định cỡ 1% NAV/1R, dời BE +1R, cầu dao -2R/ngày.
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>Khung LTF / HTF:</span>
+                  <select
+                    aria-label="Chọn cặp khung LTF / HTF cho S11"
+                    value={s11Pair}
+                    onChange={(e) => setS11Pair(e.target.value as typeof s11Pair)}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold outline-none"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <option value="15m_1H">15m + 1H (Intraday)</option>
+                    <option value="5m_15m">5m + 15m (Scalp)</option>
+                    <option value="1H_1D">1H + 1D (Swing)</option>
+                    <option value="1D_1W">1D + 1W (Offline / Dài hơn)</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  disabled={running !== null}
+                  onClick={() => void handleRunDerivatives()}
+                  className="px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                >
+                  {running === 'deriv' ? 'Đang chạy S11...' : `Chạy S11 2 Chiều (${isVnStock ? 'HNX:VN30F1!' : activePane.ticker})`}
+                </button>
+              </div>
+            </div>
+            {!derivResult ? (
+              <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                Nhấn nút chạy để kiểm định hệ thống Phái sinh <code>VN30F1M</code> (hệ số 100.000đ/điểm) hoặc Crypto <code>T+0</code> 2 chiều Long &amp; Short.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-2 tabular-nums text-[11px]">
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>LN Ròng S11</div>
+                  <div className="font-bold text-[14px]" style={{ color: derivResult.tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                    {derivResult.tearsheet.total_return_pct >= 0 ? '+' : ''}{derivResult.tearsheet.total_return_pct.toFixed(2)}%
+                  </div>
+                </div>
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Long / Short</div>
+                  <div className="font-bold">{derivResult.longTrades}L / {derivResult.shortTrades}S</div>
+                </div>
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Win Rate · PF</div>
+                  <div className="font-bold">{derivResult.tearsheet.win_rate_pct.toFixed(1)}% · {derivResult.tearsheet.profit_factor != null ? derivResult.tearsheet.profit_factor.toFixed(2) : '—'}</div>
+                </div>
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Dời BE +1R</div>
+                  <div className="font-bold text-[#089981]">{derivResult.breakevenShifts} lần</div>
+                </div>
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Hủy Limit ≥1.5R</div>
+                  <div className="font-bold">{derivResult.cancelledRunawayLimits} lệnh</div>
+                </div>
+                <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Cầu dao -2R/ngày</div>
+                  <div className="font-bold" style={{ color: 'var(--tv-warn-text)' }}>{derivResult.circuitBreakerDays} phiên</div>
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -1907,7 +2396,7 @@ export const StrategyTesterTab: React.FC = () => {
 
             {!portfolioResult ? (
               <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                Chọn Rổ QMV30, QMV60, Nhóm Dòng tiền (DT1/DT2/DT3) hoặc từng Ngành QMV để kiểm định chiến lược đa mã trên dữ liệu thật `sumi_market.db`.
+                Chọn Rổ QMV30, QMV60, Nhóm Dòng tiền (DT1/DT2/DT3) hoặc từng Ngành QMV để kiểm định chiến lược đa mã trên dữ liệu thật <code>sumi_market.db</code>.
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-2.5">

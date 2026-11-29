@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use sumi_data::{
     Adjustment, BarQueryMode, BarsRequest, CachePolicy, CafeFImportConfig, CafeFImporter, Interval,
-    MarketDataProvider, MarketDataService, SeriesKey, SqliteMarketStore, SymbolKey,
-    TradingViewConfig, TradingViewFeed, init_tracing,
+    MarketDataProvider, MarketDataService, PrewarmConfig, SeriesKey, SqliteMarketStore, SymbolKey,
+    TradingViewConfig, TradingViewFeed, default_priority_prewarm_tickers, init_tracing,
+    prewarm_priority_universe,
 };
 
 #[derive(Debug, Parser)]
@@ -45,8 +46,8 @@ enum Commands {
         #[arg(long, default_value = "data/raw/cafef")]
         dir: PathBuf,
 
-        /// Also import `CafeF.SolieuGD.Raw*.csv` into the `unadjusted` bucket.
-        #[arg(long, default_value_t = false)]
+        /// Also import `CafeF.SolieuGD.Raw*.csv` into the `unadjusted` bucket (enabled by default for Trà đá face-value filtering).
+        #[arg(long, default_value_t = true)]
         include_raw: bool,
 
         /// Price multiplier applied to CafeF stock quotes (default 1000.0 converts thousand-VND -> raw VND).
@@ -128,6 +129,21 @@ enum Commands {
         /// Disable automatic SQLite archival of incoming live bars.
         #[arg(long, default_value_t = false)]
         no_archive: bool,
+    },
+
+    /// Pre-warm multi-timeframe (`5m,15m,30m,1h,1W`) OHLCV history for `VNINDEX`, `VN30`, `VN30F1!`, and `QMV60`.
+    Prewarm {
+        /// Comma-separated timeframes to pre-warm.
+        #[arg(long, default_value = "5m,15m,30m,1h,1W")]
+        intervals: String,
+
+        /// Optional cap on how many priority tickers to pre-warm.
+        #[arg(long)]
+        max_tickers: Option<usize>,
+
+        /// Minimum cached bars required per `(ticker, interval)` before skipping online fetch.
+        #[arg(long, default_value_t = 300)]
+        min_bars: usize,
     },
 }
 
@@ -445,6 +461,45 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             println!("Stream closed cleanly after {count} event(s).");
+        }
+
+        Commands::Prewarm {
+            intervals,
+            max_tickers,
+            min_bars,
+        } => {
+            let mut parsed_ivs = Vec::new();
+            for tok in intervals
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parsed_ivs.push(tok.parse::<Interval>()?);
+            }
+            let mut tickers = default_priority_prewarm_tickers();
+            if let Some(cap) = max_tickers {
+                tickers.truncate(cap.max(1));
+            }
+            let cfg = PrewarmConfig {
+                tickers,
+                intervals: parsed_ivs,
+                min_bars_per_series: min_bars.max(20),
+                adjustment: Adjustment::Splits,
+            };
+            let report = prewarm_priority_universe(&service, &cfg).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Prewarm completed in {} ms: requested={} | warm={} | fetched={} | skipped_offline={} | failed={}",
+                    report.elapsed_ms,
+                    report.requested_series,
+                    report.already_warm_series,
+                    report.fetched_series,
+                    report.skipped_offline,
+                    report.failed_series,
+                );
+            }
         }
     }
 

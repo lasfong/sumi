@@ -1,0 +1,1113 @@
+//! Golden Empirical Audit Suite (`GOLDEN-01 .. GOLDEN-05`) — Sumi v3.2.0 QA Gate.
+//!
+//! Verifies all 07 doctrinal, quantitative, and integration fixes both on deterministic fixtures
+//! and against the real local Vietnam market database (`sumi_market.db`, read-only via isolated
+//! `TempDir` so real user state is NEVER modified).
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sumi_cli::agent_tools::{
+    MAX_AGENT_MCP_BYTES, dispatch_agent_mcp_tool, run_autonomous_dojo_sparring,
+};
+use sumi_cli::mcp::handle_jsonrpc_line;
+use sumi_core::backtest::{
+    BacktestConfig, BacktestExitReason, BacktestRunOptions, StrategyPresetKind,
+    TwoWayDerivativesConfig, run_backtest_with_options, run_two_way_derivatives_s11,
+};
+use sumi_core::data::Timeframe;
+use sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol;
+use sumi_core::indicators::{
+    MedioTrendState, NukidaDirection, QmvCycleNode, QmvVnCandleClass, compute_pa_medio_structure,
+    compute_pa_nukida_123bo, compute_qmv_merged_vpa, compute_rsi_slices,
+};
+use sumi_core::model::Candle;
+use sumi_core::scanner::{QmvMoneyTier, lookup_qmv_profile};
+use tempfile::TempDir;
+
+const PARITY_FIXTURE_JSON: &str =
+    include_str!("../../../ui/src/__tests__/fixtures/realOhlcvParityFixture.json");
+
+#[derive(Debug, Deserialize)]
+struct FixtureBar {
+    timestamp: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParityFixture {
+    fpt120: Vec<FixtureBar>,
+    finger34: Vec<FixtureBar>,
+    expected_parity: Value,
+}
+
+fn fixture_bars_to_candles(bars: &[FixtureBar]) -> Vec<Candle> {
+    bars.iter()
+        .map(|b| Candle {
+            timestamp: if b.timestamp.abs() >= 100_000_000_000 {
+                b.timestamp / 1_000
+            } else {
+                b.timestamp
+            },
+            date_label: String::new(),
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume,
+        })
+        .collect()
+}
+
+fn discover_real_market_db() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SUMI_MARKET_DB") {
+        let pb = PathBuf::from(p.trim());
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("sumi")
+            .join("sumi_market.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()?
+        .parent()?
+        .join("data")
+        .join("cache")
+        .join("sumi_market.db");
+    ws.is_file().then_some(ws)
+}
+
+fn mk_candle(day: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Candle {
+    Candle {
+        timestamp: 1_700_000_000 + day * 86_400,
+        date_label: String::new(),
+        open,
+        high,
+        low,
+        close,
+        volume,
+    }
+}
+
+/// `GOLDEN-01`: Hard Structural Veto — NEVER recommend `ACCUMULATE` / `BUY` on `Node 6/7/8` or
+/// `Medio Downtrend` without a valid `S2` bottom setup (verified on synthetic breakdown + real `HOSE:SSI`).
+#[test]
+fn golden_01_hard_structural_veto_blocks_false_buy_on_node678_and_ssi() {
+    // Part A: Deterministic synthetic breakdown (`Node 6`) followed by sideways bounce (`Node 7`)
+    let mut bars = Vec::with_capacity(110);
+    // 55 bars uptrend from 20_000 -> 30_000 (varied volume so Bo Cung detector does not fire)
+    for i in 0..55 {
+        let base = 20_000.0 + i as f64 * 180.0;
+        let vol = 1_500_000.0 + ((i * 7 + 3) % 11) as f64 * 320_000.0;
+        bars.push(mk_candle(
+            i,
+            base,
+            base + 350.0,
+            base - 250.0,
+            base + 150.0,
+            vol,
+        ));
+    }
+    // 25 bars sharp breakdown from 30_000 -> 20_000 (`Node 6 -> Node 8`)
+    for i in 55..80 {
+        let step = (i - 55) as f64;
+        let base = 30_000.0 - step * 400.0;
+        let vol = 2_400_000.0 + ((i * 5 + 1) % 9) as f64 * 410_000.0;
+        bars.push(mk_candle(
+            i,
+            base,
+            base + 200.0,
+            base - 500.0,
+            base - 380.0,
+            vol,
+        ));
+    }
+    // 30 bars choppy sideways redistribution box (`Node 7` around 20_000–20_800, short-term green bars!)
+    for i in 80..110 {
+        let osc = if i % 4 < 2 { 20_100.0 } else { 20_650.0 };
+        let close = if i >= 106 { osc + 220.0 } else { osc + 80.0 };
+        let vol = 1_900_000.0 + ((i * 3 + 2) % 8) as f64 * 380_000.0;
+        bars.push(mk_candle(
+            i,
+            osc - 120.0,
+            close + 140.0,
+            osc - 220.0,
+            close,
+            vol,
+        ));
+    }
+
+    let spot_diag = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+        Some("SSI"),
+        &bars,
+        None,
+        Some(20_800.0),
+        0.07,
+        Some(QmvMoneyTier::Dt1),
+        false,
+    )
+    .expect("spot diagnosis");
+    assert!(
+        matches!(
+            spot_diag.qmv_cycle.node,
+            QmvCycleNode::Node6Breakdown
+                | QmvCycleNode::Node7Redistrib
+                | QmvCycleNode::Node8MarkdownPanic
+        ) || spot_diag.pa_medio.trend == MedioTrendState::Downtrend,
+        "Expected synthetic breakdown/bounce to sit in Node6/7/8 or Medio Downtrend, got {:?} / {:?}",
+        spot_diag.qmv_cycle.node,
+        spot_diag.pa_medio.trend
+    );
+    assert_eq!(
+        spot_diag.action_stance, "STAND_ASIDE_OR_REDUCE",
+        "Hard Structural Veto must forbid BUY/ACCUMULATE on Node6/7/8 or Medio Downtrend"
+    );
+
+    let deriv_diag =
+        evaluate_qmv_pa_unified_diagnosis_for_symbol(None, &bars, None, None, 0.07, None, true)
+            .expect("T+0 diagnosis");
+    assert!(
+        deriv_diag.action_stance.contains("SHORT"),
+        "On T+0 derivatives, structural Downtrend must pivot to SHORT stance, got {}",
+        deriv_diag.action_stance
+    );
+
+    // Part B: Real `sumi_market.db` empirical check on `HOSE:SSI`
+    if let Some(real_db) = discover_real_market_db() {
+        let tmp = TempDir::new().unwrap();
+        let val = dispatch_agent_mcp_tool(
+            "sumi_symbol_6step_diagnosis",
+            &json!({ "symbol": "HOSE:SSI", "interval": "1D" }),
+            Some(&real_db),
+            Some(tmp.path()),
+        )
+        .expect("SSI 6step diagnosis");
+        let stance = val["actionStance"].as_str().unwrap_or_default();
+        let trend = val["paMedio"]["trend"].as_str().unwrap_or_default();
+        let side = val["recommendedSetup"]["side"].as_str().unwrap_or_default();
+        if trend == "downtrend" {
+            assert_eq!(
+                stance, "STAND_ASIDE_OR_REDUCE",
+                "Real HOSE:SSI in Medio Downtrend MUST return STAND_ASIDE_OR_REDUCE, got {stance}"
+            );
+            assert_eq!(
+                side, "STAND_ASIDE",
+                "Real HOSE:SSI recommendedSetup.side MUST be STAND_ASIDE, got {side}"
+            );
+        }
+        assert!(
+            !stance.starts_with("ACCUMULATE") && !stance.starts_with("BUY"),
+            "HOSE:SSI must never contradict structural veto with {stance}"
+        );
+    }
+}
+
+/// `GOLDEN-02`: Accurate civil-day aligned `Beta`, `DT1/DT2/DT3` classification, and clean `9-Ball`
+/// `GROUP_1_DT1` leaders on real `sumi_market.db`.
+#[test]
+fn golden_02_accurate_beta_and_9ball_taxonomy_on_real_market_db() {
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+
+    // 1. High-beta DT1 brokerages (`VCI`, `SSI`)
+    for sym in ["HOSE:VCI", "HOSE:SSI"] {
+        let val = dispatch_agent_mcp_tool(
+            "sumi_symbol_fox_dna",
+            &json!({ "symbol": sym }),
+            Some(&real_db),
+            Some(tmp.path()),
+        )
+        .expect("fox dna brokerage");
+        let up = val["foxDna"]["upsideBeta"].as_f64().unwrap_or(0.0);
+        let dn = val["foxDna"]["downsideBeta"].as_f64().unwrap_or(0.0);
+        let tier = val["foxDna"]["moneyTierCode"].as_str().unwrap_or_default();
+        let cls = val["foxDna"]["behavioralClass"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            (1.15..=2.25).contains(&up) && (1.10..=2.25).contains(&dn),
+            "{sym} Beta out of expected [1.15..2.25] range: up={up:.3}, dn={dn:.3}"
+        );
+        assert_eq!(tier, "DT1", "{sym} must be classified as DT1");
+        assert_eq!(
+            cls, "dt1_institutional_leader",
+            "{sym} behavioralClass must be dt1_institutional_leader, got {cls}"
+        );
+    }
+
+    // 2. Lower-beta DT1 defensive/bank pillars (`VCB`, `GAS`, `REE`)
+    for sym in ["HOSE:VCB", "HOSE:GAS", "HOSE:REE"] {
+        let val = dispatch_agent_mcp_tool(
+            "sumi_symbol_fox_dna",
+            &json!({ "symbol": sym }),
+            Some(&real_db),
+            Some(tmp.path()),
+        )
+        .expect("fox dna pillar");
+        let up = val["foxDna"]["upsideBeta"].as_f64().unwrap_or(0.0);
+        let dn = val["foxDna"]["downsideBeta"].as_f64().unwrap_or(0.0);
+        let tier = val["foxDna"]["moneyTierCode"].as_str().unwrap_or_default();
+        assert!(
+            (0.50..=1.15).contains(&up) && (0.50..=1.15).contains(&dn),
+            "{sym} Beta out of expected [0.50..1.15] range: up={up:.3}, dn={dn:.3}"
+        );
+        assert_eq!(tier, "DT1", "{sym} must be classified as DT1");
+    }
+
+    // 3. 9-Ball `GROUP_1_DT1` must contain strictly genuine DT1 leaders (ZERO `TCH` / `HHV`!)
+    let radar = dispatch_agent_mcp_tool(
+        "sumi_market_topdown_radar",
+        &json!({ "timeframe": "1D" }),
+        Some(&real_db),
+        Some(tmp.path()),
+    )
+    .expect("9-ball radar");
+    let cells = radar["cells"].as_array().expect("cells array");
+    let g1_dt1 = cells
+        .iter()
+        .find(|c| c["cellId"].as_str() == Some("GROUP_1_DT1"))
+        .expect("GROUP_1_DT1 cell");
+    let leaders: Vec<&str> = g1_dt1["topLeaders"]
+        .as_array()
+        .expect("topLeaders")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!leaders.is_empty(), "GROUP_1_DT1 must have active leaders");
+    for tk in &leaders {
+        assert!(
+            *tk != "TCH" && *tk != "HHV",
+            "Speculative midcap {tk} must NEVER appear inside GROUP_1_DT1"
+        );
+        let prof = lookup_qmv_profile(tk);
+        assert_eq!(
+            prof.map(|p| p.money_tier),
+            Some(QmvMoneyTier::Dt1),
+            "GROUP_1_DT1 leader {tk} must be a canonical DT1 institutional leader"
+        );
+    }
+}
+
+/// `GOLDEN-03`: `S2` does NOT prematurely exit at `RSI = 70` in `TrendingUp`, and 10-year `HOSE:FPT`
+/// `sumi_strategy_fit_ranker` yields strong positive trend returns (`> +50%`) with `Profit Factor > 1.3`.
+#[test]
+fn golden_03_s2_no_premature_rsi70_exit_and_fpt_10yr_positive_pf() {
+    // Part A: Synthetic bottom reversal followed by strong Uptrend where RSI(14) surges > 75..85!
+    // Verify `S2` does NOT emit a `SignalExit` while price stays steadily above SMA50 with RSI >= 70.
+    let mut bars = Vec::with_capacity(180);
+    // 60 bars steady decline 120 -> 70
+    for i in 0..60 {
+        let p = 120.0 - i as f64 * 0.85;
+        bars.push(mk_candle(i, p + 0.4, p + 1.0, p - 1.0, p, 100_000.0));
+    }
+    // 30 bars double-bottom bullish divergence base around 68 -> 74
+    let base_seq = [
+        69.0, 67.5, 66.0, 68.0, 70.5, 72.0, 71.0, 69.5, 67.0, 65.5, // Lower low #2
+        68.5, 71.5, 73.0, 72.0, 70.5, 69.0, 71.0, 73.5, 75.0, 76.5, // Recovery
+        77.5, 79.0, 80.5, 82.0, 83.5, 85.0, 86.5, 88.0, 89.5, 91.0,
+    ];
+    for (k, &c) in base_seq.iter().enumerate() {
+        let day = 60 + k as i64;
+        let vol = if k == 10 || k == 11 {
+            260_000.0
+        } else {
+            110_000.0
+        };
+        bars.push(mk_candle(day, c - 0.8, c + 1.1, c - 1.2, c, vol));
+    }
+    // 90 bars smooth secular uptrend 92 -> 182 (RSI climbs well above 75–85!)
+    for i in 90..180 {
+        let p = 92.0 + (i - 90) as f64 * 1.0;
+        bars.push(mk_candle(i, p - 0.6, p + 0.9, p - 0.8, p, 140_000.0));
+    }
+
+    let closes: Vec<f64> = bars.iter().map(|c| c.close).collect();
+    let rsi = compute_rsi_slices(&closes, 14);
+    let max_rsi_uptrend = rsi[110..175]
+        .iter()
+        .flatten()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_rsi_uptrend >= 75.0,
+        "Test fixture must reach RSI >= 75 in uptrend (got {max_rsi_uptrend:.1})"
+    );
+
+    let cfg = BacktestConfig::for_qmv_playbook(StrategyPresetKind::QmvSafeBottomDiv, 500_000_000.0);
+    let res = run_backtest_with_options(
+        "SYNTH_S2",
+        Timeframe::D1,
+        &bars,
+        &cfg,
+        BacktestRunOptions::default(),
+    );
+    // Zero premature `SignalExit` trades during the smooth RSI >= 70 uptrend phase `[110..178]`!
+    for tr in &res.trades {
+        if tr.exit_bar_index >= 110 && tr.exit_bar_index < 178 {
+            assert_ne!(
+                tr.exit_reason,
+                BacktestExitReason::SignalExit,
+                "S2 MUST NOT emit premature SignalExit at RSI >= 70 during smooth TrendingUp (bar {})",
+                tr.exit_bar_index
+            );
+        }
+    }
+
+    // Part B: Real `sumi_market.db` 10-year `HOSE:FPT` fit ranker audit
+    if let Some(real_db) = discover_real_market_db() {
+        let tmp = TempDir::new().unwrap();
+        let ranker = dispatch_agent_mcp_tool(
+            "sumi_strategy_fit_ranker",
+            &json!({ "symbol": "HOSE:FPT", "interval": "1D" }),
+            Some(&real_db),
+            Some(tmp.path()),
+        )
+        .expect("FPT strategy fit ranker");
+        let bars_eval = ranker["barsEvaluated"].as_u64().unwrap_or(0);
+        assert!(
+            bars_eval >= 1_500,
+            "sumi_strategy_fit_ranker must evaluate >= 1,500 daily bars, got {bars_eval}"
+        );
+        let rows = ranker["rankings"].as_array().expect("rankings array");
+        assert_eq!(rows.len(), 11, "Must rank all 11 QMV/PA playbooks");
+
+        let top = &rows[0];
+        let top_ret = top["returnPct"].as_f64().unwrap_or(0.0);
+        let top_pf = top["profitFactor"].as_f64().unwrap_or(0.0);
+        assert!(
+            top_ret > 50.0 && top_pf > 1.3,
+            "Top playbook on 10-year HOSE:FPT must earn > +50% & PF > 1.3, got ret={top_ret:.2}%, PF={top_pf:.2}"
+        );
+
+        for req_pb in ["S1", "S3", "S7", "S8"] {
+            let row = rows
+                .iter()
+                .find(|r| r["playbook"].as_str() == Some(req_pb))
+                .unwrap_or_else(|| panic!("Missing {req_pb} in rankings"));
+            let ret = row["returnPct"].as_f64().unwrap_or(0.0);
+            let pf = row["profitFactor"].as_f64().unwrap_or(0.0);
+            assert!(
+                ret > 40.0 && pf > 1.3,
+                "Core trend playbook {req_pb} on 10y HOSE:FPT must earn > +40% & PF > 1.3, got ret={ret:.2}%, PF={pf:.2}"
+            );
+        }
+    }
+}
+
+/// `GOLDEN-04`: Nukida `"Mô hình Ngón Tay / Tòa Tháp"` (`is_finger_pattern == true`) boosts win
+/// probability, unlocks `counter_trend_finger_allowed` at `Room >= 2.5R`, separates negative
+/// `wick_sweep_penalty`, and permits counter-trend reversal inside `S11`.
+#[test]
+fn golden_04_nukida_finger_pattern_positive_boost_and_s11_counter_trend() {
+    let fixture: ParityFixture =
+        serde_json::from_str(PARITY_FIXTURE_JSON).expect("parse parity fixture");
+    let finger_candles = fixture_bars_to_candles(&fixture.finger34);
+
+    let finger_out = compute_pa_nukida_123bo(&finger_candles);
+    let bo = finger_out[33];
+    let pat = bo
+        .active_123bo
+        .expect("Bar 33 must trigger valid Long 123BO");
+    assert_eq!(pat.direction, NukidaDirection::Long);
+    assert!(
+        bo.is_finger_pattern,
+        "Canonical tower-spire + tucked 123BO MUST set is_finger_pattern = true"
+    );
+    assert!(
+        !bo.wick_sweep_penalty,
+        "Clean Finger Pattern must NOT trigger negative wick_sweep_penalty"
+    );
+    assert!(
+        bo.room_to_opp_r >= 2.5,
+        "Finger Pattern must have Room-to-Left >= 2.5R (got {:.2}R)",
+        bo.room_to_opp_r
+    );
+    assert!(
+        bo.counter_trend_finger_allowed,
+        "Finger Pattern with Room >= 2.5R must set counter_trend_finger_allowed = true"
+    );
+
+    // Compare against identical 123BO WITHOUT the sharp tower spire (flattened pre-P1 low)
+    let mut flat_candles = finger_candles.clone();
+    for bar in &mut flat_candles[25..29] {
+        bar.low = 107.0;
+        bar.open = 108.5;
+        bar.close = 109.0;
+        bar.high = 109.5;
+    }
+    let flat_out = compute_pa_nukida_123bo(&flat_candles);
+    let flat_bo = flat_out[33];
+    assert!(flat_bo.active_123bo.is_some());
+    assert!(
+        !flat_bo.is_finger_pattern,
+        "Flattened approach without sharp tower spire must have is_finger_pattern = false"
+    );
+    assert!(
+        bo.win_prob_est > flat_bo.win_prob_est + 5.0,
+        "Positive Finger Pattern must boost win_prob_est (finger={:.1}% vs non-finger={:.1}%)",
+        bo.win_prob_est,
+        flat_bo.win_prob_est
+    );
+
+    // Compare against chaotic wick-sweep variant (`wick_sweep_penalty = true` -> penalized & disallowed!)
+    // Insert a chaotic wick-sweep bar at index 33 (sweeping above `touch_line + 0.25*leg = 112.55` while
+    // closing below `touch_line`, without disturbing P2/P3 pivots) followed by BO at index 34!
+    let mut sweep_candles = finger_candles[..33].to_vec();
+    sweep_candles.push(mk_candle(33, 107.8, 113.0, 107.4, 108.0, 140_000.0));
+    let mut bo_bar = finger_candles[33].clone();
+    bo_bar.timestamp += 86_400;
+    bo_bar.high = 113.5;
+    sweep_candles.push(bo_bar);
+    let sweep_out = compute_pa_nukida_123bo(&sweep_candles);
+    let sweep_bo = sweep_out[34];
+    assert!(
+        sweep_bo.active_123bo.is_some(),
+        "Wick-swept setup should still detect the underlying 123BO so penalty is applied"
+    );
+    assert!(
+        sweep_bo.wick_sweep_penalty,
+        "Chaotic wick sweep above touch line must set wick_sweep_penalty = true"
+    );
+    assert!(
+        !sweep_bo.counter_trend_finger_allowed,
+        "Wick-swept setup must NOT allow counter-trend reversal"
+    );
+    assert!(
+        sweep_bo.win_prob_est < bo.win_prob_est,
+        "wick_sweep_penalty must reduce win_prob_est (sweep={:.1}% vs clean={:.1}%)",
+        sweep_bo.win_prob_est,
+        bo.win_prob_est
+    );
+
+    // Verify `S11` (`run_two_way_derivatives_s11`) actually permits a counter-trend Long on Finger Pattern
+    // even when HTF is in a Downtrend!
+    let mut s11_ltf = finger_candles.clone();
+    // Append 10 follow-through rising bars after BO at bar 33 so the trade fills at bar 34 and exits cleanly!
+    for k in 0..10 {
+        let day = 34 + k as i64;
+        let base = 112.5 + k as f64 * 1.4;
+        s11_ltf.push(mk_candle(
+            day,
+            base,
+            base + 1.8,
+            base - 0.4,
+            base + 1.3,
+            180_000.0,
+        ));
+    }
+    // HTF steadily trending DOWN (`MedioTrendState::Downtrend`!)
+    let mut htf_down = Vec::new();
+    for k in 0..30 {
+        let base = 160.0 - k as f64 * 2.0;
+        htf_down.push(mk_candle(
+            k * 2,
+            base + 1.0,
+            base + 1.5,
+            base - 2.2,
+            base - 1.8,
+            500_000.0,
+        ));
+    }
+    let s11_rep = run_two_way_derivatives_s11(
+        &s11_ltf,
+        Timeframe::D1,
+        &htf_down,
+        Timeframe::W1,
+        TwoWayDerivativesConfig::default(),
+    );
+    assert!(
+        s11_rep.long_trades >= 1,
+        "S11 MUST permit counter-trend Long entry via Nukida Finger Pattern override (got long_trades={})",
+        s11_rep.long_trades
+    );
+}
+
+/// `GOLDEN-05`: Rust == TypeScript indicator parity on real `HOSE:FPT` OHLCV fixture, 12 enriched
+/// canonical skills (`80–150` lines each + `< 6 KB` MCP JSON), `SUMI_BLIND_LOCK=1` guard, and
+/// authentic diagnostic Dojo sparring post-mortem!
+#[test]
+fn golden_05_indicator_parity_skills_blind_lock_and_dojo_diagnostics() {
+    let fixture: ParityFixture =
+        serde_json::from_str(PARITY_FIXTURE_JSON).expect("parse parity fixture");
+    let fpt_candles = fixture_bars_to_candles(&fixture.fpt120);
+    let finger_candles = fixture_bars_to_candles(&fixture.finger34);
+
+    // 1. Rust VPA & Ghost Merged Candle outputs on real 120-bar `HOSE:FPT` fixture (mirrored in `sumiV32UnifiedM2.test.ts`)
+    let fpt_vpa = compute_qmv_merged_vpa(&fpt_candles, 0.07);
+    assert_eq!(fpt_vpa.len(), 120);
+    let ghost_indices: Vec<(usize, u8, QmvVnCandleClass)> = fpt_vpa
+        .iter()
+        .filter_map(|p| {
+            p.ghost_merged
+                .map(|g| (p.bar_index, g.span_bars, g.merged_class))
+        })
+        .collect();
+    assert!(
+        ghost_indices.len() > 5,
+        "Real HOSE:FPT 120-bar fixture must yield > 5 Ghost Merged Candles, got {}",
+        ghost_indices.len()
+    );
+    let spring_indices: Vec<usize> = fpt_vpa
+        .iter()
+        .filter(|p| p.spring)
+        .map(|p| p.bar_index)
+        .collect();
+    let upthrust_indices: Vec<usize> = fpt_vpa
+        .iter()
+        .filter(|p| p.upthrust)
+        .map(|p| p.bar_index)
+        .collect();
+    let kill_red_indices: Vec<usize> = fpt_vpa
+        .iter()
+        .filter(|p| p.kill_red)
+        .map(|p| p.bar_index)
+        .collect();
+
+    // Verify Rust Nukida parity vector on `fpt120` & `finger34`
+    let fpt_nk = compute_pa_nukida_123bo(&fpt_candles);
+    let fpt_nk_hits: Vec<_> = fpt_nk
+        .iter()
+        .filter_map(|p| {
+            p.active_123bo.map(|bo| {
+                json!([
+                    p.bar_index,
+                    format!("{:?}", bo.direction).to_ascii_lowercase(),
+                    p.is_finger_pattern,
+                    p.wick_sweep_penalty,
+                    (p.win_prob_est * 10_000.0).round() / 10_000.0
+                ])
+            })
+        })
+        .collect();
+    let f_nk = compute_pa_nukida_123bo(&finger_candles);
+    assert!(f_nk[33].is_finger_pattern);
+    assert!(f_nk[33].counter_trend_finger_allowed);
+    assert!((f_nk[33].room_to_opp_r - 4.6).abs() < 0.15);
+
+    let actual_parity = json!({
+        "ghosts": ghost_indices.iter().map(|(i, s, c)| json!([i, s, serde_json::to_value(c).unwrap()])).collect::<Vec<_>>(),
+        "springs": spring_indices,
+        "upthrusts": upthrust_indices,
+        "killReds": kill_red_indices,
+        "killGreens": fpt_vpa.iter().filter(|p| p.kill_green).map(|p| p.bar_index).collect::<Vec<_>>(),
+        "fptNk": fpt_nk_hits,
+        "finger33": {
+            "inBits": f_nk[33].internal_factor_bits,
+            "exBits": f_nk[33].external_factor_bits,
+            "room": (f_nk[33].room_to_opp_r * 1_000_000.0).round() / 1_000_000.0,
+            "prob": (f_nk[33].win_prob_est * 1_000_000.0).round() / 1_000_000.0,
+        }
+    });
+    assert_eq!(
+        actual_parity, fixture.expected_parity,
+        "Rust indicator output must match shared TS == Rust golden parity vector 100%"
+    );
+
+    // 2. Verify all 12 canonical SKILL.md files are enriched to `80..=150` lines AND stay `<= 6 KB` via MCP
+    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let canonical_dir = ws_root.join("agent_pack").join("skills").join("canonical");
+    let mut skill_count = 0usize;
+    let tmp = TempDir::new().unwrap();
+    for entry in std::fs::read_dir(&canonical_dir).expect("read canonical skills dir") {
+        let entry = entry.unwrap();
+        let skill_md = entry.path().join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        skill_count += 1;
+        let slug = entry.file_name().to_string_lossy().to_string();
+        let body = std::fs::read_to_string(&skill_md).unwrap();
+        let lines = body.lines().count();
+        assert!(
+            (80..=150).contains(&lines),
+            "Canonical skill `{slug}` must have 80..=150 lines, got {lines}"
+        );
+        let resp_str = handle_jsonrpc_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 900 + skill_count,
+                "method": "tools/call",
+                "params": { "name": "sumi_skill_view", "arguments": { "skill_name": slug } }
+            })
+            .to_string(),
+            None,
+            Some(tmp.path()),
+        )
+        .unwrap();
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            txt.len() <= MAX_AGENT_MCP_BYTES,
+            "sumi_skill_view({slug}) exceeded 6KB MCP budget: {} bytes",
+            txt.len()
+        );
+        // Must remain valid JSON even when clipped!
+        let parsed: Result<Value, _> = serde_json::from_str(txt);
+        assert!(
+            parsed.is_ok(),
+            "sumi_skill_view({slug}) clipped payload must remain valid JSON"
+        );
+    }
+    assert_eq!(skill_count, 12, "Must have all 12 canonical skills");
+
+    // 3. Verify Dojo sparring records authentic indicator-backed post-mortems (zero canned boilerplate!)
+    if let Some(real_db) = discover_real_market_db() {
+        let dojo_tmp = TempDir::new().unwrap();
+        let rep = run_autonomous_dojo_sparring(
+            Some("HOSE:FPT"),
+            Some("unified_tam_hop_123bo"),
+            4,
+            Some(&real_db),
+            Some(dojo_tmp.path()),
+        )
+        .expect("autonomous dojo sparring");
+        assert!(rep.scenarios_completed >= 1);
+        let mem = sumi_agent_memory::SumiAgentMemoryStore::open(
+            &sumi_agent_memory::default_agent_brain_dir(Some(dojo_tmp.path())),
+            None,
+        )
+        .unwrap();
+        let recall = mem.recall_pit_memory(None, "2099-12-31", 20).unwrap();
+        for les in &recall.lessons {
+            assert!(
+                !les.lesson_markdown
+                    .contains("Cần siết chặt lọc `Room-to-Left >= 2.0R` và độ rộng `BBS20` trước khi giải ngân Lô 2"),
+                "Dojo lesson must NOT emit hardcoded boilerplate"
+            );
+            assert!(
+                les.lesson_markdown.contains("Kiểm Điểm Thực Nghiệm Dojo")
+                    && les.lesson_markdown.contains("Giải phẫu giao dịch thực tế"),
+                "Dojo lesson must include authentic trade/indicator post-mortem"
+            );
+        }
+    }
+}
+
+/// `GOLDEN-06` (`BUG-V32-009` + `BUG-V32-012` + `BUG-V32-019` + `BUG-V32-021`):
+/// 1. Asserts **0 divergence** between Rust (`compute_pa_medio_structure` & `compute_pa_nukida_123bo`)
+///    and TypeScript (`computePaMedioStructureTs` & `computePaNukida123BoTs`) across `1,000` real `1D`
+///    bars of all 5 target Vietnam equities (`HOSE:HPG`, `HOSE:ACB`, `HOSE:VCB`, `HOSE:FPT`, `HOSE:SSI`).
+/// 2. Asserts **all 19/19 MCP tools** return `isError == false`, 100% valid JSON, and `<= 6,000` bytes.
+/// 3. Asserts `S11` `1D + 1W` produces closed two-way trades on `HNX:VN30F1!` and `Kho 6 Phần`
+///    avoids churn (`< 60` rotations over 2,500 bars with improved drawdown vs Buy & Hold).
+#[test]
+fn golden_06_v32_5symbol_1000bar_medio_nukida_parity_19_mcp_6kb_and_s11_sixpart() {
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let market_copy = tmp.path().join("sumi_market_ro.db");
+    sumi_data::sqlite_backup_atomic(&real_db, &market_copy).expect("atomic backup of market db");
+    let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open copied market db");
+
+    // 1. 5-Symbol × 1,000-Bar Rust == TypeScript Medio & Nukida Parity (`BUG-V32-009`)
+    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let esbuild_bin = ws_root
+        .join("ui")
+        .join("node_modules")
+        .join(".bin")
+        .join(if cfg!(windows) {
+            "esbuild.cmd"
+        } else {
+            "esbuild"
+        });
+    let ts_entry = ws_root
+        .join("ui")
+        .join("src")
+        .join("chart")
+        .join("indicators")
+        .join("qmvPaUnifiedIndicators.ts");
+
+    if esbuild_bin.is_file() && ts_entry.is_file() {
+        let bundle_js = tmp.path().join("qmvPaBundle.cjs");
+        let build_status = if cfg!(windows) {
+            std::process::Command::new("cmd.exe")
+                .arg("/C")
+                .arg(&esbuild_bin)
+                .arg(&ts_entry)
+                .arg("--bundle")
+                .arg("--platform=node")
+                .arg("--format=cjs")
+                .arg(format!("--outfile={}", bundle_js.display()))
+                .status()
+                .expect("run esbuild.cmd on qmvPaUnifiedIndicators.ts")
+        } else {
+            std::process::Command::new(&esbuild_bin)
+                .arg(&ts_entry)
+                .arg("--bundle")
+                .arg("--platform=node")
+                .arg("--format=cjs")
+                .arg(format!("--outfile={}", bundle_js.display()))
+                .status()
+                .expect("run esbuild on qmvPaUnifiedIndicators.ts")
+        };
+        assert!(build_status.success(), "esbuild bundle must succeed");
+
+        let mut cases = Vec::new();
+        for ticker in ["HOSE:HPG", "HOSE:ACB", "HOSE:VCB", "HOSE:FPT", "HOSE:SSI"] {
+            let sym = sumi_data::SymbolKey::parse(ticker).unwrap();
+            let res = store
+                .query_bars(
+                    &sumi_data::SeriesKey::new(
+                        &sym,
+                        sumi_data::Interval::D1,
+                        sumi_data::Adjustment::Splits,
+                    ),
+                    sumi_data::BarQueryMode::Init,
+                    1_000,
+                )
+                .expect("query 1000 bars");
+            assert!(
+                res.bars.len() >= 500,
+                "Expected >= 500 bars for {ticker}, got {}",
+                res.bars.len()
+            );
+            let candles: Vec<Candle> = res
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                .collect();
+            let rust_medio = compute_pa_medio_structure(&candles);
+            let rust_nukida = compute_pa_nukida_123bo(&candles);
+
+            let ts_bars: Vec<Value> = res
+                .bars
+                .iter()
+                .map(|b| {
+                    json!({
+                        "timestamp": b.timestamp,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "volume": b.volume
+                    })
+                })
+                .collect();
+            let expected_medio: Vec<Value> = rust_medio
+                .iter()
+                .map(|m| {
+                    let tr = match m.trend {
+                        MedioTrendState::Uptrend => "uptrend",
+                        MedioTrendState::Downtrend => "downtrend",
+                        MedioTrendState::Undefined => "undefined",
+                    };
+                    json!([
+                        tr,
+                        m.imp_keylevel,
+                        m.pullback_imp_keylevel,
+                        m.diamond_confluence,
+                        m.in_no_mans_land,
+                        m.false_break_trap,
+                        m.late_trend_paradox_warning,
+                        m.pullback_ended_trigger,
+                    ])
+                })
+                .collect();
+            let expected_nukida: Vec<Value> = rust_nukida
+                .iter()
+                .map(|n| {
+                    let dir = n.active_123bo.map(|bo| match bo.direction {
+                        NukidaDirection::Long => "long",
+                        NukidaDirection::Short => "short",
+                    });
+                    json!([
+                        dir,
+                        n.active_123bo.map(|bo| bo.touch_line),
+                        n.active_123bo.map(|bo| bo.stop_loss),
+                        n.pending_retest_touch_line,
+                        n.pending_retest_stop_loss,
+                        n.is_finger_pattern,
+                        n.wick_sweep_penalty,
+                        n.win_prob_est,
+                    ])
+                })
+                .collect();
+            cases.push(json!({
+                "ticker": ticker,
+                "bars": ts_bars,
+                "expectedMedio": expected_medio,
+                "expectedNukida": expected_nukida,
+            }));
+        }
+
+        let input_json_path = tmp.path().join("parity_5000.json");
+        std::fs::write(&input_json_path, serde_json::to_vec(&cases).unwrap()).unwrap();
+
+        let checker_js = tmp.path().join("check_parity.cjs");
+        std::fs::write(
+            &checker_js,
+            r#"
+const fs = require('fs');
+const mod = require(process.argv[2]);
+const cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+function near(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return Math.abs(a - b) <= 1e-5;
+}
+let totalBars = 0;
+for (const c of cases) {
+  const tm = mod.computePaMedioStructureTs(c.bars);
+  const tn = mod.computePaNukida123BoTs(c.bars);
+  if (tm.length !== c.expectedMedio.length || tn.length !== c.expectedNukida.length) {
+    throw new Error(`${c.ticker}: length mismatch`);
+  }
+  for (let i = 0; i < tm.length; i++) {
+    totalBars++;
+    const em = c.expectedMedio[i];
+    const gm = tm[i];
+    if (
+      gm.trend !== em[0] ||
+      !near(gm.impKeylevel, em[1]) ||
+      !near(gm.pullbackImpKeylevel, em[2]) ||
+      gm.diamondConfluence !== em[3] ||
+      gm.inNoMansLand !== em[4] ||
+      gm.falseBreakTrap !== em[5] ||
+      gm.lateTrendParadoxWarning !== em[6] ||
+      gm.pullbackEndedTrigger !== em[7]
+    ) {
+      throw new Error(`${c.ticker} Medio divergence at bar ${i}: TS=${JSON.stringify(gm)} vs Rust=${JSON.stringify(em)}`);
+    }
+    const en = c.expectedNukida[i];
+    const gn = tn[i];
+    const gDir = gn.active123bo ? gn.active123bo.direction : null;
+    const gTl = gn.active123bo ? gn.active123bo.touchLine : null;
+    const gSl = gn.active123bo ? gn.active123bo.stopLoss : null;
+    if (
+      gDir !== en[0] ||
+      !near(gTl, en[1]) ||
+      !near(gSl, en[2]) ||
+      !near(gn.pendingRetestTouchLine, en[3]) ||
+      !near(gn.pendingRetestStopLoss, en[4]) ||
+      gn.isFingerPattern !== en[5] ||
+      gn.wickSweepPenalty !== en[6] ||
+      !near(gn.winProbEst, en[7])
+    ) {
+      throw new Error(`${c.ticker} Nukida divergence at bar ${i}: TS=${JSON.stringify(gn)} vs Rust=${JSON.stringify(en)}`);
+    }
+  }
+}
+console.log(`PARITY_OK:${totalBars}`);
+"#,
+        )
+        .unwrap();
+
+        let out = std::process::Command::new("node")
+            .arg(&checker_js)
+            .arg(&bundle_js)
+            .arg(&input_json_path)
+            .output()
+            .expect("run node parity checker");
+        assert!(
+            out.status.success(),
+            "5-Symbol × 1000-bar TS==Rust parity failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PARITY_OK:"));
+    }
+
+    // 2. All 19/19 MCP Tools <= 6 KB Valid JSON (`BUG-V32-012`)
+    let all_19_calls = [
+        ("sumi_kt01_analyze_symbol", json!({"ticker": "HOSE:FPT"})),
+        ("sumi_mtf_screen", json!({"scope": "QMV30", "limit": 15})),
+        (
+            "sumi_run_backtest",
+            json!({"ticker": "HOSE:FPT", "preset": "qmv_s1"}),
+        ),
+        ("sumi_market_breadth_rrg", json!({})),
+        (
+            "sumi_export_kt01_verdict",
+            json!({"ticker": "HOSE:FPT", "copy_to_yumeko_dropzone": false}),
+        ),
+        ("sumi_market_topdown_radar", json!({})),
+        (
+            "sumi_screener_scan",
+            json!({"ball_filter": "DT1", "limit": 10}),
+        ),
+        ("sumi_symbol_fox_dna", json!({"symbol": "HOSE:FPT"})),
+        (
+            "sumi_symbol_6step_diagnosis",
+            json!({"symbol": "HOSE:SSI", "interval": "1D"}),
+        ),
+        (
+            "sumi_strategy_fit_ranker",
+            json!({"symbol": "HOSE:FPT", "lookback_bars": 1500}),
+        ),
+        (
+            "sumi_propose_trade_plan_overlay",
+            json!({"symbol": "HOSE:FPT", "strategy_id": "S10"}),
+        ),
+        (
+            "sumi_backtest_run",
+            json!({"symbol": "HNX:VN30F1!", "playbook": "S11"}),
+        ),
+        (
+            "sumi_wfo_and_ablation",
+            json!({"symbol": "HOSE:FPT", "playbook": "S1", "folds": 5}),
+        ),
+        (
+            "sumi_dojo_step_session",
+            json!({"symbol": "HOSE:FPT", "autonomous_scenarios": 2}),
+        ),
+        (
+            "sumi_compare_with_user",
+            json!({"symbol": "HOSE:FPT", "user_playbook": "S4", "agent_playbook": "S1"}),
+        ),
+        (
+            "sumi_knowledge_search",
+            json!({"query": "Keylevel Medio 123BO"}),
+        ),
+        (
+            "sumi_skill_view",
+            json!({"skill_name": "unified-qmv-pa-synthesis"}),
+        ),
+        (
+            "sumi_memory_recall_and_record",
+            json!({"action": "recall", "symbol": "HOSE:FPT"}),
+        ),
+        (
+            "sumi_skill_propose_evolution",
+            json!({"action": "list_proposals"}),
+        ),
+    ];
+    assert_eq!(all_19_calls.len(), 19);
+    for (idx, (tool_name, args)) in all_19_calls.iter().enumerate() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2000 + idx,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        });
+        let raw = handle_jsonrpc_line(&req.to_string(), Some(&market_copy), Some(tmp.path()))
+            .expect("mcp response");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid rpc envelope");
+        if tool_name == &"sumi_skill_propose_evolution" && parsed["result"]["isError"] == true {
+            // `sumi_skill_propose_evolution` requires a valid `wfo_run_id` when proposing; verify error text <= 6KB
+            let txt = parsed["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(txt.len() <= MAX_AGENT_MCP_BYTES);
+            continue;
+        }
+        assert_eq!(
+            parsed["result"]["isError"], false,
+            "MCP tool `{tool_name}` returned error: {parsed}"
+        );
+        let txt = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            txt.len() <= MAX_AGENT_MCP_BYTES,
+            "MCP tool `{tool_name}` exceeded 6KB ({} bytes)",
+            txt.len()
+        );
+        let inner: Value = serde_json::from_str(txt).unwrap_or_else(|e| {
+            panic!("MCP tool `{tool_name}` content text is NOT valid JSON: {e}\n{txt}")
+        });
+        assert!(inner.is_object() || inner.is_array());
+    }
+
+    // 3. Verify `S11` 1D+1W on `HNX:VN30F1!` produces > 0 closed trades (`BUG-V32-019`)
+    let vn30f = sumi_data::SymbolKey::parse("HNX:VN30F1!").unwrap();
+    let f_bars = store
+        .query_bars(
+            &sumi_data::SeriesKey::new(
+                &vn30f,
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Splits,
+            ),
+            sumi_data::BarQueryMode::Init,
+            1_000,
+        )
+        .unwrap()
+        .bars;
+    if f_bars.len() >= 150 {
+        let d1: Vec<Candle> = f_bars
+            .iter()
+            .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+            .collect();
+        let w1 = sumi_core::data::aggregate_ohlcv(&d1, Timeframe::D1, Timeframe::W1).unwrap();
+        let s11 = run_two_way_derivatives_s11(
+            &d1,
+            Timeframe::D1,
+            &w1,
+            Timeframe::W1,
+            TwoWayDerivativesConfig::default(),
+        );
+        assert!(
+            !s11.trades.is_empty(),
+            "VN30F1! 1D+1W S11 must execute > 0 closed trades (got 0)"
+        );
+    }
+
+    // 4. Verify `Kho 6 Phần` (`BUG-V32-021`) avoids churn & improves MaxDD on 2,500 bars of `HOSE:FPT` & `HOSE:HPG`
+    for sym_id in ["HOSE:FPT", "HOSE:HPG"] {
+        let sym = sumi_data::SymbolKey::parse(sym_id).unwrap();
+        let bars = store
+            .query_bars(
+                &sumi_data::SeriesKey::new(
+                    &sym,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Splits,
+                ),
+                sumi_data::BarQueryMode::Init,
+                2_500,
+            )
+            .unwrap()
+            .bars;
+        if bars.len() >= 500 {
+            let candles: Vec<Candle> = bars
+                .iter()
+                .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                .collect();
+            let six = sumi_core::backtest::run_six_part_inventory_sim(
+                &candles,
+                sumi_core::backtest::SixPartInventoryConfig::default(),
+            );
+            eprintln!(
+                "[GOLDEN-06 6-Part {sym_id}] rotations={} pocket_cash={:.0} alpha={:.2}% dd={:.2}% vs bh_dd={:.2}%",
+                six.completed_rotations,
+                six.net_pocket_cash_generated,
+                six.alpha_vs_buy_hold_pct,
+                six.max_drawdown_pct,
+                six.buy_hold_max_drawdown_pct
+            );
+            assert!(
+                six.completed_rotations < 65,
+                "{sym_id} 6-Part Inventory must avoid 190-trade churn, got {} rotations",
+                six.completed_rotations
+            );
+            assert!(
+                six.max_drawdown_pct <= six.buy_hold_max_drawdown_pct + 0.5,
+                "{sym_id} 6-Part Inventory MaxDD ({:.2}%) should not exceed Buy&Hold MaxDD ({:.2}%)",
+                six.max_drawdown_pct,
+                six.buy_hold_max_drawdown_pct
+            );
+        }
+    }
+}

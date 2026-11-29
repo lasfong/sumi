@@ -484,12 +484,17 @@ pub async fn replay_start_random_blind_drill(
     state: State<'_, AppState>,
     interval: Option<String>,
     seed: Option<u64>,
+    theme: Option<String>,
 ) -> DesktopResult<ReplaySnapshotResponse> {
     let chosen_iv: Interval = interval
         .as_deref()
         .unwrap_or("1D")
         .parse()
         .unwrap_or(Interval::D1);
+    let dojo_theme = theme
+        .as_deref()
+        .map(sumi_core::dojo::DojoScenarioTheme::from_slug)
+        .unwrap_or_default();
 
     let store = state.market_store.clone();
     let mut rng_state = seed.unwrap_or_else(|| {
@@ -502,53 +507,75 @@ pub async fn replay_start_random_blind_drill(
         rng_state = 0x554D_495F_5633_0005;
     }
 
-    let (real_ticker, raw_bars) = tokio::task::spawn_blocking(move || -> DesktopResult<(String, Vec<OhlcvBar>)> {
-        let mut candidates: Vec<(String, Vec<OhlcvBar>)> = Vec::new();
-        for sym_code in sumi_core::scanner::qmv_universe::QMV60_SYMBOLS {
-            let full = match sym_code {
-                "IDC" | "MBS" | "PVS" | "SHS" => format!("HNX:{sym_code}"),
-                "BSR" | "DDV" | "STH" | "VGI" => format!("UPCOM:{sym_code}"),
-                _ => format!("HOSE:{sym_code}"),
-            };
-            if let Ok(key) = SymbolKey::parse(&full) {
-                let series = SeriesKey::new(&key, chosen_iv, Adjustment::Splits);
-                if let Ok(page) = store.query_bars(&series, BarQueryMode::Init, 2_500)
-                    && page.bars.len() >= 180
-                {
-                    candidates.push((key.ticker(), page.bars));
-                }
-            }
-        }
-        // Fallback: any cached symbols with >= 150 bars (e.g. Clean-Slate DB with custom stocks)
-        if candidates.is_empty()
-            && let Ok(syms) = store.search_local_symbols("", None, 120)
-        {
-            for sym in syms {
-                if let Ok(key) = SymbolKey::parse(&sym.ticker) {
+    let (real_ticker, raw_bars, themed_cut_opt) = tokio::task::spawn_blocking(
+        move || -> DesktopResult<(String, Vec<OhlcvBar>, Option<usize>)> {
+            let mut candidates: Vec<(String, Vec<OhlcvBar>)> = Vec::new();
+            for sym_code in sumi_core::scanner::qmv_universe::QMV60_SYMBOLS {
+                let full = match sym_code {
+                    "IDC" | "MBS" | "PVS" | "SHS" => format!("HNX:{sym_code}"),
+                    "BSR" | "DDV" | "STH" | "VGI" => format!("UPCOM:{sym_code}"),
+                    _ => format!("HOSE:{sym_code}"),
+                };
+                if let Ok(key) = SymbolKey::parse(&full) {
                     let series = SeriesKey::new(&key, chosen_iv, Adjustment::Splits);
                     if let Ok(page) = store.query_bars(&series, BarQueryMode::Init, 2_500)
-                        && page.bars.len() >= 150
+                        && page.bars.len() >= 180
                     {
                         candidates.push((key.ticker(), page.bars));
                     }
                 }
             }
-        }
-        if candidates.is_empty() {
-            return Err(DesktopError::Validation(
-                "Cần tối thiểu 1 mã có >= 150 cây nến trong kho dữ liệu để luyện Blind Drill ngẫu nhiên".to_owned(),
-            ));
-        }
-        let pick_idx = (splitmix64_next(&mut rng_state) as usize) % candidates.len();
-        Ok(candidates.swap_remove(pick_idx))
-    })
+            if candidates.is_empty()
+                && let Ok(syms) = store.search_local_symbols("", None, 120)
+            {
+                for sym in syms {
+                    if let Ok(key) = SymbolKey::parse(&sym.ticker) {
+                        let series = SeriesKey::new(&key, chosen_iv, Adjustment::Splits);
+                        if let Ok(page) = store.query_bars(&series, BarQueryMode::Init, 2_500)
+                            && page.bars.len() >= 150
+                        {
+                            candidates.push((key.ticker(), page.bars));
+                        }
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return Err(DesktopError::Validation(
+                    "Cần tối thiểu 1 mã có >= 150 cây nến trong kho dữ liệu để luyện Blind Drill ngẫu nhiên".to_owned(),
+                ));
+            }
+            if dojo_theme != sumi_core::dojo::DojoScenarioTheme::AllRandom {
+                let start_pos = (splitmix64_next(&mut rng_state) as usize) % candidates.len();
+                for offset in 0..candidates.len().min(20) {
+                    let idx = (start_pos + offset) % candidates.len();
+                    let cs: Vec<Candle> = candidates[idx]
+                        .1
+                        .iter()
+                        .map(|b| b.to_core_candle(chosen_iv))
+                        .collect();
+                    let cuts = sumi_core::dojo::find_dojo_scenario_cuts(&cs, dojo_theme);
+                    if !cuts.is_empty() {
+                        let chosen_cut =
+                            cuts[(splitmix64_next(&mut rng_state) as usize) % cuts.len()];
+                        let picked = candidates.swap_remove(idx);
+                        return Ok((picked.0, picked.1, Some(chosen_cut)));
+                    }
+                }
+            }
+            let pick_idx = (splitmix64_next(&mut rng_state) as usize) % candidates.len();
+            let picked = candidates.swap_remove(pick_idx);
+            Ok((picked.0, picked.1, None))
+        },
+    )
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))??;
 
     let min_cut = 100.min(raw_bars.len().saturating_sub(50));
     let max_cut = raw_bars.len().saturating_sub(45).max(min_cut + 1);
     let cut_span = max_cut.saturating_sub(min_cut).max(1);
-    let cut_idx = min_cut + ((splitmix64_next(&mut rng_state) as usize) % cut_span);
+    let cut_idx = themed_cut_opt
+        .map(|c| c.clamp(min_cut, max_cut))
+        .unwrap_or_else(|| min_cut + ((splitmix64_next(&mut rng_state) as usize) % cut_span));
 
     let raw_cut_bar = raw_bars[cut_idx];
     let price_scale = if raw_cut_bar.close.is_finite() && raw_cut_bar.close > 0.0 {
@@ -593,6 +620,8 @@ pub async fn replay_start_random_blind_drill(
     let total_bars = scaled_bars.len();
     let status = controller.status;
 
+    let real_venue_enforce_t2 =
+        crate::commands::broker::infer_venue_for_ticker(&real_ticker).is_vn_cash_equity();
     {
         let mut rg = state.replay.lock().await;
         *rg = Some(ReplayRuntime {
@@ -615,6 +644,7 @@ pub async fn replay_start_random_blind_drill(
         scaled_bars,
         base_candles,
         cut_idx,
+        real_venue_enforce_t2,
     )
     .await?;
 

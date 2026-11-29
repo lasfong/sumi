@@ -12,11 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::indicators::{
     AdxOutput, BBDirection, BBHorizon, BBRegime, BollingerOutput, CandleGeometry,
     CandlePatternBarSummary, CandlestickPatternKind, CvdConfig, CvdResetMode, IchimokuConfig,
-    IchimokuOutput, KeltnerOutput, MacdOutput, ProxyBBSeriesOutput, PsarOutput, StochasticOutput,
-    SuperTrendOutput, compute_adx, compute_atr, compute_bar_volume_delta, compute_bollinger_slices,
+    IchimokuOutput, KeltnerOutput, MacdOutput, MedioStructureBarPoint, MedioTrendState,
+    Nukida123BoBarPoint, NukidaDirection, ProxyBBSeriesOutput, PsarOutput, QmvBlackboxSeriesV2,
+    QmvCycleBarPoint, QmvCycleNode, QmvRegimeDivBarPoint, QmvStarMomentum, QmvVpaBarPoint,
+    QmvVpaRegimeState, QmvZoneBarPoint, StochasticOutput, SuperTrendOutput, compute_adx,
+    compute_atr, compute_bar_volume_delta, compute_bollinger_slices,
     compute_candlestick_patterns_and_scores, compute_cci, compute_cvd, compute_ema_slices,
     compute_ichimoku, compute_keltner_channels, compute_macd_slices, compute_mfi,
-    compute_proxy_bb_series, compute_psar, compute_rsi_slices, compute_sma_slices,
+    compute_pa_medio_structure, compute_pa_nukida_123bo, compute_proxy_bb_series, compute_psar,
+    compute_qmv_blackbox_v2, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
+    compute_qmv_smart_money_cycle, compute_qmv_zone_3touch, compute_rsi_slices, compute_sma_slices,
     compute_stochastic, compute_supertrend, donchian_midpoint_series,
 };
 use crate::model::Candle;
@@ -798,8 +803,8 @@ macro_rules! sig_entry {
     };
 }
 
-/// Canonical `123`-entry Explainable Signal Catalog (`101` baseline entries + `22` QMV V7 / KT01 canonical signals).
-pub static SIGNAL_CATALOG: [SignalCatalogEntry; 123] = [
+/// Canonical `135`-entry Explainable Signal Catalog (`101` baseline + `22` QMV V7 + `12` v3.2 QMV×Medio×Nukida signals).
+pub static SIGNAL_CATALOG: [SignalCatalogEntry; 135] = [
     // =========================================================================
     // [0..17] Preserved R15/R16 Canonical Entries (`0` Breaking ID Changes)
     // =========================================================================
@@ -2684,6 +2689,189 @@ pub static SIGNAL_CATALOG: [SignalCatalogEntry; 123] = [
         None,
         PARAMS_CONFIRMED_DIV
     ),
+    // =========================================================================
+    // [123..135] Sumi v3.2 Unified QMV × Medio × Nukida Signals (`12` entries)
+    // =========================================================================
+    sig_entry!(
+        "qmv.v2.blackbox_star_4plus",
+        "QMV_V2_BB_STAR_4P",
+        "QMV Blackbox Proxy >= 4 Stars Improving",
+        "QMV Hộp Đen ≥ 4★ + Tốt Hơn (TMC > TMA20 & SP > 0)",
+        "Asymmetric QMV Blackbox v2 rates >= 4 stars with Improving momentum and positive SP spread.",
+        Flow,
+        Bool,
+        Active,
+        25,
+        0,
+        true,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.vpa_effort_result_bull",
+        "QMV_V2_VPA_BULL",
+        "QMV Merged VPA Absorption / Kill Red",
+        "QMV VPA Ghép Nến — Hấp Thụ Cầu Khỏe / Kill Nến Đỏ",
+        "Causal QMV_MERGED_VPA detects HealthyAbsorption, Spring, Kill Red, or 3-bar Upthrust Negation.",
+        Vsa,
+        Bool,
+        Active,
+        20,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.vpa_christmas_tree_warn",
+        "QMV_V2_VPA_XMAS_WARN",
+        "QMV VPA Christmas Tree / Stalling High Vol Warning",
+        "QMV VPA Cảnh Báo Đỉnh Cây Thông Noel / Đạp Ga Không Chạy",
+        "Causal QMV_MERGED_VPA warns of ChristmasTreeClimax, StallingHighVol, or Kill Green breakdown.",
+        Vsa,
+        Bool,
+        Active,
+        25,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.zone_touch_3_confluence",
+        "QMV_V2_ZONE_TOUCH_RR",
+        "QMV Clipped Support Touch #1-#2 + Causal R:R >= 1.2",
+        "QMV Chạm Hỗ Trợ Cứng #1–#2 + Hợp Lưu R:R ≥ 1.2",
+        "Panic-wick clipped support touch (#1 or #2) or 2/3 body breakout with causal R:R >= 1.2.",
+        SupportResistance,
+        Bool,
+        Active,
+        25,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.cycle_box2_accumulation",
+        "QMV_V2_CYCLE_BOX2",
+        "QMV Smart Money Cycle Node 1/2 Re-Accumulation",
+        "QMV Chu Kỳ Làm Giá — Nút 1/2 Hộp Tái Tích Lũy Đường Lên",
+        "QMV_SMART_MONEY_CYCLE confirms Node 1 SOS or Node 2 Re-accumulation box (never post-breakdown Node 7).",
+        Regime,
+        Bool,
+        Active,
+        30,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.cycle_box7_distribution",
+        "QMV_V2_CYCLE_BOX7",
+        "QMV Smart Money Cycle Node 6/7 Redistribution Trap",
+        "QMV Chu Kỳ Làm Giá — Nút 6/7 Hộp Tái Phân Phối (Cấm Bắt Đáy)",
+        "QMV_SMART_MONEY_CYCLE flags post-breakdown Node 6/7 redistribution bull-trap.",
+        Regime,
+        Bool,
+        Active,
+        30,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "qmv.v2.regime_bb15_second_dip",
+        "QMV_V2_BB15_DIP2",
+        "QMV BB(15,2) 2nd Dip / 3-Bottom MACD Divergence",
+        "QMV BB(15,2) Tụt Dải Lần 2 / Phân Kỳ 3 Đáy MACD",
+        "QMV_REGIME_RIBBON_DIV triggers BB(15,2) 2nd dip re-entry, Ichimoku V7 bear-trap reclaim, or 3-bottom MACD divergence.",
+        Divergence,
+        Bool,
+        Active,
+        25,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "pa.medio_pullback_end_choch",
+        "PA_MEDIO_CHOCH_END",
+        "Medio PA Pullback Ended Trigger (CHoCH)",
+        "Medio PA — Kết Thúc Sóng Hồi (CHoCH Thuận Keylevel)",
+        "Medio Important Keylevel structure confirms causal pullback completion back into primary Uptrend.",
+        Structure,
+        Bool,
+        Active,
+        15,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "pa.medio_golden_fibo_confluence",
+        "PA_MEDIO_DIAMOND_FIBO",
+        "Medio PA Diamond Confluence (Flip Peak == Fibo 0.50-0.618)",
+        "Medio PA — Hợp Lưu Kim Cương (Đỉnh Cũ == Fibo 0.5–0.618)",
+        "Medio Uptrend pullback lands directly on Broken Peak Flip Zone overlapping Fibonacci 0.50–0.618.",
+        SupportResistance,
+        Bool,
+        Active,
+        20,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "pa.medio_false_break_trap",
+        "PA_MEDIO_FALSE_BREAK",
+        "Medio PA 2-Bar False Break Trap",
+        "Medio PA — Bẫy Phá Vỡ Giả 2 Nến (False Break Snapback)",
+        "2-bar fakeout beyond structural extreme that snaps back inside without shifting Important Keylevel.",
+        Pattern,
+        Bool,
+        Active,
+        15,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "pa.nukida_123bo_bull_trigger",
+        "PA_NUKIDA_123BO_BULL",
+        "Nukida PA 123BO Bullish Breakout + VPA SMA5",
+        "Nukida PA — Phá Vỡ 123BO Mua Thuận Vùng Bò + Vol SMA5",
+        "Validated 1-1'-2-3-BO Long geometry (Point 3 >= 50% retrace, Room >= 1.2R, not Finger Spire).",
+        Pattern,
+        Bool,
+        Active,
+        20,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "pa.nukida_123bo_bear_trigger",
+        "PA_NUKIDA_123BO_BEAR",
+        "Nukida PA 123BO Bearish Breakdown (Short / Exit)",
+        "Nukida PA — Phá Vỡ 123BO Bán (Short VN30F / Thoát Hàng)",
+        "Validated 1-1'-2-3-BO Short breakdown geometry with >= 50% Point 3 retracement.",
+        Pattern,
+        Bool,
+        Active,
+        20,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
 ];
 
 /// Returns `true` if `id` belongs to the streamlined QMV V7 / KT01 Screener catalog
@@ -2762,6 +2950,7 @@ pub fn is_bidirectional_bool_signal(id: &str) -> bool {
             | "tech.swing_break"
             | "tech.composite"
             | "technical.adx_strong_trend"
+            | "pa.medio_false_break_trap"
     )
 }
 
@@ -3117,6 +3306,13 @@ struct ConfluenceSeriesBundle {
     candle_patterns: Vec<CandlePatternBarSummary>,
     proxy_bb: ProxyBBSeriesOutput,
     pivots: PrecomputedPivotState,
+    qmv_bb_v2: QmvBlackboxSeriesV2,
+    qmv_vpa: Vec<QmvVpaBarPoint>,
+    qmv_zones: Vec<QmvZoneBarPoint>,
+    qmv_cycle: Vec<QmvCycleBarPoint>,
+    qmv_regime_div: Vec<QmvRegimeDivBarPoint>,
+    pa_medio: Vec<MedioStructureBarPoint>,
+    pa_nukida: Vec<Nukida123BoBarPoint>,
 }
 
 impl ConfluenceSeriesBundle {
@@ -3175,6 +3371,13 @@ impl ConfluenceSeriesBundle {
             compute_candlestick_patterns_and_scores(candles, &atr_14);
         let proxy_bb = compute_proxy_bb_series(candles);
         let pivots = PrecomputedPivotState::compute(candles);
+        let qmv_bb_v2 = compute_qmv_blackbox_v2(candles, 1.15);
+        let qmv_vpa = compute_qmv_merged_vpa(candles, 0.07);
+        let qmv_zones = compute_qmv_zone_3touch(candles);
+        let qmv_cycle = compute_qmv_smart_money_cycle(candles);
+        let qmv_regime_div = compute_qmv_regime_ribbon_div(candles);
+        let pa_medio = compute_pa_medio_structure(candles);
+        let pa_nukida = compute_pa_nukida_123bo(candles);
 
         Self {
             sma_20,
@@ -3204,6 +3407,13 @@ impl ConfluenceSeriesBundle {
             candle_patterns,
             proxy_bb,
             pivots,
+            qmv_bb_v2,
+            qmv_vpa,
+            qmv_zones,
+            qmv_cycle,
+            qmv_regime_div,
+            pa_medio,
+            pa_nukida,
         }
     }
 }
@@ -5767,6 +5977,208 @@ fn evaluate_compact_entry_at(
                 t,
             )
             .0
+        }
+        // =====================================================================
+        // Sumi v3.2 Unified QMV × Medio × Nukida Signals (`12` entries)
+        // =====================================================================
+        "qmv.v2.blackbox_star_4plus" => {
+            if !c.volume.is_finite() || c.volume < 0.0 {
+                return CompactSignalPoint::non_valid(SignalQuality::InvalidVolume);
+            }
+            let Some(pt) = bundle.qmv_bb_v2.bars.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = pt.stars >= 4
+                && matches!(pt.star_momentum, QmvStarMomentum::TotHon)
+                && pt.sp_spread > 0.0;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(f64::from(pt.stars)),
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "qmv.v2.vpa_effort_result_bull" => {
+            if !c.volume.is_finite() || c.volume < 0.0 {
+                return CompactSignalPoint::non_valid(SignalQuality::InvalidVolume);
+            }
+            let Some(vp) = bundle.qmv_vpa.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = matches!(
+                vp.vpa_state,
+                QmvVpaRegimeState::HealthyAbsorption | QmvVpaRegimeState::ShakeoutStageD
+            ) || vp.spring
+                || vp.kill_red
+                || vp.upthrust_negated_3bar;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: vp.rvol_sma5,
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "qmv.v2.vpa_christmas_tree_warn" => {
+            if !c.volume.is_finite() || c.volume < 0.0 {
+                return CompactSignalPoint::non_valid(SignalQuality::InvalidVolume);
+            }
+            let Some(vp) = bundle.qmv_vpa.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = matches!(
+                vp.vpa_state,
+                QmvVpaRegimeState::ChristmasTreeClimax
+                    | QmvVpaRegimeState::StallingHighVol
+                    | QmvVpaRegimeState::DistOnWayDown
+            ) || vp.kill_green;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: vp.rvol_sma5,
+                direction: fired.then_some(SignalDirection::Bearish),
+            }
+        }
+        "qmv.v2.zone_touch_3_confluence" => {
+            let Some(zp) = bundle.qmv_zones.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let rr = zp.causal_rr_ratio.unwrap_or(0.0);
+            let near_sup = zp
+                .support_zone_upper
+                .is_some_and(|u| c.low <= u * 1.01 && c.close >= zp.support_zone_mid.unwrap_or(u));
+            let fired = ((near_sup && zp.support_touches >= 1 && zp.support_touches <= 2)
+                || zp.breakout_body_2_3)
+                && rr >= 1.2;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(rr),
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "qmv.v2.cycle_box2_accumulation" => {
+            let Some(cp) = bundle.qmv_cycle.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = matches!(
+                cp.node,
+                QmvCycleNode::Node1BreakoutStageD | QmvCycleNode::Node2Reaccum
+            ) && !cp.post_breakdown_memory;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(f64::from(cp.node_number)),
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "qmv.v2.cycle_box7_distribution" => {
+            let Some(cp) = bundle.qmv_cycle.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = matches!(
+                cp.node,
+                QmvCycleNode::Node6Breakdown
+                    | QmvCycleNode::Node7Redistrib
+                    | QmvCycleNode::Node5DistributionBox
+            );
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(f64::from(cp.node_number)),
+                direction: fired.then_some(SignalDirection::Bearish),
+            }
+        }
+        "qmv.v2.regime_bb15_second_dip" => {
+            let Some(rp) = bundle.qmv_regime_div.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = rp.bb15_2_second_dip_buy
+                || rp.ichimoku_v7_bear_trap_buy
+                || rp.macd_three_bottom_bull_div
+                || rp.hidden_bull_div;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: rp.rsi_14,
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "pa.medio_pullback_end_choch" => {
+            let Some(mp) = bundle.pa_medio.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = mp.trend == MedioTrendState::Uptrend
+                && mp.pullback_ended_trigger
+                && !mp.in_no_mans_land
+                && !mp.false_break_trap;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: mp.imp_keylevel,
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "pa.medio_golden_fibo_confluence" => {
+            let Some(mp) = bundle.pa_medio.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = mp.trend == MedioTrendState::Uptrend && mp.diamond_confluence;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: mp.flip_zone_level.or(mp.imp_keylevel),
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "pa.medio_false_break_trap" => {
+            let Some(mp) = bundle.pa_medio.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = mp.false_break_trap;
+            let dir = if !fired {
+                None
+            } else if mp.trend == MedioTrendState::Downtrend {
+                Some(SignalDirection::Bullish)
+            } else {
+                Some(SignalDirection::Bearish)
+            };
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: mp.imp_keylevel,
+                direction: dir,
+            }
+        }
+        "pa.nukida_123bo_bull_trigger" => {
+            let Some(np) = bundle.pa_nukida.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = np
+                .active_123bo
+                .is_some_and(|p| p.direction == NukidaDirection::Long)
+                && !np.wick_sweep_penalty
+                && np.room_to_opp_r >= 1.2;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(np.win_prob_est),
+                direction: fired.then_some(SignalDirection::Bullish),
+            }
+        }
+        "pa.nukida_123bo_bear_trigger" => {
+            let Some(np) = bundle.pa_nukida.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            let fired = np
+                .active_123bo
+                .is_some_and(|p| p.direction == NukidaDirection::Short)
+                && !np.wick_sweep_penalty;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(np.win_prob_est),
+                direction: fired.then_some(SignalDirection::Bearish),
+            }
         }
         _ => CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory),
     }

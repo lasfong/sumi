@@ -3,7 +3,9 @@
 pub mod alerts;
 pub mod backtest;
 pub mod data;
+pub mod dojo;
 pub mod drawings;
+pub mod fox_dna;
 pub mod indicators;
 pub mod journal;
 pub mod model;

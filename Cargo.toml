@@ -4,12 +4,14 @@ members = [
     "crates/sumi-core",
     "crates/sumi-data",
     "crates/sumi-yumeko-bridge",
+    "crates/sumi-agent-memory",
+    "crates/sumi-agent-acp",
     "crates/sumi-cli",
     "crates/sumi-desktop",
 ]
 
 [workspace.package]
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"

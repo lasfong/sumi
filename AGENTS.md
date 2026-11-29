@@ -1,6 +1,6 @@
-# Sumi Supercharts — Agent Instructions (`v3.1.0` Pure Rust + Tauri v2)
+# Sumi Supercharts — Agent Instructions (`v3.2.0` Pure Rust + Tauri v2 + Sumi Agent)
 
-`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis & Quantitative Confirmation (`KT01`) Companion IDE** paired with `Yumeko` (`v3.2.0+`).
+`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Quantitative Confirmation (`KT01`) & Dojo Companion IDE** paired with `Yumeko` (`v3.2.0+`).
 
 ## Owner Security & Operational Boundaries (Non-Negotiable)
 
@@ -11,10 +11,11 @@
 
 ## Crate Architecture & Twin-Workstation Contracts
 
-- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, 27+ indicators, 123 QMV/VSA scanner signals, Analog Forecast Cone, WFO + Monte Carlo backtest, `T+2` paper broker, drawings & kinetic viewport).
-- `crates/sumi-data`: SQLite WAL `WITHOUT ROWID` market store (`sumi_market.db`), `tradingview-rs` (`rustls-tls`), CafeF importer, and cross-platform path resolution (`SUMI_CONFIG_DIR`, `SUMI_DATA_DIR`, `YUMEKO_CONFIG_DIR`, `YUMEKO_DATA_DIR`).
-- `crates/sumi-yumeko-bridge`: Read-only Top-Down context & QMV Blackbox series reader (`sourceProvenance: "qmv_real" | "local_proxy"`), `KT01GateVerdictV1` evaluator, and SHA-256 pinned evidence exporter.
-- `crates/sumi-cli`: Headless `sumi` binary including the 5-tool JSON-RPC 2.0 stdio server (`sumi mcp`: `sumi_kt01_analyze_symbol`, `sumi_mtf_screen`, `sumi_run_backtest`, `sumi_market_breadth_rrg`, `sumi_export_kt01_verdict`) and `sumi sync`.
+- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, 37+ QMV/Medio/Nukida indicators, 135 scanner signals, `9-Ball` Top-Down Radar, `Fox DNA`, Analog Forecast Cone, `S1..S11` WFO + Ablation + `Six-Part Inventory` + Monte Carlo backtest, `T+2` paper broker, Nukida Quarantine Journal & Dojo).
+- `crates/sumi-data`: SQLite WAL `WITHOUT ROWID` market store (`sumi_market.db`), `tradingview-rs` (`rustls-tls`), CafeF importer, intraday pre-warm, and cross-platform path resolution (`SUMI_CONFIG_DIR`, `SUMI_DATA_DIR`, `YUMEKO_CONFIG_DIR`, `YUMEKO_DATA_DIR`).
+- `crates/sumi-yumeko-bridge`: Read-only Top-Down context, Corporate Safety (`Không được chết` 5 criteria + `Beneish M-Score`), `division_current` (`1,799` symbols), QMV Blackbox series reader (`sourceProvenance: "qmv_real" | "local_proxy"`), `KT01GateVerdictV1` evaluator, and SHA-256 `manifest.json` evidence exporter.
+- `crates/sumi-agent-memory` & `crates/sumi-agent-acp` (`+ agent_pack/`): `Sumi Agent` brain (`agent_brain.sqlite`, 12 Canonical `SKILL.md` skills, `WFO 5-Fold` dual-gate learned skills with SHA-256 rollback) and pooled `agy acp` / Blind-Drill sandbox / deterministic offline advisor runtime.
+- `crates/sumi-cli`: Headless `sumi` binary including the 19-tool JSON-RPC 2.0 stdio server (`sumi mcp` bounded `<= 6 KB` per tool response), autonomous Dojo sparring, twin-track Arena, and `sumi sync`.
 - `crates/sumi-desktop` & `ui/`: Tauri v2 desktop app (`~/Applications/Sumi.app` on macOS, `%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe` on Windows) + React 19 / TypeScript / KLineChart v10 frontend:
   - **`0-Login` Shared `VaultEnvelopeV1` (`vault.rs` & `sync.rs`):** Binary-compatible with `yumeko-contracts::vault` (`yumeko_vault_v: 1`, `AES-256-GCM`, `URL_SAFE_NO_PAD`, `AAD = "doraemi_sync"`, `.vault_master_v1.key` `0600` on macOS, `vault_master_v1.dpapi` + entropy `vn.qmv.yumeko.vault.v1` on Windows) with single-flight token refresh (`tokio::sync::Mutex`) and standalone `vn.qmv.sumi.desktop` Google SSO fallback for `Doraemi /sync/v1/{status,push,pull}` (`sumi_workspace_bundle`, `sumi_kt01_verdict`).
   - **Bidirectional Companion Bridge (`deeplink.rs` & `commands/yumeko.rs`):** Inbound `sumi://inspect?...` + `<SUMI_DATA_DIR>/runtime.lock` (`X-Sumi-Nonce` constant-time check); outbound *"Hỏi Yumeko AI"* (`yumeko://ask?...` + `<YUMEKO_DATA_DIR>/runtime.lock` `X-Yumeko-Nonce` + `sumi_evidence/`).

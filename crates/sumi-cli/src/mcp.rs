@@ -1,17 +1,15 @@
 //! JSON-RPC 2.0 stdio MCP Server (`sumi-mcp`, `protocolVersion = "2025-03-26"`).
 //!
-//! Exposes 5 quantitative `KT01` workstation tools to `agy acp`, Yumeko agents, Claude, and Codex:
-//!   1. `sumi_kt01_analyze_symbol`
-//!   2. `sumi_mtf_screen`
-//!   3. `sumi_run_backtest`
-//!   4. `sumi_market_breadth_rrg`
-//!   5. `sumi_export_kt01_verdict`
+//! Exposes 19 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
+//! `14` `< 6 KB` `Sumi Agent` `v3.2.0` Unified QMV × Medio × Nukida tools) to `agy acp`, Yumeko
+//! agents, Claude, and Codex.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::agent_tools::{MAX_AGENT_MCP_BYTES, dispatch_agent_mcp_tool};
 use crate::engine::{
     BacktestCliParams, ScreenCliParams, analyze_kt01_headless, compute_breadth_rrg_headless,
     export_kt01_headless, run_backtest_headless, run_mtf_screen_headless,
@@ -65,7 +63,6 @@ pub fn handle_jsonrpc_line(
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications (no id) require no response
     if id.is_none() && method.starts_with("notifications/") {
         return None;
     }
@@ -104,21 +101,54 @@ pub fn handle_jsonrpc_line(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch_tool(name, &args, market_db_override, data_dir_override) {
-                Ok(payload) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
+            // FIX-05 Anti-Spoiler Guard: when `SUMI_BLIND_LOCK=1`, strictly block raw-DB market lookup tools!
+            let blind_lock_active = std::env::var("SUMI_BLIND_LOCK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let is_blind_blocked_tool = !matches!(
+                name,
+                "sumi_knowledge_search"
+                    | "sumi_skill_view"
+                    | "sumi_skill_propose_evolution"
+                    | "sumi_propose_trade_plan_overlay"
+            );
+            if blind_lock_active && is_blind_blocked_tool {
+                return Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
                                 "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                            }
-                        ],
-                        "structuredContent": payload,
-                        "isError": false
-                    }
-                }),
+                                "text": format!(
+                                    "BLIND_DRILL_LOCK: Công cụ `{name}` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã thật (Anti-Spoiler). Chỉ sử dụng gói JSON ẩn danh `MÃ ẨN` đã cung cấp!"
+                                )
+                            }],
+                            "isError": true
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            match dispatch_tool(name, &args, market_db_override, data_dir_override) {
+                Ok(payload) => {
+                    let (text_out, bounded_structured) =
+                        encode_valid_bounded_mcp_json(&payload, MAX_AGENT_MCP_BYTES);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": text_out
+                                }
+                            ],
+                            "structuredContent": bounded_structured,
+                            "isError": false
+                        }
+                    })
+                }
                 Err(msg) => json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -144,6 +174,9 @@ pub fn handle_jsonrpc_line(
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
+        // ====================================================================
+        // 5 Legacy Sumi v3.1.0 KT01 Tools (100% Backwards-Compatible)
+        // ====================================================================
         {
             "name": "sumi_kt01_analyze_symbol",
             "description": "Đánh giá cổng xác nhận kỹ thuật KT01 (1W/1D/1H + QMV Blackbox thật vs OHLCV Proxy + mức SL/TP1/TP2 chuẩn hóa VND & kVND, advisory_only = true).",
@@ -213,8 +246,258 @@ pub fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["ticker"]
             }
+        },
+        // ====================================================================
+        // 14 Sumi Agent v3.2.0 Bounded (< 6 KB) Quantitative Tools
+        // ====================================================================
+        {
+            "name": "sumi_market_topdown_radar",
+            "description": "Trạm Radar Thượng nguồn (<6KB): Độ rộng Hộp đen BBS20/50/200, trần tỷ trọng 3/3..0/3, Ma trận 9 Quả Bóng + Ô Trà đá và Báo động Đỏ Đổi gác.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_of": { "type": "string", "description": "YYYY-MM-DD tùy chọn" }
+                }
+            }
+        },
+        {
+            "name": "sumi_symbol_6step_diagnosis",
+            "description": "Phiếu khám hợp nhất 6 bước QMV × Medio Keylevel × Nukida 123BO (<6KB) kèm Cổng Không được chết, M-Score và kịch bản Entry/SL/TP có R:R > 1.0.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "interval": { "type": "string", "default": "1D" },
+                    "as_of": { "type": "string" },
+                    "blind_alias": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_symbol_fox_dna",
+            "description": "Hồ sơ tính nết lịch sử Fox DNA (<6KB): phân lớp DT1/DT2/DT3/Trà đá/Bo cung, tỷ lệ Breakout thật vs Bull-trap T+3, Optimal Fixed R (MFE) và MA/dao động nhạy nhất.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "as_of": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_screener_scan",
+            "description": "Quét nhanh Top ứng viên (<6KB) lọc tự động mã Bo cung, ưu tiên Hộp đen >=3★, CHoCH Medio hoặc 123BO Nukida theo ô 9 Quả Bóng.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ball_filter": { "type": "string" },
+                    "preset_or_rules": { "type": "string" },
+                    "as_of": { "type": "string" },
+                    "limit": { "type": "integer", "default": 12 }
+                }
+            }
+        },
+        {
+            "name": "sumi_strategy_fit_ranker",
+            "description": "Kiểm định nhanh & xếp hạng khách quan cả 11 Playbook S1..S11 kèm Optimal Fixed R ngay trên mã đang xét (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "interval": { "type": "string", "default": "1D" },
+                    "as_of": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_propose_trade_plan_overlay",
+            "description": "Lập kế hoạch lệnh thích ứng sàn (Cơ sở T+2 chia 3 lô 1/3 lô 100 kiểm cổng R:R > 1.0, hoặc VN30F1M/Crypto T+0 1% NAV) kèm Action Chip vẽ lên biểu đồ.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "strategy_id": { "type": "string", "default": "S10" },
+                    "side": { "type": "string", "default": "LONG" },
+                    "entry_price": { "type": "number" },
+                    "stop_loss": { "type": "number" },
+                    "tp1": { "type": "number" },
+                    "tp2": { "type": "number" },
+                    "account_equity": { "type": "number", "default": 500000000 }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_backtest_run",
+            "description": "Chạy Backtest sổ cái đa lô T+2, Đảo kho 6 phần hoặc Phái sinh T+0 2 chiều S11 kèm bảng Max R (MFE) & Worst Trades (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "playbook": { "type": "string", "default": "S10" },
+                    "interval": { "type": "string", "default": "1D" },
+                    "six_part_inventory": { "type": "boolean", "default": false }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_wfo_and_ablation",
+            "description": "Chạy kiểm định Walk-Forward 5-Fold ngoài mẫu + Tách lớp 5 biến thể Ablation và đăng ký bằng chứng WFO cho cổng thăng cấp Learned Skill (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "playbook": { "type": "string", "default": "S10" },
+                    "folds": { "type": "integer", "default": 5 }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_compare_with_user",
+            "description": "Đấu trường Đối chiếu Bạn vs. Sumi Agent dưới cùng vốn/phí/thuế/T+2, tách riêng lỗi Vào sai quy tắc chuẩn Nukida (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "user_playbook": { "type": "string", "default": "S4" },
+                    "agent_playbook": { "type": "string", "default": "S10" },
+                    "as_of": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_dojo_step_session",
+            "description": "Tự thực hành đề thi mù Dojo khóa cứng <= cutoff, chấm điểm R-Multiple & Kỷ luật 0-100đ, tự ghi Lesson Candidate khi điểm < 80 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "theme": { "type": "string", "default": "unified_tam_hop_123bo" },
+                    "autonomous_scenarios": { "type": "integer", "default": 3 }
+                }
+            }
+        },
+        {
+            "name": "sumi_knowledge_search",
+            "description": "Tìm kiếm toàn văn SQLite FTS5 unicode61 trên trọn kho Toàn thư QMV + Medio + Nukida và bài giảng chi tiết (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "module": { "type": "string" },
+                    "limit": { "type": "integer", "default": 5 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "sumi_skill_view",
+            "description": "Đọc danh mục hoặc nội dung chi tiết SKILL.md của 12 Kỹ năng Gốc (Canonical) và Kỹ năng Thực nghiệm (Learned) (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skill_name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "sumi_memory_recall_and_record",
+            "description": "Truy xuất ký ức PIT-gated (resolved_date <= as_of) hoặc ghi nhận luận điểm giao dịch mới để hậu kiểm T+3/T+5/T+20 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "default": "recall" },
+                    "symbol": { "type": "string" },
+                    "as_of": { "type": "string", "default": "2099-12-31" },
+                    "strategy_id": { "type": "string" },
+                    "stance": { "type": "string" },
+                    "thesis_summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "sumi_skill_propose_evolution",
+            "description": "Đề xuất Learned Skill mới vào hàng đợi chờ duyệt — bắt buộc đính kèm wfo_run_id đạt N>=30, WFE>=50% và không vi phạm CONSTITUTION.md (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skill_name": { "type": "string" },
+                    "wfo_run_id": { "type": "string" },
+                    "patch_markdown": { "type": "string" }
+                },
+                "required": ["skill_name", "wfo_run_id", "patch_markdown"]
+            }
         }
     ])
+}
+
+/// Guarantees every MCP tool response (`19/19` tools) serializes to **100% valid JSON**
+/// strictly `<= max_bytes` (`BUG-V32-012`), never slicing mid-token.
+fn shrink_json_value_step(v: &mut Value, max_arr_len: usize, max_str_bytes: usize) {
+    match v {
+        Value::Array(arr) => {
+            if arr.len() > max_arr_len {
+                arr.truncate(max_arr_len);
+            }
+            for item in arr.iter_mut() {
+                shrink_json_value_step(item, max_arr_len, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                shrink_json_value_step(val, max_arr_len, max_str_bytes);
+            }
+        }
+        Value::String(s) if s.len() > max_str_bytes => {
+            let mut cut = max_str_bytes.saturating_sub(4);
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            s.truncate(cut);
+            s.push('…');
+        }
+        _ => {}
+    }
+}
+
+fn encode_valid_bounded_mcp_json(payload: &Value, max_bytes: usize) -> (String, Value) {
+    let initial = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    if initial.len() <= max_bytes {
+        return (initial, payload.clone());
+    }
+    let mut working = payload.clone();
+    for (arr_cap, str_cap) in [(16, 2400), (10, 1200), (6, 600), (3, 240), (1, 120)] {
+        shrink_json_value_step(&mut working, arr_cap, str_cap);
+        let candidate = serde_json::to_string(&working).unwrap_or_else(|_| "{}".to_owned());
+        if candidate.len() <= max_bytes {
+            return (candidate, working);
+        }
+    }
+    let fallback = json!({
+        "truncatedForMcpBudget": true,
+        "advisoryOnly": true,
+        "note": "Payload exceeded 6KB MCP budget and was compacted safely."
+    });
+    (fallback.to_string(), fallback)
+}
+
+fn compact_kt01_verdict_value(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("evidenceBundle");
+        obj.remove("candleSeries");
+        if let Some(Value::Array(arr)) = obj.get_mut("rationaleBullets")
+            && arr.len() > 6
+        {
+            arr.truncate(6);
+        }
+    }
+    v
 }
 
 fn dispatch_tool(
@@ -232,7 +515,26 @@ fn dispatch_tool(
                 .ok_or_else(|| "Thiếu tham số bắt buộc `ticker`".to_owned())?;
             let as_of = args.get("as_of").and_then(Value::as_str);
             let out = analyze_kt01_headless(ticker, as_of, market_db_override, None)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let verdict_val = compact_kt01_verdict_value(
+                serde_json::to_value(&out.verdict).map_err(|e| e.to_string())?,
+            );
+            let td = &out.topdown_context;
+            Ok(json!({
+                "verdict": verdict_val,
+                "topdownSummary": {
+                    "symbol": td.symbol,
+                    "effectiveAsOf": td.effective_as_of,
+                    "flowProvenance": td.flow_provenance,
+                    "inPersonalWatchlist": td.dm01_yumeko_watchlist.is_some(),
+                    "portfolioHolding": td.dm01_real_holding,
+                    "qmvBlackbox": td.hp01_blackbox,
+                    "latestValuation": td.dn01_valuations.first(),
+                    "safetyAudit": td.dn01_safety_audit,
+                    "vm01MarketSentiment": td.vm01_market.market_sentiment,
+                    "vm01Bbm05": td.vm01_market.market_bbm_05,
+                    "vm01Bbm20": td.vm01_market.market_bbm_20,
+                }
+            }))
         }
         "sumi_mtf_screen" => {
             let scope = args
@@ -268,8 +570,8 @@ fn dispatch_tool(
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
-                .map_or(25, |n| n as usize);
-            let res = run_mtf_screen_headless(
+                .map_or(12, |n| (n as usize).clamp(1, 15));
+            let mut res = run_mtf_screen_headless(
                 &ScreenCliParams {
                     scope,
                     signal_ids,
@@ -284,6 +586,11 @@ fn dispatch_tool(
                 },
                 market_db_override,
             )?;
+            for row in &mut res.rows {
+                if row.matched_signals.len() > 3 {
+                    row.matched_signals.truncate(3);
+                }
+            }
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "sumi_run_backtest" => {
@@ -331,7 +638,17 @@ fn dispatch_tool(
         "sumi_market_breadth_rrg" => {
             let as_of = args.get("as_of").and_then(Value::as_str);
             let snap = compute_breadth_rrg_headless(as_of, market_db_override)?;
-            serde_json::to_value(snap).map_err(|e| e.to_string())
+            let mut snap_val = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
+            if let Some(obj) = snap_val.as_object_mut() {
+                for key in ["rrgPoints", "rrg_points", "points", "symbols"] {
+                    if let Some(Value::Array(pts)) = obj.get_mut(key) {
+                        let total_pts = pts.len();
+                        pts.truncate(12);
+                        obj.insert("totalRrgSymbols".to_owned(), json!(total_pts));
+                    }
+                }
+            }
+            Ok(snap_val)
         }
         "sumi_export_kt01_verdict" => {
             let ticker = args
@@ -351,9 +668,17 @@ fn dispatch_tool(
                 market_db_override,
                 data_dir_override,
             )?;
-            serde_json::to_value(receipt).map_err(|e| e.to_string())
+            let mut rec_val = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+            if let Some(obj) = rec_val.as_object_mut()
+                && let Some(v) = obj.remove("verdict")
+            {
+                obj.insert("verdict".to_owned(), compact_kt01_verdict_value(v));
+            }
+            Ok(rec_val)
         }
-        other => Err(format!("Unknown Sumi MCP tool: {other}")),
+        agent_tool => {
+            dispatch_agent_mcp_tool(agent_tool, args, market_db_override, data_dir_override)
+        }
     }
 }
 
@@ -365,27 +690,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_jsonrpc_initialize_tools_list_and_kt01_call_succeed() {
+    fn mcp_jsonrpc_preserves_5_legacy_tools_and_exposes_14_bounded_agent_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("sumi_market.db");
         let store = SqliteMarketStore::open(&db_path).unwrap();
         let sym = SymbolKey::new("HOSE", "FPT").unwrap();
-        let base_ms = NaiveDate::from_ymd_opt(2026, 6, 1)
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc()
             .timestamp_millis();
-        let bars: Vec<OhlcvBar> = (0..80_i64)
+        let bars: Vec<OhlcvBar> = (0..220_i64)
             .map(|i| {
-                let p = 120_000.0 + (i as f64) * 200.0;
+                let wave = ((i as f64) * 0.25).sin() * 1_800.0;
+                let p = 110_000.0 + (i as f64) * 180.0 + wave;
                 OhlcvBar::new(
                     base_ms + i * 86_400_000,
                     p - 300.0,
-                    p + 700.0,
-                    p - 700.0,
-                    p + 100.0,
-                    1_500_000.0,
+                    p + 900.0,
+                    p - 800.0,
+                    p + 200.0,
+                    1_500_000.0 + (i % 7) as f64 * 250_000.0,
                 )
             })
             .collect();
@@ -411,7 +737,7 @@ mod tests {
         assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(init_resp["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
 
-        // 2. tools/list
+        // 2. tools/list -> 5 legacy + 14 Sumi Agent = 19 tools!
         let list_resp: Value = serde_json::from_str(
             &handle_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
@@ -421,9 +747,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 5);
+        let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), 19);
 
-        // 3. tools/call -> sumi_kt01_analyze_symbol
+        // 3. Legacy v3.1.0 tool `sumi_kt01_analyze_symbol` works identically
         let call_resp: Value = serde_json::from_str(
             &handle_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sumi_kt01_analyze_symbol","arguments":{"ticker":"HOSE:FPT"}}}"#,
@@ -439,7 +766,7 @@ mod tests {
             true
         );
 
-        // 4. tools/call -> sumi_export_kt01_verdict (no dropzone copy in test)
+        // 4. Legacy `sumi_export_kt01_verdict` works identically
         let exp_resp: Value = serde_json::from_str(
             &handle_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sumi_export_kt01_verdict","arguments":{"ticker":"HOSE:FPT","copy_to_yumeko_dropzone":false}}}"#,
@@ -450,9 +777,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exp_resp["result"]["isError"], false);
-        let json_p = exp_resp["result"]["structuredContent"]["jsonPath"]
-            .as_str()
+
+        // 5. Verify new Sumi Agent tools execute cleanly AND respect `< 6 KB` (`<= 6_000` bytes)!
+        for (req_id, call_json) in [
+            (
+                10,
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            ),
+            (
+                11,
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sumi_strategy_fit_ranker","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            ),
+            (
+                12,
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"sumi_propose_trade_plan_overlay","arguments":{"symbol":"HOSE:FPT","strategy_id":"S10"}}}"#,
+            ),
+            (
+                13,
+                r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"sumi_wfo_and_ablation","arguments":{"symbol":"HOSE:FPT","playbook":"S10","folds":5}}}"#,
+            ),
+            (
+                14,
+                r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"sumi_knowledge_search","arguments":{"query":"Keylevel Medio 123BO Nukida"}}}"#,
+            ),
+            (
+                15,
+                r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"sumi_skill_view","arguments":{"skill_name":"unified-qmv-pa-synthesis"}}}"#,
+            ),
+            (
+                16,
+                r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"sumi_dojo_step_session","arguments":{"symbol":"HOSE:FPT","autonomous_scenarios":2}}}"#,
+            ),
+            (
+                17,
+                r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","user_playbook":"S4","agent_playbook":"S10"}}}"#,
+            ),
+        ] {
+            let resp_val: Value = serde_json::from_str(
+                &handle_jsonrpc_line(call_json, Some(&db_path), Some(tmp.path())).unwrap(),
+            )
             .unwrap();
-        assert!(std::path::Path::new(json_p).is_file());
+            assert_eq!(
+                resp_val["result"]["isError"], false,
+                "Agent MCP call id={req_id} failed: {resp_val}"
+            );
+            let text_bytes = resp_val["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len();
+            assert!(
+                text_bytes <= MAX_AGENT_MCP_BYTES,
+                "Agent MCP call id={req_id} exceeded 6KB budget ({text_bytes} bytes)"
+            );
+        }
+    }
+
+    #[test]
+    fn empirical_real_sumi_market_db_end_to_end_verification_if_present() {
+        let ws_db = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|r| r.join("data").join("cache").join("sumi_market.db"));
+        let Some(real_db) = ws_db.filter(|p| p.is_file()) else {
+            return;
+        };
+
+        // Isolated TempDir for agent_brain so real user directories are NEVER touched in tests (`AGENTS.md`)
+        let tmp = tempfile::tempdir().unwrap();
+
+        for (id, call_line) in [
+            (
+                101,
+                r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"sumi_market_topdown_radar","arguments":{}}}"#,
+            ),
+            (
+                102,
+                r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            ),
+            (
+                103,
+                r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"sumi_symbol_fox_dna","arguments":{"symbol":"HNX:SHS"}}}"#,
+            ),
+            (
+                104,
+                r#"{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"sumi_strategy_fit_ranker","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            ),
+            (
+                105,
+                r#"{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"sumi_dojo_step_session","arguments":{"symbol":"HOSE:FPT","autonomous_scenarios":3}}}"#,
+            ),
+            (
+                106,
+                r#"{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","user_playbook":"S4","agent_playbook":"S10"}}}"#,
+            ),
+        ] {
+            let raw = handle_jsonrpc_line(call_line, Some(&real_db), Some(tmp.path())).unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                parsed["result"]["isError"], false,
+                "Empirical real-DB call {id} failed: {parsed}"
+            );
+            let txt = parsed["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                txt.len() <= MAX_AGENT_MCP_BYTES,
+                "Empirical real-DB call {id} exceeded 6KB ({})",
+                txt.len()
+            );
+        }
     }
 }

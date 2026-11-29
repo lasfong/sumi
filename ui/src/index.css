@@ -17,8 +17,11 @@
   --tv-vn-ceil-dark: #CE93D8;
   --tv-vn-floor-dark: #26C6DA;
   --tv-vn-ref-dark: #FBC02D;
+  --tv-warn-text-dark: #FBC02D;
+  --tv-amber-text-dark: #FF9800;
+  --tv-cyan-text-dark: #00BCD4;
 
-  /* Exact TradingView Supercharts Light Tokens */
+  /* Exact TradingView Supercharts Light Tokens (WCAG AA >= 4.5:1) */
   --tv-bg-chart-light: #FFFFFF;
   --tv-bg-panel-light: #F8F9FD;
   --tv-bg-elevated-light: #FFFFFF;
@@ -31,7 +34,10 @@
   --tv-text-muted-light: #9598A1;
   --tv-vn-ceil-light: #9C27B0;
   --tv-vn-floor-light: #0097A7;
-  --tv-vn-ref-light: #D98A00;
+  --tv-vn-ref-light: #92400E;
+  --tv-warn-text-light: #92400E;
+  --tv-amber-text-light: #B45309;
+  --tv-cyan-text-light: #0E7490;
 
   /* Brand & Semantic Market Colors */
   --tv-accent: #2962FF;
@@ -56,6 +62,9 @@
   --tv-vn-ceil: var(--tv-vn-ceil-dark);
   --tv-vn-floor: var(--tv-vn-floor-dark);
   --tv-vn-ref: var(--tv-vn-ref-dark);
+  --tv-warn-text: var(--tv-warn-text-dark);
+  --tv-amber-text: var(--tv-amber-text-dark);
+  --tv-cyan-text: var(--tv-cyan-text-dark);
 
   --tv-scrollbar-track: transparent;
   --tv-scrollbar-thumb: #363A45;
@@ -79,6 +88,9 @@
   --tv-vn-ceil: var(--tv-vn-ceil-dark);
   --tv-vn-floor: var(--tv-vn-floor-dark);
   --tv-vn-ref: var(--tv-vn-ref-dark);
+  --tv-warn-text: var(--tv-warn-text-dark);
+  --tv-amber-text: var(--tv-amber-text-dark);
+  --tv-cyan-text: var(--tv-cyan-text-dark);
   --tv-scrollbar-thumb: #363A45;
 }
 
@@ -98,6 +110,9 @@
   --tv-vn-ceil: var(--tv-vn-ceil-light);
   --tv-vn-floor: var(--tv-vn-floor-light);
   --tv-vn-ref: var(--tv-vn-ref-light);
+  --tv-warn-text: var(--tv-warn-text-light);
+  --tv-amber-text: var(--tv-amber-text-light);
+  --tv-cyan-text: var(--tv-cyan-text-light);
   --tv-scrollbar-thumb: #B2B5BE;
 }
 
@@ -116,6 +131,9 @@
     --tv-vn-ceil: light-dark(var(--tv-vn-ceil-light), var(--tv-vn-ceil-dark));
     --tv-vn-floor: light-dark(var(--tv-vn-floor-light), var(--tv-vn-floor-dark));
     --tv-vn-ref: light-dark(var(--tv-vn-ref-light), var(--tv-vn-ref-dark));
+    --tv-warn-text: light-dark(var(--tv-warn-text-light), var(--tv-warn-text-dark));
+    --tv-amber-text: light-dark(var(--tv-amber-text-light), var(--tv-amber-text-dark));
+    --tv-cyan-text: light-dark(var(--tv-cyan-text-light), var(--tv-cyan-text-dark));
     --tv-scrollbar-thumb: light-dark(#B2B5BE, #363A45);
   }
 }
@@ -225,37 +243,105 @@ dialog.tv-dialog::backdrop {
   overscroll-behavior: contain;
 }
 
-/* Accessible Tabs with forced-colors-safe border underline */
-.tv-tab {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 100%;
-  padding: 0 12px;
-  border: none;
-  background: transparent;
-  color: var(--tv-text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  flex: none;
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
-.tv-tab:hover {
-  color: var(--tv-text-primary);
-}
+@layer components {
+  /* Accessible Tabs with forced-colors-safe border underline */
+  .tv-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 100%;
+    padding: 0 12px;
+    border: none;
+    background: transparent;
+    color: var(--tv-text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: none;
+  }
 
-.tv-tab[aria-selected="true"] {
-  color: var(--tv-text-primary);
-}
+  .tv-tab:hover {
+    color: var(--tv-text-primary);
+  }
 
-.tv-tab[aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  border-block-end: 2px solid var(--tv-accent);
+  .tv-tab[aria-selected="true"] {
+    color: var(--tv-text-primary);
+  }
+
+  .tv-tab[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--tv-accent);
+  }
+
+  /* Interactive Toolbar Buttons */
+  .tv-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--tv-text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .tv-btn:hover {
+    background-color: var(--tv-hover);
+  }
+
+  .tv-btn[data-active="true"] {
+    color: var(--tv-accent);
+    background-color: var(--tv-accent-soft);
+  }
+
+  .tv-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--tv-text-secondary);
+    cursor: pointer;
+  }
+
+  .tv-icon-btn:hover {
+    background-color: var(--tv-hover);
+    color: var(--tv-text-primary);
+  }
+
+  .tv-icon-btn[data-active="true"] {
+    color: var(--tv-accent);
+    background-color: var(--tv-accent-soft);
+  }
+
+  .tv-divider-v {
+    width: 1px;
+    height: 20px;
+    background-color: var(--tv-border);
+    margin: 0 4px;
+    flex: none;
+  }
 }
 
 .tv-tab:focus-visible,
@@ -386,62 +472,4 @@ table.tv-table tbody tr:hover {
 .split-handle-h:hover,
 .split-handle-h[data-dragging="true"] {
   background: var(--tv-accent);
-}
-
-/* Interactive Toolbar Buttons */
-.tv-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--tv-text-primary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.tv-btn:hover {
-  background-color: var(--tv-hover);
-}
-
-.tv-btn[data-active="true"] {
-  color: var(--tv-accent);
-  background-color: var(--tv-accent-soft);
-}
-
-.tv-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--tv-text-secondary);
-  cursor: pointer;
-}
-
-.tv-icon-btn:hover {
-  background-color: var(--tv-hover);
-  color: var(--tv-text-primary);
-}
-
-.tv-icon-btn[data-active="true"] {
-  color: var(--tv-accent);
-  background-color: var(--tv-accent-soft);
-}
-
-.tv-divider-v {
-  width: 1px;
-  height: 20px;
-  background-color: var(--tv-border);
-  margin: 0 4px;
-  flex: none;
 }

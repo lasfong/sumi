@@ -24,16 +24,17 @@ class DrawingSyncBus {
     }
   }
 
-  emit(ev: DrawingSyncEvent, broadcastCrossWindow = true): void {
-    if (!useWorkspaceStore.getState().sync.drawings) return
+  emit(ev: DrawingSyncEvent, broadcastCrossWindow = true, forceBroadcast = false): void {
+    const isAgentSource = ev.sourceSlotId === '__sumi_agent__'
+    if (!isAgentSource && !forceBroadcast && !useWorkspaceStore.getState().sync.drawings) return
     for (const [slotId, fn] of this.listeners.entries()) {
-      if (slotId === ev.sourceSlotId) continue
+      if (!isAgentSource && slotId === ev.sourceSlotId) continue
       fn(ev)
     }
     if (broadcastCrossWindow) {
       void api.broadcastSyncEvent('sumi:sync_drawing', {
         ...ev,
-        sourceSlotId: '__remote_window__',
+        sourceSlotId: isAgentSource ? '__sumi_agent__' : '__remote_window__',
       })
     }
   }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DataError, Result};
 use crate::types::{
-    BarQueryMode, OhlcvBar, ResolvedSymbol, SeriesKey, SymbolKey, SymbolSearchResult,
+    Adjustment, BarQueryMode, OhlcvBar, ResolvedSymbol, SeriesKey, SymbolKey, SymbolSearchResult,
     normalize_exchange_alias,
 };
 
@@ -177,6 +177,103 @@ impl SqliteMarketStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Counts distinct cached series matching `adjustment` (e.g. verifying `Adjustment::Unadjusted`
+    /// `CafeF Raw` face-value coverage alongside `Adjustment::Splits`).
+    pub fn count_series_by_adjustment(&self, adjustment: Adjustment) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM series_meta WHERE adjustment = ?1",
+            params![adjustment.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Loads the latest Point-in-Time (`timestamp_ms <= as_of_cutoff_ms`) daily (`1D`) close price
+    /// in raw VND for every Vietnamese equity (`HOSE`, `HNX`, `UPCOM`), strictly preferring
+    /// `Adjustment::Unadjusted` (`CafeF Raw`) over `Adjustment::Splits` so historical `Trà đá (< 10,000 VND)`
+    /// face-value classification is never distorted by retroactive split multipliers.
+    pub fn load_vn_unadjusted_close_map(
+        &self,
+        as_of_cutoff_ms: Option<i64>,
+    ) -> Result<std::collections::HashMap<String, f64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let cutoff = as_of_cutoff_ms.unwrap_or(i64::MAX);
+        let mut map = std::collections::HashMap::new();
+
+        // Pass 1: Authoritative `unadjusted` (`CafeF Raw`) latest close <= cutoff
+        {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT b.symbol, b.close
+                FROM bars b
+                JOIN (
+                    SELECT exchange, symbol, MAX(timestamp_ms) AS max_ts
+                    FROM bars
+                    WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                      AND interval = '1D'
+                      AND adjustment = 'unadjusted'
+                      AND timestamp_ms <= ?1
+                    GROUP BY exchange, symbol
+                ) latest
+                  ON b.exchange = latest.exchange
+                 AND b.symbol = latest.symbol
+                 AND b.timestamp_ms = latest.max_ts
+                WHERE b.interval = '1D' AND b.adjustment = 'unadjusted'
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })?;
+            for item in rows {
+                let (sym, close) = item?;
+                if close.is_finite() && close > 0.0 {
+                    map.insert(sym.to_ascii_uppercase(), close);
+                }
+            }
+        }
+
+        // Pass 2: Fallback to `splits` only for symbols missing an `unadjusted` series
+        {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT b.symbol, b.close
+                FROM bars b
+                JOIN (
+                    SELECT exchange, symbol, MAX(timestamp_ms) AS max_ts
+                    FROM bars
+                    WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                      AND interval = '1D'
+                      AND adjustment = 'splits'
+                      AND timestamp_ms <= ?1
+                    GROUP BY exchange, symbol
+                ) latest
+                  ON b.exchange = latest.exchange
+                 AND b.symbol = latest.symbol
+                 AND b.timestamp_ms = latest.max_ts
+                WHERE b.interval = '1D' AND b.adjustment = 'splits'
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })?;
+            for item in rows {
+                let (sym, close) = item?;
+                if close.is_finite() && close > 0.0 {
+                    map.entry(sym.to_ascii_uppercase()).or_insert(close);
+                }
+            }
+        }
+
+        Ok(map)
     }
 
     fn configure_and_migrate(conn: &Connection, in_memory: bool) -> Result<()> {
@@ -2267,5 +2364,24 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, "D");
         assert_eq!(events[1].kind, "S");
+
+        // Verify `count_series_by_adjustment` & `load_vn_unadjusted_close_map` prefer Raw face value
+        assert_eq!(
+            store
+                .count_series_by_adjustment(Adjustment::Unadjusted)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_series_by_adjustment(Adjustment::Splits)
+                .unwrap(),
+            1
+        );
+        let raw_at_t0 = store.load_vn_unadjusted_close_map(Some(t0)).unwrap();
+        assert!(
+            (raw_at_t0["FPT"] - 100_000.0).abs() < 1e-6,
+            "Must return Unadjusted 100,000 VND rather than Splits 80,000 VND"
+        );
     }
 }

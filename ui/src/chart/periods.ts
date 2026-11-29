@@ -13,7 +13,7 @@ export const ALL_INTERVALS: Array<{ key: IntervalKey; label: string; group: 'PhÃ
   { key: '1M', label: '1M', group: 'NgÃ y' },
 ]
 
-export const QUICK_INTERVALS: IntervalKey[] = ['1m', '5m', '15m', '1h', '4h', '1D', '1W']
+export const QUICK_INTERVALS: IntervalKey[] = ['15m', '1h', '1D', '1W']
 
 export function intervalToKLinePeriod(interval: IntervalKey): Period {
   switch (interval) {

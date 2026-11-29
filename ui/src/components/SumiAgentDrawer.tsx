@@ -1,0 +1,1252 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  BookOpen,
+  Bot,
+  Brain,
+  CheckCircle2,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Swords,
+  X,
+  XCircle,
+} from 'lucide-react'
+import * as api from '../api/tauri'
+import { drawingSyncBus } from '../chart/drawingSyncBus'
+import { useWorkspaceStore } from '../store/workspaceStore'
+import type {
+  AgentActionChipDto,
+  AgentChatTurnResponseDto,
+  AgentSkillLabSnapshotDto,
+  AutonomousDojoSparringReportDto,
+  HumanVsAgentArenaReportDto,
+  SkillViewDto,
+  StrategyPresetSlug,
+  SumiAgentStatusDto,
+} from '../types/market'
+
+type AgentTabKey = 'copilot' | 'dojo' | 'arena' | 'skills'
+
+interface ChatMessageItem {
+  id: string
+  role: 'user' | 'agent'
+  text: string
+  meta?: {
+    runtimeMode: string
+    modelUsed: string
+    steeringFiles: string[]
+    actionChips: AgentActionChipDto[]
+    acpErrorNote?: string | null
+  }
+}
+
+/** XSS-safe, dependency-free Markdown renderer for Sumi Agent replies & SKILL.md previews (`BUG-V32-022`). */
+function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = []
+  const tokenRe = /(\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  let idx = 0
+  while ((match = tokenRe.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(line.slice(lastIndex, match.index))
+    }
+    if (match[2] !== undefined) {
+      const bIdx = idx++
+      nodes.push(
+        <strong key={`${keyPrefix}_b_${bIdx}`} className="font-bold" style={{ color: 'var(--tv-text-primary)' }}>
+          {renderInlineMarkdown(match[2], `${keyPrefix}_bn_${bIdx}`)}
+        </strong>,
+      )
+    } else if (match[3] !== undefined) {
+      nodes.push(
+        <code
+          key={`${keyPrefix}_c_${idx++}`}
+          className="px-1 py-0.2 rounded text-[10.5px] font-mono"
+          style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-cyan-text)' }}
+        >
+          {match[3]}
+        </code>,
+      )
+    } else if (match[4] !== undefined) {
+      const iIdx = idx++
+      nodes.push(
+        <em key={`${keyPrefix}_i_${iIdx}`} className="italic opacity-90">
+          {renderInlineMarkdown(match[4], `${keyPrefix}_in_${iIdx}`)}
+        </em>,
+      )
+    }
+    lastIndex = tokenRe.lastIndex
+  }
+  if (lastIndex < line.length) {
+    nodes.push(line.slice(lastIndex))
+  }
+  return nodes
+}
+
+export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => {
+  const lines = text.split(/\r?\n/)
+  const elements: React.ReactNode[] = []
+  let bulletBuffer: string[] = []
+
+  const flushBullets = (idx: number) => {
+    if (bulletBuffer.length === 0) return
+    elements.push(
+      <ul key={`ul_${idx}`} className="list-disc pl-4 my-1 space-y-0.5">
+        {bulletBuffer.map((b, bi) => (
+          <li key={`li_${idx}_${bi}`} className="leading-snug">
+            {renderInlineMarkdown(b, `li_${idx}_${bi}`)}
+          </li>
+        ))}
+      </ul>,
+    )
+    bulletBuffer = []
+  }
+
+  lines.forEach((rawLine, i) => {
+    const trimmed = rawLine.trim()
+    if (!trimmed) {
+      flushBullets(i)
+      return
+    }
+    if (trimmed === '---') {
+      flushBullets(i)
+      elements.push(<hr key={`hr_${i}`} className="my-1.5 border-0 border-t" style={{ borderColor: 'var(--tv-border)' }} />)
+      return
+    }
+    if (trimmed.startsWith('#### ')) {
+      flushBullets(i)
+      elements.push(
+        <h5 key={`h4_${i}`} className="font-bold text-[11px] mt-1.5 mb-0.5" style={{ color: 'var(--tv-cyan-text)' }}>
+          {renderInlineMarkdown(trimmed.slice(5), `h4_${i}`)}
+        </h5>,
+      )
+      return
+    }
+    if (trimmed.startsWith('### ')) {
+      flushBullets(i)
+      elements.push(
+        <h4 key={`h3_${i}`} className="font-extrabold text-[11.5px] mt-1 mb-0.5">
+          {renderInlineMarkdown(trimmed.slice(4), `h3_${i}`)}
+        </h4>,
+      )
+      return
+    }
+    if (trimmed.startsWith('## ') || trimmed.startsWith('# ')) {
+      flushBullets(i)
+      const content = trimmed.replace(/^#{1,2}\s+/, '')
+      elements.push(
+        <h3 key={`h2_${i}`} className="font-extrabold text-[12px] mt-1 mb-0.5">
+          {renderInlineMarkdown(content, `h2_${i}`)}
+        </h3>,
+      )
+      return
+    }
+    if (trimmed.startsWith('> ')) {
+      flushBullets(i)
+      elements.push(
+        <blockquote
+          key={`bq_${i}`}
+          className="pl-2.5 py-1 my-1 rounded-r text-[10.5px] leading-snug"
+          style={{
+            borderLeft: '2.5px solid var(--tv-warn-text)',
+            backgroundColor: 'rgba(251, 192, 45, 0.08)',
+          }}
+        >
+          {renderInlineMarkdown(trimmed.slice(2), `bq_${i}`)}
+        </blockquote>,
+      )
+      return
+    }
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+      bulletBuffer.push(trimmed.slice(2))
+      return
+    }
+    flushBullets(i)
+    elements.push(
+      <p key={`p_${i}`} className="m-0 leading-snug">
+        {renderInlineMarkdown(trimmed, `p_${i}`)}
+      </p>,
+    )
+  })
+  flushBullets(lines.length)
+
+  return <div className="space-y-1 text-[11px] leading-relaxed">{elements}</div>
+}
+
+export const SumiAgentDrawer: React.FC = () => {
+  const open = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const width = useWorkspaceStore((s) => s.sumiAgentWidth)
+  const panes = useWorkspaceStore((s) => s.panes)
+  const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replay = useWorkspaceStore((s) => s.replay)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const dataStatus = useWorkspaceStore((s) => s.dataStatus)
+
+  const setSumiAgentOpen = useWorkspaceStore((s) => s.setSumiAgentOpen)
+  const bumpDrawingsVersion = useWorkspaceStore((s) => s.bumpDrawingsVersion)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const setBacktestOverlay = useWorkspaceStore((s) => s.setBacktestOverlay)
+  const setAgentBacktestSync = useWorkspaceStore((s) => s.setAgentBacktestSync)
+  const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
+  const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
+  const pushToast = useWorkspaceStore((s) => s.pushToast)
+
+  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const isBlindMasked = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
+  const displayTicker = isBlindMasked
+    ? (replay?.blindDrill?.aliasCode ?? 'MÃ ẨN')
+    : activePane.ticker
+
+  const [tab, setTab] = useState<AgentTabKey>('copilot')
+  const [status, setStatus] = useState<SumiAgentStatusDto | null>(null)
+  const [selectedModel, setSelectedModel] = useState<string>('gemini-4-neon')
+  const [thoughtLevel, setThoughtLevel] = useState<string>('high')
+  const [preferLiveAcp, setPreferLiveAcp] = useState<boolean>(true)
+  const userToggledAcpRef = useRef<boolean>(false)
+
+  const [promptInput, setPromptInput] = useState<string>('')
+  const [chatBusy, setChatBusy] = useState<boolean>(false)
+  const [messages, setMessages] = useState<ChatMessageItem[]>([])
+  const messagesEndRef = useRef<HTMLDivElement | null>(null)
+
+  // Dojo Sparring state (M7)
+  const [dojoTheme, setDojoTheme] = useState<string>('unified_tam_hop_123bo')
+  const [dojoCount, setDojoCount] = useState<number>(5)
+  const [dojoBusy, setDojoBusy] = useState<boolean>(false)
+  const [dojoReport, setDojoReport] = useState<AutonomousDojoSparringReportDto | null>(null)
+
+  // Arena Duel state (M7)
+  const [arenaUseJournal, setArenaUseJournal] = useState<boolean>(false)
+  const [userPlaybook, setUserPlaybook] = useState<string>('S4')
+  const [agentPlaybook, setAgentPlaybook] = useState<string>('S10')
+  const [arenaBusy, setArenaBusy] = useState<boolean>(false)
+  const [arenaReport, setArenaReport] = useState<HumanVsAgentArenaReportDto | null>(null)
+
+  // WFO Skill Lab state (M6 & M7)
+  const [skillSnap, setSkillSnap] = useState<AgentSkillLabSnapshotDto | null>(null)
+  const [viewingSkill, setViewingSkill] = useState<SkillViewDto | null>(null)
+  const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-s10-tight-filter')
+  const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('S10')
+  const [newSkillMd, setNewSkillMd] = useState<string>(
+    '---\ndescription: Tinh chỉnh lọc Room-to-Left >= 2.2R cho S10\n---\n# Quy tắc Thực nghiệm S10\nƯu tiên vào Lô 1 khi Room-to-Left >= 2.2R và đặt Stop-Loss cứng dưới Điểm 3.',
+  )
+  const [skillBusy, setSkillBusy] = useState<boolean>(false)
+
+  const isOfflineNow = Boolean(dataStatus?.offlineMode ?? status?.offlineMode)
+
+  useEffect(() => {
+    if (!open) return
+    void api
+      .agentGetStatus()
+      .then((st) => {
+        setStatus(st)
+        if (st.catalog.currentModel) setSelectedModel(st.catalog.currentModel)
+        if (st.catalog.currentThoughtLevel) setThoughtLevel(st.catalog.currentThoughtLevel)
+        if (!userToggledAcpRef.current) {
+          setPreferLiveAcp(st.agyProbe.status === 'available' && !st.offlineMode && !dataStatus?.offlineMode)
+        }
+      })
+      .catch(() => {})
+  }, [open, isBlindMasked, dataStatus?.offlineMode])
+
+  useEffect(() => {
+    if (!open || messages.length === 0) return
+    window.requestAnimationFrame(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    })
+  }, [open, messages.length])
+
+  useEffect(() => {
+    if (!open || tab !== 'skills') return
+    void api
+      .agentListSkillsAndProposals()
+      .then(setSkillSnap)
+      .catch(() => {})
+  }, [open, tab])
+
+  if (!open) return null
+
+  const sendPrompt = async (customText?: string) => {
+    const q = (customText ?? promptInput).trim()
+    if (!q || chatBusy) return
+    if (!customText) setPromptInput('')
+
+    const userMsg: ChatMessageItem = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      text: q,
+    }
+    setMessages((prev) => [...prev, userMsg])
+    setChatBusy(true)
+
+    try {
+      const res: AgentChatTurnResponseDto = await api.agentChatTurn({
+        prompt: q,
+        ticker: activePane.ticker,
+        interval: activePane.interval,
+        asOfDate: isBlindMasked ? null : yumekoAsOf,
+        model: selectedModel,
+        thoughtLevel,
+        preferLiveAcp,
+      })
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a_${Date.now()}`,
+          role: 'agent',
+          text: res.replyMarkdown,
+          meta: {
+            runtimeMode: res.runtimeMode,
+            modelUsed: res.modelUsed,
+            steeringFiles: res.steeringFiles,
+            actionChips: res.actionChips,
+            acpErrorNote: res.acpErrorNote,
+          },
+        },
+      ])
+    } catch (err) {
+      pushToast('error', `Lỗi Sumi Agent: ${String(err)}`)
+    } finally {
+      setChatBusy(false)
+    }
+  }
+
+  const handleActionChip = async (chip: AgentActionChipDto) => {
+    const targetTicker = activePane.ticker
+    const nowTs = replay?.cutoffBar?.timestamp ?? Date.now()
+
+    if (chip.kind === 'draw_setup_on_chart') {
+      try {
+        const isDefensiveVeto = chip.side === 'STAND_ASIDE' || chip.playbookId === 'DEFENSE_S8'
+        if (chip.medioKeylevel != null) {
+          const recKl = {
+            id: `agent_kl_${Date.now()}`,
+            ticker: targetTicker,
+            name: 'horizontalRayLine',
+            paneId: 'candle_pane',
+            groupId: 'sumi_agent_setup',
+            points: [{ timestamp: nowTs - 86_400_000 * 15, value: chip.medioKeylevel }],
+            styles: { line: { color: '#FBC02D', size: 2, style: 'dashed' } },
+            extendData: `Medio Keylevel (${chip.playbookId})`,
+            lock: false,
+            visible: true,
+            mode: 'normal',
+            updatedAtMs: Date.now(),
+          }
+          await api.upsertDrawing(recKl)
+          drawingSyncBus.emit(
+            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recKl },
+            true,
+            true,
+          )
+        }
+
+        if (chip.nukidaTouchLine != null) {
+          const recTouch = {
+            id: `agent_123bo_${Date.now() + 1}`,
+            ticker: targetTicker,
+            name: 'segment',
+            paneId: 'candle_pane',
+            groupId: 'sumi_agent_setup',
+            points: [
+              { timestamp: nowTs - 86_400_000 * 8, value: chip.nukidaTouchLine },
+              { timestamp: nowTs + 86_400_000 * 5, value: chip.nukidaTouchLine },
+            ],
+            styles: { line: { color: '#2962FF', size: 2 } },
+            extendData: 'Đường chạm 123BO Nukida',
+            lock: false,
+            visible: true,
+            mode: 'normal',
+            updatedAtMs: Date.now(),
+          }
+          await api.upsertDrawing(recTouch)
+          drawingSyncBus.emit(
+            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recTouch },
+            true,
+            true,
+          )
+        }
+
+        if (isDefensiveVeto) {
+          const recDefStop = {
+            id: `agent_def_sl_${Date.now() + 2}`,
+            ticker: targetTicker,
+            name: 'horizontalRayLine',
+            paneId: 'candle_pane',
+            groupId: 'sumi_agent_setup',
+            points: [{ timestamp: nowTs - 86_400_000 * 15, value: chip.stopLoss }],
+            styles: { line: { color: '#F23645', size: 2, style: 'dashed' } },
+            extendData: 'Đáy Hỗ Trợ Phòng Thủ (Cắt dứt khoát nếu thủng)',
+            lock: false,
+            visible: true,
+            mode: 'normal',
+            updatedAtMs: Date.now(),
+          }
+          await api.upsertDrawing(recDefStop)
+          drawingSyncBus.emit(
+            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recDefStop },
+            true,
+            true,
+          )
+          bumpDrawingsVersion()
+          pushToast('success', 'Đã vẽ Mốc Phòng Thủ Keylevel & Đáy Hỗ Trợ Cắt Lỗ lên biểu đồ!')
+        } else {
+          const rrOverlayName = chip.side === 'SHORT' ? 'shortPosition' : 'longPosition'
+          const recRr = {
+            id: `agent_rr_${Date.now() + 2}`,
+            ticker: targetTicker,
+            name: rrOverlayName,
+            paneId: 'candle_pane',
+            groupId: 'sumi_agent_setup',
+            points: [
+              { timestamp: nowTs, value: chip.entryPrice },
+              { timestamp: nowTs + 86_400_000 * 8, value: chip.stopLoss },
+              { timestamp: nowTs + 86_400_000 * 12, value: chip.targetTp1 },
+            ],
+            styles: null,
+            extendData: `Sumi Agent ${chip.playbookId}`,
+            lock: false,
+            visible: true,
+            mode: 'normal',
+            updatedAtMs: Date.now(),
+          }
+          await api.upsertDrawing(recRr)
+          drawingSyncBus.emit(
+            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recRr },
+            true,
+            true,
+          )
+          bumpDrawingsVersion()
+          pushToast('success', 'Đã vẽ Keylevel Medio + Đường chạm 123BO + Khung R:R lên biểu đồ!')
+        }
+      } catch (err) {
+        pushToast('error', `Không thể vẽ lên biểu đồ: ${String(err)}`)
+      }
+      return
+    }
+
+    if (chip.kind === 'open_trade_planner') {
+      if (chip.side === 'STAND_ASIDE') {
+        pushToast('warning', '⛔ Mã đang bị Cổng Chặn Cứng (Hard Veto) — Cấm mở vị thế Mua mới!')
+        return
+      }
+      openTradePlanner({
+        ticker: targetTicker,
+        side: chip.side === 'SHORT' ? 'SHORT' : 'LONG',
+        entryPrice: chip.entryPrice,
+        stopLoss: chip.stopLoss,
+        targetPrice: chip.targetTp1,
+      })
+      return
+    }
+
+    if (chip.kind === 'run_playbook_backtest') {
+      try {
+        const presetMap: Record<string, StrategyPresetSlug> = {
+          S1: 'qmv_s1',
+          S2: 'qmv_s2',
+          S3: 'qmv_s3',
+          S4: 'qmv_s4',
+          S5: 'qmv_s5',
+          S6: 'qmv_s6',
+          S7: 'qmv_s7',
+          S8: 'qmv_s8',
+          DEFENSE_S8: 'qmv_s8',
+          S9: 'pa_s9_medio',
+          S10: 'pa_s10_tam_hop',
+          S11: 'pa_s11_two_way',
+        }
+        const preset: StrategyPresetSlug = presetMap[chip.playbookId] ?? 'pa_s10_tam_hop'
+        const bt = await api.runStrategyBacktest({
+          ticker: targetTicker,
+          interval: activePane.interval,
+          preset,
+          direction: chip.side === 'SHORT' ? 'both' : 'long',
+          initialCash: 500_000_000,
+          commissionBps: 15,
+          taxSellBps: 10,
+          slippageBps: 3,
+          lotStep: 100,
+          positionSizePct: 25,
+        })
+        setBacktestOverlay({
+          visible: true,
+          ticker: bt.ticker,
+          interval: activePane.interval,
+          presetLabel: bt.presetLabel,
+          trades: bt.trades,
+        })
+        setAgentBacktestSync(preset, bt)
+        setBottomDockOpen(true)
+        setBottomDockTab('strategy')
+        pushToast(
+          'success',
+          `Backtest ${chip.playbookId}: Lãi ${bt.tearsheet.total_return_pct.toFixed(1)}% · Win ${bt.tearsheet.win_rate_pct.toFixed(1)}%`,
+        )
+      } catch (err) {
+        pushToast('error', `Lỗi chạy Backtest: ${String(err)}`)
+      }
+    }
+  }
+
+  const runDojoSparring = async () => {
+    setDojoBusy(true)
+    try {
+      const rep = await api.agentRunDojoSparring({
+        ticker: isBlindMasked ? null : activePane.ticker,
+        theme: dojoTheme,
+        scenarios: dojoCount,
+      })
+      setDojoReport(rep)
+      pushToast(
+        'success',
+        `Sumi Agent hoàn tất ${rep.scenariosCompleted} ván Dojo · Kỷ luật TB ${rep.avgDisciplineScore.toFixed(0)}/100`,
+      )
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setDojoBusy(false)
+    }
+  }
+
+  const runArena = async () => {
+    setArenaBusy(true)
+    try {
+      const rep = await api.agentRunArenaDuel({
+        ticker: activePane.ticker,
+        interval: activePane.interval,
+        useJournalTrades: arenaUseJournal,
+        userPlaybook,
+        agentPlaybook,
+        asOfDate: isBlindMasked ? null : yumekoAsOf,
+      })
+      setArenaReport(rep)
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setArenaBusy(false)
+    }
+  }
+
+  const overlayArenaMarkers = async () => {
+    if (!arenaReport) return
+    const all = [...arenaReport.humanMarkers.slice(0, 5), ...arenaReport.agentMarkers.slice(0, 5)]
+    for (let i = 0; i < all.length; i++) {
+      const m = all[i]
+      const rec = {
+        id: `arena_${m.actor}_${i}_${Date.now()}`,
+        ticker: activePane.ticker,
+        name: 'segment',
+        paneId: 'candle_pane',
+        groupId: 'sumi_arena_duel',
+        points: [
+          { timestamp: m.entryTimestamp * 1000, value: m.entryPrice },
+          { timestamp: m.exitTimestamp * 1000, value: m.exitPrice },
+        ],
+        styles: {
+          line: {
+            color: m.actor === 'sumi_agent' ? '#2962FF' : m.quarantined ? '#F23645' : '#089981',
+            size: 2,
+          },
+        },
+        extendData: m.actor === 'sumi_agent' ? '🤖 Agent' : '🧑 Bạn',
+        lock: false,
+        visible: true,
+        mode: 'normal',
+        updatedAtMs: Date.now(),
+      }
+      await api.upsertDrawing(rec)
+      drawingSyncBus.emit(
+        { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: activePane.ticker, record: rec },
+        true,
+        true,
+      )
+    }
+    bumpDrawingsVersion()
+    pushToast('success', 'Đã vẽ đè các lệnh của Bạn (Xanh) và Sumi Agent (Lam) lên biểu đồ!')
+  }
+
+  const refreshSkillLab = async () => {
+    const snap = await api.agentListSkillsAndProposals()
+    setSkillSnap(snap)
+    const st = await api.agentGetStatus()
+    setStatus(st)
+  }
+
+  return (
+    <aside
+      aria-label="Ngăn kéo Cộng sự AI Sumi Agent"
+      className="flex flex-col h-full shrink-0 overflow-hidden select-text"
+      style={{
+        width: `${width}px`,
+        backgroundColor: 'var(--tv-bg-panel)',
+        borderLeft: '1px solid var(--tv-border)',
+      }}
+    >
+      {/* Top Bar */}
+      <div
+        className="flex items-center justify-between px-3 py-2 shrink-0"
+        style={{ borderBottom: '1px solid var(--tv-border)' }}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
+          <span className="text-[12px] font-bold truncate">Sumi Agent v3.2</span>
+          <span
+            className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold truncate"
+            style={{
+              backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
+              color: isBlindMasked ? 'var(--tv-warn-text)' : '#2962FF',
+            }}
+          >
+            {isBlindMasked ? `🔒 ${displayTicker} · Blind` : `@${displayTicker} · ${activePane.interval}`}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSumiAgentOpen(false)}
+          className="tv-icon-btn"
+          title="Đóng Sumi Agent (⌘J)"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* 4 Mode Tabs */}
+      <div
+        className="grid grid-cols-4 gap-0.5 px-2 py-1.5 text-[10.5px] font-semibold shrink-0"
+        style={{ borderBottom: '1px solid var(--tv-border)' }}
+      >
+        {(
+          [
+            { key: 'copilot', label: 'Co-Pilot', icon: Sparkles },
+            { key: 'dojo', label: 'Tự Dojo', icon: Brain },
+            { key: 'arena', label: 'So Găng', icon: Swords },
+            { key: 'skills', label: 'Skills WFO', icon: BookOpen },
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon
+          const active = tab === item.key
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setTab(item.key)}
+              className="flex items-center justify-center gap-1 py-1 rounded border-0 cursor-pointer"
+              style={{
+                backgroundColor: active ? '#2962FF' : 'transparent',
+                color: active ? '#FFFFFF' : 'var(--tv-text-secondary)',
+              }}
+            >
+              <Icon className="w-3 h-3" />
+              <span>{item.label}</span>
+            </button>
+          )
+        })}
+      </div>
+
+      {/* TAB 1: CO-PILOT PTKT */}
+      {tab === 'copilot' && (
+        <div className="flex flex-col flex-1 min-h-0">
+          {/* Model & ACP Runtime Bar */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 text-[10px]"
+            style={{ borderBottom: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center gap-1">
+              <select
+                aria-label="Chọn mô hình AI"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                className="px-1.5 py-0.5 rounded text-[10px] outline-none"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                {(status?.catalog.models ?? [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]).map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Mức suy nghĩ"
+                value={thoughtLevel}
+                onChange={(e) => setThoughtLevel(e.target.value)}
+                className="px-1 py-0.5 rounded text-[10px] outline-none"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                {(status?.catalog.thoughtLevels ?? [{ value: 'high', name: 'High' }]).map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span
+                className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                style={{
+                  backgroundColor:
+                    preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
+                      ? 'rgba(8, 153, 129, 0.16)'
+                      : 'rgba(251, 192, 45, 0.16)',
+                  color:
+                    preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
+                      ? '#089981'
+                      : 'var(--tv-warn-text)',
+                }}
+              >
+                {preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
+                  ? isBlindMasked
+                    ? '🟢 Blind Antigravity ACP (0% lộ mã)'
+                    : '🟢 Live Antigravity ACP'
+                  : '🟡 Offline Rust Engine'}
+              </span>
+              <label className="flex items-center gap-1 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow}
+                  disabled={status?.agyProbe.status !== 'available' || isOfflineNow}
+                  onChange={(e) => {
+                    userToggledAcpRef.current = true
+                    setPreferLiveAcp(e.target.checked)
+                  }}
+                />
+                <span>agy ACP</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Quick Prompt Pills */}
+          <div className="flex flex-wrap gap-1 px-2.5 py-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+            {[
+              'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
+              'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
+              'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
+            ].map((q) => (
+              <button
+                key={q}
+                type="button"
+                disabled={chatBusy}
+                onClick={() => void sendPrompt(q)}
+                className="px-2 py-0.5 rounded text-[10px] border cursor-pointer bg-transparent hover:opacity-90"
+                style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+
+          {/* Message Stream */}
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 text-[11.5px]">
+            {messages.length === 0 ? (
+              <div
+                className="p-3 rounded text-[11px] leading-relaxed"
+                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+              >
+                <div className="font-semibold mb-1 text-[#2962FF]">
+                  Sẵn sàng phân tích hợp nhất QMV × Medio × Nukida ({status?.canonicalSkillCount ?? 12} Canonical Skills)
+                </div>
+                <p style={{ color: 'var(--tv-text-secondary)' }}>
+                  Bấm một câu hỏi nhanh phía trên hoặc nhập yêu cầu để Sumi Agent đo đạc định lượng trực tiếp từ{' '}
+                  <code>sumi-core</code> và tạo thẻ vẽ thẳng lên biểu đồ!
+                </p>
+              </div>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={m.id}
+                  className="p-2.5 rounded space-y-2"
+                  style={{
+                    backgroundColor: m.role === 'user' ? 'rgba(41, 98, 255, 0.12)' : 'var(--tv-bg-chart)',
+                    border: '1px solid var(--tv-border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between text-[10px] opacity-85">
+                    <span className="font-semibold">{m.role === 'user' ? '🧑 Chủ nhân' : '🤖 Sumi Agent'}</span>
+                    {m.meta && (
+                      <span
+                        className="px-1.5 py-0.5 rounded font-semibold"
+                        style={{
+                          backgroundColor:
+                            m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
+                              ? 'rgba(8, 153, 129, 0.16)'
+                              : 'rgba(251, 192, 45, 0.16)',
+                          color:
+                            m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
+                              ? '#089981'
+                              : 'var(--tv-warn-text)',
+                        }}
+                      >
+                        {m.meta.runtimeMode === 'agy_acp_blind'
+                          ? `🟢 Blind Antigravity ACP · ${m.meta.modelUsed}`
+                          : m.meta.runtimeMode === 'agy_acp'
+                            ? `🟢 Live Antigravity ACP · ${m.meta.modelUsed}`
+                            : '🟡 Offline Rust Engine (<5ms)'}
+                      </span>
+                    )}
+                  </div>
+                  {m.meta?.acpErrorNote && (
+                    <div
+                      className="px-2 py-1.5 rounded text-[10px] leading-snug"
+                      style={{
+                        backgroundColor: 'rgba(251, 192, 45, 0.14)',
+                        border: '1px solid rgba(180, 83, 9, 0.45)',
+                        color: 'var(--tv-warn-text)',
+                      }}
+                    >
+                      ⚠️ {m.meta.acpErrorNote}
+                    </div>
+                  )}
+                  <FormattedAgentMarkdown text={m.text} />
+                  {m.meta && m.meta.actionChips.length > 0 && (
+                    <div className="flex flex-col gap-1 pt-1">
+                      {m.meta.actionChips.map((chip) => (
+                        <button
+                          key={chip.chipId}
+                          type="button"
+                          onClick={() => void handleActionChip(chip)}
+                          className="w-full text-left px-2.5 py-1.5 rounded text-[10.5px] font-semibold bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
+                        >
+                          {chip.labelVi}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* Input Box */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void sendPrompt()
+            }}
+            className="flex items-center gap-1.5 p-2 shrink-0"
+            style={{ borderTop: '1px solid var(--tv-border)' }}
+          >
+            <input
+              type="text"
+              value={promptInput}
+              onChange={(e) => setPromptInput(e.target.value)}
+              placeholder={`Hỏi về ${displayTicker} (QMV + Medio + 123BO)...`}
+              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px] outline-none"
+              style={{
+                backgroundColor: 'var(--tv-bg-input)',
+                color: 'var(--tv-text-primary)',
+                border: '1px solid var(--tv-border)',
+              }}
+            />
+            <button
+              type="submit"
+              disabled={chatBusy || !promptInput.trim()}
+              className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* TAB 2: AUTONOMOUS DOJO SPARRING (M7) */}
+      {tab === 'dojo' && (
+        <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
+          <div
+            className="p-2.5 rounded space-y-2"
+            style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="font-bold text-[11.5px]">🧠 Tự Luyện Tập Mù (Dojo Tự Hành Nhân Quả)</div>
+            <p style={{ color: 'var(--tv-text-secondary)' }}>
+              Sumi Agent tự bốc các đề thi lịch sử khóa cứng <code>&lt;= cutoff</code>, đi lệnh nhân quả, chấm điểm kỷ
+              luật <code>0–100đ</code> và tự ghi <code>Lesson Candidate</code> khi điểm &lt; 80 hoặc lỗ &gt; 1R.
+            </p>
+            <div className="grid grid-cols-3 gap-1.5">
+              <select
+                value={dojoTheme}
+                onChange={(e) => setDojoTheme(e.target.value)}
+                className="col-span-2 px-2 py-1 rounded text-[10.5px] outline-none"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                <option value="unified_tam_hop_123bo">Tam Hợp S10 (Medio × VPA × 123BO)</option>
+                <option value="pa_medio_pullback_choch">Medio S9 (CHoCH Sóng Hồi)</option>
+                <option value="qmv_vpa_spring_accumulation">QMV S1/S8 (Spring & Cạn Cung)</option>
+                <option value="distribution_trap_defense">Phòng Thủ Đỉnh Cây Thông Noel</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={12}
+                value={dojoCount}
+                onChange={(e) => setDojoCount(Number(e.target.value) || 3)}
+                className="px-2 py-1 rounded text-[10.5px] tabular-nums outline-none"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              disabled={dojoBusy}
+              onClick={() => void runDojoSparring()}
+              className="w-full py-1.5 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+            >
+              {dojoBusy ? 'Đang giải đề mù nhân quả...' : `Cho Sumi Tự Luyện ${dojoCount} Tình Huống`}
+            </button>
+          </div>
+
+          {dojoReport && (
+            <div className="space-y-2">
+              <div
+                className="grid grid-cols-3 gap-1.5 p-2 rounded text-center tabular-nums"
+                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+              >
+                <div>
+                  <div className="text-[9.5px] opacity-70">Kỷ luật TB</div>
+                  <div className="font-bold text-[#089981]">{dojoReport.avgDisciplineScore.toFixed(0)}/100</div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] opacity-70">Tổng Net R</div>
+                  <div className="font-bold">
+                    {dojoReport.totalNetR >= 0 ? '+' : ''}
+                    {dojoReport.totalNetR.toFixed(2)}R
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] opacity-70">Bản kiểm điểm</div>
+                  <div className="font-bold" style={{ color: 'var(--tv-warn-text)' }}>{dojoReport.lessonsRecorded}</div>
+                </div>
+              </div>
+              {dojoReport.episodes.map((ep) => (
+                <div
+                  key={ep.episodeIndex}
+                  className="p-2 rounded flex items-center justify-between gap-2 tabular-nums"
+                  style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+                >
+                  <div>
+                    <div className="font-semibold">
+                      #{ep.episodeIndex} · {isBlindMasked ? ep.aliasCode : `${ep.realTicker} (${ep.cutDate})`}
+                    </div>
+                    <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {ep.summaryVi}
+                    </div>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded font-bold text-[10px] bg-[#089981]/20 text-[#089981]">
+                    {ep.disciplineScore100}đ ({ep.grade})
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: HUMAN VS. SUMI AGENT ARENA (M7) */}
+      {tab === 'arena' && (
+        <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
+          <div
+            className="p-2.5 rounded space-y-2"
+            style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="font-bold text-[11.5px]">⚔️ Đấu Trường Bạn vs. Sumi Agent</div>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none text-[10.5px]">
+              <input
+                type="checkbox"
+                checked={arenaUseJournal}
+                onChange={(e) => setArenaUseJournal(e.target.checked)}
+              />
+              <span>Dùng Nhật ký Lệnh thật/Paper của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
+            </label>
+            {!arenaUseJournal && (
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <div className="text-[9.5px] opacity-70 mb-0.5">Playbook của Bạn</div>
+                  <select
+                    value={userPlaybook}
+                    onChange={(e) => setUserPlaybook(e.target.value)}
+                    className="w-full px-2 py-1 rounded text-[10.5px]"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-input)',
+                      color: 'var(--tv-text-primary)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    {['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'].map((p) => (
+                      <option key={p} value={p}>
+                        Playbook {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="text-[9.5px] opacity-70 mb-0.5">Playbook Sumi Agent</div>
+                  <select
+                    value={agentPlaybook}
+                    onChange={(e) => setAgentPlaybook(e.target.value)}
+                    className="w-full px-2 py-1 rounded text-[10.5px]"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-input)',
+                      color: 'var(--tv-text-primary)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    {['S10', 'S9', 'S8', 'S7', 'S3', 'S1'].map((p) => (
+                      <option key={p} value={p}>
+                        Playbook {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={arenaBusy}
+              onClick={() => void runArena()}
+              className="w-full py-1.5 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+            >
+              {arenaBusy ? 'Đang chấm điểm song song...' : `So Găng Trực Diện Trên ${displayTicker}`}
+            </button>
+          </div>
+
+          {arenaReport && (
+            <div
+              className="p-2.5 rounded space-y-2 tabular-nums"
+              style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+            >
+              <div className="font-semibold text-[#089981]">{arenaReport.verdictVi}</div>
+              <div className="grid grid-cols-2 gap-2 text-[10.5px]">
+                <div className="p-2 rounded" style={{ border: '1px solid var(--tv-border)' }}>
+                  <div className="font-bold mb-1">🧑 {arenaReport.human.label}</div>
+                  <div>Lợi nhuận: {arenaReport.human.totalReturnPct.toFixed(2)}%</div>
+                  <div>MaxDD: {arenaReport.human.maxDrawdownPct.toFixed(1)}%</div>
+                  <div>Win-rate: {arenaReport.human.winRatePct.toFixed(1)}% ({arenaReport.human.tradeCount} lệnh)</div>
+                  {arenaReport.human.quarantinedRuleViolations > 0 && (
+                    <div className="text-[#F23645] mt-1 font-semibold">
+                      Cách ly {arenaReport.human.quarantinedRuleViolations} lệnh Sai quy tắc
+                    </div>
+                  )}
+                </div>
+                <div className="p-2 rounded" style={{ border: '1px solid var(--tv-border)' }}>
+                  <div className="font-bold mb-1 text-[#2962FF]">🤖 {arenaReport.sumiAgent.label}</div>
+                  <div>Lợi nhuận: {arenaReport.sumiAgent.totalReturnPct.toFixed(2)}%</div>
+                  <div>MaxDD: {arenaReport.sumiAgent.maxDrawdownPct.toFixed(1)}%</div>
+                  <div>
+                    Win-rate: {arenaReport.sumiAgent.winRatePct.toFixed(1)}% ({arenaReport.sumiAgent.tradeCount} lệnh)
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void overlayArenaMarkers()}
+                className="w-full py-1.5 rounded text-[10.5px] font-semibold bg-[#089981]/20 text-[#089981] border border-[#089981]/40 cursor-pointer"
+              >
+                ⚔️ Vẽ Đè Lệnh Của Bạn & Sumi Agent Lên Cùng Biểu Đồ
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: DUAL-GATE WFO SKILL LAB & SHA-256 LEDGER (M6 & M7) */}
+      {tab === 'skills' && (
+        <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
+          {/* Propose WFO-Gated Skill */}
+          <div
+            className="p-2.5 rounded space-y-1.5"
+            style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center gap-1 font-bold">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
+              <span>Cổng Phong Thần Kép (WFO 5-Fold · N≥30 · WFE≥50%)</span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <input
+                type="text"
+                value={newSkillSlug}
+                onChange={(e) => setNewSkillSlug(e.target.value)}
+                placeholder="learned-slug"
+                className="col-span-2 px-2 py-1 rounded text-[10.5px]"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              />
+              <select
+                value={newSkillPlaybook}
+                onChange={(e) => setNewSkillPlaybook(e.target.value)}
+                className="px-1.5 py-1 rounded text-[10.5px]"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                {['S10', 'S9', 'S8', 'S4', 'S1'].map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <textarea
+              rows={3}
+              value={newSkillMd}
+              onChange={(e) => setNewSkillMd(e.target.value)}
+              className="w-full p-1.5 rounded text-[10px] font-mono outline-none"
+              style={{
+                backgroundColor: 'var(--tv-bg-input)',
+                color: 'var(--tv-text-primary)',
+                border: '1px solid var(--tv-border)',
+              }}
+            />
+            <button
+              type="button"
+              disabled={skillBusy}
+              onClick={async () => {
+                setSkillBusy(true)
+                try {
+                  await api.agentProposeWfoSkill({
+                    skillName: newSkillSlug,
+                    ticker: activePane.ticker,
+                    playbook: newSkillPlaybook,
+                    patchMarkdown: newSkillMd,
+                  })
+                  await refreshSkillLab()
+                  pushToast('success', 'Đã vượt cổng WFO 5-Fold và đưa vào hàng đợi chờ bạn phê duyệt!')
+                } catch (err) {
+                  pushToast('error', String(err))
+                } finally {
+                  setSkillBusy(false)
+                }
+              }}
+              className="w-full py-1.5 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+            >
+              {skillBusy ? 'Đang kiểm định WFO 5-Fold...' : 'Kiểm Định WFO 5-Fold & Đề Xuất Kỹ Năng'}
+            </button>
+          </div>
+
+          {/* Pending Human Approval Queue */}
+          {(skillSnap?.proposals ?? []).filter((p) => p.status === 'pending_human').map((prop) => (
+            <div
+              key={prop.proposalId}
+              className="p-2.5 rounded space-y-1.5"
+              style={{ backgroundColor: 'rgba(251, 192, 45, 0.1)', border: '1px solid rgba(180, 83, 9, 0.45)' }}
+            >
+              <div className="font-bold" style={{ color: 'var(--tv-warn-text)' }}>Chờ phê duyệt: {prop.skillName}</div>
+              <div className="text-[10px] font-mono opacity-80">SHA-256: {prop.patchSha256.slice(0, 16)}…</div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.agentReviewSkillProposal(prop.proposalId, true)
+                    await refreshSkillLab()
+                    pushToast('success', `Đã duyệt thăng cấp kỹ năng ${prop.skillName}!`)
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+                >
+                  <CheckCircle2 className="w-3 h-3" /> Duyệt
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.agentReviewSkillProposal(prop.proposalId, false)
+                    await refreshSkillLab()
+                    pushToast('info', `Đã bác bỏ đề xuất ${prop.skillName}`)
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+                >
+                  <XCircle className="w-3 h-3" /> Bác bỏ
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {/* Active Canonical & Learned Skills List */}
+          <div className="space-y-1">
+            <div className="font-bold text-[10.5px] uppercase opacity-75">
+              Kho Kỹ Năng Hiện Hành ({skillSnap?.skills.length ?? 12})
+            </div>
+            {(skillSnap?.skills ?? []).map((sk) => (
+              <div
+                key={sk.name}
+                className="p-2 rounded flex items-center justify-between gap-2"
+                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => void api.agentViewSkill(sk.name).then(setViewingSkill)}
+                  className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1"
+                  style={{ color: 'var(--tv-text-primary)' }}
+                >
+                  <div className="font-semibold text-[10.5px] truncate">
+                    {sk.name}{' '}
+                    <span className="text-[9px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF]">{sk.tier}</span>
+                  </div>
+                  <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                    {sk.description.replace(/`/g, '')}
+                  </div>
+                </button>
+                {sk.tier === 'learned' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.agentRollbackLearnedSkill(sk.name)
+                      await refreshSkillLab()
+                      pushToast('info', `Đã hoàn tác SHA-256 kỹ năng ${sk.name}`)
+                    }}
+                    className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer shrink-0 flex items-center gap-0.5"
+                    title="Hoàn tác 1 chạm qua .skill_ledger.jsonl"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Undo
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {viewingSkill && (
+            <div
+              className="p-2.5 rounded space-y-1.5"
+              style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-accent)' }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-[#2962FF]">{viewingSkill.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setViewingSkill(null)}
+                  className="text-[10px] bg-transparent border-0 cursor-pointer"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  Đóng
+                </button>
+              </div>
+              <div className="max-h-52 overflow-y-auto tv-scroll pr-1">
+                <FormattedAgentMarkdown text={viewingSkill.markdown} />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  )
+}

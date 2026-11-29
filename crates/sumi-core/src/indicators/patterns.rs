@@ -549,3 +549,337 @@ pub fn compute_candlestick_patterns_and_scores(
 
     (geoms, summaries)
 }
+
+// ─── QMV Vietnam Microstructure Candle Classifier (Milestone M2) ─────────────
+
+/// Canonical QMV Vietnam candlestick classification implementing:
+/// 1. Locked Ceiling (`O == H == L == C >= Ref * (1 + band)`) = `+100.0` (`SolidBullCeiling`).
+/// 2. Locked Floor (`O == H == L == C <= Ref * (1 - band)`) = `-100.0` (`SolidBearFloor`).
+/// 3. Color-independent `1/3` Rule (`OneThirdTopBull` / `OneThirdBottomBear`).
+/// 4. Mid-range noise suppression (`MidNeutralIgnore`) & `ATO 100-share paint` trap detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvVnCandleClass {
+    SolidBullCeiling,
+    SolidBearFloor,
+    MarubozuBull,
+    MarubozuBear,
+    OneThirdTopBull,
+    OneThirdBottomBear,
+    StandardBull,
+    StandardBear,
+    #[default]
+    MidNeutralIgnore,
+    FlatIlliquid,
+}
+
+impl QmvVnCandleClass {
+    #[inline]
+    #[must_use]
+    pub const fn label_vi(self) -> &'static str {
+        match self {
+            Self::SolidBullCeiling => "Khóa Trần Trắng Bên Bán (+100)",
+            Self::SolidBearFloor => "Khóa Sàn Trắng Bên Mua (-100)",
+            Self::MarubozuBull => "Marubozu Cầu Áp Đảo",
+            Self::MarubozuBear => "Marubozu Cung Xả Mạnh",
+            Self::OneThirdTopBull => "Rút Chân 1/3 Trên (Cầu Đỡ Độc Lập Màu Nến)",
+            Self::OneThirdBottomBear => "Râu Trên 1/3 Dưới (Cung Đè Độc Lập Màu Nến)",
+            Self::StandardBull => "Nến Tăng Chuẩn (>1/2 Thân)",
+            Self::StandardBear => "Nến Giảm Chuẩn (>1/2 Thân)",
+            Self::MidNeutralIgnore => "Nến Giữa Thân Hẹp (Nhiễu Đi Ngang — Bỏ Qua)",
+            Self::FlatIlliquid => "Đứng Giá Thanh Khoản Hẹp",
+        }
+    }
+}
+
+/// Per-bar QMV Vietnam candlestick evaluation (`TEST-QMV-VN-LIMIT-CANDLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QmvVnCandleEval {
+    pub class: QmvVnCandleClass,
+    /// QMV directional conviction score in `[-100.0, +100.0]`.
+    pub qmv_score: f64,
+    /// `true` when bar opened artificially near ceiling/floor on low volume (`<= 0.65 * SMA5`)
+    /// and closed back near reference (`Bẫy vẽ nến ATO 100 cổ`).
+    pub ato_paint_trap: bool,
+    pub body_top_pos: f64,
+    pub body_bottom_pos: f64,
+}
+
+/// Classifies a single bar under QMV Vietnam rules (`venue_limit_pct` e.g. `0.07` for HOSE,
+/// `0.10` for HNX, `0.15` for UPCOM; pass `0.0` when venue has no daily price limits).
+#[must_use]
+pub fn classify_qmv_vn_candle(
+    bar: &Candle,
+    prev_close: Option<f64>,
+    venue_limit_pct: f64,
+    vol_sma5: Option<f64>,
+) -> QmvVnCandleEval {
+    let g = CandleGeometry::from_candle(bar);
+    if !g.is_valid_ohlc {
+        return QmvVnCandleEval::default();
+    }
+
+    let band = venue_limit_pct.clamp(0.0, 0.30);
+    // Relative tolerance `0.35%` accommodates tick rounding on HOSE/HNX/UPCOM (`10/50/100 VND`).
+    let limit_tol = 0.0035;
+
+    let mut ato_paint_trap = false;
+    if let Some(ref_c) = prev_close.filter(|p| p.is_finite() && *p > 0.0)
+        && band >= 0.04
+    {
+        let open_dev = (bar.open - ref_c).abs() / ref_c;
+        let close_dev = (bar.close - ref_c).abs() / ref_c;
+        let low_vol = vol_sma5
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .is_none_or(|sma5| bar.volume <= 0.65 * sma5);
+        if open_dev >= 0.65 * band && close_dev <= 0.25 * band && low_vol {
+            ato_paint_trap = true;
+        }
+    }
+
+    // 1. Flat zero-range bar (`O == H == L == C`): check locked VN Ceiling / Floor FIRST!
+    if g.is_flat_range {
+        if let Some(ref_c) = prev_close.filter(|p| p.is_finite() && *p > 0.0)
+            && band >= 0.04
+        {
+            let ceil_thresh = ref_c * (1.0 + band - limit_tol);
+            let floor_thresh = ref_c * (1.0 - band + limit_tol);
+            if bar.close >= ceil_thresh {
+                return QmvVnCandleEval {
+                    class: QmvVnCandleClass::SolidBullCeiling,
+                    qmv_score: 100.0,
+                    ato_paint_trap: false,
+                    body_top_pos: 1.0,
+                    body_bottom_pos: 1.0,
+                };
+            }
+            if bar.close <= floor_thresh {
+                return QmvVnCandleEval {
+                    class: QmvVnCandleClass::SolidBearFloor,
+                    qmv_score: -100.0,
+                    ato_paint_trap: false,
+                    body_top_pos: 0.0,
+                    body_bottom_pos: 0.0,
+                };
+            }
+        }
+        return QmvVnCandleEval {
+            class: QmvVnCandleClass::FlatIlliquid,
+            qmv_score: 0.0,
+            ato_paint_trap,
+            body_top_pos: 0.5,
+            body_bottom_pos: 0.5,
+        };
+    }
+
+    let body_hi = bar.open.max(bar.close);
+    let body_lo = bar.open.min(bar.close);
+    let body_top_pos = ((body_hi - bar.low) / g.range).clamp(0.0, 1.0);
+    let body_bottom_pos = ((body_lo - bar.low) / g.range).clamp(0.0, 1.0);
+    let third = 1.0 / 3.0;
+    let two_thirds = 2.0 / 3.0;
+    let eps = 1.0e-9;
+
+    // 2. Near-locked ceiling / floor with intraday tail closing at limit
+    if let Some(ref_c) = prev_close.filter(|p| p.is_finite() && *p > 0.0)
+        && band >= 0.04
+    {
+        if bar.close >= ref_c * (1.0 + band - limit_tol) && g.close_location >= 0.92 {
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::SolidBullCeiling,
+                qmv_score: 100.0,
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+        if bar.close <= ref_c * (1.0 - band + limit_tol) && g.close_location <= 0.08 {
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::SolidBearFloor,
+                qmv_score: -100.0,
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+    }
+
+    // 3. Marubozu (`body >= 75%` of range)
+    if g.body_ratio >= 0.75 {
+        if g.is_bullish {
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::MarubozuBull,
+                qmv_score: (75.0 + 25.0 * g.body_ratio).clamp(0.0, 100.0),
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+        if g.is_bearish {
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::MarubozuBear,
+                qmv_score: -(75.0 + 25.0 * g.body_ratio).clamp(0.0, 100.0),
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+    }
+
+    // 4. QMV Color-Independent `1/3` Rule:
+    //    - Both Open & Close in top 1/3 (`body_bottom_pos >= 2/3`) => Bullish demand rejection regardless of color!
+    //    - Both Open & Close in bottom 1/3 (`body_top_pos <= 1/3`) => Bearish supply rejection regardless of color!
+    if body_bottom_pos + eps >= two_thirds {
+        let score = if ato_paint_trap {
+            15.0
+        } else {
+            (65.0 + 35.0 * g.lower_wick_ratio).clamp(50.0, 95.0)
+        };
+        return QmvVnCandleEval {
+            class: QmvVnCandleClass::OneThirdTopBull,
+            qmv_score: score,
+            ato_paint_trap,
+            body_top_pos,
+            body_bottom_pos,
+        };
+    }
+    if body_top_pos <= third + eps {
+        let score = if ato_paint_trap {
+            -15.0
+        } else {
+            -(65.0 + 35.0 * g.upper_wick_ratio).clamp(50.0, 95.0)
+        };
+        return QmvVnCandleEval {
+            class: QmvVnCandleClass::OneThirdBottomBear,
+            qmv_score: score,
+            ato_paint_trap,
+            body_top_pos,
+            body_bottom_pos,
+        };
+    }
+
+    // 5. Standard directional candle (`body_ratio > 0.50`) vs Mid-Range Noise (`<= 0.50` in middle)
+    if g.body_ratio > 0.50 {
+        if g.is_bullish {
+            let s = (50.0 + 40.0 * (g.close_location - 0.5)).clamp(35.0, 85.0);
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::StandardBull,
+                qmv_score: if ato_paint_trap { s * 0.4 } else { s },
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+        if g.is_bearish {
+            let s = -(50.0 + 40.0 * (0.5 - g.close_location)).clamp(35.0, 85.0);
+            return QmvVnCandleEval {
+                class: QmvVnCandleClass::StandardBear,
+                qmv_score: if ato_paint_trap { s * 0.4 } else { s },
+                ato_paint_trap,
+                body_top_pos,
+                body_bottom_pos,
+            };
+        }
+    }
+
+    QmvVnCandleEval {
+        class: QmvVnCandleClass::MidNeutralIgnore,
+        qmv_score: 0.0,
+        ato_paint_trap,
+        body_top_pos,
+        body_bottom_pos,
+    }
+}
+
+/// Evaluates [`classify_qmv_vn_candle`] causally across `candles` in $O(N)$ time using `SMA(Vol, 5)`.
+#[must_use]
+pub fn compute_qmv_vn_candles(candles: &[Candle], venue_limit_pct: f64) -> Vec<QmvVnCandleEval> {
+    let n = candles.len();
+    let mut out = Vec::with_capacity(n);
+    let mut vol_sum5 = 0.0_f64;
+    for t in 0..n {
+        let v = if candles[t].volume.is_finite() && candles[t].volume >= 0.0 {
+            candles[t].volume
+        } else {
+            0.0
+        };
+        vol_sum5 += v;
+        if t >= 5 {
+            let old_v = candles[t - 5].volume;
+            if old_v.is_finite() && old_v >= 0.0 {
+                vol_sum5 = (vol_sum5 - old_v).max(0.0);
+            }
+        }
+        let vol_sma5 = (t >= 4).then_some(vol_sum5 / 5.0);
+        let prev_close = t
+            .checked_sub(1)
+            .map(|i| candles[i].close)
+            .filter(|p| p.is_finite());
+        out.push(classify_qmv_vn_candle(
+            &candles[t],
+            prev_close,
+            venue_limit_pct,
+            vol_sma5,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod qmv_vn_tests {
+    use super::*;
+
+    fn mk_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Candle {
+        Candle {
+            timestamp: ts,
+            date_label: "2025-05-10".to_owned(),
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
+    /// Mandatory Invariant #2: `TEST-QMV-VN-LIMIT-CANDLE`
+    #[test]
+    fn test_qmv_vn_limit_candle() {
+        let ref_close = 20_000.0;
+        let hose_limit = 0.07;
+
+        // 1. Locked Ceiling (`O == H == L == C = 21,400`) -> +100.0 SolidBullCeiling (NOT 0.0!)
+        let ceil_bar = mk_bar(1, 21_400.0, 21_400.0, 21_400.0, 21_400.0, 1_500_000.0);
+        let ceil_eval =
+            classify_qmv_vn_candle(&ceil_bar, Some(ref_close), hose_limit, Some(900_000.0));
+        assert_eq!(ceil_eval.class, QmvVnCandleClass::SolidBullCeiling);
+        assert!((ceil_eval.qmv_score - 100.0).abs() < 1e-9);
+
+        // 2. Locked Floor (`O == H == L == C = 18,600`) -> -100.0 SolidBearFloor (NOT 0.0!)
+        let floor_bar = mk_bar(2, 18_600.0, 18_600.0, 18_600.0, 18_600.0, 40_000.0);
+        let floor_eval =
+            classify_qmv_vn_candle(&floor_bar, Some(ref_close), hose_limit, Some(900_000.0));
+        assert_eq!(floor_eval.class, QmvVnCandleClass::SolidBearFloor);
+        assert!((floor_eval.qmv_score + 100.0).abs() < 1e-9);
+
+        // 3. Color-independent 1/3 Rule: RED body (`open = 99, close = 97.5`) in top 1/3 of `[90, 100]`
+        let red_top_pin = mk_bar(3, 99.0, 100.0, 90.0, 97.5, 500_000.0);
+        let top_eval =
+            classify_qmv_vn_candle(&red_top_pin, Some(98.0), hose_limit, Some(450_000.0));
+        assert_eq!(top_eval.class, QmvVnCandleClass::OneThirdTopBull);
+        assert!(top_eval.qmv_score >= 50.0);
+
+        // 4. Color-independent 1/3 Rule: GREEN body (`open = 91, close = 92.8`) in bottom 1/3 of `[90, 100]`
+        let green_bot_pin = mk_bar(4, 91.0, 100.0, 90.0, 92.8, 500_000.0);
+        let bot_eval =
+            classify_qmv_vn_candle(&green_bot_pin, Some(92.0), hose_limit, Some(450_000.0));
+        assert_eq!(bot_eval.class, QmvVnCandleClass::OneThirdBottomBear);
+        assert!(bot_eval.qmv_score <= -50.0);
+
+        // 5. ATO 100-share paint trap: opened near ceiling (+6.5%) on tiny volume and closed back at reference
+        let ato_trap = mk_bar(5, 21_300.0, 21_300.0, 19_950.0, 20_050.0, 100_000.0);
+        let trap_eval =
+            classify_qmv_vn_candle(&ato_trap, Some(ref_close), hose_limit, Some(800_000.0));
+        assert!(trap_eval.ato_paint_trap);
+    }
+}

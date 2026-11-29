@@ -1,6 +1,7 @@
 import { getSupportedIndicators, registerIndicator } from 'klinecharts'
 import { SUMI_BUILTIN_OVERRIDES, SUMI_CUSTOM_INDICATORS } from './customIndicators'
 import { WAVE4_FUNDAMENTAL_INDICATORS } from './fundamentalIndicators'
+import { M2_UNIFIED_QMV_PA_INDICATORS } from './qmvPaUnifiedIndicators'
 import { YUMEKO_REAL_INDICATORS } from './qmvRealIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
 
@@ -11,6 +12,7 @@ export function registerAllCustomIndicators(): void {
   const existing = new Set(getSupportedIndicators())
   for (const tpl of [
     ...SUMI_CUSTOM_INDICATORS,
+    ...M2_UNIFIED_QMV_PA_INDICATORS,
     ...YUMEKO_REAL_INDICATORS,
     ...WAVE3_INDICATORS,
     ...WAVE4_FUNDAMENTAL_INDICATORS,

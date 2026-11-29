@@ -1,6 +1,7 @@
 #![warn(clippy::all, rust_2018_idioms)]
 
 pub mod contract;
+pub mod corporate_safety;
 pub mod evidence;
 pub mod reader;
 
@@ -12,6 +13,13 @@ pub use contract::{
     TimeframeV1, candle_series_v1_to_sumi_bars, canonical_sha256_value, is_index_or_futures_symbol,
     normalize_price_to_sumi_vnd, normalize_sumi_vnd_to_kvnd, parse_provider_price_unit,
     scale_multiplier_to_sumi_chart, strip_exchange_prefix,
+};
+pub use corporate_safety::{
+    AntiDelistingGateDto, BeneishMScoreDto, BeneishZone, BlackboxCalibrationReportDto,
+    CalibrationCandidateScoreDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
+    PeriodFinancialInput, calibrate_blackbox_proxy_series, compute_beneish_m_score_pair,
+    evaluate_corporate_safety_ro, open_strict_readonly_sqlite, read_corporate_safety_map_ro,
+    read_division_daily_map_ro,
 };
 pub use evidence::{
     ExportedVerdictListItem, ExportedVerdictReceipt, evaluate_kt01_gate,

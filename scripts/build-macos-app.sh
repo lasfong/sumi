@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v3.1 — macOS .app / .dmg Release Packager
+# Sumi Supercharts v3.2.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
-#   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary
+#   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` CLI
 #   - Packages `Sumi.app` with `CFBundleURLTypes` (`sumi://` URI scheme)
 #   - Applies ad-hoc `codesign --force --deep --sign -` (no Apple Developer ID needed)
-#   - Installs to `~/Applications/Sumi.app` & registers Spotlight / LaunchServices
+#   - Purges legacy/staging `.app` duplicates so macOS Spotlight & LaunchServices index
+#     STRICTLY ONE canonical app: `~/Applications/Sumi.app`
 #   - Optional `--dmg` creates a compressed distributable `.dmg` in `dist-macos/`
-#   - Zero hardcoded user paths; runs on any Apple Silicon or Intel Mac.
 # ==============================================================================
 set -euo pipefail
 
@@ -49,7 +49,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-3.1.0}"
+VERSION="${VERSION:-3.2.0}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."
@@ -69,25 +69,24 @@ if [[ ! -x "${BIN_PATH}" ]]; then
   exit 1
 fi
 
-echo "==> [3/4] Assembling ${APP_NAME}.app bundle..."
-mkdir -p "${DIST_DIR}"
-STAGE_APP="${DIST_DIR}/${APP_NAME}.app"
-rm -rf "${STAGE_APP}"
-mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
-
-cp "${BIN_PATH}" "${STAGE_APP}/Contents/MacOS/sumi-desktop"
-chmod +x "${STAGE_APP}/Contents/MacOS/sumi-desktop"
-
-# Always include `sumi` CLI binary alongside desktop app
 CLI_BIN_PATH="${TARGET_DIR}/release/sumi"
 if [[ ! -x "${CLI_BIN_PATH}" ]]; then
   echo "ERROR: Expected release CLI binary at ${CLI_BIN_PATH}" >&2
   exit 1
 fi
+
+echo "==> [3/4] Assembling ${APP_NAME}.app bundle..."
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/sumi_macos_stage.XXXXXX")"
+trap 'rm -rf "${STAGE_ROOT}"' EXIT
+STAGE_APP="${STAGE_ROOT}/${APP_NAME}.app"
+mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
+
+cp "${BIN_PATH}" "${STAGE_APP}/Contents/MacOS/sumi-desktop"
+chmod +x "${STAGE_APP}/Contents/MacOS/sumi-desktop"
+
 cp "${CLI_BIN_PATH}" "${STAGE_APP}/Contents/MacOS/sumi"
 chmod +x "${STAGE_APP}/Contents/MacOS/sumi"
 
-# Copy app icon if present
 ICON_SRC="${REPO_ROOT}/crates/sumi-desktop/icons/icon.icns"
 if [[ -f "${ICON_SRC}" ]]; then
   cp "${ICON_SRC}" "${STAGE_APP}/Contents/Resources/icon.icns"
@@ -139,40 +138,51 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> [4/4] Applying ad-hoc codesign..."
+echo "==> [4/4] Applying ad-hoc codesign & consolidating single canonical app..."
 codesign --force --deep --sign - "${STAGE_APP}"
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# Purge duplicate/legacy app bundles so Spotlight & Launchpad show ONLY ~/Applications/Sumi.app
+for legacy_app in \
+  "${INSTALL_DIR}/Sumi Supercharts.app" \
+  "${INSTALL_DIR}/Sumi Workstation.app" \
+  "/Applications/Sumi Supercharts.app" \
+  "/Applications/Sumi Workstation.app" \
+  "/Applications/Sumi.app" \
+  "${DIST_DIR}/${APP_NAME}.app" \
+  "${REPO_ROOT}/dist/Sumi Workstation.app" \
+  "${TARGET_DIR}/release/bundle/macos/Sumi Supercharts.app"
+do
+  if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -u "${legacy_app}" >/dev/null 2>&1 || true
+  fi
+  if [[ -d "${legacy_app}" ]]; then
+    rm -rf "${legacy_app}" 2>/dev/null || echo "==> [Notice] Could not remove '${legacy_app}' (permission denied); remove manually if needed."
+  fi
+done
 
 if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   mkdir -p "${INSTALL_DIR}" "${HOME}/.local/bin"
-  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-  # Remove legacy v2.x/v3.0 bundle names in both ~/Applications and /Applications so Spotlight &
-  # LaunchServices point exclusively to ~/Applications/Sumi.app (`MED-01` split-brain prevention).
-  for legacy_app in "${INSTALL_DIR}/Sumi Supercharts.app" "/Applications/Sumi Supercharts.app"; do
-    if [[ -d "${legacy_app}" ]]; then
-      if [[ -x "${LSREGISTER}" ]]; then
-        "${LSREGISTER}" -u "${legacy_app}" >/dev/null 2>&1 || true
-      fi
-      if [[ -w "$(dirname "${legacy_app}")" ]]; then
-        rm -rf "${legacy_app}" || true
-      else
-        echo "==> [Notice] Legacy bundle still exists at '${legacy_app}' (directory not writable in current session); remove manually with: rm -rf \"${legacy_app}\""
-      fi
-    fi
-  done
   rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
   cp -R "${STAGE_APP}" "${INSTALL_DIR}/${APP_NAME}.app"
-  # Keep `~/.local/bin/sumi` CLI binary in lockstep with `Sumi.app/Contents/MacOS/sumi` (`MED-01`)
   cp "${CLI_BIN_PATH}" "${HOME}/.local/bin/sumi"
   chmod +x "${HOME}/.local/bin/sumi"
   codesign --force --sign - "${HOME}/.local/bin/sumi" >/dev/null 2>&1 || true
-  # Register URI handler (`sumi://`) with macOS LaunchServices
   if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -u "${STAGE_APP}" >/dev/null 2>&1 || true
     "${LSREGISTER}" -f "${INSTALL_DIR}/${APP_NAME}.app" || true
   fi
-  echo "==> Installed to ${INSTALL_DIR}/${APP_NAME}.app and ${HOME}/.local/bin/sumi"
+  echo "==> Installed single canonical app: ${INSTALL_DIR}/${APP_NAME}.app and ${HOME}/.local/bin/sumi"
+else
+  mkdir -p "${DIST_DIR}"
+  rm -rf "${DIST_DIR}/${APP_NAME}.app"
+  cp -R "${STAGE_APP}" "${DIST_DIR}/${APP_NAME}.app"
+  echo "==> Staged app bundle at: ${DIST_DIR}/${APP_NAME}.app"
 fi
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
+  mkdir -p "${DIST_DIR}"
   DMG_PATH="${DIST_DIR}/Sumi-Supercharts-${VERSION}-macos-$(uname -m).dmg"
   rm -f "${DMG_PATH}"
   hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE_APP}" -ov -format UDZO "${DMG_PATH}"

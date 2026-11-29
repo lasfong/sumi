@@ -19,9 +19,13 @@ chrono = { version = "0.4", features = ["serde"] }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sumi-agent-acp = { path = "../sumi-agent-acp" }
+sumi-agent-memory = { path = "../sumi-agent-memory" }
 sumi-core = { path = "../sumi-core" }
 sumi-data = { path = "../sumi-data" }
 sumi-yumeko-bridge = { path = "../sumi-yumeko-bridge" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

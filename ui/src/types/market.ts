@@ -671,6 +671,11 @@ export type StrategyPresetSlug =
   | 'qmv_s4'
   | 'qmv_s5'
   | 'qmv_s6'
+  | 'qmv_s7'
+  | 'qmv_s8'
+  | 'pa_s9_medio'
+  | 'pa_s10_tam_hop'
+  | 'pa_s11_two_way'
   | 'sma_ema'
   | 'rsi_mean_rev'
   | 'macd'
@@ -737,6 +742,12 @@ export interface StrategyBacktestInput {
   trailingMaPeriod?: number | null
   trailingKijunPeriod?: number | null
   useBarMagnifier?: boolean | null
+  // Milestone M4 Unified Risk & Playbook Controls
+  minPretradeRr?: number | null
+  setupTimeStopBars?: number | null
+  cutHalfRescueOnSupportBreak?: boolean | null
+  medioKeylevelTrailing?: boolean | null
+  autoBreakevenAt1r?: boolean | null
 }
 
 export interface PortfolioConstituentAttribution {
@@ -844,6 +855,163 @@ export interface MonthlyReturnCellDto {
   tradesCount: number
 }
 
+export interface BacktestTrancheDto {
+  tranche_index: number
+  qty: number
+  entry_bar_abs: number
+  unlock_bar_abs: number
+  entry_timestamp: number
+}
+
+export interface OpenBacktestPositionDto {
+  side: string
+  quantity: number
+  entry_bar_index: number
+  entry_timestamp: number
+  entry_price: number
+  entry_fee: number
+  stop_loss: number | null
+  take_profit: number | null
+  trailing_stop: number | null
+  unrealized_pnl: number
+  unrealized_return_pct: number
+  tranches?: BacktestTrancheDto[]
+}
+
+export interface MfeTargetRowDto {
+  targetR: number
+  hitCount: number
+  hitRatePct: number
+  expectedNetR: number
+}
+
+export interface MfeOptimalRReport {
+  sampleSize: number
+  optimalTargetR: number
+  maxExpectedNetR: number
+  medianMfeR: number
+  rows: MfeTargetRowDto[]
+}
+
+export interface AblationVariantRowDto {
+  variantId: string
+  labelVi: string
+  totalReturnPct: number
+  maxDrawdownPct: number
+  sharpeRatio: number | null
+  profitFactor: number | null
+  winRatePct: number
+  numTrades: number
+  deltaReturnVsFullPct: number
+}
+
+export interface AblationStudyReport {
+  symbol: string
+  presetLabel: string
+  variants: AblationVariantRowDto[]
+}
+
+export interface SixPartInventoryInputDto {
+  ticker: string
+  interval?: string | null
+  initialShares?: number | null
+  corePartsOf6?: number | null
+  z50SellZone?: number | null
+  z50BuybackZone?: number | null
+  fromTimestampMs?: number | null
+  toTimestampMs?: number | null
+}
+
+export interface SixPartRotationEventDto {
+  barIndex: number
+  timestamp: number
+  action: string
+  shares: number
+  execPrice: number
+  feeAndTax: number
+  pocketCashAfter: number
+  totalSharesAfter: number
+  noteVi: string
+}
+
+export interface RawBacktestEquityPointDto {
+  bar_index: number
+  timestamp: number
+  equity: number
+  cash: number
+  drawdown_abs: number
+  underwater_pct: number
+  position_qty: number
+}
+
+export interface SixPartInventoryReport {
+  initialShares: number
+  coreShares: number
+  rotatingShares: number
+  initialStockValue: number
+  finalTotalValue: number
+  buyAndHoldFinalValue: number
+  alphaVsBuyHoldPct: number
+  netPocketCashGenerated: number
+  effectiveCostBasisReductionPct: number
+  finalSharesHeld: number
+  completedRotations: number
+  maxDrawdownPct: number
+  buyHoldMaxDrawdownPct: number
+  events: SixPartRotationEventDto[]
+  equityCurve: RawBacktestEquityPointDto[]
+}
+
+export interface TwoWayDerivativesInputDto {
+  ticker: string
+  ltfInterval?: string | null
+  htfInterval?: string | null
+  initialNav?: number | null
+  riskPctPerTrade?: number | null
+  contractMultiplier?: number | null
+  tickSize?: number | null
+  dailyLossLimitR?: number | null
+  autoBreakevenAt1r?: boolean | null
+  useRetestLimitWith15rCancel?: boolean | null
+  targetRr?: number | null
+  fromTimestampMs?: number | null
+  toTimestampMs?: number | null
+}
+
+export interface RawBacktestTradeDto {
+  trade_id: number
+  side: string
+  quantity: number
+  entry_bar_index: number
+  exit_bar_index: number
+  entry_timestamp: number
+  exit_timestamp: number
+  entry_price: number
+  exit_price: number
+  bars_held: number
+  gross_pnl: number
+  entry_fee: number
+  exit_fee: number
+  exit_tax: number
+  net_pnl: number
+  return_pct: number
+  r_multiple: number | null
+  mae_pct: number
+  mfe_pct: number
+  exit_reason: string
+}
+
+export interface TwoWayDerivativesReport {
+  tearsheet: BacktestTearsheet
+  trades: RawBacktestTradeDto[]
+  equityCurve: RawBacktestEquityPointDto[]
+  longTrades: number
+  shortTrades: number
+  breakevenShifts: number
+  cancelledRunawayLimits: number
+  circuitBreakerDays: number
+}
+
 export interface StrategyBacktestResponse {
   ticker: string
   interval: string
@@ -853,10 +1021,12 @@ export interface StrategyBacktestResponse {
   inSampleTearsheet: BacktestTearsheet | null
   outOfSampleTearsheet: BacktestTearsheet | null
   robustness: string | null
+  openPosition?: OpenBacktestPositionDto | null
   equityCurve: StrategyEquityPointDto[]
   trades: StrategyTradeDto[]
   monthlyReturns?: MonthlyReturnCellDto[]
   barMagnifierBars?: number
+  mfeOptimalR?: MfeOptimalRReport
 }
 
 export interface WalkForwardFoldResult {
@@ -983,6 +1153,64 @@ export interface StockScreenerInput {
   minQmvTmc?: number | null
   minQmvDspi?: number | null
   onlyQmvReversalTPlus?: boolean | null
+  // Milestone M3 Top-Down Radar, Anti-Delisting Safety, Bo Cung & Causal Replay Lock
+  hideBoCung?: boolean | null
+  onlySafeAntiDelisting?: boolean | null
+  asOfTimestampMs?: number | null
+  respectReplayCursor?: boolean | null
+}
+
+export interface QmvMarketBreadthBbDto {
+  evaluatedTimestamp: number | null
+  participatingCount: number
+  bbs20Pct: number
+  bbs50Pct: number
+  bbs200Pct: number
+  bbs20Slope5d: number
+  mbaInflowPct: number
+  mbzFlowZ50: number
+  saturationWarning: boolean
+  postDistributionBullTrap: boolean
+  dt3OverheatWarning: boolean
+  guardChangeRedAlert: boolean
+  sentiment: string
+  sentimentCode: string
+  sentimentLabelVi: string
+  exposureCeiling: string
+  exposureCode: string
+  exposureLabelVi: string
+  maxExposurePct: number
+  headlineVi: string
+}
+
+export interface NineBallCellDto {
+  cellId: string
+  sectorGroup: string
+  moneyTier: string
+  labelVi: string
+  symbolCount: number
+  activeInflowCount: number
+  inflowPct: number
+  avgStarRating: number
+  improvingCount: number
+  avgRet5dPct: number
+  flowAccel5d: number
+  heatScore: number
+  quadrantState: string
+  topTickers: string[]
+}
+
+export interface NineBallRotationDto {
+  evaluatedTimestamp: number | null
+  cells: NineBallCellDto[]
+  pennyCell: NineBallCellDto
+  dt1InflowPct: number
+  dt2InflowPct: number
+  dt3InflowPct: number
+  dt3OverheatWarning: boolean
+  guardChangeRedAlert: boolean
+  leadingBallId: string | null
+  alertBannerVi: string | null
 }
 
 export interface ScreenerRowDto {
@@ -1028,6 +1256,19 @@ export interface ScreenerRowDto {
   qmvRealDspi?: number | null
   qmvRealMoneyInToday?: boolean
   qmvRealProvenance?: boolean
+  // Milestone M3 columns
+  starRating?: number
+  starMomentum?: string
+  isBoCung?: boolean
+  boCungScore?: number
+  rawUnadjustedClose?: number | null
+  isPennyUnder10kRaw?: boolean
+  safetyPassed?: boolean | null
+  safetySummary?: string | null
+  beneishMScore?: number | null
+  beneishManipulatorRisk?: boolean
+  paMedioTrend?: string
+  paNukidaSignal?: string | null
 }
 
 export interface StockScreenerResponse {
@@ -1040,6 +1281,11 @@ export interface StockScreenerResponse {
   staleSymbolsCount?: number
   medianCachedDate?: string | null
   rows: ScreenerRowDto[]
+  marketBreadthBb?: QmvMarketBreadthBbDto | null
+  nineBallRotation?: NineBallRotationDto | null
+  boCungHiddenCount?: number
+  replayLocked?: boolean
+  blindMasked?: boolean
 }
 
 export interface ChartPaneConfig {
@@ -1272,9 +1518,94 @@ export interface TopDownSymbolContextDto {
   dn01Valuations: ValuationQuarterDto[]
   dm01RealHolding: Dm01HoldingDto | null
   dm01YumekoWatchlist: Dm01WatchlistEntryDto | null
+  dn01SafetyAudit?: CorporateSafetyAuditDto | null
   episodicTheses: EpisodicThesisDto[]
   dnsePitAvailable: boolean
   gaps: string[]
+}
+
+export interface PrewarmReportDto {
+  requestedSeries: number
+  alreadyWarmSeries: number
+  fetchedSeries: number
+  totalBarsCached: number
+  skippedOffline: number
+  failedSeries: number
+  errors: string[]
+  elapsedMs: number
+}
+
+export interface AntiDelistingGateDto {
+  passed: boolean
+  lossTwoConsecutiveYears: boolean
+  retainedDeficitExceedsCapital: boolean
+  negativeBookEquity: boolean
+  tradingRestrictionOrAuditWarning: boolean
+  roeNegativeFiveYears: boolean
+  failedReasons: string[]
+}
+
+export type BeneishZone = 'safe' | 'grey_watch' | 'manipulation_risk' | 'insufficient_data'
+
+export interface BeneishMScoreDto {
+  mScore: number | null
+  zone: BeneishZone
+  dsri: number | null
+  gmi: number | null
+  aqi: number | null
+  sgi: number | null
+  depi: number | null
+  sgai: number | null
+  lvgi: number | null
+  tata: number | null
+  isPartialProxy: boolean
+  redFlags: string[]
+}
+
+export interface CorporateSafetyAuditDto {
+  symbol: string
+  asOf: string | null
+  dataAvailable: boolean
+  periodsEvaluated: number
+  antiDelisting: AntiDelistingGateDto
+  beneish: BeneishMScoreDto
+  allowInvesting: boolean
+  allowSwingTrading: boolean
+  allowPennySpeculation: boolean
+}
+
+export interface DivisionSymbolEntryDto {
+  symbol: string
+  tradingDate: string
+  sectorGroupCode: string
+  moneyTierCode: string
+  marketCapTier: string | null
+  closeVnd: number | null
+  pctChange: number | null
+  volume: number | null
+  tmc: number | null
+  dspi: number | null
+  isTraDaUnder10k: boolean
+}
+
+export interface CalibrationCandidateScoreDto {
+  demandAsymmetry: number
+  tmcDirectionAgreementPct: number
+  dspiPearsonCorr: number
+  bbStatusMatchPct: number
+  compositeScore: number
+}
+
+export interface BlackboxCalibrationReportDto {
+  symbol: string
+  asOf: string | null
+  overlappingDays: number
+  tmcDirectionAgreementPct: number
+  dspiPearsonCorr: number
+  bbStatusMatchPct: number
+  recommendedDemandAsymmetry: number
+  gridScores: CalibrationCandidateScoreDto[]
+  note: string
 }
 
 export interface QmvStockBbPointDto {
@@ -1545,6 +1876,17 @@ export interface TradePlanRequestDto {
   entryTimestampMs?: number | null
 }
 
+export interface TrancheOrderTicketDto {
+  trancheIndex: number
+  labelVi: string
+  orderType: string
+  quantity: number
+  triggerPrice: number
+  stopLoss: number
+  takeProfit: number
+  roleNoteVi: string
+}
+
 export interface TradePlanResponseDto {
   ticker: string
   venue: string
@@ -1565,6 +1907,11 @@ export interface TradePlanResponseDto {
   netRMultiple: number
   requiredWinRatePct: number
   settlementTimestampMs: number | null
+  t3ReviewTimestampMs?: number | null
+  rrGatePassed?: boolean
+  breakeven1rTriggerPrice?: number
+  runaway15rCancelPrice?: number
+  trancheTickets?: TrancheOrderTicketDto[]
   affordable: boolean
   warnings: string[]
 }
@@ -1643,10 +1990,79 @@ export interface JournalEquityPointDto {
   tradePnl: number
 }
 
+export interface NukidaFactorAuditRecordDto {
+  tradeId: number
+  ticker: string
+  entryTrigger: 'early' | 'market_close' | 'limit_retest' | string
+  internalFactorsMask: number
+  externalFactorsMask: number
+  mfeMaxRBeforeSl: number
+  realizedR: number
+  netPnl: number
+  isRuleViolationQuarantined: boolean
+  violationReason: string
+  updatedAtMs: number
+}
+
+export interface NukidaQuarantineStatsReportDto {
+  validTradeCount: number
+  validWinCount: number
+  validLossCount: number
+  validWinRatePct: number
+  validNetPnl: number
+  validProfitFactor: number | null
+  validExpectancyR: number | null
+  optimalFixedR: number
+  expectedRAtOptimal: number
+  medianValidMfeR: number
+  highConfluenceWinRatePct: number | null
+  mfeDistributionRows: MfeTargetRowDto[]
+  quarantinedTradeCount: number
+  quarantinedWinCount: number
+  quarantinedLossCount: number
+  quarantinedWinRatePct: number
+  quarantinedNetPnl: number
+  quarantinedExpectancyR: number | null
+  disciplineLeakCostAbs: number
+}
+
+export interface DojoScenarioThemeMetaDto {
+  code: string
+  labelVi: string
+  playbookFocus: string
+  descriptionVi: string
+}
+
+export interface DojoStaticSampleTagDto {
+  id: string
+  aliasOrTicker: string
+  cursorBarIndex: number
+  patternTag: string
+  entryMode: string
+  estimatedRr: number
+  note: string
+  createdAtMs: number
+}
+
+export interface DojoDisciplineScorecardDto {
+  totalScore100: number
+  grade: string
+  slAndRrGateScore20: number
+  structureKeylevelScore20: number
+  vpaFlowTimingScore20: number
+  lotAndT2SizingScore20: number
+  exitExecutionScore20: number
+  evaluatedTrades: number
+  strengthsVi: string[]
+  violationsVi: string[]
+}
+
 export interface JournalAnalyticsResponseDto {
   ticker: string
   analytics: JournalAnalytics
   equityPoints: JournalEquityPointDto[]
+  nukidaStats?: NukidaQuarantineStatsReportDto
+  nukidaAudits?: NukidaFactorAuditRecordDto[]
 }
 
 export interface CoachingCallout {
@@ -1782,4 +2198,346 @@ export interface SavedScreenRecord {
   name: string
   filterJson: Record<string, unknown>
   updatedAtMs: number
+}
+
+// ─── Milestone M2: Unified QMV × Medio × Nukida Co-Pilot & Fox DNA Types ────
+
+export interface FoxDnaProfileDto {
+  behavioralClass: string
+  behavioralLabelVi: string
+  isBoCungManipulated: boolean
+  isTraDaUnder10k: boolean
+  volumeCv30: number
+  upsideBeta: number
+  downsideBeta: number
+  breakoutSampleCount: number
+  trueBreakoutT3RatePct: number
+  bullTrapT3RatePct: number
+  springWinRatePct: number
+  atoPaintRatePct: number
+  optimalFixedR: number
+  expectedRAtOptimal: number
+  bestRespectingMa: number
+  bestOscillator: string
+  recommendedPlaybooks: string[]
+  sectorCode?: string | null
+  moneyTierCode?: string | null
+}
+
+export interface QmvPaUnifiedDiagnosisDto {
+  barCount: number
+  lastClose: number
+  qmvVpa: {
+    barIndex: number
+    timestamp: number
+    volSma5: number | null
+    rvolSma5: number | null
+    atSpecialZone: boolean
+    vpaState: string
+    spring: boolean
+    upthrust: boolean
+    upthrustNegated3bar: boolean
+    killRed: boolean
+    killGreen: boolean
+  }
+  qmvZones: {
+    supportZoneMid: number | null
+    resistanceZoneMid: number | null
+    supportTouches: number
+    resistanceTouches: number
+    thirdTouchAlert: boolean
+    monthEqQuarterHigh: boolean
+    boxSlope: string
+    breakoutBody23: boolean
+    parabolic23Stop: number | null
+    causalRrRatio: number | null
+  }
+  qmvCycle: {
+    node: string
+    nodeNumber: number
+    sentiment: string
+    foxRabbit: string
+    postBreakdownMemory: boolean
+    weeklyEma200Proxy: number | null
+    distToWeeklyEma200Pct: number | null
+  }
+  qmvRegimeDiv: {
+    mode: string
+    suppressPrematureRsiSell: boolean
+    disableMaCrossNoise: boolean
+    rsi14: number | null
+    cci14: number | null
+    bb152SecondDipBuy: boolean
+    ichimokuV7BearTrapBuy: boolean
+    ichimokuThinKumoWarning: boolean
+    oscTrendlineBreakUp: boolean
+    regularBullDiv: boolean
+    regularBearDiv: boolean
+    macdThreeBottomBullDiv: boolean
+  }
+  qmvBlackbox: {
+    tmc: number
+    tma20: number
+    tma50: number
+    bbStatus: string
+    spSpread: number
+    dspi: number
+    mpicp: number
+    z50SafeT05: number
+    z50SafeT20: number
+    uonLenTPlus: boolean
+    stars: number
+    starMomentum: 'tot_hon' | 'on_dinh' | 'kem_hon' | string
+    bullSignal: string | null
+    bearSignal: string | null
+  }
+  paMedio: {
+    trend: 'uptrend' | 'downtrend' | 'undefined' | string
+    impKeylevel: number | null
+    swingHigh: number | null
+    swingLow: number | null
+    flipZoneLevel: number | null
+    fibo50Level: number | null
+    fibo618Level: number | null
+    pullbackKind: string
+    pullbackImpKeylevel: number | null
+    pullbackEndedTrigger: boolean
+    insidePauseMerged: boolean
+    falseBreakTrap: boolean
+    filledGapNoise: boolean
+    diamondConfluence: boolean
+    borrowedTightSl: number | null
+    inNoMansLand: boolean
+    impulseLegCount: number
+    lateTrendParadoxWarning: boolean
+  }
+  paNukida: {
+    bullZoneSupport: number | null
+    bearZoneResistance: number | null
+    actionableBuyZone: boolean
+    actionableSellZone: boolean
+    active123bo: {
+      direction: 'long' | 'short' | string
+      p1Idx: number
+      p1Price: number
+      p1PrimeIdx: number
+      p1PrimePrice: number
+      p2Idx: number
+      p2Price: number
+      p3Idx: number
+      p3Price: number
+      touchLine: number
+      stopLoss: number
+      oneR: number
+    } | null
+    nested123bo: boolean
+    wickSweepPenalty: boolean
+    isFingerPattern: boolean
+    counterTrendFingerAllowed: boolean
+    internalFactorBits: number
+    externalFactorBits: number
+    vpaSma5Confirmed: boolean
+    roomToOppR: number
+    winProbEst: number
+    recommendedEntryMode: string
+    limitOrderState: string
+    pendingRetestTouchLine?: number | null
+    pendingRetestStopLoss?: number | null
+  }
+  foxDna: FoxDnaProfileDto
+  actionStance: string
+  actionLabelVi: string
+  foxAdvocateWarnings: string[]
+}
+
+export interface QmvPaCopilotResponseDto {
+  ticker: string
+  interval: string
+  blindMasked: boolean
+  replayLocked: boolean
+  diagnosis: QmvPaUnifiedDiagnosisDto | null
+}
+
+// ─── Sumi Agent v3.2 (Milestones M6 & M7: ACP Co-Pilot, Dojo Sparring, Arena & WFO Skill Lab) ─
+
+export interface AcpSelectOptionItemDto {
+  value: string
+  name: string
+}
+
+export interface AcpSessionCatalogDto {
+  currentModel: string | null
+  models: AcpSelectOptionItemDto[]
+  thoughtConfigId: string
+  currentThoughtLevel: string | null
+  thoughtLevels: AcpSelectOptionItemDto[]
+  accountTier: string | null
+}
+
+export interface SumiAgentStatusDto {
+  agyProbe: {
+    status: 'available' | 'binary_not_found' | 'execution_failed' | string
+    binary_path?: string
+    version?: string
+    remediation?: string
+  }
+  catalog: AcpSessionCatalogDto
+  offlineMode: boolean
+  canonicalSkillCount: number
+  learnedSkillCount: number
+  pendingProposalCount: number
+  blindDojoLocked: boolean
+  resolvedSumiMcpBin?: string
+}
+
+export interface AgentActionChipDto {
+  chipId: string
+  kind: 'draw_setup_on_chart' | 'open_trade_planner' | 'run_playbook_backtest' | 'open_arena_duel' | string
+  labelVi: string
+  ticker: string
+  interval: string
+  playbookId: string
+  side: string
+  medioKeylevel: number | null
+  nukidaTouchLine: number | null
+  entryPrice: number
+  stopLoss: number
+  targetTp1: number
+  targetTp2: number | null
+}
+
+export interface AgentChatTurnInputDto {
+  prompt: string
+  ticker: string
+  interval: string
+  asOfDate?: string | null
+  model?: string | null
+  thoughtLevel?: string | null
+  preferLiveAcp?: boolean
+}
+
+export interface AgentChatTurnResponseDto {
+  replyMarkdown: string
+  runtimeMode: 'agy_acp' | 'agy_acp_blind' | 'deterministic_offline' | string
+  modelUsed: string
+  toolCalls: string[]
+  steeringFiles: string[]
+  actionChips: AgentActionChipDto[]
+  blindMasked: boolean
+  acpErrorNote?: string | null
+}
+
+export interface DojoSparringEpisodeDto {
+  episodeIndex: number
+  aliasCode: string
+  realTicker: string
+  theme: string
+  cutDate: string
+  playbookUsed: string
+  tradeCount: number
+  netRMultiple: number
+  disciplineScore100: number
+  grade: string
+  generatedLessonId: string | null
+  summaryVi: string
+}
+
+export interface AutonomousDojoSparringReportDto {
+  scenariosRequested: number
+  scenariosCompleted: number
+  avgDisciplineScore: number
+  winEpisodes: number
+  totalNetR: number
+  lessonsRecorded: number
+  episodes: DojoSparringEpisodeDto[]
+}
+
+export interface ArenaTradeMarkerDto {
+  actor: 'human' | 'sumi_agent' | string
+  side: string
+  entryTimestamp: number
+  entryPrice: number
+  exitTimestamp: number
+  exitPrice: number
+  netPnl: number
+  rMultiple: number
+  quarantined: boolean
+}
+
+export interface ArenaSideMetricsDto {
+  label: string
+  totalReturnPct: number
+  maxDrawdownPct: number
+  winRatePct: number
+  profitFactor: number | null
+  tradeCount: number
+  quarantinedRuleViolations: number
+  disciplineLeakVnd: number
+}
+
+export interface HumanVsAgentArenaReportDto {
+  symbol: string
+  interval: string
+  comparisonMode: string
+  human: ArenaSideMetricsDto
+  sumiAgent: ArenaSideMetricsDto
+  winner: 'human' | 'sumi_agent' | 'draw' | string
+  verdictVi: string
+  humanMarkers: ArenaTradeMarkerDto[]
+  agentMarkers: ArenaTradeMarkerDto[]
+}
+
+export interface SkillCompactEntryDto {
+  name: string
+  tier: 'canonical' | 'learned' | string
+  description: string
+  sha256: string
+}
+
+export interface SkillViewDto {
+  name: string
+  tier: string
+  description: string
+  markdown: string
+  sha256: string
+}
+
+export interface SkillEvolutionProposalDto {
+  proposalId: string
+  skillName: string
+  wfoRunId: string
+  patchMarkdown: string
+  patchSha256: string
+  prevSha256: string | null
+  status: 'pending_human' | 'approved' | 'rejected' | 'rolled_back' | string
+  createdAtMs: number
+  reviewedAtMs: number | null
+}
+
+export interface SkillLedgerEventDto {
+  eventId: string
+  action: 'approve' | 'rollback' | string
+  proposalId: string | null
+  skillName: string
+  prevSha256: string | null
+  newSha256: string | null
+  timestampMs: number
+}
+
+export interface AgentLessonRecordDto {
+  lessonId: string
+  decisionId: string | null
+  symbol: string | null
+  patternTag: string
+  createdDate: string
+  resolvedDate: string
+  lessonMarkdown: string
+  status: string
+}
+
+export interface AgentSkillLabSnapshotDto {
+  skills: SkillCompactEntryDto[]
+  proposals: SkillEvolutionProposalDto[]
+  ledgerEvents: SkillLedgerEventDto[]
+  recentLessons: AgentLessonRecordDto[]
 }

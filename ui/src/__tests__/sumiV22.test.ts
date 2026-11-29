@@ -182,10 +182,10 @@ describe('QMV Streamlined Indicator Catalog & Custom Algorithms', async () => {
   const { afcIndicator, ichimokuIndicator, qmvFlowIndicator } = await import('../chart/indicators/customIndicators')
   const { webFallbackApi } = await import('../api/webFallback')
 
-  it('retains 11 QMV core indicators (including AFC) and 5 auxiliary quantitative indicators without Tongdaxin clutter', () => {
+  it('retains 19 QMV/PA core indicators (11 baseline + 8 v3.2 unified QMV/PA incl. Ghost Merged Candle) and auxiliary quantitative indicators without Tongdaxin clutter', () => {
     const core = INDICATOR_CATALOG.filter((i) => i.tier === 'core')
     const aux = INDICATOR_CATALOG.filter((i) => i.tier === 'aux')
-    expect(core).toHaveLength(11)
+    expect(core).toHaveLength(19)
     expect(aux.length).toBeGreaterThanOrEqual(13)
     expect(findIndicatorMeta('AFC')?.defaultParams).toEqual([10, 100, 1])
     expect(findIndicatorMeta('AFC')?.category).toBe('QMV Cốt lõi')

@@ -33,8 +33,10 @@ export const SymbolSearchModal: React.FC = () => {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<string>('all')
   const [results, setResults] = useState<SymbolSearchResult[]>([])
+  const [resolvedQuery, setResolvedQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [highlightIdx, setHighlightIdx] = useState(0)
+  const searchSeqRef = useRef(0)
 
   // Open/close native <dialog> via showModal() + Safari/WebKit light-dismiss fallback
   useEffect(() => {
@@ -42,13 +44,18 @@ export const SymbolSearchModal: React.FC = () => {
     if (!dlg) return
     if (open) {
       setQuery(initialQuery)
+      setResolvedQuery('\0__pending__')
       setHighlightIdx(0)
       if (!dlg.open) {
         dlg.showModal()
       }
       window.setTimeout(() => inputRef.current?.focus(), 0)
-    } else if (dlg.open) {
-      dlg.close()
+    } else {
+      setQuery('')
+      setResolvedQuery('\0__pending__')
+      if (dlg.open) {
+        dlg.close()
+      }
     }
   }, [open, initialQuery])
 
@@ -89,23 +96,23 @@ export const SymbolSearchModal: React.FC = () => {
 
   useEffect(() => {
     if (!open) return
-    let active = true
+    const seq = ++searchSeqRef.current
     setLoading(true)
     const timer = window.setTimeout(() => {
       void api
         .searchSymbols(query, category, 50)
         .then((hits) => {
-          if (active) {
+          if (seq === searchSeqRef.current) {
             setResults(hits)
+            setResolvedQuery(query)
             setHighlightIdx(0)
           }
         })
         .finally(() => {
-          if (active) setLoading(false)
+          if (seq === searchSeqRef.current) setLoading(false)
         })
     }, 80)
     return () => {
-      active = false
       window.clearTimeout(timer)
     }
   }, [open, query, category])
@@ -113,6 +120,8 @@ export const SymbolSearchModal: React.FC = () => {
   const formulaCandidate = isFormulaExpressionQuery(query) ? query.trim().toUpperCase() : null
 
   const selectItem = (item: SymbolSearchResult) => {
+    setQuery('')
+    setResolvedQuery('\0__pending__')
     setActiveTicker(item.ticker)
     closeSymbolSearch()
   }
@@ -133,8 +142,16 @@ export const SymbolSearchModal: React.FC = () => {
       e.preventDefault()
       if (formulaCandidate) {
         selectFormula(formulaCandidate)
-      } else if (results[highlightIdx]) {
+      } else if (resolvedQuery === query && results[highlightIdx]) {
         selectItem(results[highlightIdx])
+      } else if (query.trim()) {
+        const snapQuery = query
+        const snapCat = category
+        void api.searchSymbols(snapQuery, snapCat, 10).then((hits) => {
+          if (hits[0]) {
+            selectItem(hits[0])
+          }
+        })
       }
     }
   }
@@ -174,7 +191,10 @@ export const SymbolSearchModal: React.FC = () => {
           ref={inputRef}
           type="text"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setResolvedQuery('\0__pending__')
+            setQuery(e.target.value)
+          }}
           onKeyDown={handleKeyDown}
           placeholder="Nhập mã hoặc công thức (VD: FPT, SSI / VNINDEX, VN30F1! - VN30)..."
           className="flex-1 bg-transparent border-0 outline-none text-[14px]"

@@ -7,6 +7,7 @@
  */
 import type { IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
 import type { QmvRealChartSeriesDto } from '../../types/market'
+import { computeQmvBlackboxProxyV2 } from './qmvPaUnifiedIndicators'
 
 const qmvSeriesBySymbol = new Map<string, QmvRealChartSeriesDto>()
 
@@ -99,28 +100,15 @@ export const qmvStockBbIndicator: IndicatorTemplate<QmvStockBbChartPt> = {
         }
       })
     }
-    // Transparent OHLCV Proxy fallback (never claims `qmv_real`!)
-    const rawFlow: number[] = dataList.map((b, i) => {
-      const rng = Math.max(1e-9, b.high - b.low)
-      const clv = ((b.close - b.low) - (b.high - b.close)) / rng
-      const ret = i > 0 && dataList[i - 1].close > 0 ? (b.close - dataList[i - 1].close) / dataList[i - 1].close : 0
-      return 50 + clv * 25 + Math.max(-1, Math.min(1, ret * 14)) * 25
-    })
-    return dataList.map((_, i) => {
-      const avg = (w: number) => {
-        const s = Math.max(0, i - w + 1)
-        let sum = 0
-        for (let j = s; j <= i; j++) sum += rawFlow[j]
-        return sum / (i - s + 1)
-      }
-      return {
-        tmc: avg(5),
-        tma20: avg(20),
-        tma50: avg(50),
-        dspi: avg(10),
-        isReal: 0,
-      }
-    })
+    // Transparent OHLCV Proxy v2 fallback (`alpha = 1.15`, damped `Z50_Safe` — never claims `qmv_real`!)
+    const proxy = computeQmvBlackboxProxyV2(dataList, 1.15)
+    return proxy.map((pt) => ({
+      tmc: pt.tmc,
+      tma20: pt.tma20,
+      tma50: pt.tma50,
+      dspi: pt.dspiScaled,
+      isReal: 0,
+    }))
   },
   createTooltipDataSource: ({ indicator, crosshair }) => {
     const idx = crosshair.dataIndex

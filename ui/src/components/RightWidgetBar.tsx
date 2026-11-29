@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   BellPlus,
+  Compass,
   Edit3,
   Eye,
   EyeOff,
@@ -30,6 +31,7 @@ import type {
   WatchlistQuoteSnapshot,
 } from '../types/market'
 import { playAlertChime } from '../utils/alertSound'
+import { QmvPaCopilotPanel } from './QmvPaCopilotPanel'
 import { YumekoQmvPanel } from './YumekoQmvPanel'
 
 const DRAWING_LABELS: Record<string, string> = {
@@ -545,46 +547,54 @@ export const RightWidgetBar: React.FC = () => {
     setAlertMessage('')
   }
 
+  const isDojoBlindUnrevealed = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
+
   return (
     <aside
       aria-label="Bảng Danh mục theo dõi và Cảnh báo"
-      className="flex flex-col shrink-0 h-full overflow-hidden"
+      className="flex flex-col shrink-0 h-full overflow-y-hidden overflow-x-hidden"
       style={{
         width: rightPanelWidth,
         backgroundColor: 'var(--tv-bg-panel)',
         borderLeft: '1px solid var(--tv-border)',
       }}
     >
-      {/* Right Rail Mode Switcher Tabs */}
+      {/* Right Rail Mode Switcher Tabs (`BUG-V32-001` 5-col zero-overflow grid) */}
       <div
-        className="flex items-center justify-between px-1 shrink-0"
-        style={{ height: 34, borderBottom: '1px solid var(--tv-border)' }}
+        className="flex items-center justify-between gap-0.5 px-1 shrink-0 overflow-hidden"
+        style={{ height: 38, borderBottom: '1px solid var(--tv-border)' }}
       >
-        <div role="tablist" aria-label="Chuyển đổi bảng phải" className="flex items-center h-full min-w-0">
+        <div role="tablist" aria-label="Chuyển đổi bảng phải" className="grid grid-cols-5 flex-1 min-w-0 h-full gap-0.5">
           <button
             type="button"
             role="tab"
             id="rw-tab-watchlist"
+            aria-label="Danh mục"
             aria-selected={rightTab === 'watchlist'}
-            className="tv-tab px-1.5 text-[11px] gap-1 whitespace-nowrap"
+            title="Danh mục theo dõi (Watchlist)"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => setRightTab('watchlist')}
           >
-            <List className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>Danh mục</span>
+            <List className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
+            <span className="max-w-full truncate">Danh mục</span>
           </button>
           <button
             type="button"
             role="tab"
             id="rw-tab-alerts"
+            aria-label="Cảnh báo"
             aria-selected={rightTab === 'alerts'}
-            className="tv-tab px-1.5 text-[11px] gap-1 whitespace-nowrap"
+            title="Cảnh báo giá & tín hiệu kỹ thuật"
+            className="tv-tab relative min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => setRightTab('alerts')}
           >
-            <Bell className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>Cảnh báo</span>
+            <Bell className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
+            <span className="max-w-full truncate">Cảnh báo</span>
             {armedAlertsCount > 0 && (
               <span
-                className="px-1 rounded-full text-[9px] font-semibold"
+                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[8px] font-bold leading-tight"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 {armedAlertsCount}
@@ -595,26 +605,43 @@ export const RightWidgetBar: React.FC = () => {
             type="button"
             role="tab"
             id="rw-tab-objects"
+            aria-label="Đối tượng"
             aria-selected={rightTab === 'objects'}
-            className="tv-tab px-1.5 text-[11px] gap-1 whitespace-nowrap"
+            title="Cây đối tượng hình vẽ & chỉ báo"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => {
               setRightTab('objects')
               reloadTickerDrawings()
             }}
           >
-            <Layers className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>Đối tượng</span>
+            <Layers className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
+            <span className="max-w-full truncate">Đối tượng</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="rw-tab-copilot"
+            aria-label="Co-Pilot"
+            aria-selected={rightTab === 'copilot'}
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            onClick={() => setRightTab('copilot')}
+            title="Chẩn đoán Tam Hợp QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
+          >
+            <Compass className="w-[13px] h-[13px] shrink-0" style={{ color: 'var(--tv-cyan-text)' }} aria-hidden="true" />
+            <span className="max-w-full truncate">Co-Pilot</span>
           </button>
           <button
             type="button"
             role="tab"
             id="rw-tab-yumeko"
+            aria-label="Yumeko"
             aria-selected={rightTab === 'yumeko'}
-            className="tv-tab px-1.5 text-[11px] gap-1 whitespace-nowrap"
+            title="Cầu nối Chỉ Đọc Yumeko Top-Down & Xuất KT01"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => setRightTab('yumeko')}
           >
-            <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>Yumeko</span>
+            <Sparkles className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
+            <span className="max-w-full truncate">Yumeko</span>
           </button>
         </div>
 
@@ -629,6 +656,28 @@ export const RightWidgetBar: React.FC = () => {
       </div>
 
       {rightTab === 'watchlist' ? (
+        isDojoBlindUnrevealed ? (
+          <div
+            role="tabpanel"
+            aria-labelledby="rw-tab-watchlist"
+            className="flex flex-col items-center justify-center flex-1 min-h-0 p-4 text-center gap-2 text-[11px]"
+            style={{ color: 'var(--tv-text-secondary)' }}
+          >
+            <div
+              className="px-2.5 py-1.5 rounded font-bold text-[11.5px]"
+              style={{
+                backgroundColor: 'rgba(251, 192, 45, 0.14)',
+                border: '1px solid rgba(180, 83, 9, 0.35)',
+                color: 'var(--tv-warn-text)',
+              }}
+            >
+              🔒 Đang Thi Mù Dojo — Ẩn Danh Mục Chống Lộ Đề
+            </div>
+            <p className="m-0 leading-relaxed">
+              Toàn bộ danh sách mã theo dõi ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang được che kín để không lộ mã thật hay bối cảnh thị trường. Nhấn <strong>&ldquo;Lật Mở Mã Thật&rdquo;</strong> trên thanh Dojo sau khi hoàn tất bài tập.
+            </p>
+          </div>
+        ) : (
         <div role="tabpanel" aria-labelledby="rw-tab-watchlist" className="flex flex-col flex-1 min-h-0">
           {/* Watchlist Category Selector + Rename/Delete + Flag Filter + Add Symbol/Section (Wave 5 Pro) */}
           <div className="p-2 space-y-1.5 shrink-0" style={{ borderBottom: '1px solid var(--tv-border)' }}>
@@ -1122,6 +1171,7 @@ export const RightWidgetBar: React.FC = () => {
             )}
           </div>
         </div>
+        )
       ) : rightTab === 'alerts' ? (
         /* Alerts 2.0 Panel: Price / Indicator / 123 QMV Signals / Confluence + Logs + Telegram/Webhook (Wave 3) */
         <div role="tabpanel" aria-labelledby="rw-tab-alerts" className="flex flex-col flex-1 min-h-0">
@@ -1689,6 +1739,8 @@ export const RightWidgetBar: React.FC = () => {
             </>
           )}
         </div>
+      ) : rightTab === 'copilot' ? (
+        <QmvPaCopilotPanel />
       ) : rightTab === 'yumeko' ? (
         <YumekoQmvPanel />
       ) : (

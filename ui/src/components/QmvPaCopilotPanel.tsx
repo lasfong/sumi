@@ -1,0 +1,455 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Activity,
+  AlertTriangle,
+  Ban,
+  Compass,
+  Crosshair,
+  Dna,
+  EyeOff,
+  Layers,
+  RefreshCw,
+  ShieldAlert,
+  TrendingUp,
+} from 'lucide-react'
+import * as api from '../api/tauri'
+import { useWorkspaceStore } from '../store/workspaceStore'
+import type { QmvPaCopilotResponseDto } from '../types/market'
+
+function fmtPrice(v: number | null | undefined, isBlind: boolean): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+  if (isBlind || Math.abs(v) < 2000) {
+    return v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  }
+  return Math.round(v).toLocaleString('en-US')
+}
+
+export const QmvPaCopilotPanel: React.FC = () => {
+  const panes = useWorkspaceStore((s) => s.panes)
+  const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replay = useWorkspaceStore((s) => s.replay)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const pushToast = useWorkspaceStore((s) => s.pushToast)
+
+  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const [data, setData] = useState<QmvPaCopilotResponseDto | null>(null)
+  const [loading, setLoading] = useState(false)
+  const requestSeqRef = useRef(0)
+
+  const refresh = useCallback(async () => {
+    const tk = activePane?.ticker
+    if (!tk) return
+    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+    const seq = ++requestSeqRef.current
+    setLoading(true)
+    try {
+      const res = await api.computeQmvPaCopilot(
+        tk,
+        activePane.interval,
+        yumekoAsOf,
+      )
+      if (seq !== requestSeqRef.current) return
+      setData(res)
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return
+      pushToast('error', `Không thể tính QMV/PA Co-Pilot: ${String(err)}`)
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [activePane?.ticker, activePane?.interval, yumekoAsOf, replay?.active, pushToast])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed])
+
+  const diag = data?.diagnosis ?? null
+  const isBlind = Boolean(
+    data?.blindMasked || (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed),
+  )
+  const isHardVeto =
+    diag?.actionStance === 'STAND_ASIDE_OR_REDUCE' || diag?.actionStance === 'AVOID'
+  const isShortS11 = Boolean(diag?.actionStance?.includes('SHORT'))
+
+  const handleEnableTamHopOverlays = () => {
+    const specs = [
+      { name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+      { name: 'PA_NUKIDA_123BO', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+      { name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+      { name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
+    ]
+    let added = 0
+    for (const sp of specs) {
+      if (!activePane.indicators.some((i) => i.name === sp.name)) {
+        addIndicatorToActivePane(sp)
+        added++
+      }
+    }
+    pushToast(
+      'success',
+      added > 0
+        ? `Đã bật ${added} lớp phủ Tam Hợp (Medio Keylevel + Nukida 123BO + VPA SMA5)`
+        : 'Bộ lớp phủ Tam Hợp đã hiển thị sẵn trên biểu đồ',
+    )
+  }
+
+  const handleSendToTradePlanner = () => {
+    if (!diag || isHardVeto) return
+    const bo = diag.paNukida.active123bo
+    if (isShortS11 || bo?.direction === 'short') {
+      const entry = bo?.direction === 'short' ? bo.touchLine : diag.lastClose
+      const rawSl =
+        bo?.direction === 'short'
+          ? bo.stopLoss
+          : (diag.paMedio.borrowedTightSl ??
+            diag.paMedio.impKeylevel ??
+            diag.qmvZones.resistanceZoneMid ??
+            entry * 1.02)
+      const sl = rawSl > entry ? rawSl : entry * 1.015
+      const oneR = Math.max(Math.abs(sl - entry), entry * 0.01)
+      const tp =
+        diag.qmvZones.supportZoneMid && diag.qmvZones.supportZoneMid < entry - oneR
+          ? diag.qmvZones.supportZoneMid
+          : Math.max(0.1, entry - diag.foxDna.optimalFixedR * oneR)
+      openTradePlanner({
+        ticker: activePane.ticker,
+        side: 'SHORT',
+        entryPrice: entry,
+        stopLoss: sl,
+        targetPrice: tp,
+      })
+      return
+    }
+
+    const entry = bo ? bo.touchLine : diag.lastClose
+    const rawSl =
+      bo?.stopLoss ??
+      diag.paMedio.borrowedTightSl ??
+      diag.paMedio.impKeylevel ??
+      diag.qmvZones.supportZoneMid ??
+      diag.lastClose * 0.95
+    const sl = rawSl < entry ? rawSl : entry * 0.96
+    const oneR = Math.max(Math.abs(entry - sl), entry * 0.02)
+    const tp =
+      diag.qmvZones.resistanceZoneMid && diag.qmvZones.resistanceZoneMid > entry + oneR
+        ? diag.qmvZones.resistanceZoneMid
+        : entry + diag.foxDna.optimalFixedR * oneR
+    openTradePlanner({
+      ticker: activePane.ticker,
+      side: 'LONG',
+      entryPrice: entry,
+      stopLoss: sl,
+      targetPrice: tp,
+    })
+  }
+
+  return (
+    <div
+      role="tabpanel"
+      aria-labelledby="rw-tab-copilot"
+      className="flex flex-col flex-1 min-h-0 overflow-y-auto overflow-x-hidden tv-scroll p-2 space-y-2.5 text-[11px] tabular-nums"
+    >
+      {/* Header + Blind Isolation Banner */}
+      <div
+        className="p-2 rounded space-y-1.5"
+        style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+      >
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Compass className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-cyan-text)' }} />
+            <span className="font-semibold text-[11.5px] truncate">
+              Tam Hợp Co-Pilot ({isBlind ? replay?.blindDrill?.aliasCode ?? 'MÃ ẨN' : data?.ticker ?? activePane.ticker})
+            </span>
+          </div>
+          <button
+            type="button"
+            className="tv-icon-btn w-6 h-6 shrink-0"
+            onClick={() => void refresh()}
+            title="Cập nhật chẩn đoán QMV × Medio × Nukida"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+
+        {isBlind && (
+          <div
+            className="flex items-start gap-1.5 p-1.5 rounded text-[10px]"
+            style={{
+              backgroundColor: 'rgba(41, 98, 255, 0.14)',
+              border: '1px solid rgba(41, 98, 255, 0.35)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <EyeOff className="w-3.5 h-3.5 text-[#2962FF] shrink-0 mt-0.5" />
+            <span>
+              <strong>Khóa Cách Ly Luyện Mù:</strong> Chỉ tính toán nhân quả <code>≤ nến hiện tại</code> trên giá quy chuẩn <code>100.00</code>. Ẩn 100% mã thật, năm thật &amp; BCTC Yumeko.
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-1 pt-0.5">
+          <button
+            type="button"
+            onClick={handleEnableTamHopOverlays}
+            className="flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer min-w-0"
+          >
+            <Layers className="w-3 h-3 shrink-0" />
+            <span className="truncate">Bật Lớp Phủ PA+VPA</span>
+          </button>
+          <button
+            type="button"
+            disabled={!diag || isHardVeto}
+            onClick={handleSendToTradePlanner}
+            title={
+              isHardVeto
+                ? 'Cổng Chặn Cứng (Hard Structural Veto) đang kích hoạt — cấm mở vị thế Mua mới!'
+                : isShortS11
+                  ? 'Mở phiếu tính vị thế SHORT phái sinh S11 (SL trên Entry, TP dưới Entry)'
+                  : 'Mở phiếu kế hoạch lệnh chia 3 lô 1/3 chuẩn QMV'
+            }
+            className="flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[9.5px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
+            style={
+              isHardVeto
+                ? {
+                    backgroundColor: 'rgba(242, 54, 69, 0.14)',
+                    border: '1px solid rgba(242, 54, 69, 0.6)',
+                    color: '#F23645',
+                  }
+                : isShortS11
+                  ? {
+                      backgroundColor: '#F23645',
+                      border: '1px solid #F23645',
+                      color: '#FFFFFF',
+                    }
+                  : {
+                      backgroundColor: '#089981',
+                      border: '1px solid #089981',
+                      color: '#FFFFFF',
+                      opacity: !diag ? 0.5 : 1,
+                    }
+            }
+          >
+            {isHardVeto ? <Ban className="w-3 h-3 shrink-0" /> : <Crosshair className="w-3 h-3 shrink-0" />}
+            <span className="truncate">
+              {isHardVeto
+                ? 'Cấm Mua (Hard Veto)'
+                : isShortS11
+                  ? 'Phiếu SHORT S11'
+                  : 'Lập Phiếu Lệnh 1/3'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {diag && (
+        <>
+          {/* 1. Unified Stance & Fox Advocate Warnings */}
+          <div
+            className="p-2 rounded space-y-1.5"
+            style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-cyan-text)' }}>
+                Phán Quyết Tam Hợp 6 Bước
+              </span>
+              <span
+                className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                style={{
+                  backgroundColor:
+                    diag.actionStance === 'AVOID' || diag.actionStance === 'STAND_ASIDE_OR_REDUCE'
+                      ? 'rgba(242, 54, 69, 0.2)'
+                      : diag.actionStance.includes('STRONG') || diag.actionStance.includes('DIAMOND')
+                        ? 'rgba(8, 153, 129, 0.2)'
+                        : 'rgba(251, 192, 45, 0.18)',
+                  color:
+                    diag.actionStance === 'AVOID' || diag.actionStance === 'STAND_ASIDE_OR_REDUCE'
+                      ? '#F23645'
+                      : diag.actionStance.includes('STRONG') || diag.actionStance.includes('DIAMOND')
+                        ? '#089981'
+                        : 'var(--tv-warn-text)',
+                }}
+              >
+                {diag.qmvBlackbox.stars}★ · {diag.qmvBlackbox.starMomentum === 'tot_hon' ? 'Tốt hơn ↑' : diag.qmvBlackbox.starMomentum === 'kem_hon' ? 'Kém hơn ↓' : 'Ổn định'}
+              </span>
+            </div>
+            <div className="font-semibold text-[11.5px]">{diag.actionLabelVi}</div>
+
+            {diag.foxAdvocateWarnings.length > 0 && (
+              <div className="space-y-1 pt-1 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                {diag.foxAdvocateWarnings.map((w, idx) => (
+                  <div key={idx} className="flex items-start gap-1 text-[10px]" style={{ color: 'var(--tv-warn-text)' }}>
+                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Medio Structure & Important Keylevel */}
+          <div
+            className="p-2 rounded space-y-1"
+            style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#089981]">
+                <TrendingUp className="w-3 h-3" />
+                <span>Cấu Trúc Medio (48 Bài)</span>
+              </span>
+              <span className="text-[10px] font-semibold">
+                {diag.paMedio.trend === 'uptrend'
+                  ? 'Uptrend ↑'
+                  : diag.paMedio.trend === 'downtrend'
+                    ? 'Downtrend ↓'
+                    : 'Sideways'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Keylevel QT:</span>
+              <span className="text-right font-semibold">
+                {fmtPrice(diag.paMedio.impKeylevel, isBlind)}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>KL Sóng Hồi:</span>
+              <span className="text-right">
+                {fmtPrice(diag.paMedio.pullbackImpKeylevel, isBlind)}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Fibo 0.50 – 0.618:</span>
+              <span className="text-right">
+                {fmtPrice(diag.paMedio.fibo50Level, isBlind)} – {fmtPrice(diag.paMedio.fibo618Level, isBlind)}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Số nhịp đẩy:</span>
+              <span className="text-right font-medium">
+                {diag.paMedio.impulseLegCount} {diag.paMedio.lateTrendParadoxWarning ? '⚠ Già sóng' : ''}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1 pt-1">
+              {diag.paMedio.diamondConfluence && (
+                <span className="px-1.5 py-0 rounded text-[9.5px] font-bold bg-[#FBC02D] text-black">
+                  💎 Hợp Lưu Kim Cương
+                </span>
+              )}
+              {diag.paMedio.pullbackEndedTrigger && (
+                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#089981] text-white">
+                  CHoCH Kết Thúc Hồi
+                </span>
+              )}
+              {diag.paMedio.falseBreakTrap && (
+                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#FF9800] text-black">
+                  Bẫy Phá Vỡ Giả 2 Nến
+                </span>
+              )}
+              {diag.paMedio.filledGapNoise && (
+                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#AB47BC] text-white">
+                  Lọc Nhiễu GAP Lấp Ngay
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 3. Nukida 123BO & QMV VPA SMA5 */}
+          <div
+            className="p-2 rounded space-y-1"
+            style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold" style={{ color: 'var(--tv-cyan-text)' }}>
+                <Activity className="w-3 h-3" />
+                <span>Nukida 123BO × QMV VPA</span>
+              </span>
+              <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                Nút {diag.qmvCycle.nodeNumber}/8 · R:R {(diag.qmvZones.causalRrRatio ?? 0).toFixed(2)}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+              <span style={{ color: 'var(--tv-text-secondary)' }}>123BO Hiện tại:</span>
+              <span className="text-right font-semibold">
+                {diag.paNukida.active123bo
+                  ? `${diag.paNukida.active123bo.direction.toUpperCase()} @ ${fmtPrice(diag.paNukida.active123bo.touchLine, isBlind)}`
+                  : diag.paNukida.pendingRetestTouchLine != null
+                    ? `Chờ Retest @ ${fmtPrice(diag.paNukida.pendingRetestTouchLine, isBlind)} (SL ${fmtPrice(diag.paNukida.pendingRetestStopLoss, isBlind)})`
+                    : 'Đang chờ mẫu hình'}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>RVol / SMA(Vol,5):</span>
+              <span className="text-right font-medium">
+                {diag.qmvVpa.rvolSma5 != null ? `${diag.qmvVpa.rvolSma5.toFixed(2)}x` : '—'}{' '}
+                {diag.paNukida.vpaSma5Confirmed ? '✓' : ''}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Trạng thái VPA:</span>
+              <span className="text-right truncate">{diag.qmvVpa.vpaState}</span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Z50_Safe (T+ / Sóng):</span>
+              <span className="text-right">
+                {diag.qmvBlackbox.z50SafeT05.toFixed(1)} / {diag.qmvBlackbox.z50SafeT20.toFixed(1)}
+              </span>
+            </div>
+            {(diag.paNukida.isFingerPattern || diag.paNukida.wickSweepPenalty) && (
+              <div className="flex flex-wrap gap-1 pt-1">
+                {diag.paNukida.isFingerPattern && (
+                  <span className="px-1.5 py-0 rounded text-[9.5px] font-bold bg-[#00BCD4] text-black">
+                    🖐 Mô Hình Ngón Tay (+ · Room {diag.paNukida.roomToOppR.toFixed(1)}R)
+                  </span>
+                )}
+                {diag.paNukida.wickSweepPenalty && (
+                  <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#F23645] text-white">
+                    ⚠ Quét Râu Đường Chạm (-Điểm)
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 4. Fox DNA Behavioral Profile */}
+          <div
+            className="p-2 rounded space-y-1.5"
+            style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#AB47BC]">
+                <Dna className="w-3 h-3" />
+                <span>Hồ Sơ Tính Nết Cáo (Fox DNA)</span>
+              </span>
+              {diag.foxDna.isBoCungManipulated && (
+                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[9px] font-bold bg-[#F23645] text-white">
+                  <ShieldAlert className="w-2.5 h-2.5" />
+                  <span>BO CUNG</span>
+                </span>
+              )}
+            </div>
+            <div className="text-[10.5px] font-medium">{diag.foxDna.behavioralLabelVi}</div>
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+              {!isBlind && (
+                <>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Beta Tăng / Giảm:</span>
+                  <span className="text-right">
+                    {diag.foxDna.upsideBeta.toFixed(2)} / {diag.foxDna.downsideBeta.toFixed(2)}
+                  </span>
+                </>
+              )}
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Breakout Thật T+3:</span>
+              <span
+                className="text-right font-semibold"
+                style={{ color: diag.foxDna.trueBreakoutT3RatePct >= 50 ? '#089981' : '#F23645' }}
+              >
+                {diag.foxDna.trueBreakoutT3RatePct.toFixed(0)}% (Xịt {diag.foxDna.bullTrapT3RatePct.toFixed(0)}%)
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Fixed R Tối Ưu (MFE):</span>
+              <span className="text-right font-bold" style={{ color: 'var(--tv-cyan-text)' }}>
+                {diag.foxDna.optimalFixedR.toFixed(1)}R
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>MA &amp; Dao động hợp vía:</span>
+              <span className="text-right font-medium">
+                MA{diag.foxDna.bestRespectingMa} · {diag.foxDna.bestOscillator}
+              </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Playbook sở trường:</span>
+              <span className="text-right font-semibold text-[#2962FF]">
+                {diag.foxDna.recommendedPlaybooks.join(', ')}
+              </span>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

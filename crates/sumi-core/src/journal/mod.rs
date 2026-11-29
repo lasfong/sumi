@@ -9,6 +9,7 @@
 
 pub mod ledger;
 pub mod market_rules;
+pub mod nukida_stats;
 pub mod planner;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,11 @@ pub use market_rules::{
     round_up_to_tick, snap_to_nearest_tick, step_one_tick_above, step_one_tick_below,
     tick_size_at_price, us_nyse_regular_close_tod_utc, vn_trading_days_between,
 };
+pub use nukida_stats::{
+    NukidaEntryTriggerKind, NukidaFactorAuditRecord, NukidaQuarantineStatsReport,
+    compute_nukida_quarantined_journal_stats,
+};
 pub use planner::{
-    PlanWarning, TradePlanComputed, TradePlanError, TradePlanInput, compute_trade_plan,
+    PlanWarning, TradePlanComputed, TradePlanError, TradePlanInput, TrancheOrderTicket,
+    compute_qmv_tranche_tickets, compute_trade_plan,
 };

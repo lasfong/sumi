@@ -113,19 +113,26 @@ Biến việc luyện tập và kiểm thử thành một quá trình đối tho
 
 ## CHƯƠNG 4 — THIẾT KẾ KỸ THUẬT CHI TIẾT: AI RUNTIME (`ACP`), KNOWLEDGE, SKILLS, MEMORY & 14 MCP TOOLS
 
-### 4.1. Sơ đồ Kiến trúc Kỹ thuật Nội bộ của `Sumi Agent` trong Workspace Sumi
+### 4.1. Sơ đồ Kiến trúc Kỹ thuật Nội bộ của `Sumi Agent` trong Workspace `Sumi v3.1.0+`
 
-Để giữ nguyên tính gọn nhẹ, an toàn và hiệu năng cao của Sumi, chúng ta bổ sung **03 crate Rust nhỏ gọn, tách biệt trách nhiệm rõ ràng** bên cạnh `sumi-core` và `sumi-data`:
+Kế thừa trọn vẹn cấu trúc 5 crate hiện có của **`Sumi v3.1.0`** (`sumi-core`, `sumi-data`, `sumi-yumeko-bridge`, `sumi-cli`, `sumi-desktop` — tuân thủ tuyệt đối các ranh giới bảo mật trong [AGENTS.md](file:///Users/mizuhara/workspace/sumi/AGENTS.md)), chúng ta bổ sung **02 crate chuyên trách về Trí nhớ & ACP Runtime** và nâng cấp trực tiếp hệ thống MCP trong `sumi-cli` (hoặc module MCP dùng chung):
 
 ```
 /Users/mizuhara/workspace/sumi/crates/
-├── sumi-core/          (Đã có — Thuần f64/i64, wasm32-clean: Indicators, Scanner, Backtest T+2, Dojo Scorer)
-├── sumi-data/          (Đã có — SQLite OHLCV Cache, CafeF, TradingView WS + YumekoReadOnlyBridge)
-├── sumi-agent-memory/  (MỚI — SQLite FTS5 Knowledge Graph, Progressive Skills, Bi-Temporal Memory & Skill Ledger)
-├── sumi-mcp/           (MỚI — Local Stdio JSON-RPC 2.0 MCP Server cung cấp 14 QMV/Quant Tools < 6 KB)
-├── sumi-agent-acp/     (MỚI — Kế thừa chuẩn Yumeko/OpenMausBot: Pooled `agy acp` Client, OAuth, Stream, Policy)
-└── sumi-desktop/       (Đã có — Tauri 2 Commands nối UI React với Chart, Backtest, Dojo & Sumi Agent Drawer)
+├── sumi-core/           (Đã có — Thuần f64/i64, không I/O: 9 Custom Indicators, Scanner, Backtest T+2/T+0, Fox DNA, Dojo)
+├── sumi-data/           (Đã có — SQLite OHLCV Cache, CafeF Raw+Splits, TradingView WS, Cross-platform paths)
+├── sumi-yumeko-bridge/  (Đã có v3.1.0 — Read-Only SQLite Bridge sang Yumeko, Scale Guard, KT01 Verdict + mở rộng M-Score & 9-Ball Division)
+├── sumi-agent-memory/   (MỚI — SQLite FTS5 Knowledge Graph QMV×Medio×Nukida, 12 Progressive Skills, PIT Memory & Skill Ledger)
+├── sumi-agent-acp/      (MỚI — Kế thừa chuẩn Yumeko/OpenMausBot: Pooled `agy acp` Client, OAuth, Stream Isolation, Fail-Closed Policy)
+├── sumi-cli/            (Đã có v3.1.0 — Giữ nguyên 100% 5 MCP tools cũ của `sumi mcp` + mở rộng đủ 14 Agent MCP Tools `< 6 KB`)
+└── sumi-desktop/        (Đã có v3.1.0 — Tauri v2 Commands, VaultEnvelopeV1 Sync, Twin IPC + Sumi Agent Drawer `⌘J` & Arena)
 ```
+
+> [!IMPORTANT]
+> **Ranh giới Bảo mật & Tương thích Ngược Bắt buộc (`AGENTS.md`):**
+> 1. **Tương thích ngược `sumi mcp`:** Giữ nguyên tên và schema của cả 5 MCP tools đã xuất bản trong [mcp.rs](file:///Users/mizuhara/workspace/sumi/crates/sumi-cli/src/mcp.rs) (`sumi_kt01_analyze_symbol`, `sumi_mtf_screen`, `sumi_run_backtest`, `sumi_market_breadth_rrg`, `sumi_export_kt01_verdict`) để Yumeko / CLI ngoài gọi không bao giờ gãy; đăng ký nối tiếp các MCP tools mới của `Sumi Agent` ngay trên cùng hạ tầng JSON-RPC 2.0 `2025-03-26`.
+> 2. **Đường dẫn Đa nền tảng & Cô lập Kiểm thử:** Luôn dùng `sumi_data::paths::sumi_data_dir()` (`<SUMI_DATA_DIR>/agent_brain/` và `<SUMI_DATA_DIR>/acp-workspace/`). Mọi unit/integration test của `sumi-agent-memory` và `sumi-agent-acp` bắt buộc chạy trong `tempfile::TempDir` cô lập — **tuyệt đối không đọc/ghi `~/.config/sumi/*` hay `~/.config/yumeko/*` thật**.
+> 3. **Tôn trọng Khóa Cách ly `True Blind Replay Drill`:** Khi `blind_drill` đang bật và chưa `revealed`, tầng Rust tự động ép `as_of = replay_cutoff`, ẩn mã cổ phiếu thật (`MÃ ẨN`), khóa không lộ dữ liệu cơ bản/Yumeko và đính kèm `steering/mode_blind_dojo.md`.
 
 ### 4.2. Tổ chức Kho Tri Thức (`Knowledge`), Bộ Chỉ dẫn (`Steering`) & Kỹ năng (`Skills`)
 
@@ -159,7 +166,7 @@ Biến việc luyện tập và kiểm thử thành một quá trình đối tho
 ```
 
 #### Cơ chế Vận hành Tinh gọn Khác biệt với RAG Thông thường:
-1. **Không nhồi nhét toàn bộ 1.3 MB tài liệu vào Prompt:** Ở đầu mỗi phiên, Agent chỉ nhận `CONSTITUTION.md` (~2.5 KB) + bảng danh mục 9 dòng tên các `SKILL.md` (~600 bytes).
+1. **Không nhồi nhét toàn bộ 1.9 MB tài liệu vào Prompt:** Ở đầu mỗi phiên, Agent chỉ nhận `CONSTITUTION.md` (~2.8 KB) + bảng danh mục 12 dòng tên các `SKILL.md` (~800 bytes).
 2. **Đọc Kỹ năng Đúng Lúc (`Just-in-Time Skill Loading`):** Khi bạn hỏi *"Có nên bắt đáy HPG lúc này không?"*, Agent thấy khớp mô tả của `qmv-safe-bottom-s2`, liền gọi `sumi_skill_view("qmv-safe-bottom-s2")` để nạp đúng quy trình kiểm tra `Weekly EMA200 + 3 Đáy MACD + Kill Nến Đỏ` (~3 KB), và nếu cần tra cứu ví dụ thực tế của Thầy Hào trong buổi giảng `10/02/2026`, nó gọi tiếp `sumi_knowledge_search("bắt đáy MACD 3 đáy DBC MBB")` trên chỉ mục SQLite FTS5 (`unicode61` hỗ trợ tiếng Việt có dấu & không dấu dưới `1 ms`)!
 
 ### 4.3. Thiết kế Bộ 14 Công cụ Chuyên biệt của `Sumi Agent` (`sumi-mcp` — Kỷ luật `< 6 KB / kết quả`)
@@ -193,7 +200,7 @@ Mọi phép toán nặng (tính chỉ báo, quét 470 mã, mô phỏng `T+2` đa
    - *Cổng 1 (Máy kiểm toán định lượng):* Mọi bài học muốn nâng cấp thành quy tắc giao dịch trong `skills/learned/` bắt buộc phải chứng minh trên `WFO 5-Fold` ($\ge 30$ mẫu, `WFE >= 50%`, không vi phạm nguyên lý gốc `CONSTITUTION.md` như không bao giờ được phép bỏ `Stop-Loss` hay mua full 100% ở Chạm #1 rơi Vol lớn).
    - *Cổng 2 (Con người phê duyệt + Rollback 1 chạm):* Mọi quy tắc mới đều hiện thành thẻ thông báo rõ ràng kèm số liệu chứng minh để bạn bấm **`[Duyệt áp dụng]`** hoặc **`[Bác bỏ]`**, và luôn khôi phục lại bản cũ tức thì nhờ `skill_ledger.jsonl`.
 3. **Cách ly Thời gian Tuyệt đối khi Tự Thực hành & So găng (`Strict Causal Time-Wall`):** Khi chạy ở mốc lịch sử `as_of`, tầng `sumi-mcp` khóa cứng tham số trần thời gian ở cấp Rust — dù LLM có muốn hỏi giá ngày mai hay đọc bài học rút ra ở năm sau thì cơ sở dữ liệu cũng từ chối trả về.
-4. **Chế độ Dự phòng Nội bộ Khi Mạng/ACP Gián đoạn (`Deterministic Offline Fallback`):** Giống hệt thiết kế bền bỉ của Yumeko, ngay cả khi bạn đang trên máy bay không có Internet để gọi `agy acp`, bảng `Phiếu khám 6 bước`, `Xếp hạng Chiến lược S1..S8` và `Chấm điểm Dojo` bằng Rust vẫn hoạt động 100% offline tức thời!
+4. **Chế độ Dự phòng Nội bộ Khi Mạng/ACP Gián đoạn (`Deterministic Offline Fallback`):** Giống hệt thiết kế bền bỉ của Yumeko, ngay cả khi bạn đang trên máy bay không có Internet để gọi `agy acp`, bảng `Phiếu khám hợp nhất QMV + Medio + 123BO`, `Xếp hạng Chiến lược S1..S11` và `Chấm điểm Dojo` bằng Rust vẫn hoạt động 100% offline tức thời!
 
 ### 5.2. Thiết kế Giao diện Tương tác của `Sumi Agent` trên App Sumi
 Không làm biến dạng giao diện biểu đồ chuyên nghiệp hiện tại của Sumi, chúng ta tích hợp `Sumi Agent` cực kỳ tinh tế ở **2 chế độ hiển thị**:
@@ -210,5 +217,5 @@ Không làm biến dạng giao diện biểu đồ chuyên nghiệp hiện tại
 ### 5.3. Lộ trình Triển khai Nối tiếp Hoàn hảo (`Milestone M6 & M7`)
 Ghép nối liền mạch vào lộ trình 5 Milestones (`M1 -> M5`) đã thiết kế trong [05_SUMI_QMV_WORKSTATION_BRD.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/05_SUMI_QMV_WORKSTATION_BRD.md):
 - **Tại sao thứ tự `M1..M5` $\rightarrow$ `M6..M7` là tối ưu nhất?** Vì các chỉ báo QMV, `Fox DNA`, Bàn cờ 9 Quả Bóng, Sổ cái Backtest đa lô `T+2` và Phòng tập `Dojo` ở `M1..M5` chính là **"Đôi mắt, Đôi tay và Phòng thí nghiệm"** mà `Sumi Agent` sẽ gọi qua MCP! Khi công cụ nền đã sắc bén, lắp bộ não Agent vào ở `M6–M7` sẽ phát huy 100% uy lực ngay lập tức:
-  - **`Milestone M6` (`Sumi Agent Core, ACP Runtime, Skills & Interactive Chart Co-Pilot`):** Xây dựng `sumi-agent-acp` (kế thừa chuẩn `OpenMausBot`/Yumeko), `sumi-agent-memory` (FTS5 + 9 `Canonical QMV Skills` + Context Steering), `sumi-mcp` (nhóm công cụ Chẩn đoán 6 bước, Xếp hạng chiến lược `S1..S8`, Đề xuất & Vẽ kịch bản `RR > 1` lên biểu đồ, Tự động Backtest/WFO) và giao diện `Sumi Agent Co-Pilot Drawer` (`⌘J`).
-  - **`Milestone M7` (`Autonomous Dojo Self-Practice, Human-vs-Agent Arena & WFO-Gated Skill Evolution`):** Hoàn thiện vòng lặp tự thực hành đề thi mù cho Agent, bảng **Đấu trường Đối chiếu `Bạn vs. Sumi Agent`** (so sánh cả Backtest lẫn giải đề Dojo song song trên cùng biểu đồ), và cơ chế tự đúc kết `Learned Skills` qua cổng kiểm chứng `WFO` kèm `skill_ledger.jsonl` hoàn tác 1 chạm.
+  - **`Milestone M6` (`Sumi Agent Core, ACP Runtime, 12 Canonical Skills & Interactive Chart Co-Pilot`):** Xây dựng `sumi-agent-acp` (kế thừa chuẩn `OpenMausBot`/Yumeko), `sumi-agent-memory` (FTS5 trên trọn kho `QMV + Medio + Nukida` + 12 `Canonical Skills` + Context Steering), mở rộng MCP server `sumi mcp` (giữ nguyên 5 tools `v3.1.0` + bổ sung trọn bộ tools Chẩn đoán hợp nhất `QMV + Medio + 123BO`, Xếp hạng chiến lược `S1..S11`, Đề xuất & Vẽ kịch bản lên biểu đồ, Tự động Backtest/WFO/MFE) và giao diện `Sumi Agent Co-Pilot Drawer` (`⌘J`).
+  - **`Milestone M7` (`Autonomous Dojo Self-Practice, Human-vs-Agent Arena & WFO-Gated Skill Evolution`):** Hoàn thiện vòng lặp tự thực hành đề thi mù cho Agent, bảng **Đấu trường Đối chiếu `Bạn vs. Sumi Agent`** (so sánh cả Backtest lẫn giải đề Dojo song song trên cùng biểu đồ, tách riêng lỗi `"Vào sai quy tắc"` chuẩn Nukida), và cơ chế tự đúc kết `Learned Skills` qua cổng kiểm chứng `WFO` kèm `skill_ledger.jsonl` hoàn tác 1 chạm.

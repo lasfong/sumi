@@ -486,18 +486,33 @@ impl TradingSession {
         )
     }
 
+    /// Effective settlement venue for `T+2` lot lockup (`ExchangeVenue::Hose` when Blind Drill
+    /// runs normalized `100.00` prices under `UsEquities` with `enforce_vn_t2_lot_lock == true`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_settlement_venue(&self) -> crate::journal::ExchangeVenue {
+        if self.config.enforce_vn_t2_lot_lock
+            && matches!(self.config.venue, crate::journal::ExchangeVenue::UsEquities)
+        {
+            crate::journal::ExchangeVenue::Hose
+        } else {
+            self.config.venue
+        }
+    }
+
     #[inline]
     #[must_use]
     fn available_settled_long_qty_at(&self, candle_timestamp: i64) -> Option<f64> {
-        if !self.config.enforce_vn_t2_lot_lock || !self.config.venue.is_vn_cash_equity() {
+        let settle_venue = self.effective_settlement_venue();
+        if !self.config.enforce_vn_t2_lot_lock || !settle_venue.is_vn_cash_equity() {
             return None;
         }
         let eval_ts = crate::journal::causal_settlement_eval_timestamp(
             candle_timestamp,
-            self.config.venue,
+            settle_venue,
             self.config.base_timeframe_secs,
         );
-        let fifo = self.fifo_holding_summary(self.config.venue, eval_ts);
+        let fifo = self.fifo_holding_summary(settle_venue, eval_ts);
         Some(fifo.sellable_qty.max(0.0))
     }
 
@@ -506,15 +521,16 @@ impl TradingSession {
         candle_timestamp: i64,
         requested_qty: f64,
     ) -> Result<(), TradingError> {
-        if !self.config.enforce_vn_t2_lot_lock || !self.config.venue.is_vn_cash_equity() {
+        let settle_venue = self.effective_settlement_venue();
+        if !self.config.enforce_vn_t2_lot_lock || !settle_venue.is_vn_cash_equity() {
             return Ok(());
         }
         let eval_ts = crate::journal::causal_settlement_eval_timestamp(
             candle_timestamp,
-            self.config.venue,
+            settle_venue,
             self.config.base_timeframe_secs,
         );
-        let fifo = self.fifo_holding_summary(self.config.venue, eval_ts);
+        let fifo = self.fifo_holding_summary(settle_venue, eval_ts);
         let pending_sell_qty: f64 = self
             .orders
             .iter()

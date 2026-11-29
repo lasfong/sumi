@@ -12,8 +12,14 @@ pub mod ichimoku;
 pub mod market_profile;
 pub mod moving_averages;
 pub mod oscillators;
+pub mod pa_medio;
+pub mod pa_nukida;
 pub mod patterns;
 pub mod proxy_bb;
+pub mod qmv_cycle;
+pub mod qmv_regime_div;
+pub mod qmv_vpa;
+pub mod qmv_zones;
 pub mod relative_strength;
 pub mod volume_profile;
 pub mod vwap;
@@ -69,15 +75,33 @@ pub use oscillators::{
     RSI_REFERENCE_LEVELS, RsiIndicator, compute_atr, compute_macd, compute_macd_slices,
     compute_rsi, compute_rsi_slices, true_range,
 };
+pub use pa_medio::{
+    MedioPullbackKind, MedioStructureBarPoint, MedioTrendState, compute_pa_medio_structure,
+};
+pub use pa_nukida::{
+    CausalSwingBuffer, Nukida123BoBarPoint, Nukida123BoPattern, NukidaDirection, NukidaEntryMode,
+    NukidaLimitOrderState, NukidaSwingPivot, compute_pa_nukida_123bo, step_nukida_pending_limit,
+    validate_nukida_123bo_geometry,
+};
 pub use patterns::{
-    CandleGeometry, CandlePatternBarSummary, CandlestickPatternKind,
-    compute_candlestick_patterns_and_scores,
+    CandleGeometry, CandlePatternBarSummary, CandlestickPatternKind, QmvVnCandleClass,
+    QmvVnCandleEval, classify_qmv_vn_candle, compute_candlestick_patterns_and_scores,
+    compute_qmv_vn_candles,
 };
 pub use proxy_bb::{
     BBDirection, BBHorizon, BBRegime, DecomposedBarFlow, PROXY_BB_FIXED_BOUNDS_HINT,
     PROXY_BB_METHODOLOGY_VERSION, PROXY_BB_REFERENCE_LEVELS, ProxyBBBarPoint, ProxyBBHorizonPoint,
-    ProxyBBSeriesOutput, compute_proxy_bb_series, decompose_bar_ohlcv_proxy,
+    ProxyBBSeriesOutput, QmvBbStatus, QmvBearSignal, QmvBlackboxBarV2, QmvBlackboxSeriesV2,
+    QmvBullSignal, QmvStarMomentum, compute_damped_z50_series, compute_proxy_bb_series,
+    compute_qmv_blackbox_v2, decompose_bar_ohlcv_proxy,
 };
+pub use qmv_cycle::{
+    QmvCycleBarPoint, QmvCycleNode, QmvFoxRabbitPhase, QmvSentimentPhase,
+    compute_qmv_smart_money_cycle,
+};
+pub use qmv_regime_div::{QmvMarketMode, QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
+pub use qmv_vpa::{GhostMergedCandle, QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
+pub use qmv_zones::{QmvBoxSlopeKind, QmvZoneBarPoint, clip_panic_wicks, compute_qmv_zone_3touch};
 pub use relative_strength::{
     MAX_BENCHMARK_CARRY_SECONDS, RS_REFERENCE_LEVELS, RelativeStrengthOutput,
     compute_rebased_comparison_series, compute_relative_strength,
@@ -1885,4 +1909,87 @@ pub fn visible_series_bounds(
     }
 
     (min_v.is_finite() && max_v.is_finite()).then_some((min_v, max_v))
+}
+
+#[cfg(test)]
+mod unified_v32_causal_invariant_tests {
+    use super::*;
+
+    fn synthetic_market_series(len: usize) -> Vec<Candle> {
+        let mut price = 50_000.0_f64;
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        (0..len)
+            .map(|i| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 33) as f64) / ((1_u64 << 31) as f64) - 0.49;
+                let wave = ((i as f64) * 0.19).sin() * 0.018;
+                let open = price;
+                let close = (open * (1.0 + u * 0.032 + wave)).max(1_000.0);
+                let high = open.max(close) * (1.0 + ((seed & 0xFF) as f64) * 0.00008);
+                let low = open.min(close) * (1.0 - (((seed >> 8) & 0xFF) as f64) * 0.00008);
+                let volume = 500_000.0 + (((seed >> 16) & 0xFFFF) as f64) * 35.0;
+                price = close;
+                Candle {
+                    timestamp: 1_700_000_000 + (i as i64) * 86_400,
+                    date_label: format!("2025-03-{:02}", (i % 28) + 1),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                }
+            })
+            .collect()
+    }
+
+    /// Mandatory Invariant #1: `TEST-QMV-CAUSAL-PREFIX`
+    /// Verifies bit-exact (`==`) causal prefix invariance across all 5 stock-level QMV engines:
+    /// `candles[..=t]` produces the exact same output at index `t` as `candles[..N]` (`0%` look-ahead!).
+    #[test]
+    fn test_qmv_causal_prefix() {
+        let full = synthetic_market_series(130);
+        let full_vpa = compute_qmv_merged_vpa(&full, 0.07);
+        let full_zones = compute_qmv_zone_3touch(&full);
+        let full_cycle = compute_qmv_smart_money_cycle(&full);
+        let full_reg = compute_qmv_regime_ribbon_div(&full);
+        let full_bb = compute_qmv_blackbox_v2(&full, 1.15);
+
+        for t in [15_usize, 30, 55, 78, 104, 129] {
+            let prefix = &full[..=t];
+            assert_eq!(compute_qmv_merged_vpa(prefix, 0.07)[t], full_vpa[t]);
+            assert_eq!(compute_qmv_zone_3touch(prefix)[t], full_zones[t]);
+            assert_eq!(compute_qmv_smart_money_cycle(prefix)[t], full_cycle[t]);
+            assert_eq!(compute_qmv_regime_ribbon_div(prefix)[t], full_reg[t]);
+            assert_eq!(
+                compute_qmv_blackbox_v2(prefix, 1.15).bars[t],
+                full_bb.bars[t]
+            );
+        }
+    }
+
+    /// Mandatory Invariant #7: `TEST-PA-01-CAUSAL-PREFIX-NO-REPAINT`
+    /// Verifies bit-exact (`==`) causal prefix invariance & 0% repaint for both
+    /// `PA_MEDIO_KEYLEVEL_STRUCTURE` and `PA_NUKIDA_123BO_ENGINE`.
+    #[test]
+    fn test_pa_01_causal_prefix_no_repaint() {
+        let full = synthetic_market_series(140);
+        let full_medio = compute_pa_medio_structure(&full);
+        let full_nukida = compute_pa_nukida_123bo(&full);
+
+        for t in [8_usize, 24, 48, 72, 99, 125, 139] {
+            let prefix = &full[..=t];
+            assert_eq!(
+                compute_pa_medio_structure(prefix)[t],
+                full_medio[t],
+                "Medio structure repainted at t={t}"
+            );
+            assert_eq!(
+                compute_pa_nukida_123bo(prefix)[t],
+                full_nukida[t],
+                "Nukida 123BO engine repainted at t={t}"
+            );
+        }
+    }
 }

@@ -176,6 +176,7 @@ pub(crate) async fn reset_replay_broker_for_blind_drill(
     scaled_bars: Vec<OhlcvBar>,
     scaled_candles: Vec<Candle>,
     cut_idx: usize,
+    enforce_vn_t2_lot_lock: bool,
 ) -> DesktopResult<BrokerStateSnapshot> {
     let mut cfg = AccountConfig {
         initial_cash: 100_000.0,
@@ -183,8 +184,8 @@ pub(crate) async fn reset_replay_broker_for_blind_drill(
         tax_sell_bps: 10.0,
         slippage_bps: 2.0,
         apply_slippage_to_limits: false,
-        allow_short: false,
-        enforce_vn_t2_lot_lock: true,
+        allow_short: !enforce_vn_t2_lot_lock,
+        enforce_vn_t2_lot_lock,
         venue: ExchangeVenue::UsEquities,
         base_timeframe_secs: (iv.duration_ms() / 1_000).max(1),
         ..AccountConfig::default()
@@ -645,12 +646,17 @@ pub(crate) fn build_broker_snapshot(
         .map_or((0.0, 0_i64), |c| (c.close, c.timestamp));
 
     let venue = broker.session.config.venue;
+    let settle_venue = if broker.session.config.enforce_vn_t2_lot_lock {
+        broker.session.effective_settlement_venue()
+    } else {
+        ExchangeVenue::UsEquities
+    };
     let eval_ts = causal_settlement_eval_timestamp(
         mark_ts_secs,
-        venue,
+        settle_venue,
         broker.session.config.base_timeframe_secs,
     );
-    let fifo_summary = broker.session.fifo_holding_summary(venue, eval_ts);
+    let fifo_summary = broker.session.fifo_holding_summary(settle_venue, eval_ts);
     let metrics = broker.session.metrics(mark_price);
 
     let vn_band = SymbolKey::parse(&broker.ticker).ok().and_then(|sym_key| {
@@ -1114,6 +1120,14 @@ pub async fn broker_reset_account(
     let candles_clone = broker.base_candles.clone();
     broker.session.reset_at(&candles_clone, idx);
     if !replay_linked {
+        let _ = state
+            .workspace
+            .clear_broker_journal_state_for_ticker(&broker.ticker);
+        if !broker.ticker.eq_ignore_ascii_case(&ticker) {
+            let _ = state
+                .workspace
+                .clear_broker_journal_state_for_ticker(&ticker);
+        }
         persist_broker_snapshot(&state, &broker);
     }
     build_broker_snapshot(&state, &broker, replay_linked)

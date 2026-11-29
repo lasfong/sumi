@@ -6,6 +6,7 @@
 
 pub mod analytics;
 pub mod engine;
+pub mod m4_unified;
 pub mod metrics;
 pub mod monte_carlo;
 pub mod report_html;
@@ -25,12 +26,18 @@ pub use analytics::{
 };
 
 pub use engine::{
-    BacktestRunOptions, BacktestRunResult, MultiSymbolBattleReport, OpenBacktestPosition,
-    ParameterSweepReport, PresetBattleRow, SweepVariantRow, SymbolBattleRow,
+    BacktestRunOptions, BacktestRunResult, BacktestTrancheDto, MultiSymbolBattleReport,
+    OpenBacktestPosition, ParameterSweepReport, PresetBattleRow, SweepVariantRow, SymbolBattleRow,
     is_bucket_incomplete_at_close, is_bucket_incomplete_at_close_for_symbol,
     run_all_presets_battle, run_backtest, run_backtest_with_magnifier, run_backtest_with_options,
     run_multi_symbol_battle, run_multi_symbol_battle_with_close_cutoff,
     run_multi_symbol_battle_with_universe, run_parameter_sweep, run_pit_episodes_backtest,
+};
+pub use m4_unified::{
+    AblationStudyReport, AblationVariantRowDto, MfeOptimalRReport, MfeTargetRowDto,
+    SixPartInventoryConfig, SixPartInventoryReport, SixPartRotationEvent, TwoWayDerivativesConfig,
+    TwoWayDerivativesReport, compute_mfe_optimal_r_table, run_qmv_pa_ablation_study,
+    run_six_part_inventory_sim, run_two_way_derivatives_s11,
 };
 pub use metrics::{
     BacktestEquityPoint, BacktestExitReason, BacktestTearsheet, BacktestTrade,
