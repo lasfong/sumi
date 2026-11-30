@@ -1,7 +1,8 @@
 import React from 'react'
-import { Briefcase, ChevronDown, ChevronUp, Compass, FlaskConical, Maximize2, Minimize2, Radar } from 'lucide-react'
+import { Briefcase, ChevronDown, ChevronUp, Compass, FlaskConical, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { BottomDockTab } from '../types/market'
+import { ForwardScorecardTab } from './dock/ForwardScorecardTab'
 import { MarketBreadthRrgTab } from './dock/MarketBreadthRrgTab'
 import { PaperBrokerTab } from './dock/PaperBrokerTab'
 import { StockScreenerTab } from './dock/StockScreenerTab'
@@ -12,6 +13,7 @@ const DOCK_TABS: Array<{ id: BottomDockTab; label: string; Icon: React.Component
   { id: 'strategy', label: 'Kiểm định Chiến lược QMV (WFO / MC)', Icon: FlaskConical },
   { id: 'screener', label: 'Bộ lọc Kỹ thuật QMV (Screener)', Icon: Radar },
   { id: 'breadth', label: 'Thị trường & RRG (Heatmap)', Icon: Compass },
+  { id: 'scorecard', label: 'Sổ Tiền Kiểm (SHA-256)', Icon: ShieldCheck },
 ]
 
 export const BottomTradingDock: React.FC = () => {
@@ -91,6 +93,7 @@ export const BottomTradingDock: React.FC = () => {
           {bottomDockTab === 'strategy' && <StrategyTesterTab />}
           {bottomDockTab === 'screener' && <StockScreenerTab />}
           {bottomDockTab === 'breadth' && <MarketBreadthRrgTab />}
+          {bottomDockTab === 'scorecard' && <ForwardScorecardTab />}
         </div>
       )}
     </section>

@@ -10,7 +10,7 @@ export type GridLayoutKind = '1' | '2v' | '2h' | '3' | '4'
 
 export type MagnetMode = 'normal' | 'weak_magnet' | 'strong_magnet'
 
-export type BottomDockTab = 'paper' | 'strategy' | 'screener' | 'breadth'
+export type BottomDockTab = 'paper' | 'strategy' | 'screener' | 'breadth' | 'scorecard'
 
 export interface OhlcvBar {
   timestamp: number
@@ -765,7 +765,7 @@ export interface PortfolioBacktestInput {
   backtest: StrategyBacktestInput
   tickers: string[]
   qmvGroup?: string | null
-  weighting?: 'equal' | 'inverse_vol'
+  weighting?: 'equal' | 'inverse_vol' | 'active_leaders'
 }
 
 export interface PortfolioBacktestResponse {
@@ -2355,6 +2355,9 @@ export interface QmvPaCopilotResponseDto {
   interval: string
   blindMasked: boolean
   replayLocked: boolean
+  staleSessionsBehindVnindex?: number
+  blackboxProvenance?: 'qmv_real' | 'local_proxy_calibrated' | 'local_proxy_haircut50' | 'local_proxy' | 'blind_normalized' | string
+  blackboxWarningVi?: string | null
   diagnosis: QmvPaUnifiedDiagnosisDto | null
 }
 
@@ -2540,4 +2543,92 @@ export interface AgentSkillLabSnapshotDto {
   proposals: SkillEvolutionProposalDto[]
   ledgerEvents: SkillLedgerEventDto[]
   recentLessons: AgentLessonRecordDto[]
+}
+
+// ─── v3.2.1: Immutable SHA-256 Forward Shadow Scorecard (Sổ Tiền Kiểm Hàng Ngày) ───
+
+export interface ForwardShadowEntryDto {
+  entryId: string
+  sealMode: 'live_eod' | 'replay_60d_audit' | string
+  sealDate: string
+  sealedAtMs: number
+  ticker: string
+  moneyTier: string
+  sourceActor: string
+  strategyId: string
+  verdictKind: 'ACTIONABLE_LONG' | 'WAIT_LIMIT' | 'HARD_VETO' | string
+  orderType: 'LIMIT_TOUCH_LINE' | 'ATC_CLOSE' | 'NONE' | string
+  nineBallCeiling: string
+  guardChangeAlert: boolean
+  vnindexMatchedDate: boolean
+  blackboxProvenance: string
+  blackboxStars: number
+  signalClosePrice: number
+  plannedEntryPrice: number | null
+  stopLossPrice: number | null
+  targetTp1Price: number | null
+  dojoDisciplineScore: number
+  payloadSha256: string
+  sha256Valid: boolean
+  fillStatus: string
+  filledDate: string | null
+  filledPrice: number | null
+  retT3NetPct: number | null
+  retT10NetPct: number | null
+  retT20NetPct: number | null
+  realizedRT20: number | null
+  mfe20dPct: number | null
+  mae20dPct: number | null
+  vetoSavedLoss: boolean
+  statusStage: string
+  lastGradedBarDate: string | null
+}
+
+export interface PromotionGateCheckDto {
+  gateId: string
+  titleVi: string
+  passed: boolean
+  metricLabel: string
+  targetLabel: string
+}
+
+export interface ForwardScorecardDashboardDto {
+  sealMode: 'live_eod' | 'replay_60d_audit' | string
+  totalSealedEntries: number
+  distinctSealedDays: number
+  sha256AllVerified: boolean
+  tamperedEntriesCount: number
+  actionableFilledCount: number
+  settledT20TradesCount: number
+  cancelledAtoGapCount: number
+  hardVetoCount: number
+  hardVetoSettledCount: number
+  hardVetoTruePositivePct: number
+  hitRateT3Pct: number | null
+  hitRateT10Pct: number | null
+  hitRateT20Pct: number | null
+  avgNetRetT20Pct: number | null
+  profitFactor: number | null
+  expectancyR: number | null
+  shadowPortfolioReturnPct: number
+  shadowPortfolioMaxDdPct: number
+  avgDojoDisciplineScore: number
+  staleFreeDaysPct: number
+  qmvRealProvenancePct: number
+  macro03BuyViolations: number
+  promotionVerdict: 'READY_LIVE_CAPITAL' | 'SHADOW_ACCUMULATING_SAMPLES' | 'DEFENSIVE_HALF_SIZE' | 'GATE_FAILED' | string
+  promotionVerdictVi: string
+  gates: PromotionGateCheckDto[]
+  entries: ForwardShadowEntryDto[]
+}
+
+export interface SealBatchReceiptDto {
+  sealMode: string
+  asOfDate: string
+  nineBallCeiling: string
+  guardChangeAlert: boolean
+  sealedActionable: number
+  sealedWaitLimit: number
+  sealedHardVeto: number
+  newlySettledEntries: number
 }

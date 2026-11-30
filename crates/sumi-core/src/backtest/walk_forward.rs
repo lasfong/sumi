@@ -496,13 +496,18 @@ pub fn run_walk_forward_validation_with_magnifier(
     }
 }
 
-/// Capital allocation rule across active portfolio constituents (`Milestone R10`).
+/// Capital allocation rule across active portfolio constituents (`Milestone R10` & `v3.2.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PortfolioWeightingMode {
     #[default]
     EqualWeight,
     CausalInverseVolatility {
         lookback_bars: usize,
+    },
+    /// `v3.2.1` Concentrates capital into active positions (`1 / max(active_positions, max_active_slots)`),
+    /// eliminating `1/30` cash dilution during bull waves while staying `100%` cash when `0` positions are open!
+    ActiveSignalConcentrated {
+        max_active_slots: usize,
     },
 }
 
@@ -513,6 +518,7 @@ impl PortfolioWeightingMode {
         match self {
             Self::EqualWeight => "Equal Weight (1/N)",
             Self::CausalInverseVolatility { .. } => "Causal Inv-Vol",
+            Self::ActiveSignalConcentrated { .. } => "Active Leaders (Max Slots)",
         }
     }
 }
@@ -602,6 +608,9 @@ struct PreparedConstituent {
     /// eligibility matches `run_pit_episodes_backtest` without dropping `UniverseRemoval` weeks (`BUG-029`).
     open_timestamps: Vec<i64>,
     wealth: Vec<f64>,
+    /// Strictly causal slot-reservation indicator (`true` when constituent had an open position at prior close
+    /// OR a pending entry signal emitted at prior close for this bar).
+    slot_active: Vec<bool>,
     /// Underlying closed-candle causal bar-close instants & close-to-close returns for `CausalInverseVolatility`
     /// (`[CRITIC-R18-MAJOR-01]`: prevents flat-cash `50x` weight spikes and preserves pre-inclusion price vol).
     vol_timestamps: Vec<i64>,
@@ -815,15 +824,28 @@ pub fn run_portfolio_backtest_with_universe(
             continue;
         }
         let c0 = feed_cfg.initial_cash.max(1.0);
+        let mut entry_bar_set = std::collections::BTreeSet::new();
+        for tr in &res.trades {
+            entry_bar_set.insert(tr.entry_bar_index);
+        }
+        if let Some(ref op) = res.open_position {
+            entry_bar_set.insert(op.entry_bar_index);
+        }
         let mut ts_vec: Vec<i64> = Vec::with_capacity(res.equity_curve.len());
         let mut open_ts_vec: Vec<i64> = Vec::with_capacity(res.equity_curve.len());
         let mut w_vec: Vec<f64> = Vec::with_capacity(res.equity_curve.len());
+        let mut slot_vec: Vec<bool> = Vec::with_capacity(res.equity_curve.len());
+        let mut prev_pos_open = false;
         for pt in &res.equity_curve {
             let mut close_ts = pt.timestamp.saturating_add(bar_span);
             if let Some(cut) = replay_causal_close_timestamp {
                 close_ts = close_ts.min(cut);
             }
             let w_val = (pt.equity / c0).max(0.0);
+            let cur_pos_open = pt.position_qty.abs() > 1.0e-9;
+            // Causal slot reservation: position was already open at prior close OR entry signal fired at prior close!
+            let reserved = prev_pos_open || entry_bar_set.contains(&pt.bar_index) || cur_pos_open;
+            prev_pos_open = cur_pos_open;
             if ts_vec.last() == Some(&close_ts) {
                 if let Some(last_w) = w_vec.last_mut() {
                     *last_w = w_val;
@@ -831,10 +853,14 @@ pub fn run_portfolio_backtest_with_universe(
                 if let Some(last_open) = open_ts_vec.last_mut() {
                     *last_open = pt.timestamp;
                 }
+                if let Some(last_s) = slot_vec.last_mut() {
+                    *last_s |= reserved;
+                }
             } else {
                 ts_vec.push(close_ts);
                 open_ts_vec.push(pt.timestamp);
                 w_vec.push(w_val);
+                slot_vec.push(reserved);
                 all_timestamps.push(close_ts);
             }
         }
@@ -886,6 +912,7 @@ pub fn run_portfolio_backtest_with_universe(
             timestamps: ts_vec,
             open_timestamps: open_ts_vec,
             wealth: w_vec,
+            slot_active: slot_vec,
             vol_timestamps,
             vol_returns,
             annualization_root: constituent_annualization_root(effective_tf),
@@ -948,6 +975,7 @@ pub fn run_portfolio_backtest_with_universe(
 
     // Forward-fill constituent wealth onto `all_timestamps` using strictly past/current causal bar-closes `<= t_m`.
     let mut step_returns: Vec<Vec<f64>> = vec![vec![0.0; m_cnt]; s_cnt];
+    let mut step_slot_active: Vec<Vec<bool>> = vec![vec![false; m_cnt]; s_cnt];
     for (j, c) in prepared.iter().enumerate() {
         let mut prev_w = 1.0_f64;
         let mut cursor = 0_usize;
@@ -960,12 +988,14 @@ pub fn run_portfolio_backtest_with_universe(
             } else {
                 c.wealth[cursor - 1]
             };
+            let is_slot = cursor > 0 && c.slot_active[cursor - 1];
             let ret = if prev_w > 1.0e-12 {
                 (cur_w / prev_w) - 1.0
             } else {
                 0.0
             };
             step_returns[j][m] = if ret.is_finite() { ret } else { 0.0 };
+            step_slot_active[j][m] = is_slot;
             prev_w = cur_w;
         }
     }
@@ -1016,6 +1046,63 @@ pub fn run_portfolio_backtest_with_universe(
                     let w = 1.0 / (active_indices.len() as f64);
                     for &j in &active_indices {
                         weights_buf[j] = w;
+                    }
+                }
+                PortfolioWeightingMode::ActiveSignalConcentrated { max_active_slots } => {
+                    let cap_slots = max_active_slots.clamp(2, 25);
+                    // QMV `KT01T4` 80% max gross exposure ceiling (`20%` T+2 settlement & safety cash buffer).
+                    const MAX_GROSS_EXPOSURE: f64 = 0.80;
+                    let engaged: Vec<usize> = active_indices
+                        .iter()
+                        .copied()
+                        .filter(|&j| step_slot_active[j][m])
+                        .collect();
+                    if !engaged.is_empty() {
+                        let target_gross = MAX_GROSS_EXPOSURE
+                            * (engaged.len().min(cap_slots) as f64)
+                            / (cap_slots as f64);
+                        if m >= 1 && engaged.len() > 1 {
+                            let mut inv_vols = Vec::with_capacity(engaged.len());
+                            let mut inv_sum = 0.0_f64;
+                            for &j in &engaged {
+                                let c = &prepared[j];
+                                let obs_end = c.vol_timestamps.partition_point(|&ts| ts <= elig_ts);
+                                let obs_start = obs_end.saturating_sub(20);
+                                let slice = &c.vol_returns[obs_start..obs_end];
+                                let ann_vol = if slice.len() >= 5 {
+                                    let mean = slice.iter().sum::<f64>() / (slice.len() as f64);
+                                    let var = slice
+                                        .iter()
+                                        .map(|r| {
+                                            let d = *r - mean;
+                                            d * d
+                                        })
+                                        .sum::<f64>()
+                                        / ((slice.len() - 1).max(1) as f64);
+                                    (var.sqrt() * c.annualization_root).clamp(0.10, 1.20)
+                                } else {
+                                    0.30
+                                };
+                                let iv = 1.0 / ann_vol;
+                                inv_vols.push((j, iv));
+                                inv_sum += iv;
+                            }
+                            if inv_sum > 1.0e-12 {
+                                for (j, iv) in inv_vols {
+                                    weights_buf[j] = target_gross * (iv / inv_sum);
+                                }
+                            } else {
+                                let w = target_gross / (engaged.len() as f64);
+                                for j in engaged {
+                                    weights_buf[j] = w;
+                                }
+                            }
+                        } else {
+                            let w = target_gross / (engaged.len() as f64);
+                            for j in engaged {
+                                weights_buf[j] = w;
+                            }
+                        }
                     }
                 }
                 PortfolioWeightingMode::CausalInverseVolatility { lookback_bars } => {

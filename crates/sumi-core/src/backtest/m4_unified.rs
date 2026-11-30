@@ -38,6 +38,14 @@ pub struct SixPartInventoryConfig {
     pub z50_sell_zone: f64,
     pub z50_buyback_zone: f64,
     pub enforce_t2_settlement: bool,
+    /// `v3.2.1` Regime Gate (`§5.1.7`): pauses resistance trimming during strong `Close > SMA50 && SMA20 >= SMA50`
+    /// bull waves so secular compounders keep `6/6` inventory instead of selling `2/6` early and buying back higher.
+    #[serde(default = "default_true_flag")]
+    pub pause_rotation_in_bull_regime: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
 }
 
 impl Default for SixPartInventoryConfig {
@@ -52,6 +60,7 @@ impl Default for SixPartInventoryConfig {
             z50_sell_zone: 72.0,
             z50_buyback_zone: 34.0,
             enforce_t2_settlement: true,
+            pause_rotation_in_bull_regime: true,
         }
     }
 }
@@ -250,6 +259,8 @@ pub fn run_six_part_inventory_sim(
         if i + 1 < candles.len() && i >= 20 && i >= last_action_bar.saturating_add(10) {
             let sma10: f64 = candles[i + 1 - 10..=i].iter().map(|b| b.close).sum::<f64>() / 10.0;
             let sma20: f64 = candles[i + 1 - 20..=i].iter().map(|b| b.close).sum::<f64>() / 20.0;
+            let sma50_opt: Option<f64> = (i >= 49)
+                .then(|| candles[i + 1 - 50..=i].iter().map(|b| b.close).sum::<f64>() / 50.0);
             let z05 = bb_v2.bars.get(i).map_or(50.0, |b| b.z50_safe_t05);
             let zp = zones.get(i);
             let m_trend = medio.get(i).map_or(MedioTrendState::Undefined, |m| m.trend);
@@ -257,6 +268,8 @@ pub fn run_six_part_inventory_sim(
             let upper_wick_ratio = (c.high - c.close.max(c.open)).max(0.0) / range;
             let stall_or_red = c.close < c.open || upper_wick_ratio >= 0.45;
             let accelerating_uptrend = m_trend == MedioTrendState::Uptrend && c.close >= sma20;
+            let bull_regime_locked = cfg.pause_rotation_in_bull_regime
+                && sma50_opt.is_some_and(|m50| c.close > m50 && sma20 >= m50 * 0.99);
 
             if held_rot_sh > 0.0 && i + 1 >= rot_unlock_bar && !accelerating_uptrend {
                 let near_res = zp
@@ -266,7 +279,8 @@ pub fn run_six_part_inventory_sim(
                     && c.close < sma20
                     && sma10 < sma20
                     && c.close < c.open;
-                let range_resistance_trim = stall_or_red && z05 >= cfg.z50_sell_zone && near_res;
+                let range_resistance_trim =
+                    !bull_regime_locked && stall_or_red && z05 >= cfg.z50_sell_zone && near_res;
                 if defensive_trend_break || range_resistance_trim {
                     pending_action = Some("SELL_ROTATE");
                 }

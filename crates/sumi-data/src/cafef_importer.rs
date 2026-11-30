@@ -355,6 +355,67 @@ impl CafeFImporter {
     }
 }
 
+/// Automatically backfills missing `Adjustment::Unadjusted` (`CafeF.SolieuGD.Raw*.csv`) series into a
+/// full market store (`total_symbols >= 50` and `unadjusted_series < 50`) when a local CafeF raw archive
+/// directory is available (`SUMI_SEED_DIR`, current working tree, or workspace `data/raw/cafef`).
+///
+/// Small synthetic/unit-test SQLite stores (`total_symbols < 50`) return `None` immediately (`0ms`).
+pub fn maybe_auto_backfill_workspace_cafef_raw(
+    store: &SqliteMarketStore,
+) -> Option<CafeFImportSummary> {
+    let sym_cnt = store.stats().map(|s| s.total_symbols).unwrap_or(0);
+    if sym_cnt < 50 {
+        return None;
+    }
+    if store
+        .count_series_by_adjustment(Adjustment::Unadjusted)
+        .unwrap_or(0)
+        >= 50
+    {
+        return None;
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("SUMI_SEED_DIR")
+        && !explicit.trim().is_empty()
+    {
+        roots.push(PathBuf::from(explicit.trim()));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(4) {
+            let p = anc.to_path_buf();
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| p.is_dir())
+    {
+        let p = ws_root.to_path_buf();
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+
+    let importer = CafeFImporter::default();
+    for root in roots {
+        for rel in ["data/raw/cafef", "cafef", ""] {
+            let cand = if rel.is_empty() {
+                root.clone()
+            } else {
+                root.join(rel)
+            };
+            if let Ok(Some(summary)) = importer.ensure_raw_unadjusted_in_store(&cand, store, 50) {
+                return Some(summary);
+            }
+        }
+    }
+    None
+}
+
 fn classify_cafef_filename(name: &str) -> Option<CafeFFileKind> {
     let upper = name.to_ascii_uppercase();
     if !upper.ends_with(".CSV") {

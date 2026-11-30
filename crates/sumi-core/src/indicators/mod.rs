@@ -92,8 +92,10 @@ pub use proxy_bb::{
     BBDirection, BBHorizon, BBRegime, DecomposedBarFlow, PROXY_BB_FIXED_BOUNDS_HINT,
     PROXY_BB_METHODOLOGY_VERSION, PROXY_BB_REFERENCE_LEVELS, ProxyBBBarPoint, ProxyBBHorizonPoint,
     ProxyBBSeriesOutput, QmvBbStatus, QmvBearSignal, QmvBlackboxBarV2, QmvBlackboxSeriesV2,
-    QmvBullSignal, QmvStarMomentum, compute_damped_z50_series, compute_proxy_bb_series,
-    compute_qmv_blackbox_v2, decompose_bar_ohlcv_proxy,
+    QmvBullSignal, QmvProxyReliabilityTier, QmvStarMomentum, calibrated_proxy_alpha_for_symbol,
+    compute_damped_z50_series, compute_proxy_bb_series, compute_qmv_blackbox_v2,
+    compute_qmv_blackbox_v2_for_symbol, decompose_bar_ohlcv_proxy,
+    override_blackbox_bar_with_qmv_real,
 };
 pub use qmv_cycle::{
     QmvCycleBarPoint, QmvCycleNode, QmvFoxRabbitPhase, QmvSentimentPhase,

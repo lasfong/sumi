@@ -14,7 +14,8 @@ use sumi_agent_acp::{
     synthesize_offline_advisor_reply,
 };
 use sumi_agent_memory::{
-    AgentLessonRecord, SkillCompactEntry, SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto,
+    AgentLessonRecord, ForwardScorecardDashboardDto, ForwardShadowEntryDto, SealBatchReceiptDto,
+    SkillCompactEntry, SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto,
     SumiAgentMemoryStore, WfoValidationInput, default_agent_brain_dir,
 };
 use sumi_cli::agent_tools::{
@@ -197,26 +198,32 @@ pub async fn agent_chat_turn_cmd(
                             .imp_keylevel
                             .unwrap_or(last_px * 1.035)
                             .max(last_px * 1.02)
+                            .min(last_px * 1.075)
                     } else {
                         diag.pa_medio
                             .imp_keylevel
                             .unwrap_or(last_px * 0.96)
                             .min(last_px * 0.97)
+                            .max(last_px * 0.925)
                     };
                     let r = (last_px - sl).abs().max(last_px * 0.015);
+                    let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
                     let (tp1, tp2) = if is_short {
                         (
-                            (last_px - diag.fox_dna.optimal_fixed_r * r).max(1.0),
-                            (last_px - (diag.fox_dna.optimal_fixed_r + 1.5) * r).max(1.0),
+                            (last_px - swing_r * r).max(1.0),
+                            (last_px - (swing_r + 1.0) * r).max(1.0),
                         )
                     } else {
                         (
-                            last_px + diag.fox_dna.optimal_fixed_r * r,
-                            last_px + (diag.fox_dna.optimal_fixed_r + 1.5) * r,
+                            last_px + swing_r * r,
+                            last_px + (swing_r + 1.0) * r,
                         )
                     };
                     let (rec_pb, rec_side) = match diag.action_stance.as_str() {
-                        "STAND_ASIDE_OR_REDUCE" | "AVOID" => ("DEFENSE_S8", "STAND_ASIDE"),
+                        "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
+                            ("DEFENSE_S8", "STAND_ASIDE")
+                        }
+                        "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "S10" }, "WAIT_LIMIT"),
                         "SHORT_TRIGGER_S11" | "WATCH_SHORT_S11" => ("S11", "SHORT"),
                         "FINGER_REVERSAL_LONG_S11" => ("S11", "LONG"),
                         "BOTTOM_PROBE_S2_1_3" => ("S2", "LONG"),
@@ -638,6 +645,125 @@ pub async fn agent_rollback_learned_skill_cmd(
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.rollback_learned_skill(&skill_name, Utc::now().timestamp_millis())
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+// ============================================================================
+// v3.2.1 — Immutable SHA-256 Forward Shadow Scorecard (Sổ Tiền Kiểm Hàng Ngày)
+// ============================================================================
+
+#[tauri::command]
+pub async fn forward_scorecard_get_dashboard_cmd(
+    state: State<'_, AppState>,
+    seal_mode: Option<String>,
+) -> DesktopResult<ForwardScorecardDashboardDto> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let mode = seal_mode.unwrap_or_else(|| "live_eod".to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if let Ok(store) = sumi_data::SqliteMarketStore::open(&mkt_db) {
+            let _ = mem.settle_forward_shadow_outcomes(&store, &mode);
+        }
+        mem.get_forward_scorecard_dashboard(&mode)
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn forward_scorecard_seal_batch_cmd(
+    state: State<'_, AppState>,
+    as_of_date: Option<String>,
+    seal_mode: Option<String>,
+) -> DesktopResult<SealBatchReceiptDto> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let mode = seal_mode.unwrap_or_else(|| "live_eod".to_owned());
+    tokio::task::spawn_blocking(move || {
+        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.seal_daily_shadow_batch(&store, as_of_date.as_deref(), &mode)
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn forward_scorecard_seal_single_cmd(
+    state: State<'_, AppState>,
+    ticker: String,
+    source_actor: Option<String>,
+    as_of_date: Option<String>,
+) -> DesktopResult<ForwardShadowEntryDto> {
+    let blind_active = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().is_some_and(|rt| {
+            rt.controller.is_active()
+                && rt
+                    .blind_drill
+                    .as_ref()
+                    .is_some_and(|b| b.enabled && !b.revealed)
+        })
+    };
+    if blind_active {
+        return Err(DesktopError::Validation(
+            "Không đóng dấu Sổ Tiền Kiểm khi đang ở chế độ Blind Drill ẩn mã".to_owned(),
+        ));
+    }
+
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let sym = parse_symbol_key_flexible(&ticker).map_err(DesktopError::Validation)?;
+    let actor = source_actor.unwrap_or_else(|| "copilot_manual".to_owned());
+    tokio::task::spawn_blocking(move || {
+        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.seal_single_symbol_shadow_entry(&store, &sym.ticker(), &actor, as_of_date.as_deref())
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn forward_scorecard_settle_now_cmd(
+    state: State<'_, AppState>,
+    seal_mode: Option<String>,
+) -> DesktopResult<usize> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let mode = seal_mode.unwrap_or_else(|| "live_eod".to_owned());
+    tokio::task::spawn_blocking(move || {
+        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.settle_forward_shadow_outcomes(&store, &mode)
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn forward_scorecard_run_60d_audit_cmd(
+    state: State<'_, AppState>,
+) -> DesktopResult<ForwardScorecardDashboardDto> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.run_60d_walkforward_shadow_audit(&store)
             .map_err(|e| DesktopError::Validation(e.to_string()))
     })
     .await

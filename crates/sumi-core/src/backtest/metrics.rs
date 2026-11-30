@@ -118,6 +118,10 @@ pub enum UnfilledReason {
     IlliquidBar,
     /// Pre-trade causal Reward-to-Risk ratio failed `min_pretrade_rr` (e.g. `RR <= 1.0`, `TEST-QMV-RR-AND-TIMESTOP`).
     InsufficientRewardRisk,
+    /// Morning `ATO` opening gap exceeded `max_entry_gap_up_pct` without pulling back to `Touch-Line` (`v3.2.1` Anti-ATO Gate).
+    GapExceededLimit,
+    /// Symbol's `QmvMoneyTier` (`DT3` speculative or non-`DT1` for `S2`) is blocked by `enforce_qmv_tier_domain_gate`.
+    TierDomainBlocked,
 }
 
 impl UnfilledReason {
@@ -132,6 +136,8 @@ impl UnfilledReason {
             Self::LimitLocked => "LimitLock",
             Self::IlliquidBar => "LowLiq",
             Self::InsufficientRewardRisk => "LowRR",
+            Self::GapExceededLimit => "Gap>Limit",
+            Self::TierDomainBlocked => "TierLock",
         }
     }
 }

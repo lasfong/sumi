@@ -10,6 +10,7 @@ import {
   Layers,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   TrendingUp,
 } from 'lucide-react'
 import * as api from '../api/tauri'
@@ -31,11 +32,14 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
+  const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const [data, setData] = useState<QmvPaCopilotResponseDto | null>(null)
   const [loading, setLoading] = useState(false)
+  const [sealing, setSealing] = useState(false)
   const requestSeqRef = useRef(0)
 
   const refresh = useCallback(async () => {
@@ -131,12 +135,17 @@ export const QmvPaCopilotPanel: React.FC = () => {
       diag.paMedio.impKeylevel ??
       diag.qmvZones.supportZoneMid ??
       diag.lastClose * 0.95
-    const sl = rawSl < entry ? rawSl : entry * 0.96
-    const oneR = Math.max(Math.abs(entry - sl), entry * 0.02)
+    // v3.2.1 Calibration: cap 1D swing structural SL <= 7.5% & realistic TP1 1.5..2.2R
+    const cappedSl = Math.max(rawSl < entry ? rawSl : entry * 0.96, entry * 0.925)
+    const sl = Math.min(cappedSl, entry * 0.985)
+    const oneR = Math.max(Math.abs(entry - sl), entry * 0.015)
+    const swingR = Math.min(2.2, Math.max(1.5, diag.foxDna.optimalFixedR))
     const tp =
-      diag.qmvZones.resistanceZoneMid && diag.qmvZones.resistanceZoneMid > entry + oneR
+      diag.qmvZones.resistanceZoneMid &&
+      diag.qmvZones.resistanceZoneMid > entry + 1.2 * oneR &&
+      diag.qmvZones.resistanceZoneMid <= entry + 3.0 * oneR
         ? diag.qmvZones.resistanceZoneMid
-        : entry + diag.foxDna.optimalFixedR * oneR
+        : entry + swingR * oneR
     openTradePlanner({
       ticker: activePane.ticker,
       side: 'LONG',
@@ -144,6 +153,28 @@ export const QmvPaCopilotPanel: React.FC = () => {
       stopLoss: sl,
       targetPrice: tp,
     })
+  }
+
+  const handleSealScorecardSingle = async () => {
+    if (!diag || isBlind) return
+    setSealing(true)
+    try {
+      const entry = await api.forwardScorecardSealSingle({
+        ticker: activePane.ticker,
+        sourceActor: 'copilot_manual',
+        asOfDate: yumekoAsOf,
+      })
+      pushToast(
+        'success',
+        `Đã niêm phong ${entry.ticker} (${entry.verdictKind}) vào Sổ Tiền Kiểm · SHA-256 ${entry.payloadSha256.slice(0, 10)}…`,
+      )
+      setBottomDockOpen(true)
+      setBottomDockTab('scorecard')
+    } catch (err) {
+      pushToast('error', `Không thể niêm phong Sổ Tiền Kiểm: ${String(err)}`)
+    } finally {
+      setSealing(false)
+    }
   }
 
   return (
@@ -186,6 +217,53 @@ export const QmvPaCopilotPanel: React.FC = () => {
             <EyeOff className="w-3.5 h-3.5 text-[#2962FF] shrink-0 mt-0.5" />
             <span>
               <strong>Khóa Cách Ly Luyện Mù:</strong> Chỉ tính toán nhân quả <code>≤ nến hiện tại</code> trên giá quy chuẩn <code>100.00</code>. Ẩn 100% mã thật, năm thật &amp; BCTC Yumeko.
+            </span>
+          </div>
+        )}
+
+        {!isBlind && (data?.staleSessionsBehindVnindex ?? 0) >= 2 && (
+          <div
+            className="flex items-start gap-1.5 p-1.5 rounded text-[10px]"
+            style={{
+              backgroundColor: 'rgba(242, 54, 69, 0.14)',
+              border: '1px solid rgba(242, 54, 69, 0.5)',
+              color: '#F23645',
+            }}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>
+              <strong>Cổng Dữ Liệu Nến Trễ:</strong> Chuỗi 1D của mã này đang trễ{' '}
+              <strong>{data?.staleSessionsBehindVnindex} phiên</strong> so với <code>HOSE:VNINDEX</code>. Hãy đồng bộ mới trước khi ra quyết định!
+            </span>
+          </div>
+        )}
+
+        {!isBlind && data?.blackboxProvenance && (
+          <div className="flex items-center justify-between gap-1 text-[9.5px]">
+            <span style={{ color: 'var(--tv-text-secondary)' }}>Nguồn Hộp Đen:</span>
+            <span
+              className="px-1.5 py-0.5 rounded font-semibold"
+              style={{
+                backgroundColor:
+                  data.blackboxProvenance === 'qmv_real'
+                    ? 'rgba(8, 153, 129, 0.18)'
+                    : data.blackboxProvenance === 'local_proxy_haircut50'
+                      ? 'rgba(251, 192, 45, 0.18)'
+                      : 'rgba(41, 98, 255, 0.14)',
+                color:
+                  data.blackboxProvenance === 'qmv_real'
+                    ? '#089981'
+                    : data.blackboxProvenance === 'local_proxy_haircut50'
+                      ? 'var(--tv-warn-text)'
+                      : 'var(--tv-cyan-text)',
+              }}
+              title={data.blackboxWarningVi ?? 'Nguồn dữ liệu dòng tiền Hộp đen QMV'}
+            >
+              {data.blackboxProvenance === 'qmv_real'
+                ? '🟢 QMV Thật (Yumeko)'
+                : data.blackboxProvenance === 'local_proxy_haircut50'
+                  ? '🟠 Proxy Giảm 50% (UPCOM / Trụ ATC)'
+                  : '🔵 Proxy Chuẩn Hóa Ngành'}
             </span>
           </div>
         )}
@@ -242,6 +320,24 @@ export const QmvPaCopilotPanel: React.FC = () => {
             </span>
           </button>
         </div>
+
+        {!isBlind && diag && (
+          <button
+            type="button"
+            disabled={sealing}
+            onClick={() => void handleSealScorecardSingle()}
+            className="w-full flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-semibold border cursor-pointer disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+            title="Niêm phong phán quyết hiện tại (kể cả Hard Veto làm đối chứng) bằng chữ ký SHA-256 vào Sổ Tiền Kiểm Hàng Ngày"
+          >
+            <ShieldCheck className="w-3 h-3 text-[#089981] shrink-0" />
+            <span>{sealing ? 'Đang niêm phong SHA-256...' : 'Niêm Phong Sổ Tiền Kiểm SHA-256'}</span>
+          </button>
+        )}
       </div>
 
       {diag && (

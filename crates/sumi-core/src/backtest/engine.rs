@@ -210,6 +210,7 @@ pub(crate) struct ActivePositionState {
     fixed_stop_loss: Option<f64>,
     take_profit: Option<f64>,
     tp1_price: Option<f64>,
+    wave_2_3_swing_stop: Option<f64>,
     scaled_out_tp1: bool,
     rescued_half: bool,
     trailing_stop: Option<f64>,
@@ -221,12 +222,22 @@ pub(crate) struct ActivePositionState {
     tranches: Vec<PositionTranche>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkingLimitEntry {
+    side: PositionSide,
+    signal_bar_local: usize,
+    limit_px: f64,
+    max_runaway_px: f64,
+    expires_bar_abs: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SimulationCarryState {
     pub(crate) cash: f64,
     pub(crate) peak_equity: f64,
     pub(crate) active_pos: Option<ActivePositionState>,
     pub(crate) pending_order: Option<PendingStrategyOrder>,
+    pub(crate) working_limit: Option<WorkingLimitEntry>,
     pub(crate) next_trade_id: u64,
 }
 
@@ -238,6 +249,7 @@ impl SimulationCarryState {
             peak_equity: initial_cash,
             active_pos: None,
             pending_order: None,
+            working_limit: None,
             next_trade_id: 1,
         }
     }
@@ -374,6 +386,7 @@ impl ActivePositionState {
 
 pub(crate) struct PrecomputedFeatures {
     pub(crate) venue: ExchangeVenue,
+    pub(crate) tier_domain_blocked_long: bool,
     sma_fast: Vec<Option<f64>>,
     ema_slow: Vec<Option<f64>>,
     sma_20: Vec<Option<f64>>,
@@ -571,6 +584,7 @@ impl PrecomputedFeatures {
         let need_pa = len > 0
             && (config.risk.medio_keylevel_trailing
                 || config.risk.min_pretrade_rr.is_some()
+                || config.risk.max_entry_gap_up_pct.is_some()
                 || matches!(
                     config.preset,
                     StrategyPresetKind::PaMedioPullbackChoch
@@ -584,6 +598,7 @@ impl PrecomputedFeatures {
         };
         let pa_nukida = if len > 0
             && (config.risk.min_pretrade_rr.is_some()
+                || config.risk.max_entry_gap_up_pct.is_some()
                 || matches!(
                     config.preset,
                     StrategyPresetKind::UnifiedTamHop123Bo
@@ -626,6 +641,7 @@ impl PrecomputedFeatures {
 
         Self {
             venue: ExchangeVenue::Hose,
+            tier_domain_blocked_long: false,
             sma_fast,
             ema_slow,
             sma_20,
@@ -806,6 +822,34 @@ fn run_backtest_with_shared_catalog_and_magnifier(
     if !symbol.trim().is_empty() {
         features.venue =
             ExchangeVenue::infer_from_symbol_and_preset(&symbol, DataSourcePreset::CustomFile);
+        if clean_cfg.enforce_qmv_tier_domain_gate {
+            let sym_code = symbol
+                .trim()
+                .split(':')
+                .next_back()
+                .unwrap_or(symbol.trim());
+            if let Some(prof) = crate::scanner::lookup_qmv_profile(sym_code)
+                && (prof.money_tier == crate::scanner::QmvMoneyTier::Dt3
+                    || (clean_cfg.preset == StrategyPresetKind::QmvSafeBottomDiv
+                        && prof.money_tier != crate::scanner::QmvMoneyTier::Dt1))
+            {
+                features.tier_domain_blocked_long = true;
+            }
+            if features.qmv_blackbox_v2.is_some() {
+                let lim = match features.venue {
+                    ExchangeVenue::Upcom => 0.15,
+                    ExchangeVenue::Hnx => 0.10,
+                    ExchangeVenue::Hose => 0.07,
+                    _ => 0.0,
+                };
+                let (bb_cal, _) = crate::indicators::compute_qmv_blackbox_v2_for_symbol(
+                    Some(symbol.trim()),
+                    causal_candles,
+                    lim,
+                );
+                features.qmv_blackbox_v2 = Some(bb_cal);
+            }
+        }
     }
     let (full_sim, _) = simulate_window_with_carry_and_magnifier(
         causal_candles,
@@ -1383,6 +1427,34 @@ pub fn run_pit_episodes_backtest(
     if !symbol.trim().is_empty() {
         features.venue =
             ExchangeVenue::infer_from_symbol_and_preset(&symbol, DataSourcePreset::CustomFile);
+        if clean_cfg.enforce_qmv_tier_domain_gate {
+            let sym_code = symbol
+                .trim()
+                .split(':')
+                .next_back()
+                .unwrap_or(symbol.trim());
+            if let Some(prof) = crate::scanner::lookup_qmv_profile(sym_code)
+                && (prof.money_tier == crate::scanner::QmvMoneyTier::Dt3
+                    || (clean_cfg.preset == StrategyPresetKind::QmvSafeBottomDiv
+                        && prof.money_tier != crate::scanner::QmvMoneyTier::Dt1))
+            {
+                features.tier_domain_blocked_long = true;
+            }
+            if features.qmv_blackbox_v2.is_some() {
+                let lim = match features.venue {
+                    ExchangeVenue::Upcom => 0.15,
+                    ExchangeVenue::Hnx => 0.10,
+                    ExchangeVenue::Hose => 0.07,
+                    _ => 0.0,
+                };
+                let (bb_cal, _) = crate::indicators::compute_qmv_blackbox_v2_for_symbol(
+                    Some(symbol.trim()),
+                    causal_candles,
+                    lim,
+                );
+                features.qmv_blackbox_v2 = Some(bb_cal);
+            }
+        }
     }
     let mut carry = SimulationCarryState::new(clean_cfg.initial_cash);
     let mut all_equity_curve: Vec<BacktestEquityPoint> = Vec::with_capacity(causal_candles.len());
@@ -1870,6 +1942,7 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
     let mut peak_equity = init.peak_equity;
     let mut active_pos: Option<ActivePositionState> = init.active_pos;
     let mut pending_order: Option<PendingStrategyOrder> = init.pending_order;
+    let mut working_limit: Option<WorkingLimitEntry> = init.working_limit;
     let mut next_trade_id = init.next_trade_id;
 
     let mut equity_curve = Vec::with_capacity(span);
@@ -2145,6 +2218,7 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                             timeframe,
                             candles,
                             candle,
+                            None,
                             vn_band,
                             config,
                             features,
@@ -2163,22 +2237,74 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                         } else {
                             signal_bar.saturating_sub(start)
                         };
-                        try_open_position_at_open(
-                            side,
-                            sig_out,
-                            i,
-                            start,
-                            min_hold_bars,
-                            timeframe,
-                            candles,
-                            candle,
-                            vn_band,
-                            config,
-                            features,
-                            &mut cash,
-                            &mut active_pos,
-                            &mut unexecuted_signals,
-                        );
+                        let mut deferred_to_limit = false;
+                        let mut limit_fill_override: Option<f64> = None;
+                        if side == PositionSide::Long
+                            && i >= 1
+                            && valid_open
+                            && let Some(max_gap) = config.risk.max_entry_gap_up_pct
+                        {
+                            let prev_c = candles[i - 1].close;
+                            if prev_c.is_finite()
+                                && prev_c > 0.0
+                                && candle.open > prev_c * (1.0 + max_gap * 0.01)
+                            {
+                                let touch_cand = features
+                                    .pa_nukida
+                                    .get(i - 1)
+                                    .and_then(|n| n.active_123bo)
+                                    .filter(|b| {
+                                        b.direction == crate::indicators::NukidaDirection::Long
+                                            && b.touch_line >= prev_c * 0.94
+                                            && b.touch_line <= prev_c * (1.0 + max_gap * 0.01)
+                                    })
+                                    .map(|b| b.touch_line)
+                                    .unwrap_or(prev_c * 1.005);
+                                if candle.low.is_finite() && candle.low <= touch_cand {
+                                    limit_fill_override = Some(touch_cand);
+                                } else if config.risk.limit_retest_touch_bars >= 2 {
+                                    working_limit = Some(WorkingLimitEntry {
+                                        side,
+                                        signal_bar_local: sig_out,
+                                        limit_px: touch_cand,
+                                        max_runaway_px: prev_c * 1.085,
+                                        expires_bar_abs: i
+                                            + (config.risk.limit_retest_touch_bars as usize)
+                                            - 1,
+                                    });
+                                    deferred_to_limit = true;
+                                } else {
+                                    unexecuted_signals.push(UnexecutedSignal {
+                                        signal_bar_index: sig_out,
+                                        timestamp: candle.timestamp,
+                                        side,
+                                        is_exit: false,
+                                        reason: UnfilledReason::GapExceededLimit,
+                                    });
+                                    deferred_to_limit = true;
+                                }
+                            }
+                        }
+                        if !deferred_to_limit {
+                            working_limit = None;
+                            try_open_position_at_open(
+                                side,
+                                sig_out,
+                                i,
+                                start,
+                                min_hold_bars,
+                                timeframe,
+                                candles,
+                                candle,
+                                limit_fill_override,
+                                vn_band,
+                                config,
+                                features,
+                                &mut cash,
+                                &mut active_pos,
+                                &mut unexecuted_signals,
+                            );
+                        }
                     }
                 }
                 PendingStrategyOrder::ScaleIn { side, signal_bar } => {
@@ -2209,6 +2335,40 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                         );
                     }
                 }
+            }
+        } else if active_pos.is_none()
+            && let Some(wl) = working_limit
+        {
+            if valid_open && candle.low.is_finite() && candle.low <= wl.limit_px {
+                working_limit = None;
+                try_open_position_at_open(
+                    wl.side,
+                    wl.signal_bar_local,
+                    i,
+                    start,
+                    min_hold_bars,
+                    timeframe,
+                    candles,
+                    candle,
+                    Some(wl.limit_px.min(candle.open)),
+                    vn_band,
+                    config,
+                    features,
+                    &mut cash,
+                    &mut active_pos,
+                    &mut unexecuted_signals,
+                );
+            } else if (candle.high.is_finite() && candle.high >= wl.max_runaway_px)
+                || i >= wl.expires_bar_abs
+            {
+                working_limit = None;
+                unexecuted_signals.push(UnexecutedSignal {
+                    signal_bar_index: wl.signal_bar_local,
+                    timestamp: candle.timestamp,
+                    side: wl.side,
+                    is_exit: false,
+                    reason: UnfilledReason::GapExceededLimit,
+                });
             }
         }
 
@@ -2490,6 +2650,65 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                     }
                 }
 
+                // `v3.2.1` Hybrid Offense (`Core-Trend 50% + Swing-Trim 50%`):
+                // When `wave_2_3_swing_stop` is hit while `intrabar_trigger` has NOT closed 100% of the position,
+                // bank `50%` of unlocked shares at the `2/3`-wave profit stop and raise the remaining `50%` Core-Trend
+                // tranche's floor to `entry_price` (breakeven), letting it ride `SMA(50)` / `Kijun(18)`!
+                if !pos.scaled_out_tp1
+                    && intrabar_trigger.is_none()
+                    && current_unlocked > 1.0e-9
+                    && !suppress_long_exit_locked_floor
+                    && pos.side == PositionSide::Long
+                    && let Some(swing_stop_px) = pos.wave_2_3_swing_stop
+                    && (is_after_entry_bar || candle.low < candle.open)
+                    && candle.low <= swing_stop_px
+                {
+                    let raw_half = current_unlocked * 0.5;
+                    let part_qty = if config.lot_step >= 1.0 {
+                        (raw_half / config.lot_step).floor() * config.lot_step
+                    } else {
+                        raw_half
+                    };
+                    if part_qty >= MIN_ORDER_QUANTITY && part_qty + 1.0e-9 < pos.quantity {
+                        let raw_swing_px =
+                            if is_after_entry_bar && valid_open && candle.open <= swing_stop_px {
+                                candle.open
+                            } else {
+                                swing_stop_px
+                            };
+                        let exec_swing = quantize_vn_exec_price(
+                            apply_slippage(raw_swing_px, exit_side, config.slippage_bps),
+                            exit_side,
+                            features.venue,
+                            vn_band,
+                            config.enforce_vn_microstructure,
+                        );
+                        pos.observe_price(raw_swing_px);
+                        pos.observe_price(exec_swing);
+                        partial_close_position_into_trade(
+                            &mut pos,
+                            part_qty,
+                            i,
+                            out_bar_idx,
+                            use_absolute_indices,
+                            candle.timestamp,
+                            exec_swing,
+                            BacktestExitReason::TrailingStop,
+                            config,
+                            &mut cash,
+                            &mut next_trade_id,
+                            &mut trades,
+                        );
+                        pos.scaled_out_tp1 = true;
+                        pos.wave_2_3_swing_stop = None;
+                        pos.trailing_stop = Some(
+                            pos.trailing_stop
+                                .map_or(pos.entry_price, |prev| prev.max(pos.entry_price)),
+                        );
+                        current_unlocked = (current_unlocked - part_qty).max(0.0);
+                    }
+                }
+
                 if let Some((raw_px, reason, is_adverse_exit)) = intrabar_trigger {
                     if !is_adverse_exit {
                         match pos.side {
@@ -2672,6 +2891,7 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
         peak_equity,
         active_pos,
         pending_order,
+        working_limit,
         next_trade_id,
     };
 
@@ -2786,6 +3006,7 @@ fn try_open_position_at_open(
     timeframe: Timeframe,
     candles: &[Candle],
     candle: &Candle,
+    limit_price_override: Option<f64>,
     vn_band: Option<DailyPriceBand>,
     config: &BacktestConfig,
     features: &PrecomputedFeatures,
@@ -2872,8 +3093,12 @@ fn try_open_position_at_open(
         PositionSide::Long => OrderSide::Buy,
         PositionSide::Short => OrderSide::Sell,
     };
+    let raw_fill_px = match limit_price_override {
+        Some(lim_px) => lim_px,
+        None => apply_slippage(candle.open, order_side, config.slippage_bps),
+    };
     let exec_price = quantize_vn_exec_price(
-        apply_slippage(candle.open, order_side, config.slippage_bps),
+        raw_fill_px,
         order_side,
         features.venue,
         vn_band,
@@ -3118,6 +3343,7 @@ fn try_open_position_at_open(
         fixed_stop_loss,
         take_profit,
         tp1_price,
+        wave_2_3_swing_stop: None,
         scaled_out_tp1: false,
         rescued_half: false,
         trailing_stop: initial_trail,
@@ -3378,14 +3604,26 @@ fn ratchet_trailing_stop_post_close(
         let profit_span = pos.highest_since_entry - pos.entry_price;
         if profit_span >= min_profit_wave {
             let cand_2_3 = (pos.entry_price + (2.0 / 3.0) * profit_span).max(1.0e-8);
-            pos.trailing_stop = Some(
-                pos.trailing_stop
-                    .map_or(cand_2_3, |prev| prev.max(cand_2_3)),
-            );
+            if config.risk.hybrid_core_trend_half {
+                if !pos.scaled_out_tp1 {
+                    pos.wave_2_3_swing_stop = Some(
+                        pos.wave_2_3_swing_stop
+                            .map_or(cand_2_3, |prev| prev.max(cand_2_3)),
+                    );
+                }
+            } else {
+                pos.trailing_stop = Some(
+                    pos.trailing_stop
+                        .map_or(cand_2_3, |prev| prev.max(cand_2_3)),
+                );
+            }
         }
     }
 
     // Wave 5 Post-Close MA Trailing Stop (strictly causal: computed after `Close[bar_idx]`, protects `bar_idx + 1`).
+    // Under `hybrid_core_trend_half`, `SMA(50)` arms only after the position has banked its `50%` Swing-Trim
+    // (`scaled_out_tp1`) or cleared a `+15%` trend cushion above breakeven so Day-0 entries near `SMA(50)`
+    // are never wicked out by normal `-1%` pullbacks!
     if config.risk.trailing_ma_period.is_some()
         && let Some(ma_val) = features
             .trailing_ma
@@ -3394,8 +3632,12 @@ fn ratchet_trailing_stop_post_close(
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0)
     {
+        let allow_ma_ratchet = !config.risk.hybrid_core_trend_half
+            || pos.scaled_out_tp1
+            || (pos.highest_since_entry >= pos.entry_price * 1.15
+                && ma_val >= pos.entry_price * 1.01);
         match pos.side {
-            PositionSide::Long if candle.close > ma_val => {
+            PositionSide::Long if allow_ma_ratchet && candle.close > ma_val => {
                 pos.trailing_stop = Some(pos.trailing_stop.map_or(ma_val, |prev| prev.max(ma_val)));
             }
             PositionSide::Short if candle.close < ma_val => {
@@ -3927,7 +4169,7 @@ fn evaluate_preset_signals_at_bar(
     }
     let p = &config.params;
 
-    match config.preset {
+    let (mut bull, bear, long_exit, short_exit) = match config.preset {
         StrategyPresetKind::SmaEmaTrendCross => {
             let (Some(s_prev), Some(s_cur), Some(e_prev), Some(e_cur)) = (
                 features.sma_fast.get(i - 1).copied().flatten(),
@@ -4676,7 +4918,11 @@ fn evaluate_preset_signals_at_bar(
             let bear = (medio_dn && bo_bear) || finger_bear;
             (bull, bear, bear || medio_dn, bull || medio_up)
         }
+    };
+    if features.tier_domain_blocked_long {
+        bull = false;
     }
+    (bull, bear, long_exit, short_exit)
 }
 
 #[inline]

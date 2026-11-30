@@ -1,6 +1,6 @@
-# Sumi Supercharts — Agent Instructions (`v3.2.0` Pure Rust + Tauri v2 + Sumi Agent)
+# Sumi Supercharts — Agent Instructions (`v3.2.1` Pure Rust + Tauri v2 + Sumi Agent)
 
-`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Quantitative Confirmation (`KT01`) & Dojo Companion IDE** paired with `Yumeko` (`v3.2.0+`).
+`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Quantitative Confirmation (`KT01`), Immutable `SHA-256` Forward Shadow Scorecard & Dojo Companion IDE** paired with `Yumeko` (`v3.2.0+`).
 
 ## Owner Security & Operational Boundaries (Non-Negotiable)
 

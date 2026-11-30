@@ -552,30 +552,78 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
     }
 
     let is_qmv_preset = StrategyPresetKind::QMV_PLAYBOOKS.contains(&preset);
-    let default_sup_lb = is_qmv_preset.then_some(18);
-    let default_wave_trail = is_qmv_preset && params.qmv_trail_mode == 0;
+    let pb_defaults =
+        is_qmv_preset.then(|| BacktestConfig::for_qmv_playbook(preset, input.initial_cash));
+    let default_sup_lb = pb_defaults
+        .as_ref()
+        .and_then(|d| d.risk.support_stop_lookback);
+    let default_wave_trail = pb_defaults
+        .as_ref()
+        .is_some_and(|d| d.risk.qmv_wave_trailing_2_3)
+        && params.qmv_trail_mode == 0;
 
     let risk = StopTakeConfig {
-        stop_loss_pct: input.stop_loss_pct.filter(|v| v.is_finite() && *v > 0.0),
+        stop_loss_pct: input
+            .stop_loss_pct
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| pb_defaults.as_ref().and_then(|d| d.risk.stop_loss_pct)),
         take_profit_pct: input.take_profit_pct.filter(|v| v.is_finite() && *v > 0.0),
         trailing_stop_atr_mult: input
             .trailing_stop_atr_mult
             .filter(|v| v.is_finite() && *v > 0.0),
-        min_holding_bars: input.min_holding_bars.unwrap_or(0),
+        min_holding_bars: input
+            .min_holding_bars
+            .unwrap_or_else(|| pb_defaults.as_ref().map_or(0, |d| d.risk.min_holding_bars)),
         support_stop_lookback: input.support_stop_lookback.or(default_sup_lb),
         qmv_wave_trailing_2_3: input.qmv_wave_trailing_2_3.unwrap_or(default_wave_trail),
-        max_holding_bars: is_qmv_preset.then_some(25),
-        max_pyramiding: input.max_pyramiding.unwrap_or(1),
+        // Never cap QMV secular compounder winners at 25 bars!
+        max_holding_bars: None,
+        max_pyramiding: input
+            .max_pyramiding
+            .unwrap_or_else(|| pb_defaults.as_ref().map_or(1, |d| d.risk.max_pyramiding)),
         scale_out_pct: input.scale_out_pct.filter(|v| v.is_finite() && *v > 0.0),
         tp1_pct: input.tp1_pct.filter(|v| v.is_finite() && *v > 0.0),
-        trailing_ma_period: input.trailing_ma_period.filter(|&p| p >= 5),
-        trailing_kijun_period: input.trailing_kijun_period.filter(|&p| p >= 5),
+        trailing_ma_period: input
+            .trailing_ma_period
+            .filter(|&p| p >= 5)
+            .or_else(|| pb_defaults.as_ref().and_then(|d| d.risk.trailing_ma_period)),
+        trailing_kijun_period: input.trailing_kijun_period.filter(|&p| p >= 5).or_else(|| {
+            pb_defaults
+                .as_ref()
+                .and_then(|d| d.risk.trailing_kijun_period)
+        }),
         use_bar_magnifier: input.use_bar_magnifier.unwrap_or(false),
-        min_pretrade_rr: input.min_pretrade_rr.filter(|v| v.is_finite() && *v > 0.1),
+        min_pretrade_rr: input
+            .min_pretrade_rr
+            .filter(|v| v.is_finite() && *v > 0.1)
+            .or_else(|| pb_defaults.as_ref().and_then(|d| d.risk.min_pretrade_rr)),
         setup_time_stop_bars: input.setup_time_stop_bars.filter(|&b| b >= 2),
-        cut_half_rescue_on_support_break: input.cut_half_rescue_on_support_break.unwrap_or(false),
-        medio_keylevel_trailing: input.medio_keylevel_trailing.unwrap_or(false),
-        auto_breakeven_at_1r: input.auto_breakeven_at_1r.unwrap_or(false),
+        cut_half_rescue_on_support_break: input.cut_half_rescue_on_support_break.unwrap_or_else(
+            || {
+                pb_defaults
+                    .as_ref()
+                    .is_some_and(|d| d.risk.cut_half_rescue_on_support_break)
+            },
+        ),
+        medio_keylevel_trailing: input.medio_keylevel_trailing.unwrap_or_else(|| {
+            pb_defaults
+                .as_ref()
+                .is_some_and(|d| d.risk.medio_keylevel_trailing)
+        }),
+        auto_breakeven_at_1r: input.auto_breakeven_at_1r.unwrap_or_else(|| {
+            pb_defaults
+                .as_ref()
+                .is_some_and(|d| d.risk.auto_breakeven_at_1r)
+        }),
+        hybrid_core_trend_half: pb_defaults
+            .as_ref()
+            .is_some_and(|d| d.risk.hybrid_core_trend_half),
+        max_entry_gap_up_pct: pb_defaults
+            .as_ref()
+            .and_then(|d| d.risk.max_entry_gap_up_pct),
+        limit_retest_touch_bars: pb_defaults
+            .as_ref()
+            .map_or(0, |d| d.risk.limit_retest_touch_bars),
         ..StopTakeConfig::default()
     };
 
@@ -612,6 +660,7 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
         lot_step: input.lot_step.max(0.0),
         in_sample_split_pct: input.in_sample_split_pct,
         enforce_vn_microstructure: venue.is_vn_cash_equity(),
+        enforce_qmv_tier_domain_gate: venue.is_vn_cash_equity() && is_qmv_preset,
         min_entry_avg_vol_20: if venue.is_vn_cash_equity() && is_qmv_preset {
             10_000.0
         } else {
@@ -1154,6 +1203,11 @@ pub async fn run_strategy_portfolio(
     {
         Some("inverse_vol" | "inv_vol") => {
             PortfolioWeightingMode::CausalInverseVolatility { lookback_bars: 20 }
+        }
+        Some("active_leaders" | "concentrated" | "active_slots") => {
+            PortfolioWeightingMode::ActiveSignalConcentrated {
+                max_active_slots: 6,
+            }
         }
         _ => PortfolioWeightingMode::EqualWeight,
     };

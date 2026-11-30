@@ -25,7 +25,9 @@ pub mod tradingview_feed;
 pub mod types;
 
 pub use cache_service::{BarsSwrPage, CachePolicy, MarketDataService, collect_bar_events_for};
-pub use cafef_importer::{CafeFImportConfig, CafeFImportSummary, CafeFImporter};
+pub use cafef_importer::{
+    CafeFImportConfig, CafeFImportSummary, CafeFImporter, maybe_auto_backfill_workspace_cafef_raw,
+};
 pub use error::{DataError, Result};
 pub use expression::{
     BinOp, ExprNode, ParsedExpression, compute_rebased_comparison_series,

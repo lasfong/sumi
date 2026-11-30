@@ -373,7 +373,7 @@ export const StrategyTesterTab: React.FC = () => {
 
   // Portfolio Multi-Symbol Backtest state (supports QMV Groups & Watchlists)
   const [portfolioTarget, setPortfolioTarget] = useState<string>('QMV:QMV30')
-  const [portfolioWeighting, setPortfolioWeighting] = useState<'equal' | 'inverse_vol'>('equal')
+  const [portfolioWeighting, setPortfolioWeighting] = useState<'equal' | 'inverse_vol' | 'active_leaders'>('active_leaders')
   const [portfolioResult, setPortfolioResult] = useState<PortfolioBacktestResponse | null>(null)
 
   useEffect(() => {
@@ -2342,11 +2342,14 @@ export const StrategyTesterTab: React.FC = () => {
                 <select
                   aria-label="Phương pháp phân bổ tỷ trọng danh mục"
                   value={portfolioWeighting}
-                  onChange={(e) => setPortfolioWeighting(e.target.value as 'equal' | 'inverse_vol')}
+                  onChange={(e) =>
+                    setPortfolioWeighting(e.target.value as 'equal' | 'inverse_vol' | 'active_leaders')
+                  }
                   className="px-2 py-0.5 rounded text-[11px] outline-none"
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 >
-                  <option value="equal">Tỷ trọng đều (1/N)</option>
+                  <option value="active_leaders">Tập trung Vị thế Đang Mở (Max 6 mã dẫn dắt)</option>
+                  <option value="equal">Tỷ trọng đều cố định (1/N)</option>
                   <option value="inverse_vol">Nghịch đảo biến động (1/σ · 20 phiên)</option>
                 </select>
               </label>

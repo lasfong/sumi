@@ -141,9 +141,14 @@ fn open_market_store(override_path: Option<&Path>) -> Option<SqliteMarketStore> 
     let path = override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_market_db_path);
-    path.is_file()
+    let store = path
+        .is_file()
         .then(|| SqliteMarketStore::open(&path).ok())
-        .flatten()
+        .flatten()?;
+    if override_path.is_none() {
+        let _ = sumi_data::maybe_auto_backfill_workspace_cafef_raw(&store);
+    }
+    Some(store)
 }
 
 pub fn load_causal_candles(
@@ -155,12 +160,18 @@ pub fn load_causal_candles(
 ) -> (Vec<Candle>, Option<f64>) {
     let iv = interval_str.parse::<Interval>().unwrap_or(Interval::D1);
     let cutoff_ms = as_of.and_then(vn_as_of_end_of_day_ms);
+    let query_mode = match cutoff_ms {
+        Some(cut) => BarQueryMode::Forward {
+            before_ms: cut.saturating_add(1),
+        },
+        None => BarQueryMode::Init,
+    };
 
     let mut bars: Vec<OhlcvBar> = store
         .and_then(|st| {
             st.query_bars(
                 &SeriesKey::new(sym, iv, Adjustment::Splits),
-                BarQueryMode::Init,
+                query_mode,
                 max_bars.max(200),
             )
             .ok()
@@ -173,7 +184,7 @@ pub fn load_causal_candles(
         && let Some(st) = store
         && let Ok(d1) = st.query_bars(
             &SeriesKey::new(sym, Interval::D1, Adjustment::Splits),
-            BarQueryMode::Init,
+            query_mode,
             1_500,
         )
     {
@@ -198,8 +209,8 @@ pub fn load_causal_candles(
     let unadj_close = store.and_then(|st| {
         st.query_bars(
             &SeriesKey::new(sym, Interval::D1, Adjustment::Unadjusted),
-            BarQueryMode::Init,
-            60,
+            query_mode,
+            5,
         )
         .ok()
         .and_then(|p| {
@@ -212,6 +223,123 @@ pub fn load_causal_candles(
 
     let candles = bars.iter().map(|b| b.to_core_candle(iv)).collect();
     (candles, unadj_close)
+}
+
+/// Computes causal `HOSE:VNINDEX` non-downtrend UTC day indices (`timestamp.div_euclid(86_400)`)
+/// matching `sumi-desktop/src/commands/backtest.rs` (`v3.2.1` Fix #1 in `agent_tools.rs`).
+pub fn load_vnindex_non_downtrend_days_from_store(
+    store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
+) -> Option<std::sync::Arc<std::collections::BTreeSet<i64>>> {
+    let st = store?;
+    let vni_sym = SymbolKey::new("HOSE", "VNINDEX").ok()?;
+    let (vni_candles, _) = load_causal_candles(Some(st), &vni_sym, "1D", as_of, 4_000);
+    if vni_candles.len() < 60 {
+        return None;
+    }
+    let regimes = sumi_core::scanner::compute_regime_series(&vni_candles);
+    let mut set = std::collections::BTreeSet::new();
+    for (c, reg) in vni_candles.iter().zip(regimes) {
+        if reg != sumi_core::scanner::MarketRegime::Downtrend
+            && reg != sumi_core::scanner::MarketRegime::InsufficientHistory
+        {
+            set.insert(c.timestamp.div_euclid(86_400));
+        }
+    }
+    Some(std::sync::Arc::new(set))
+}
+
+/// Evaluates fast causal `QMV 9-Ball` Exposure Ceiling (`0/3..3/3`) & `"Đổi gác"` alert across the
+/// QMV60 core universe so `Sumi Agent` never advises single-stock buys in macro `0/3` regimes (`v3.2.1` §5.1.6).
+pub fn evaluate_fast_nine_ball_ceiling(
+    store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
+) -> (String, bool, String) {
+    let Some(st) = store else {
+        return ("2/3".to_owned(), false, "NEUTRAL".to_owned());
+    };
+    let cutoff_sec = as_of
+        .and_then(vn_as_of_end_of_day_ms)
+        .map(|ms| ms.div_euclid(1_000));
+    let query_mode = match as_of.and_then(vn_as_of_end_of_day_ms) {
+        Some(cut) => BarQueryMode::Forward {
+            before_ms: cut.saturating_add(1),
+        },
+        None => BarQueryMode::Init,
+    };
+
+    struct QuickSym {
+        symbol: String,
+        group: QmvSectorGroup,
+        tier: QmvMoneyTier,
+        raw_px: Option<f64>,
+        candles: Vec<Candle>,
+    }
+    let mut owned = Vec::with_capacity(96);
+    for s in st.search_local_symbols("", None, 500).unwrap_or_default() {
+        if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            || s.market_type == "index"
+            || s.symbol.starts_with("VN30F")
+        {
+            continue;
+        }
+        let Some(prof) = lookup_qmv_profile(&s.symbol) else {
+            continue;
+        };
+        // Sample QMV60 + representative DT3 stocks (~90 symbols -> <12ms)
+        if !prof.in_qmv60 && owned.len() >= 85 {
+            continue;
+        }
+        let Ok(key) = SymbolKey::parse(&s.ticker) else {
+            continue;
+        };
+        let Ok(page) = st.query_bars(
+            &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+            query_mode,
+            220,
+        ) else {
+            continue;
+        };
+        if page.bars.len() < 25 {
+            continue;
+        }
+        let raw_px = st
+            .query_bars(
+                &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                query_mode,
+                1,
+            )
+            .ok()
+            .and_then(|p| p.bars.last().map(|b| b.close));
+        owned.push(QuickSym {
+            symbol: s.symbol,
+            group: sector_group_for_qmv(prof.sector),
+            tier: prof.money_tier,
+            raw_px,
+            candles: page
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect(),
+        });
+    }
+    if owned.len() < 15 {
+        return ("2/3".to_owned(), false, "SPARSE_DB".to_owned());
+    }
+    let feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned
+        .iter()
+        .map(|o| QmvUniverseSymbolFeed {
+            symbol: &o.symbol,
+            sector_group: o.group,
+            money_tier: o.tier,
+            raw_unadjusted_close: o.raw_px,
+            candles: &o.candles,
+        })
+        .collect();
+    let (breadth, nine_ball) = compute_qmv_topdown_radar(&feeds, cutoff_sec);
+    let ceil_code = breadth.exposure_ceiling.code().to_owned();
+    let sent_code = breadth.sentiment.code().to_owned();
+    (ceil_code, nine_ball.guard_change_red_alert, sent_code)
 }
 
 fn format_ts_sec_ymd(ts_sec: i64) -> String {
@@ -299,7 +427,7 @@ pub fn build_advisor_context_and_diagnosis(
         lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier)
     };
 
-    let diag = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+    let mut diag = evaluate_qmv_pa_unified_diagnosis_for_symbol(
         (!blind_mode).then_some(sym.symbol.as_str()),
         &candles,
         (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
@@ -321,12 +449,37 @@ pub fn build_advisor_context_and_diagnosis(
             .unwrap_or_else(|| format_ts_sec_ymd(candles.last().unwrap().timestamp))
     };
 
-    // Corporate safety & Beneish M-Score (strictly masked when `blind_mode == true`!)
+    // Corporate safety, Beneish M-Score & Authentic Yumeko `qmv_real` Blackbox upgrade (masked in `blind_mode`!)
+    let mut blackbox_provenance = if blind_mode {
+        "blind_normalized".to_owned()
+    } else {
+        diag.blackbox_proxy_reliability
+            .provenance_code_when_proxy()
+            .to_owned()
+    };
     let (corp_safe, beneish_lbl) = if blind_mode || is_deriv_t0 {
         (true, "N/A".to_owned())
     } else {
         let bridge = YumekoReadOnlyBridge::discover_default();
         if bridge.is_available() {
+            if let Ok(td) = bridge.load_topdown_context(&sym.symbol, as_of)
+                && let Some(real_bb) = td.hp01_blackbox
+            {
+                sumi_core::indicators::override_blackbox_bar_with_qmv_real(
+                    &mut diag.qmv_blackbox,
+                    real_bb.tmc,
+                    real_bb.tma20,
+                    real_bb.tma50,
+                    real_bb.dspi,
+                    real_bb.mpicp_all,
+                    real_bb.trading_score,
+                    real_bb.money_in_today,
+                    real_bb.reversal_up_t_plus,
+                );
+                blackbox_provenance = "qmv_real".to_owned();
+                diag.fox_advocate_warnings
+                    .retain(|w| !w.starts_with("Cảnh báo Proxy "));
+            }
             let p_conn = bridge.open_readonly_conn().ok().flatten();
             let s_conn = bridge.open_readonly_qmv_shared_conn().ok().flatten();
             match evaluate_corporate_safety_ro(p_conn.as_ref(), s_conn.as_ref(), &sym.symbol, as_of)
@@ -348,11 +501,33 @@ pub fn build_advisor_context_and_diagnosis(
         }
     };
 
+    // Mandatory `9-Ball Exposure Ceiling` Macro Context Injection (`v3.2.1` Audit §5.1.6)
+    let (nine_ball_code, guard_change_alert, nine_ball_sentiment) = if blind_mode {
+        ("BLIND_MASKED".to_owned(), false, "BLIND_MASKED".to_owned())
+    } else {
+        evaluate_fast_nine_ball_ceiling(store.as_ref(), as_of)
+    };
+    if !blind_mode
+        && !is_deriv_t0
+        && (nine_ball_code == "0/3" || guard_change_alert)
+        && diag.action_stance != "AVOID"
+    {
+        diag.action_stance = "STAND_ASIDE_OR_REDUCE".to_owned();
+        diag.action_label_vi =
+            "Đứng Ngoài 100% Tiền Mặt · Nhiệt Kế 9 Quả Bóng Khóa 0/3 / Báo Động Đổi Gác".to_owned();
+        diag.fox_advocate_warnings.insert(
+            0,
+            format!(
+                "CỔNG VĨ MÔ 9 QUẢ BÓNG KHÓA CỨNG ({nine_ball_code} · {nine_ball_sentiment}): Tuyệt đối không mở mua cổ phiếu cơ sở khi thị trường chung khóa trần 0/3 hoặc Đổi gác!"
+            ),
+        );
+    }
+
     let last_px = diag.last_close;
     let vetoed_stand_aside = matches!(
         diag.action_stance.as_str(),
         "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM"
-    );
+    ) || (!corp_safe && !blind_mode && !is_deriv_t0);
     let rec_side = if is_deriv_t0
         && matches!(
             diag.action_stance.as_str(),
@@ -361,46 +536,60 @@ pub fn build_advisor_context_and_diagnosis(
         "SHORT".to_owned()
     } else if vetoed_stand_aside {
         "STAND_ASIDE".to_owned()
+    } else if diag.action_stance == "WAIT_AT_KEYLEVEL" {
+        "WAIT_LIMIT".to_owned()
     } else {
         "LONG".to_owned()
     };
 
+    let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
     let (entry_px, sl_px, tp1_px, tp2_px) = if let Some(bo) = diag.pa_nukida.active_123bo {
-        let one_r = bo.one_r.max(last_px * 0.015);
+        let one_r = bo.one_r.max(last_px * 0.015).min(last_px * 0.075);
         if rec_side == "SHORT" {
             (
                 bo.touch_line,
-                bo.stop_loss,
-                (bo.touch_line - diag.fox_dna.optimal_fixed_r * one_r).max(0.1),
-                (bo.touch_line - (diag.fox_dna.optimal_fixed_r + 1.5) * one_r).max(0.1),
+                bo.stop_loss.min(bo.touch_line * 1.075),
+                (bo.touch_line - swing_r * one_r).max(0.1),
+                (bo.touch_line - (swing_r + 1.0) * one_r).max(0.1),
             )
         } else {
             (
                 bo.touch_line,
-                bo.stop_loss,
-                bo.touch_line + diag.fox_dna.optimal_fixed_r * one_r,
-                bo.touch_line + (diag.fox_dna.optimal_fixed_r + 1.5) * one_r,
+                bo.stop_loss.max(bo.touch_line * 0.925),
+                bo.touch_line + swing_r * one_r,
+                bo.touch_line + (swing_r + 1.0) * one_r,
             )
         }
     } else {
         let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.96);
         if rec_side == "SHORT" {
-            let sl = kl.max(last_px * 1.02);
+            let sl = kl.max(last_px * 1.02).min(last_px * 1.075);
             let r = (sl - last_px).max(last_px * 0.01);
             (
                 last_px,
                 sl,
-                (last_px - diag.fox_dna.optimal_fixed_r * r).max(0.1),
-                (last_px - (diag.fox_dna.optimal_fixed_r + 1.5) * r).max(0.1),
+                (last_px - swing_r * r).max(0.1),
+                (last_px - (swing_r + 1.0) * r).max(0.1),
             )
         } else {
-            let sl = kl.min(last_px * 0.965).max(last_px * 0.85);
-            let r = (last_px - sl).max(last_px * 0.015);
+            // `v3.2.1` Fix #3: Cap 1D swing structural SL to `<= 7.5%` and TP1 to `1.5..2.2R`!
+            let sl = kl.min(last_px * 0.965).max(last_px * 0.925);
+            let entry_ref = if rec_side == "WAIT_LIMIT" && kl < last_px && kl > last_px * 0.90 {
+                kl
+            } else {
+                last_px
+            };
+            let eff_sl = if entry_ref < last_px {
+                (entry_ref * 0.95).max(sl * 0.98)
+            } else {
+                sl
+            };
+            let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
             (
-                last_px,
-                sl,
-                last_px + diag.fox_dna.optimal_fixed_r * r,
-                last_px + (diag.fox_dna.optimal_fixed_r + 1.5) * r,
+                entry_ref,
+                eff_sl,
+                entry_ref + swing_r * r,
+                entry_ref + (swing_r + 1.0) * r,
             )
         }
     };
@@ -433,18 +622,24 @@ pub fn build_advisor_context_and_diagnosis(
         )
     });
 
+    let exp_label = if blind_mode {
+        "Khóa Ẩn Danh Phòng Thi Mù".to_owned()
+    } else {
+        format!("{nine_ball_code} ({nine_ball_sentiment})")
+    };
+
     let ctx = OfflineAdvisorContext {
         display_symbol: display_symbol.clone(),
         interval: interval_str.to_owned(),
         as_of_label: as_of_label.clone(),
         blind_drill_unrevealed: blind_mode,
         is_derivatives_t0: is_deriv_t0,
-        exposure_ceiling_label: "2/3 – 3/3 (Theo Nhiệt kế BB)".to_owned(),
-        guard_change_cash_alert: false,
+        exposure_ceiling_label: exp_label,
+        guard_change_cash_alert: guard_change_alert,
         corporate_safe: corp_safe,
         beneish_label: beneish_lbl.clone(),
         fox_tier_label: diag.fox_dna.behavioral_label_vi.clone(),
-        optimal_fixed_r: diag.fox_dna.optimal_fixed_r,
+        optimal_fixed_r: swing_r,
         cycle_node_label: format!("{:?}", diag.qmv_cycle.node),
         blackbox_stars: diag.qmv_blackbox.stars,
         blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
@@ -475,6 +670,9 @@ pub fn build_advisor_context_and_diagnosis(
         "interval": interval_str,
         "asOf": as_of_label,
         "lastClose": last_px,
+        "nineBallCeiling": nine_ball_code,
+        "guardChangeAlert": guard_change_alert,
+        "blackboxProvenance": blackbox_provenance,
         "actionStance": diag.action_stance,
         "actionLabelVi": diag.action_label_vi,
         "corporateSafe": corp_safe,
@@ -629,6 +827,8 @@ pub fn run_autonomous_dojo_sparring(
             );
             bt_cfg.risk.min_pretrade_rr = Some(1.05);
             bt_cfg.risk.setup_time_stop_bars = Some(4);
+            bt_cfg.benchmark_non_downtrend_days =
+                load_vnindex_non_downtrend_days_from_store(Some(&store), None);
 
             let bt_res = run_backtest_with_options(
                 sym.ticker(),
@@ -1017,6 +1217,8 @@ pub fn run_human_vs_agent_arena(
     let mut agent_cfg = BacktestConfig::for_qmv_playbook(agent_preset, 500_000_000.0);
     agent_cfg.risk.min_pretrade_rr = Some(1.05);
     agent_cfg.risk.setup_time_stop_bars = Some(4);
+    agent_cfg.benchmark_non_downtrend_days =
+        load_vnindex_non_downtrend_days_from_store(Some(&store), as_of);
 
     let agent_run = run_backtest_with_options(
         sym.ticker(),
@@ -1498,10 +1700,16 @@ pub fn dispatch_agent_mcp_tool(
                 .and_then(Interval::to_core_timeframe)
                 .unwrap_or(Timeframe::D1);
             let (_, _, is_deriv_t0) = venue_for_symbol(&sym);
+            let vnindex_ok_days = if is_deriv_t0 {
+                None
+            } else {
+                load_vnindex_non_downtrend_days_from_store(Some(&store), as_of)
+            };
 
             let mut ranked = Vec::new();
             for pb in StrategyPresetKind::QMV_PLAYBOOKS {
                 let mut cfg = BacktestConfig::for_qmv_playbook(pb, 500_000_000.0);
+                cfg.benchmark_non_downtrend_days = vnindex_ok_days.clone();
                 if is_deriv_t0 {
                     cfg.lot_step = 1.0;
                     cfg.tax_sell_bps = 0.0;
@@ -1719,7 +1927,9 @@ pub fn dispatch_agent_mcp_tool(
                 })
             } else {
                 let preset = parse_preset_flexible(pb_str);
-                let cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+                let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+                cfg.benchmark_non_downtrend_days =
+                    load_vnindex_non_downtrend_days_from_store(Some(&store), None);
                 let res = run_backtest_with_options(
                     sym.ticker(),
                     Timeframe::D1,
@@ -1773,7 +1983,9 @@ pub fn dispatch_agent_mcp_tool(
             }
 
             let preset = parse_preset_flexible(pb_str);
-            let cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+            let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+            cfg.benchmark_non_downtrend_days =
+                load_vnindex_non_downtrend_days_from_store(Some(&store), None);
             let wf = run_walk_forward_validation(
                 sym.ticker(),
                 Timeframe::D1,

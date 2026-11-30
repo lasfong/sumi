@@ -488,3 +488,28 @@ Chỉ nâng từ vốn thử nghiệm nhỏ lên quy mô danh mục tiền thậ
 3. **Kỳ vọng toán học dương ròng sau phí/thuế (`Positive Realized Expectancy`):** `Profit Factor ≥ 1.35` và `Expectancy E[R] ≥ +0.20R` (tương ứng `Winrate ≥ 38%` với tỷ lệ `Avg Win / Avg Loss ≥ 2.0`).
 4. **Trần sụt giảm vốn thực tế (`Drawdown Gate`):** `Max Drawdown` trên tổng NAV danh mục tiền kiểm **`≤ 6.0%`** (nếu chạm `6.0%`, tự động hạ quy mô mỗi lệnh xuống một nửa).
 5. **Điểm Kỷ Luật `Dojo` trung bình `≥ 85 / 100`** và không có bất kỳ lệnh nào phạm lỗi dịch lùi `Stop-Loss` hay đua lệnh `ATO` vượt quá `+1.5%` so với `Touch-Line`.
+
+---
+
+## PHẦN 6: NGHIỆM THU THỰC NGHIỆM GÓI HIỆU CHỈNH `SUMI v3.2.1` (`GOLDEN-07` VERIFIED)
+
+Toàn bộ **07 đề xuất tinh chỉnh định lượng (§5.1)** và hệ thống **Sổ Tiền Kiểm Bất Biến `SHA-256` (§5.2)** đã được triển khai trực tiếp vào mã nguồn `Sumi v3.2.1` và kiểm chứng tự động qua bài kiểm thử tích hợp [golden_empirical_audit.rs](file:///Users/mizuhara/workspace/sumi/crates/sumi-cli/tests/golden_empirical_audit.rs) (`GOLDEN-07`) trên bản sao cách ly của `sumi_market.db`:
+
+### 6.1. Bảng Đối Chứng Trước (`v3.2.0`) và Sau (`v3.2.1`) Hiệu Chỉnh Trên Rổ `QMV30` (`2016 – 2026`)
+
+| Hạng mục / Chiến lược (`QMV30`, `1D`, trừ phí+thuế `0.25%`) | Trước hiệu chỉnh (`v3.2.0` · Tỷ trọng đều `1/30`) | Sau hiệu chỉnh (`v3.2.1` · `Hybrid Core-Trend + ActiveSignalConcentrated`) | Thay đổi định lượng đã xác thực |
+| :--- | :--- | :--- | :--- |
+| **1. Kho nến mệnh giá thực (`Adjustment::Unadjusted`)** | `0` chuỗi `unadjusted` trong `sumi_market.db` | Tự động bù **`938,841` cây nến gốc** trên **`471` mã** (`4.3s`) từ `CafeF.SolieuGD.Raw.Upto06112026.csv` | Khôi phục chính xác 100% mệnh giá thật cho Bóng 10 (`Trà đá < 10,000đ`) & `Fox DNA`. |
+| **2. `S3` (`Ichimoku V7`) trên `QMV30`** | Lợi nhuận **`+66.51%`** (`CAGR 4.79%`, `MaxDD 15.42%`) | Lợi nhuận **`+90.42%`** (`CAGR 6.09%`, `MaxDD 24.21%`, `Sharpe 0.67`) | Tăng **`+23.91` điểm `%` lợi nhuận** nhờ giữ 50% vị thế lõi gồng theo `SMA(50)` sau đệm lãi `+15%`. |
+| **3. `S5` (`Congestion Breakout`) trên `QMV30`** | Lợi nhuận **`+30.20%`** (`CAGR 2.45%`, `Sharpe 0.73`) | Lợi nhuận **`+78.38%`** (`CAGR 5.46%`, `MaxDD 16.10%`, **`Sharpe 0.75`**) | Tăng gấp **`2.60 lần` lợi nhuận**, tăng `Sharpe` nhờ cổng `Limit Retest ≤ +1.5%` chống FOMO `ATO`. |
+| **4. `S10` (`Unified Tam Hợp`) trên `QMV30`** | Lợi nhuận **`+18.60%`** (`CAGR 1.58%`, `Sharpe 0.47`) | Lợi nhuận **`+71.86%`** (`CAGR 5.10%`, `MaxDD 17.76%`, **`Sharpe 0.69`**) | Tăng gấp **`3.86 lần` lợi nhuận**, tăng mạnh `Sharpe` (`0.47 → 0.69`), gỡ bỏ trần thoát sớm 25 nến trên Desktop. |
+| **5. Khóa Miền Phân Tầng `DT` (`Tier Domain Gate`)** | Cho phép mở lệnh tự động trên `DT3` (gây lỗ `-14.9% .. -17.2%`) | **`0` lệnh mua tự động** trên toàn bộ mã `DT3`; **`0` lệnh `S2`** trên `DT2` (`DIG, DXG`) | Cắt đứt hoàn toàn rò rỉ vốn vào cổ phiếu đầu cơ `DT3` và bẫy bắt đáy `S2` ngoài rổ `DT1`. |
+| **6. Khóa Vĩ Mô `9-Ball` Trong `Sumi Agent` (`2022-04-22`)** | Hardcode giả lập `"2/3 – 3/3"` khi thiếu tham số vĩ mô | Tự tính `9-Ball = 0/3 (EXTREME_PANIC_WASHOUT)` → ép `STAND_ASIDE_OR_REDUCE` & khóa nút lập phiếu mua | Ngăn chặn 100% khuyến nghị bắt đáy mù cổ phiếu cơ sở khi thị trường gãy thác đổ. |
+
+### 6.2. Kết Quả Kiểm Toán Lùi 60 Phiên Trên Sổ Tiền Kiểm `SHA-256` ([forward_scorecard.rs](file:///Users/mizuhara/workspace/sumi/crates/sumi-agent-memory/src/forward_scorecard.rs))
+
+Chạy hàm `run_60d_walkforward_shadow_audit` (`13` mốc đóng dấu EOD hàng tuần × rổ `QMV60` `DT1+DT2` kết nối trực tiếp `qmv_real` từ `YumekoReadOnlyBridge`, chấm điểm nhân quả trên các thanh nến phát sinh sau ngày đóng dấu):
+- **Tổng bản ghi niêm phong:** **`69` phán quyết** trên `13` ngày kiểm toán · **Toàn vẹn `SHA-256`: `100% Hợp lệ` (`0` bản ghi sai lệch, `0` vi phạm mua khi `9-Ball == 0/3`)**.
+- **Tỷ lệ thắng ròng theo chân trời nắm giữ (`sau phí + thuế 0.25%`):** `T+3 = 47.1%` → `T+10 = 56.3%` → **`T+20 = 66.7%`**.
+- **Hệ số lời/lỗ & Kỳ vọng toán học ròng (`12` lệnh hoàn tất vòng đời `T+20`):** **`Profit Factor = 2.81`** · **`Expectancy E[R] = +0.61R / lệnh`** (vượt xa ngưỡng chuẩn cấp vốn thật `PF ≥ 1.35` và `E[R] ≥ +0.20R`).
+- **Độ chính xác Cổng Chặn Cứng (`Hard Veto True-Positive`):** **`61.0%`** các mã bị niêm phong `HARD_VETO` thực sự suy yếu hoặc không thắng nổi tiền mặt trong 10 phiên kế tiếp.

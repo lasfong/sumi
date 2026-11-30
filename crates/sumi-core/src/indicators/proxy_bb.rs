@@ -1004,6 +1004,226 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
     }
 }
 
+/// Empirical reliability tier of `QMV_BLACKBOX_PROXY` vs authentic Yumeko `QMV Blackbox` (`v3.2.1` Audit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvProxyReliabilityTier {
+    /// Retail/Tech, Brokerage, Real Estate, Steel, Utilities (`r_cal = 0.68..0.97`, `80–100%` star match).
+    HighCalibrated,
+    #[default]
+    StandardCalibrated,
+    /// `UPCOM` daily `VWAP` reference pricing distorts `Close vs Open/PrevClose` active flow (`r = -0.65..-0.26`).
+    DistortedUpcomVwap,
+    /// `VN30` index-regulating pillar banks/conglomerates suffer `14:45 ATC` thin-lot markdowns.
+    DistortedAtcPillar,
+}
+
+impl QmvProxyReliabilityTier {
+    #[inline]
+    #[must_use]
+    pub const fn requires_haircut_without_yumeko(self) -> bool {
+        matches!(self, Self::DistortedUpcomVwap | Self::DistortedAtcPillar)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn provenance_code_when_proxy(self) -> &'static str {
+        if self.requires_haircut_without_yumeko() {
+            "local_proxy_haircut_50pct"
+        } else {
+            "local_proxy"
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn warning_vi(self) -> Option<&'static str> {
+        match self {
+            Self::DistortedUpcomVwap => Some(
+                "Cảnh báo Proxy UPCOM (Giảm tín nhiệm 50%): Sàn UPCOM tính giá tham chiếu theo bình quân gia quyền (VWAP) làm nhiễu dòng tiền OHLCV — bắt buộc đối chiếu Hộp Đen QMV Thật từ Yumeko!",
+            ),
+            Self::DistortedAtcPillar => Some(
+                "Cảnh báo Proxy Trụ/Ngân hàng (Giảm tín nhiệm 50%): Nhóm trụ điều tiết chỉ số hay bị đè giá ATC phút 14:45 làm trễ sao Proxy — cần bật Yumeko để đọc QMV Thật!",
+            ),
+            Self::HighCalibrated | Self::StandardCalibrated => None,
+        }
+    }
+}
+
+/// Resolves the empirically calibrated sector `demand_asymmetry (α)` and [`QmvProxyReliabilityTier`]
+/// from `symbol_opt` and `venue_limit_pct` (`16_SUMI_EMPIRICAL_TRUST_AND_REGIME_REPORT.md` §1.2 & §5.1).
+#[must_use]
+pub fn calibrated_proxy_alpha_for_symbol(
+    symbol_opt: Option<&str>,
+    venue_limit_pct: f64,
+) -> (f64, QmvProxyReliabilityTier) {
+    use crate::scanner::{QmvSector, lookup_qmv_profile};
+
+    let raw = symbol_opt.unwrap_or("").trim().to_ascii_uppercase();
+    let is_upcom_prefix = raw.starts_with("UPCOM:");
+    let sym = raw.split(':').next_back().unwrap_or(&raw);
+
+    let known_upcom = matches!(
+        sym,
+        "ACV" | "MCH" | "HNG" | "VEA" | "BSR" | "QNS" | "VGI" | "OIL" | "FOX" | "MSR" | "VGT"
+    );
+    if is_upcom_prefix || venue_limit_pct >= 0.14 || known_upcom {
+        return (1.05, QmvProxyReliabilityTier::DistortedUpcomVwap);
+    }
+
+    let is_atc_index_pillar = matches!(
+        sym,
+        "BID"
+            | "VCB"
+            | "CTG"
+            | "MBB"
+            | "MSB"
+            | "VPB"
+            | "TCB"
+            | "ACB"
+            | "STB"
+            | "HDB"
+            | "VIB"
+            | "TPB"
+            | "LPB"
+            | "SHB"
+            | "MSN"
+            | "VIC"
+            | "VHM"
+            | "VRE"
+            | "SAB"
+            | "BVH"
+    );
+    if is_atc_index_pillar {
+        return (1.15, QmvProxyReliabilityTier::DistortedAtcPillar);
+    }
+
+    if let Some(prof) = (!sym.is_empty()).then(|| lookup_qmv_profile(sym)).flatten() {
+        return match prof.sector {
+            QmvSector::Banking => (1.15, QmvProxyReliabilityTier::DistortedAtcPillar),
+            QmvSector::Brokerage | QmvSector::UtilitiesDefensive => {
+                (1.30, QmvProxyReliabilityTier::HighCalibrated)
+            }
+            QmvSector::Retail
+            | QmvSector::TechnologyTelecom
+            | QmvSector::ConstructionSteel
+            | QmvSector::RealEstate => (1.08, QmvProxyReliabilityTier::HighCalibrated),
+            QmvSector::IndustrialLogistics
+            | QmvSector::OilGasChemicals
+            | QmvSector::ConsumerFnb => (1.15, QmvProxyReliabilityTier::HighCalibrated),
+            QmvSector::OtherCyclical | QmvSector::MarketIndex => {
+                (1.15, QmvProxyReliabilityTier::StandardCalibrated)
+            }
+        };
+    }
+
+    (1.15, QmvProxyReliabilityTier::StandardCalibrated)
+}
+
+/// Evaluates `QMV_BLACKBOX_PROXY` v2 with sector-calibrated `α` and automatic `50%` confidence
+/// haircut (`max 3★`, suppressing standalone proxy buy signals) on `UPCOM` and `ATC` index pillars
+/// when authentic `Yumeko` `qmv_real` data is unavailable.
+#[must_use]
+pub fn compute_qmv_blackbox_v2_for_symbol(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    venue_limit_pct: f64,
+) -> (QmvBlackboxSeriesV2, QmvProxyReliabilityTier) {
+    let (alpha, reliability) = calibrated_proxy_alpha_for_symbol(symbol_opt, venue_limit_pct);
+    let mut series = compute_qmv_blackbox_v2(candles, alpha);
+    if reliability.requires_haircut_without_yumeko() {
+        for b in &mut series.bars {
+            b.stars = ((f64::from(b.stars) * 0.5).ceil() as u8).min(3);
+            if matches!(b.bull_signal, Some(QmvBullSignal::Signal4FullConfluence)) {
+                b.bull_signal = Some(QmvBullSignal::Signal2TPlusConfirm);
+            }
+        }
+    }
+    (series, reliability)
+}
+
+/// Upgrades a `QmvBlackboxBarV2` point in-place using authentic `qmv_real` metrics read from
+/// `YumekoReadOnlyBridge` (`tmc`, `tma20`, `tma50`, `dspi`, `mpicp`, `trading_score`), eliminating
+/// `local_proxy` distortion whenever Yumeko's database is present.
+#[allow(clippy::too_many_arguments)]
+pub fn override_blackbox_bar_with_qmv_real(
+    bar: &mut QmvBlackboxBarV2,
+    tmc: Option<f64>,
+    tma20: Option<f64>,
+    tma50: Option<f64>,
+    dspi: Option<f64>,
+    mpicp_all: Option<f64>,
+    trading_score: Option<f64>,
+    money_in_today: bool,
+    reversal_up_t_plus: bool,
+) {
+    if let Some(v) = tmc.filter(|x| x.is_finite()) {
+        bar.tmc = v;
+    }
+    if let Some(v) = tma20.filter(|x| x.is_finite()) {
+        bar.tma20 = v;
+    }
+    if let Some(v) = tma50.filter(|x| x.is_finite()) {
+        bar.tma50 = v;
+    }
+    if tmc.is_some() && tma20.is_some() && tma50.is_some() {
+        bar.bb_status = if bar.tmc > bar.tma20 && bar.tma20 > bar.tma50 {
+            QmvBbStatus::TienKhoe
+        } else if bar.tmc >= bar.tma20 && bar.tma20 <= bar.tma50 {
+            QmvBbStatus::TienDuyTri
+        } else if bar.tmc <= bar.tma20 && bar.tma20 >= bar.tma50 {
+            QmvBbStatus::TienBaoHoa
+        } else {
+            QmvBbStatus::TienYeu
+        };
+    }
+    if let Some(d) = dspi.filter(|x| x.is_finite()) {
+        // Yumeko DSPI can be in `[-100, 100]` or `[-1, 1]`; normalize cleanly
+        let norm_d = if d.abs() > 1.5 { d / 100.0 } else { d }.clamp(-1.0, 1.0);
+        bar.dspi = norm_d;
+        bar.sp_spread = (norm_d * 100.0).clamp(-100.0, 100.0);
+    }
+    if let Some(m) = mpicp_all.filter(|x| x.is_finite()) {
+        bar.mpicp = m.clamp(0.0, 100.0);
+    }
+    if reversal_up_t_plus {
+        bar.uon_len_t_plus = true;
+    }
+    if let Some(sc) = trading_score.filter(|x| x.is_finite()) {
+        // Yumeko `trading_score` is either `0..=5` stars or `0..=100` composite
+        let stars = if sc <= 5.5 {
+            sc.round().clamp(0.0, 5.0) as u8
+        } else {
+            ((sc / 20.0).round()).clamp(0.0, 5.0) as u8
+        };
+        bar.stars = stars;
+    } else {
+        let mut s = 0_u8;
+        if matches!(
+            bar.bb_status,
+            QmvBbStatus::TienDuyTri | QmvBbStatus::TienKhoe
+        ) {
+            s += 1;
+        }
+        if bar.bb_status == QmvBbStatus::TienKhoe {
+            s += 1;
+        }
+        if bar.dspi > 0.05 || money_in_today {
+            s += 1;
+        }
+        if bar.mpicp >= 52.0 {
+            s += 1;
+        }
+        if bar.z50_safe_t20 >= 45.0 {
+            s += 1;
+        }
+        bar.stars = s.min(5);
+    }
+    if money_in_today && bar.dspi > 0.0 {
+        bar.star_momentum = QmvStarMomentum::TotHon;
+    }
+}
+
 #[cfg(test)]
 mod qmv_bb_v2_tests {
     use super::*;

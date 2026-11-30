@@ -1345,6 +1345,12 @@ pub struct QmvPaCopilotResponseDto {
     pub interval: String,
     pub blind_masked: bool,
     pub replay_locked: bool,
+    #[serde(default)]
+    pub stale_sessions_behind_vnindex: usize,
+    #[serde(default)]
+    pub blackbox_provenance: String,
+    #[serde(default)]
+    pub blackbox_warning_vi: Option<String>,
     pub diagnosis: Option<sumi_core::fox_dna::QmvPaUnifiedDiagnosis>,
 }
 
@@ -1436,11 +1442,32 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 None,
                 is_replay_t0,
             );
+            let prov = if blind_masked {
+                "blind_normalized".to_owned()
+            } else {
+                diagnosis
+                    .as_ref()
+                    .map_or("local_proxy", |d| {
+                        d.blackbox_proxy_reliability.provenance_code_when_proxy()
+                    })
+                    .to_owned()
+            };
+            let warn_vi = if blind_masked {
+                None
+            } else {
+                diagnosis
+                    .as_ref()
+                    .and_then(|d| d.blackbox_proxy_reliability.warning_vi())
+                    .map(ToOwned::to_owned)
+            };
             Ok(QmvPaCopilotResponseDto {
                 ticker: disp_ticker,
                 interval: iv_str,
                 blind_masked,
                 replay_locked: true,
+                stale_sessions_behind_vnindex: 0,
+                blackbox_provenance: prov,
+                blackbox_warning_vi: warn_vi,
                 diagnosis,
             })
         })
@@ -1468,6 +1495,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
             interval: iv.as_str().to_owned(),
             blind_masked: false,
             replay_locked: false,
+            stale_sessions_behind_vnindex: 0,
+            blackbox_provenance: "local_proxy".to_owned(),
+            blackbox_warning_vi: None,
             diagnosis,
         });
     }
@@ -1576,7 +1606,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
             .then(|| lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier))
             .flatten();
 
-        let diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+        let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
             Some(sym.symbol.as_str()),
             &candles,
             vni_candles.as_deref(),
@@ -1586,11 +1616,79 @@ pub async fn compute_qmv_pa_copilot_cmd(
             is_deriv_t0,
         );
 
+        // Compute Zero Stale-Bar Lag vs `HOSE:VNINDEX` on VN equities (`v3.2.1` Audit §1.1 & §5.1.1)
+        let stale_sessions_behind_vnindex = if !is_deriv_t0
+            && matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            && sym.symbol != "VNINDEX"
+            && let (Some(last_sym), Some(vni)) = (candles.last(), vni_candles.as_deref())
+        {
+            let sym_day = last_sym.timestamp.div_euclid(86_400);
+            vni.iter()
+                .filter(|b| b.timestamp.div_euclid(86_400) > sym_day)
+                .count()
+        } else {
+            0
+        };
+
+        let mut blackbox_provenance = diagnosis
+            .as_ref()
+            .map_or("local_proxy", |d| {
+                d.blackbox_proxy_reliability.provenance_code_when_proxy()
+            })
+            .to_owned();
+        let mut blackbox_warning_vi = diagnosis
+            .as_ref()
+            .and_then(|d| d.blackbox_proxy_reliability.warning_vi())
+            .map(ToOwned::to_owned);
+
+        // Upgrade `qmv_blackbox` to authentic Yumeko `qmv_real` whenever available!
+        if !is_deriv_t0 {
+            let pit_as_of = as_of_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+            if bridge.is_available()
+                && let Ok(td) = bridge.load_topdown_context(&sym.symbol, pit_as_of)
+                && let (Some(real_bb), Some(diag)) = (td.hp01_blackbox, diagnosis.as_mut())
+            {
+                sumi_core::indicators::override_blackbox_bar_with_qmv_real(
+                    &mut diag.qmv_blackbox,
+                    real_bb.tmc,
+                    real_bb.tma20,
+                    real_bb.tma50,
+                    real_bb.dspi,
+                    real_bb.mpicp_all,
+                    real_bb.trading_score,
+                    real_bb.money_in_today,
+                    real_bb.reversal_up_t_plus,
+                );
+                blackbox_provenance = "qmv_real".to_owned();
+                blackbox_warning_vi = None;
+                diag.fox_advocate_warnings
+                    .retain(|w| !w.starts_with("Cảnh báo Proxy "));
+            }
+        }
+
+        if stale_sessions_behind_vnindex > 1
+            && let Some(diag) = diagnosis.as_mut()
+        {
+            diag.fox_advocate_warnings.insert(
+                0,
+                format!(
+                    "⚠ ĐỘ TRỄ DỮ LIỆU NẾN ({stale_sessions_behind_vnindex} phiên): Nến mới nhất của mã đang trễ {stale_sessions_behind_vnindex} phiên so với HOSE:VNINDEX — hãy bấm Đồng bộ EOD trước khi giải ngân!"
+                ),
+            );
+        }
+
         Ok(QmvPaCopilotResponseDto {
             ticker: norm_ticker,
             interval: iv_str,
             blind_masked: false,
             replay_locked: cutoff_ms.is_some(),
+            stale_sessions_behind_vnindex,
+            blackbox_provenance,
+            blackbox_warning_vi,
             diagnosis,
         })
     })

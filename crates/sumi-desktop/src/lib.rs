@@ -203,6 +203,11 @@ pub fn run() {
             commands::agent::agent_propose_wfo_skill_cmd,
             commands::agent::agent_review_skill_proposal_cmd,
             commands::agent::agent_rollback_learned_skill_cmd,
+            commands::agent::forward_scorecard_get_dashboard_cmd,
+            commands::agent::forward_scorecard_seal_batch_cmd,
+            commands::agent::forward_scorecard_seal_single_cmd,
+            commands::agent::forward_scorecard_settle_now_cmd,
+            commands::agent::forward_scorecard_run_60d_audit_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");

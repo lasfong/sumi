@@ -216,27 +216,23 @@ fn build_qmv_base_config(
     non_downtrend_days: Option<Arc<BTreeSet<i64>>>,
 ) -> BacktestConfig {
     let is_qmv = StrategyPresetKind::QMV_PLAYBOOKS.contains(&preset);
-    let params = StrategyParams {
-        qmv_use_vnindex_gate: is_qmv && non_downtrend_days.is_some(),
-        ..StrategyParams::default()
-    };
+    if is_qmv {
+        let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+        cfg.params.qmv_use_vnindex_gate = non_downtrend_days.is_some();
+        cfg.benchmark_non_downtrend_days = non_downtrend_days;
+        cfg.sanitize();
+        return cfg;
+    }
 
     let mut cfg = BacktestConfig {
         preset,
         direction_mode: StrategyDirectionMode::LongOnly,
-        params,
+        params: StrategyParams::default(),
         custom_rules: Default::default(),
         sizing: PositionSizingMode::PercentEquity(95.0),
         risk: StopTakeConfig {
-            stop_loss_pct: Some(if is_qmv { 8.0 } else { 7.0 }),
-            take_profit_pct: if preset == StrategyPresetKind::QmvSafeBottomDiv {
-                Some(18.0)
-            } else {
-                None
-            },
+            stop_loss_pct: Some(7.0),
             min_holding_bars: 2,
-            support_stop_lookback: if is_qmv { Some(20) } else { None },
-            qmv_wave_trailing_2_3: is_qmv,
             ..StopTakeConfig::default()
         },
         initial_cash: 500_000_000.0,
@@ -247,8 +243,9 @@ fn build_qmv_base_config(
         lot_step: 100.0,
         in_sample_split_pct: Some(0.70),
         enforce_vn_microstructure: true,
+        enforce_qmv_tier_domain_gate: false,
         min_entry_avg_vol_20: 10_000.0,
-        benchmark_non_downtrend_days: if is_qmv { non_downtrend_days } else { None },
+        benchmark_non_downtrend_days: None,
     };
     cfg.sanitize();
     cfg

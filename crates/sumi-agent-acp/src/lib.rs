@@ -1502,6 +1502,8 @@ pub fn synthesize_offline_advisor_reply(
         "⛔ ĐỨNG NGOÀI (VI PHẠM CỔNG KHÔNG ĐƯỢC CHẾT)"
     } else if ctx.recommended_side == "STAND_ASIDE" {
         "🛑 ĐỨNG NGOÀI / CANH HỒI HẠ TỶ TRỌNG (CỔNG CHẶN CỨNG HỘP 6–7–8 / DOWNTREND MEDIO)"
+    } else if ctx.recommended_side == "WAIT_LIMIT" {
+        "⏳ KIÊN NHẪN KÊ LIMIT TẠI KEYLEVEL / ĐƯỜNG CHẠM (KHÔNG MUA ĐUỔI GIÁ THỊ TRƯỜNG)"
     } else if ctx.medio_no_mans_land || ctx.causal_rr <= 1.0 {
         "⏳ QUAN SÁT CHỜ VỀ VÙNG ĐẶC BIỆT (CHƯA ĐẠT CỔNG R:R > 1.0)"
     } else if ctx.recommended_side == "SHORT" {

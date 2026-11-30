@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v3.2.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
+# Sumi Supercharts v3.2.1 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
 #   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` CLI
@@ -49,7 +49,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-3.2.0}"
+VERSION="${VERSION:-3.2.1}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."

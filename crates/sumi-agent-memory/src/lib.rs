@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod forward_scorecard;
+pub use forward_scorecard::*;
+
 pub const EMBEDDED_CONSTITUTION_MD: &str = include_str!("../../../agent_pack/CONSTITUTION.md");
 pub const EMBEDDED_TRADER_PROFILE_MD: &str = include_str!("../../../agent_pack/TRADER_PROFILE.md");
 
@@ -543,6 +546,44 @@ impl SumiAgentMemoryStore {
                 created_at_ms   INTEGER NOT NULL,
                 reviewed_at_ms  INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS forward_shadow_scorecard (
+                entry_id               TEXT PRIMARY KEY,
+                seal_mode              TEXT NOT NULL,
+                seal_date              TEXT NOT NULL,
+                sealed_at_ms           INTEGER NOT NULL,
+                ticker                 TEXT NOT NULL,
+                money_tier             TEXT NOT NULL,
+                source_actor           TEXT NOT NULL,
+                strategy_id            TEXT NOT NULL,
+                verdict_kind           TEXT NOT NULL,
+                order_type             TEXT NOT NULL,
+                nine_ball_ceiling      TEXT NOT NULL,
+                guard_change_alert     INTEGER NOT NULL,
+                vnindex_matched_date   INTEGER NOT NULL,
+                blackbox_provenance    TEXT NOT NULL,
+                blackbox_stars         INTEGER NOT NULL,
+                signal_close_price     REAL NOT NULL,
+                planned_entry_price    REAL,
+                stop_loss_price        REAL,
+                target_tp1_price       REAL,
+                dojo_discipline_score  REAL NOT NULL,
+                payload_sha256         TEXT NOT NULL,
+                fill_status            TEXT NOT NULL DEFAULT 'PENDING',
+                filled_date            TEXT,
+                filled_price           REAL,
+                ret_t3_net_pct         REAL,
+                ret_t10_net_pct        REAL,
+                ret_t20_net_pct        REAL,
+                realized_r_t20         REAL,
+                mfe_20d_pct            REAL,
+                mae_20d_pct            REAL,
+                veto_saved_loss        INTEGER NOT NULL DEFAULT 0,
+                status_stage           TEXT NOT NULL DEFAULT 'OPEN_PENDING',
+                last_graded_bar_date   TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_forward_scorecard_mode_date
+                ON forward_shadow_scorecard(seal_mode, seal_date DESC, ticker);
             ",
         )?;
         Ok(())

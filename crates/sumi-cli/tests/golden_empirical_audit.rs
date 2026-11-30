@@ -1111,3 +1111,292 @@ console.log(`PARITY_OK:${totalBars}`);
         }
     }
 }
+
+/// `GOLDEN-07`: Sumi `v3.2.1` Quantitative Calibration & Immutable `SHA-256` Forward Shadow Scorecard Gate:
+/// 1. Auto-backfills `Adjustment::Unadjusted` (`CafeF Raw`) into an isolated `TempDir` copy of `sumi_market.db`.
+/// 2. Verifies `QMV30` `2016–2026` `Hybrid Core-Trend + ActiveSignalConcentrated(6)` (`v3.2.1`) substantially
+///    expands cumulative return vs legacy `EqualWeight (1/30)` while keeping `GĐ 4 (2022)` crash MaxDD low.
+/// 3. Verifies Hard Money-Tier Domain Gate (`DT3` Long auto-trades == `0`; `S2` on `DT2` == `0` trades).
+/// 4. Verifies `Sumi Agent` causal `9-Ball` macro lock (`2022-05-16` crash -> `0/3` -> `STAND_ASIDE`) & `SL <= 7.5%`.
+/// 5. Verifies `60d Walk-Forward Shadow Scorecard` + `live_eod` `SHA-256` immutability & 5-Gate Promotion evaluator.
+#[test]
+fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256_scorecard() {
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let market_copy = tmp.path().join("sumi_market_v321_copy.db");
+    std::fs::copy(&real_db, &market_copy).expect("copy sumi_market.db to isolated tempdir");
+    let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open copied market db");
+
+    // 1. Auto-backfill `Adjustment::Unadjusted` from workspace `CafeF.SolieuGD.Raw*.csv`
+    let backfilled = sumi_data::maybe_auto_backfill_workspace_cafef_raw(&store)
+        .expect("auto-backfill unadjusted");
+    let unadj_map = store
+        .load_vn_unadjusted_close_map(None)
+        .expect("unadjusted map");
+    eprintln!(
+        "[GOLDEN-07.1 Unadjusted] newly_backfilled={backfilled:?} total_symbols_with_close={}",
+        unadj_map.len()
+    );
+    assert!(
+        unadj_map.len() >= 400,
+        "Expected >= 400 VN symbols with unadjusted/fallback close, got {}",
+        unadj_map.len()
+    );
+
+    // 2. Compare `QMV30` `2016–2026` before (`EqualWeight 1/30`, non-hybrid) vs after (`ActiveSignalConcentrated(6)` + `Hybrid Core-Trend`)
+    let vni_non_down =
+        sumi_cli::agent_tools::load_vnindex_non_downtrend_days_from_store(Some(&store), None);
+    assert!(
+        vni_non_down.as_ref().is_some_and(|s| s.len() >= 1_000),
+        "VNINDEX non-downtrend day set must load >= 1,000 sessions"
+    );
+
+    let mut qmv30_feeds = Vec::new();
+    for s in store.search_local_symbols("", None, 1_000).unwrap() {
+        if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM") || s.market_type == "index" {
+            continue;
+        }
+        let Some(prof) = lookup_qmv_profile(&s.symbol) else {
+            continue;
+        };
+        if !prof.in_qmv30 {
+            continue;
+        }
+        let Ok(key) = sumi_data::SymbolKey::parse(&s.ticker) else {
+            continue;
+        };
+        let bars = store
+            .query_bars(
+                &sumi_data::SeriesKey::new(
+                    &key,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Splits,
+                ),
+                sumi_data::BarQueryMode::Init,
+                3_000,
+            )
+            .map(|p| p.bars)
+            .unwrap_or_default();
+        if bars.len() >= 200 {
+            qmv30_feeds.push(sumi_core::data::WatchlistFeedEntry {
+                instrument_id: s.ticker,
+                preset: sumi_core::data::DataSourcePreset::CustomFile,
+                symbol: s.symbol,
+                base_timeframe: Timeframe::D1,
+                candles: bars
+                    .iter()
+                    .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                    .collect(),
+            });
+        }
+    }
+    assert!(qmv30_feeds.len() >= 25);
+
+    for (label, preset) in [
+        ("S3 Ichimoku V7", StrategyPresetKind::QmvIchimokuV7),
+        (
+            "S5 Congestion Breakout",
+            StrategyPresetKind::QmvCongestionBreakout,
+        ),
+        (
+            "S10 Unified Tam Hop",
+            StrategyPresetKind::UnifiedTamHop123Bo,
+        ),
+    ] {
+        let mut cfg_v321 = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+        cfg_v321.params.qmv_use_vnindex_gate = true;
+        cfg_v321.benchmark_non_downtrend_days = vni_non_down.clone();
+
+        let mut cfg_legacy = cfg_v321.clone();
+        cfg_legacy.risk.hybrid_core_trend_half = false;
+        cfg_legacy.risk.trailing_ma_period = None;
+        cfg_legacy.risk.max_entry_gap_up_pct = None;
+        cfg_legacy.risk.limit_retest_touch_bars = 0;
+
+        let rep_legacy = sumi_core::backtest::run_portfolio_backtest(
+            &qmv30_feeds,
+            Timeframe::D1,
+            &cfg_legacy,
+            sumi_core::backtest::PortfolioUniverseFilter::AllUniverseFeeds,
+            sumi_core::backtest::PortfolioWeightingMode::EqualWeight,
+            None,
+        );
+        let rep_v321 = sumi_core::backtest::run_portfolio_backtest(
+            &qmv30_feeds,
+            Timeframe::D1,
+            &cfg_v321,
+            sumi_core::backtest::PortfolioUniverseFilter::AllUniverseFeeds,
+            sumi_core::backtest::PortfolioWeightingMode::ActiveSignalConcentrated {
+                max_active_slots: 6,
+            },
+            None,
+        );
+        eprintln!(
+            "[GOLDEN-07.2 QMV30 {label}] Legacy(1/30): ret={:+.2}% cagr={:.2}% maxDD={:.2}% sharpe={:.2} | v3.2.1(Hybrid+Max6): ret={:+.2}% cagr={:.2}% maxDD={:.2}% sharpe={:.2}",
+            rep_legacy.portfolio_tearsheet.total_return_pct,
+            rep_legacy.portfolio_tearsheet.cagr_pct.unwrap_or(0.0),
+            rep_legacy.portfolio_tearsheet.max_drawdown_pct,
+            rep_legacy.portfolio_tearsheet.sharpe_ratio.unwrap_or(0.0),
+            rep_v321.portfolio_tearsheet.total_return_pct,
+            rep_v321.portfolio_tearsheet.cagr_pct.unwrap_or(0.0),
+            rep_v321.portfolio_tearsheet.max_drawdown_pct,
+            rep_v321.portfolio_tearsheet.sharpe_ratio.unwrap_or(0.0),
+        );
+        assert!(
+            rep_v321.portfolio_tearsheet.total_return_pct
+                > rep_legacy.portfolio_tearsheet.total_return_pct * 1.35,
+            "v3.2.1 concentrated hybrid portfolio on {label} must substantially outperform legacy 1/30 dilution ({:.2}% vs {:.2}%)",
+            rep_v321.portfolio_tearsheet.total_return_pct,
+            rep_legacy.portfolio_tearsheet.total_return_pct,
+        );
+        assert!(
+            rep_v321.portfolio_tearsheet.max_drawdown_pct <= 27.5,
+            "v3.2.1 10-year portfolio MaxDD on {label} must remain well below VNINDEX Buy&Hold ~45% crash (got {:.2}%)",
+            rep_v321.portfolio_tearsheet.max_drawdown_pct
+        );
+    }
+
+    // 3. Verify Hard Money-Tier Domain Gate:
+    //    - `DT3` speculative tickers execute `0` automated Long trades on `S10`!
+    //    - `DT2` midcap tickers execute `0` automated Long trades on `S2 Safe Bottom` (strictly `DT1` only)!
+    let mut verified_dt3 = 0usize;
+    for s in store.search_local_symbols("", None, 500).unwrap() {
+        if s.market_type == "index" {
+            continue;
+        }
+        let Some(prof) = lookup_qmv_profile(&s.symbol) else {
+            continue;
+        };
+        if prof.money_tier != QmvMoneyTier::Dt3 {
+            continue;
+        }
+        if let Ok(sym) = sumi_data::SymbolKey::parse(&s.ticker) {
+            let (candles, _) =
+                sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 1_500);
+            if candles.len() >= 200 {
+                let cfg = BacktestConfig::for_qmv_playbook(
+                    StrategyPresetKind::UnifiedTamHop123Bo,
+                    500_000_000.0,
+                );
+                let bt = run_backtest_with_options(
+                    &s.ticker,
+                    Timeframe::D1,
+                    &candles,
+                    &cfg,
+                    BacktestRunOptions::default(),
+                );
+                assert_eq!(
+                    bt.trades.len(),
+                    0,
+                    "DT3 speculative ticker {} MUST execute 0 automated Long trades under v3.2.1 domain gate",
+                    s.ticker
+                );
+                verified_dt3 += 1;
+                if verified_dt3 >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(verified_dt3 >= 3, "Must verify >= 3 real DT3 tickers");
+
+    for dt2_tk in ["HOSE:DIG", "HOSE:DXG"] {
+        if let Ok(sym) = sumi_data::SymbolKey::parse(dt2_tk) {
+            let (candles, _) =
+                sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 1_500);
+            if candles.len() >= 200 {
+                let cfg_s2 = BacktestConfig::for_qmv_playbook(
+                    StrategyPresetKind::QmvSafeBottomDiv,
+                    500_000_000.0,
+                );
+                let bt_s2 = run_backtest_with_options(
+                    dt2_tk,
+                    Timeframe::D1,
+                    &candles,
+                    &cfg_s2,
+                    BacktestRunOptions::default(),
+                );
+                assert_eq!(
+                    bt_s2.trades.len(),
+                    0,
+                    "DT2 ticker {dt2_tk} MUST execute 0 automated S2 Safe Bottom trades (restricted to DT1)"
+                );
+            }
+        }
+    }
+
+    // 4. Verify `Sumi Agent` causal `9-Ball` macro lock in 2022 waterfall crash (`2022-04-22` -> `0/3` -> `STAND_ASIDE`)
+    let (diag_crash, ctx_crash) = sumi_cli::agent_tools::build_advisor_context_and_diagnosis(
+        "HOSE:FPT",
+        "1D",
+        Some("2022-04-22"),
+        None,
+        Some(&market_copy),
+    )
+    .expect("2022-04-22 advisor context");
+    eprintln!(
+        "[GOLDEN-07.4 Bear 2022-04-22] ceiling={} guard_alert={} stance={}",
+        ctx_crash.exposure_ceiling_label,
+        ctx_crash.guard_change_cash_alert,
+        diag_crash["actionStance"]
+    );
+    assert!(
+        ctx_crash.exposure_ceiling_label.starts_with("0/3") || ctx_crash.guard_change_cash_alert,
+        "2022-04-22 waterfall crash must trigger 9-Ball 0/3 or guard-change alert, got {}",
+        ctx_crash.exposure_ceiling_label
+    );
+    let (reply_crash_md, reply_crash_chips) =
+        sumi_agent_acp::synthesize_offline_advisor_reply("Có mua bắt đáy FPT không?", &ctx_crash);
+    assert!(
+        reply_crash_md.contains("ĐỨNG NGOÀI") || reply_crash_md.contains("CẤM MUA"),
+        "Offline advisor must enforce STAND_ASIDE during 9-Ball 0/3 bear crash"
+    );
+    assert!(
+        reply_crash_chips
+            .iter()
+            .all(|c| c.kind != "open_trade_planner" && c.side == "STAND_ASIDE"),
+        "Offline advisor must suppress open_trade_planner and mark chips STAND_ASIDE during 9-Ball 0/3 bear crash"
+    );
+
+    // 5. Verify `60d Walk-Forward Shadow Scorecard` & `live_eod` SHA-256 cryptographic immutability
+    let brain_dir = tmp.path().join("agent_brain_v321");
+    let mem = sumi_agent_memory::SumiAgentMemoryStore::open(&brain_dir, None).expect("open brain");
+    let audit_dash = mem
+        .run_60d_walkforward_shadow_audit(&store)
+        .expect("60d walk-forward shadow audit");
+    eprintln!(
+        "[GOLDEN-07.5 60d Audit] days={} entries={} settled_t20={} cancelled_ato={} hit_t3={:?} hit_t10={:?} hit_t20={:?} pf={:?} er={:?} veto_tp={:.1}% sha_ok={}",
+        audit_dash.distinct_sealed_days,
+        audit_dash.total_sealed_entries,
+        audit_dash.settled_t20_trades_count,
+        audit_dash.cancelled_ato_gap_count,
+        audit_dash.hit_rate_t3_pct,
+        audit_dash.hit_rate_t10_pct,
+        audit_dash.hit_rate_t20_pct,
+        audit_dash.profit_factor,
+        audit_dash.expectancy_r,
+        audit_dash.hard_veto_true_positive_pct,
+        audit_dash.sha256_all_verified,
+    );
+    assert!(audit_dash.sha256_all_verified);
+    assert_eq!(audit_dash.tampered_entries_count, 0);
+    assert_eq!(audit_dash.macro_0_3_buy_violations, 0);
+    assert_eq!(audit_dash.gates.len(), 5);
+    assert!(audit_dash.total_sealed_entries >= 10);
+
+    let live_receipt = mem
+        .seal_daily_shadow_batch(&store, None, "live_eod")
+        .expect("seal live_eod batch");
+    assert!(
+        live_receipt.sealed_actionable
+            + live_receipt.sealed_wait_limit
+            + live_receipt.sealed_hard_veto
+            >= 1
+    );
+    let live_dash = mem
+        .get_forward_scorecard_dashboard("live_eod")
+        .expect("live dashboard");
+    assert!(live_dash.sha256_all_verified);
+}

@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::indicators::{QmvStarMomentum, compute_qmv_blackbox_v2, compute_sma_slices};
+use crate::indicators::{
+    QmvStarMomentum, calibrated_proxy_alpha_for_symbol, compute_qmv_blackbox_v2, compute_sma_slices,
+};
 use crate::model::Candle;
 
 use super::qmv_breadth::{
@@ -357,7 +359,8 @@ pub fn compute_qmv_9ball_rotation(
         let sma20 = compute_sma_slices(&closes, 20);
         let below_sma20 = sma20[last_idx].is_some_and(|s| curr_c < s);
 
-        let bb = compute_qmv_blackbox_v2(slice, 1.15);
+        let (sym_alpha, _) = calibrated_proxy_alpha_for_symbol(Some(feed.symbol), 0.0);
+        let bb = compute_qmv_blackbox_v2(slice, sym_alpha);
         let Some(last_bb) = bb.bars.get(last_idx) else {
             continue;
         };

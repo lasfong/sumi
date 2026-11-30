@@ -33,6 +33,8 @@ import type {
   ExportBundleResponse,
   ExportedVerdictListItem,
   ExportedVerdictReceipt,
+  ForwardScorecardDashboardDto,
+  ForwardShadowEntryDto,
   HumanVsAgentArenaReportDto,
   IndicatorTemplateRecord,
   IntervalKey,
@@ -58,6 +60,7 @@ import type {
   SavedLayoutRecord,
   SavedReplaySessionRecord,
   SavedScreenRecord,
+  SealBatchReceiptDto,
   SessionDebriefReport,
   SignalCatalogItemDto,
   SixPartInventoryInputDto,
@@ -1389,4 +1392,55 @@ export async function agentRollbackLearnedSkill(skillName: string): Promise<Skil
     throw new Error('Hoàn tác SHA-256 yêu cầu Sumi Desktop runtime')
   }
   return invoke<SkillLedgerEventDto>('agent_rollback_learned_skill_cmd', { skillName })
+}
+
+// ─── v3.2.1: Immutable SHA-256 Forward Shadow Scorecard (Sổ Tiền Kiểm Hàng Ngày) ───
+
+export async function forwardScorecardGetDashboard(
+  sealMode: 'live_eod' | 'replay_60d_audit' | string = 'live_eod',
+): Promise<ForwardScorecardDashboardDto> {
+  if (!isTauriRuntime()) return webFallbackApi.forwardScorecardGetDashboard(sealMode)
+  return invoke<ForwardScorecardDashboardDto>('forward_scorecard_get_dashboard_cmd', {
+    sealMode,
+  })
+}
+
+export async function forwardScorecardSealBatch(params?: {
+  asOfDate?: string | null
+  sealMode?: 'live_eod' | 'replay_60d_audit' | string
+}): Promise<SealBatchReceiptDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.forwardScorecardSealBatch(params?.asOfDate ?? null, params?.sealMode ?? 'live_eod')
+  }
+  return invoke<SealBatchReceiptDto>('forward_scorecard_seal_batch_cmd', {
+    asOfDate: params?.asOfDate ?? null,
+    sealMode: params?.sealMode ?? 'live_eod',
+  })
+}
+
+export async function forwardScorecardSealSingle(params: {
+  ticker: string
+  sourceActor?: string
+  asOfDate?: string | null
+}): Promise<ForwardShadowEntryDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.forwardScorecardSealSingle(params.ticker, params.sourceActor ?? 'copilot_manual')
+  }
+  return invoke<ForwardShadowEntryDto>('forward_scorecard_seal_single_cmd', {
+    ticker: params.ticker,
+    sourceActor: params.sourceActor ?? 'copilot_manual',
+    asOfDate: params.asOfDate ?? null,
+  })
+}
+
+export async function forwardScorecardSettleNow(
+  sealMode: 'live_eod' | 'replay_60d_audit' | string = 'live_eod',
+): Promise<number> {
+  if (!isTauriRuntime()) return webFallbackApi.forwardScorecardSettleNow(sealMode)
+  return invoke<number>('forward_scorecard_settle_now_cmd', { sealMode })
+}
+
+export async function forwardScorecardRun60dAudit(): Promise<ForwardScorecardDashboardDto> {
+  if (!isTauriRuntime()) return webFallbackApi.forwardScorecardRun60dAudit()
+  return invoke<ForwardScorecardDashboardDto>('forward_scorecard_run_60d_audit_cmd')
 }

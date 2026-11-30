@@ -19,7 +19,9 @@ use crate::indicators::pa_medio::{
 };
 use crate::indicators::pa_nukida::{Nukida123BoBarPoint, NukidaDirection, compute_pa_nukida_123bo};
 use crate::indicators::patterns::compute_qmv_vn_candles;
-use crate::indicators::proxy_bb::{QmvBlackboxBarV2, compute_qmv_blackbox_v2};
+use crate::indicators::proxy_bb::{
+    QmvBlackboxBarV2, QmvProxyReliabilityTier, compute_qmv_blackbox_v2_for_symbol,
+};
 use crate::indicators::qmv_cycle::{QmvCycleBarPoint, QmvCycleNode, compute_qmv_smart_money_cycle};
 use crate::indicators::qmv_regime_div::{QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
 use crate::indicators::qmv_vpa::{QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
@@ -539,6 +541,8 @@ pub struct QmvPaUnifiedDiagnosis {
     pub pa_medio: MedioStructureBarPoint,
     pub pa_nukida: Nukida123BoBarPoint,
     pub fox_dna: FoxDnaProfile,
+    #[serde(default)]
+    pub blackbox_proxy_reliability: QmvProxyReliabilityTier,
     pub action_stance: String,
     pub action_label_vi: String,
     pub fox_advocate_warnings: Vec<String>,
@@ -628,7 +632,8 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
     let zones_all = compute_qmv_zone_3touch(candles);
     let cycle_all = compute_qmv_smart_money_cycle(candles);
     let reg_all = compute_qmv_regime_ribbon_div(candles);
-    let bb_all = compute_qmv_blackbox_v2(candles, 1.15);
+    let (bb_all, proxy_reliability) =
+        compute_qmv_blackbox_v2_for_symbol(symbol_opt, candles, venue_limit_pct);
     let medio_all = compute_pa_medio_structure(candles);
     let nukida_all = compute_pa_nukida_123bo(candles);
     let mut fox_dna = compute_fox_dna_profile_for_symbol(
@@ -668,8 +673,18 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
             | QmvCycleNode::Node8MarkdownPanic
     );
     let medio_downtrend = pa_medio.trend == MedioTrendState::Downtrend;
-    let valid_s2_bottom =
-        is_valid_s2_safe_bottom_at_last_bar(candles, &qmv_cycle, &qmv_regime_div, &qmv_vpa);
+    let is_dt3_speculative_blocked = symbol_opt.is_some()
+        && !is_derivatives_t0
+        && matches!(
+            fox_dna.behavioral_class,
+            FoxBehavioralClass::Dt3SpeculativeHighBeta | FoxBehavioralClass::TraDaPennyUnder10k
+        );
+    // S2 Safe Bottom (`Bắt đáy an toàn`) is strictly restricted to `DT1` institutional leaders (`v3.2.1` Audit §5.1.5)
+    // (or anonymous blind-mode drills where `symbol_opt.is_none()`).
+    let s2_tier_eligible = symbol_opt.is_none()
+        || fox_dna.behavioral_class == FoxBehavioralClass::Dt1InstitutionalLeader;
+    let valid_s2_bottom = s2_tier_eligible
+        && is_valid_s2_safe_bottom_at_last_bar(candles, &qmv_cycle, &qmv_regime_div, &qmv_vpa);
 
     let mut warnings = Vec::new();
     if fox_dna.is_bo_cung_manipulated {
@@ -677,6 +692,18 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
             "Mã có dấu hiệu Bo cung / Quay tay (CV30 Vol = {:.2} < 0.18) — hệ thống VPA bị nhiễu.",
             fox_dna.volume_cv_30
         ));
+    }
+    if is_dt3_speculative_blocked {
+        warnings.push(
+            "CỔNG CHẶN PHÂN TẦNG DT3 (v3.2.1): Cổ phiếu đầu cơ DT3 / Trà đá có kỳ vọng âm (-14.9%..-17.2% sau phí thuế) — CẤM mở lệnh mua tự động!"
+                .to_owned(),
+        );
+    }
+    if symbol_opt.is_some()
+        && !is_derivatives_t0
+        && let Some(proxy_warn) = proxy_reliability.warning_vi()
+    {
+        warnings.push(proxy_warn.to_owned());
     }
     if in_bear_cycle || medio_downtrend {
         if is_derivatives_t0 {
@@ -777,6 +804,11 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 "Đứng Ngoài / Canh Hồi Hạ Tỷ Trọng (Tránh Bẫy Hộp 6–7–8 / Downtrend Medio)",
             )
         }
+    } else if is_dt3_speculative_blocked {
+        (
+            "AVOID",
+            "Đứng Ngoài · Chặn Cứng Tầng Đầu Cơ DT3 / Trà Đá (Chỉ Đánh QMV30/QMV60 DT1+DT2)",
+        )
     } else if qmv_cycle.node == QmvCycleNode::Node5DistributionBox
         || qmv_vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
     {
@@ -837,6 +869,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         pa_medio,
         pa_nukida,
         fox_dna,
+        blackbox_proxy_reliability: proxy_reliability,
         action_stance: action_stance.to_owned(),
         action_label_vi: action_label_vi.to_owned(),
         fox_advocate_warnings: warnings,

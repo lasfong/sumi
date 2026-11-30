@@ -654,6 +654,18 @@ pub struct StopTakeConfig {
     /// Milestone M4: Auto-shifts protective Stop-Loss to `entry_price` once unrealized profit reaches `+1.0R`.
     #[serde(default)]
     pub auto_breakeven_at_1r: bool,
+    /// `v3.2.1` Hybrid Offense (`Core-Trend 50% + Swing-Trim 50%`): when `true` and `qmv_wave_trailing_2_3`
+    /// triggers, trims `50%` at the `2/3`-wave profit stop while letting the `50%` Core-Trend tranche ride
+    /// `SMA(50)` / `Kijun(18)` with a breakeven floor so secular multi-bagger waves are never choked early.
+    #[serde(default)]
+    pub hybrid_core_trend_half: bool,
+    /// `v3.2.1` Anti-ATO FOMO Slippage Gate: maximum allowed morning opening gap (`%` above `Close[signal_bar]`,
+    /// e.g. `Some(1.5)`) before switching to a causal `Limit Touch-Line` order (`limit_retest_touch_bars`).
+    #[serde(default)]
+    pub max_entry_gap_up_pct: Option<f64>,
+    /// Number of subsequent bars (`1..=5`) a causal `Limit Touch-Line` buy order stays active when `Open[T+1]` gaps `> max_entry_gap_up_pct`.
+    #[serde(default)]
+    pub limit_retest_touch_bars: u8,
 }
 
 impl Default for StopTakeConfig {
@@ -679,6 +691,9 @@ impl Default for StopTakeConfig {
             cut_half_rescue_on_support_break: false,
             medio_keylevel_trailing: false,
             auto_breakeven_at_1r: false,
+            hybrid_core_trend_half: false,
+            max_entry_gap_up_pct: None,
+            limit_retest_touch_bars: 0,
         }
     }
 }
@@ -699,6 +714,8 @@ impl StopTakeConfig {
         self.trailing_kijun_period = self.trailing_kijun_period.map(|p| p.clamp(5, 120));
         self.min_pretrade_rr = sanitize_opt_range(self.min_pretrade_rr, 0.2, 10.0);
         self.setup_time_stop_bars = self.setup_time_stop_bars.map(|b| b.clamp(2, 30));
+        self.max_entry_gap_up_pct = sanitize_opt_range(self.max_entry_gap_up_pct, 0.2, 15.0);
+        self.limit_retest_touch_bars = self.limit_retest_touch_bars.min(8);
         if let Some(max_h) = self.max_holding_bars {
             let clean = max_h.clamp(1, 10_000).max(self.min_holding_bars.max(1));
             self.max_holding_bars = Some(clean);
@@ -1432,6 +1449,10 @@ pub struct BacktestConfig {
     /// Optional shared set of UTC day indices (`timestamp.div_euclid(86_400)`) where `VNINDEX` is NOT in `Downtrend`.
     #[serde(skip)]
     pub benchmark_non_downtrend_days: Option<Arc<BTreeSet<i64>>>,
+    /// `v3.2.1` Hard Money-Tier Domain Gate (`§5.1.5`): blocks automated Long entries on `DT3` speculative tickers
+    /// and restricts `S2 Safe Bottom` strictly to `DT1` institutional leaders when `lookup_qmv_profile` resolves.
+    #[serde(default)]
+    pub enforce_qmv_tier_domain_gate: bool,
 }
 
 impl Default for BacktestConfig {
@@ -1453,6 +1474,7 @@ impl Default for BacktestConfig {
             enforce_vn_microstructure: false,
             min_entry_avg_vol_20: 0.0,
             benchmark_non_downtrend_days: None,
+            enforce_qmv_tier_domain_gate: false,
         }
     }
 }
@@ -1529,6 +1551,7 @@ impl BacktestConfig {
             slippage_bps: 10.0,
             lot_step: 100.0,
             enforce_vn_microstructure: true,
+            enforce_qmv_tier_domain_gate: true,
             min_entry_avg_vol_20: 10_000.0,
             ..Self::default()
         };
@@ -1545,47 +1568,66 @@ impl BacktestConfig {
             StrategyPresetKind::QmvSupportVpa => {
                 cfg.risk.support_stop_lookback = Some(20);
                 cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
             }
             StrategyPresetKind::QmvSafeBottomDiv => {
                 cfg.risk.stop_loss_pct = Some(9.0);
                 cfg.risk.support_stop_lookback = Some(15);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
             }
             StrategyPresetKind::QmvIchimokuV7 => {
                 cfg.risk.stop_loss_pct = Some(8.5);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
                 cfg.risk.medio_keylevel_trailing = false;
             }
             StrategyPresetKind::QmvDualCycleFlow => {
                 cfg.risk.stop_loss_pct = Some(8.0);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
             }
             StrategyPresetKind::QmvCongestionBreakout => {
                 cfg.risk.stop_loss_pct = Some(8.0);
                 cfg.risk.support_stop_lookback = Some(15);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
+                cfg.risk.max_entry_gap_up_pct = Some(1.5);
+                cfg.risk.limit_retest_touch_bars = 3;
             }
             StrategyPresetKind::QmvMultiGateConfluence => {
                 cfg.risk.stop_loss_pct = Some(8.0);
                 cfg.risk.support_stop_lookback = Some(20);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
             }
             StrategyPresetKind::QmvTrendPullbackBb15 => {
                 cfg.risk.stop_loss_pct = Some(8.0);
-                cfg.risk.trailing_ma_period = None;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
                 cfg.risk.medio_keylevel_trailing = false;
             }
             StrategyPresetKind::QmvBreakoutRetest2A2 => {
                 cfg.risk.stop_loss_pct = Some(8.0);
                 cfg.risk.support_stop_lookback = Some(20);
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
+                cfg.risk.max_entry_gap_up_pct = Some(1.5);
+                cfg.risk.limit_retest_touch_bars = 3;
                 cfg.risk.medio_keylevel_trailing = false;
             }
             StrategyPresetKind::PaMedioPullbackChoch => {
                 cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
                 cfg.risk.medio_keylevel_trailing = false;
             }
             StrategyPresetKind::UnifiedTamHop123Bo => {
                 cfg.risk.stop_loss_pct = Some(8.0);
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.hybrid_core_trend_half = true;
+                cfg.risk.max_entry_gap_up_pct = Some(1.5);
+                cfg.risk.limit_retest_touch_bars = 3;
                 cfg.risk.medio_keylevel_trailing = false;
                 cfg.risk.min_pretrade_rr = Some(1.0);
             }

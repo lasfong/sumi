@@ -544,6 +544,14 @@ fn seed_candidate_roots() -> Vec<PathBuf> {
         push_unique(anc);
     }
 
+    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| p.is_dir())
+    {
+        push_unique(ws_root.to_path_buf());
+    }
+
     roots
 }
 
