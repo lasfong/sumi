@@ -1462,7 +1462,7 @@ impl IndicatorCache {
         if need_proxy_bb {
             self.proxy_bb = compute_proxy_bb_series(candles);
             self.proxy_bb_t05_idx = SeriesBlockIndex::build(&self.proxy_bb.t05_values);
-            self.proxy_bb_t20_idx = SeriesBlockIndex::build(&self.proxy_bb.t20_values);
+            self.proxy_bb_t20_idx = SeriesBlockIndex::build(&self.proxy_bb.recal_bb20_values);
             self.proxy_bb_t50_idx = SeriesBlockIndex::build(&self.proxy_bb.t50_values);
         }
 

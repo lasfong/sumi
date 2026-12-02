@@ -515,6 +515,12 @@ fn dispatch_tool(
                 .ok_or_else(|| "Thiếu tham số bắt buộc `ticker`".to_owned())?;
             let as_of = args.get("as_of").and_then(Value::as_str);
             let out = analyze_kt01_headless(ticker, as_of, market_db_override, None)?;
+            let recal_v3 = out
+                .verdict
+                .evidence_bundle
+                .as_ref()
+                .and_then(|eb| eb.raw_qmv_signals.get("recalibrated_bb_v3"))
+                .cloned();
             let verdict_val = compact_kt01_verdict_value(
                 serde_json::to_value(&out.verdict).map_err(|e| e.to_string())?,
             );
@@ -528,6 +534,7 @@ fn dispatch_tool(
                     "inPersonalWatchlist": td.dm01_yumeko_watchlist.is_some(),
                     "portfolioHolding": td.dm01_real_holding,
                     "qmvBlackbox": td.hp01_blackbox,
+                    "recalibratedBbV3": recal_v3,
                     "latestValuation": td.dn01_valuations.first(),
                     "safetyAudit": td.dn01_safety_audit,
                     "vm01MarketSentiment": td.vm01_market.market_sentiment,

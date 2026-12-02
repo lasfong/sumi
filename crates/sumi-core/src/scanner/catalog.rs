@@ -804,7 +804,7 @@ macro_rules! sig_entry {
 }
 
 /// Canonical `135`-entry Explainable Signal Catalog (`101` baseline + `22` QMV V7 + `12` v3.2 QMV×Medio×Nukida signals).
-pub static SIGNAL_CATALOG: [SignalCatalogEntry; 135] = [
+pub static SIGNAL_CATALOG: [SignalCatalogEntry; 136] = [
     // =========================================================================
     // [0..17] Preserved R15/R16 Canonical Entries (`0` Breaking ID Changes)
     // =========================================================================
@@ -2872,6 +2872,21 @@ pub static SIGNAL_CATALOG: [SignalCatalogEntry; 135] = [
         None,
         PARAMS_EMPTY
     ),
+    sig_entry!(
+        "TIER3.RECAL_HYBRID_PULLBACK_V3",
+        "TIER3_RECAL_HYBRID_PULLBACK_V3",
+        "Tier-3 Recalibrated Hybrid Pullback v3 (EMA20 > EMA50 + DSPI_v3 >= 0.12 + BB20_v3 >= 53)",
+        "QMV v3 — Kéo Ngược Cạn Cung Bất Đối Xứng (Recal Hybrid Pullback v3)",
+        "OOS-verified pullback/pocket-pivot setup combining continuous typical-price turnover, true-range body-weighted CLV*, liquidity damping, and 1.15x sell asymmetry.",
+        Flow,
+        Bool,
+        Active,
+        20,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
 ];
 
 /// Returns `true` if `id` belongs to the streamlined QMV V7 / KT01 Screener catalog
@@ -3591,11 +3606,13 @@ fn compute_health_core_at(
     //    Upgraded in R18 (`B4`) to incorporate live `ProxyBB(T20)` whenever `AT05` liquidity > 0,
     //    while preserving `bb_flow_absent_neutral = true` (`"bb_absent_neutral"`, `0.0` penalty)
     //    on zero-volume / `AT05` `None` bars!
-    let bb_t20_opt = bundle
-        .proxy_bb
-        .points
-        .get(t)
-        .and_then(|p| p.horizon(BBHorizon::T20).bb_value);
+    let bb_t20_opt = bundle.proxy_bb.recal_bb20_at(t).or_else(|| {
+        bundle
+            .proxy_bb
+            .points
+            .get(t)
+            .and_then(|p| p.horizon(BBHorizon::T20).bb_value)
+    });
     let (flow_unit, bb_absent, rvol_obs) = match (rvol20, bb_t20_opt) {
         (PriorRvolCheck::InvalidVolume, _) => return Err(SignalQuality::InvalidVolume),
         (PriorRvolCheck::InsufficientHistory, _) => return Err(SignalQuality::InsufficientHistory),
@@ -6178,6 +6195,26 @@ fn evaluate_compact_entry_at(
                 bool_value: Some(fired),
                 float_value: Some(np.win_prob_est),
                 direction: fired.then_some(SignalDirection::Bearish),
+            }
+        }
+        "TIER3.RECAL_HYBRID_PULLBACK_V3" => {
+            let Some(r3) = bundle.proxy_bb.recal_v3_at(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            if bundle
+                .proxy_bb
+                .points
+                .get(t)
+                .is_some_and(|p| !p.is_bar_valid || p.horizon(BBHorizon::T20).is_zero_activity)
+            {
+                return CompactSignalPoint::non_valid(SignalQuality::ZeroBaseline);
+            }
+            let fired = r3.recal_hybrid_pullback_v3;
+            CompactSignalPoint {
+                quality: SignalQuality::Valid,
+                bool_value: Some(fired),
+                float_value: Some(r3.recal_bb20_v3),
+                direction: fired.then_some(SignalDirection::Bullish),
             }
         }
         _ => CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory),

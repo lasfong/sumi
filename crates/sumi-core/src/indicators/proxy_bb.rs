@@ -333,6 +333,11 @@ pub struct ProxyBBSeriesOutput {
     /// Strictly causal 50-bar min-max normalized (`Z-50`) `[0.0, 100.0]` scores per horizon (`OHLCV Proxy`),
     /// mapping local cycle troughs/peaks into QMV's `20–30` (Duy trì) and `70–80` (Bão hòa) zones.
     pub z50_horizons: Vec<[Option<f64>; 6]>,
+    /// Live `Recalibrated BB v3` series (`recal_dspi_v3`, `recal_bb20_v3`, `recal_hybrid_pullback_v3`)
+    /// matching Tier-1 Audit Section `6.2`.
+    pub recal_v3: Vec<RecalibratedBbV3Point>,
+    /// `AT05`-gated `recal_bb20_v3` (`None` on warmup `t < 19` or zero-activity windows) feeding `ProxyBB(T20)` pane & `KT01`.
+    pub recal_bb20_values: Vec<Option<f64>>,
 }
 
 impl ProxyBBSeriesOutput {
@@ -342,6 +347,36 @@ impl ProxyBBSeriesOutput {
         self.z50_horizons
             .get(bar_index)
             .and_then(|arr| arr[horizon.index()])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn recal_v3_at(&self, bar_index: usize) -> Option<&RecalibratedBbV3Point> {
+        self.recal_v3.get(bar_index)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn recal_bb20_at(&self, bar_index: usize) -> Option<f64> {
+        self.recal_bb20_values.get(bar_index).copied().flatten()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn recal_dspi_at(&self, bar_index: usize) -> Option<f64> {
+        let h20 = self.points.get(bar_index)?.horizon(BBHorizon::T20);
+        if h20.is_invalid || h20.is_zero_activity {
+            return None;
+        }
+        self.recal_v3.get(bar_index).map(|p| p.recal_dspi_v3)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn recal_hybrid_pullback_at(&self, bar_index: usize) -> bool {
+        self.recal_v3
+            .get(bar_index)
+            .is_some_and(|p| p.recal_hybrid_pullback_v3)
     }
 }
 
@@ -574,12 +609,25 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         z50_horizons.push(row);
     }
 
+    let recal_v3 = compute_recalibrated_bb_v3(candles, None).points;
+    let mut recal_bb20_values = Vec::with_capacity(n);
+    for (t, pt) in points.iter().enumerate() {
+        let h20 = pt.horizons[BBHorizon::T20.index()];
+        if h20.is_warmup || h20.is_invalid || h20.is_zero_activity {
+            recal_bb20_values.push(None);
+        } else {
+            recal_bb20_values.push(recal_v3.get(t).map(|p| p.recal_bb20_v3));
+        }
+    }
+
     ProxyBBSeriesOutput {
         points,
         t05_values,
         t20_values,
         t50_values,
         z50_horizons,
+        recal_v3,
+        recal_bb20_values,
     }
 }
 
@@ -797,7 +845,7 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
 
     let base_v1 = compute_proxy_bb_series(candles);
     let z50_safe_t05 = compute_damped_z50_series(&base_v1.t05_values, candles, 14.0);
-    let z50_safe_t20 = compute_damped_z50_series(&base_v1.t20_values, candles, 12.0);
+    let z50_safe_t20 = compute_damped_z50_series(&base_v1.recal_bb20_values, candles, 12.0);
 
     let mut tmc = vec![0.0_f64; n];
     let mut tma20 = vec![0.0_f64; n];
@@ -1426,7 +1474,7 @@ pub fn compute_recalibrated_bb_v3(
         };
         let quiet_pullback = rvol20 <= 0.85 && close >= 0.995 * open;
         let controlled_pocket_pivot = rvol20 >= 1.15 && clv01 >= 0.65 && ret_1d <= 0.035;
-        let hybrid_pullback_v3 = t >= 50
+        let hybrid_pullback_v3 = t >= 20
             && ema20 > ema50
             && dspi_v3 >= 0.12
             && bb20_v3 >= 53.0

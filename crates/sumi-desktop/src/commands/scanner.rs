@@ -1730,10 +1730,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signal_catalog_exposes_all_135_signals_and_qmv_pa_core_filter() {
+    fn signal_catalog_exposes_all_136_signals_and_qmv_pa_core_filter() {
         let items = get_signal_catalog();
-        assert_eq!(items.len(), 135);
+        assert_eq!(items.len(), 136);
         assert!(items.iter().any(|i| !i.label_vi.is_empty()));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.id == "TIER3.RECAL_HYBRID_PULLBACK_V3" && i.is_qmv_core)
+        );
         assert!(
             items
                 .iter()

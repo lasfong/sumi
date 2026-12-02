@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Digest;
 use sumi_core::data::{Timeframe, aggregate_ohlcv};
+use sumi_core::indicators::compute_recalibrated_bb_v3;
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
     ConfluenceWeightProfile, MarketRegime, PrecomputedCatalogMatrix, SIGNAL_CATALOG,
@@ -290,12 +291,25 @@ pub fn evaluate_kt01_gate(
     if let Some(h) = health_d1 {
         score += (h * 0.25).clamp(-15.0, 18.0);
     }
+    let recal_v3_series = compute_recalibrated_bb_v3(&candles_d1, None);
+    let recal_last = recal_v3_series.points.get(last_idx);
     if let Some(bb) = qmv_bb {
         if bb.money_in_today || bb.money_in_2_sessions || bb.reversal_up_t_plus {
             score += 12.0;
         }
         if bb.dspi.is_some_and(|d| d >= 75.0) {
             score -= 8.0; // Overheated DSPI saturation caution
+        }
+        if recal_last.is_some_and(|r| r.recal_hybrid_pullback_v3) {
+            score += 6.0;
+        }
+    } else if let Some(r3) = recal_last {
+        if r3.recal_hybrid_pullback_v3 {
+            score += 10.0;
+        } else if r3.recal_bb20_v3 >= 55.0 && r3.recal_dspi_v3 >= 0.12 {
+            score += 6.0;
+        } else if r3.recal_bb20_v3 <= 44.0 && r3.recal_dspi_v3 <= -0.15 {
+            score -= 8.0;
         }
     }
     if let Some(ref afc_s) = afc {
@@ -720,6 +734,24 @@ fn build_technical_evidence_bundle(
         raw_qmv_signals.insert(
             "qmv_blackbox_real".to_owned(),
             serde_json::to_value(bb).unwrap_or(json!({})),
+        );
+    }
+    let tail_candles: Vec<Candle> = tail
+        .iter()
+        .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+        .collect();
+    let tail_turnovers: Vec<f64> = tail.iter().map(|b| b.turnover).collect();
+    let recal_tail = compute_recalibrated_bb_v3(&tail_candles, Some(&tail_turnovers));
+    if let Some(last_r3) = recal_tail.points.last() {
+        raw_qmv_signals.insert(
+            "recalibrated_bb_v3".to_owned(),
+            json!({
+                "methodologyVersion": recal_tail.methodology_version,
+                "recalDspiV3": (last_r3.recal_dspi_v3 * 10_000.0).round() / 10_000.0,
+                "recalBb20V3": (last_r3.recal_bb20_v3 * 100.0).round() / 100.0,
+                "recalHybridPullbackV3": last_r3.recal_hybrid_pullback_v3,
+                "liquidityWeight": (last_r3.liquidity_weight * 1_000.0).round() / 1_000.0,
+            }),
         );
     }
 

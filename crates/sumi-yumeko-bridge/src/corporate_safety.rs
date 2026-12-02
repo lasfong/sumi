@@ -809,7 +809,7 @@ fn table_exists_ro(conn: &Connection, name: &str) -> BridgeResult<bool> {
 }
 
 /// Computes the minimum statutory public disclosure date on the Vietnam stock market (`Circular 96/2020/TT-BTC`)
-/// for a given fiscal `period` (`Quarter end + 30 days`, `Annual audited YYYY+1-03-31` `+90 days`), preventing future
+/// for a given fiscal `period` (`Quarter end + 45 days`, `Annual audited YYYY+1-03-31` `+90 days`), preventing future
 /// financial statement lookahead even when `symbol_valuation_snapshots.content_date` is `NULL` (`BUG-V32-007`).
 #[must_use]
 pub fn min_statutory_publication_date_for_period(period: &str) -> Option<NaiveDate> {
@@ -818,10 +818,10 @@ pub fn min_statutory_publication_date_for_period(period: &str) -> Option<NaiveDa
         return None;
     }
     match fq {
-        1 => NaiveDate::from_ymd_opt(fy, 3, 31).map(|d| d + Duration::days(30)),
-        2 => NaiveDate::from_ymd_opt(fy, 6, 30).map(|d| d + Duration::days(30)),
-        3 => NaiveDate::from_ymd_opt(fy, 9, 30).map(|d| d + Duration::days(30)),
-        4 => NaiveDate::from_ymd_opt(fy, 12, 31).map(|d| d + Duration::days(30)),
+        1 => NaiveDate::from_ymd_opt(fy, 3, 31).map(|d| d + Duration::days(45)),
+        2 => NaiveDate::from_ymd_opt(fy, 6, 30).map(|d| d + Duration::days(45)),
+        3 => NaiveDate::from_ymd_opt(fy, 9, 30).map(|d| d + Duration::days(45)),
+        4 => NaiveDate::from_ymd_opt(fy, 12, 31).map(|d| d + Duration::days(45)),
         0 => NaiveDate::from_ymd_opt(fy + 1, 3, 31),
         _ => None,
     }
@@ -2314,10 +2314,26 @@ mod tests {
         assert!(wc_res.tata.is_some_and(|t| t > 0.20));
         assert_eq!(wc_res.zone, BeneishZone::ManipulationRisk);
 
-        // 3. Statutory annual publication date in leap year (`2023` -> `2024-03-31`, exact `+90d` deadline)
+        // 3. Statutory annual (`+90d` -> `YYYY+1-03-31`) & quarterly (`+45d`) publication lags aligned 1-to-1 with `reader.rs` & `yumeko`
         assert_eq!(
             min_statutory_publication_date_for_period("2023"),
             NaiveDate::from_ymd_opt(2024, 3, 31)
+        );
+        assert_eq!(
+            min_statutory_publication_date_for_period("Q1/2025"),
+            NaiveDate::from_ymd_opt(2025, 5, 15)
+        );
+        assert_eq!(
+            min_statutory_publication_date_for_period("Q2/2025"),
+            NaiveDate::from_ymd_opt(2025, 8, 14)
+        );
+        assert_eq!(
+            min_statutory_publication_date_for_period("Q3/2025"),
+            NaiveDate::from_ymd_opt(2025, 11, 14)
+        );
+        assert_eq!(
+            min_statutory_publication_date_for_period("Q4/2025"),
+            NaiveDate::from_ymd_opt(2026, 2, 14)
         );
     }
 }
