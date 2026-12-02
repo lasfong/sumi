@@ -467,11 +467,17 @@ pub fn compute_pa_nukida_123bo(candles: &[Candle]) -> Vec<Nukida123BoBarPoint> {
         let actionable_sell_zone =
             bear_res.is_finite() && (c.high >= bear_res - 1.5 * atr || c.close <= ma50);
 
-        // Chaotic long-wick sweep penalty (bar t-1 wide >= 2.4 * ATR with huge rejection wick >= 1.2 * ATR)
-        let mut wick_sweep_penalty = t >= 2
+        // Conflict #4 Fix: Direction-aware chaotic wick-sweep filter (`Bài 09`).
+        // Never penalize a bullish lower-wick `Spring / Hammer` shakeout before a Long `123BO`!
+        let prev_upper_bear_sweep = t >= 2
             && ((candles[t - 1].high - candles[t - 1].low) >= 2.4 * atr)
-            && ((candles[t - 1].high - candles[t - 1].body_top()) >= 1.2 * atr
-                || (candles[t - 1].body_bottom() - candles[t - 1].low) >= 1.2 * atr);
+            && ((candles[t - 1].high - candles[t - 1].body_top()) >= 1.35 * atr)
+            && candles[t - 1].close <= candles[t - 1].open;
+        let prev_lower_bull_sweep = t >= 2
+            && ((candles[t - 1].high - candles[t - 1].low) >= 2.4 * atr)
+            && ((candles[t - 1].body_bottom() - candles[t - 1].low) >= 1.35 * atr)
+            && candles[t - 1].close >= candles[t - 1].open;
+        let mut wick_sweep_penalty = false;
 
         // Update any active pending Retest Limit order BEFORE checking new breakouts
         let mut limit_order_state = NukidaLimitOrderState::None;
@@ -576,7 +582,11 @@ pub fn compute_pa_nukida_123bo(candles: &[Candle]) -> Vec<Nukida123BoBarPoint> {
                         bar.low < pat.touch_line - 0.25 * leg_depth && bar.close >= pat.touch_line
                     }
                 });
-            if touch_wick_sweep {
+            let dir_prev_sweep = match pat.direction {
+                NukidaDirection::Long => prev_upper_bear_sweep,
+                NukidaDirection::Short => prev_lower_bull_sweep,
+            };
+            if touch_wick_sweep || dir_prev_sweep {
                 wick_sweep_penalty = true;
             }
 

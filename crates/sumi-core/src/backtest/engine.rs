@@ -495,7 +495,9 @@ impl PrecomputedFeatures {
             } else {
                 Vec::new()
             };
-        let bb = if matches!(
+        let bb = if config.preset == StrategyPresetKind::QmvTrendPullbackBb15 {
+            compute_bollinger_slices(&closes, 15, 2.0)
+        } else if matches!(
             config.preset,
             StrategyPresetKind::BollingerSqueezeBreakout
                 | StrategyPresetKind::RsiBollingerConfluence
@@ -3280,24 +3282,60 @@ fn try_open_position_at_open(
                 PositionSide::Short => (exec_price - tp).max(0.0),
             })
             .or_else(|| {
+                features
+                    .pa_nukida
+                    .get(prev_i)
+                    .filter(|np| {
+                        np.active_123bo.is_some()
+                            && np.room_to_opp_r.is_finite()
+                            && np.room_to_opp_r > 0.0
+                    })
+                    .map(|np| np.room_to_opp_r * risk_d)
+            })
+            .or_else(|| {
+                features.pa_medio.get(prev_i).and_then(|mp| match side {
+                    PositionSide::Long if mp.pullback_ended_trigger => {
+                        let sl = mp.borrowed_tight_sl?;
+                        let struct_risk = (exec_price - sl).max(exec_price * 0.012);
+                        let target = mp
+                            .swing_high
+                            .filter(|&sh| sh > exec_price * 1.005)
+                            .unwrap_or(exec_price + 1.8 * struct_risk);
+                        Some(((target - exec_price).max(0.0) / struct_risk) * risk_d)
+                    }
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                // Conflict #5 Fix: Open-air trend/retest/bottom playbooks (`S2, S3, S4, S6, S7, S8`)
+                // project wave continuation rather than treating a freshly broken 20d/55d high as a box lid,
+                // provided structural stop distance is bounded (`<= 9.5%`); horizontal box/range playbooks
+                // (`S1, S5`) use 20-bar active-support & breakout-projected `qmv_zones.causal_rr_ratio`.
+                if matches!(
+                    config.preset,
+                    StrategyPresetKind::QmvSafeBottomDiv
+                        | StrategyPresetKind::QmvIchimokuV7
+                        | StrategyPresetKind::QmvDualCycleFlow
+                        | StrategyPresetKind::QmvMultiGateConfluence
+                        | StrategyPresetKind::QmvTrendPullbackBb15
+                        | StrategyPresetKind::QmvBreakoutRetest2A2
+                ) {
+                    return if risk_d <= exec_price * 0.095 {
+                        Some(2.2 * risk_d)
+                    } else {
+                        Some(0.5 * risk_d)
+                    };
+                }
                 features.qmv_zones.get(prev_i).and_then(|z| match side {
-                    // Only treat `resistance_zone_mid` as an overhead cap when price has NOT already broken above it!
                     PositionSide::Long => z
-                        .resistance_zone_mid
-                        .filter(|&r| r > exec_price * 1.005)
-                        .map(|r| r - exec_price),
+                        .causal_rr_ratio
+                        .filter(|r| r.is_finite())
+                        .map(|r| r.max(0.0) * risk_d),
                     PositionSide::Short => z
                         .support_zone_mid
                         .filter(|&s| s < exec_price * 0.995)
                         .map(|s| exec_price - s),
                 })
-            })
-            .or_else(|| {
-                features
-                    .pa_nukida
-                    .get(prev_i)
-                    .filter(|np| np.room_to_opp_r.is_finite() && np.room_to_opp_r > 0.0)
-                    .map(|np| np.room_to_opp_r * risk_d)
             });
 
         if let Some(rew_d) = reward_d_opt
@@ -4457,6 +4495,9 @@ fn evaluate_preset_signals_at_bar(
             (bull, false, long_exit, false)
         }
         StrategyPresetKind::QmvIchimokuV7 => {
+            if p.qmv_use_vnindex_gate && !qmv_vnindex_gate_ok(candles, i, config) {
+                return (false, false, false, false);
+            }
             let disp = features.ichimoku_s3.displacement;
             if i < disp.max(1) {
                 return (false, false, false, false);
@@ -4740,23 +4781,40 @@ fn evaluate_preset_signals_at_bar(
             }
             let reg = features.qmv_regime_div.get(i).copied().unwrap_or_default();
             let vpa = features.qmv_vpa.get(i).copied().unwrap_or_default();
+            let prev_vpa = features.qmv_vpa.get(i - 1).copied().unwrap_or_default();
             let rvol5 = causal_rvol_sma5_at(candles, features, i).unwrap_or(0.0);
-            let m50_ok = features
-                .sma_50
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|m| close >= m * 0.99);
-            let m20_trend = features
-                .sma_20
-                .get(i)
-                .copied()
-                .flatten()
-                .zip(features.sma_50.get(i).copied().flatten())
+            let m20_opt = features.sma_20.get(i).copied().flatten();
+            let m50_opt = features.sma_50.get(i).copied().flatten();
+            let m50_ok = m50_opt.is_some_and(|m| close >= m * 0.99);
+            let m50_rising = i >= 5
+                && m50_opt
+                    .zip(features.sma_50.get(i - 5).copied().flatten())
+                    .is_some_and(|(cur, old)| cur >= old * 1.001);
+            let m20_trend = m20_opt
+                .zip(m50_opt)
                 .is_some_and(|(m20, m50)| m20 >= m50 * 0.985);
+            let bb15_lo_reclaim = features
+                .bb
+                .lower
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|lo| {
+                    (candles[i].low <= lo * 1.008 || candles[i - 1].low <= lo * 1.008) && close > lo
+                });
+            let ma20_dry_pullback = m50_rising
+                && m20_opt.is_some_and(|m20| {
+                    (candles[i].low <= m20 * 1.006 || candles[i - 1].low <= m20 * 1.006)
+                        && close > m20
+                })
+                && (vpa.spring
+                    || vpa.kill_red
+                    || prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2);
             let pullback_trigger = reg.bb15_2_second_dip_buy
                 || reg.hidden_bull_div
-                || (reg.ichimoku_v7_bear_trap_buy && rvol5 >= 0.95);
+                || (reg.ichimoku_v7_bear_trap_buy && rvol5 >= 0.95)
+                || (m50_rising && bb15_lo_reclaim && rvol5 >= 0.95)
+                || (ma20_dry_pullback && rvol5 >= 0.95);
             let bull = m50_ok
                 && m20_trend
                 && reg.mode != QmvMarketMode::TrendingDown
@@ -4787,9 +4845,18 @@ fn evaluate_preset_signals_at_bar(
                     | QmvCycleNode::Node2Reaccum
                     | QmvCycleNode::Node3MarkupAcceleration
             );
-            let breakout_2_3 =
-                zone.breakout_body_2_3 && rvol5 >= p.qmv_rvol_confirm && close > candles[i].open;
-            let retest_2a2 = cycle_ok
+            let m50_ok = features
+                .sma_50
+                .get(i)
+                .copied()
+                .flatten()
+                .is_none_or(|m| close >= m * 0.99);
+            let breakout_2_3 = m50_ok
+                && zone.breakout_body_2_3
+                && rvol5 >= p.qmv_rvol_confirm
+                && close > candles[i].open;
+            let retest_2a2 = m50_ok
+                && cycle_ok
                 && (prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
                     || vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
                     || zone.support_touches >= 2)
@@ -4814,6 +4881,9 @@ fn evaluate_preset_signals_at_bar(
             let Some(ref matrix) = features.catalog_matrix else {
                 return (false, false, false, false);
             };
+            if p.qmv_use_vnindex_gate && !qmv_vnindex_gate_ok(candles, i, config) {
+                return (false, false, false, false);
+            }
             let vpa = features.qmv_vpa.get(i).copied().unwrap_or_default();
             let mp = features.pa_medio.get(i);
             let m50_ok = features

@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use sumi_cli::engine::{
-    BacktestCliParams, ScreenCliParams, analyze_kt01_headless, compute_breadth_rrg_headless,
-    export_kt01_headless, run_backtest_headless, run_mtf_screen_headless,
+    BacktestCliParams, ScreenCliParams, analyze_kt01_headless,
+    build_autonomous_trader_sim_from_store, compute_breadth_rrg_headless, export_kt01_headless,
+    run_backtest_headless, run_mtf_screen_headless,
 };
 use sumi_cli::mcp::run_stdio_mcp_server;
 use sumi_cli::sync_cmd::{
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         "backtest" => run_backtest_cmd(&args[2..]),
         "breadth" => run_breadth_cmd(&args[2..]),
         "prewarm" => run_prewarm_cmd(&args[2..]),
+        "autonomous-sim" => run_autonomous_sim_cmd(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {other}\n");
             print_help();
@@ -441,18 +443,342 @@ fn run_prewarm_cmd(args: &[String]) -> ExitCode {
     })
 }
 
+fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
+    let want_baseline = has_flag(args, &["--baseline"]);
+    let want_wfo = has_flag(args, &["--wfo"]);
+    let want_json = has_flag(args, &["--json"]);
+    let db_override = flag_val(args, &["--db"]).map(PathBuf::from);
+    let out_dir = flag_val(args, &["--out-dir"]).map(PathBuf::from);
+    let cash = flag_val(args, &["--cash"])
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1_000_000_000.0);
+
+    let sim = match build_autonomous_trader_sim_from_store(
+        db_override.as_deref(),
+        sumi_core::scanner::PitQuarterConfig::default(),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("AutonomousTraderSim init error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let base_cfg = if want_baseline {
+        sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            ..sumi_core::backtest::AutonomousSimConfig::v321_baseline()
+        }
+    } else {
+        sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            ..sumi_core::backtest::AutonomousSimConfig::default()
+        }
+    };
+
+    if want_wfo {
+        let wfo = sim.run_multi_cycle_walk_forward(&base_cfg);
+        let winning_rep = sim.run(&wfo.winning_config);
+        let stress_15bps_rep = sim.run(&sumi_core::backtest::AutonomousSimConfig {
+            slippage_bps: 15.0,
+            ..wfo.winning_config.clone()
+        });
+        let baseline_rep = sim.run(&sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            ..sumi_core::backtest::AutonomousSimConfig::v321_baseline()
+        });
+        if let Some(ref dir) = out_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(
+                dir.join("wfo_multi_cycle_report.json"),
+                serde_json::to_string_pretty(&wfo).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                dir.join("baseline_v321_report.json"),
+                serde_json::to_string_pretty(&baseline_rep).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                dir.join("winning_unified_report.json"),
+                serde_json::to_string_pretty(&winning_rep).unwrap_or_default(),
+            );
+            let acceptance_json =
+                build_acceptance_summary_json(&baseline_rep, &winning_rep, &stress_15bps_rep, &wfo);
+            let _ = std::fs::write(
+                dir.join("acceptance_summary_2010_2026.json"),
+                serde_json::to_string_pretty(&acceptance_json).unwrap_or_default(),
+            );
+        }
+        if want_json {
+            println!("{}", serde_json::to_string_pretty(&wfo).unwrap_or_default());
+        } else {
+            print_sim_summary("BASELINE v3.2.1 (Pre-Refinement)", &baseline_rep);
+            println!("\n=== WALK-FORWARD (IS -> OOS) MULTI-CYCLE FOLDS ===");
+            for f in &wfo.folds {
+                println!(
+                    "  Fold #{} [IS {} -> OOS {}]: Selected={} | IS={:+.2}% (DD {:.2}%, Score {:.3}) | OOS={:+.2}% vs VNI {:+.2}% (Alpha {:+.2}%, DD {:.2}%, PF {:.2})",
+                    f.fold_index,
+                    f.is_period,
+                    f.oos_period,
+                    f.selected_candidate_id,
+                    f.is_return_pct,
+                    f.is_max_dd_pct,
+                    f.is_objective_score,
+                    f.oos_return_pct,
+                    f.oos_vnindex_return_pct,
+                    f.oos_alpha_pct,
+                    f.oos_max_dd_pct,
+                    f.oos_profit_factor,
+                );
+            }
+            let st = &wfo.stitched_oos_summary;
+            println!(
+                "\n=== STITCHED CONTINUOUS SINGLE-ACCOUNT OOS ({} -> {}) ===",
+                st.start_date, st.end_date
+            );
+            println!(
+                "  Stitched OOS Ret={:+.2}% (CAGR {:.2}%, MaxDD {:.2}%, Sharpe {:.2}, Calmar {:.2}, PF {:.2}, Trades={}) vs VNI {:+.2}% (CAGR {:.2}%, DD {:.2}%) | Alpha={:+.2}%",
+                st.total_return_pct,
+                st.cagr_pct,
+                st.max_drawdown_pct,
+                st.sharpe_ratio,
+                st.calmar_ratio,
+                st.profit_factor,
+                st.total_closed_trades,
+                st.vnindex_return_pct,
+                st.vnindex_cagr_pct,
+                st.vnindex_max_drawdown_pct,
+                st.alpha_vs_vnindex_pct,
+            );
+            println!(
+                "\n=== CANDIDATE RANKINGS (Zero-Snooping IS WFO Score + OOS Validation + Full 2010 -> 2026) ==="
+            );
+            for r in &wfo.candidate_rankings {
+                let tag = if r.is_ablation_control {
+                    " [ABLATION]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {}{} | ISWins={}/4 ISWFOScore={:.3} | OOSScore={:.3} MeanOOSAlpha={:+.2}% WorstOOSDD={:.2}% | 16yRet={:+.2}% CAGR={:.2}% MaxDD={:.2}% PF={:.2}",
+                    r.candidate_id,
+                    tag,
+                    r.folds_won_in_sample,
+                    r.composite_wfo_score,
+                    r.mean_oos_objective_score,
+                    r.mean_oos_alpha_pct,
+                    r.worst_oos_dd_pct,
+                    r.full_16y_return_pct,
+                    r.full_16y_cagr_pct,
+                    r.full_16y_max_dd_pct,
+                    r.full_16y_profit_factor,
+                );
+            }
+            println!();
+            print_sim_summary(
+                &format!("WINNING UNIFIED ({})", wfo.winning_candidate.candidate_id),
+                &winning_rep,
+            );
+            println!(
+                "\n  [Slippage Stress 15 bps/leg]: Ret={:+.2}% | CAGR {:.2}% | MaxDD {:.2}% | Sharpe {:.2} | PF {:.2} | Trades={}",
+                stress_15bps_rep.total_return_pct,
+                stress_15bps_rep.cagr_pct,
+                stress_15bps_rep.max_drawdown_pct,
+                stress_15bps_rep.sharpe_ratio,
+                stress_15bps_rep.profit_factor,
+                stress_15bps_rep.total_closed_trades,
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let rep = sim.run(&base_cfg);
+    if let Some(ref dir) = out_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let fname = if want_baseline {
+            "baseline_v321_report.json"
+        } else {
+            "autonomous_sim_report.json"
+        };
+        let _ = std::fs::write(
+            dir.join(fname),
+            serde_json::to_string_pretty(&rep).unwrap_or_default(),
+        );
+    }
+    if want_json {
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+    } else {
+        let title = if want_baseline {
+            "BASELINE v3.2.1 (Pre-Refinement)"
+        } else {
+            "UNIFIED VN MASTER-SERVANT"
+        };
+        print_sim_summary(title, &rep);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_sim_summary(title: &str, rep: &sumi_core::backtest::AutonomousSimReport) {
+    println!(
+        "=== AutonomousTraderSim [{title}] ({} -> {}) ===",
+        rep.start_date, rep.end_date
+    );
+    println!(
+        "  NAV: {:.0} VND -> {:.0} VND ({:+.2}% | CAGR {:.2}% | MaxDD {:.2}% | Sharpe {:.2} | Calmar {:.2})",
+        rep.initial_cash_vnd,
+        rep.final_nav_vnd,
+        rep.total_return_pct,
+        rep.cagr_pct,
+        rep.max_drawdown_pct,
+        rep.sharpe_ratio,
+        rep.calmar_ratio,
+    );
+    println!(
+        "  VNINDEX Benchmark: {:+.2}% | CAGR {:.2}% | MaxDD {:.2}%",
+        rep.vnindex_total_return_pct, rep.vnindex_cagr_pct, rep.vnindex_max_drawdown_pct
+    );
+    println!(
+        "  Trades: {} | WR: {:.1}% | PF: {:.2} | ExpR: {:+.2}R | Fees+Tax: {:.0} VND | Lô2: {} | Lô3: {} | Rescue1/2: {} | FloorLockDelays: {}",
+        rep.total_closed_trades,
+        rep.win_rate_pct,
+        rep.profit_factor,
+        rep.expectancy_r,
+        rep.total_fees_and_taxes_vnd,
+        rep.total_tranche_2_adds,
+        rep.total_tranche_3_adds,
+        rep.total_rescue_half_cuts,
+        rep.total_floor_lock_delays,
+    );
+    println!(
+        "  Positions: avg={:.2}, max={} | PIT Quarters={}",
+        rep.avg_concurrent_positions, rep.max_concurrent_positions_reached, rep.pit_quarter_count
+    );
+    for pq in &rep.sample_pit_quarters {
+        println!("    PIT {pq}");
+    }
+    println!("  5-Cycle Scorecard:");
+    for c in &rep.cycle_scores {
+        println!(
+            "    [{}] {}..{}: Ret={:+.2}% (CAGR {:+.2}%, DD {:.2}%) vs VNI {:+.2}% (DD {:.2}%) | Alpha={:+.2}% | Trades={} WR={:.1}% PF={:.2} AvgPos={:.2} CashDays={:.0}% FloorLocks={}",
+            c.cycle_code,
+            c.start_date,
+            c.end_date,
+            c.cycle_return_pct,
+            c.cagr_pct,
+            c.max_drawdown_pct,
+            c.vnindex_return_pct,
+            c.vnindex_max_drawdown_pct,
+            c.alpha_vs_vnindex_pct,
+            c.closed_trades,
+            c.win_rate_pct,
+            c.profit_factor,
+            c.avg_active_positions,
+            c.pct_days_in_cash_defense,
+            c.floor_lock_events,
+        );
+    }
+}
+
+fn compact_sim_report_json(rep: &sumi_core::backtest::AutonomousSimReport) -> serde_json::Value {
+    let mut highlights: Vec<_> = rep
+        .journal
+        .iter()
+        .filter(|j| {
+            j.action_kind == "FLOOR_LOCK_BLOCKED"
+                || j.action_kind == "ADD_LO_3"
+                || j.action_kind == "PARTIAL_TP_50"
+                || j.action_kind == "RESCUE_CUT_SETTLED"
+        })
+        .take(24)
+        .collect();
+    if highlights.len() < 24 {
+        for j in rep.journal.iter().step_by((rep.journal.len() / 16).max(1)) {
+            if highlights.len() >= 32 {
+                break;
+            }
+            if !highlights.iter().any(|h| h.seq == j.seq) {
+                highlights.push(j);
+            }
+        }
+    }
+    highlights.sort_by_key(|j| j.seq);
+    serde_json::json!({
+        "config": rep.config,
+        "startDate": rep.start_date,
+        "endDate": rep.end_date,
+        "totalSessions": rep.total_sessions,
+        "initialCashVnd": rep.initial_cash_vnd,
+        "finalNavVnd": rep.final_nav_vnd,
+        "finalCashVnd": rep.final_cash_vnd,
+        "totalReturnPct": rep.total_return_pct,
+        "cagrPct": rep.cagr_pct,
+        "maxDrawdownPct": rep.max_drawdown_pct,
+        "sharpeRatio": rep.sharpe_ratio,
+        "sortinoRatio": rep.sortino_ratio,
+        "calmarRatio": rep.calmar_ratio,
+        "vnindexTotalReturnPct": rep.vnindex_total_return_pct,
+        "vnindexCagrPct": rep.vnindex_cagr_pct,
+        "vnindexMaxDrawdownPct": rep.vnindex_max_drawdown_pct,
+        "totalClosedTrades": rep.total_closed_trades,
+        "winRatePct": rep.win_rate_pct,
+        "profitFactor": rep.profit_factor,
+        "expectancyR": rep.expectancy_r,
+        "totalFeesAndTaxesVnd": rep.total_fees_and_taxes_vnd,
+        "totalTranche2Adds": rep.total_tranche_2_adds,
+        "totalTranche3Adds": rep.total_tranche_3_adds,
+        "totalRescueHalfCuts": rep.total_rescue_half_cuts,
+        "totalFloorLockDelays": rep.total_floor_lock_delays,
+        "avgConcurrentPositions": rep.avg_concurrent_positions,
+        "maxConcurrentPositionsReached": rep.max_concurrent_positions_reached,
+        "playbookTradeCounts": rep.playbook_trade_counts,
+        "cycleScores": rep.cycle_scores,
+        "pitQuarterCount": rep.pit_quarter_count,
+        "samplePitQuarters": rep.sample_pit_quarters,
+        "sampleJournalHighlights": highlights,
+    })
+}
+
+fn build_acceptance_summary_json(
+    baseline_rep: &sumi_core::backtest::AutonomousSimReport,
+    winning_rep: &sumi_core::backtest::AutonomousSimReport,
+    stress_15bps_rep: &sumi_core::backtest::AutonomousSimReport,
+    wfo: &sumi_core::backtest::MultiCycleWalkForwardReport,
+) -> serde_json::Value {
+    serde_json::json!({
+        "asOfDate": winning_rep.end_date,
+        "marketFocus": "100% Vietnam Stock Market (HOSE, HNX, UPCOM + VN30F1M)",
+        "legacyV321Baseline": compact_sim_report_json(baseline_rep),
+        "winningUnifiedMasterServant": compact_sim_report_json(winning_rep),
+        "slippage15BpsStressSummary": {
+            "slippageBps": stress_15bps_rep.config.slippage_bps,
+            "finalNavVnd": stress_15bps_rep.final_nav_vnd,
+            "totalReturnPct": stress_15bps_rep.total_return_pct,
+            "cagrPct": stress_15bps_rep.cagr_pct,
+            "maxDrawdownPct": stress_15bps_rep.max_drawdown_pct,
+            "sharpeRatio": stress_15bps_rep.sharpe_ratio,
+            "calmarRatio": stress_15bps_rep.calmar_ratio,
+            "profitFactor": stress_15bps_rep.profit_factor,
+            "totalClosedTrades": stress_15bps_rep.total_closed_trades,
+            "totalFeesAndTaxesVnd": stress_15bps_rep.total_fees_and_taxes_vnd,
+            "cycleScores": stress_15bps_rep.cycle_scores,
+        },
+        "multiCycleWalkForward": wfo,
+    })
+}
+
 fn print_help() {
     println!(
         "Sumi Supercharts v{} — Headless QMV KT01 CLI & MCP Server\n\
          \n\
          COMMANDS:\n\
-           sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (5 tools)\n\
+           sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (19 tools)\n\
+           sumi autonomous-sim [--baseline | --wfo]              Run 1-account VND multi-cycle simulator (2010 -> 2026)\n\
+                               [--db <path>] [--out-dir <dir>] [--cash 1000000000] [--json]\n\
            sumi bridge status [--json]                           Inspect read-only Yumeko SQLite bridge & as_of dates\n\
            sumi sync [--status | --now [--folder <dir>]          Cross-device Workspace Sync (.sumi.json LWW + SHA-256)\n\
                      | --export <path> | --import <path>] [--json]\n\
            sumi kt01 --symbol <TICKER> [--as-of YYYY-MM-DD]      Evaluate KT01 Confirmation Gate\n\
                      [--export] [--json] [--no-dropzone]\n\
-           sumi screen [--scope ALL_VN|QMV60|QMV30]              Run MTF 1W+1D 123-signal + QMV Blackbox + DN01 screener\n\
+           sumi screen [--scope ALL_VN|PIT_DT1_DT2|PIT_DT1|QMV60|QMV30] Run MTF 1W+1D 135-signal + PIT + QMV screener\n\
                        [--signal id1,id2] [--min-health 20] [--only-money-in]\n\
                        [--min-tmc <f64>] [--max-pe <f64>] [--min-roe <f64>]\n\
                        [--weekly-regime uptrend|downtrend] [--as-of YYYY-MM-DD] [--limit 25]\n\

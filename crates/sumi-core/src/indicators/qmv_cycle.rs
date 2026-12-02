@@ -122,9 +122,12 @@ pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint
         let c = &candles[t];
         let ma20 = sma20[t].unwrap_or(c.close);
         let ma50 = sma50[t].unwrap_or(c.close);
+        let prev_ma20 = t.checked_sub(3).and_then(|i| sma20[i]).unwrap_or(ma20);
         let prev_ma50 = t.checked_sub(5).and_then(|i| sma50[i]).unwrap_or(ma50);
+        let ma20_rising = ma20 > prev_ma20 * 1.003;
         let ma50_rising = ma50 > prev_ma50 * 1.002;
         let ma50_falling = ma50 < prev_ma50 * 0.998;
+        let ma50_falling_sharply = ma50 < prev_ma50 * 0.990;
         let atr = atr14[t].unwrap_or_else(|| (c.high - c.low).max(c.close.abs() * 0.015));
 
         let w_start = t.saturating_sub(30);
@@ -134,35 +137,79 @@ pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint
             hi30 = hi30.max(prev_bar.high);
             lo30 = lo30.min(prev_bar.low);
         }
+        let mut hi20 = f64::NEG_INFINITY;
+        for prev_bar in candles.iter().take(t.max(1)).skip(t.saturating_sub(20)) {
+            hi20 = hi20.max(prev_bar.high);
+        }
+        let mut lo12 = f64::INFINITY;
+        for bar_k in &candles[t.saturating_sub(11)..=t] {
+            lo12 = lo12.min(bar_k.low);
+        }
+        let mut hi90 = f64::NEG_INFINITY;
+        let mut lo150 = f64::INFINITY;
+        for bar_k in &candles[t.saturating_sub(150)..=t] {
+            lo150 = lo150.min(bar_k.low);
+        }
+        for bar_k in &candles[t.saturating_sub(90)..=t] {
+            hi90 = hi90.max(bar_k.high);
+        }
+        let had_prior_major_runup = lo150.is_finite() && lo150 > 0.0 && hi90 >= lo150 * 1.38;
         let range30 = (hi30 - lo30).max(1.0e-9);
         let is_sideways_box = t >= 20 && range30 <= 4.8 * atr;
+        let is_loose_top_box = range30 >= 3.4 * atr;
         let ext_above_ma50 = if ma50 > 0.0 {
             (c.close - ma50) / ma50
         } else {
             0.0
         };
+        let blowoff_climax_bar = ext_above_ma50 >= 0.25
+            && (c.high - c.low) >= 2.2 * atr
+            && c.close <= c.open + 0.45 * (c.high - c.low);
 
-        // Update post-breakdown structural memory causally
+        // Conflict #1 Fix: Clear `post_breakdown_memory` either on full 30d macro reclaim OR on a
+        // confirmed Stage-D higher-low base breakout (`Close > SMA50` 2 bars, `SMA20 >= SMA50` rising,
+        // `lo12 > lo30 * 1.04`, `Close > hi20`, and `SMA50` no longer plunging), while keeping V-shaped
+        // dead-cat bounces under a plunging `SMA50` (`DIG 03/2022`) locked in `Node7Redistrib`!
+        let stage_d_higher_low_reclaim = t >= 30
+            && c.close > ma50 * 1.015
+            && candles[t - 1].close > ma50
+            && ma20 >= ma50 * 0.995
+            && ma20_rising
+            && !ma50_falling_sharply
+            && lo12 > lo30 * 1.04
+            && c.close > hi20;
+
         if t >= 30 && c.close < lo30 && c.close < ma50 && ext_above_ma50 <= -0.03 {
             post_breakdown_memory = true;
-        } else if c.close > ma50 * 1.04 && ma50_rising && c.close >= hi30 {
-            // Reclaimed macro uptrend & broke 30-bar high -> clear breakdown memory
+        } else if (c.close > ma50 * 1.04 && ma50_rising && c.close >= hi30)
+            || stage_d_higher_low_reclaim
+        {
             post_breakdown_memory = false;
         }
 
         let node = if t < 25 {
             QmvCycleNode::Node0Accumulation
-        } else if ext_above_ma50 >= 0.22 {
+        } else if ext_above_ma50 >= 0.34 || blowoff_climax_bar {
             QmvCycleNode::Node4BuyingClimax
-        } else if !post_breakdown_memory && c.close > hi30 && ma50_rising && ext_above_ma50 <= 0.10
+        } else if !post_breakdown_memory
+            && (c.close > hi30 || c.close > hi20)
+            && (ma50_rising || ma20_rising)
+            && ext_above_ma50 <= 0.14
         {
             QmvCycleNode::Node1BreakoutStageD
         } else if is_sideways_box {
             if post_breakdown_memory && (c.close <= ma50 * 1.02 || ma50_falling) {
                 QmvCycleNode::Node7Redistrib
-            } else if c.close >= ma50 && ma50_rising && ext_above_ma50 < 0.15 {
+            } else if c.close >= ma50 * 0.99
+                && !ma50_falling
+                && ext_above_ma50 < 0.16
+                && (!had_prior_major_runup || !is_loose_top_box)
+            {
                 QmvCycleNode::Node2Reaccum
-            } else if ext_above_ma50 >= 0.08 || (!ma50_rising && c.close >= ma50 * 0.97) {
+            } else if had_prior_major_runup
+                && is_loose_top_box
+                && (ext_above_ma50 >= 0.08 || (!ma50_rising && c.close >= ma50 * 0.97))
+            {
                 QmvCycleNode::Node5DistributionBox
             } else {
                 QmvCycleNode::Node0Accumulation

@@ -235,19 +235,20 @@ impl SumiAgentMemoryStore {
 
         let mut loaded: Vec<LoadedSym> = Vec::new();
         let all_syms = market_store
-            .search_local_symbols("", None, 800)
+            .search_local_symbols("", None, 2_500)
             .unwrap_or_default();
         for s in all_syms {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
                 || s.symbol.starts_with("VN30F")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
             {
                 continue;
             }
             let Some(prof) = lookup_qmv_profile(&s.symbol) else {
                 continue;
             };
-            if !prof.in_qmv60 && loaded.len() >= 110 {
+            if !prof.in_qmv60 && loaded.len() >= 140 {
                 continue;
             }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
@@ -276,12 +277,20 @@ impl SumiAgentMemoryStore {
                 )
                 .ok()
                 .and_then(|p| p.bars.last().map(|b| b.close));
+            let mut eff_tier = prof.money_tier;
+            if let Some(rpx) = raw_px
+                && rpx > 0.0
+                && rpx < 10_000.0
+                && matches!(eff_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                eff_tier = QmvMoneyTier::Dt3;
+            }
             loaded.push(LoadedSym {
                 ticker: s.ticker,
                 symbol: s.symbol,
                 exchange: s.exchange,
                 group: sector_group_for(prof.sector),
-                tier: prof.money_tier,
+                tier: eff_tier,
                 in_qmv60: prof.in_qmv60,
                 raw_px,
                 matched_vni_date,
@@ -358,6 +367,13 @@ impl SumiAgentMemoryStore {
                     real_bb.reversal_up_t_plus,
                 );
                 prov = "qmv_real".to_owned();
+                sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
+                    &mut diag,
+                    &item.candles,
+                    true,
+                    false,
+                    true,
+                );
             }
 
             let last_px = diag.last_close;
@@ -686,6 +702,9 @@ impl SumiAgentMemoryStore {
                 real_bb.reversal_up_t_plus,
             );
             prov = "qmv_real".to_owned();
+            sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
+                &mut diag, &candles, true, false, true,
+            );
         }
 
         // Quick 9-Ball check at `seal_ymd`
@@ -711,12 +730,16 @@ impl SumiAgentMemoryStore {
                 let r = (l - s).max(l * 0.015);
                 (l, s, l + swing_r * r)
             } else {
-                let l = if is_wait && kl < last_px && kl > last_px * 0.91 {
+                let l = if is_wait && kl < last_px && kl > last_px * 0.90 {
                     kl
                 } else {
                     last_px * 1.003
                 };
-                let s = kl.min(l * 0.965).max(l * 0.925);
+                let s = if is_wait && l < last_px {
+                    (l * 0.95).clamp(l * 0.925, l * 0.975)
+                } else {
+                    kl.min(l * 0.965).max(l * 0.925)
+                };
                 let r = (l - s).max(l * 0.015);
                 (l, s, l + swing_r * r)
             };
@@ -875,19 +898,20 @@ impl SumiAgentMemoryStore {
         }
         let mut owned = Vec::new();
         for s in market_store
-            .search_local_symbols("", None, 400)
+            .search_local_symbols("", None, 2_500)
             .unwrap_or_default()
         {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
                 || s.symbol.starts_with("VN30F")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
             {
                 continue;
             }
             let Some(prof) = lookup_qmv_profile(&s.symbol) else {
                 continue;
             };
-            if !prof.in_qmv60 && owned.len() >= 80 {
+            if !prof.in_qmv60 && owned.len() >= 120 {
                 continue;
             }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
@@ -911,10 +935,18 @@ impl SumiAgentMemoryStore {
                 )
                 .ok()
                 .and_then(|p| p.bars.last().map(|b| b.close));
+            let mut eff_tier = prof.money_tier;
+            if let Some(rpx) = raw_px
+                && rpx > 0.0
+                && rpx < 10_000.0
+                && matches!(eff_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                eff_tier = QmvMoneyTier::Dt3;
+            }
             owned.push(MiniSym {
                 symbol: s.symbol,
                 group: sector_group_for(prof.sector),
-                tier: prof.money_tier,
+                tier: eff_tier,
                 raw_px,
                 candles: page
                     .bars

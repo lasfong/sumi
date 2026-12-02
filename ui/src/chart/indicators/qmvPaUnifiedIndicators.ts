@@ -541,18 +541,49 @@ export function computeQmvMergedVpaTs(dataList: KLineData[], venueLimitPct = 0.0
     const body = Math.abs(c.close - c.open)
     const range = Math.max(1e-9, c.high - c.low)
 
+    const prevClose = t > 0 ? dataList[t - 1].close : c.close
+    const ret1d = t >= 1 && prevClose > 0 ? (c.close - prevClose) / prevClose : 0
+    const tsSec = c.timestamp > 100_000_000_000 ? Math.floor(c.timestamp / 1000) : c.timestamp
+    const effLimitPct =
+      venueLimitPct > 0 && tsSec >= 1_206_576_000 && tsSec < 1_358_208_000
+        ? venueLimitPct <= 0.075
+          ? 0.05
+          : venueLimitPct <= 0.11
+            ? 0.07
+            : 0.1
+        : venueLimitPct
+    const floorThresh = effLimitPct > 0 ? -Math.max(0.043, effLimitPct - 0.005) : -0.064
+    const pinnedAtFloorLow =
+      c.close <= c.low + Math.abs(c.close) * 0.0015 &&
+      (Math.abs(c.high - c.low) <= Math.abs(c.close) * 0.0025 || rv <= 0.3)
+    const isWhiteBidFloorLock = t >= 1 && prevClose > 0 && ret1d <= floorThresh && pinnedAtFloorLow
+
     let vpaState: QmvVpaRegimeStateTs = 'neutral'
-    if (runup20 >= 0.18 && priorTietCung && rv >= 1.7 && (c.close <= c.open || c.high - c.close >= 0.45 * range)) {
+    if (isWhiteBidFloorLock) {
+      vpaState = 'dist_on_way_down'
+    } else if (runup20 >= 0.35 && priorTietCung && rv >= 1.75 && (c.close <= c.open || c.high - c.close >= 0.45 * range)) {
       vpaState = 'christmas_tree_climax'
     } else if (rv >= 1.5 && (body <= 0.32 * atr || c.high - c.close >= 0.55 * range)) {
       vpaState = 'stalling_high_vol'
     } else if (t >= 10 && c.close < dataList[t - 10].close && c.close < c.open && body >= 0.7 * atr && rv >= 1.25) {
       vpaState = 'dist_on_way_down'
-    } else if (drawdownFromHi20 >= 0.045 && drawdownFromHi20 <= 0.115 && runup20 > -0.02 && (rv <= 0.75 || spring)) {
+    } else if (
+      drawdownFromHi20 >= 0.045 &&
+      drawdownFromHi20 <= 0.115 &&
+      runup20 > -0.02 &&
+      ret1d > -0.045 &&
+      (rv <= 0.75 || spring)
+    ) {
       vpaState = 'shakeout_stage_d'
-    } else if (rv <= 0.72 && range <= 0.85 * atr && runup20 >= -0.04) {
+    } else if (rv <= 0.72 && range <= 0.85 * atr && runup20 >= -0.04 && ret1d >= -0.028) {
       vpaState = 'tiet_cung2_a2'
-    } else if (rv <= 0.58 && t >= 1 && volSma5 !== null && (dataList[t - 1].volume ?? 0) <= 0.65 * volSma5) {
+    } else if (
+      rv <= 0.58 &&
+      ret1d >= -0.04 &&
+      t >= 1 &&
+      volSma5 !== null &&
+      (dataList[t - 1].volume ?? 0) <= 0.65 * volSma5
+    ) {
       vpaState = 'can_cung_exhaust'
     } else if (rv >= 1.25 && c.close > c.open && c.close - c.low >= 0.66 * range) {
       vpaState = 'healthy_absorption'
@@ -859,8 +890,17 @@ export const qmvZone3TouchIndicator: IndicatorTemplate<QmvZonePt, number> = {
         }
       }
       const stop23 = res > sup + 2 * atr[t] ? sup + (2 / 3) * (Math.max(res, dataList[t].high) - sup) : undefined
-      const risk = Math.max(1e-6, dataList[t].close - sup)
-      const reward = Math.max(0, res - dataList[t].close)
+      let sup20 = Infinity
+      for (let k = Math.max(0, t - 20); k < t; k++) {
+        if (cLo[k] < sup20) sup20 = cLo[k]
+      }
+      const effSup = Number.isFinite(sup20) && sup20 > sup && dataList[t].close > sup20 + 0.5 * atr[t] ? sup20 : sup
+      const projHeight = Math.max(2 * atr[t], res - effSup)
+      const resLower = res - band
+      const effTarget = dataList[t].close >= resLower ? res + projHeight : res
+      const effStop = dataList[t].close >= resLower ? Math.min(effSup, dataList[t].low - 0.5 * atr[t]) : effSup
+      const risk = Math.max(1e-6, dataList[t].close - effStop)
+      const reward = Math.max(0, effTarget - dataList[t].close)
       out[t] = { res, sup, stop23, resTouches: rT, supTouches: sT, rr: reward / risk }
     }
     return out
@@ -898,21 +938,30 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
   calc: (dataList) => {
     const n = dataList.length
     const atr = calcAtr14(dataList)
+    const sma20Arr: Array<number | null> = new Array(n).fill(null)
+    const sma50Arr: Array<number | null> = new Array(n).fill(null)
+    let roll20 = 0
+    let roll50 = 0
+    for (let i = 0; i < n; i++) {
+      roll20 += dataList[i].close
+      if (i >= 20) roll20 -= dataList[i - 20].close
+      if (i >= 19) sma20Arr[i] = roll20 / 20
+      roll50 += dataList[i].close
+      if (i >= 50) roll50 -= dataList[i - 50].close
+      if (i >= 49) sma50Arr[i] = roll50 / 50
+    }
     const out: QmvCyclePt[] = new Array(n)
     let postBreak = false
     for (let t = 0; t < n; t++) {
       const c = dataList[t].close
-      let s20 = 0
-      const st20 = Math.max(0, t - 19)
-      for (let k = st20; k <= t; k++) s20 += dataList[k].close
-      const ma20 = s20 / (t - st20 + 1)
-
-      let s50 = 0
-      const st50 = Math.max(0, t - 49)
-      for (let k = st50; k <= t; k++) s50 += dataList[k].close
-      const ma50 = s50 / (t - st50 + 1)
-      const prevMa50 = t >= 5 ? (s50 - c + dataList[Math.max(0, t - 50)].close) / (t - st50 + 1) : ma50
-      const rising = ma50 > prevMa50 * 1.001
+      const ma20 = sma20Arr[t] ?? c
+      const ma50 = sma50Arr[t] ?? c
+      const prevMa20 = (t >= 3 ? sma20Arr[t - 3] : null) ?? ma20
+      const rising20 = ma20 > prevMa20 * 1.003
+      const prevMa50 = (t >= 5 ? sma50Arr[t - 5] : null) ?? ma50
+      const rising = ma50 > prevMa50 * 1.002
+      const falling50 = ma50 < prevMa50 * 0.998
+      const fallingSharply50 = ma50 < prevMa50 * 0.99
 
       let hi30 = -Infinity
       let lo30 = Infinity
@@ -920,17 +969,54 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
         if (dataList[k].high > hi30) hi30 = dataList[k].high
         if (dataList[k].low < lo30) lo30 = dataList[k].low
       }
-      if (t >= 30 && c < lo30 && c < ma50) postBreak = true
-      else if (c > ma50 * 1.04 && rising && c >= hi30) postBreak = false
-
-      const box = t >= 20 && hi30 - lo30 <= 4.8 * atr[t]
+      let hi20 = -Infinity
+      for (let k = Math.max(0, t - 20); k < Math.max(1, t); k++) {
+        if (dataList[k].high > hi20) hi20 = dataList[k].high
+      }
+      let lo12 = Infinity
+      for (let k = Math.max(0, t - 11); k <= t; k++) {
+        if (dataList[k].low < lo12) lo12 = dataList[k].low
+      }
+      let hi90 = -Infinity
+      let lo150 = Infinity
+      for (let k = Math.max(0, t - 150); k <= t; k++) {
+        if (dataList[k].low < lo150) lo150 = dataList[k].low
+      }
+      for (let k = Math.max(0, t - 90); k <= t; k++) {
+        if (dataList[k].high > hi90) hi90 = dataList[k].high
+      }
+      const hadPriorRunup = Number.isFinite(lo150) && lo150 > 0 && hi90 >= lo150 * 1.38
+      const range30 = Math.max(1e-9, hi30 - lo30)
+      const box = t >= 20 && range30 <= 4.8 * atr[t]
+      const looseBox = range30 >= 3.4 * atr[t]
       const ext = ma50 > 0 ? (c - ma50) / ma50 : 0
+      const stageDReclaim =
+        t >= 30 &&
+        c > ma50 * 1.015 &&
+        dataList[t - 1].close > ma50 &&
+        ma20 >= ma50 * 0.995 &&
+        rising20 &&
+        !fallingSharply50 &&
+        lo12 > lo30 * 1.04 &&
+        c > hi20
+      if (t >= 30 && c < lo30 && c < ma50 && ext <= -0.03) postBreak = true
+      else if ((c > ma50 * 1.04 && rising && c >= hi30) || stageDReclaim) postBreak = false
+
+      const curBar = dataList[t]
+      const blowoff =
+        ext >= 0.25 &&
+        curBar.high - curBar.low >= 2.2 * atr[t] &&
+        c <= curBar.open + 0.45 * (curBar.high - curBar.low)
       let node = 0
-      if (t < 20) node = 0
-      else if (ext >= 0.22) node = 4
-      else if (!postBreak && c > hi30 && rising && ext <= 0.1) node = 1
-      else if (box) node = postBreak ? 7 : c >= ma50 && rising ? 2 : ext >= 0.08 ? 5 : 0
-      else if (c > ma20 && ma20 >= ma50 && rising) node = 3
+      if (t < 25) node = 0
+      else if (ext >= 0.34 || blowoff) node = 4
+      else if (!postBreak && (c > hi30 || c > hi20) && (rising || rising20) && ext <= 0.14) node = 1
+      else if (box) {
+        if (postBreak && (c <= ma50 * 1.02 || falling50)) node = 7
+        else if (c >= ma50 * 0.99 && !falling50 && ext < 0.16 && (!hadPriorRunup || !looseBox)) node = 2
+        else if (hadPriorRunup && looseBox && (ext >= 0.08 || (!rising && c >= ma50 * 0.97))) node = 5
+        else node = 0
+      } else if (c > ma20 && ma20 >= ma50 && rising) node = 3
       else if (c < lo30 && c < ma50 && !rising) node = 6
       else if (c < ma20 && ma20 < ma50 && ext <= -0.1) node = 8
       else if (postBreak) node = 7
@@ -1297,7 +1383,17 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
           }
         }
       } else {
-        const kl: number = impKeylevel ?? activePeak
+        const rawKl: number = impKeylevel ?? activePeak
+        let kl: number = rawKl
+        if (t >= 30 && rawKl > activeTrough + 4.5 * atr) {
+          let hi25 = -Infinity
+          for (let k = t - 25; k < t; k++) {
+            if (dataList[k].high > hi25) hi25 = dataList[k].high
+          }
+          if (hi25 > activeTrough + 1.6 * atr && hi25 < rawKl) {
+            kl = hi25
+          }
+        }
         if (c.close > kl) {
           if (pendingTrendFlipUp === null) {
             pendingTrendFlipUp = { brkIdx: t, kl }
@@ -1349,9 +1445,19 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       const inFiboPocket = c.low <= f50 + 0.35 * atr && c.close >= f618 - 0.35 * atr
       const flipMatchesFibo =
         flipZoneLevel !== null && flipZoneLevel >= f618 - 0.45 * atr && flipZoneLevel <= f50 + 0.45 * atr
+      const nearFlip =
+        flipZoneLevel !== null &&
+        (Math.abs(c.low - flipZoneLevel) <= 0.45 * atr || Math.abs(c.close - flipZoneLevel) <= 0.45 * atr)
       diamondConfluence = inFiboPocket && flipMatchesFibo
       const pos = (c.close - impKeylevel) / leg
-      inNoMansLand = pos >= 0.38 && pos <= 0.68 && !diamondConfluence && !inFiboPocket
+      inNoMansLand =
+        !pullbackEndedTrigger &&
+        !diamondConfluence &&
+        !inFiboPocket &&
+        !nearFlip &&
+        pos >= 0.8 &&
+        pos <= 0.98 &&
+        c.close < activePeak
       borrowedTightSl = Math.min(candTroughSincePeak, c.low) - 0.25 * atr
       fibo50Level = f50
       fibo618Level = f618
@@ -1362,9 +1468,19 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       const inFiboPocket = c.high >= f50 - 0.35 * atr && c.close <= f618 + 0.35 * atr
       const flipMatchesFibo =
         flipZoneLevel !== null && flipZoneLevel >= f50 - 0.45 * atr && flipZoneLevel <= f618 + 0.45 * atr
+      const nearFlip =
+        flipZoneLevel !== null &&
+        (Math.abs(c.high - flipZoneLevel) <= 0.45 * atr || Math.abs(c.close - flipZoneLevel) <= 0.45 * atr)
       diamondConfluence = inFiboPocket && flipMatchesFibo
       const pos = (impKeylevel - c.close) / leg
-      inNoMansLand = pos >= 0.38 && pos <= 0.68 && !diamondConfluence && !inFiboPocket
+      inNoMansLand =
+        !pullbackEndedTrigger &&
+        !diamondConfluence &&
+        !inFiboPocket &&
+        !nearFlip &&
+        pos >= 0.8 &&
+        pos <= 0.98 &&
+        c.close > activeTrough
       borrowedTightSl = Math.max(candPeakSinceTrough, c.high) + 0.25 * atr
       fibo50Level = f50
       fibo618Level = f618
@@ -1762,13 +1878,20 @@ export function computePaNukida123BoTs(dataList: KLineData[]): NukidaBarPointTs[
     const actionableSellZone = Number.isFinite(bearRes) && (c.high >= bearRes - 1.5 * atr || c.close <= ma50)
 
     let wickSweepPenalty = false
+    let prevUpperBearSweep = false
+    let prevLowerBullSweep = false
     if (t >= 2) {
       const prev = dataList[t - 1]
       const prevTop = Math.max(prev.open, prev.close)
       const prevBot = Math.min(prev.open, prev.close)
-      wickSweepPenalty =
+      prevUpperBearSweep =
         prev.high - prev.low >= 2.4 * atr &&
-        (prev.high - prevTop >= 1.2 * atr || prevBot - prev.low >= 1.2 * atr)
+        prev.high - prevTop >= 1.35 * atr &&
+        prev.close <= prev.open
+      prevLowerBullSweep =
+        prev.high - prev.low >= 2.4 * atr &&
+        prevBot - prev.low >= 1.35 * atr &&
+        prev.close >= prev.open
     }
 
     let limitOrderState: NukidaBarPointTs['limitOrderState'] = 'none'
@@ -1883,7 +2006,8 @@ export function computePaNukida123BoTs(dataList: KLineData[]): NukidaBarPointTs[
           }
         }
       }
-      if (touchWickSweep) wickSweepPenalty = true
+      const dirPrevSweep = found.direction === 'long' ? prevUpperBearSweep : prevLowerBullSweep
+      if (touchWickSweep || dirPrevSweep) wickSweepPenalty = true
 
       isFingerPattern = detectNukidaFingerPatternTs(dataList, found, atr)
 

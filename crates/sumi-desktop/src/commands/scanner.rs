@@ -8,7 +8,7 @@ use serde_json::Value;
 use sumi_core::data::Timeframe;
 use sumi_core::indicators::{
     MedioTrendState, NukidaDirection, compute_pa_medio_structure, compute_pa_nukida_123bo,
-    compute_qmv_blackbox_v2,
+    compute_qmv_blackbox_v2_for_symbol, override_blackbox_bar_with_qmv_real,
 };
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
@@ -16,7 +16,7 @@ use sumi_core::scanner::{
     PrecomputedCatalogMatrix, QmvMarketBreadthBbReport, QmvMoneyTier, QmvPriceTier, QmvSector,
     QmvSectorGroup, QmvUniverseSymbolFeed, SIGNAL_CATALOG, SignalCategory, SignalDirection,
     SignalOutputType, catalog_entry_index, compute_qmv_topdown_radar, detect_bo_cung_manipulation,
-    evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
+    evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile, resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, BarsRequest, FundamentalSnapshot, Interval, SeriesKey,
@@ -639,10 +639,33 @@ fn build_universe_snapshot(
                         .collect();
 
                     let prof = lookup_qmv_profile(&sym_key.symbol);
+                    let (_, fallback_sector) = resolve_vn_sector_and_group(&sym_key.symbol);
                     let pbb = sumi_core::scanner::compute_proxy_bb_series(candles);
                     let qmv_flow_z50_t05 = pbb.z50_at(last_idx, BBHorizon::T05);
                     let qmv_flow_z50_t20 = pbb.z50_at(last_idx, BBHorizon::T20);
-                    let bb_v2 = compute_qmv_blackbox_v2(candles, 1.15);
+                    let venue_lim = match sym_key.exchange.as_str() {
+                        "UPCOM" => 0.15,
+                        "HNX" => 0.10,
+                        _ => 0.07,
+                    };
+                    let (mut bb_v2, _) = compute_qmv_blackbox_v2_for_symbol(
+                        (!blind_masked).then_some(sym_key.symbol.as_str()),
+                        candles,
+                        venue_lim,
+                    );
+                    if let (Some(real_q), Some(last_bar)) = (y_qmv, bb_v2.bars.get_mut(last_idx)) {
+                        override_blackbox_bar_with_qmv_real(
+                            last_bar,
+                            real_q.tmc,
+                            None,
+                            None,
+                            real_q.dspi,
+                            None,
+                            real_q.trading_score,
+                            real_q.money_in_today,
+                            real_q.reversal_up_t_plus,
+                        );
+                    }
                     let last_bb_v2 = bb_v2.bars.get(last_idx);
                     let star_rating = last_bb_v2.map_or(0, |b| b.stars);
                     let star_momentum = last_bb_v2
@@ -715,12 +738,13 @@ fn build_universe_snapshot(
                         last_timestamp_ms: scan_row.last_timestamp.saturating_mul(1_000),
                         qmv_sector_group: eff_sg.code().to_owned(),
                         qmv_sector: prof
-                            .map_or("OTHER_CYCLICAL", |p| p.sector.code())
+                            .map_or_else(|| fallback_sector.code(), |p| p.sector.code())
                             .to_owned(),
                         qmv_sector_label: if blind_masked {
                             "Ẩn ngành (Luyện mù)".to_owned()
                         } else {
-                            prof.map_or("Khác", |p| p.sector.label_vi()).to_owned()
+                            prof.map_or_else(|| fallback_sector.label_vi(), |p| p.sector.label_vi())
+                                .to_owned()
                         },
                         money_tier: eff_mt.code().to_owned(),
                         in_qmv30: !blind_masked && prof.is_some_and(|p| p.in_qmv30),
@@ -903,6 +927,7 @@ pub async fn run_stock_screener(
                         if h.market_type == "index"
                             || h.market_type == "futures"
                             || h.symbol.ends_with("F1!")
+                            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
                         {
                             return false;
                         }
@@ -1026,7 +1051,6 @@ pub async fn run_stock_screener(
 
         let as_of_ymd_opt = replay_cutoff_ms.map(sumi_data::format_ymd_utc);
         let as_of_str = as_of_ymd_opt.as_deref();
-        let cutoff_sec_opt = replay_cutoff_ms.map(|ms| ms.div_euclid(1_000));
 
         let bridge = YumekoReadOnlyBridge::discover_default();
         let market_mtime_ms = sqlite_family_mtime_ms(store_stage1.path());
@@ -1060,14 +1084,18 @@ pub async fn run_stock_screener(
                     market_mtime_ms,
                     yumeko_mtime_ms,
                 );
-                let fetch_limit = if cutoff_sec_opt.is_some() { 1500 } else { 260 };
+                let bar_qmode = match replay_cutoff_ms {
+                    Some(cut) => BarQueryMode::Forward {
+                        before_ms: cut.saturating_add(1),
+                    },
+                    None => BarQueryMode::Init,
+                };
                 let mut universe_series = Vec::with_capacity(candidates.len());
                 // Load FULL VN universe (`<= 2500`) BEFORE `max_symbols` so `QMV30`/`QMV60`/`9-Ball`
                 // never suffer alphabetical truncation (`BUG-V32-020`)!
                 for (sym_key, description) in candidates.into_iter().take(2500) {
                     let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-                    let Ok(res) = store_stage1.query_bars(&series, BarQueryMode::Init, fetch_limit)
-                    else {
+                    let Ok(res) = store_stage1.query_bars(&series, bar_qmode, 260) else {
                         continue;
                     };
                     let mut candles: Vec<Candle> = res
@@ -1084,13 +1112,14 @@ pub async fn run_stock_screener(
                     }
                     let sym_up = sym_key.symbol.to_ascii_uppercase();
                     let prof_opt = lookup_qmv_profile(&sym_up);
+                    let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
                     let div_opt = aux.yumeko_div_map.get(&sym_up);
                     let eff_sg = prof_opt
                         .map(|p| p.sector_group)
                         .or_else(|| {
                             div_opt.and_then(|d| QmvSectorGroup::parse_str(&d.sector_group_code))
                         })
-                        .unwrap_or(QmvSectorGroup::Group2OperatingCycle);
+                        .unwrap_or(fallback_sg);
                     let mut eff_mt = prof_opt
                         .map(|p| p.money_tier)
                         .or_else(|| {
@@ -1103,7 +1132,10 @@ pub async fn run_stock_screener(
                         .copied()
                         .or_else(|| candles.last().map(|c| c.close))
                         .unwrap_or(0.0);
-                    if raw_px_chk > 0.0 && raw_px_chk < 10_000.0 && eff_mt == QmvMoneyTier::Dt1 {
+                    if raw_px_chk > 0.0
+                        && raw_px_chk < 10_000.0
+                        && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                    {
                         eff_mt = QmvMoneyTier::Dt3;
                     }
                     universe_series.push((sym_key, description, candles, eff_sg, eff_mt));
@@ -1156,11 +1188,15 @@ pub async fn run_stock_screener(
                     ));
                 }
             } else {
-                let fetch_limit = if cutoff_sec_opt.is_some() { 1500 } else { 260 };
+                let bar_qmode = match replay_cutoff_ms {
+                    Some(cut) => BarQueryMode::Forward {
+                        before_ms: cut.saturating_add(1),
+                    },
+                    None => BarQueryMode::Init,
+                };
                 for (sym_key, description) in candidates.into_iter().take(2500) {
                     let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-                    let Ok(res) = store_stage1.query_bars(&series, BarQueryMode::Init, fetch_limit)
-                    else {
+                    let Ok(res) = store_stage1.query_bars(&series, bar_qmode, 260) else {
                         continue;
                     };
                     let mut candles: Vec<Candle> = res
@@ -1177,13 +1213,14 @@ pub async fn run_stock_screener(
                     }
                     let sym_up = sym_key.symbol.to_ascii_uppercase();
                     let prof_opt = lookup_qmv_profile(&sym_up);
+                    let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
                     let div_opt = aux_opt.as_ref().and_then(|a| a.yumeko_div_map.get(&sym_up));
                     let eff_sg = prof_opt
                         .map(|p| p.sector_group)
                         .or_else(|| {
                             div_opt.and_then(|d| QmvSectorGroup::parse_str(&d.sector_group_code))
                         })
-                        .unwrap_or(QmvSectorGroup::Group2OperatingCycle);
+                        .unwrap_or(fallback_sg);
                     let mut eff_mt = prof_opt
                         .map(|p| p.money_tier)
                         .or_else(|| {
@@ -1195,7 +1232,10 @@ pub async fn run_stock_screener(
                         .and_then(|a| a.raw_unadj_map.get(&sym_up).copied())
                         .or_else(|| candles.last().map(|c| c.close))
                         .unwrap_or(0.0);
-                    if raw_px_chk > 0.0 && raw_px_chk < 10_000.0 && eff_mt == QmvMoneyTier::Dt1 {
+                    if raw_px_chk > 0.0
+                        && raw_px_chk < 10_000.0
+                        && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                    {
                         eff_mt = QmvMoneyTier::Dt3;
                     }
                     universe_series.push((sym_key, description, candles, eff_sg, eff_mt));

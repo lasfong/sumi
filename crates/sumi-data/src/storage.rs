@@ -163,6 +163,33 @@ impl SqliteMarketStore {
         })
     }
 
+    /// Opens an existing SQLite market database strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+    /// `PRAGMA query_only = ON` + `busy_timeout = 3000ms`), guaranteeing `0-byte` mutation on
+    /// `sumi_market.db` during CLI/MCP read-only tools and cross-workstation queries.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path_buf = path.as_ref().to_path_buf();
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(&path_buf, flags)?;
+        // SQLite returns SQLITE_CANTOPEN (14) on first read of a WAL-header DB whose `-shm/-wal`
+        // files were cleanly removed on close; fallback to `immutable=1` URI when no `-wal` exists.
+        let wal_exists = PathBuf::from(format!("{}-wal", path_buf.display())).exists();
+        if !wal_exists
+            && conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
+                .is_err()
+        {
+            let uri = format!("file:{}?immutable=1", path_buf.display());
+            conn = Connection::open_with_flags(uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+        }
+        conn.pragma_update(None, "query_only", "ON")?;
+        let _ = conn.pragma_update(None, "busy_timeout", 3_000_i64);
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path: path_buf,
+        })
+    }
+
     /// Opens an ephemeral in-memory SQLite store (ideal for deterministic unit & mock tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -235,7 +262,12 @@ impl SqliteMarketStore {
             })?;
             for item in rows {
                 let (sym, close) = item?;
-                if close.is_finite() && close > 0.0 {
+                if close.is_finite()
+                    && close > 0.0
+                    && !crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym)
+                    && !sym.to_ascii_uppercase().starts_with("VN30F")
+                    && !sym.ends_with("F1!")
+                {
                     map.insert(sym.to_ascii_uppercase(), close);
                 }
             }
@@ -267,7 +299,12 @@ impl SqliteMarketStore {
             })?;
             for item in rows {
                 let (sym, close) = item?;
-                if close.is_finite() && close > 0.0 {
+                if close.is_finite()
+                    && close > 0.0
+                    && !crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym)
+                    && !sym.to_ascii_uppercase().starts_with("VN30F")
+                    && !sym.ends_with("F1!")
+                {
                     map.entry(sym.to_ascii_uppercase()).or_insert(close);
                 }
             }
@@ -706,10 +743,12 @@ impl SqliteMarketStore {
                     let adj = key.adjustment.as_str();
 
                     // If importing `cafef_adjusted` into a series that already has `tradingview` bars,
-                    // preserve the authoritative `tradingview` tail and ratio-splice earlier CafeF bars (`BUG-003`).
+                    // preserve the authoritative `tradingview` range `[first_ts..=last_ts]` and ratio-splice
+                    // earlier/later CafeF bars seamlessly (`BUG-003`).
                     let mut effective_source = source.as_str();
-                    let mut scale_ratio = 1.0_f64;
-                    let mut tv_cutoff_ts: Option<i64> = None;
+                    let mut scale_ratio_pre = 1.0_f64;
+                    let mut scale_ratio_post = 1.0_f64;
+                    let mut tv_range_ts: Option<(i64, i64)> = None;
                     if source == "cafef_adjusted" && iv == "1D" && adj == "splits" {
                         let first_tv: Option<(i64, f64)> = tx
                             .query_row(
@@ -723,18 +762,43 @@ impl SqliteMarketStore {
                                 |r| Ok((r.get(0)?, r.get(1)?)),
                             )
                             .optional()?;
-                        if let Some((first_ts, first_tv_close)) = first_tv {
-                            tv_cutoff_ts = Some(first_ts);
+                        let last_tv: Option<(i64, f64)> = tx
+                            .query_row(
+                                r#"
+                                SELECT timestamp_ms, close FROM bars
+                                WHERE exchange = ?1 AND symbol = ?2 AND interval = '1D'
+                                  AND adjustment = 'splits' AND source = 'tradingview'
+                                ORDER BY timestamp_ms DESC LIMIT 1
+                                "#,
+                                params![&key.exchange, &key.symbol],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        if let (Some((first_ts, first_tv_close)), Some((last_ts, last_tv_close))) =
+                            (first_tv, last_tv)
+                        {
+                            tv_range_ts = Some((first_ts, last_ts));
                             if let Some(overlap_cf) = bars.iter().find(|b| b.timestamp == first_ts)
                                 && overlap_cf.close > 0.0
                                 && first_tv_close > 0.0
                             {
                                 let r = first_tv_close / overlap_cf.close;
-                                if r.is_finite() && (0.25..=4.0).contains(&r) {
-                                    scale_ratio = r;
+                                if r.is_finite() && (0.05..=20.0).contains(&r) {
+                                    scale_ratio_pre = r;
+                                    scale_ratio_post = r;
                                     if (r - 1.0).abs() > 0.002 {
                                         effective_source = "cafef_spliced";
                                     }
+                                }
+                            }
+                            if let Some(overlap_last_cf) =
+                                bars.iter().find(|b| b.timestamp == last_ts)
+                                && overlap_last_cf.close > 0.0
+                                && last_tv_close > 0.0
+                            {
+                                let r_post = last_tv_close / overlap_last_cf.close;
+                                if r_post.is_finite() && (0.05..=20.0).contains(&r_post) {
+                                    scale_ratio_post = r_post;
                                 }
                             }
                         }
@@ -742,11 +806,17 @@ impl SqliteMarketStore {
 
                     let mut written_this_series = 0_usize;
                     for bar in bars {
-                        if let Some(cutoff) = tv_cutoff_ts
-                            && bar.timestamp >= cutoff
-                        {
-                            continue;
-                        }
+                        let scale_ratio = if let Some((first_ts, last_ts)) = tv_range_ts {
+                            if bar.timestamp >= first_ts && bar.timestamp <= last_ts {
+                                continue;
+                            } else if bar.timestamp < first_ts {
+                                scale_ratio_pre
+                            } else {
+                                scale_ratio_post
+                            }
+                        } else {
+                            1.0
+                        };
                         bar_stmt.execute(params![
                             &key.exchange,
                             &key.symbol,
@@ -1328,9 +1398,12 @@ impl SqliteMarketStore {
               )
             ORDER BY
                 CASE
-                    WHEN UPPER(symbol) = ?3 THEN 0
-                    WHEN UPPER(symbol) LIKE ?4 THEN 1
-                    WHEN UPPER(ticker) LIKE ?4 THEN 2
+                    WHEN ?3 != '' AND UPPER(symbol) = ?3 THEN 0
+                    WHEN ?3 != '' AND UPPER(symbol) LIKE ?4 THEN 1
+                    WHEN ?3 != '' AND UPPER(ticker) LIKE ?4 THEN 2
+                    WHEN ?3 = '' AND exchange = 'HOSE' THEN 0
+                    WHEN ?3 = '' AND exchange = 'HNX' THEN 1
+                    WHEN ?3 = '' AND exchange = 'UPCOM' THEN 2
                     ELSE 3
                 END,
                 symbol ASC
@@ -1345,7 +1418,16 @@ impl SqliteMarketStore {
                 let symbol: String = row.get(1)?;
                 let ticker: String = row.get(2)?;
                 let description: String = row.get(3)?;
-                let market_type: String = row.get(4)?;
+                let raw_market_type: String = row.get(4)?;
+                let sym_up = symbol.trim().to_ascii_uppercase();
+                let market_type =
+                    if crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym_up) {
+                        "index".to_owned()
+                    } else if sym_up.starts_with("VN30F") || sym_up.ends_with("F1!") {
+                        "futures".to_owned()
+                    } else {
+                        raw_market_type
+                    };
                 let currency: String = row.get(5)?;
                 let country_code = if matches!(exchange.as_str(), "HOSE" | "HNX" | "UPCOM") {
                     "VN".to_owned()

@@ -1665,8 +1665,13 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 );
                 blackbox_provenance = "qmv_real".to_owned();
                 blackbox_warning_vi = None;
-                diag.fox_advocate_warnings
-                    .retain(|w| !w.starts_with("Cảnh báo Proxy "));
+                sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
+                    diag,
+                    &candles,
+                    true,
+                    is_deriv_t0,
+                    true,
+                );
             }
         }
 

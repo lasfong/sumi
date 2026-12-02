@@ -82,6 +82,33 @@ pub struct QmvVpaBarPoint {
     pub kill_green: bool,
 }
 
+/// Returns the historically effective Vietnam daily price limit fraction at `timestamp` (seconds or ms),
+/// accounting for the SSC `2008-03-27 → 2013-01-14` narrowed limit regime (`HOSE ±5%`, `HNX ±7%`, `UPCOM ±10%`)
+/// before limits widened to `±7% / ±10% / ±15%` on `2013-01-15`.
+#[inline]
+#[must_use]
+pub fn effective_vn_limit_pct_at(timestamp: i64, venue_limit_pct: f64) -> f64 {
+    if venue_limit_pct <= 0.0 {
+        return 0.0;
+    }
+    let ts_sec = if timestamp > 100_000_000_000 {
+        timestamp.div_euclid(1_000)
+    } else {
+        timestamp
+    };
+    if (1_206_576_000..1_358_208_000).contains(&ts_sec) {
+        if venue_limit_pct <= 0.075 {
+            0.05
+        } else if venue_limit_pct <= 0.11 {
+            0.07
+        } else {
+            0.10
+        }
+    } else {
+        venue_limit_pct
+    }
+}
+
 /// Evaluates `QMV_MERGED_VPA` across `candles` in $O(N)$ causal time (`venue_limit_pct` default `0.07`).
 #[must_use]
 pub fn compute_qmv_merged_vpa(candles: &[Candle], venue_limit_pct: f64) -> Vec<QmvVpaBarPoint> {
@@ -258,10 +285,31 @@ pub fn compute_qmv_merged_vpa(candles: &[Candle], venue_limit_pct: f64) -> Vec<Q
         };
         let body = (c.close - c.open).abs();
         let range = (c.high - c.low).max(1.0e-9);
+        let ret_1d = if t >= 1 && candles[t - 1].close > 0.0 {
+            (c.close - candles[t - 1].close) / candles[t - 1].close
+        } else {
+            0.0
+        };
+        let eff_limit_pct = effective_vn_limit_pct_at(c.timestamp, venue_limit_pct);
+        let floor_thresh = if eff_limit_pct > 0.0 {
+            -(eff_limit_pct - 0.005).max(0.043)
+        } else {
+            -0.064
+        };
+        // Case Study 3 & Pre-2013 ±5% Fix (`OGC/STB 08/2012`, `DIG 2022-01-18`, `NVL 11/2022`):
+        // White-bid floor-locked bars (`O == H == L == C` at floor, or gap-to-floor pinned at Low on
+        // collapsed RVol <= 0.30) MUST NEVER be mislabeled as healthy `TietCung2A2`!
+        let pinned_at_floor_low = c.close <= c.low + c.close.abs() * 0.0015
+            && ((c.high - c.low).abs() <= c.close.abs() * 0.0025 || rv <= 0.30);
+        let is_floor_locked_illiquid = t >= 1 && ret_1d <= floor_thresh && pinned_at_floor_low;
 
-        let vpa_state = if runup_20 >= 0.18
+        // Bottleneck #7 Fix: Raise `ChristmasTreeClimax` parabolic runup threshold from `+18%/20d` to
+        // `>= +35%/20d` so normal bluechip bull-wave pauses are never prematurely trimmed as climax tops.
+        let vpa_state = if is_floor_locked_illiquid {
+            QmvVpaRegimeState::DistOnWayDown
+        } else if runup_20 >= 0.35
             && prior_tiet_cung
-            && rv >= 1.70
+            && rv >= 1.75
             && (c.close <= c.open || (c.high - c.close) >= 0.45 * range)
         {
             QmvVpaRegimeState::ChristmasTreeClimax
@@ -276,12 +324,14 @@ pub fn compute_qmv_merged_vpa(candles: &[Candle], venue_limit_pct: f64) -> Vec<Q
             QmvVpaRegimeState::DistOnWayDown
         } else if (0.045..=0.115).contains(&drawdown_from_hi20)
             && runup_20 > -0.02
+            && ret_1d > -0.045
             && (rv <= 0.75 || spring)
         {
             QmvVpaRegimeState::ShakeoutStageD
-        } else if rv <= 0.72 && range <= 0.85 * atr && runup_20 >= -0.04 {
+        } else if rv <= 0.72 && range <= 0.85 * atr && runup_20 >= -0.04 && ret_1d >= -0.028 {
             QmvVpaRegimeState::TietCung2A2
         } else if rv <= 0.58
+            && ret_1d >= -0.04
             && t >= 1
             && vol_sma5.is_some_and(|sma| candles[t - 1].volume <= 0.65 * sma)
         {

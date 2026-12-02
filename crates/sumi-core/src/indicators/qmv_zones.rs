@@ -203,12 +203,19 @@ pub fn compute_qmv_zone_3touch(candles: &[Candle]) -> Vec<QmvZoneBarPoint> {
         let parabolic_2_3_stop =
             (wave_hi > sup_lo + 2.0 * atr).then_some(sup_lo + (2.0 / 3.0) * (wave_hi - sup_lo));
 
-        // Causal Reward-to-Risk at bar `t`:
-        // When breaking out above `res_hi`, measure projected box-height target `res_hi + box_height` vs `res_lower` stop
-        let (eff_target, eff_stop) = if c.close > res_hi {
-            (res_hi + box_height, res_lower.min(c.low - 0.5 * atr))
+        // Conflict #5 Fix: Anchor risk to recent 20-bar box floor when trending higher inside the
+        // 55-bar envelope, and project box-height breakout target once price enters the upper band.
+        let recent_sup_20 = first_half_lo.min(second_half_lo);
+        let active_sup = if recent_sup_20 > sup_lo && c.close > recent_sup_20 + 0.5 * atr {
+            recent_sup_20
         } else {
-            (res_hi, sup_lo)
+            sup_lo
+        };
+        let proj_height = (res_hi - active_sup).max(2.0 * atr);
+        let (eff_target, eff_stop) = if c.close >= res_lower {
+            (res_hi + proj_height, active_sup.min(c.low - 0.5 * atr))
+        } else {
+            (res_hi, active_sup)
         };
         let risk = c.close - eff_stop;
         let reward = eff_target - c.close;

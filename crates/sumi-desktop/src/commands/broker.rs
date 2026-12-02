@@ -107,7 +107,23 @@ fn is_market_index_ticker(ticker: &str) -> bool {
         .to_ascii_uppercase();
     matches!(
         sym.as_str(),
-        "VNINDEX" | "HNXINDEX" | "UPCOMINDEX" | "VN30" | "HNX30" | "SPX" | "NDX" | "DJI" | "DXY"
+        "VNINDEX"
+            | "HNXINDEX"
+            | "UPCOMINDEX"
+            | "UPINDEX"
+            | "VN30"
+            | "VNXALL"
+            | "VN100"
+            | "VNX50"
+            | "VNMID"
+            | "VNSML"
+            | "VNFINLEAD"
+            | "VNDIAMOND"
+            | "HNX30"
+            | "SPX"
+            | "NDX"
+            | "DJI"
+            | "DXY"
     )
 }
 

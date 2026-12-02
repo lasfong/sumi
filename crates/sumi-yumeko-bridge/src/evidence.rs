@@ -227,8 +227,10 @@ pub fn evaluate_kt01_gate(
     let rsi_14 = scan_d1.as_ref().and_then(|r| r.rsi_14);
     let rvol_20 = scan_d1.as_ref().and_then(|r| r.rvol_20);
 
-    // 4. Execution Levels (`SL / TP1 / TP2`) — prefer QMV real levels when available, fallback to ATR/Swing structure
-    let qmv_bb = topdown.and_then(|t| t.hp01_blackbox.as_ref());
+    // 4. Execution Levels (`SL / TP1 / TP2`) — prefer QMV real levels when available (strictly `content_date <= as_of_str` per BUG-YMK-023!), fallback to ATR/Swing structure
+    let qmv_bb = topdown
+        .and_then(|t| t.hp01_blackbox.as_ref())
+        .filter(|b| b.content_date.is_empty() || b.content_date.as_str() <= as_of_str.as_str());
     let swing_low_20 = candles_d1[candles_d1.len().saturating_sub(20)..]
         .iter()
         .map(|c| c.low)

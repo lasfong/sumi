@@ -882,12 +882,46 @@ impl ResolvedSymbol {
         }
     }
 
+    /// Returns `true` when `symbol` is a Vietnam composite/benchmark index (`VNINDEX`, `VN30`, `VNXALL`,
+    /// `HNXINDEX`, `UPCOMINDEX`, etc.) that must NEVER be mixed into cash-equity stock scans.
+    #[must_use]
+    pub fn is_vn_market_index_symbol(symbol: &str) -> bool {
+        let clean = symbol
+            .trim()
+            .rsplit(':')
+            .next()
+            .unwrap_or(symbol)
+            .trim()
+            .to_ascii_uppercase();
+        matches!(
+            clean.as_str(),
+            "VNINDEX"
+                | "VN-INDEX"
+                | "VN30"
+                | "VN30-INDEX"
+                | "VNXALL"
+                | "VNX50"
+                | "VN100"
+                | "VNMID"
+                | "VNSML"
+                | "VNFINLEAD"
+                | "VNDIAMOND"
+                | "HNXINDEX"
+                | "HNX-INDEX"
+                | "HNX30"
+                | "UPCOMINDEX"
+                | "UPCOM-INDEX"
+                | "UPINDEX"
+        ) || clean.contains("INDEX")
+    }
+
     /// Synthesizes authoritative Vietnam exchange metadata for locally imported CafeF tickers
     /// so offline `search` and `resolve` work cleanly without network access.
     #[must_use]
     pub fn from_cafef_vn_ticker(exchange: &str, symbol: &str, is_index: bool) -> Self {
         let ex = normalize_exchange_alias(exchange);
         let sym = symbol.trim().to_ascii_uppercase();
+        let is_index = is_index || Self::is_vn_market_index_symbol(&sym);
         let ticker = format!("{ex}:{sym}");
         let market_type = if is_index {
             "index".to_owned()

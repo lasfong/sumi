@@ -64,8 +64,14 @@ pub enum BeneishZone {
     GreyWatch,
     /// `M-Score > -1.78` — Vùng Đỏ nguy cơ cao xào nấu BCTC (`DSRI` phải thu / `TATA` lãi giấy).
     ManipulationRisk,
-    /// Chưa đủ khoản mục BCTC 2 kỳ liên tiếp để tính `M-Score`.
+    /// Chưa đủ khoản mục BCTC 2 kỳ liên tiếp (`observed_factors < 5` hoặc thiếu `DSRI`/`TATA`) để tính `M-Score`.
+    #[serde(alias = "unavailable")]
     InsufficientData,
+}
+
+impl BeneishZone {
+    /// Alias constant for callers referring to unavailable/insufficient factor coverage.
+    pub const UNAVAILABLE: Self = Self::InsufficientData;
 }
 
 /// 8-Factor Beneish `M-Score` breakdown computed Point-in-Time from Yumeko's financial snapshots.
@@ -197,12 +203,16 @@ pub struct PeriodFinancialInput {
     pub receivables: Option<f64>,
     pub gross_profit: Option<f64>,
     pub total_assets: Option<f64>,
+    pub current_assets: Option<f64>,
+    pub cash_and_equivalents: Option<f64>,
+    pub current_liabilities: Option<f64>,
     pub ppe_and_current_assets: Option<f64>,
     pub depreciation: Option<f64>,
     pub sga_expense: Option<f64>,
     pub total_debt: Option<f64>,
     pub net_income: Option<f64>,
     pub operating_cash_flow: Option<f64>,
+    pub cfo_to_operating_profit_x: Option<f64>,
     pub retained_earnings: Option<f64>,
     pub paid_in_capital: Option<f64>,
     pub book_equity: Option<f64>,
@@ -324,7 +334,9 @@ pub fn compute_beneish_m_score_pair(
         _ => None,
     };
 
-    // 7. LVGI = Leverage_t / Leverage_{t-1} (falls back to D/E ratio transform D/(1+D))
+    // 7. LVGI = Leverage_t / Leverage_{t-1}
+    // QMV stores `debt_to_equity` in percentage points (`150.0` = `150%` = `1.50x`);
+    // divide `de_pct / 100.0` before computing `lev = (de / 100) / (1 + de / 100)`.
     let lvgi = match (
         curr.total_debt,
         curr.total_assets,
@@ -338,15 +350,19 @@ pub fn compute_beneish_m_score_pair(
         _ => match (curr.debt_to_equity, prev.debt_to_equity) {
             (Some(de_t), Some(de_p)) if de_t >= 0.0 && de_p > eps => {
                 observed_factors += 1;
-                let lev_t = de_t / (1.0 + de_t);
-                let lev_p = de_p / (1.0 + de_p);
-                Some((lev_t / lev_p.max(0.02)).clamp(0.3, 3.5))
+                let de_r_t = de_t / 100.0;
+                let de_r_p = de_p / 100.0;
+                let lev_t = de_r_t / (1.0 + de_r_t);
+                let lev_p = de_r_p / (1.0 + de_r_p);
+                Some((lev_t / lev_p.max(1.0e-4)).clamp(0.3, 3.5))
             }
             _ => None,
         },
     };
 
-    // 8. TATA = (NetIncome_t - OperatingCashFlow_t) / TotalAssets_t
+    // 8. TATA = (NetIncome_t - OperatingCashFlow_t) / TotalAssets_t,
+    // with Beneish (1999) non-cash working capital accrual fallback `((ΔCA - ΔCash) - ΔCL - Dep_t) / TA_t`
+    // when single-quarter cashflow statements are unavailable (`9/9 == 0.0` in Q2..Q4).
     let tata = match (curr.net_income, curr.operating_cash_flow, curr.total_assets) {
         (Some(ni), Some(ocf), Some(ta)) if ta.abs() > eps => {
             observed_factors += 1;
@@ -358,12 +374,50 @@ pub fn compute_beneish_m_score_pair(
             }
             Some(v)
         }
-        _ => None,
+        _ => match (
+            curr.current_assets,
+            prev.current_assets,
+            curr.current_liabilities,
+            prev.current_liabilities,
+            curr.total_assets,
+        ) {
+            (Some(ca_t), Some(ca_p), Some(cl_t), Some(cl_p), Some(ta)) if ta.abs() > eps => {
+                observed_factors += 1;
+                let d_ca = ca_t - ca_p;
+                let d_cash = curr.cash_and_equivalents.unwrap_or(0.0)
+                    - prev.cash_and_equivalents.unwrap_or(0.0);
+                let d_cl = cl_t - cl_p;
+                let dep = curr.depreciation.unwrap_or(0.0);
+                let v = (((d_ca - d_cash) - d_cl - dep) / ta).clamp(-0.5, 0.5);
+                if v > 0.04 {
+                    red_flags.push(format!(
+                        "TATA(WC)={v:+.3}: Dồn tích vốn lưu động phi tiền mặt tăng đột biến"
+                    ));
+                }
+                Some(v)
+            }
+            _ => None,
+        },
     };
 
-    // Require at least TATA or >= 2 accounting ratios (or explicit line items) before emitting a score
-    if observed_factors == 0 {
-        return BeneishMScoreDto::default();
+    // Strict False-Safe Prevention (`Tier-1 Audit §2.3`):
+    // Require `observed_factors >= 5` AND mandatory `DSRI` + `TATA` before classifying Beneish Zone!
+    // Never emit `BeneishZone::Safe` from `-4.84 + defaults` when 7/8 variables are missing.
+    if observed_factors < 5 || dsri.is_none() || tata.is_none() {
+        return BeneishMScoreDto {
+            m_score: None,
+            zone: BeneishZone::InsufficientData,
+            dsri,
+            gmi,
+            aqi,
+            sgi,
+            depi,
+            sgai,
+            lvgi,
+            tata,
+            is_partial_proxy: true,
+            red_flags,
+        };
     }
 
     let m = -4.84
@@ -755,7 +809,7 @@ fn table_exists_ro(conn: &Connection, name: &str) -> BridgeResult<bool> {
 }
 
 /// Computes the minimum statutory public disclosure date on the Vietnam stock market (`Circular 96/2020/TT-BTC`)
-/// for a given fiscal `period` (`Quarter end + 30 days`, `Annual end + 90 days`), preventing future
+/// for a given fiscal `period` (`Quarter end + 30 days`, `Annual audited YYYY+1-03-31` `+90 days`), preventing future
 /// financial statement lookahead even when `symbol_valuation_snapshots.content_date` is `NULL` (`BUG-V32-007`).
 #[must_use]
 pub fn min_statutory_publication_date_for_period(period: &str) -> Option<NaiveDate> {
@@ -768,9 +822,99 @@ pub fn min_statutory_publication_date_for_period(period: &str) -> Option<NaiveDa
         2 => NaiveDate::from_ymd_opt(fy, 6, 30).map(|d| d + Duration::days(30)),
         3 => NaiveDate::from_ymd_opt(fy, 9, 30).map(|d| d + Duration::days(30)),
         4 => NaiveDate::from_ymd_opt(fy, 12, 31).map(|d| d + Duration::days(30)),
-        0 => NaiveDate::from_ymd_opt(fy, 12, 31).map(|d| d + Duration::days(90)),
+        0 => NaiveDate::from_ymd_opt(fy + 1, 3, 31),
         _ => None,
     }
+}
+
+/// Maps `fiscal_quarter` (`0` = full-year `YYYY-12-31`, `1..=4` = `Q1..Q4`) to its chronological
+/// fiscal-period end slot within `fiscal_year` so `'Q2/2026'` > `'2024'` >= `'Q4/2024'` > `'Q3/2024'`.
+#[inline]
+#[must_use]
+const fn period_end_sort_slot(fq: i32) -> i32 {
+    if fq == 0 { 5 } else { fq }
+}
+
+const QMV_CASHFLOW_RATIO_GROUP_METRICS: [&str; 9] = [
+    "Tỷ số dòng tiền HĐKD trên doanh thu thuần",
+    "Khả năng chi trả nợ ngắn hạn từ dòng tiền HĐKD",
+    "Khả năng chi trả nợ ngắn hạn từ lưu chuyển tiền thuần trong kỳ",
+    "Tỷ lệ dồn tích (Phương pháp Dòng tiền)",
+    "Dòng tiền từ HĐKD trên Tổng tài sản",
+    "Dòng tiền từ HĐKD trên Vốn chủ sở hữu",
+    "Dòng tiền từ HĐKD trên Lợi nhuận thuần từ HĐKD",
+    "Khả năng thanh toán nợ từ dòng tiền HĐKD",
+    "Dòng tiền từ HĐKD trên mỗi cổ phần (CPS)",
+];
+
+fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput) {
+    if dst.eps.is_none() {
+        dst.eps = src.eps;
+    }
+    if dst.bvps.is_none() {
+        dst.bvps = src.bvps;
+    }
+    if (dst.roe.is_none() || dst.roe == Some(0.0)) && src.roe.is_some_and(|v| v != 0.0) {
+        dst.roe = src.roe;
+    }
+    if dst.roa.is_none() {
+        dst.roa = src.roa;
+    }
+    if dst.debt_to_equity.is_none() {
+        dst.debt_to_equity = src.debt_to_equity;
+    }
+    if dst.revenue.is_none() {
+        dst.revenue = src.revenue;
+    }
+    if dst.receivables.is_none() {
+        dst.receivables = src.receivables;
+    }
+    if dst.gross_profit.is_none() {
+        dst.gross_profit = src.gross_profit;
+    }
+    if dst.total_assets.is_none() {
+        dst.total_assets = src.total_assets;
+    }
+    if dst.current_assets.is_none() {
+        dst.current_assets = src.current_assets;
+    }
+    if dst.cash_and_equivalents.is_none() {
+        dst.cash_and_equivalents = src.cash_and_equivalents;
+    }
+    if dst.current_liabilities.is_none() {
+        dst.current_liabilities = src.current_liabilities;
+    }
+    if dst.ppe_and_current_assets.is_none() {
+        dst.ppe_and_current_assets = src.ppe_and_current_assets;
+    }
+    if dst.depreciation.is_none() {
+        dst.depreciation = src.depreciation;
+    }
+    if dst.sga_expense.is_none() {
+        dst.sga_expense = src.sga_expense;
+    }
+    if dst.total_debt.is_none() {
+        dst.total_debt = src.total_debt;
+    }
+    if dst.net_income.is_none() {
+        dst.net_income = src.net_income;
+    }
+    if dst.operating_cash_flow.is_none() {
+        dst.operating_cash_flow = src.operating_cash_flow;
+    }
+    if dst.cfo_to_operating_profit_x.is_none() {
+        dst.cfo_to_operating_profit_x = src.cfo_to_operating_profit_x;
+    }
+    if dst.retained_earnings.is_none() {
+        dst.retained_earnings = src.retained_earnings;
+    }
+    if dst.paid_in_capital.is_none() {
+        dst.paid_in_capital = src.paid_in_capital;
+    }
+    if dst.book_equity.is_none() {
+        dst.book_equity = src.book_equity;
+    }
+    dst.audit_or_restriction_flag |= src.audit_or_restriction_flag;
 }
 
 fn load_symbol_financial_inputs_ro(
@@ -779,7 +923,7 @@ fn load_symbol_financial_inputs_ro(
     symbol: &str,
     as_of: Option<&str>,
 ) -> BridgeResult<Vec<PeriodFinancialInput>> {
-    let sym = strip_exchange_prefix(symbol);
+    let sym = strip_exchange_prefix(symbol).to_ascii_uppercase();
     let as_of_date = as_of
         .map(str::trim)
         .filter(|s| s.len() == 10)
@@ -789,36 +933,40 @@ fn load_symbol_financial_inputs_ro(
     let mut by_period: BTreeMap<(i32, i32, String), PeriodFinancialInput> = BTreeMap::new();
 
     for conn in [shared_conn, primary_conn].into_iter().flatten() {
+        // 1. Load from `symbol_valuation_snapshots` (with `roea` fallback when `roe == 0.0` and `+90d` annual PIT)
         if table_exists_ro(conn, "symbol_valuation_snapshots")? {
-            let has_metrics_col: bool = conn
+            let cols: HashSet<String> = conn
                 .prepare("PRAGMA table_info(symbol_valuation_snapshots)")?
                 .query_map([], |r| r.get::<_, String>(1))?
                 .flatten()
-                .any(|c| c == "metrics_json");
-            let sql = if has_metrics_col {
-                if as_of_clean.is_some() {
-                    "SELECT period, eps, bvps, roe, roa, debt_to_equity, COALESCE(metrics_json, '{}'), content_date
+                .collect();
+            let has_metrics_col = cols.contains("metrics_json");
+            let roe_expr = if cols.contains("roea") {
+                "COALESCE(NULLIF(roe, 0.0), roea)"
+            } else {
+                "roe"
+            };
+            let metrics_expr = if has_metrics_col {
+                "COALESCE(metrics_json, '{}')"
+            } else {
+                "'{}'"
+            };
+            let sql = if as_of_clean.is_some() {
+                format!(
+                    "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
                      FROM symbol_valuation_snapshots
                      WHERE UPPER(symbol) = ?1 AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?2)
                      ORDER BY period DESC LIMIT 120"
-                } else {
-                    "SELECT period, eps, bvps, roe, roa, debt_to_equity, COALESCE(metrics_json, '{}'), content_date
+                )
+            } else {
+                format!(
+                    "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
                      FROM symbol_valuation_snapshots
                      WHERE UPPER(symbol) = ?1
                      ORDER BY period DESC LIMIT 60"
-                }
-            } else if as_of_clean.is_some() {
-                "SELECT period, eps, bvps, roe, roa, debt_to_equity, '{}', content_date
-                 FROM symbol_valuation_snapshots
-                 WHERE UPPER(symbol) = ?1 AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?2)
-                 ORDER BY period DESC LIMIT 120"
-            } else {
-                "SELECT period, eps, bvps, roe, roa, debt_to_equity, '{}', content_date
-                 FROM symbol_valuation_snapshots
-                 WHERE UPPER(symbol) = ?1
-                 ORDER BY period DESC LIMIT 60"
+                )
             };
-            let mut stmt = conn.prepare(sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(PeriodFinancialInput, Option<String>)> {
                 let period: String = r.get(0)?;
                 let (fy, fq) = parse_period_yq(&period);
@@ -836,6 +984,13 @@ fn load_symbol_financial_inputs_ro(
                     ..PeriodFinancialInput::default()
                 };
                 parse_metrics_json_into_input(&mut inp, &mjson);
+                if (inp.roe.is_none() || inp.roe == Some(0.0))
+                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&mjson)
+                    && let Some(roea) = pick_json_num(&obj, &["roea", "ROEA"])
+                    && roea != 0.0
+                {
+                    inp.roe = Some(roea);
+                }
                 Ok((inp, cdate))
             };
             let collected: Vec<(PeriodFinancialInput, Option<String>)> =
@@ -858,17 +1013,238 @@ fn load_symbol_financial_inputs_ro(
                     {
                         continue;
                     }
-                    // Strict Point-in-Time statutory publication lag filter even when `content_date IS NULL`!
                     match min_statutory_publication_date_for_period(&row.period) {
                         Some(min_pub) if min_pub > cut_dt => continue,
                         None if row.fiscal_year > cut_dt.year() || row.fiscal_year == 0 => continue,
                         _ => {}
                     }
                 }
-                by_period.insert(
-                    (row.fiscal_year, row.fiscal_quarter, row.period.clone()),
-                    row,
+                let key = (
+                    row.fiscal_year,
+                    period_end_sort_slot(row.fiscal_quarter),
+                    row.period.clone(),
                 );
+                by_period
+                    .entry(key)
+                    .and_modify(|e| {
+                        let mut newer = row.clone();
+                        merge_period_input(&mut newer, e.clone());
+                        *e = newer;
+                    })
+                    .or_insert(row);
+            }
+        }
+
+        // 2. Load balance-sheet & income-statement line items from `qmv_symbol_financials` (hits `idx_symbol_financials_lookup`)
+        if table_exists_ro(conn, "qmv_symbol_financials")? {
+            let mut stmt = conn.prepare(
+                "SELECT period, metric_name, value FROM qmv_symbol_financials WHERE symbol = ?1",
+            )?;
+            let mut fin_by_p: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
+            let iter = stmt.query_map(params![&sym], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })?;
+            for (p, mname, val_opt) in iter.flatten() {
+                if let Some(v) = val_opt.filter(|x| x.is_finite()) {
+                    fin_by_p.entry(p).or_default().insert(mname, v);
+                }
+            }
+            for (period, m) in fin_by_p {
+                let (fy, fq) = parse_period_yq(&period);
+                if fy == 0 {
+                    continue;
+                }
+                if let Some(cut_dt) = as_of_date {
+                    match min_statutory_publication_date_for_period(&period) {
+                        Some(min_pub) if min_pub > cut_dt => continue,
+                        None => continue,
+                        _ => {}
+                    }
+                }
+                let ca = m.get("Tài sản ngắn hạn").copied();
+                let ppe = m.get("Tài sản cố định").copied();
+                let sga = match (
+                    m.get("Chi phí bán hàng").copied(),
+                    m.get("Chi phí quản lý doanh nghiệp").copied(),
+                ) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => m.get("Chi phí hoạt động").copied(),
+                };
+                let cash = m
+                    .get("Tiền và các khoản tương đương tiền")
+                    .copied()
+                    .or_else(|| m.get("Tiền mặt, vàng bạc, đá quý").copied());
+                let roe_raw = m
+                    .get("Tỷ suất lợi nhuận trên vốn chủ sở hữu bình quân (ROEA)")
+                    .copied()
+                    .filter(|v| *v != 0.0);
+                let src = PeriodFinancialInput {
+                    period: period.clone(),
+                    fiscal_year: fy,
+                    fiscal_quarter: fq,
+                    eps: m
+                        .get("Thu nhập trên mỗi cổ phần của 4 quý gần nhất (EPS)")
+                        .copied(),
+                    bvps: m.get("Giá trị sổ sách của cổ phiếu (BVPS)").copied(),
+                    roe: roe_raw,
+                    roa: m
+                        .get("Tỷ suất sinh lợi trên tổng tài sản bình quân (ROAA)")
+                        .copied(),
+                    debt_to_equity: m.get("Tỷ số Nợ trên Vốn chủ sở hữu").copied(),
+                    revenue: m
+                        .get("Doanh thu thuần về bán hàng và cung cấp dịch vụ")
+                        .copied()
+                        .or_else(|| m.get("Doanh thu thuần về hoạt động kinh doanh").copied())
+                        .or_else(|| m.get("Thu nhập lãi thuần").copied()),
+                    receivables: m.get("Các khoản phải thu ngắn hạn").copied(),
+                    gross_profit: m
+                        .get("Lợi nhuận gộp về bán hàng và cung cấp dịch vụ")
+                        .copied()
+                        .or_else(|| m.get("Lợi nhuận gộp của hoạt động kinh doanh").copied()),
+                    total_assets: m.get("Tổng cộng tài sản").copied(),
+                    current_assets: ca,
+                    cash_and_equivalents: cash,
+                    current_liabilities: m.get("Nợ ngắn hạn").copied(),
+                    ppe_and_current_assets: match (ca, ppe) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        _ => None,
+                    },
+                    depreciation: None,
+                    sga_expense: sga,
+                    total_debt: m.get("Nợ phải trả").copied(),
+                    net_income: m
+                        .get("Lợi nhuận sau thuế của cổ đông Công ty mẹ")
+                        .copied()
+                        .or_else(|| {
+                            m.get("Lợi nhuận sau thuế của cổ đông của Ngân hàng mẹ")
+                                .copied()
+                        })
+                        .or_else(|| m.get("Lợi nhuận sau thuế thu nhập doanh nghiệp").copied())
+                        .or_else(|| m.get("Lợi nhuận sau thuế").copied()),
+                    operating_cash_flow: None,
+                    cfo_to_operating_profit_x: None,
+                    retained_earnings: m.get("Lợi nhuận sau thuế chưa phân phối").copied(),
+                    paid_in_capital: m.get("Vốn đầu tư của chủ sở hữu").copied(),
+                    book_equity: m.get("Vốn chủ sở hữu").copied(),
+                    audit_or_restriction_flag: false,
+                };
+                let key = (fy, period_end_sort_slot(fq), period);
+                by_period
+                    .entry(key)
+                    .and_modify(|e| merge_period_input(e, src.clone()))
+                    .or_insert(src);
+            }
+        }
+
+        // 3. Load ratios from `qmv_symbol_ratios` (rejecting fake `9/9 cashflow == 0.0` in Q2..Q4 & dividing `% CFO/OP / 100.0`)
+        if table_exists_ro(conn, "qmv_symbol_ratios")? {
+            let mut stmt = conn.prepare(
+                "SELECT period, metric_name, value FROM qmv_symbol_ratios WHERE symbol = ?1",
+            )?;
+            let mut rat_by_p: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
+            let iter = stmt.query_map(params![&sym], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })?;
+            for (p, mname, val_opt) in iter.flatten() {
+                if let Some(v) = val_opt.filter(|x| x.is_finite()) {
+                    rat_by_p.entry(p).or_default().insert(mname, v);
+                }
+            }
+            for (period, m) in rat_by_p {
+                let (fy, fq) = parse_period_yq(&period);
+                if fy == 0 {
+                    continue;
+                }
+                if let Some(cut_dt) = as_of_date {
+                    match min_statutory_publication_date_for_period(&period) {
+                        Some(min_pub) if min_pub > cut_dt => continue,
+                        None => continue,
+                        _ => {}
+                    }
+                }
+                let observed_cf_vals: Vec<f64> = QMV_CASHFLOW_RATIO_GROUP_METRICS
+                    .iter()
+                    .filter_map(|k| m.get(*k).copied())
+                    .collect();
+                let cf_all_fake_zero = (2..=4).contains(&fq)
+                    && !observed_cf_vals.is_empty()
+                    && observed_cf_vals.iter().all(|v| v.abs() <= 1.0e-9);
+
+                let roe_val = m
+                    .get("ROE bình quân 4 quý gần nhất")
+                    .copied()
+                    .filter(|v| *v != 0.0)
+                    .or_else(|| {
+                        m.get("Tỷ suất lợi nhuận trên vốn chủ sở hữu bình quân (ROEA)")
+                            .copied()
+                            .filter(|v| *v != 0.0)
+                    });
+                let roa_val = m
+                    .get("ROA bình quân 4 quý gần nhất")
+                    .copied()
+                    .filter(|v| *v != 0.0)
+                    .or_else(|| {
+                        m.get("Tỷ suất sinh lợi trên tổng tài sản bình quân (ROAA)")
+                            .copied()
+                            .filter(|v| *v != 0.0)
+                    });
+                let cfo_to_op_x = if cf_all_fake_zero {
+                    None
+                } else {
+                    m.get("Dòng tiền từ HĐKD trên Lợi nhuận thuần từ HĐKD")
+                        .copied()
+                        .map(|pct| pct / 100.0)
+                };
+                let ocf_over_ta_pct = if cf_all_fake_zero {
+                    None
+                } else {
+                    m.get("Dòng tiền từ HĐKD trên Tổng tài sản").copied()
+                };
+
+                let key = (fy, period_end_sort_slot(fq), period.clone());
+                let entry = by_period
+                    .entry(key)
+                    .or_insert_with(|| PeriodFinancialInput {
+                        period,
+                        fiscal_year: fy,
+                        fiscal_quarter: fq,
+                        ..PeriodFinancialInput::default()
+                    });
+                if entry.eps.is_none() {
+                    entry.eps = m
+                        .get("Thu nhập trên mỗi cổ phần của 4 quý gần nhất (EPS)")
+                        .copied();
+                }
+                if entry.bvps.is_none() {
+                    entry.bvps = m.get("Giá trị sổ sách của cổ phiếu (BVPS)").copied();
+                }
+                if (entry.roe.is_none() || entry.roe == Some(0.0)) && roe_val.is_some() {
+                    entry.roe = roe_val;
+                }
+                if entry.roa.is_none() && roa_val.is_some() {
+                    entry.roa = roa_val;
+                }
+                if entry.debt_to_equity.is_none() {
+                    entry.debt_to_equity = m.get("Tỷ số Nợ trên Vốn chủ sở hữu").copied();
+                }
+                if entry.cfo_to_operating_profit_x.is_none() {
+                    entry.cfo_to_operating_profit_x = cfo_to_op_x;
+                }
+                if entry.operating_cash_flow.is_none()
+                    && let (Some(pct), Some(ta)) = (ocf_over_ta_pct, entry.total_assets)
+                {
+                    entry.operating_cash_flow = Some((pct / 100.0) * ta);
+                }
             }
         }
     }
@@ -877,7 +1253,9 @@ fn load_symbol_financial_inputs_ro(
     out.sort_by(|a, b| {
         b.fiscal_year
             .cmp(&a.fiscal_year)
-            .then_with(|| b.fiscal_quarter.cmp(&a.fiscal_quarter))
+            .then_with(|| {
+                period_end_sort_slot(b.fiscal_quarter).cmp(&period_end_sort_slot(a.fiscal_quarter))
+            })
             .then_with(|| b.period.cmp(&a.period))
     });
     out.truncate(28);
@@ -896,7 +1274,8 @@ pub fn evaluate_corporate_safety_ro(
     Ok(evaluate_inputs_to_audit(&sym, as_of, &inputs))
 }
 
-/// Bulk-evaluates Corporate Safety Gates across all symbols present in `symbol_valuation_snapshots`.
+/// Bulk-evaluates Corporate Safety Gates across all symbols present in `symbol_valuation_snapshots`,
+/// `qmv_symbol_ratios`, and `qmv_symbol_financials` (recovering the 25 historical BCTC symbols in `qmv-shared.sqlite`).
 pub fn read_corporate_safety_map_ro(
     primary_conn: Option<&Connection>,
     shared_conn: Option<&Connection>,
@@ -904,12 +1283,18 @@ pub fn read_corporate_safety_map_ro(
 ) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
     let mut symbols = BTreeSet::new();
     for conn in [primary_conn, shared_conn].into_iter().flatten() {
-        if table_exists_ro(conn, "symbol_valuation_snapshots")? {
-            let mut stmt =
-                conn.prepare("SELECT DISTINCT UPPER(symbol) FROM symbol_valuation_snapshots")?;
-            for sym in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-                if !sym.trim().is_empty() {
-                    symbols.insert(sym);
+        for tbl in [
+            "symbol_valuation_snapshots",
+            "qmv_symbol_ratios",
+            "qmv_symbol_financials",
+        ] {
+            if table_exists_ro(conn, tbl)? {
+                let mut stmt =
+                    conn.prepare(&format!("SELECT DISTINCT UPPER(symbol) FROM {tbl}"))?;
+                for sym in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+                    if !sym.trim().is_empty() {
+                        symbols.insert(sym);
+                    }
                 }
             }
         }
@@ -1860,6 +2245,79 @@ mod tests {
         assert_eq!(
             pit_div["HPG"].close_vnd, None,
             "Undated base row must strip EOD close_vnd under historical PIT"
+        );
+    }
+
+    #[test]
+    fn beneish_blocks_false_safe_on_single_de_factor_and_normalizes_de_pct_and_wc_tata() {
+        // 1. Single-factor `debt_to_equity` only (`observed_factors == 1`) MUST return `InsufficientData` (never false `Safe`!)
+        let curr_sparse = PeriodFinancialInput {
+            period: "Q3/2026".to_owned(),
+            fiscal_year: 2026,
+            fiscal_quarter: 3,
+            debt_to_equity: Some(150.0),
+            ..PeriodFinancialInput::default()
+        };
+        let prev_sparse = PeriodFinancialInput {
+            period: "Q3/2025".to_owned(),
+            fiscal_year: 2025,
+            fiscal_quarter: 3,
+            debt_to_equity: Some(50.0),
+            ..PeriodFinancialInput::default()
+        };
+        let sparse_res = compute_beneish_m_score_pair(&curr_sparse, &prev_sparse);
+        assert_eq!(
+            sparse_res.zone,
+            BeneishZone::UNAVAILABLE,
+            "1-factor D/E must return InsufficientData/UNAVAILABLE, never false Safe!"
+        );
+        assert!(sparse_res.m_score.is_none());
+        // Verify `% D/E / 100.0` LVGI sensitivity: (1.5 / 2.5) / (0.5 / 1.5) = 0.60 / 0.3333 = 1.80!
+        let lvgi = sparse_res.lvgi.expect("lvgi computed");
+        assert!(
+            (lvgi - 1.80).abs() < 1.0e-3,
+            "LVGI from D/E 150% vs 50% must be ~1.80 after /100.0 fix, got {lvgi}"
+        );
+
+        // 2. Balance-sheet working-capital TATA fallback (`((ΔCA - ΔCash) - ΔCL) / TA`) when Q2..Q4 OCF is unavailable
+        let curr_wc = PeriodFinancialInput {
+            period: "Q2/2026".to_owned(),
+            fiscal_year: 2026,
+            fiscal_quarter: 2,
+            revenue: Some(2_000.0),
+            receivables: Some(1_600.0),
+            gross_profit: Some(360.0),
+            total_assets: Some(4_000.0),
+            current_assets: Some(2_600.0),
+            cash_and_equivalents: Some(100.0),
+            current_liabilities: Some(600.0),
+            ppe_and_current_assets: Some(3_000.0),
+            debt_to_equity: Some(180.0),
+            ..PeriodFinancialInput::default()
+        };
+        let prev_wc = PeriodFinancialInput {
+            period: "Q2/2025".to_owned(),
+            fiscal_year: 2025,
+            fiscal_quarter: 2,
+            revenue: Some(1_500.0),
+            receivables: Some(600.0),
+            gross_profit: Some(390.0),
+            total_assets: Some(3_200.0),
+            current_assets: Some(1_500.0),
+            cash_and_equivalents: Some(300.0),
+            current_liabilities: Some(800.0),
+            ppe_and_current_assets: Some(2_200.0),
+            debt_to_equity: Some(120.0),
+            ..PeriodFinancialInput::default()
+        };
+        let wc_res = compute_beneish_m_score_pair(&curr_wc, &prev_wc);
+        assert!(wc_res.tata.is_some_and(|t| t > 0.20));
+        assert_eq!(wc_res.zone, BeneishZone::ManipulationRisk);
+
+        // 3. Statutory annual publication date in leap year (`2023` -> `2024-03-31`, exact `+90d` deadline)
+        assert_eq!(
+            min_statutory_publication_date_for_period("2023"),
+            NaiveDate::from_ymd_opt(2024, 3, 31)
         );
     }
 }

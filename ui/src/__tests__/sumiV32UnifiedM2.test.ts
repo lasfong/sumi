@@ -5,6 +5,7 @@ import {
   computePaNukida123BoTs,
   computeQmvBlackboxProxyV2,
   computeQmvMergedVpaTs,
+  qmvSmartMoneyCycleIndicator,
 } from '../chart/indicators/qmvPaUnifiedIndicators'
 import { webFallbackApi } from '../api/webFallback'
 import parityFixture from './fixtures/realOhlcvParityFixture.json'
@@ -193,5 +194,56 @@ describe('Sumi v3.2 Milestone M2 — Unified QMV × Medio × Nukida Indicators &
     expect(themes.length).toBeGreaterThanOrEqual(5)
     const card = webFallbackApi.evaluateDojoScorecard()
     expect(card.totalScore100).toBeGreaterThanOrEqual(80)
+  })
+
+  it('maintains TS == Rust parity on Vietnam white-bid floor-lock VPA (incl. pre-2013 ±5% HOSE limit) and Stage-B flat base cycle', () => {
+    // 1. Pre-2013 HOSE ±5% regime (`2012-08-22`): -4.8% pinned bar with dried matched volume
+    //    MUST classify as DistOnWayDown (-2), NEVER TietCung2A2 (+2) or CanCungExhaust (+1)!
+    const ts2012Base = Date.UTC(2012, 6, 2)
+    const bars2012 = Array.from({ length: 35 }, (_, i) => {
+      const p = 20_000 + i * 150
+      return {
+        timestamp: ts2012Base + i * 86_400_000,
+        open: p - 80,
+        high: p + 140,
+        low: p - 120,
+        close: p,
+        volume: 1_200_000,
+      }
+    })
+    const prevClose = bars2012[bars2012.length - 1].close
+    const floor2012 = Math.round(prevClose * 0.952) // -4.8% under pre-2013 ±5% HOSE band
+    bars2012.push({
+      timestamp: Date.UTC(2012, 7, 22),
+      open: floor2012,
+      high: floor2012,
+      low: floor2012,
+      close: floor2012,
+      volume: 60_000,
+    })
+    const vpa2012 = computeQmvMergedVpaTs(bars2012, 0.07)
+    const lastVpa = vpa2012[vpa2012.length - 1]
+    expect(lastVpa.vpaState).toBe('dist_on_way_down')
+    expect(lastVpa.vpaState).not.toBe('tiet_cung_2a2')
+    expect(lastVpa.vpaState).not.toBe('can_cung_exhaust')
+
+    // 2. Tight 80-bar flat Stage-B base without prior >= +38% runup must NOT be misclassified as Node 5 Distribution
+    const ts2024Base = Date.UTC(2024, 0, 2)
+    const flatBars = Array.from({ length: 80 }, (_, i) => {
+      const c = 30_000 + ((i % 5) - 2) * 80
+      return {
+        timestamp: ts2024Base + i * 86_400_000,
+        open: c - 60,
+        high: c + 120,
+        low: c - 120,
+        close: c,
+        volume: 1_500_000 + (i % 7) * 250_000,
+      }
+    })
+    const cycOut = qmvSmartMoneyCycleIndicator.calc(flatBars as never, {} as never) as Array<{
+      node?: number
+    }>
+    expect(cycOut).toHaveLength(80)
+    expect(cycOut[79].node).not.toBe(5)
   })
 })

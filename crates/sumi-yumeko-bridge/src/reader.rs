@@ -358,6 +358,7 @@ impl YumekoReadOnlyBridge {
             .unwrap_or_else(|| yumeko_data_dir().join("yumeko-app.sqlite"));
         let qmv_shared_path = std::env::var("YUMEKO_QMV_SHARED_SQLITE")
             .ok()
+            .or_else(|| std::env::var("YUMEKO_LEGACY_SQLITE").ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -367,14 +368,34 @@ impl YumekoReadOnlyBridge {
                 cand.is_file().then_some(cand)
             })
             .or_else(|| {
-                let cwd = std::env::current_dir().ok()?;
-                for anc in cwd.ancestors().take(4) {
-                    let cand = anc.join("yumeko").join("data").join("qmv-shared.sqlite");
-                    if cand.is_file() {
-                        return Some(cand);
+                // Avoid leaking host workspace DB into isolated temp-dir unit tests (`YUMEKO_CONFIG_DIR` / `YUMEKO_SQLITE_PATH` in `/tmp`)
+                let isolated_test = std::env::var("YUMEKO_SQLITE_PATH")
+                    .ok()
+                    .is_some_and(|p| p.contains("/tmp/") || p.contains("/var/folders/"))
+                    || std::env::var("YUMEKO_CONFIG_DIR")
+                        .ok()
+                        .is_some_and(|p| p.contains("/tmp/") || p.contains("/var/folders/"));
+                if isolated_test {
+                    return None;
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    for anc in cwd.ancestors().take(5) {
+                        let cand = anc.join("yumeko").join("data").join("qmv-shared.sqlite");
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                        let cand2 = anc.join("data").join("qmv-shared.sqlite");
+                        if cand2.is_file() {
+                            return Some(cand2);
+                        }
                     }
                 }
-                None
+                let home_cand = sumi_data::user_home_dir()
+                    .join("workspace")
+                    .join("yumeko")
+                    .join("data")
+                    .join("qmv-shared.sqlite");
+                home_cand.is_file().then_some(home_cand)
             });
         Self {
             sqlite_path,
@@ -531,7 +552,9 @@ impl YumekoReadOnlyBridge {
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
             .map(ToOwned::to_owned);
 
-        let Some(conn) = self.open_readonly_conn()? else {
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(TopDownSymbolContextDto {
                 symbol: sym,
                 requested_as_of: as_of_clean,
@@ -561,17 +584,75 @@ impl YumekoReadOnlyBridge {
                         .to_owned(),
                 ],
             });
-        };
+        }
 
-        let schemas = load_all_compact_schemas(&conn)?;
+        let primary_schemas = match primary_conn.as_ref() {
+            Some(c) => load_all_compact_schemas(c)?,
+            None => HashMap::new(),
+        };
+        let shared_schemas = match shared_conn.as_ref() {
+            Some(c) => load_all_compact_schemas(c)?,
+            None => HashMap::new(),
+        };
         let as_of_ref = as_of_clean.as_deref();
         let mut gaps = Vec::new();
 
-        // 1. VM01 Macro & Market Context
-        let vm01_market = load_vm01_market_context(&conn, &schemas, as_of_ref)?;
+        // 1. VM01 Macro & Market Context (with Read-Only fallback to `qmv-shared.sqlite` for pre-2026-09-20 dates!)
+        let mut vm01_market = match primary_conn.as_ref() {
+            Some(c) => load_vm01_market_context(c, &primary_schemas, as_of_ref)?,
+            None => Vm01MarketContextDto {
+                effective_as_of: None,
+                market_sentiment: None,
+                market_bbm_05: None,
+                market_bbm_20: None,
+                market_bbmz_05: None,
+                market_bbmz_20: None,
+                market_foreign_net_value: None,
+                top_sectors: Vec::new(),
+                macro_highlights: Vec::new(),
+            },
+        };
+        if (vm01_market.market_bbm_20.is_none() || vm01_market.effective_as_of.is_none())
+            && let Some(sc) = shared_conn.as_ref()
+        {
+            let shared_vm = load_vm01_market_context(sc, &shared_schemas, as_of_ref)?;
+            if vm01_market.effective_as_of.is_none() {
+                vm01_market.effective_as_of = shared_vm.effective_as_of;
+            }
+            if vm01_market.market_sentiment.is_none() {
+                vm01_market.market_sentiment = shared_vm.market_sentiment;
+            }
+            if vm01_market.market_bbm_05.is_none() {
+                vm01_market.market_bbm_05 = shared_vm.market_bbm_05;
+            }
+            if vm01_market.market_bbm_20.is_none() {
+                vm01_market.market_bbm_20 = shared_vm.market_bbm_20;
+            }
+            if vm01_market.market_bbmz_05.is_none() {
+                vm01_market.market_bbmz_05 = shared_vm.market_bbmz_05;
+            }
+            if vm01_market.market_bbmz_20.is_none() {
+                vm01_market.market_bbmz_20 = shared_vm.market_bbmz_20;
+            }
+            if vm01_market.market_foreign_net_value.is_none() {
+                vm01_market.market_foreign_net_value = shared_vm.market_foreign_net_value;
+            }
+            if vm01_market.top_sectors.is_empty() {
+                vm01_market.top_sectors = shared_vm.top_sectors;
+            }
+        }
 
-        // 2. HP01 QMV Stock Blackbox (`qmv_real`)
-        let hp01_blackbox = load_hp01_stock_blackbox(&conn, &schemas, &sym, as_of_ref)?;
+        // 2. HP01 QMV Stock Blackbox (`qmv_real` across `yumeko-app.sqlite` with `qmv-shared.sqlite` historical fallback)
+        let hp01_blackbox = match primary_conn.as_ref() {
+            Some(c) => load_hp01_stock_blackbox(c, &primary_schemas, &sym, as_of_ref)?,
+            None => None,
+        }
+        .or_else(|| {
+            shared_conn
+                .as_ref()
+                .and_then(|sc| load_hp01_stock_blackbox(sc, &shared_schemas, &sym, as_of_ref).ok())
+                .flatten()
+        });
         let flow_provenance = if hp01_blackbox.is_some() {
             "qmv_real".to_owned()
         } else {
@@ -581,8 +662,16 @@ impl YumekoReadOnlyBridge {
             "local_proxy".to_owned()
         };
 
-        // 3. DN01 8-Quarter Valuation (`symbol_valuation_snapshots`)
-        let dn01_valuations = load_dn01_valuations(&conn, &sym, as_of_ref)?;
+        // 3. DN01 8-Quarter Valuation (`symbol_valuation_snapshots` + `qmv_symbol_ratios` fallback in `qmv-shared.sqlite`)
+        let mut dn01_valuations = match primary_conn.as_ref() {
+            Some(c) => load_dn01_valuations(c, &sym, as_of_ref)?,
+            None => Vec::new(),
+        };
+        if dn01_valuations.is_empty()
+            && let Some(sc) = shared_conn.as_ref()
+        {
+            dn01_valuations = load_dn01_valuations_from_shared(sc, &sym, as_of_ref)?;
+        }
         if dn01_valuations.is_empty() {
             gaps.push(format!(
                 "dn01_valuation_missing_for_{sym}: Chưa có ảnh chụp định giá CSTC 8 quý trong Yumeko."
@@ -590,21 +679,36 @@ impl YumekoReadOnlyBridge {
         }
 
         // 4. DM01 Personal Portfolio Holding vs Watchlist (Strictly separated F01!)
-        let dm01_real_holding = load_dm01_real_holding(&conn, &sym, as_of_ref)?;
-        let dm01_yumeko_watchlist = load_dm01_watchlist_entry(&conn, &sym)?;
+        let dm01_real_holding = match primary_conn.as_ref() {
+            Some(c) => load_dm01_real_holding(c, &sym, as_of_ref)?,
+            None => None,
+        };
+        let dm01_yumeko_watchlist = match primary_conn.as_ref() {
+            Some(c) => load_dm01_watchlist_entry(c, &sym)?,
+            None => None,
+        };
 
-        // 5. Episodic Theses (`yr_episodic_decisions`)
-        let episodic_theses = load_episodic_theses(&conn, &sym, as_of_ref)?;
+        // 5. Episodic Theses (`yr_symbol_theses` / `yr_episodic_decisions`)
+        let episodic_theses = match primary_conn.as_ref() {
+            Some(c) => load_episodic_theses(c, &sym, as_of_ref)?,
+            None => Vec::new(),
+        };
 
         // 6. Check if DNSE OHLCV PIT series is present
-        let dnse_pit_available = has_dnse_price_history(&conn, &sym)?;
+        let dnse_pit_available = match primary_conn.as_ref().or(shared_conn.as_ref()) {
+            Some(c) => has_dnse_price_history(c, &sym)?,
+            None => false,
+        };
 
         // 7. DN01 Corporate Safety Gate ("Không được chết" + Beneish M-Score)
-        let shared_conn = self.open_readonly_qmv_shared_conn()?;
-        let dn01_safety_audit =
-            evaluate_corporate_safety_ro(Some(&conn), shared_conn.as_ref(), &sym, as_of_ref)
-                .ok()
-                .filter(|a| a.data_available);
+        let dn01_safety_audit = evaluate_corporate_safety_ro(
+            primary_conn.as_ref(),
+            shared_conn.as_ref(),
+            &sym,
+            as_of_ref,
+        )
+        .ok()
+        .filter(|a| a.data_available);
 
         let effective_as_of = hp01_blackbox
             .as_ref()
@@ -693,7 +797,9 @@ impl YumekoReadOnlyBridge {
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
             .map(ToOwned::to_owned);
 
-        let Some(conn) = self.open_readonly_conn()? else {
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(QmvRealChartSeriesDto {
                 symbol: sym,
                 as_of: as_of_clean,
@@ -703,156 +809,227 @@ impl YumekoReadOnlyBridge {
                 active_money: Vec::new(),
                 foreign_flow: Vec::new(),
             });
-        };
+        }
 
-        let schemas = load_all_compact_schemas(&conn)?;
         let as_of_ref = as_of_clean.as_deref();
+        let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
+            QuantityUnit::Points
+        } else {
+            QuantityUnit::ThousandVnd
+        };
 
-        // 1. QMV_STOCK_BB (`technical_metrics`)
-        let tech_rows = query_decoded_qmv_rows(
-            &conn,
-            &schemas,
-            "technical_metrics",
-            Some(&sym),
-            as_of_ref,
-            400,
-        )?;
         let mut stock_bb_by_date: BTreeMap<String, QmvStockBbPointDto> = BTreeMap::new();
-        for row in tech_rows {
-            let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
-                continue;
-            };
-            let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
-                continue;
-            };
-            let close_kvnd = val_f64(&row.values, "Close");
-            let sl_kvnd = val_f64(&row.values, "StopLoss");
-            let tp1_kvnd = val_f64(&row.values, "TargetPrice1");
-            let tp2_kvnd = val_f64(&row.values, "TargetPrice2");
-            let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
-                QuantityUnit::Points
-            } else {
-                QuantityUnit::ThousandVnd
-            };
-            stock_bb_by_date.insert(
-                date_str.clone(),
-                QmvStockBbPointDto {
-                    date: date_str,
-                    timestamp_ms: ts_ms,
-                    close_vnd: close_kvnd.map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                    tmc: val_f64(&row.values, "TMC"),
-                    tma20: val_f64(&row.values, "TMA20"),
-                    tma50: val_f64(&row.values, "TMA50"),
-                    dspi: val_f64(&row.values, "DSPI"),
-                    dspi_ma5: val_f64(&row.values, "DSPIMA5"),
-                    dspi_ma20: val_f64(&row.values, "DSPIMA20"),
-                    mpicp_all: val_f64(&row.values, "MPICPALL"),
-                    mpicp_z: val_f64(&row.values, "MPICPZ"),
-                    dm: val_f64(&row.values, "DM"),
-                    ds: val_f64(&row.values, "DS"),
-                    stop_loss_vnd: sl_kvnd
-                        .filter(|v| *v > 0.0)
-                        .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                    tp1_vnd: tp1_kvnd
-                        .filter(|v| *v > 0.0)
-                        .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                    tp2_vnd: tp2_kvnd
-                        .filter(|v| *v > 0.0)
-                        .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                },
-            );
-        }
-
-        // 2. QMV_ACTIVE_MONEY (`active_money` — Shark/Cáo, Wolf/Sói, Sheep/Thỏ)
-        let am_rows =
-            query_decoded_qmv_rows(&conn, &schemas, "active_money", Some(&sym), as_of_ref, 400)?;
         let mut active_by_date: BTreeMap<String, QmvActiveMoneyPointDto> = BTreeMap::new();
-        for row in am_rows {
-            let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
-                continue;
-            };
-            let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
-                continue;
-            };
-            let price_kvnd = val_f64(&row.values, "Price");
-            let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
-                QuantityUnit::Points
-            } else {
-                QuantityUnit::ThousandVnd
-            };
-            active_by_date.insert(
-                date_str.clone(),
-                QmvActiveMoneyPointDto {
-                    date: date_str,
-                    timestamp_ms: ts_ms,
-                    price_vnd: price_kvnd.map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                    shark: val_f64(&row.values, "Shark"),
-                    wolf: val_f64(&row.values, "Wolf"),
-                    sheep: val_f64(&row.values, "Sheep"),
-                    trend_shark: val_f64(&row.values, "TrendShark"),
-                    trend_wolf: val_f64(&row.values, "TrendWolf"),
-                    trend_sheep: val_f64(&row.values, "TrendSheep"),
-                    volume: val_f64(&row.values, "Volumn")
-                        .or_else(|| val_f64(&row.values, "Volume")),
-                },
-            );
-        }
-
-        // 3. QMV_FOREIGN_FLOW (`symbol_foreign_flow_current` or `market_foreign_flow_current` for VNINDEX)
-        let ff_family = if sym == "VNINDEX" {
-            "market_foreign_flow_current"
-        } else {
-            "symbol_foreign_flow_current"
-        };
-        let ff_entity = if sym == "VNINDEX" {
-            None
-        } else {
-            Some(sym.as_str())
-        };
-        let ff_rows =
-            query_decoded_qmv_rows(&conn, &schemas, ff_family, ff_entity, as_of_ref, 400)?;
         let mut ff_by_date: BTreeMap<String, QmvForeignFlowPointDto> = BTreeMap::new();
-        for row in ff_rows {
-            let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date) else {
-                continue;
-            };
-            let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
-                continue;
-            };
-            let buy_val = val_f64(&row.values, "BuyValue");
-            let sell_val = val_f64(&row.values, "SellValue");
-            let net_val = match (buy_val, sell_val) {
-                (Some(b), Some(s)) => Some(b - s),
-                _ => val_f64(&row.values, "TotalValue"),
-            };
-            let buy_vol =
-                val_f64(&row.values, "BuyVolumn").or_else(|| val_f64(&row.values, "BuyVolume"));
-            let sell_vol =
-                val_f64(&row.values, "SellVolumn").or_else(|| val_f64(&row.values, "SellVolume"));
-            let net_vol = match (buy_vol, sell_vol) {
-                (Some(b), Some(s)) => Some(b - s),
-                _ => val_f64(&row.values, "TotalVolumn"),
-            };
-            let price_kvnd = val_f64(&row.values, "Price");
-            let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
-                QuantityUnit::Points
+
+        // Read `qmv-shared.sqlite` FIRST (`2025-12-10 .. 2026-10-09` historical series, including `market_index`
+        // `entity IS NULL, ICB_2 = 'VNINDEX'` for VNINDEX and `foreign_flow` family), then overlay `yumeko-app.sqlite`!
+        for conn in [shared_conn.as_ref(), primary_conn.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let schemas = load_all_compact_schemas(conn)?;
+
+            // 1A. For VNINDEX, recover the 205 historical sessions stored under `family = 'market_index'` with `entity IS NULL, ICB_2 = 'VNINDEX'`
+            if sym == "VNINDEX" {
+                let mkt_idx_rows =
+                    query_decoded_qmv_rows(conn, &schemas, "market_index", None, as_of_ref, 1_600)?;
+                for row in mkt_idx_rows {
+                    if row.entity.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+                        continue;
+                    }
+                    let is_vni = val_str(&row.values, "ICB_2")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("VNINDEX"));
+                    if !is_vni {
+                        continue;
+                    }
+                    let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date)
+                    else {
+                        continue;
+                    };
+                    let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                        continue;
+                    };
+                    let entry = stock_bb_by_date.entry(date_str.clone()).or_insert_with(|| {
+                        QmvStockBbPointDto {
+                            date: date_str,
+                            timestamp_ms: ts_ms,
+                            close_vnd: None,
+                            tmc: None,
+                            tma20: None,
+                            tma50: None,
+                            dspi: None,
+                            dspi_ma5: None,
+                            dspi_ma20: None,
+                            mpicp_all: None,
+                            mpicp_z: None,
+                            dm: None,
+                            ds: None,
+                            stop_loss_vnd: None,
+                            tp1_vnd: None,
+                            tp2_vnd: None,
+                        }
+                    });
+                    if let Some(v) = val_f64(&row.values, "TM_CHUAN") {
+                        entry.tmc = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "CHDM20") {
+                        entry.dspi = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "CHDM05") {
+                        entry.dspi_ma5 = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "BBM20") {
+                        entry.mpicp_all = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "BBMZ20") {
+                        entry.mpicp_z = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "DM") {
+                        entry.dm = Some(v);
+                    }
+                    if let Some(v) = val_f64(&row.values, "DS") {
+                        entry.ds = Some(v);
+                    }
+                }
+            }
+
+            // 1B. QMV_STOCK_BB (`technical_metrics`)
+            let tech_rows = query_decoded_qmv_rows(
+                conn,
+                &schemas,
+                "technical_metrics",
+                Some(&sym),
+                as_of_ref,
+                600,
+            )?;
+            // `query_decoded_qmv_rows` returns newest revision first per `content_date`; iterate in reverse so newest wins on `.insert`
+            for row in tech_rows.into_iter().rev() {
+                let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date)
+                else {
+                    continue;
+                };
+                let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                    continue;
+                };
+                let close_kvnd = val_f64(&row.values, "Close");
+                let sl_kvnd = val_f64(&row.values, "StopLoss");
+                let tp1_kvnd = val_f64(&row.values, "TargetPrice1");
+                let tp2_kvnd = val_f64(&row.values, "TargetPrice2");
+                stock_bb_by_date.insert(
+                    date_str.clone(),
+                    QmvStockBbPointDto {
+                        date: date_str,
+                        timestamp_ms: ts_ms,
+                        close_vnd: close_kvnd.map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                        tmc: val_f64(&row.values, "TMC"),
+                        tma20: val_f64(&row.values, "TMA20"),
+                        tma50: val_f64(&row.values, "TMA50"),
+                        dspi: val_f64(&row.values, "DSPI"),
+                        dspi_ma5: val_f64(&row.values, "DSPIMA5"),
+                        dspi_ma20: val_f64(&row.values, "DSPIMA20"),
+                        mpicp_all: val_f64(&row.values, "MPICPALL"),
+                        mpicp_z: val_f64(&row.values, "MPICPZ"),
+                        dm: val_f64(&row.values, "DM"),
+                        ds: val_f64(&row.values, "DS"),
+                        stop_loss_vnd: sl_kvnd
+                            .filter(|v| *v > 0.0)
+                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                        tp1_vnd: tp1_kvnd
+                            .filter(|v| *v > 0.0)
+                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                        tp2_vnd: tp2_kvnd
+                            .filter(|v| *v > 0.0)
+                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                    },
+                );
+            }
+
+            // 2. QMV_ACTIVE_MONEY (`active_money` — Shark/Cáo, Wolf/Sói, Sheep/Thỏ)
+            let am_rows =
+                query_decoded_qmv_rows(conn, &schemas, "active_money", Some(&sym), as_of_ref, 600)?;
+            for row in am_rows.into_iter().rev() {
+                let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date)
+                else {
+                    continue;
+                };
+                let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                    continue;
+                };
+                let price_kvnd = val_f64(&row.values, "Price");
+                active_by_date.insert(
+                    date_str.clone(),
+                    QmvActiveMoneyPointDto {
+                        date: date_str,
+                        timestamp_ms: ts_ms,
+                        price_vnd: price_kvnd.map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                        shark: val_f64(&row.values, "Shark"),
+                        wolf: val_f64(&row.values, "Wolf"),
+                        sheep: val_f64(&row.values, "Sheep"),
+                        trend_shark: val_f64(&row.values, "TrendShark"),
+                        trend_wolf: val_f64(&row.values, "TrendWolf"),
+                        trend_sheep: val_f64(&row.values, "TrendSheep"),
+                        volume: val_f64(&row.values, "Volumn")
+                            .or_else(|| val_f64(&row.values, "Volume")),
+                    },
+                );
+            }
+
+            // 3. QMV_FOREIGN_FLOW (`foreign_flow` in `qmv-shared.sqlite` + `symbol_foreign_flow_current` / `market_foreign_flow_current`)
+            let ff_families: &[(&str, Option<&str>)] = if sym == "VNINDEX" {
+                &[
+                    ("foreign_flow", Some("VNINDEX")),
+                    ("market_foreign_flow_current", None),
+                ]
             } else {
-                QuantityUnit::ThousandVnd
+                &[
+                    ("foreign_flow", Some(sym.as_str())),
+                    ("symbol_foreign_flow_current", Some(sym.as_str())),
+                ]
             };
-            ff_by_date.insert(
-                date_str.clone(),
-                QmvForeignFlowPointDto {
-                    date: date_str,
-                    timestamp_ms: ts_ms,
-                    price_vnd: price_kvnd.map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                    buy_value: buy_val,
-                    sell_value: sell_val,
-                    net_value: net_val,
-                    buy_volume: buy_vol,
-                    sell_volume: sell_vol,
-                    net_volume: net_vol,
-                },
-            );
+            for &(ff_family, ff_entity) in ff_families {
+                let ff_rows =
+                    query_decoded_qmv_rows(conn, &schemas, ff_family, ff_entity, as_of_ref, 600)?;
+                for row in ff_rows.into_iter().rev() {
+                    let Some(date_str) = row.content_date.as_deref().and_then(normalize_iso_date)
+                    else {
+                        continue;
+                    };
+                    let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                        continue;
+                    };
+                    let buy_val = val_f64(&row.values, "BuyValue");
+                    let sell_val = val_f64(&row.values, "SellValue");
+                    let net_val = match (buy_val, sell_val) {
+                        (Some(b), Some(s)) => Some(b - s),
+                        _ => val_f64(&row.values, "TotalValue"),
+                    };
+                    let buy_vol = val_f64(&row.values, "BuyVolumn")
+                        .or_else(|| val_f64(&row.values, "BuyVolume"));
+                    let sell_vol = val_f64(&row.values, "SellVolumn")
+                        .or_else(|| val_f64(&row.values, "SellVolume"));
+                    let net_vol = match (buy_vol, sell_vol) {
+                        (Some(b), Some(s)) => Some(b - s),
+                        _ => val_f64(&row.values, "TotalVolumn"),
+                    };
+                    let price_kvnd = val_f64(&row.values, "Price");
+                    ff_by_date.insert(
+                        date_str.clone(),
+                        QmvForeignFlowPointDto {
+                            date: date_str,
+                            timestamp_ms: ts_ms,
+                            price_vnd: price_kvnd
+                                .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                            buy_value: buy_val,
+                            sell_value: sell_val,
+                            net_value: net_val,
+                            buy_volume: buy_vol,
+                            sell_volume: sell_vol,
+                            net_volume: net_vol,
+                        },
+                    );
+                }
+            }
         }
 
         let stock_bb: Vec<_> = stock_bb_by_date.into_values().collect();
@@ -882,123 +1059,127 @@ impl YumekoReadOnlyBridge {
         &self,
         as_of: Option<&str>,
     ) -> BridgeResult<HashMap<String, ValuationQuarterDto>> {
-        let Some(conn) = self.open_readonly_conn()? else {
-            return Ok(HashMap::new());
-        };
-        if !table_exists(&conn, "symbol_valuation_snapshots")? {
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(HashMap::new());
         }
         let as_of_clean = as_of
             .map(str::trim)
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
-        let has_pit_cols = table_has_column(&conn, "symbol_valuation_snapshots", "observed_as_of")
-            && table_has_column(&conn, "symbol_valuation_snapshots", "fiscal_year")
-            && table_has_column(&conn, "symbol_valuation_snapshots", "fiscal_quarter");
 
         let mut candidates: Vec<(String, i32, i32, String, ValuationQuarterDto)> = Vec::new();
-        if has_pit_cols {
-            let sql = if as_of_clean.is_some() {
-                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                        fiscal_year, fiscal_quarter, observed_as_of
-                 FROM symbol_valuation_snapshots
-                 WHERE observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?1
-                 ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
-            } else {
-                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                        fiscal_year, fiscal_quarter, observed_as_of
-                 FROM symbol_valuation_snapshots
-                 ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
-            };
-            let mut stmt = conn.prepare(sql)?;
-            let map_pit = |r: &rusqlite::Row<'_>| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    ValuationQuarterDto {
-                        period: r.get(1)?,
-                        content_date: r.get(2)?,
-                        source_family: r.get(3)?,
-                        pe: r.get(4)?,
-                        pb: r.get(5)?,
-                        ps: r.get(6)?,
-                        ev_ebitda: r.get(7)?,
-                        eps: r.get(8)?,
-                        bvps: r.get(9)?,
-                        roe: r.get(10)?,
-                        roa: r.get(11)?,
-                        debt_to_equity: r.get(12)?,
-                    },
-                    r.get::<_, Option<i32>>(13)?,
-                    r.get::<_, Option<i32>>(14)?,
-                    r.get::<_, Option<String>>(15)?,
-                ))
-            };
-            let collected: Vec<_> = if let Some(cut) = as_of_clean {
-                stmt.query_map(params![cut], map_pit)?.flatten().collect()
-            } else {
-                stmt.query_map([], map_pit)?.flatten().collect()
-            };
-            for (sym, dto, fy_col, fq_col, obs_col) in collected {
-                if let Some(cut) = as_of_clean
-                    && !valuation_row_visible_as_of(
-                        &dto.period,
-                        dto.content_date.as_deref(),
-                        fy_col,
-                        fq_col,
-                        obs_col.as_deref(),
-                        cut,
-                    )
-                {
-                    continue;
+        if let Some(conn) = primary_conn.as_ref()
+            && table_exists(conn, "symbol_valuation_snapshots")?
+        {
+            let has_pit_cols =
+                table_has_column(conn, "symbol_valuation_snapshots", "observed_as_of")
+                    && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_year")
+                    && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_quarter");
+            if has_pit_cols {
+                let sql = if as_of_clean.is_some() {
+                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                            fiscal_year, fiscal_quarter, observed_as_of
+                     FROM symbol_valuation_snapshots
+                     WHERE observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?1
+                     ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+                } else {
+                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                            fiscal_year, fiscal_quarter, observed_as_of
+                     FROM symbol_valuation_snapshots
+                     ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let map_pit = |r: &rusqlite::Row<'_>| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ValuationQuarterDto {
+                            period: r.get(1)?,
+                            content_date: r.get(2)?,
+                            source_family: r.get(3)?,
+                            pe: r.get(4)?,
+                            pb: r.get(5)?,
+                            ps: r.get(6)?,
+                            ev_ebitda: r.get(7)?,
+                            eps: r.get(8)?,
+                            bvps: r.get(9)?,
+                            roe: r.get(10)?,
+                            roa: r.get(11)?,
+                            debt_to_equity: r.get(12)?,
+                        },
+                        r.get::<_, Option<i32>>(13)?,
+                        r.get::<_, Option<i32>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
+                    ))
+                };
+                let collected: Vec<_> = if let Some(cut) = as_of_clean {
+                    stmt.query_map(params![cut], map_pit)?.flatten().collect()
+                } else {
+                    stmt.query_map([], map_pit)?.flatten().collect()
+                };
+                for (sym, dto, fy_col, fq_col, obs_col) in collected {
+                    if let Some(cut) = as_of_clean
+                        && !valuation_row_visible_as_of(
+                            &dto.period,
+                            dto.content_date.as_deref(),
+                            fy_col,
+                            fq_col,
+                            obs_col.as_deref(),
+                            cut,
+                        )
+                    {
+                        continue;
+                    }
+                    let (fy, fq) = fy_col
+                        .zip(fq_col)
+                        .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
+                        .unwrap_or((0, 0));
+                    let obs_tie = obs_col
+                        .or_else(|| dto.content_date.clone())
+                        .unwrap_or_default();
+                    candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
                 }
-                let (fy, fq) = fy_col
-                    .zip(fq_col)
-                    .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
-                    .unwrap_or((0, 0));
-                let obs_tie = obs_col
-                    .or_else(|| dto.content_date.clone())
-                    .unwrap_or_default();
-                candidates.push((sym, fy, fq, obs_tie, dto));
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-                 FROM symbol_valuation_snapshots",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    ValuationQuarterDto {
-                        period: r.get(1)?,
-                        content_date: r.get(2)?,
-                        source_family: r.get(3)?,
-                        pe: r.get(4)?,
-                        pb: r.get(5)?,
-                        ps: r.get(6)?,
-                        ev_ebitda: r.get(7)?,
-                        eps: r.get(8)?,
-                        bvps: r.get(9)?,
-                        roe: r.get(10)?,
-                        roa: r.get(11)?,
-                        debt_to_equity: r.get(12)?,
-                    },
-                ))
-            })?;
-            for (sym, dto) in rows.flatten() {
-                if let Some(cut) = as_of_clean
-                    && !valuation_row_visible_as_of(
-                        &dto.period,
-                        dto.content_date.as_deref(),
-                        None,
-                        None,
-                        None,
-                        cut,
-                    )
-                {
-                    continue;
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
+                     FROM symbol_valuation_snapshots",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ValuationQuarterDto {
+                            period: r.get(1)?,
+                            content_date: r.get(2)?,
+                            source_family: r.get(3)?,
+                            pe: r.get(4)?,
+                            pb: r.get(5)?,
+                            ps: r.get(6)?,
+                            ev_ebitda: r.get(7)?,
+                            eps: r.get(8)?,
+                            bvps: r.get(9)?,
+                            roe: r.get(10)?,
+                            roa: r.get(11)?,
+                            debt_to_equity: r.get(12)?,
+                        },
+                    ))
+                })?;
+                for (sym, dto) in rows.flatten() {
+                    if let Some(cut) = as_of_clean
+                        && !valuation_row_visible_as_of(
+                            &dto.period,
+                            dto.content_date.as_deref(),
+                            None,
+                            None,
+                            None,
+                            cut,
+                        )
+                    {
+                        continue;
+                    }
+                    let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
+                    let obs_tie = dto.content_date.clone().unwrap_or_default();
+                    candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
                 }
-                let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
-                let obs_tie = dto.content_date.clone().unwrap_or_default();
-                candidates.push((sym, fy, fq, obs_tie, dto));
             }
         }
 
@@ -1012,84 +1193,112 @@ impl YumekoReadOnlyBridge {
         for (sym, _fy, _fq, _obs, dto) in candidates {
             map.entry(sym).or_insert(dto);
         }
+
+        if let Some(sc) = shared_conn.as_ref()
+            && table_exists(sc, "qmv_symbol_ratios")?
+        {
+            let mut stmt = sc.prepare("SELECT DISTINCT symbol FROM qmv_symbol_ratios")?;
+            let syms: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+                .collect();
+            for raw_sym in syms {
+                let sym_up = raw_sym.trim().to_ascii_uppercase();
+                if sym_up.is_empty() || map.contains_key(&sym_up) {
+                    continue;
+                }
+                if let Ok(vals) = load_dn01_valuations_from_shared(sc, &sym_up, as_of_clean)
+                    && let Some(first) = vals.into_iter().next()
+                {
+                    map.insert(sym_up, first);
+                }
+            }
+        }
         Ok(map)
     }
 
     /// Bulk-reads the latest authentic `qmv_real` Blackbox (`technical_metrics`) snapshot per symbol
-    /// (read-only) so the Stock Screener can filter on true Yumeko TMC / DSPI / `TIENVAO_TODAY` flags.
+    /// (read-only, with `qmv-shared.sqlite` fallback for pre-2026-09-20 dates) so the Stock Screener
+    /// can filter on true Yumeko TMC / DSPI / `TIENVAO_TODAY` flags.
     pub fn read_latest_qmv_screener_map(
         &self,
         as_of: Option<&str>,
     ) -> BridgeResult<HashMap<String, QmvScreenerSnapshotDto>> {
-        let Some(conn) = self.open_readonly_conn()? else {
-            return Ok(HashMap::new());
-        };
-        if !table_exists(&conn, "qmv_compact_rows")? {
-            return Ok(HashMap::new());
-        }
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
         let as_of_clean = as_of
             .map(str::trim)
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
 
-        let latest_date: Option<String> = if let Some(cut) = as_of_clean {
-            conn.query_row(
-                "SELECT MAX(content_date) FROM qmv_compact_rows
-                 WHERE family = 'technical_metrics' AND content_date IS NOT NULL AND content_date <= ?1",
-                params![cut],
-                |r| r.get(0),
-            )
-            .ok()
+        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+            .into_iter()
             .flatten()
-        } else {
-            conn.query_row(
-                "SELECT MAX(content_date) FROM qmv_compact_rows
-                 WHERE family = 'technical_metrics' AND content_date IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten()
-        };
-
-        let Some(target_date) = latest_date else {
-            return Ok(HashMap::new());
-        };
-        let schemas = load_all_compact_schemas(&conn)?;
-        let rows = query_decoded_qmv_rows(
-            &conn,
-            &schemas,
-            "technical_metrics",
-            None,
-            Some(&target_date),
-            2_000,
-        )?;
-        let mut map = HashMap::new();
-        for row in rows {
-            if row.content_date.as_deref() != Some(target_date.as_str()) {
+        {
+            if !table_exists(conn, "qmv_compact_rows")? {
                 continue;
             }
-            let Some(entity) = row
-                .entity
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let latest_date: Option<String> = if let Some(cut) = as_of_clean {
+                conn.query_row(
+                    "SELECT MAX(content_date) FROM qmv_compact_rows
+                     WHERE family = 'technical_metrics' AND content_date IS NOT NULL AND content_date <= ?1",
+                    params![cut],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten()
+            } else {
+                conn.query_row(
+                    "SELECT MAX(content_date) FROM qmv_compact_rows
+                     WHERE family = 'technical_metrics' AND content_date IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten()
+            };
+            let Some(target_date) = latest_date else {
                 continue;
             };
-            let sym = entity.to_ascii_uppercase();
-            map.entry(sym.clone())
-                .or_insert_with(|| QmvScreenerSnapshotDto {
-                    symbol: sym,
-                    content_date: target_date.clone(),
-                    tmc: val_f64(&row.values, "TMC"),
-                    dspi: val_f64(&row.values, "DSPI"),
-                    trading_score: val_f64(&row.values, "TradingScore"),
-                    money_in_today: val_truthy(&row.values, "TIENVAO_TODAY"),
-                    reversal_up_t_plus: val_truthy(&row.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
-                    price_trend: val_str(&row.values, "PriceTrend"),
-                });
+            let schemas = load_all_compact_schemas(conn)?;
+            let rows = query_decoded_qmv_rows(
+                conn,
+                &schemas,
+                "technical_metrics",
+                None,
+                Some(&target_date),
+                2_000,
+            )?;
+            let mut map = HashMap::new();
+            for row in rows {
+                if row.content_date.as_deref() != Some(target_date.as_str()) {
+                    continue;
+                }
+                let Some(entity) = row
+                    .entity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let sym = entity.to_ascii_uppercase();
+                map.entry(sym.clone())
+                    .or_insert_with(|| QmvScreenerSnapshotDto {
+                        symbol: sym,
+                        content_date: target_date.clone(),
+                        tmc: val_f64(&row.values, "TMC"),
+                        dspi: val_f64(&row.values, "DSPI"),
+                        trading_score: val_f64(&row.values, "TradingScore"),
+                        money_in_today: val_truthy(&row.values, "TIENVAO_TODAY"),
+                        reversal_up_t_plus: val_truthy(&row.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
+                        price_trend: val_str(&row.values, "PriceTrend"),
+                    });
+            }
+            if !map.is_empty() {
+                return Ok(map);
+            }
         }
-        Ok(map)
+        Ok(HashMap::new())
     }
 
     /// Loads DNSE `price_get_history` OHLCV bars from Yumeko's `dnse_mcp_observations` with
@@ -1540,8 +1749,40 @@ fn load_vm01_market_context(
             })
         })
         .or_else(|| bb_rows.first());
-    if effective_as_of.is_none() {
-        effective_as_of = bb_pick.and_then(|r| r.content_date.clone());
+    let mut market_bbm_05 = bb_pick.and_then(|r| val_f64(&r.values, "BBM05"));
+    let mut market_bbm_20 = bb_pick.and_then(|r| val_f64(&r.values, "BBM20"));
+    let mut market_bbmz_05 = bb_pick.and_then(|r| val_f64(&r.values, "BBMZ05"));
+    let mut market_bbmz_20 = bb_pick.and_then(|r| val_f64(&r.values, "BBMZ20"));
+
+    // Fallback to `market_index` (`entity IS NULL, ICB_2 = 'VNINDEX'`) for historical `qmv-shared.sqlite` sessions (`2025-12-10 .. 2026-09-20`)
+    if market_bbm_20.is_none() {
+        let mkt_idx = query_decoded_qmv_rows(conn, schemas, "market_index", None, as_of, 40)?;
+        for r in &mkt_idx {
+            if r.entity.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+                continue;
+            }
+            if !val_str(&r.values, "ICB_2").is_some_and(|s| s.eq_ignore_ascii_case("VNINDEX")) {
+                continue;
+            }
+            if effective_as_of.is_none() {
+                effective_as_of = r.content_date.clone();
+            }
+            if market_bbm_05.is_none() {
+                market_bbm_05 = val_f64(&r.values, "BBM05");
+            }
+            if market_bbm_20.is_none() {
+                market_bbm_20 = val_f64(&r.values, "BBM20");
+            }
+            if market_bbmz_05.is_none() {
+                market_bbmz_05 = val_f64(&r.values, "BBMZ05");
+            }
+            if market_bbmz_20.is_none() {
+                market_bbmz_20 = val_f64(&r.values, "BBMZ20");
+            }
+            if market_bbm_20.is_some() {
+                break;
+            }
+        }
     }
 
     let ff_rows =
@@ -1625,10 +1866,10 @@ fn load_vm01_market_context(
     Ok(Vm01MarketContextDto {
         effective_as_of,
         market_sentiment,
-        market_bbm_05: bb_pick.and_then(|r| val_f64(&r.values, "BBM05")),
-        market_bbm_20: bb_pick.and_then(|r| val_f64(&r.values, "BBM20")),
-        market_bbmz_05: bb_pick.and_then(|r| val_f64(&r.values, "BBMZ05")),
-        market_bbmz_20: bb_pick.and_then(|r| val_f64(&r.values, "BBMZ20")),
+        market_bbm_05,
+        market_bbm_20,
+        market_bbmz_05,
+        market_bbmz_20,
         market_foreign_net_value,
         top_sectors,
         macro_highlights,
@@ -1808,6 +2049,10 @@ fn fiscal_period_end_date(year: i32, quarter: i32) -> String {
 }
 
 fn fiscal_period_conservative_release_date(year: i32, quarter: i32) -> String {
+    if quarter == 0 {
+        // Statutory audited annual financial statement deadline in Vietnam (`Circular 96/2020/TT-BTC`: `+90d` = `YYYY+1-03-31`).
+        return format!("{:04}-03-31", year + 1);
+    }
     let pe = fiscal_period_end_date(year, quarter);
     if let Ok(d) = NaiveDate::parse_from_str(&pe, "%Y-%m-%d")
         && let Some(lagged) = d.checked_add_days(chrono::Days::new(45))
@@ -1815,6 +2060,103 @@ fn fiscal_period_conservative_release_date(year: i32, quarter: i32) -> String {
         return lagged.format("%Y-%m-%d").to_string();
     }
     pe
+}
+
+#[inline]
+const fn period_end_sort_slot(fq: i32) -> i32 {
+    if fq == 0 { 5 } else { fq }
+}
+
+fn load_dn01_valuations_from_shared(
+    conn: &Connection,
+    sym: &str,
+    as_of: Option<&str>,
+) -> BridgeResult<Vec<ValuationQuarterDto>> {
+    if !table_exists(conn, "qmv_symbol_ratios")? {
+        return Ok(Vec::new());
+    }
+    let sym_up = sym.trim().to_ascii_uppercase();
+    let as_of_clean = as_of
+        .map(str::trim)
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+
+    let mut stmt =
+        conn.prepare("SELECT period, metric_name, value FROM qmv_symbol_ratios WHERE symbol = ?1")?;
+    let mut by_period: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
+    let iter = stmt.query_map(params![&sym_up], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<f64>>(2)?,
+        ))
+    })?;
+    for (p, mname, val_opt) in iter.flatten() {
+        if let Some(v) = val_opt.filter(|x| x.is_finite()) {
+            by_period.entry(p).or_default().insert(mname, v);
+        }
+    }
+
+    let mut candidates: Vec<(i32, i32, ValuationQuarterDto)> = Vec::new();
+    for (period, m) in by_period {
+        let Some((fy, fq)) = parse_fiscal_period_year_quarter(&period) else {
+            continue;
+        };
+        if let Some(cut) = as_of_clean
+            && !valuation_row_visible_as_of(&period, None, Some(fy), Some(fq), None, cut)
+        {
+            continue;
+        }
+        let roe = m
+            .get("ROE bình quân 4 quý gần nhất")
+            .copied()
+            .filter(|v| *v != 0.0)
+            .or_else(|| {
+                m.get("Tỷ suất lợi nhuận trên vốn chủ sở hữu bình quân (ROEA)")
+                    .copied()
+                    .filter(|v| *v != 0.0)
+            });
+        let roa = m
+            .get("ROA bình quân 4 quý gần nhất")
+            .copied()
+            .filter(|v| *v != 0.0)
+            .or_else(|| {
+                m.get("Tỷ suất sinh lợi trên tổng tài sản bình quân (ROAA)")
+                    .copied()
+                    .filter(|v| *v != 0.0)
+            });
+        candidates.push((
+            fy,
+            period_end_sort_slot(fq),
+            ValuationQuarterDto {
+                period,
+                content_date: None,
+                source_family: "qmv_shared_ratios".to_owned(),
+                pe: m
+                    .get("Chỉ số giá thị trường trên thu nhập (P/E)")
+                    .copied(),
+                pb: m
+                    .get("Chỉ số giá thị trường trên giá trị sổ sách (P/B)")
+                    .copied(),
+                ps: m
+                    .get("Chỉ số giá thị trường trên doanh thu thuần (P/S)")
+                    .copied(),
+                ev_ebitda: m
+                    .get("Giá trị doanh nghiệp trên lợi nhuận trước thuế, khấu hao và lãi vay (EV/EBITDA)")
+                    .copied(),
+                eps: m
+                    .get("Thu nhập trên mỗi cổ phần của 4 quý gần nhất (EPS)")
+                    .copied(),
+                bvps: m
+                    .get("Giá trị sổ sách của cổ phiếu (BVPS)")
+                    .copied(),
+                roe,
+                roa,
+                debt_to_equity: m.get("Tỷ số Nợ trên Vốn chủ sở hữu").copied(),
+            },
+        ));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(candidates.into_iter().take(8).map(|(_, _, d)| d).collect())
 }
 
 fn compute_valuation_pit_metadata(
@@ -1952,7 +2294,7 @@ fn load_dn01_valuations(
             let obs_tie = obs_col
                 .or_else(|| dto.content_date.clone())
                 .unwrap_or_default();
-            candidates.push((fy, fq, obs_tie, dto));
+            candidates.push((fy, period_end_sort_slot(fq), obs_tie, dto));
         }
     } else {
         let mut stmt = conn.prepare(
@@ -1991,7 +2333,7 @@ fn load_dn01_valuations(
             }
             let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
             let obs_tie = dto.content_date.clone().unwrap_or_default();
-            candidates.push((fy, fq, obs_tie, dto));
+            candidates.push((fy, period_end_sort_slot(fq), obs_tie, dto));
         }
     }
 

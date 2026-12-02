@@ -51,8 +51,8 @@ pub struct CafeFImportSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CafeFFileKind {
     Index,
-    AdjustedStocks,
-    RawStocks,
+    AdjustedStocks(Option<&'static str>),
+    RawStocks(Option<&'static str>),
 }
 
 /// High-speed batch importer for official CafeF CSV archives (`CafeF.INDEX*.csv`,
@@ -104,7 +104,7 @@ impl CafeFImporter {
                 continue;
             };
             if let Some(kind) = classify_cafef_filename(name) {
-                if kind == CafeFFileKind::RawStocks && !self.config.include_raw {
+                if matches!(kind, CafeFFileKind::RawStocks(_)) && !self.config.include_raw {
                     continue;
                 }
                 discovered.push((kind, path));
@@ -114,7 +114,7 @@ impl CafeFImporter {
         discovered.sort_by(|a, b| a.1.cmp(&b.1));
         if discovered.is_empty() {
             return Err(DataError::Import(format!(
-                "no CafeF CSV files (CafeF.INDEX*.csv / CafeF.SolieuGD.*.csv) found in {}",
+                "no CafeF CSV files (CafeF.INDEX*.csv / CafeF.SolieuGD.*.csv / CafeF.HSX|HNX|UPCOM*.csv) found in {}",
                 dir_path.display()
             )));
         }
@@ -131,16 +131,18 @@ impl CafeFImporter {
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown.csv")
                 .to_owned();
-            let (is_index, adjustment, price_multiplier, source_tag) = match kind {
-                CafeFFileKind::Index => (true, Adjustment::Splits, 1.0, "cafef_index"),
-                CafeFFileKind::AdjustedStocks => (
+            let (is_index, explicit_ex, adjustment, price_multiplier, source_tag) = match kind {
+                CafeFFileKind::Index => (true, None, Adjustment::Splits, 1.0, "cafef_index"),
+                CafeFFileKind::AdjustedStocks(ex) => (
                     false,
+                    ex,
                     self.config.adjusted_bucket,
                     self.config.stock_price_multiplier,
                     "cafef_adjusted",
                 ),
-                CafeFFileKind::RawStocks => (
+                CafeFFileKind::RawStocks(ex) => (
                     false,
+                    ex,
                     Adjustment::Unadjusted,
                     self.config.stock_price_multiplier,
                     "cafef_raw",
@@ -169,7 +171,11 @@ impl CafeFImporter {
                     continue;
                 }
                 let raw_sym = normalize_cafef_ticker(&rep.symbol, is_index);
-                let exchange = infer_vn_exchange_for_ticker(&raw_sym, is_index);
+                if !is_index && is_vn_covered_warrant_ticker(&raw_sym) {
+                    continue;
+                }
+                let exchange =
+                    explicit_ex.unwrap_or_else(|| infer_vn_exchange_for_ticker(&raw_sym, is_index));
                 let Ok(sym_key) = SymbolKey::new(exchange, &raw_sym) else {
                     continue;
                 };
@@ -237,7 +243,7 @@ impl CafeFImporter {
             return Ok(None);
         }
         let started = Instant::now();
-        let mut raw_files: Vec<PathBuf> = Vec::new();
+        let mut raw_files: Vec<(Option<&'static str>, PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(dir_path)? {
             let entry = entry?;
             let path = entry.path();
@@ -245,12 +251,12 @@ impl CafeFImporter {
                 continue;
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && classify_cafef_filename(name) == Some(CafeFFileKind::RawStocks)
+                && let Some(CafeFFileKind::RawStocks(ex)) = classify_cafef_filename(name)
             {
-                raw_files.push(path);
+                raw_files.push((ex, path));
             }
         }
-        raw_files.sort();
+        raw_files.sort_by(|a, b| a.1.cmp(&b.1));
         if raw_files.is_empty() {
             return Ok(None);
         }
@@ -261,7 +267,7 @@ impl CafeFImporter {
         let mut total_bars_written = 0_usize;
         let mut quarantined_rows = 0_usize;
 
-        for path in raw_files {
+        for (explicit_ex, path) in raw_files {
             let file_label = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -290,7 +296,11 @@ impl CafeFImporter {
                     continue;
                 }
                 let raw_sym = normalize_cafef_ticker(&rep.symbol, false);
-                let exchange = infer_vn_exchange_for_ticker(&raw_sym, false);
+                if is_vn_covered_warrant_ticker(&raw_sym) {
+                    continue;
+                }
+                let exchange =
+                    explicit_ex.unwrap_or_else(|| infer_vn_exchange_for_ticker(&raw_sym, false));
                 let Ok(sym_key) = SymbolKey::new(exchange, &raw_sym) else {
                     continue;
                 };
@@ -423,17 +433,41 @@ fn classify_cafef_filename(name: &str) -> Option<CafeFFileKind> {
     }
     if upper.contains("CAFEF.INDEX") {
         Some(CafeFFileKind::Index)
+    } else if upper.contains("CAFEF.RAW_HSX") || upper.contains("CAFEF.RAW_HOSE") {
+        Some(CafeFFileKind::RawStocks(Some("HOSE")))
+    } else if upper.contains("CAFEF.RAW_HNX") {
+        Some(CafeFFileKind::RawStocks(Some("HNX")))
+    } else if upper.contains("CAFEF.RAW_UPCOM") {
+        Some(CafeFFileKind::RawStocks(Some("UPCOM")))
+    } else if upper.contains("CAFEF.HSX") || upper.contains("CAFEF.HOSE") {
+        Some(CafeFFileKind::AdjustedStocks(Some("HOSE")))
+    } else if upper.contains("CAFEF.HNX") {
+        Some(CafeFFileKind::AdjustedStocks(Some("HNX")))
+    } else if upper.contains("CAFEF.UPCOM") {
+        Some(CafeFFileKind::AdjustedStocks(Some("UPCOM")))
     } else if upper.contains("CAFEF.SOLIEUGD.ADJUSTED")
         || (upper.contains("SOLIEUGD") && upper.contains("ADJ"))
     {
-        Some(CafeFFileKind::AdjustedStocks)
+        Some(CafeFFileKind::AdjustedStocks(None))
     } else if upper.contains("CAFEF.SOLIEUGD.RAW")
         || (upper.contains("SOLIEUGD") && upper.contains("RAW"))
     {
-        Some(CafeFFileKind::RawStocks)
+        Some(CafeFFileKind::RawStocks(None))
     } else {
         None
     }
+}
+
+/// Filters out 8-character Vietnam Covered Warrants (`CACB2515`, `CFPT2601`, etc.) so equity
+/// scanners and Point-in-Time market breadth / 9-Ball universes stay 100% stock-pure.
+#[inline]
+#[must_use]
+pub fn is_vn_covered_warrant_ticker(symbol: &str) -> bool {
+    let bytes = symbol.trim().as_bytes();
+    bytes.len() == 8
+        && (bytes[0] == b'C' || bytes[0] == b'c')
+        && bytes[1..4].iter().all(u8::is_ascii_alphabetic)
+        && bytes[4..8].iter().all(u8::is_ascii_digit)
 }
 
 fn is_vn_weekend_timestamp_ms(timestamp_ms: i64) -> bool {
@@ -577,5 +611,50 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cafef_importer_ingests_per_exchange_files_and_filters_covered_warrants() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CafeF.HSX.Upto01122026.csv"),
+            "<Ticker>,<DTYYYYMMDD>,<Open>,<High>,<Low>,<Close>,<Volume>\n\
+             HPG,20100104,1.20,1.25,1.18,1.23,2500000\n\
+             CFPT2601,20261201,1.50,1.60,1.40,1.55,500000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("CafeF.RAW_HSX.Upto01122026.csv"),
+            "<Ticker>,<DTYYYYMMDD>,<Open>,<High>,<Low>,<Close>,<Volume>\n\
+             HPG,20100104,38.0,39.5,37.5,39.0,2500000\n\
+             CFPT2601,20261201,1.50,1.60,1.40,1.55,500000\n",
+        )
+        .unwrap();
+
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        let summary = CafeFImporter::default()
+            .import_dir(dir.path(), &store)
+            .unwrap();
+        assert_eq!(summary.distinct_symbols, 1);
+        assert!(
+            store
+                .get_symbol(&SymbolKey::new("HOSE", "CFPT2601").unwrap())
+                .unwrap()
+                .is_none(),
+            "Covered warrant CFPT2601 must be filtered out"
+        );
+        let raw_hpg = store
+            .query_bars(
+                &SeriesKey::new(
+                    &SymbolKey::new("HOSE", "HPG").unwrap(),
+                    Interval::D1,
+                    Adjustment::Unadjusted,
+                ),
+                BarQueryMode::Init,
+                10,
+            )
+            .unwrap();
+        assert_eq!(raw_hpg.bars.len(), 1);
+        assert!((raw_hpg.bars[0].close - 39_000.0).abs() < 1e-6);
     }
 }

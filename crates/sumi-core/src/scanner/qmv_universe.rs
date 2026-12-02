@@ -10740,6 +10740,493 @@ pub fn is_vn_exchange(exchange: &str) -> bool {
     )
 }
 
+/// Resolves `(QmvSectorGroup, QmvSector)` for any Vietnamese equity symbol, including historical
+/// delisted or merged symbols (`OGC, PVX, KSS, KLS, DVD, JVC, HVG, FLC, ROS, SJS, EIB...`) from
+/// `2008–2025` that are outside the modern `QMV_SYMBOL_PROFILES` table.
+#[must_use]
+pub fn resolve_vn_sector_and_group(ticker_or_symbol: &str) -> (QmvSectorGroup, QmvSector) {
+    if let Some(prof) = lookup_qmv_profile(ticker_or_symbol) {
+        return (prof.sector_group, prof.sector);
+    }
+    let trimmed = ticker_or_symbol.trim();
+    let raw_sym = match trimmed.rsplit_once(':') {
+        Some((_, s)) => s.trim(),
+        None => trimmed,
+    };
+    let upper = raw_sym.to_ascii_uppercase();
+    match upper.as_str() {
+        "VNINDEX" | "HNXINDEX" | "UPCOMINDEX" | "VN30" | "HNX30" => {
+            (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex)
+        }
+        // Historical / classic Banking & Finance
+        "EIB" | "PVF" | "HBB" | "MHB" | "PNB" | "NVB" | "KLB" | "PGB" | "SGB" | "VAB" | "BVB" => {
+            (QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking)
+        }
+        // Historical / classic Brokerage
+        "KLS" | "BVS" | "SHS" | "VIG" | "WSS" | "ORS" | "HPC" | "AVS" | "SME" | "TAS" | "VDS"
+        | "CTS" | "BSI" | "FTS" | "SBS" | "IVS" | "TVS" => (
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::Brokerage,
+        ),
+        // Historical / classic Real Estate
+        "OGC" | "HAG" | "ITA" | "FLC" | "SJS" | "QCG" | "SCR" | "DLG" | "HQC" | "TDH" | "NTL"
+        | "PPI" | "VPH" | "NBB" | "HAR" | "LDG" | "DRH" | "CEO" | "HDG" | "IJC" | "TIG" => (
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::RealEstate,
+        ),
+        // Historical / classic Construction, Steel & Mining
+        "ROS" | "KSS" | "KTB" | "PTK" | "BAM" | "BGM" | "VIS" | "HSG" | "NKG" | "TLH" | "SMC"
+        | "POM" | "CII" | "VCG" | "HBC" | "CTD" | "FCN" | "LCG" | "C47" | "C32" | "KSB" | "HT1"
+        | "BCC" | "TTF" => (
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::ConstructionSteel,
+        ),
+        // Historical / classic Oil, Gas & Chemicals
+        "PVX" | "PVA" | "PVE" | "PVG" | "PVC" | "PGS" | "PGD" | "PLC" | "LAS" | "BFC" | "DRC"
+        | "CSM" | "SRC" | "HAI" => (
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::OilGasChemicals,
+        ),
+        // Historical / classic Seafood, Agri & F&B
+        "HVG" | "AVF" | "HNG" | "GTN" | "TAC" | "KDC" | "SBT" | "BHS" | "NHS" | "LSS" | "MPC"
+        | "FMC" | "IDI" | "CMX" | "ACL" => {
+            (QmvSectorGroup::Group2OperatingCycle, QmvSector::ConsumerFnb)
+        }
+        // Historical / classic Shipping, Ports & Industrial Parks
+        "VSP" | "VOS" | "VIP" | "VST" | "VNA" | "PVT" | "DVP" | "TCL" | "SZL" | "D2D" | "TIP" => (
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::IndustrialLogistics,
+        ),
+        // Historical / classic Pharma, Healthcare & Power/Utilities
+        "DVD" | "JVC" | "DCL" | "IMP" | "TRA" | "DMC" | "PPC" | "VSH" | "TBC" | "BTP" | "PGV"
+        | "BMI" | "PVI" | "BIC" => (
+            QmvSectorGroup::Group3Defensive,
+            QmvSector::UtilitiesDefensive,
+        ),
+        "SAM" | "ELC" | "CMG" | "ITD" => (
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::TechnologyTelecom,
+        ),
+        "MWG" | "FRT" | "PET" | "HAX" | "SVC" => {
+            (QmvSectorGroup::Group2OperatingCycle, QmvSector::Retail)
+        }
+        _ => (
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::OtherCyclical,
+        ),
+    }
+}
+
+/// Input series bundle for Point-in-Time Quarterly `DT1 / DT2 / DT3` reconstitution.
+#[derive(Debug, Clone, Copy)]
+pub struct PitUniverseFeedInput<'a> {
+    pub symbol: &'a str,
+    pub adjusted_candles: &'a [crate::model::Candle],
+    pub raw_unadjusted_candles: Option<&'a [crate::model::Candle]>,
+}
+
+/// Configuration for Point-in-Time Quarterly `DT1 / DT2 / DT3` Universe Reconstitution.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitQuarterConfig {
+    /// Trailing sessions strictly prior to quarter start used to measure `ADTV_60` (`60` sessions).
+    pub lookback_sessions: usize,
+    /// Minimum active trading sessions inside the trailing 95-day window (`20` sessions).
+    pub min_active_sessions: usize,
+    /// Hard nominal board price floor in raw VND (`10_000.0` VND; `< 10k` is strictly `DT3`).
+    pub min_nominal_price_vnd: f64,
+    /// Minimum 60-session average daily volume in shares (`10_000.0`).
+    pub min_avg_volume_shares: f64,
+    /// Top `N` liquid non-penny institutional leaders assigned to `DT1` (`30`).
+    pub dt1_top_n: usize,
+    /// Upper rank inclusive assigned to `DT2` (`80`, i.e., ranks `31..=80`).
+    pub dt2_max_rank: usize,
+}
+
+impl Default for PitQuarterConfig {
+    fn default() -> Self {
+        Self {
+            lookback_sessions: 60,
+            min_active_sessions: 20,
+            min_nominal_price_vnd: 10_000.0,
+            min_avg_volume_shares: 10_000.0,
+            dt1_top_n: 30,
+            dt2_max_rank: 80,
+        }
+    }
+}
+
+/// Point-in-Time classification record for a single symbol at the start of a calendar quarter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitSymbolTierEntry {
+    pub symbol: String,
+    pub sector_group: QmvSectorGroup,
+    pub sector: QmvSector,
+    pub money_tier: QmvMoneyTier,
+    pub liquidity_rank: Option<usize>,
+    pub adtv_60_vnd: f64,
+    pub avg_vol_60: f64,
+    pub raw_close_vnd: f64,
+    pub is_bo_cung: bool,
+}
+
+/// Complete Point-in-Time `DT1 / DT2 / DT3` snapshot reconstituted at the start of a calendar quarter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitQuarterlyTierSnapshot {
+    pub year: i32,
+    pub quarter: u8,
+    pub quarter_label: String,
+    /// Exact quarter-start boundary in Unix seconds (`00:00:00 UTC` on Jan 1 / Apr 1 / Jul 1 / Oct 1).
+    pub effective_from_ts: i64,
+    pub active_symbol_count: usize,
+    pub dt1_symbols: Vec<String>,
+    pub dt2_symbols: Vec<String>,
+    pub dt3_count: usize,
+    /// Sorted by `symbol` ascending for `O(log N)` binary search.
+    pub entries: Vec<PitSymbolTierEntry>,
+}
+
+impl PitQuarterlyTierSnapshot {
+    /// Looks up a symbol's Point-in-Time entry in `O(log N)` time.
+    #[must_use]
+    pub fn lookup(&self, ticker_or_symbol: &str) -> Option<&PitSymbolTierEntry> {
+        let trimmed = ticker_or_symbol.trim();
+        let sym = match trimmed.rsplit_once(':') {
+            Some((_, s)) => s.trim(),
+            None => trimmed,
+        };
+        if sym.is_empty() {
+            return None;
+        }
+        self.entries
+            .binary_search_by(|e| {
+                e.symbol
+                    .bytes()
+                    .cmp(sym.bytes().map(|b| b.to_ascii_uppercase()))
+            })
+            .ok()
+            .map(|idx| &self.entries[idx])
+    }
+}
+
+/// Chronologically indexed Point-in-Time Quarterly `DT1 / DT2 / DT3` Universe Table (`2009–2026+`).
+///
+/// Guarantees **zero survivorship bias** and **zero look-ahead leakage**: every quarter `Q` is
+/// computed strictly from bars with `timestamp < Q.effective_from_ts`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitQuarterlyUniverseTable {
+    pub config: PitQuarterConfig,
+    pub snapshots: Vec<PitQuarterlyTierSnapshot>,
+}
+
+#[inline]
+fn normalize_candle_ts_sec(ts: i64) -> i64 {
+    if ts > 100_000_000_000 {
+        ts.div_euclid(1_000)
+    } else {
+        ts
+    }
+}
+
+#[inline]
+fn normalize_nominal_vnd(px: f64) -> f64 {
+    if px > 0.0 && px < 500.0 {
+        px * 1_000.0
+    } else {
+        px
+    }
+}
+
+impl PitQuarterlyUniverseTable {
+    /// Reconstitutes `DT1 / DT2 / DT3` at the start of every calendar quarter across the full span of `feeds`.
+    #[must_use]
+    pub fn build(feeds: &[PitUniverseFeedInput<'_>], config: PitQuarterConfig) -> Self {
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        for f in feeds {
+            if let Some(first) = f.adjusted_candles.first() {
+                min_ts = min_ts.min(normalize_candle_ts_sec(first.timestamp));
+            }
+            if let Some(last) = f.adjusted_candles.last() {
+                max_ts = max_ts.max(normalize_candle_ts_sec(last.timestamp));
+            }
+        }
+        if min_ts >= max_ts || min_ts == i64::MAX {
+            return Self {
+                config,
+                snapshots: Vec::new(),
+            };
+        }
+
+        let (start_year, start_month, _) = crate::data::civil_from_days(min_ts.div_euclid(86_400));
+        let (end_year, end_month, _) = crate::data::civil_from_days(max_ts.div_euclid(86_400));
+        let start_q = ((start_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+        let end_q = ((end_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+
+        let lookback = config.lookback_sessions.max(5);
+        let min_active = config.min_active_sessions.max(1).min(lookback);
+        let staleness_window_secs = 95_i64 * 86_400;
+
+        let mut snapshots = Vec::new();
+        let mut cur_y = start_year;
+        let mut cur_q = start_q;
+
+        while (cur_y, cur_q) <= (end_year, end_q) {
+            let q_month = u32::from((cur_q - 1) * 3 + 1);
+            let q_start_ts = crate::data::days_from_civil(cur_y, q_month, 1) * 86_400;
+            let active_floor_ts = q_start_ts - staleness_window_secs;
+
+            let mut raw_entries: Vec<PitSymbolTierEntry> = Vec::new();
+
+            for feed in feeds {
+                let raw_sym = match feed.symbol.trim().rsplit_once(':') {
+                    Some((_, s)) => s.trim(),
+                    None => feed.symbol.trim(),
+                };
+                if raw_sym.is_empty() {
+                    continue;
+                }
+                let sym_upper = raw_sym.to_ascii_uppercase();
+                let (sector_group, sector) = resolve_vn_sector_and_group(&sym_upper);
+                if sector_group == QmvSectorGroup::MarketIndex {
+                    continue;
+                }
+
+                // Strictly causal cutoff: ONLY bars strictly before `q_start_ts` (`00:00:00 UTC` of quarter day 1)!
+                let adj_end = feed
+                    .adjusted_candles
+                    .partition_point(|c| normalize_candle_ts_sec(c.timestamp) < q_start_ts);
+                if adj_end < min_active {
+                    continue;
+                }
+                let adj_prefix = &feed.adjusted_candles[..adj_end];
+                let last_adj_ts = normalize_candle_ts_sec(adj_prefix[adj_end - 1].timestamp);
+                if last_adj_ts < active_floor_ts {
+                    continue;
+                }
+                let recent_active = adj_prefix
+                    .iter()
+                    .rev()
+                    .take(lookback)
+                    .filter(|c| {
+                        normalize_candle_ts_sec(c.timestamp) >= active_floor_ts && c.volume > 0.0
+                    })
+                    .count();
+                if recent_active < min_active {
+                    continue;
+                }
+
+                let win_start = adj_end.saturating_sub(lookback);
+                let adj_win = &adj_prefix[win_start..adj_end];
+
+                let raw_prefix = feed.raw_unadjusted_candles.map(|rc| {
+                    let rend =
+                        rc.partition_point(|c| normalize_candle_ts_sec(c.timestamp) < q_start_ts);
+                    &rc[..rend]
+                });
+
+                let mut turnover_sum = 0.0_f64;
+                let mut vol_sum = 0.0_f64;
+                let mut valid_bars = 0_usize;
+                let mut last_raw_close_vnd = 0.0_f64;
+
+                for bar in adj_win {
+                    let b_ts = normalize_candle_ts_sec(bar.timestamp);
+                    let raw_c = if let Some(rp) = raw_prefix
+                        && !rp.is_empty()
+                    {
+                        let idx =
+                            rp.partition_point(|r| normalize_candle_ts_sec(r.timestamp) <= b_ts);
+                        if idx > 0 {
+                            let r_bar = &rp[idx - 1];
+                            let r_ts = normalize_candle_ts_sec(r_bar.timestamp);
+                            let base_raw = normalize_nominal_vnd(r_bar.close);
+                            if r_ts == b_ts {
+                                base_raw
+                            } else {
+                                let a_idx = adj_prefix.partition_point(|a| {
+                                    normalize_candle_ts_sec(a.timestamp) <= r_ts
+                                });
+                                let adj_ref = if a_idx > 0 {
+                                    adj_prefix[a_idx - 1].close
+                                } else {
+                                    bar.close
+                                };
+                                if adj_ref > 1e-6 && bar.close > 0.0 {
+                                    base_raw * (bar.close / adj_ref).clamp(0.05, 20.0)
+                                } else {
+                                    base_raw
+                                }
+                            }
+                        } else {
+                            let r0 = &rp[0];
+                            let r0_ts = normalize_candle_ts_sec(r0.timestamp);
+                            let a_idx = adj_prefix
+                                .partition_point(|a| normalize_candle_ts_sec(a.timestamp) <= r0_ts);
+                            let adj_ref = if a_idx > 0 {
+                                adj_prefix[a_idx - 1].close
+                            } else {
+                                adj_prefix[0].close
+                            };
+                            let base_raw = normalize_nominal_vnd(r0.close);
+                            if adj_ref > 1e-6 && bar.close > 0.0 {
+                                base_raw * (bar.close / adj_ref).clamp(0.05, 20.0)
+                            } else {
+                                normalize_nominal_vnd(bar.close)
+                            }
+                        }
+                    } else {
+                        normalize_nominal_vnd(bar.close)
+                    };
+                    let vol = if bar.volume.is_finite() && bar.volume >= 0.0 {
+                        bar.volume
+                    } else {
+                        0.0
+                    };
+                    if raw_c.is_finite() && raw_c > 0.0 {
+                        turnover_sum += raw_c * vol;
+                        vol_sum += vol;
+                        last_raw_close_vnd = raw_c;
+                        valid_bars += 1;
+                    }
+                }
+
+                if valid_bars < min_active || last_raw_close_vnd <= 0.0 {
+                    continue;
+                }
+
+                let adtv_60_vnd = turnover_sum / (valid_bars as f64);
+                let avg_vol_60 = vol_sum / (valid_bars as f64);
+                let dormant_pump_shell = if win_start >= 60 {
+                    let prior_slice = &adj_prefix[win_start.saturating_sub(120)..win_start];
+                    let prior_avg_vol = prior_slice.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+                        / (prior_slice.len().max(1) as f64);
+                    prior_avg_vol < 25_000.0 && avg_vol_60 >= prior_avg_vol.max(1_000.0) * 8.0
+                } else {
+                    false
+                };
+                let pinned_bars = adj_win
+                    .iter()
+                    .filter(|b| b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004)
+                    .count();
+                let pinned_manipulation = pinned_bars * 100 >= adj_win.len().max(1) * 35;
+                let is_bo_cung = super::qmv_9ball::detect_bo_cung_manipulation(adj_prefix)
+                    .is_bo_cung
+                    || dormant_pump_shell
+                    || pinned_manipulation;
+
+                raw_entries.push(PitSymbolTierEntry {
+                    symbol: sym_upper,
+                    sector_group,
+                    sector,
+                    money_tier: QmvMoneyTier::Dt3,
+                    liquidity_rank: None,
+                    adtv_60_vnd,
+                    avg_vol_60,
+                    raw_close_vnd: last_raw_close_vnd,
+                    is_bo_cung,
+                });
+            }
+
+            if !raw_entries.is_empty() {
+                // Rank eligible institutional/midcap candidates (`raw_close >= 10,000 VND`, non-bo-cung, liquid)
+                let mut eligible_indices: Vec<usize> = raw_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.raw_close_vnd >= config.min_nominal_price_vnd
+                            && !e.is_bo_cung
+                            && e.avg_vol_60 >= config.min_avg_volume_shares
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                eligible_indices.sort_by(|&a, &b| {
+                    raw_entries[b]
+                        .adtv_60_vnd
+                        .total_cmp(&raw_entries[a].adtv_60_vnd)
+                        .then_with(|| raw_entries[a].symbol.cmp(&raw_entries[b].symbol))
+                });
+
+                let mut dt1_symbols = Vec::new();
+                let mut dt2_symbols = Vec::new();
+                for (zero_rank, idx) in eligible_indices.into_iter().enumerate() {
+                    let rank_1based = zero_rank + 1;
+                    raw_entries[idx].liquidity_rank = Some(rank_1based);
+                    if rank_1based <= config.dt1_top_n {
+                        raw_entries[idx].money_tier = QmvMoneyTier::Dt1;
+                        dt1_symbols.push(raw_entries[idx].symbol.clone());
+                    } else if rank_1based <= config.dt2_max_rank {
+                        raw_entries[idx].money_tier = QmvMoneyTier::Dt2;
+                        dt2_symbols.push(raw_entries[idx].symbol.clone());
+                    } else {
+                        raw_entries[idx].money_tier = QmvMoneyTier::Dt3;
+                    }
+                }
+
+                let active_symbol_count = raw_entries.len();
+                let dt3_count =
+                    active_symbol_count.saturating_sub(dt1_symbols.len() + dt2_symbols.len());
+                raw_entries.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+
+                snapshots.push(PitQuarterlyTierSnapshot {
+                    year: cur_y,
+                    quarter: cur_q,
+                    quarter_label: format!("{cur_y}-Q{cur_q}"),
+                    effective_from_ts: q_start_ts,
+                    active_symbol_count,
+                    dt1_symbols,
+                    dt2_symbols,
+                    dt3_count,
+                    entries: raw_entries,
+                });
+            }
+
+            if cur_q == 4 {
+                cur_y += 1;
+                cur_q = 1;
+            } else {
+                cur_q += 1;
+            }
+        }
+
+        Self { config, snapshots }
+    }
+
+    /// Returns the most recent Point-in-Time quarterly snapshot effective at `timestamp` (`effective_from_ts <= ts`).
+    #[must_use]
+    pub fn snapshot_at(&self, timestamp: i64) -> Option<&PitQuarterlyTierSnapshot> {
+        if self.snapshots.is_empty() {
+            return None;
+        }
+        let ts_sec = normalize_candle_ts_sec(timestamp);
+        let idx = self
+            .snapshots
+            .partition_point(|s| s.effective_from_ts <= ts_sec);
+        if idx > 0 {
+            Some(&self.snapshots[idx - 1])
+        } else {
+            self.snapshots.first()
+        }
+    }
+
+    /// Looks up a symbol's exact Point-in-Time entry at `timestamp`.
+    #[must_use]
+    pub fn entry_at(&self, ticker_or_symbol: &str, timestamp: i64) -> Option<&PitSymbolTierEntry> {
+        self.snapshot_at(timestamp)?.lookup(ticker_or_symbol)
+    }
+
+    /// Resolves a symbol's Point-in-Time `QmvMoneyTier` at `timestamp`, defaulting unlisted/penny tickers to `Dt3`.
+    #[must_use]
+    pub fn tier_at(&self, ticker_or_symbol: &str, timestamp: i64) -> QmvMoneyTier {
+        self.entry_at(ticker_or_symbol, timestamp)
+            .map_or(QmvMoneyTier::Dt3, |e| e.money_tier)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10806,5 +11293,211 @@ mod tests {
             QmvLiquidityTier::from_avg_vol_20(2_500_000.0),
             QmvLiquidityTier::High1MPlus
         );
+    }
+
+    #[test]
+    fn pit_quarterly_universe_enforces_no_lookahead_penny_gate_and_delisting_exit() {
+        let mk_series = |start_ymd: (i32, u32, u32),
+                         days: usize,
+                         adj_px: f64,
+                         raw_px: f64,
+                         vol: f64|
+         -> (Vec<crate::model::Candle>, Vec<crate::model::Candle>) {
+            let base_d = crate::data::days_from_civil(start_ymd.0, start_ymd.1, start_ymd.2);
+            let mut adj = Vec::with_capacity(days);
+            let mut raw = Vec::with_capacity(days);
+            let mut d = base_d;
+            for i in 0..days {
+                while crate::data::weekday_from_days(d) >= 5 {
+                    d += 1;
+                }
+                let ts = d * 86_400;
+                let jit = 1.0 + ((i % 7) as f64 - 3.0) * 0.008;
+                let v_jit = vol * (0.75 + ((i % 5) as f64) * 0.15);
+                adj.push(crate::model::Candle {
+                    timestamp: ts,
+                    date_label: crate::data::format_utc_date(ts),
+                    open: adj_px * jit * 0.995,
+                    high: adj_px * jit * 1.01,
+                    low: adj_px * jit * 0.99,
+                    close: adj_px * jit,
+                    volume: v_jit,
+                });
+                raw.push(crate::model::Candle {
+                    timestamp: ts,
+                    date_label: crate::data::format_utc_date(ts),
+                    open: raw_px * jit * 0.995,
+                    high: raw_px * jit * 1.01,
+                    low: raw_px * jit * 0.99,
+                    close: raw_px * jit,
+                    volume: v_jit,
+                });
+                d += 1;
+            }
+            (adj, raw)
+        };
+
+        // 1. HPG: split-adjusted 1,800 VND in 2010, but nominal raw board price = 38,000 VND (>= 10k) -> MUST be DT1!
+        let (hpg_adj, hpg_raw) = mk_series((2009, 9, 1), 320, 1_800.0, 38_000.0, 2_500_000.0);
+        // 2. DVD (Delisted after Q3/2010): active in 2009..May 2010, then delisted -> in 2010-Q1 & Q2 DT1/DT2, absent by 2010-Q4!
+        let (dvd_adj, dvd_raw) = mk_series((2009, 9, 1), 170, 22_000.0, 22_000.0, 1_500_000.0);
+        // 3. PENNY (ITA): massive volume (8M shares) so huge turnover, MUST still be locked to DT3 because raw_close = 7,500 < 10,000 VND!
+        let (ita_adj, ita_raw) = mk_series((2009, 9, 1), 320, 7_500.0, 7_500.0, 8_000_000.0);
+        // 4. VHM (Future IPO in July 2010): MUST NOT appear in 2010-Q1 or 2010-Q2 (zero look-ahead)!
+        let (vhm_adj, vhm_raw) = mk_series((2010, 7, 5), 140, 85_000.0, 85_000.0, 3_000_000.0);
+
+        let feeds = [
+            PitUniverseFeedInput {
+                symbol: "HOSE:HPG",
+                adjusted_candles: &hpg_adj,
+                raw_unadjusted_candles: Some(&hpg_raw),
+            },
+            PitUniverseFeedInput {
+                symbol: "HOSE:DVD",
+                adjusted_candles: &dvd_adj,
+                raw_unadjusted_candles: Some(&dvd_raw),
+            },
+            PitUniverseFeedInput {
+                symbol: "HOSE:ITA",
+                adjusted_candles: &ita_adj,
+                raw_unadjusted_candles: Some(&ita_raw),
+            },
+            PitUniverseFeedInput {
+                symbol: "HOSE:VHM",
+                adjusted_candles: &vhm_adj,
+                raw_unadjusted_candles: Some(&vhm_raw),
+            },
+        ];
+
+        let cfg = PitQuarterConfig {
+            lookback_sessions: 60,
+            min_active_sessions: 20,
+            min_nominal_price_vnd: 10_000.0,
+            min_avg_volume_shares: 10_000.0,
+            dt1_top_n: 2,
+            dt2_max_rank: 3,
+        };
+        let table = PitQuarterlyUniverseTable::build(&feeds, cfg);
+
+        let ts_2010_q1 = crate::data::days_from_civil(2010, 1, 15) * 86_400;
+        assert_eq!(table.tier_at("HPG", ts_2010_q1), QmvMoneyTier::Dt1);
+        assert_eq!(table.tier_at("DVD", ts_2010_q1), QmvMoneyTier::Dt1);
+        assert_eq!(
+            table.tier_at("ITA", ts_2010_q1),
+            QmvMoneyTier::Dt3,
+            "Nominal < 10,000 VND stock must be forced to DT3 despite huge turnover"
+        );
+        assert!(
+            table.entry_at("VHM", ts_2010_q1).is_none(),
+            "Future IPO VHM must not leak into 2010-Q1"
+        );
+
+        let ts_2010_q4 = crate::data::days_from_civil(2010, 10, 15) * 86_400;
+        assert!(
+            table.entry_at("DVD", ts_2010_q4).is_none(),
+            "Delisted DVD must naturally exit PIT universe by 2010-Q4"
+        );
+        assert_eq!(table.tier_at("VHM", ts_2010_q4), QmvMoneyTier::Dt1);
+    }
+
+    #[test]
+    fn pit_quarterly_universe_handles_pre_quarter_stock_split_crossing_10k_and_missing_raw_bars() {
+        // Stock A (`SPL`): trades at 18,000 VND nominal (adj = 9,000) in Q1, then executes a 2:1 stock
+        // split right before 2015-Q3 (`2015-06-29`), dropping nominal board price to 9,200 VND (< 10,000 VND)!
+        // Stock B (`GAP`): trades at 24,000 VND nominal (adj = 4,000), with missing early raw bars -> must
+        // reconstruct 24,000 VND nominal via ratio scaling instead of falling back to split-adjusted 4,000 VND!
+        let mut spl_adj = Vec::new();
+        let mut spl_raw = Vec::new();
+        let mut gap_adj = Vec::new();
+        let mut gap_raw = Vec::new();
+        let base_d = crate::data::days_from_civil(2015, 1, 5);
+        let split_d = crate::data::days_from_civil(2015, 6, 29);
+        let mut d = base_d;
+        for i in 0..140_usize {
+            while crate::data::weekday_from_days(d) >= 5 {
+                d += 1;
+            }
+            let ts = d * 86_400;
+            let jit = 1.0 + ((i % 5) as f64 - 2.0) * 0.006;
+            let vol = 1_200_000.0 * (0.8 + (i % 4) as f64 * 0.15);
+            spl_adj.push(crate::model::Candle {
+                timestamp: ts,
+                date_label: crate::data::format_utc_date(ts),
+                open: 9_100.0 * jit,
+                high: 9_300.0 * jit,
+                low: 9_000.0 * jit,
+                close: 9_200.0 * jit,
+                volume: vol,
+            });
+            let spl_nom = if d >= split_d { 9_200.0 } else { 18_400.0 };
+            spl_raw.push(crate::model::Candle {
+                timestamp: ts,
+                date_label: crate::data::format_utc_date(ts),
+                open: spl_nom * 0.99,
+                high: spl_nom * 1.01,
+                low: spl_nom * 0.98,
+                close: spl_nom,
+                volume: vol,
+            });
+
+            gap_adj.push(crate::model::Candle {
+                timestamp: ts,
+                date_label: crate::data::format_utc_date(ts),
+                open: 3_950.0 * jit,
+                high: 4_080.0 * jit,
+                low: 3_920.0 * jit,
+                close: 4_000.0 * jit,
+                volume: vol,
+            });
+            if (45..=95).contains(&i) {
+                gap_raw.push(crate::model::Candle {
+                    timestamp: ts,
+                    date_label: crate::data::format_utc_date(ts),
+                    open: 23_800.0 * jit,
+                    high: 24_400.0 * jit,
+                    low: 23_600.0 * jit,
+                    close: 24_000.0 * jit,
+                    volume: vol,
+                });
+            }
+            d += 1;
+        }
+
+        let feeds = [
+            PitUniverseFeedInput {
+                symbol: "HOSE:SPL",
+                adjusted_candles: &spl_adj,
+                raw_unadjusted_candles: Some(&spl_raw),
+            },
+            PitUniverseFeedInput {
+                symbol: "HOSE:GAP",
+                adjusted_candles: &gap_adj,
+                raw_unadjusted_candles: Some(&gap_raw),
+            },
+        ];
+        let cfg = PitQuarterConfig {
+            lookback_sessions: 50,
+            min_active_sessions: 20,
+            min_nominal_price_vnd: 10_000.0,
+            min_avg_volume_shares: 10_000.0,
+            dt1_top_n: 2,
+            dt2_max_rank: 3,
+        };
+        let table = PitQuarterlyUniverseTable::build(&feeds, cfg);
+
+        // Before split (2015-Q2, effective 2015-04-01): SPL nominal is 18,400 VND >= 10k -> DT1;
+        // GAP reconstructs ~24,000 VND nominal despite missing early/late raw bars -> DT1!
+        let ts_q2 = crate::data::days_from_civil(2015, 4, 10) * 86_400;
+        assert_eq!(table.tier_at("SPL", ts_q2), QmvMoneyTier::Dt1);
+        assert_eq!(table.tier_at("GAP", ts_q2), QmvMoneyTier::Dt1);
+
+        // After 2:1 split right before 2015-Q3 (`2015-06-29` -> 9,200 VND < 10k): SPL is strictly demoted to DT3!
+        let ts_q3 = crate::data::days_from_civil(2015, 7, 10) * 86_400;
+        assert_eq!(
+            table.tier_at("SPL", ts_q3),
+            QmvMoneyTier::Dt3,
+            "Post-split nominal < 10,000 VND stock before quarter boundary must demote to DT3"
+        );
+        assert_eq!(table.tier_at("GAP", ts_q3), QmvMoneyTier::Dt1);
     }
 }

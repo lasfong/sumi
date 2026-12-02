@@ -58,9 +58,10 @@ pub use qmv_breadth::{
     compute_qmv_market_breadth_bb,
 };
 pub use qmv_universe::{
-    QMV_DT1_SUMI_SYMBOLS, QMV_SYMBOL_PROFILES, QMV30_SYMBOLS, QMV60_SYMBOLS, QmvLiquidityTier,
-    QmvMoneyTier, QmvPriceTier, QmvSector, QmvSectorGroup, QmvSymbolProfile, YUMEKO_CORE10_SYMBOLS,
-    is_vn_exchange, lookup_qmv_profile,
+    PitQuarterConfig, PitQuarterlyTierSnapshot, PitQuarterlyUniverseTable, PitSymbolTierEntry,
+    PitUniverseFeedInput, QMV_DT1_SUMI_SYMBOLS, QMV_SYMBOL_PROFILES, QMV30_SYMBOLS, QMV60_SYMBOLS,
+    QmvLiquidityTier, QmvMoneyTier, QmvPriceTier, QmvSector, QmvSectorGroup, QmvSymbolProfile,
+    YUMEKO_CORE10_SYMBOLS, is_vn_exchange, lookup_qmv_profile, resolve_vn_sector_and_group,
 };
 pub use universe::{
     CoverageStatus, MemberStatus, SessionDate, UniverseCoverageReport, UniverseDefinition,

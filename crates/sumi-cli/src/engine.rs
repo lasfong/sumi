@@ -15,8 +15,9 @@ use sumi_core::scanner::breadth::{
     BreadthFeedInput, MarketBreadthSnapshot, compute_market_breadth_and_rrg,
 };
 use sumi_core::scanner::{
-    ConfluenceWeightProfile, PrecomputedCatalogMatrix, SIGNAL_CATALOG, SignalOutputType,
-    catalog_entry_index, evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
+    ConfluenceWeightProfile, PitQuarterConfig, PitQuarterlyUniverseTable, PitUniverseFeedInput,
+    PrecomputedCatalogMatrix, QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType, catalog_entry_index,
+    evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile, resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey,
@@ -215,18 +216,42 @@ pub fn analyze_kt01_headless(
         .unwrap_or_else(default_market_db_path);
     let store = market_path
         .is_file()
-        .then(|| SqliteMarketStore::open(&market_path).ok())
+        .then(|| SqliteMarketStore::open_readonly(&market_path).ok())
         .flatten();
     let bridge = match yumeko_db_override {
         Some(p) => YumekoReadOnlyBridge::new(p.to_path_buf(), None),
         None => YumekoReadOnlyBridge::discover_default(),
     };
 
-    let topdown = bridge
-        .load_topdown_context(&sym.ticker(), as_of)
-        .map_err(|e| e.to_string())?;
+    // BUG-YMK-023: Resolve effective final bar date FIRST so Top-Down QMV Blackbox never leaks dates > verdict.as_of!
     let daily_bars = load_daily_bars_with_dnse_stitch(store.as_ref(), &bridge, &sym, as_of);
-    let h1_query_mode = match as_of.and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms) {
+    let inferred_bar_as_of = daily_bars.last().and_then(|b| {
+        chrono::TimeZone::timestamp_millis_opt(&chrono::Utc, b.timestamp)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+    });
+    let effective_as_of_str: Option<String> = match (
+        as_of
+            .map(str::trim)
+            .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()),
+        inferred_bar_as_of,
+    ) {
+        (Some(exp), Some(bar_dt)) => Some(if bar_dt.as_str() < exp {
+            bar_dt
+        } else {
+            exp.to_owned()
+        }),
+        (Some(exp), None) => Some(exp.to_owned()),
+        (None, Some(bar_dt)) => Some(bar_dt),
+        (None, None) => None,
+    };
+    let topdown = bridge
+        .load_topdown_context(&sym.ticker(), effective_as_of_str.as_deref())
+        .map_err(|e| e.to_string())?;
+    let h1_query_mode = match effective_as_of_str
+        .as_deref()
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms)
+    {
         Some(cut) => BarQueryMode::Forward {
             before_ms: cut.saturating_add(1),
         },
@@ -251,7 +276,7 @@ pub fn analyze_kt01_headless(
         hourly_bars.as_deref(),
         None,
         Some(&topdown),
-        as_of,
+        effective_as_of_str.as_deref(),
     )
     .map_err(|e| e.to_string())?;
 
@@ -292,7 +317,7 @@ pub fn run_mtf_screen_headless(
             rows: Vec::new(),
         });
     }
-    let store = SqliteMarketStore::open(&market_path).map_err(|e| e.to_string())?;
+    let store = SqliteMarketStore::open_readonly(&market_path).map_err(|e| e.to_string())?;
     let local_funda_map = store.list_fundamentals_map().unwrap_or_default();
     let bridge = YumekoReadOnlyBridge::discover_default();
     let yumeko_val_map = bridge
@@ -323,8 +348,90 @@ pub fn run_mtf_screen_headless(
         _ => None,
     };
     let hits = store
-        .search_local_symbols("", ex_filter, 600)
+        .search_local_symbols("", ex_filter, 2_500)
         .map_err(|e| e.to_string())?;
+    let unadj_map = store
+        .load_vn_unadjusted_close_map(cutoff_ms)
+        .unwrap_or_default();
+    let want_pit_scope = matches!(
+        scope_upper.as_str(),
+        "PIT_DT1_DT2" | "PIT_DT1" | "DT1_DT2" | "DT1"
+    );
+    let pit_allowed: Option<std::collections::HashSet<String>> = if want_pit_scope {
+        struct PitBuf {
+            sym: String,
+            adj: Vec<Candle>,
+            raw: Vec<Candle>,
+        }
+        let mut bufs = Vec::new();
+        for h in &hits {
+            if h.market_type == "index"
+                || h.market_type == "futures"
+                || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+            {
+                continue;
+            }
+            let Ok(sk) = SymbolKey::parse(&h.ticker) else {
+                continue;
+            };
+            let Ok(ap) = store.query_bars(
+                &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                query_mode,
+                140,
+            ) else {
+                continue;
+            };
+            if ap.bars.len() < 40 {
+                continue;
+            }
+            let rp = store
+                .query_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted),
+                    query_mode,
+                    80,
+                )
+                .map(|r| {
+                    r.bars
+                        .iter()
+                        .map(|b| b.to_core_candle(Interval::D1))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            bufs.push(PitBuf {
+                sym: sk.symbol.to_ascii_uppercase(),
+                adj: ap
+                    .bars
+                    .iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect(),
+                raw: rp,
+            });
+        }
+        let feeds: Vec<PitUniverseFeedInput<'_>> = bufs
+            .iter()
+            .map(|b| PitUniverseFeedInput {
+                symbol: &b.sym,
+                adjusted_candles: &b.adj,
+                raw_unadjusted_candles: (!b.raw.is_empty()).then_some(b.raw.as_slice()),
+            })
+            .collect();
+        let tbl = PitQuarterlyUniverseTable::build(&feeds, PitQuarterConfig::default());
+        let dt1_only = matches!(scope_upper.as_str(), "PIT_DT1" | "DT1");
+        let mut set = std::collections::HashSet::new();
+        for b in &bufs {
+            let ts = b.adj.last().map_or(0, |c| c.timestamp);
+            let t = tbl.tier_at(&b.sym, ts);
+            if (dt1_only && t == QmvMoneyTier::Dt1)
+                || (!dt1_only && matches!(t, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2))
+            {
+                set.insert(b.sym.clone());
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
 
     let req_indices: Vec<usize> = params
         .signal_ids
@@ -336,16 +443,33 @@ pub fn run_mtf_screen_headless(
     let mut scanned = 0usize;
     let mut rows = Vec::new();
     for h in hits {
-        if h.market_type == "index" || h.market_type == "futures" {
+        if h.market_type == "index"
+            || h.market_type == "futures"
+            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+        {
             continue;
         }
         if !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM") {
+            continue;
+        }
+        let sym_upper_chk = h.symbol.to_ascii_uppercase();
+        if let Some(ref pset) = pit_allowed
+            && !pset.contains(&sym_upper_chk)
+        {
             continue;
         }
         if scope_upper == "QMV30" && !lookup_qmv_profile(&h.symbol).is_some_and(|p| p.in_qmv30) {
             continue;
         }
         if scope_upper == "QMV60" && !lookup_qmv_profile(&h.symbol).is_some_and(|p| p.in_qmv60) {
+            continue;
+        }
+        if matches!(scope_upper.as_str(), "QMV30" | "QMV60")
+            && unadj_map
+                .get(&h.ticker)
+                .or_else(|| unadj_map.get(&sym_upper_chk))
+                .is_some_and(|&p| p > 0.0 && p < 10_000.0)
+        {
             continue;
         }
         let Ok(sym) = SymbolKey::parse(&h.ticker) else {
@@ -544,7 +668,7 @@ pub fn run_backtest_headless(
     let market_path = market_db_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_market_db_path);
-    let store = SqliteMarketStore::open(&market_path).map_err(|e| e.to_string())?;
+    let store = SqliteMarketStore::open_readonly(&market_path).map_err(|e| e.to_string())?;
     let mut bars = store
         .query_bars(
             &SeriesKey::new(&sym, iv, Adjustment::Splits),
@@ -656,17 +780,23 @@ pub fn compute_breadth_rrg_headless(
     if !market_path.is_file() {
         return Ok(MarketBreadthSnapshot::default());
     }
-    let store = SqliteMarketStore::open(&market_path).map_err(|e| e.to_string())?;
+    let store = SqliteMarketStore::open_readonly(&market_path).map_err(|e| e.to_string())?;
     let cutoff_ts = as_of
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .and_then(|d| d.and_hms_opt(23, 59, 59))
         .map(|dt| dt.and_utc().timestamp());
 
+    let breadth_qmode = match cutoff_ts {
+        Some(ts_s) => BarQueryMode::Forward {
+            before_ms: ts_s.saturating_mul(1_000).saturating_add(1_000),
+        },
+        None => BarQueryMode::Init,
+    };
     let bench_sym = SymbolKey::new("HOSE", "VNINDEX").map_err(|e| e.to_string())?;
     let bench_bars = store
         .query_bars(
             &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
-            BarQueryMode::Init,
+            breadth_qmode,
             400,
         )
         .map(|r| r.bars)
@@ -677,13 +807,14 @@ pub fn compute_breadth_rrg_headless(
         .collect();
 
     let hits = store
-        .search_local_symbols("", None, 500)
+        .search_local_symbols("", None, 2_500)
         .map_err(|e| e.to_string())?;
     let mut owned: Vec<(String, String, String, Vec<Candle>)> = Vec::new();
     for h in hits {
         if h.market_type == "index"
             || h.market_type == "futures"
             || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
         {
             continue;
         }
@@ -692,7 +823,7 @@ pub fn compute_breadth_rrg_headless(
         };
         let Ok(res) = store.query_bars(
             &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
-            BarQueryMode::Init,
+            breadth_qmode,
             260,
         ) else {
             continue;
@@ -700,8 +831,9 @@ pub fn compute_breadth_rrg_headless(
         if res.bars.len() < 40 {
             continue;
         }
+        let (_, fallback_sec) = resolve_vn_sector_and_group(&sym.symbol);
         let sector_lbl = lookup_qmv_profile(&sym.symbol)
-            .map_or("Khác", |p| p.sector.label_vi())
+            .map_or_else(|| fallback_sec.label_vi(), |p| p.sector.label_vi())
             .to_owned();
         let candles: Vec<Candle> = res
             .bars
@@ -729,5 +861,152 @@ pub fn compute_breadth_rrg_headless(
         Timeframe::D1,
         "VNINDEX",
         cutoff_ts,
+    ))
+}
+
+/// Builds a full-market (`HOSE + HNX + UPCOM`, `2008 → 2026+`) [`sumi_core::backtest::AutonomousTraderSim`]
+/// from `SqliteMarketStore` (`Adjustment::Splits` + `Adjustment::Unadjusted`) plus optional read-only
+/// `Yumeko qmv_real` series where available.
+pub fn build_autonomous_trader_sim_from_store(
+    market_db_override: Option<&Path>,
+    pit_cfg: sumi_core::scanner::PitQuarterConfig,
+) -> Result<sumi_core::backtest::AutonomousTraderSim, String> {
+    let db_path = market_db_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_market_db_path);
+    let store = SqliteMarketStore::open_readonly(&db_path).map_err(|e| e.to_string())?;
+
+    let vni_key = SymbolKey::new("HOSE", "VNINDEX").map_err(|e| e.to_string())?;
+    let vni_bars = store
+        .query_bars(
+            &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits),
+            BarQueryMode::Init,
+            8_000,
+        )
+        .map_err(|e| e.to_string())?
+        .bars;
+    if vni_bars.len() < 100 {
+        return Err("VNINDEX series in sumi_market.db has < 100 bars".to_owned());
+    }
+    let vni_candles: Vec<Candle> = vni_bars
+        .iter()
+        .map(|b| b.to_core_candle(Interval::D1))
+        .collect();
+
+    let bridge = YumekoReadOnlyBridge::discover_default();
+    let bridge_ok = bridge.is_available();
+
+    let hits = store
+        .search_local_symbols("", None, 2_000)
+        .map_err(|e| e.to_string())?;
+
+    let mut inputs = Vec::with_capacity(hits.len());
+    for h in hits {
+        if h.market_type == "index"
+            || h.market_type == "futures"
+            || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+        {
+            continue;
+        }
+        if sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol) {
+            continue;
+        }
+        let Ok(sym_key) = SymbolKey::parse(&h.ticker) else {
+            continue;
+        };
+        let Ok(adj_res) = store.query_bars(
+            &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
+            BarQueryMode::Init,
+            7_000,
+        ) else {
+            continue;
+        };
+        if adj_res.bars.len() < 40 {
+            continue;
+        }
+        let raw_bars = store
+            .query_bars(
+                &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
+                BarQueryMode::Init,
+                7_000,
+            )
+            .map(|r| r.bars)
+            .unwrap_or_default();
+
+        let adj_candles: Vec<Candle> = adj_res
+            .bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+        let raw_candles: Vec<Candle> = raw_bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+
+        let venue_limit_pct = match h.exchange.as_str() {
+            "UPCOM" => 0.15,
+            "HNX" => 0.10,
+            _ => 0.07,
+        };
+
+        let mut qmv_real_by_ts = std::collections::HashMap::new();
+        if bridge_ok
+            && lookup_qmv_profile(&sym_key.symbol).is_some_and(|p| p.in_qmv60)
+            && let Ok(q_ser) = bridge.load_qmv_stock_series(&sym_key.symbol, None)
+            && q_ser.source_provenance == "qmv_real"
+        {
+            for pt in q_ser.stock_bb {
+                let ts_sec = pt.timestamp_ms.div_euclid(1_000);
+                let stars_est = match (pt.tmc, pt.tma20, pt.tma50, pt.dspi) {
+                    (Some(tmc), Some(t20), Some(t50), dspi_opt) => {
+                        let mut sc = 0.0_f64;
+                        if tmc > t20 {
+                            sc += 2.0;
+                        }
+                        if tmc > t50 {
+                            sc += 1.5;
+                        }
+                        if t20 >= t50 {
+                            sc += 1.0;
+                        }
+                        if dspi_opt.unwrap_or(0.0) > 0.0 {
+                            sc += 0.5;
+                        }
+                        Some(sc.clamp(0.0, 5.0))
+                    }
+                    _ => None,
+                };
+                let money_in = pt.tmc.zip(pt.tma20).is_some_and(|(tmc, t20)| tmc > t20);
+                qmv_real_by_ts.insert(
+                    ts_sec,
+                    sumi_core::backtest::QmvRealDailyObs {
+                        tmc: pt.tmc,
+                        tma20: pt.tma20,
+                        tma50: pt.tma50,
+                        dspi: pt.dspi,
+                        mpicp_all: pt.mpicp_all,
+                        trading_score: stars_est,
+                        money_in_today: money_in,
+                        reversal_up_t_plus: pt.dspi.is_some_and(|d| d > 0.0),
+                    },
+                );
+            }
+        }
+
+        inputs.push(sumi_core::backtest::AutonomousSymbolInput {
+            ticker: h.ticker,
+            symbol: sym_key.symbol,
+            exchange: h.exchange,
+            venue_limit_pct,
+            adjusted_candles: adj_candles,
+            raw_unadjusted_candles: raw_candles,
+            qmv_real_by_ts,
+        });
+    }
+
+    Ok(sumi_core::backtest::AutonomousTraderSim::new(
+        &vni_candles,
+        &inputs,
+        pit_cfg,
     ))
 }

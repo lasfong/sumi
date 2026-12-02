@@ -111,7 +111,23 @@ fn is_index_or_derivatives_symbol(symbol_opt: Option<&str>) -> bool {
     let sym = upper.split(':').next_back().unwrap_or(&upper);
     matches!(
         sym,
-        "VNINDEX" | "VN30" | "HNXINDEX" | "HNX30" | "UPCOMINDEX" | "SPX" | "NDX" | "DJI" | "DXY"
+        "VNINDEX"
+            | "VN30"
+            | "VNXALL"
+            | "VN100"
+            | "VNX50"
+            | "VNMID"
+            | "VNSML"
+            | "VNFINLEAD"
+            | "VNDIAMOND"
+            | "HNXINDEX"
+            | "HNX30"
+            | "UPCOMINDEX"
+            | "UPINDEX"
+            | "SPX"
+            | "NDX"
+            | "DJI"
+            | "DXY"
     ) || sym.starts_with("VN30F")
         || sym.starts_with("VN100F")
 }
@@ -481,25 +497,35 @@ pub fn compute_fox_dna_profile_for_symbol(
 
     let recommended_playbooks = match behavioral_class {
         FoxBehavioralClass::BoCungManipulated => vec!["AVOID_BO_CUNG".to_owned()],
-        FoxBehavioralClass::TraDaPennyUnder10k => vec!["S7".to_owned(), "S3".to_owned()],
+        FoxBehavioralClass::TraDaPennyUnder10k => vec!["AVOID_PENNY_DT3".to_owned()],
         FoxBehavioralClass::Dt1InstitutionalLeader => {
             vec![
-                "S9".to_owned(),
                 "S3".to_owned(),
                 "S10".to_owned(),
+                "S8".to_owned(),
+                "S1".to_owned(),
                 "S2".to_owned(),
             ]
         }
         FoxBehavioralClass::Dt3SpeculativeHighBeta => {
-            vec!["S10".to_owned(), "S3".to_owned(), "S4".to_owned()]
+            vec!["AVOID_PENNY_DT3".to_owned()]
         }
         FoxBehavioralClass::Dt2SwingMidcap => {
-            vec![
-                "S1".to_owned(),
-                "S10".to_owned(),
-                "S9".to_owned(),
-                "S5".to_owned(),
-            ]
+            if bull_trap_t3_rate_pct >= 48.0 {
+                vec![
+                    "S8".to_owned(),
+                    "S3".to_owned(),
+                    "S10".to_owned(),
+                    "S7".to_owned(),
+                ]
+            } else {
+                vec![
+                    "S10".to_owned(),
+                    "S5".to_owned(),
+                    "S3".to_owned(),
+                    "S1".to_owned(),
+                ]
+            }
         }
     };
 
@@ -658,13 +684,53 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         }
     }
 
-    let qmv_vpa = vpa_all[last_idx];
-    let qmv_zones = zones_all[last_idx];
-    let qmv_cycle = cycle_all[last_idx];
-    let qmv_regime_div = reg_all[last_idx];
-    let qmv_blackbox = bb_all.bars[last_idx];
-    let pa_medio = medio_all[last_idx];
-    let pa_nukida = nukida_all[last_idx];
+    let mut diag = QmvPaUnifiedDiagnosis {
+        bar_count: candles.len(),
+        last_close: candles[last_idx].close,
+        qmv_vpa: vpa_all[last_idx],
+        qmv_zones: zones_all[last_idx],
+        qmv_cycle: cycle_all[last_idx],
+        qmv_regime_div: reg_all[last_idx],
+        qmv_blackbox: bb_all.bars[last_idx],
+        pa_medio: medio_all[last_idx],
+        pa_nukida: nukida_all[last_idx],
+        fox_dna,
+        blackbox_proxy_reliability: proxy_reliability,
+        action_stance: String::new(),
+        action_label_vi: String::new(),
+        fox_advocate_warnings: Vec::new(),
+    };
+    recompute_diagnosis_after_blackbox_override(
+        &mut diag,
+        candles,
+        symbol_opt.is_some(),
+        is_derivatives_t0,
+        false,
+    );
+    Some(diag)
+}
+
+/// Re-evaluates `action_stance`, `action_label_vi`, and `fox_advocate_warnings` using the Unified
+/// Vietnam Master–Servant Hierarchy (`QMV Macro/Cycle -> Medio Structure -> Nukida Trigger`).
+///
+/// Must also be called whenever `diag.qmv_blackbox` is upgraded in-place with authentic `Yumeko qmv_real`
+/// (`has_qmv_real_override = true`) so `VN30` pillars and Banks immediately unlock `4★–5★` stances
+/// instead of staying frozen at the `<= 3★` Proxy cap (Bottleneck #6 Fix).
+pub fn recompute_diagnosis_after_blackbox_override(
+    diag: &mut QmvPaUnifiedDiagnosis,
+    candles: &[Candle],
+    symbol_known: bool,
+    is_derivatives_t0: bool,
+    has_qmv_real_override: bool,
+) {
+    let last_px = diag.last_close;
+    let qmv_vpa = diag.qmv_vpa;
+    let qmv_zones = diag.qmv_zones;
+    let qmv_cycle = diag.qmv_cycle;
+    let qmv_regime_div = diag.qmv_regime_div;
+    let qmv_blackbox = diag.qmv_blackbox;
+    let pa_medio = diag.pa_medio;
+    let pa_nukida = diag.pa_nukida;
 
     let in_bear_cycle = matches!(
         qmv_cycle.node,
@@ -672,25 +738,56 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
             | QmvCycleNode::Node7Redistrib
             | QmvCycleNode::Node8MarkdownPanic
     );
-    let medio_downtrend = pa_medio.trend == MedioTrendState::Downtrend;
-    let is_dt3_speculative_blocked = symbol_opt.is_some()
+    let flow_strong = qmv_blackbox.stars >= 4
+        || (!has_qmv_real_override
+            && diag.blackbox_proxy_reliability == QmvProxyReliabilityTier::DistortedAtcPillar
+            && qmv_blackbox.stars >= 3
+            && qmv_blackbox.tmc > qmv_blackbox.tma20
+            && qmv_blackbox.z50_safe_t20 >= 50.0);
+
+    // Conflict #2 Fix (VN Master-Servant): When QMV Cycle is already in confirmed Stage-D / Markup
+    // (`Node 1/2/3`) with strong institutional flow, a slightly lagging Medio `imp_keylevel` (`<= 2.5%` overhead)
+    // permits an early `1/3` probe rather than a blind hard veto.
+    let medio_stage_d_override = !is_derivatives_t0
+        && !in_bear_cycle
+        && matches!(
+            qmv_cycle.node,
+            QmvCycleNode::Node1BreakoutStageD
+                | QmvCycleNode::Node2Reaccum
+                | QmvCycleNode::Node3MarkupAcceleration
+        )
+        && flow_strong
+        && pa_medio
+            .imp_keylevel
+            .is_some_and(|kl| last_px >= kl * 0.975);
+    let medio_downtrend_veto =
+        pa_medio.trend == MedioTrendState::Downtrend && !medio_stage_d_override;
+
+    let is_dt3_speculative_blocked = symbol_known
         && !is_derivatives_t0
         && matches!(
-            fox_dna.behavioral_class,
+            diag.fox_dna.behavioral_class,
             FoxBehavioralClass::Dt3SpeculativeHighBeta | FoxBehavioralClass::TraDaPennyUnder10k
         );
-    // S2 Safe Bottom (`Bắt đáy an toàn`) is strictly restricted to `DT1` institutional leaders (`v3.2.1` Audit §5.1.5)
-    // (or anonymous blind-mode drills where `symbol_opt.is_none()`).
-    let s2_tier_eligible = symbol_opt.is_none()
-        || fox_dna.behavioral_class == FoxBehavioralClass::Dt1InstitutionalLeader;
+    let s2_tier_eligible = !symbol_known
+        || diag.fox_dna.behavioral_class == FoxBehavioralClass::Dt1InstitutionalLeader;
     let valid_s2_bottom = s2_tier_eligible
         && is_valid_s2_safe_bottom_at_last_bar(candles, &qmv_cycle, &qmv_regime_div, &qmv_vpa);
 
+    // Conflict #5 Fix: Setup-specific structural Reward:Risk instead of 55-bar box floor choke!
+    let nukida_rr_ok = pa_nukida.active_123bo.is_some() && pa_nukida.room_to_opp_r >= 1.15;
+    let choch_rr_ok = pa_medio.pullback_ended_trigger
+        && pa_medio
+            .borrowed_tight_sl
+            .is_some_and(|sl| last_px > sl * 1.005);
+    let zone_rr_ok = qmv_zones.causal_rr_ratio.unwrap_or(1.5) >= 1.0;
+    let any_rr_ok = nukida_rr_ok || choch_rr_ok || zone_rr_ok;
+
     let mut warnings = Vec::new();
-    if fox_dna.is_bo_cung_manipulated {
+    if diag.fox_dna.is_bo_cung_manipulated {
         warnings.push(format!(
             "Mã có dấu hiệu Bo cung / Quay tay (CV30 Vol = {:.2} < 0.18) — hệ thống VPA bị nhiễu.",
-            fox_dna.volume_cv_30
+            diag.fox_dna.volume_cv_30
         ));
     }
     if is_dt3_speculative_blocked {
@@ -699,13 +796,14 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 .to_owned(),
         );
     }
-    if symbol_opt.is_some()
+    if symbol_known
         && !is_derivatives_t0
-        && let Some(proxy_warn) = proxy_reliability.warning_vi()
+        && !has_qmv_real_override
+        && let Some(proxy_warn) = diag.blackbox_proxy_reliability.warning_vi()
     {
         warnings.push(proxy_warn.to_owned());
     }
-    if in_bear_cycle || medio_downtrend {
+    if in_bear_cycle || medio_downtrend_veto {
         if is_derivatives_t0 {
             warnings.push(format!(
                 "Cấu trúc giảm ({:?} / Medio {:?}) — trên tài sản T+0 chỉ ưu tiên canh SHORT theo S11 hoặc đảo chiều Ngón Tay >= 2.5R.",
@@ -717,10 +815,15 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 qmv_cycle.node, pa_medio.trend
             ));
         }
+    } else if medio_stage_d_override && pa_medio.trend == MedioTrendState::Downtrend {
+        warnings.push(
+            "QMV Chu kỳ Pha D & Dòng tiền đã xác nhận mạnh trong khi Keylevel cũ Medio còn sát phía trên (≤2.5%) — chỉ thăm dò tối đa Lô 1 (1/3)."
+                .to_owned(),
+        );
     }
     if pa_medio.in_no_mans_land {
         warnings.push(
-            "Giá đang lơ lửng giữa lưng chừng (No-Man's Land Medio) — cấm mua đuổi khi xa Keylevel."
+            "Giá đang kéo rướn sát cản trên (No-Man's Land Medio) — cấm mua đuổi khi xa Keylevel."
                 .to_owned(),
         );
     }
@@ -742,7 +845,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 .to_owned(),
         );
     }
-    if qmv_zones.causal_rr_ratio.unwrap_or(0.0) < 1.0 {
+    if !any_rr_ok {
         warnings.push(format!(
             "Tỷ lệ R:R nhân quả hiện tại ({:.2}) < 1.0 — chưa mở vị thế mới.",
             qmv_zones.causal_rr_ratio.unwrap_or(0.0)
@@ -754,20 +857,16 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 .to_owned(),
         );
     }
-    if fox_dna.bull_trap_t3_rate_pct >= 55.0 {
+    if diag.fox_dna.bull_trap_t3_rate_pct >= 55.0 {
         warnings.push(format!(
-            "Hồ sơ Fox DNA: Tỷ lệ xịt Breakout T+3 cao ({:.0}%) — ưu tiên mua Pullback Keylevel hoặc 123BO Retest.",
-            fox_dna.bull_trap_t3_rate_pct
+            "Hồ sơ Fox DNA: Tỷ lệ xịt Breakout T+3 cao ({:.0}%) — ưu tiên mua Retest S8 hoặc Ichimoku S3.",
+            diag.fox_dna.bull_trap_t3_rate_pct
         ));
     }
 
-    let rr_ok = qmv_zones.causal_rr_ratio.unwrap_or(1.5) >= 1.0;
-    let (action_stance, action_label_vi) = if fox_dna.is_bo_cung_manipulated {
+    let (action_stance, action_label_vi) = if diag.fox_dna.is_bo_cung_manipulated {
         ("AVOID", "Đứng Ngoài · Tránh Cổ Phiếu Bo Cung")
-    } else if in_bear_cycle || medio_downtrend {
-        // FIX-01 Hard Structural Veto:
-        // - Derivatives T+0: pivot to SHORT (S11), or allow Nukida Finger Pattern Long if >= 2.5R.
-        // - Spot T+2: STRICTLY FORBID ACCUMULATE/BUY unless authentic S2 Safe Bottom fires!
+    } else if in_bear_cycle || medio_downtrend_veto {
         if is_derivatives_t0 {
             if pa_nukida
                 .active_123bo
@@ -807,7 +906,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
     } else if is_dt3_speculative_blocked {
         (
             "AVOID",
-            "Đứng Ngoài · Chặn Cứng Tầng Đầu Cơ DT3 / Trà Đá (Chỉ Đánh QMV30/QMV60 DT1+DT2)",
+            "Đứng Ngoài · Chặn Cứng Tầng Đầu Cơ DT3 / Trà Đá (Chỉ Đánh DT1+DT2)",
         )
     } else if qmv_cycle.node == QmvCycleNode::Node5DistributionBox
         || qmv_vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
@@ -821,7 +920,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         .is_some_and(|b| b.direction == NukidaDirection::Long)
         && !pa_nukida.wick_sweep_penalty
         && (qmv_vpa.rvol_sma5.unwrap_or(0.0) >= 1.1 || pa_nukida.is_finger_pattern)
-        && rr_ok
+        && (nukida_rr_ok || zone_rr_ok)
     {
         if pa_nukida.is_finger_pattern {
             (
@@ -834,20 +933,20 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 "Kích Hoạt Điểm Nổ Tam Hợp (123BO + VPA SMA5 + R:R Đạt)",
             )
         }
-    } else if pa_medio.pullback_ended_trigger && rr_ok {
+    } else if pa_medio.pullback_ended_trigger && (choch_rr_ok || zone_rr_ok) {
         (
             "BUY_PULLBACK_END",
-            "Mở Lô 1/3 · Kết Thúc Sóng Hồi Tại Keylevel Medio",
+            "Mở Lô 1/3 · Kết Thúc Sóng Hồi CHoCH Thuận Xu Hướng Medio",
         )
     } else if pa_medio.diamond_confluence && qmv_vpa.spring {
         (
             "DIAMOND_SPRING",
             "Điểm Mua Kim Cương (Đỉnh Cũ == Fibo 0.5–0.618 + Spring)",
         )
-    } else if qmv_blackbox.stars >= 4 && !pa_medio.in_no_mans_land && rr_ok {
+    } else if flow_strong && !pa_medio.in_no_mans_land && zone_rr_ok {
         (
             "ACCUMULATE_1_3",
-            "Thăm Dò Lô 1 (1/3) · Dòng Tiền Khỏe & Gần Hỗ Trợ",
+            "Thăm Dò Lô 1 (1/3) · Dòng Tiền Khỏe & Nền Hỗ Trợ Đạt R:R",
         )
     } else if qmv_blackbox.bear_signal.is_some() || qmv_vpa.kill_green {
         ("DEFENSIVE_TRIM", "Hạ Tỷ Trọng / Chặn Lãi Bảo Vệ Thành Quả")
@@ -858,20 +957,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         )
     };
 
-    Some(QmvPaUnifiedDiagnosis {
-        bar_count: candles.len(),
-        last_close: candles[last_idx].close,
-        qmv_vpa,
-        qmv_zones,
-        qmv_cycle,
-        qmv_regime_div,
-        qmv_blackbox,
-        pa_medio,
-        pa_nukida,
-        fox_dna,
-        blackbox_proxy_reliability: proxy_reliability,
-        action_stance: action_stance.to_owned(),
-        action_label_vi: action_label_vi.to_owned(),
-        fox_advocate_warnings: warnings,
-    })
+    diag.action_stance = action_stance.to_owned();
+    diag.action_label_vi = action_label_vi.to_owned();
+    diag.fox_advocate_warnings = warnings;
 }

@@ -16,26 +16,32 @@ triggers: ["tam hợp", "hợp nhất", "unified", "S9", "S10", "S11", "max R", 
 3. **`Nukida 123BO & Empirical MFE`:** Bóp cò `123BO` (`Room >= 2.0R`,
   Ngón Tay `>= 2.5R`), chốt `Optimal Fixed R` & cách ly `Quarantine`.
 
-## 2. Tháp Ưu Tiên Giải Quyết Xung Đột (Zero-Contradiction)
-1. **Tầng 1 — Veto Sinh Tồn:** Vi phạm `Không Được Chết`,
-  `Bo Cung`, hoặc `guardChangeRedAlert`
-  -> chặn mở mới ngay!
-2. **Tầng 2 — `Hard Structural Veto` (Hộp 6–7–8 & Medio Downtrend):**
-   - **Cơ sở `T+2`:** Ở `Node 6/7/8` HOẶC `paMedio.trend == "downtrend"`
-    -> **KHÓA CỨNG NÚT MUA MỚI**,
-    trả về **`STAND_ASIDE_OR_REDUCE`** (trừ đáy `S2`).
-   - **Tài sản `T+0` (`VN30F1!/Crypto`):** Chuyển canh **`SHORT S11`**;
-    chỉ đánh ngược chiều khi có **`🖐 Mô Hình Ngón Tay`** (`Room >= 2.5R`).
-3. **Tầng 3 — Đồng Thuận Tam Hợp `S10`:** Tầng 1 & 2 xanh đèn + `QMV >= 3★` + `Medio Uptrend` + `123BO / CHoCH / 2/3 Break` + `Vol SMA5` + `R:R > 1.0`
-  -> **`TAM_HOP_LONG_TRIGGER`**.
+## 2. Tháp Ưu Tiên Chủ – Tớ Chứng Khoán VN (Zero-Contradiction)
+1. **Tầng 1 — Veto Sinh Tồn & Phân Tầng PIT:**
+   - Vi phạm `Không Được Chết`, `Bo Cung`, `DT3 / Trà đá < 10k`,
+     hoặc `guardChangeRedAlert` -> chặn mở mới ngay!
+   - Danh mục co giãn **0 -> 5–10 mã** theo trần `9 Quả Bóng`
+     (`0` ở `0/3`, `2–5` ở `1/3`, `5–7` ở `2/3`, `8–10` ở `3/3`).
+2. **Tầng 2 — `Hard Structural Veto` & Ngoại Lệ Stage-D:**
+   - **Cơ sở `T+2`:** Ở `Node 6/7/8` (đang rơi gãy `SMA50`)
+     HOẶC `paMedio.trend == "downtrend"` -> **KHÓA MUA MỚI**
+     (`STAND_ASIDE_OR_REDUCE`), trừ đáy `S2` hoặc khi `QMV Stage-D`
+     + dòng tiền mạnh vượt hộp sát `Keylevel <= 2.5%` (Lô 1 `1/3`).
+   - **Phái sinh VN `T+0` (`VN30F1!`):** Chuyển canh **`SHORT S11`**;
+     chỉ đánh ngược chiều khi có **`🖐 Mô Hình Ngón Tay`** (`Room >= 2.5R`).
+3. **Tầng 3 — Điều Phối Đa Chiến Thuật & `RS > VNINDEX`:**
+   - Tầng 1 & 2 xanh đèn + ưu tiên `DT1/DT2` có `RS_60/RS_20 > VNINDEX`
+     (`S10, S3, S4, S5, S8, S9, S7, S1`) + `R:R ròng > 1.0`
+     -> **`TAM_HOP_LONG_TRIGGER`**.
 
-## 3. Song Hành 2 Vi Cấu Trúc Sàn (`T+2` Cơ Sở vs `T+0` Phái Sinh)
-- **Cơ sở VN (`S1..S10`, `T+2` Long-Only):**
-  - Chia **3 Lô `1/3`**, lô `100` cổ,
-    tắt TP cứng `12%`, khóa `2/3` sóng ở `+28%`.
-  - Lô 2 gãy hỗ trợ -> **`Cắt 1/2`** khả dụng `T+2`;
-    mất `Keylevel` 2 nến -> thoát hết.
-- **Phái sinh `VN30F1M` & Crypto (`S11`, `T+0` 2 Chiều):**
+## 3. Song Hành 2 Vi Cấu Trúc Sàn VN (`T+2` Cơ Sở vs `T+0` VN30F1M)
+- **Cơ sở VN (`S1..S10`, `T+2` Long-Only, Danh mục `0 -> 5–10` CP):**
+  - Chia **3 Lô `1/3`**, lô `100` cổ, bồi Lô 2/3 khi hàng khả dụng
+    có đệm lãi `+5% / +10%`; dời BE ở `+18%`, khóa `50%` tại `2/3`
+    con sóng khi `>= +28%`, `50%` lõi nuôi `SMA50` (đệm `1.2%`, `Time-Stop T+5`).
+  - Lô cũ khả dụng `T+2` gãy hỗ trợ -> **`Cắt cứu hộ`** (tiền bán về `T+2`);
+    trắng bên mua (khóa sàn) -> treo lệnh chờ giải cứu thanh khoản.
+- **Phái sinh `VN30F1M` (`S11`, `T+0` 2 Chiều):**
   - Định cỡ `1%–2% NAV / 1R` (`ký quỹ >= 17%`);
     chạm **`+1.0R`** dời `SL` về **`Breakeven`**;
     tự hủy `Limit` ở **`>= 1.5R`**.

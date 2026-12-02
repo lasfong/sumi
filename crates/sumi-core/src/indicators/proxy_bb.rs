@@ -1224,9 +1224,287 @@ pub fn override_blackbox_bar_with_qmv_real(
     }
 }
 
+/// Single-bar evaluation of `Recalibrated Impact-Damped Asymmetric Flow & Hybrid Pullback v3`
+/// (`TIER3.RECAL_HYBRID_PULLBACK_V3` — Section 6.2 of `02_DORAEMON_AND_SUBSTITUTE_DATA_AUDIT.md`).
+///
+/// Provenance note: Derived strictly from daily `1D` `OHLCV` (plus optional real exchange turnover
+/// when `|turnover - C*Vol| > 1e-3 * C*Vol`); never claim this represents intraday active tick Shark flow.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecalibratedBbV3Point {
+    pub bar_index: usize,
+    pub timestamp: i64,
+    /// Continuous typical-price or real turnover $V_t$.
+    pub continuous_turnover: f64,
+    /// True-Range Body-Weighted CLV $\text{CLV}^\star_t \in [-1, +1]$.
+    pub clv_star: f64,
+    /// Thin-liquidity damping weight $\omega_t \in [0.35, 1.80]$.
+    pub liquidity_weight: f64,
+    /// Liquidity-damped asymmetric flow $F_t$ ($\gamma_{\text{sell}} = 1.15$).
+    pub asymmetric_flow: f64,
+    /// $\text{DSPI}^{(v3)}_t \in [-1.0, +1.0]$.
+    pub recal_dspi_v3: f64,
+    /// $\text{BB20}^{(v3)}_t \in [0.0, 100.0]$.
+    pub recal_bb20_v3: f64,
+    /// `TIER3.RECAL_HYBRID_PULLBACK_V3` causal entry signal (`EMA20 > EMA50` + flow + quiet pullback or controlled pocket pivot).
+    pub recal_hybrid_pullback_v3: bool,
+}
+
+/// Complete causal series output for `compute_recalibrated_bb_v3`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecalibratedBbV3Series {
+    pub methodology_version: String,
+    pub points: Vec<RecalibratedBbV3Point>,
+}
+
+/// Computes `Recalibrated Impact-Damped Asymmetric Flow & Hybrid Pullback v3` (`recal_dspi_v3`,
+/// `recal_bb20_v3`, and `recal_hybrid_pullback_v3`) matching Section `6.2` of the Tier-1 Audit 1-to-1.
+#[must_use]
+pub fn compute_recalibrated_bb_v3(
+    candles: &[Candle],
+    turnovers: Option<&[f64]>,
+) -> RecalibratedBbV3Series {
+    const EPS: f64 = 1.0e-9;
+    const GAMMA_SELL: f64 = 1.15;
+    let n = candles.len();
+    if n == 0 {
+        return RecalibratedBbV3Series {
+            methodology_version: "recal_bb_v3_ohlcv".to_owned(),
+            points: Vec::new(),
+        };
+    }
+
+    let mut v_arr = vec![0.0_f64; n];
+    let mut f_arr = vec![0.0_f64; n];
+    let mut vw_arr = vec![0.0_f64; n];
+    let mut ema_f = 0.0_f64;
+    let mut ema_vw = 0.0_f64;
+    let mut ema20 = candles[0].close.max(0.0);
+    let mut ema50 = ema20;
+    let mut vol_sum20 = 0.0_f64;
+    let mut f_sum20 = 0.0_f64;
+    let mut vw_sum20 = 0.0_f64;
+    let alpha10 = 2.0 / 11.0;
+    let alpha20 = 2.0 / 21.0;
+    let alpha50 = 2.0 / 51.0;
+
+    let mut points = Vec::with_capacity(n);
+    let mut med_buf = [0.0_f64; 20];
+
+    for t in 0..n {
+        let c = &candles[t];
+        let vol = if c.volume.is_finite() && c.volume >= 0.0 {
+            c.volume
+        } else {
+            0.0
+        };
+        let close = if c.close.is_finite() && c.close > 0.0 {
+            c.close
+        } else {
+            0.0
+        };
+        let open = if c.open.is_finite() && c.open > 0.0 {
+            c.open
+        } else {
+            close
+        };
+        let high = if c.high.is_finite() {
+            c.high.max(open).max(close)
+        } else {
+            close
+        };
+        let low = if c.low.is_finite() {
+            c.low.min(open).min(close)
+        } else {
+            close
+        };
+
+        // Step 1: Continuous Typical-Price Turnover (rejects synthetic `turnover == close * volume`)
+        let c_vol = close * vol;
+        let raw_to = turnovers
+            .and_then(|ts| ts.get(t).copied())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let vt = match raw_to {
+            Some(to_val) if (to_val - c_vol).abs() > 1.0e-3 * c_vol => to_val,
+            _ => ((high + low + 2.0 * close) * 0.25).max(0.0) * vol,
+        };
+        v_arr[t] = vt;
+
+        // Step 2: True-Range Body-Weighted CLV
+        let prev_c = if t > 0 && candles[t - 1].close.is_finite() && candles[t - 1].close > 0.0 {
+            candles[t - 1].close
+        } else {
+            open
+        };
+        let tr_hi = high.max(prev_c);
+        let tr_lo = low.min(prev_c);
+        let tr = (tr_hi - tr_lo).max(0.0);
+        let clv_star = if tr <= EPS {
+            0.0
+        } else {
+            (0.65 * ((2.0 * close - tr_hi - tr_lo) / (tr + EPS))
+                + 0.35 * ((close - open) / (tr + EPS)))
+                .clamp(-1.0, 1.0)
+        };
+
+        // Step 3: Liquidity-Damped Asymmetric DSPI_v3 & BB20_v3
+        let start20 = (t + 1).saturating_sub(20);
+        let win_len = t + 1 - start20;
+        for (k, &val) in v_arr[start20..=t].iter().enumerate() {
+            med_buf[k] = val;
+        }
+        let slice_med = &mut med_buf[..win_len];
+        slice_med.sort_by(|a, b| a.total_cmp(b));
+        let med20_v = if win_len % 2 == 1 {
+            slice_med[win_len / 2]
+        } else {
+            0.5 * (slice_med[win_len / 2 - 1] + slice_med[win_len / 2])
+        };
+
+        let omega = if vt <= EPS && med20_v <= EPS {
+            0.35
+        } else {
+            (vt / (med20_v + EPS)).max(0.0).sqrt().clamp(0.35, 1.80)
+        };
+        let asym = if clv_star >= 0.0 { 1.00 } else { GAMMA_SELL };
+        let ft = vt * omega * clv_star * asym;
+        let vwt = vt * omega;
+        f_arr[t] = ft;
+        vw_arr[t] = vwt;
+
+        if t == 0 {
+            ema_f = ft;
+            ema_vw = vwt;
+            ema20 = close;
+            ema50 = close;
+        } else {
+            ema_f = alpha10 * ft + (1.0 - alpha10) * ema_f;
+            ema_vw = alpha10 * vwt + (1.0 - alpha10) * ema_vw;
+            ema20 = alpha20 * close + (1.0 - alpha20) * ema20;
+            ema50 = alpha50 * close + (1.0 - alpha50) * ema50;
+        }
+
+        f_sum20 += ft;
+        vw_sum20 += vwt;
+        vol_sum20 += vol;
+        if t >= 20 {
+            f_sum20 -= f_arr[t - 20];
+            vw_sum20 = (vw_sum20 - vw_arr[t - 20]).max(0.0);
+            let old_vol = if candles[t - 20].volume.is_finite() {
+                candles[t - 20].volume.max(0.0)
+            } else {
+                0.0
+            };
+            vol_sum20 = (vol_sum20 - old_vol).max(0.0);
+        }
+
+        let dspi_v3 = if ema_vw <= EPS {
+            0.0
+        } else {
+            (ema_f / (ema_vw + EPS)).clamp(-1.0, 1.0)
+        };
+        let bb20_v3 = if vw_sum20 <= EPS {
+            50.0
+        } else {
+            (50.0 * (1.0 + (f_sum20 / (vw_sum20 + EPS)))).clamp(0.0, 100.0)
+        };
+
+        // Step 4: TIER3.RECAL_HYBRID_PULLBACK_V3
+        let vol_ma20 = vol_sum20 / (win_len as f64);
+        let rvol20 = if vol_ma20 > EPS { vol / vol_ma20 } else { 0.0 };
+        let hl_span = (high - low).max(0.0);
+        let clv01 = if hl_span > EPS {
+            ((close - low) / (hl_span + EPS)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let ret_1d = if prev_c > EPS {
+            (close - prev_c) / prev_c
+        } else {
+            0.0
+        };
+        let quiet_pullback = rvol20 <= 0.85 && close >= 0.995 * open;
+        let controlled_pocket_pivot = rvol20 >= 1.15 && clv01 >= 0.65 && ret_1d <= 0.035;
+        let hybrid_pullback_v3 = t >= 50
+            && ema20 > ema50
+            && dspi_v3 >= 0.12
+            && bb20_v3 >= 53.0
+            && close >= 0.99 * ema50
+            && close <= 1.045 * ema20
+            && (quiet_pullback || controlled_pocket_pivot);
+
+        points.push(RecalibratedBbV3Point {
+            bar_index: t,
+            timestamp: c.timestamp,
+            continuous_turnover: vt,
+            clv_star,
+            liquidity_weight: omega,
+            asymmetric_flow: ft,
+            recal_dspi_v3: dspi_v3,
+            recal_bb20_v3: bb20_v3,
+            recal_hybrid_pullback_v3: hybrid_pullback_v3,
+        });
+    }
+
+    RecalibratedBbV3Series {
+        methodology_version: "recal_bb_v3_ohlcv".to_owned(),
+        points,
+    }
+}
+
 #[cfg(test)]
 mod qmv_bb_v2_tests {
     use super::*;
+
+    #[test]
+    fn test_recalibrated_bb_v3_invariants_and_hybrid_pullback() {
+        let mut candles = Vec::with_capacity(80);
+        let mut synthetic_turnovers = Vec::with_capacity(80);
+        for i in 0..80_usize {
+            let base = 40_000.0 + (i as f64) * 260.0;
+            let is_pullback = i == 79;
+            let open = if is_pullback {
+                base - 300.0
+            } else {
+                base - 120.0
+            };
+            let close = if is_pullback {
+                base - 280.0
+            } else {
+                base + 240.0
+            };
+            let high = close + 180.0;
+            let low = open - 120.0;
+            let volume = if is_pullback { 650_000.0 } else { 1_000_000.0 };
+            candles.push(Candle {
+                timestamp: 1_700_000_000 + (i as i64) * 86_400,
+                date_label: format!("2026-01-{:02}", (i % 28) + 1),
+                open,
+                high,
+                low,
+                close,
+                volume,
+            });
+            // Simulate CafeF `turnover == close * volume` (must fall back cleanly to typical-price turnover!)
+            synthetic_turnovers.push(close * volume);
+        }
+        let series = compute_recalibrated_bb_v3(&candles, Some(&synthetic_turnovers));
+        assert_eq!(series.points.len(), 80);
+        for pt in &series.points {
+            assert!((-1.0..=1.0).contains(&pt.clv_star));
+            assert!((0.35..=1.80).contains(&pt.liquidity_weight));
+            assert!((-1.0..=1.0).contains(&pt.recal_dspi_v3));
+            assert!((0.0..=100.0).contains(&pt.recal_bb20_v3));
+        }
+        let last = series.points.last().unwrap();
+        assert!(last.recal_dspi_v3 >= 0.12);
+        assert!(last.recal_bb20_v3 >= 53.0);
+        assert!(
+            last.recal_hybrid_pullback_v3,
+            "Steady uptrend followed by quiet pullback must fire recal_hybrid_pullback_v3"
+        );
+    }
 
     /// Mandatory Invariant #3: `TEST-QMV-Z50-DEAD-SPAN`
     #[test]

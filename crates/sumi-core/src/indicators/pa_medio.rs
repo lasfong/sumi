@@ -322,7 +322,21 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
                     }
                 }
                 MedioTrendState::Downtrend => {
-                    let kl = imp_keylevel.unwrap_or(active_peak);
+                    // Conflict #2 Fix: If a steep waterfall left `imp_keylevel` stranded far overhead while price
+                    // built a >= 25-bar base, adopt the confirmed 25-bar structural ceiling as effective reversal keylevel.
+                    let raw_kl = imp_keylevel.unwrap_or(active_peak);
+                    let kl = if t >= 30 && raw_kl > active_trough + 4.5 * atr {
+                        let hi_25 = candles[t - 25..t]
+                            .iter()
+                            .fold(f64::NEG_INFINITY, |a, b| a.max(b.high));
+                        if hi_25 > active_trough + 1.6 * atr && hi_25 < raw_kl {
+                            hi_25
+                        } else {
+                            raw_kl
+                        }
+                    } else {
+                        raw_kl
+                    };
                     if c.close > kl {
                         if pending_trend_flip_up.is_none() {
                             pending_trend_flip_up = Some((t, kl));
@@ -372,9 +386,19 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
                     let in_fibo_pocket = c.low <= f50 + 0.35 * atr && c.close >= f618 - 0.35 * atr;
                     let flip_matches_fibo = flip_zone_level
                         .is_some_and(|fz| fz >= f618 - 0.45 * atr && fz <= f50 + 0.45 * atr);
+                    let near_flip = flip_zone_level.is_some_and(|fz| {
+                        (c.low - fz).abs() <= 0.45 * atr || (c.close - fz).abs() <= 0.45 * atr
+                    });
                     let diamond = in_fibo_pocket && flip_matches_fibo;
                     let pos = (c.close - kl) / leg;
-                    let no_mans = (0.38..=0.68).contains(&pos) && !diamond && !in_fibo_pocket;
+                    // Conflict #3 Fix: Never self-cancel `pullback_ended_trigger` (`CHoCH`) or penalize shallow `1/3`
+                    // leader pullbacks; flag `in_no_mans_land` when chasing extended (`0.80..=0.98`) right below overhead peak!
+                    let no_mans = !pullback_ended_trigger
+                        && !diamond
+                        && !in_fibo_pocket
+                        && !near_flip
+                        && (0.80..=0.98).contains(&pos)
+                        && c.close < active_peak;
                     let tight_sl = Some(candidate_trough_since_peak.min(c.low) - 0.25 * atr);
                     (Some(f50), Some(f618), diamond, tight_sl, no_mans)
                 }
@@ -385,9 +409,17 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
                     let in_fibo_pocket = c.high >= f50 - 0.35 * atr && c.close <= f618 + 0.35 * atr;
                     let flip_matches_fibo = flip_zone_level
                         .is_some_and(|fz| fz >= f50 - 0.45 * atr && fz <= f618 + 0.45 * atr);
+                    let near_flip = flip_zone_level.is_some_and(|fz| {
+                        (c.high - fz).abs() <= 0.45 * atr || (c.close - fz).abs() <= 0.45 * atr
+                    });
                     let diamond = in_fibo_pocket && flip_matches_fibo;
                     let pos = (kl - c.close) / leg;
-                    let no_mans = (0.38..=0.68).contains(&pos) && !diamond && !in_fibo_pocket;
+                    let no_mans = !pullback_ended_trigger
+                        && !diamond
+                        && !in_fibo_pocket
+                        && !near_flip
+                        && (0.80..=0.98).contains(&pos)
+                        && c.close > active_trough;
                     let tight_sl = Some(candidate_peak_since_trough.max(c.high) + 0.25 * atr);
                     (Some(f50), Some(f618), diamond, tight_sl, no_mans)
                 }

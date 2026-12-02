@@ -1563,6 +1563,7 @@ impl BacktestConfig {
         cfg.risk.cut_half_rescue_on_support_break = true;
         cfg.risk.qmv_wave_trailing_2_3 = true;
         cfg.risk.stop_loss_pct = Some(8.0);
+        cfg.risk.min_pretrade_rr = Some(1.0);
 
         match preset {
             StrategyPresetKind::QmvSupportVpa => {
@@ -1594,6 +1595,8 @@ impl BacktestConfig {
                 cfg.risk.hybrid_core_trend_half = true;
                 cfg.risk.max_entry_gap_up_pct = Some(1.5);
                 cfg.risk.limit_retest_touch_bars = 3;
+                cfg.risk.setup_time_stop_bars = Some(5);
+                cfg.risk.min_pretrade_rr = Some(1.0);
             }
             StrategyPresetKind::QmvMultiGateConfluence => {
                 cfg.risk.stop_loss_pct = Some(8.0);
@@ -1629,6 +1632,7 @@ impl BacktestConfig {
                 cfg.risk.max_entry_gap_up_pct = Some(1.5);
                 cfg.risk.limit_retest_touch_bars = 3;
                 cfg.risk.medio_keylevel_trailing = false;
+                cfg.risk.setup_time_stop_bars = Some(5);
                 cfg.risk.min_pretrade_rr = Some(1.0);
             }
             StrategyPresetKind::PaTwoWayDerivatives => {

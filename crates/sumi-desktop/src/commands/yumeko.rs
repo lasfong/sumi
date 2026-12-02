@@ -178,9 +178,6 @@ pub async fn yumeko_export_kt01_verdict(
 
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
-        let topdown = bridge
-            .load_topdown_context(&canonical_ticker, as_of.as_deref())
-            .ok();
 
         let cutoff_ms = as_of
             .as_deref()
@@ -198,12 +195,14 @@ pub async fn yumeko_export_kt01_verdict(
             .map(|r| r.bars)
             .unwrap_or_default();
 
-        // Decision #3: If Yumeko PIT `as_of` is active or local DB has sparse bars, merge `dnse_real` bars!
+        // Decision #3: If Yumeko PIT `as_of` is active or local DB has sparse/lagging bars, merge `dnse_real` bars!
         if let Ok(Some(dnse)) = bridge.load_dnse_ohlcv_series(&canonical_ticker, as_of.as_deref())
             && !dnse.sumi_bars.is_empty()
         {
             let first_dnse = dnse.sumi_bars.first().unwrap().timestamp;
-            if as_of.is_some() || daily_bars.is_empty() {
+            let last_dnse = dnse.sumi_bars.last().unwrap().timestamp;
+            let local_last = daily_bars.last().map_or(0, |b| b.timestamp);
+            if as_of.is_some() || daily_bars.is_empty() || last_dnse > local_last {
                 let mut stitched: Vec<_> = daily_bars
                     .into_iter()
                     .filter(|b| b.timestamp < first_dnse)
@@ -213,9 +212,45 @@ pub async fn yumeko_export_kt01_verdict(
             }
         }
 
+        // BUG-YMK-023: Resolve effective final bar date FIRST before querying Top-Down QMV Blackbox
+        // so `qmvBlackboxSnapshot.contentDate <= verdict.asOf` is strictly guaranteed in both Live & PIT modes!
+        let inferred_bar_date = daily_bars.last().and_then(|b| {
+            chrono::TimeZone::timestamp_millis_opt(&chrono::Utc, b.timestamp)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+        });
+        let effective_as_of_for_topdown = match (
+            as_of
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()),
+            inferred_bar_date,
+        ) {
+            (Some(exp), Some(bar_dt)) => Some(if bar_dt.as_str() < exp {
+                bar_dt
+            } else {
+                exp.to_owned()
+            }),
+            (Some(exp), None) => Some(exp.to_owned()),
+            (None, Some(bar_dt)) => Some(bar_dt),
+            (None, None) => None,
+        };
+        let topdown = bridge
+            .load_topdown_context(&canonical_ticker, effective_as_of_for_topdown.as_deref())
+            .ok();
+
+        let h1_cutoff_ms = effective_as_of_for_topdown
+            .as_deref()
+            .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
+        let h1_query_mode = match h1_cutoff_ms {
+            Some(cut) => BarQueryMode::Forward {
+                before_ms: cut.saturating_add(1),
+            },
+            None => pit_query_mode,
+        };
         let h1_key = SeriesKey::new(&sym_key, Interval::H1, Adjustment::Splits);
         let hourly_bars = store
-            .query_bars(&h1_key, pit_query_mode, 200)
+            .query_bars(&h1_key, h1_query_mode, 200)
             .ok()
             .map(|r| r.bars)
             .filter(|v| v.len() >= 20);
@@ -226,7 +261,7 @@ pub async fn yumeko_export_kt01_verdict(
             hourly_bars.as_deref(),
             afc_summary,
             topdown.as_ref(),
-            as_of.as_deref(),
+            effective_as_of_for_topdown.as_deref(),
         )
         .map_err(|e| DesktopError::Validation(e.to_string()))?;
 

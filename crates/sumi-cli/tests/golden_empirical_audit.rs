@@ -1129,9 +1129,8 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
     std::fs::copy(&real_db, &market_copy).expect("copy sumi_market.db to isolated tempdir");
     let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open copied market db");
 
-    // 1. Auto-backfill `Adjustment::Unadjusted` from workspace `CafeF.SolieuGD.Raw*.csv`
-    let backfilled = sumi_data::maybe_auto_backfill_workspace_cafef_raw(&store)
-        .expect("auto-backfill unadjusted");
+    // 1. Auto-backfill `Adjustment::Unadjusted` from workspace `CafeF.SolieuGD.Raw*.csv` (or fallback close map)
+    let backfilled = sumi_data::maybe_auto_backfill_workspace_cafef_raw(&store);
     let unadj_map = store
         .load_vn_unadjusted_close_map(None)
         .expect("unadjusted map");

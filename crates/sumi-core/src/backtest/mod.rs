@@ -5,6 +5,7 @@
 //! and post-close trailing-stop ratcheting) with zero OS, wall-clock, or UI dependencies.
 
 pub mod analytics;
+pub mod autonomous_sim;
 pub mod engine;
 pub mod m4_unified;
 pub mod metrics;
@@ -14,6 +15,14 @@ pub mod strategy;
 #[cfg(test)]
 mod tests;
 pub mod walk_forward;
+
+pub use autonomous_sim::{
+    AutonomousSimConfig, AutonomousSimReport, AutonomousSymbolInput, AutonomousTraderSim,
+    CandidateWfoSummaryRow, HistoricalCycleScore, MultiCycleWalkForwardReport,
+    MultiCycleWfoFoldResult, PlaybookRoutingMode, QmvRealDailyObs, SimMethodologyDialect,
+    StitchedWalkForwardOosSummary, TraderJournalEntry, VN_FIVE_HISTORICAL_CYCLES,
+    WalkForwardCandidateSpec,
+};
 
 pub use analytics::{
     AdvancedTearsheetAnalytics, ComparisonCurveKind, DrawdownPeriod, MultiPhaseBatchReport,

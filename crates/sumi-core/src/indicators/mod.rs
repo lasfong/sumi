@@ -92,17 +92,20 @@ pub use proxy_bb::{
     BBDirection, BBHorizon, BBRegime, DecomposedBarFlow, PROXY_BB_FIXED_BOUNDS_HINT,
     PROXY_BB_METHODOLOGY_VERSION, PROXY_BB_REFERENCE_LEVELS, ProxyBBBarPoint, ProxyBBHorizonPoint,
     ProxyBBSeriesOutput, QmvBbStatus, QmvBearSignal, QmvBlackboxBarV2, QmvBlackboxSeriesV2,
-    QmvBullSignal, QmvProxyReliabilityTier, QmvStarMomentum, calibrated_proxy_alpha_for_symbol,
-    compute_damped_z50_series, compute_proxy_bb_series, compute_qmv_blackbox_v2,
-    compute_qmv_blackbox_v2_for_symbol, decompose_bar_ohlcv_proxy,
-    override_blackbox_bar_with_qmv_real,
+    QmvBullSignal, QmvProxyReliabilityTier, QmvStarMomentum, RecalibratedBbV3Point,
+    RecalibratedBbV3Series, calibrated_proxy_alpha_for_symbol, compute_damped_z50_series,
+    compute_proxy_bb_series, compute_qmv_blackbox_v2, compute_qmv_blackbox_v2_for_symbol,
+    compute_recalibrated_bb_v3, decompose_bar_ohlcv_proxy, override_blackbox_bar_with_qmv_real,
 };
 pub use qmv_cycle::{
     QmvCycleBarPoint, QmvCycleNode, QmvFoxRabbitPhase, QmvSentimentPhase,
     compute_qmv_smart_money_cycle,
 };
 pub use qmv_regime_div::{QmvMarketMode, QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
-pub use qmv_vpa::{GhostMergedCandle, QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
+pub use qmv_vpa::{
+    GhostMergedCandle, QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa,
+    effective_vn_limit_pct_at,
+};
 pub use qmv_zones::{QmvBoxSlopeKind, QmvZoneBarPoint, clip_panic_wicks, compute_qmv_zone_3touch};
 pub use relative_strength::{
     MAX_BENCHMARK_CARRY_SECONDS, RS_REFERENCE_LEVELS, RelativeStrengthOutput,
