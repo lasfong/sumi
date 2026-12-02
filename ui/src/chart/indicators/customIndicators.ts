@@ -497,7 +497,7 @@ export const ichimokuIndicator: IndicatorTemplate<IchimokuPoint, number> = {
  */
 export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
   name: 'QMV_FLOW',
-  shortName: 'QMV Flow (OHLCV Proxy)',
+  shortName: 'QMV Flow v3 (Recal OHLCV Proxy)',
   series: 'normal',
   precision: 1,
   minValue: 0,
@@ -507,7 +507,7 @@ export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
     { key: 'f1', title: 'T+ (3): ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 0, '#00BCD4', 1.2) },
     { key: 'f2', title: 'T+2 (5): ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 1, '#2962FF', 1.55) },
     { key: 'f3', title: 'Ngắn (10): ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 2, '#FF9800', 1.35) },
-    { key: 'f4', title: 'Sóng (20): ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 3, '#E91E63', 1.7) },
+    { key: 'f4', title: 'Recal BB (20): ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 3, '#E91E63', 1.7) },
   ],
   calc: (dataList, indicator) => {
     const [p1 = 3, p2 = 5, p3 = 10, p4 = 20] = indicator.calcParams
@@ -516,75 +516,86 @@ export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
     const out: QmvFlowPoint[] = Array.from({ length: n }, () => ({}))
     if (n === 0) return out
 
-    // Step 1: Decompose true-range order imbalance pressure (`AT15` exact match with `sumi-core`)
-    const spArr = new Float64Array(n)
-    const tvArr = new Float64Array(n)
-    let prevValidClose: number | undefined
-    for (let i = 0; i < n; i++) {
-      const b = dataList[i]
-      const trueHigh = prevValidClose !== undefined ? Math.max(b.high, prevValidClose) : b.high
-      const trueLow = prevValidClose !== undefined ? Math.min(b.low, prevValidClose) : b.low
-      const trSpan = trueHigh - trueLow
-      const eps = 1e-12 * Math.max(Math.abs(trueHigh) + Math.abs(trueLow), 1e-30)
-      const pressure = trSpan <= eps ? 0 : Math.max(-1, Math.min(1, (2 * b.close - trueHigh - trueLow) / trSpan))
-      const tp = Math.max(0, (b.high + b.low + b.close) / 3)
-      const vol = Number.isFinite(b.volume) && (b.volume ?? 0) > 0 ? b.volume! : 0
-      const tv = tp > 0 && vol > 0 ? tp * vol : 0
-      spArr[i] = pressure * tv
-      tvArr[i] = tv
-      if (Number.isFinite(b.close)) prevValidClose = b.close
+    // Step 1: Recalibrated BB v3 impact-damped asymmetric flow (`CLV*`, rolling 20-bar median omega, gamma_sell=1.12)
+    const EPS = 1e-12
+    const GAMMA_SELL = 1.12
+    const vArr = new Float64Array(n)
+    const fArr = new Float64Array(n)
+    const vwArr = new Float64Array(n)
+
+    for (let t = 0; t < n; t++) {
+      const b = dataList[t]
+      const vol = Number.isFinite(b.volume) && (b.volume ?? 0) >= 0 ? b.volume! : 0
+      const close = Number.isFinite(b.close) && b.close > 0 ? b.close : 0
+      const open = Number.isFinite(b.open) && b.open > 0 ? b.open : close
+      const high = Number.isFinite(b.high) ? Math.max(b.high, open, close) : close
+      const low = Number.isFinite(b.low) ? Math.min(b.low, open, close) : close
+
+      const cVol = close * vol
+      const rawTo = Number.isFinite(b.turnover) && (b.turnover ?? 0) > 0 ? b.turnover! : undefined
+      const vt =
+        rawTo !== undefined && Math.abs(rawTo - cVol) > 1e-3 * cVol
+          ? rawTo
+          : Math.max(0, (high + low + 2 * close) * 0.25) * vol
+      vArr[t] = vt
+
+      const prevC =
+        t > 0 && Number.isFinite(dataList[t - 1].close) && dataList[t - 1].close > 0
+          ? dataList[t - 1].close
+          : open
+      const trHi = Math.max(high, prevC)
+      const trLo = Math.min(low, prevC)
+      const tr = Math.max(0, trHi - trLo)
+      const clvStar =
+        tr <= EPS
+          ? 0
+          : Math.max(
+              -1,
+              Math.min(
+                1,
+                0.65 * ((2 * close - trHi - trLo) / (tr + EPS)) + 0.35 * ((close - open) / (tr + EPS)),
+              ),
+            )
+
+      const start20 = Math.max(0, t - 19)
+      const winLen = t + 1 - start20
+      const medSlice = Array.from(vArr.subarray(start20, t + 1)).sort((x, y) => x - y)
+      const med20V =
+        winLen % 2 === 1
+          ? medSlice[(winLen - 1) >> 1]
+          : 0.5 * (medSlice[(winLen >> 1) - 1] + medSlice[winLen >> 1])
+      const omega =
+        vt <= EPS && med20V <= EPS
+          ? 0.35
+          : Math.max(0.35, Math.min(1.8, Math.sqrt(Math.max(0, vt / (med20V + EPS)))))
+      const asym = clvStar >= 0 ? 1.0 : GAMMA_SELL
+      fArr[t] = vt * omega * clvStar * asym
+      vwArr[t] = vt * omega
     }
 
-    // Step 2: Rolling `bb_val = 50 * (1 + spSum / tvSum)` + causal 50-bar `Z-50` min-max `[0..100]`
-    const Z50_WIN = 50
-    const Z50_MIN_VALID = 15
-    const zSeries: Array<Array<number | undefined>> = horizons.map((lookback) => {
-      const rawBb: Array<number | undefined> = new Array(n).fill(undefined)
+    // Step 2: Rolling Recalibrated BB_k (`50 * (1 + sum_k(F) / sum_k(VW))`) — exact `recal_bb20_v3` at k = 20!
+    const recalSeries: Array<Array<number | undefined>> = horizons.map((lookback) => {
+      const bbOut: Array<number | undefined> = new Array(n).fill(undefined)
       for (let t = lookback - 1; t < n; t++) {
-        let spSum = 0
-        let tvSum = 0
+        let fSum = 0
+        let vwSum = 0
         for (let j = t + 1 - lookback; j <= t; j++) {
-          spSum += spArr[j]
-          tvSum += tvArr[j]
+          fSum += fArr[j]
+          vwSum += vwArr[j]
         }
-        if (tvSum > 0) {
-          const oib = Math.max(-1, Math.min(1, spSum / tvSum))
-          rawBb[t] = Math.max(0, Math.min(100, 50 * (1 + oib)))
-        }
-      }
-
-      const zOut: Array<number | undefined> = new Array(n).fill(undefined)
-      for (let t = 0; t < n; t++) {
-        const curr = rawBb[t]
-        if (curr === undefined) continue
-        const wStart = Math.max(0, t + 1 - Z50_WIN)
-        let lo = Infinity
-        let hi = -Infinity
-        let validCnt = 0
-        for (let k = wStart; k <= t; k++) {
-          const v = rawBb[k]
-          if (v !== undefined) {
-            if (v < lo) lo = v
-            if (v > hi) hi = v
-            validCnt++
-          }
-        }
-        if (validCnt >= Z50_MIN_VALID) {
-          const span = hi - lo
-          zOut[t] = span > 1e-6 ? Math.max(0, Math.min(100, ((curr - lo) / span) * 100)) : curr
-        } else {
-          zOut[t] = curr
+        if (vwSum > EPS) {
+          bbOut[t] = Math.max(0, Math.min(100, 50 * (1 + fSum / (vwSum + EPS))))
         }
       }
-      return zOut
+      return bbOut
     })
 
     for (let i = 0; i < n; i++) {
       out[i] = {
-        f1: zSeries[0][i],
-        f2: zSeries[1][i],
-        f3: zSeries[2][i],
-        f4: zSeries[3][i],
+        f1: recalSeries[0][i],
+        f2: recalSeries[1][i],
+        f3: recalSeries[2][i],
+        f4: recalSeries[3][i],
       }
     }
     return out

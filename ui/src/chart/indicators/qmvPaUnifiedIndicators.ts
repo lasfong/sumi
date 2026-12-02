@@ -18,62 +18,176 @@ export interface AsymmetricProxyPt {
   z50Safe?: number
   stars?: number
   isReal?: number
+  recalDspiV3?: number
+  recalBb20V3?: number
+  recalHybridPullbackV3?: boolean
+}
+
+export interface RecalibratedBbV3TsPoint {
+  continuousTurnover: number
+  clvStar: number
+  liquidityWeight: number
+  asymmetricFlow: number
+  weightedTurnover: number
+  recalDspiV3: number
+  recalBb20V3: number
+  recalHybridPullbackV3: boolean
 }
 
 /**
- * Shared causal asymmetric `QMV_BLACKBOX_PROXY` v2 calculator (`alpha = 1.15`, damped `Z50_Safe`).
- * Used by both `QMV_BLACKBOX_PROXY` and the transparent fallback of `QMV_STOCK_BB`.
+ * Exact 1:1 TypeScript port of Rust `sumi_core::indicators::proxy_bb::compute_recalibrated_bb_v3`
+ * (`02_DORAEMON_AND_SUBSTITUTE_DATA_AUDIT.md` §6.2).
  */
-export function computeQmvBlackboxProxyV2(dataList: KLineData[], alpha = 1.15): AsymmetricProxyPt[] {
+export function computeRecalibratedBbV3Ts(dataList: KLineData[]): RecalibratedBbV3TsPoint[] {
   const n = dataList.length
   if (n === 0) return []
+  const EPS = 1e-12
+  const GAMMA_SELL = 1.12
+  const alpha10 = 2 / 11
+  const alpha20 = 2 / 21
+  const alpha50 = 2 / 51
+
+  const vArr = new Float64Array(n)
+  const fArr = new Float64Array(n)
+  const vwArr = new Float64Array(n)
+  let emaF = 0
+  let emaVw = 0
+  let ema20 = 0
+  let ema50 = 0
+  let fSum20 = 0
+  let vwSum20 = 0
+  let volSum20 = 0
+  const out: RecalibratedBbV3TsPoint[] = new Array(n)
+
+  for (let t = 0; t < n; t++) {
+    const c = dataList[t]
+    const vol = Number.isFinite(c.volume) && (c.volume ?? 0) >= 0 ? c.volume! : 0
+    const close = Number.isFinite(c.close) && c.close > 0 ? c.close : 0
+    const open = Number.isFinite(c.open) && c.open > 0 ? c.open : close
+    const high = Number.isFinite(c.high) ? Math.max(c.high, open, close) : close
+    const low = Number.isFinite(c.low) ? Math.min(c.low, open, close) : close
+
+    const cVol = close * vol
+    const rawTo = Number.isFinite(c.turnover) && (c.turnover ?? 0) > 0 ? c.turnover! : undefined
+    const vt =
+      rawTo !== undefined && Math.abs(rawTo - cVol) > 1e-3 * cVol
+        ? rawTo
+        : Math.max(0, (high + low + 2 * close) * 0.25) * vol
+    vArr[t] = vt
+
+    const prevC =
+      t > 0 && Number.isFinite(dataList[t - 1].close) && dataList[t - 1].close > 0
+        ? dataList[t - 1].close
+        : open
+    const trHi = Math.max(high, prevC)
+    const trLo = Math.min(low, prevC)
+    const tr = Math.max(0, trHi - trLo)
+    const clvStar =
+      tr <= EPS
+        ? 0
+        : Math.max(
+            -1,
+            Math.min(
+              1,
+              0.65 * ((2 * close - trHi - trLo) / (tr + EPS)) + 0.35 * ((close - open) / (tr + EPS)),
+            ),
+          )
+
+    const start20 = Math.max(0, t - 19)
+    const winLen = t + 1 - start20
+    const medSlice = Array.from(vArr.subarray(start20, t + 1)).sort((a, b) => a - b)
+    const med20V =
+      winLen % 2 === 1
+        ? medSlice[(winLen - 1) >> 1]
+        : 0.5 * (medSlice[(winLen >> 1) - 1] + medSlice[winLen >> 1])
+
+    const omega =
+      vt <= EPS && med20V <= EPS
+        ? 0.35
+        : Math.max(0.35, Math.min(1.8, Math.sqrt(Math.max(0, vt / (med20V + EPS)))))
+    const asym = clvStar >= 0 ? 1.0 : GAMMA_SELL
+    const ft = vt * omega * clvStar * asym
+    const vwt = vt * omega
+    fArr[t] = ft
+    vwArr[t] = vwt
+
+    if (t === 0) {
+      emaF = ft
+      emaVw = vwt
+      ema20 = close
+      ema50 = close
+    } else {
+      emaF = alpha10 * ft + (1 - alpha10) * emaF
+      emaVw = alpha10 * vwt + (1 - alpha10) * emaVw
+      ema20 = alpha20 * close + (1 - alpha20) * ema20
+      ema50 = alpha50 * close + (1 - alpha50) * ema50
+    }
+
+    fSum20 += ft
+    vwSum20 += vwt
+    volSum20 += vol
+    if (t >= 20) {
+      fSum20 -= fArr[t - 20]
+      vwSum20 = Math.max(0, vwSum20 - vwArr[t - 20])
+      const oldVol =
+        Number.isFinite(dataList[t - 20].volume) && (dataList[t - 20].volume ?? 0) > 0
+          ? dataList[t - 20].volume!
+          : 0
+      volSum20 = Math.max(0, volSum20 - oldVol)
+    }
+
+    const dspiV3 = emaVw <= EPS ? 0 : Math.max(-1, Math.min(1, emaF / (emaVw + EPS)))
+    const bb20V3 =
+      vwSum20 <= EPS ? 50 : Math.max(0, Math.min(100, 50 * (1 + fSum20 / (vwSum20 + EPS))))
+
+    const volMa20 = volSum20 / winLen
+    const rvol20 = volMa20 > EPS ? vol / volMa20 : 0
+    const hlSpan = Math.max(0, high - low)
+    const clv01 = hlSpan > EPS ? Math.max(0, Math.min(1, (close - low) / (hlSpan + EPS))) : 0.5
+    const ret1d = prevC > EPS ? (close - prevC) / prevC : 0
+    const quietPullback = rvol20 <= 0.85 && close >= 0.995 * open
+    const controlledPocketPivot = rvol20 >= 1.15 && clv01 >= 0.65 && ret1d <= 0.035
+    const hybridPullbackV3 =
+      t >= 20 &&
+      ema20 > ema50 &&
+      dspiV3 >= 0.12 &&
+      bb20V3 >= 53.0 &&
+      close >= 0.99 * ema50 &&
+      close <= 1.045 * ema20 &&
+      (quietPullback || controlledPocketPivot)
+
+    out[t] = {
+      continuousTurnover: vt,
+      clvStar,
+      liquidityWeight: omega,
+      asymmetricFlow: ft,
+      weightedTurnover: vwt,
+      recalDspiV3: dspiV3,
+      recalBb20V3: bb20V3,
+      recalHybridPullbackV3: hybridPullbackV3,
+    }
+  }
+
+  return out
+}
+
+/**
+ * Shared causal asymmetric `QMV_BLACKBOX_PROXY` calculator upgraded to `Recalibrated BB v3`
+ * (`recalDspiV3`, `recalBb20V3`, `recalHybridPullbackV3` + dead-amplitude damping).
+ * Used by both `QMV_BLACKBOX_PROXY` and the transparent fallback of `QMV_STOCK_BB`.
+ */
+export function computeQmvBlackboxProxyV2(dataList: KLineData[], _alpha = 1.15): AsymmetricProxyPt[] {
+  const n = dataList.length
+  if (n === 0) return []
+  const recal = computeRecalibratedBbV3Ts(dataList)
   const tmc = new Float64Array(n)
   const tma20 = new Float64Array(n)
   const tma50 = new Float64Array(n)
-  const dmArr = new Float64Array(n)
-  const dsArr = new Float64Array(n)
-  const rawT05 = new Float64Array(n)
-
-  let volSum20 = 0
-  let valSum20 = 0
-  const valHist = new Float64Array(n)
 
   for (let t = 0; t < n; t++) {
-    const b = dataList[t]
-    const vol = Number.isFinite(b.volume) && (b.volume ?? 0) > 0 ? b.volume! : 0
-    const typ = Math.max(0, (b.high + b.low + 2 * b.close) * 0.25)
-    const val = typ * vol
-    valHist[t] = val
-    volSum20 += vol
-    valSum20 += val
-    if (t >= 20) {
-      volSum20 = Math.max(0, volSum20 - Math.max(0, dataList[t - 20].volume ?? 0))
-      valSum20 = Math.max(0, valSum20 - valHist[t - 20])
-    }
-    const w20 = Math.min(20, t + 1)
-    const volMa20 = Math.max(1e-9, volSum20 / w20)
-    const valMa20 = Math.max(1e-9, valSum20 / w20)
-
-    if (t > 0) {
-      const prevC = dataList[t - 1].close
-      const trHi = Math.max(b.high, prevC)
-      const trLo = Math.min(b.low, prevC)
-      const tr = Math.max(1e-9, trHi - trLo)
-      const clv = (b.close - trLo - (trHi - b.close)) / tr
-      const ret = prevC > 0 ? (b.close - prevC) / prevC : 0
-      const demandDrive = 0.65 * clv + 0.35 * Math.tanh(ret / 0.035)
-      const effAlpha = demandDrive >= 0 ? alpha : 1.0
-      const dm = (val / valMa20) * effAlpha * Math.max(0, demandDrive)
-      const wickPen = vol > 1.2 * volMa20 ? Math.max(0, b.high - b.close) / tr : 0
-      const supplyDrive =
-        0.55 * Math.max(0, -clv) +
-        0.45 * wickPen +
-        0.25 * Math.max(0, vol / volMa20 - 1) * (b.close <= prevC ? 1 : 0.3)
-      const ds = (vol / volMa20) * Math.max(0, supplyDrive)
-      dmArr[t] = dm
-      dsArr[t] = ds
-      tmc[t] = tmc[t - 1] + (dm - 0.88 * ds) * 10
-    }
+    const r3 = recal[t]
+    const normStep = r3.weightedTurnover > 1e-12 ? (r3.asymmetricFlow / r3.weightedTurnover) * r3.liquidityWeight * 10 : 0
+    tmc[t] = t > 0 ? tmc[t - 1] + normStep : 0
 
     let s20 = 0
     const st20 = Math.max(0, t - 19)
@@ -84,50 +198,28 @@ export function computeQmvBlackboxProxyV2(dataList: KLineData[], alpha = 1.15): 
     const st50 = Math.max(0, t - 49)
     for (let k = st50; k <= t; k++) s50 += tmc[k]
     tma50[t] = s50 / (t - st50 + 1)
-
-    let sp5 = 0
-    let tv5 = 0
-    const st5 = Math.max(0, t - 4)
-    for (let k = st5; k <= t; k++) {
-      sp5 += dmArr[k] - dsArr[k]
-      tv5 += dmArr[k] + dsArr[k]
-    }
-    rawT05[t] = tv5 > 1e-9 ? 50 * (1 + Math.max(-1, Math.min(1, sp5 / tv5))) : 50
   }
 
   const out: AsymmetricProxyPt[] = new Array(n)
   for (let t = 0; t < n; t++) {
+    const r3 = recal[t]
     const wStart = Math.max(0, t - 49)
-    let lo = Infinity
-    let hi = -Infinity
     let pLo = Infinity
     let pHi = -Infinity
     for (let k = wStart; k <= t; k++) {
-      if (rawT05[k] < lo) lo = rawT05[k]
-      if (rawT05[k] > hi) hi = rawT05[k]
       if (dataList[k].low < pLo) pLo = dataList[k].low
       if (dataList[k].high > pHi) pHi = dataList[k].high
     }
-    const rawSpan = Math.max(0, hi - lo)
-    const effSpan = Math.max(14, rawSpan)
-    const mid = 0.5 * (hi + lo)
-    const zDamped = Math.max(0, Math.min(100, 50 + (100 * (rawT05[t] - mid)) / effSpan))
     const pMid = Math.max(1e-9, 0.5 * (pHi + pLo))
-    const actWeight = Math.min(1, (pHi - pLo) / pMid / 0.035) * Math.min(1, rawSpan / 14)
-    const zSafe = 50 + actWeight * (zDamped - 50)
+    const actWeight = Math.min(1, (pHi - pLo) / pMid / 0.035)
+    const zSafe = 50 + actWeight * (r3.recalBb20V3 - 50)
+    const dspi = actWeight * r3.recalDspiV3
 
-    let dm10 = 0
-    let ds10 = 0
-    for (let k = Math.max(0, t - 9); k <= t; k++) {
-      dm10 += dmArr[k]
-      ds10 += dsArr[k]
-    }
-    const dspi = dm10 + ds10 > 1e-9 ? (dm10 - ds10) / (dm10 + ds10) : 0
     let stars = 0
     if (tmc[t] >= tma20[t]) stars++
     if (tmc[t] > tma20[t] && tma20[t] > tma50[t]) stars++
-    if (dspi > 0.05) stars++
-    if (zSafe >= 42 && zSafe <= 82) stars += 2
+    if (dspi >= 0.08) stars++
+    if (zSafe >= 52 && zSafe <= 82) stars += 2
 
     out[t] = {
       tmc: tmc[t],
@@ -137,6 +229,9 @@ export function computeQmvBlackboxProxyV2(dataList: KLineData[], alpha = 1.15): 
       z50Safe: zSafe,
       stars: Math.min(5, stars),
       isReal: 0,
+      recalDspiV3: r3.recalDspiV3,
+      recalBb20V3: r3.recalBb20V3,
+      recalHybridPullbackV3: r3.recalHybridPullbackV3,
     }
   }
   return out
@@ -1129,10 +1224,10 @@ export const qmvRegimeRibbonDivIndicator: IndicatorTemplate<QmvRegimeDivPt, numb
   },
 }
 
-// ─── 5. QMV_BLACKBOX_PROXY v2 ────────────────────────────────────────────────
+// ─── 5. QMV_BLACKBOX_PROXY v3 (Recalibrated BB v3) ───────────────────────────
 export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> = {
   name: 'QMV_BLACKBOX_PROXY',
-  shortName: 'QMV BB Proxy v2 (Z50_Safe)',
+  shortName: 'QMV BB Proxy v3 (Recal OHLCV)',
   series: 'normal',
   precision: 1,
   calcParams: [],
@@ -1141,20 +1236,23 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     { key: 'tma20', title: 'TMA20: ', type: 'line', styles: () => ({ color: '#2962FF', size: 1.35 }) },
     { key: 'tma50', title: 'TMA50: ', type: 'line', styles: () => ({ color: canvasAmberColor(), size: 1.25 }) },
   ],
-  calc: (dataList) => computeQmvBlackboxProxyV2(dataList, 1.15),
+  calc: (dataList) => computeQmvBlackboxProxyV2(dataList, 1.12),
   createTooltipDataSource: ({ indicator, crosshair }) => {
     const idx = crosshair.dataIndex ?? indicator.result.length - 1
     const pt = indicator.result[idx]
     const fmt = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '—')
+    const fmtDspi = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '—')
     const legends: TooltipLegend[] = [
       { title: 'TMC: ', value: fmt(pt?.tmc) },
       { title: 'TMA20: ', value: fmt(pt?.tma20) },
       { title: 'TMA50: ', value: fmt(pt?.tma50) },
-      { title: 'Z50_Safe: ', value: fmt(pt?.z50Safe) },
+      { title: 'Recal BB20 v3: ', value: fmt(pt?.recalBb20V3 ?? pt?.z50Safe) },
+      { title: 'DSPI v3: ', value: fmtDspi(pt?.recalDspiV3) },
+      { title: 'Pullback v3: ', value: pt?.recalHybridPullbackV3 ? '✓' : '—' },
       { title: 'Xếp hạng: ', value: `${pt?.stars ?? 0}★` },
     ]
     return {
-      name: 'QMV Blackbox Proxy v2 (OHLCV)',
+      name: 'QMV Blackbox Proxy v3 (Recal OHLCV 1D)',
       calcParamsText: '',
       legends,
       features: (indicator.styles as { tooltip?: { features?: never[] } } | null)?.tooltip?.features ?? [],
