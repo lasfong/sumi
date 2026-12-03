@@ -575,6 +575,34 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         });
     }
 
+    let recal_v3 = compute_recalibrated_bb_v3(candles, None).points;
+    let mut recal_h_series: [Vec<Option<f64>>; 6] = std::array::from_fn(|_| Vec::with_capacity(n));
+    for h in BBHorizon::ALL {
+        let hi = h.index();
+        let lookback = h.lookback_bars();
+        let mut f_sum = 0.0_f64;
+        let mut vw_sum = 0.0_f64;
+        for (t, pt) in points.iter().enumerate() {
+            if let Some(r3) = recal_v3.get(t) {
+                f_sum += r3.asymmetric_flow;
+                vw_sum += r3.continuous_turnover * r3.liquidity_weight;
+            }
+            if t >= lookback
+                && let Some(old_r3) = recal_v3.get(t - lookback)
+            {
+                f_sum -= old_r3.asymmetric_flow;
+                vw_sum = (vw_sum - old_r3.continuous_turnover * old_r3.liquidity_weight).max(0.0);
+            }
+            let hp = pt.horizons[hi];
+            if hp.is_warmup || hp.is_invalid || hp.is_zero_activity || vw_sum <= 1.0e-9 {
+                recal_h_series[hi].push(None);
+            } else {
+                let bb_k = (50.0 * (1.0 + f_sum / (vw_sum + 1.0e-9))).clamp(0.0, 100.0);
+                recal_h_series[hi].push(Some(bb_k));
+            }
+        }
+    }
+
     let mut z50_horizons = Vec::with_capacity(n);
     const Z50_WINDOW: usize = 50;
     const Z50_MIN_VALID: usize = 15;
@@ -583,14 +611,14 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         let mut row = [None; 6];
         for h in BBHorizon::ALL {
             let hi = h.index();
-            let Some(curr) = points[t].horizons[hi].bb_value else {
+            let Some(curr) = recal_h_series[hi][t] else {
                 continue;
             };
             let mut lo = f64::INFINITY;
             let mut hi_v = f64::NEG_INFINITY;
             let mut cnt = 0usize;
-            for pt in &points[win_start..=t] {
-                if let Some(v) = pt.horizons[hi].bb_value.filter(|x| x.is_finite()) {
+            for v_opt in &recal_h_series[hi][win_start..=t] {
+                if let Some(v) = v_opt.filter(|x| x.is_finite()) {
                     lo = lo.min(v);
                     hi_v = hi_v.max(v);
                     cnt += 1;
@@ -609,16 +637,7 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         z50_horizons.push(row);
     }
 
-    let recal_v3 = compute_recalibrated_bb_v3(candles, None).points;
-    let mut recal_bb20_values = Vec::with_capacity(n);
-    for (t, pt) in points.iter().enumerate() {
-        let h20 = pt.horizons[BBHorizon::T20.index()];
-        if h20.is_warmup || h20.is_invalid || h20.is_zero_activity {
-            recal_bb20_values.push(None);
-        } else {
-            recal_bb20_values.push(recal_v3.get(t).map(|p| p.recal_bb20_v3));
-        }
-    }
+    let recal_bb20_values = recal_h_series[BBHorizon::T20.index()].clone();
 
     ProxyBBSeriesOutput {
         points,
@@ -844,84 +863,61 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
     }
 
     let base_v1 = compute_proxy_bb_series(candles);
-    let z50_safe_t05 = compute_damped_z50_series(&base_v1.t05_values, candles, 14.0);
+    let mut recal_t05_values = Vec::with_capacity(n);
+    {
+        let mut f_sum5 = 0.0_f64;
+        let mut vw_sum5 = 0.0_f64;
+        for (t, pt) in base_v1.points.iter().enumerate() {
+            if let Some(r3) = base_v1.recal_v3.get(t) {
+                f_sum5 += r3.asymmetric_flow;
+                vw_sum5 += r3.continuous_turnover * r3.liquidity_weight;
+            }
+            if t >= 5
+                && let Some(old_r3) = base_v1.recal_v3.get(t - 5)
+            {
+                f_sum5 -= old_r3.asymmetric_flow;
+                vw_sum5 = (vw_sum5 - old_r3.continuous_turnover * old_r3.liquidity_weight).max(0.0);
+            }
+            let h05 = pt.horizons[BBHorizon::T05.index()];
+            if h05.is_warmup || h05.is_invalid || h05.is_zero_activity || vw_sum5 <= 1.0e-9 {
+                recal_t05_values.push(None);
+            } else {
+                recal_t05_values.push(Some(
+                    (50.0 * (1.0 + f_sum5 / (vw_sum5 + 1.0e-9))).clamp(0.0, 100.0),
+                ));
+            }
+        }
+    }
+    let z50_safe_t05 = compute_damped_z50_series(&recal_t05_values, candles, 14.0);
     let z50_safe_t20 = compute_damped_z50_series(&base_v1.recal_bb20_values, candles, 12.0);
 
+    // Upgrade `QMV_BLACKBOX_PROXY` Rust engine to `Recalibrated BB v3` (`CLV*`, rolling 20-bar median omega,
+    // `gamma_sell = 1.15` + dead-amplitude damping), matching `qmvPaUnifiedIndicators.ts` 1-to-1.
+    let alpha_scale = alpha_cfg / 1.15;
     let mut tmc = vec![0.0_f64; n];
     let mut tma20 = vec![0.0_f64; n];
     let mut tma50 = vec![0.0_f64; n];
-    let mut dm_norm_arr = vec![50.0_f64; n];
-    let mut ds_norm_arr = vec![50.0_f64; n];
-    let mut vol_sum20 = 0.0_f64;
-    let mut val_sum20 = 0.0_f64;
-    let mut dm_sum10 = 0.0_f64;
-    let mut ds_sum10 = 0.0_f64;
+    let mut dspi_arr = vec![0.0_f64; n];
     let mut tmc_sum20 = 0.0_f64;
     let mut tmc_sum50 = 0.0_f64;
-    let mut val_hist = vec![0.0_f64; n];
-    let mut dm_hist = vec![0.0_f64; n];
-    let mut ds_hist = vec![0.0_f64; n];
 
     for t in 0..n {
-        let c = &candles[t];
-        let vol = if c.volume.is_finite() && c.volume >= 0.0 {
-            c.volume
-        } else {
-            0.0
-        };
-        let typ = ((c.high + c.low + 2.0 * c.close) * 0.25).max(0.0);
-        let val = if typ.is_finite() { typ * vol } else { 0.0 };
-        val_hist[t] = val;
-
-        vol_sum20 += vol;
-        val_sum20 += val;
-        if t >= 20 {
-            let old_v = candles[t - 20].volume.max(0.0);
-            if old_v.is_finite() {
-                vol_sum20 = (vol_sum20 - old_v).max(0.0);
-            }
-            val_sum20 = (val_sum20 - val_hist[t - 20]).max(0.0);
-        }
-        let win20 = (t + 1).min(20) as f64;
-        let vol_ma20 = (vol_sum20 / win20).max(1.0e-9);
-        let val_ma20 = (val_sum20 / win20).max(1.0e-9);
-
-        if t > 0 {
-            let prev_c = candles[t - 1].close;
-            let tr_hi = c.high.max(prev_c);
-            let tr_lo = c.low.min(prev_c);
-            let tr = (tr_hi - tr_lo).max(1.0e-9);
-            let clv = ((c.close - tr_lo) - (tr_hi - c.close)) / tr;
-            let ret = (c.close - prev_c) / prev_c.max(1.0e-9);
-            let demand_drive = 0.65 * clv + 0.35 * (ret / 0.035).tanh();
-            let eff_alpha = if demand_drive >= 0.0 { alpha_cfg } else { 1.0 };
-            let dm_raw = (val / val_ma20) * eff_alpha * demand_drive.max(0.0);
-            let upper_wick_pen = if vol > 1.2 * vol_ma20 {
-                (c.high - c.close).max(0.0) / tr
+        if t > 0
+            && let Some(r3) = base_v1.recal_v3.get(t)
+        {
+            let vwt = r3.continuous_turnover * r3.liquidity_weight;
+            let flow_adj = if r3.asymmetric_flow >= 0.0 {
+                r3.asymmetric_flow * alpha_scale
+            } else {
+                r3.asymmetric_flow
+            };
+            let norm_step = if vwt > 1.0e-9 {
+                (flow_adj / vwt) * r3.liquidity_weight * 10.0
             } else {
                 0.0
             };
-            let supply_drive = 0.55 * (-clv).max(0.0)
-                + 0.45 * upper_wick_pen
-                + 0.25
-                    * (vol / vol_ma20 - 1.0).max(0.0)
-                    * if c.close <= prev_c { 1.0 } else { 0.3 };
-            let ds_raw = (vol / vol_ma20) * supply_drive.max(0.0);
-
-            dm_hist[t] = dm_raw;
-            ds_hist[t] = ds_raw;
-            tmc[t] = tmc[t - 1] + (dm_raw - 0.88 * ds_raw) * 10.0;
+            tmc[t] = tmc[t - 1] + norm_step;
         }
-
-        dm_sum10 += dm_hist[t];
-        ds_sum10 += ds_hist[t];
-        if t >= 10 {
-            dm_sum10 = (dm_sum10 - dm_hist[t - 10]).max(0.0);
-            ds_sum10 = (ds_sum10 - ds_hist[t - 10]).max(0.0);
-        }
-        let tot10 = (dm_sum10 + ds_sum10).max(1.0e-9);
-        dm_norm_arr[t] = (100.0 * dm_sum10 / tot10).clamp(0.0, 100.0);
-        ds_norm_arr[t] = (100.0 * ds_sum10 / tot10).clamp(0.0, 100.0);
 
         tmc_sum20 += tmc[t];
         tmc_sum50 += tmc[t];
@@ -933,6 +929,31 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
         }
         tma20[t] = tmc_sum20 / ((t + 1).min(20) as f64);
         tma50[t] = tmc_sum50 / ((t + 1).min(50) as f64);
+
+        let w_start = (t + 1).saturating_sub(50);
+        let mut p_lo = f64::INFINITY;
+        let mut p_hi = f64::NEG_INFINITY;
+        for c_bar in &candles[w_start..=t] {
+            if c_bar.low.is_finite() {
+                p_lo = p_lo.min(c_bar.low);
+            }
+            if c_bar.high.is_finite() {
+                p_hi = p_hi.max(c_bar.high);
+            }
+        }
+        let p_mid = (0.5 * (p_hi + p_lo)).max(1.0e-9);
+        let act_weight = if p_hi >= p_lo && p_lo.is_finite() {
+            (((p_hi - p_lo) / p_mid) / 0.035).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_dspi_v3 = base_v1.recal_v3.get(t).map_or(0.0, |r3| r3.recal_dspi_v3);
+        let scaled_dspi = if raw_dspi_v3 >= 0.0 {
+            raw_dspi_v3 * alpha_scale
+        } else {
+            raw_dspi_v3
+        };
+        dspi_arr[t] = (act_weight * scaled_dspi).clamp(-1.0, 1.0);
     }
 
     let mut bars = Vec::with_capacity(n);
@@ -947,8 +968,8 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
             QmvBbStatus::TienYeu
         };
 
-        let sp_spread = (dm_norm_arr[t] - ds_norm_arr[t]).clamp(-100.0, 100.0);
-        let dspi = (sp_spread / 100.0).clamp(-1.0, 1.0);
+        let dspi = dspi_arr[t];
+        let sp_spread = (dspi * 100.0).clamp(-100.0, 100.0);
         let mpicp = (0.55 * z50_safe_t20[t] + 0.45 * (50.0 + 0.5 * sp_spread)).clamp(0.0, 100.0);
 
         let prev_z05 = t.checked_sub(1).map_or(50.0, |i| z50_safe_t05[i]);
@@ -979,9 +1000,7 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
         }
         let stars = raw_stars.clamp(0, 5) as u8;
 
-        let prev_dspi = t.checked_sub(3).map_or(dspi, |i| {
-            ((dm_norm_arr[i] - ds_norm_arr[i]) / 100.0).clamp(-1.0, 1.0)
-        });
+        let prev_dspi = t.checked_sub(3).map_or(dspi, |i| dspi_arr[i]);
         let star_momentum = if dspi >= prev_dspi + 0.06 && z50_safe_t05[t] >= prev_z05 {
             QmvStarMomentum::TotHon
         } else if dspi <= prev_dspi - 0.06 && z50_safe_t05[t] <= prev_z05 {

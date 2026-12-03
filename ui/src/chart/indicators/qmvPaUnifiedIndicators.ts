@@ -42,7 +42,7 @@ export function computeRecalibratedBbV3Ts(dataList: KLineData[]): RecalibratedBb
   const n = dataList.length
   if (n === 0) return []
   const EPS = 1e-12
-  const GAMMA_SELL = 1.12
+  const GAMMA_SELL = 1.15
   const alpha10 = 2 / 11
   const alpha20 = 2 / 21
   const alpha50 = 2 / 51
@@ -1236,7 +1236,7 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     { key: 'tma20', title: 'TMA20: ', type: 'line', styles: () => ({ color: '#2962FF', size: 1.35 }) },
     { key: 'tma50', title: 'TMA50: ', type: 'line', styles: () => ({ color: canvasAmberColor(), size: 1.25 }) },
   ],
-  calc: (dataList) => computeQmvBlackboxProxyV2(dataList, 1.12),
+  calc: (dataList) => computeQmvBlackboxProxyV2(dataList, 1.15),
   createTooltipDataSource: ({ indicator, crosshair }) => {
     const idx = crosshair.dataIndex ?? indicator.result.length - 1
     const pt = indicator.result[idx]

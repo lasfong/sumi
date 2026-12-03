@@ -516,9 +516,9 @@ export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
     const out: QmvFlowPoint[] = Array.from({ length: n }, () => ({}))
     if (n === 0) return out
 
-    // Step 1: Recalibrated BB v3 impact-damped asymmetric flow (`CLV*`, rolling 20-bar median omega, gamma_sell=1.12)
+    // Step 1: Recalibrated BB v3 impact-damped asymmetric flow (`CLV*`, rolling 20-bar median omega, gamma_sell=1.15)
     const EPS = 1e-12
-    const GAMMA_SELL = 1.12
+    const GAMMA_SELL = 1.15
     const vArr = new Float64Array(n)
     const fArr = new Float64Array(n)
     const vwArr = new Float64Array(n)
