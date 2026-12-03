@@ -1461,9 +1461,9 @@ impl IndicatorCache {
         let need_proxy_bb = clean_cfg.show_proxy_bb && self.proxy_bb.points.len() != candles.len();
         if need_proxy_bb {
             self.proxy_bb = compute_proxy_bb_series(candles);
-            self.proxy_bb_t05_idx = SeriesBlockIndex::build(&self.proxy_bb.t05_values);
+            self.proxy_bb_t05_idx = SeriesBlockIndex::build(&self.proxy_bb.recal_bb05_values);
             self.proxy_bb_t20_idx = SeriesBlockIndex::build(&self.proxy_bb.recal_bb20_values);
-            self.proxy_bb_t50_idx = SeriesBlockIndex::build(&self.proxy_bb.t50_values);
+            self.proxy_bb_t50_idx = SeriesBlockIndex::build(&self.proxy_bb.recal_bb50_values);
         }
 
         self.dataset_generation = dataset_generation;

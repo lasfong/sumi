@@ -336,8 +336,12 @@ pub struct ProxyBBSeriesOutput {
     /// Live `Recalibrated BB v3` series (`recal_dspi_v3`, `recal_bb20_v3`, `recal_hybrid_pullback_v3`)
     /// matching Tier-1 Audit Section `6.2`.
     pub recal_v3: Vec<RecalibratedBbV3Point>,
+    /// `AT05`-gated `recal_bb05_v3` (`None` on warmup `t < 4` or zero-activity windows) feeding `ProxyBB(T05)` pane.
+    pub recal_bb05_values: Vec<Option<f64>>,
     /// `AT05`-gated `recal_bb20_v3` (`None` on warmup `t < 19` or zero-activity windows) feeding `ProxyBB(T20)` pane & `KT01`.
     pub recal_bb20_values: Vec<Option<f64>>,
+    /// `AT05`-gated `recal_bb50_v3` (`None` on warmup `t < 49` or zero-activity windows) feeding `ProxyBB(T50)` pane.
+    pub recal_bb50_values: Vec<Option<f64>>,
 }
 
 impl ProxyBBSeriesOutput {
@@ -637,7 +641,9 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         z50_horizons.push(row);
     }
 
+    let recal_bb05_values = recal_h_series[BBHorizon::T05.index()].clone();
     let recal_bb20_values = recal_h_series[BBHorizon::T20.index()].clone();
+    let recal_bb50_values = recal_h_series[BBHorizon::T50.index()].clone();
 
     ProxyBBSeriesOutput {
         points,
@@ -646,7 +652,9 @@ pub fn compute_proxy_bb_series(candles: &[Candle]) -> ProxyBBSeriesOutput {
         t50_values,
         z50_horizons,
         recal_v3,
+        recal_bb05_values,
         recal_bb20_values,
+        recal_bb50_values,
     }
 }
 

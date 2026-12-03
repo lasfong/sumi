@@ -573,9 +573,12 @@ export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
       vwArr[t] = vt * omega
     }
 
-    // Step 2: Rolling Recalibrated BB_k (`50 * (1 + sum_k(F) / sum_k(VW))`) — exact `recal_bb20_v3` at k = 20!
-    const recalSeries: Array<Array<number | undefined>> = horizons.map((lookback) => {
-      const bbOut: Array<number | undefined> = new Array(n).fill(undefined)
+    // Step 2: Rolling Recalibrated BB_k (`50 * (1 + sum_k(F) / sum_k(VW))`), then causal 50-bar `Z-50`
+    // normalization mapping cycle troughs/peaks into QMV's `20..30` (Duy trì) and `70..80` (Bão hòa) zones!
+    const Z50_WIN = 50
+    const Z50_MIN_VALID = 5
+    const z50Series: Array<Array<number | undefined>> = horizons.map((lookback) => {
+      const bbRaw: Array<number | undefined> = new Array(n).fill(undefined)
       for (let t = lookback - 1; t < n; t++) {
         let fSum = 0
         let vwSum = 0
@@ -584,18 +587,42 @@ export const qmvFlowIndicator: IndicatorTemplate<QmvFlowPoint, number> = {
           vwSum += vwArr[j]
         }
         if (vwSum > EPS) {
-          bbOut[t] = Math.max(0, Math.min(100, 50 * (1 + fSum / (vwSum + EPS))))
+          bbRaw[t] = Math.max(0, Math.min(100, 50 * (1 + fSum / (vwSum + EPS))))
         }
       }
-      return bbOut
+      const zOut: Array<number | undefined> = new Array(n).fill(undefined)
+      for (let t = 0; t < n; t++) {
+        const curr = bbRaw[t]
+        if (curr === undefined || !Number.isFinite(curr)) continue
+        const wStart = Math.max(0, t + 1 - Z50_WIN)
+        let lo = Infinity
+        let hi = -Infinity
+        let cnt = 0
+        for (let k = wStart; k <= t; k++) {
+          const v = bbRaw[k]
+          if (v !== undefined && Number.isFinite(v)) {
+            if (v < lo) lo = v
+            if (v > hi) hi = v
+            cnt += 1
+          }
+        }
+        if (cnt >= Z50_MIN_VALID && hi >= lo) {
+          const span = hi - lo
+          zOut[t] =
+            span <= 1e-9
+              ? Math.max(0, Math.min(100, curr))
+              : Math.max(0, Math.min(100, (100 * (curr - lo)) / span))
+        }
+      }
+      return zOut
     })
 
     for (let i = 0; i < n; i++) {
       out[i] = {
-        f1: recalSeries[0][i],
-        f2: recalSeries[1][i],
-        f3: recalSeries[2][i],
-        f4: recalSeries[3][i],
+        f1: z50Series[0][i],
+        f2: z50Series[1][i],
+        f3: z50Series[2][i],
+        f4: z50Series[3][i],
       }
     }
     return out
