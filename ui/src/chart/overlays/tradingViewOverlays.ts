@@ -640,6 +640,418 @@ export const corporateEventMarker: OverlayTemplate<CorporateEventExtendData> = {
   },
 }
 
+export interface AutonomousCampaignZoneExtendData {
+  headerText: string
+  entryLabel: string
+  tpLabel: string
+  slLabel: string
+  isProfit: boolean
+  isOpen: boolean
+}
+
+export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExtendData> = {
+  name: 'autonomousCampaignZone',
+  totalStep: 6,
+  lock: true,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ coordinates, overlay }) => {
+    if (coordinates.length < 3) return []
+    const cEntry = coordinates[0]
+    const cTpEnd = coordinates[1]
+    const cSl = coordinates[2]
+    const cExit = coordinates[3]
+    const cInitEntry = coordinates[4] ?? cEntry
+    const ext = overlay.extendData
+
+    const x1 = Math.min(cEntry.x, cTpEnd.x)
+    const x2 = Math.max(Math.max(cEntry.x, cTpEnd.x), x1 + 68)
+    const width = x2 - x1
+
+    const entryY = cEntry.y
+    const tpY = cTpEnd.y
+    const slY = cSl.y
+
+    const tpTop = Math.min(entryY, tpY)
+    const tpHeight = Math.max(2, Math.abs(tpY - entryY))
+    const slTop = Math.min(entryY, slY)
+    const slHeight = Math.max(2, Math.abs(slY - entryY))
+    const isProfit = ext?.isProfit ?? true
+
+    const figures: OverlayFigure[] = [
+      {
+        type: 'rect',
+        ignoreEvent: true,
+        attrs: { x: x1, y: tpTop, width, height: tpHeight },
+        styles: {
+          style: 'stroke_fill',
+          color: 'rgba(8, 153, 129, 0.13)',
+          borderColor: 'rgba(8, 153, 129, 0.65)',
+          borderSize: 1,
+        },
+      },
+      {
+        type: 'rect',
+        ignoreEvent: true,
+        attrs: { x: x1, y: slTop, width, height: slHeight },
+        styles: {
+          style: 'stroke_fill',
+          color: 'rgba(242, 54, 69, 0.14)',
+          borderColor: 'rgba(242, 54, 69, 0.65)',
+          borderSize: 1,
+        },
+      },
+      {
+        type: 'line',
+        ignoreEvent: true,
+        attrs: {
+          coordinates: [
+            { x: x1, y: entryY },
+            { x: x2, y: entryY },
+          ],
+        },
+        styles: {
+          style: 'solid',
+          color: '#00BFA5',
+          size: 1.5,
+        },
+      },
+    ]
+
+    if (cExit) {
+      figures.push({
+        type: 'line',
+        ignoreEvent: true,
+        attrs: {
+          coordinates: [
+            { x: cInitEntry.x, y: cInitEntry.y },
+            { x: cExit.x, y: cExit.y },
+          ],
+        },
+        styles: {
+          style: 'dashed',
+          color: isProfit ? '#10B981' : '#F23645',
+          size: 1.5,
+          dashedValue: [5, 4],
+        },
+      })
+    }
+
+    if (ext?.headerText) {
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: x1 + 4,
+          y: Math.max(18, tpTop - 5),
+          text: ext.headerText,
+          align: 'left',
+          baseline: 'bottom',
+        },
+        styles: {
+          style: 'fill',
+          color: '#F8FAFC',
+          backgroundColor: isProfit ? 'rgba(8, 153, 129, 0.92)' : 'rgba(242, 54, 69, 0.92)',
+          borderRadius: 3,
+          paddingLeft: 6,
+          paddingRight: 6,
+          paddingTop: 2.5,
+          paddingBottom: 2.5,
+          size: 10,
+          weight: '700',
+        },
+      })
+    }
+
+    if (ext?.tpLabel) {
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: x2 - 4,
+          y: tpTop + 3,
+          text: ext.tpLabel,
+          align: 'right',
+          baseline: 'top',
+        },
+        styles: {
+          style: 'fill',
+          color: '#A7F3D0',
+          backgroundColor: 'rgba(15, 23, 42, 0.80)',
+          borderRadius: 2,
+          paddingLeft: 4,
+          paddingRight: 4,
+          paddingTop: 1,
+          paddingBottom: 1,
+          size: 9.5,
+          weight: '600',
+        },
+      })
+    }
+
+    if (ext?.entryLabel) {
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: x2 - 4,
+          y: entryY - 2,
+          text: ext.entryLabel,
+          align: 'right',
+          baseline: 'bottom',
+        },
+        styles: {
+          style: 'fill',
+          color: '#5EEAD4',
+          backgroundColor: 'rgba(15, 23, 42, 0.84)',
+          borderRadius: 2,
+          paddingLeft: 4,
+          paddingRight: 4,
+          paddingTop: 1,
+          paddingBottom: 1,
+          size: 9.5,
+          weight: '600',
+        },
+      })
+    }
+
+    if (ext?.slLabel) {
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: x2 - 4,
+          y: slTop + slHeight - 3,
+          text: ext.slLabel,
+          align: 'right',
+          baseline: 'bottom',
+        },
+        styles: {
+          style: 'fill',
+          color: '#FCA5A5',
+          backgroundColor: 'rgba(15, 23, 42, 0.80)',
+          borderRadius: 2,
+          paddingLeft: 4,
+          paddingRight: 4,
+          paddingTop: 1,
+          paddingBottom: 1,
+          size: 9.5,
+          weight: '600',
+        },
+      })
+    }
+
+    return figures
+  },
+}
+
+export interface AutonomousSlRatchetExtendData {
+  stepLabels: string[]
+}
+
+export const autonomousSlRatchetLine: OverlayTemplate<AutonomousSlRatchetExtendData> = {
+  name: 'autonomousSlRatchetLine',
+  totalStep: 12,
+  lock: true,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ coordinates, overlay }) => {
+    if (coordinates.length < 2) return []
+    const stepCoords: Array<{ x: number; y: number }> = []
+    for (let i = 0; i < coordinates.length; i++) {
+      const cur = coordinates[i]
+      if (i > 0) {
+        const prev = coordinates[i - 1]
+        stepCoords.push({ x: cur.x, y: prev.y })
+      }
+      stepCoords.push({ x: cur.x, y: cur.y })
+    }
+
+    const figures: OverlayFigure[] = [
+      {
+        type: 'line',
+        ignoreEvent: true,
+        attrs: { coordinates: stepCoords },
+        styles: {
+          style: 'dashed',
+          color: '#F59E0B',
+          size: 1.75,
+          dashedValue: [4, 3],
+        },
+      },
+    ]
+
+    const labels = overlay.extendData?.stepLabels ?? []
+    for (let i = 1; i < coordinates.length - 1; i++) {
+      const lbl = labels[i]
+      if (!lbl) continue
+      const pt = coordinates[i]
+      figures.push(
+        {
+          type: 'circle',
+          ignoreEvent: true,
+          attrs: { x: pt.x, y: pt.y, r: 3.5 },
+          styles: {
+            style: 'stroke_fill',
+            color: '#F59E0B',
+            borderColor: '#131722',
+            borderSize: 1,
+          },
+        },
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: pt.x + 4,
+            y: pt.y + 3,
+            text: lbl,
+            align: 'left',
+            baseline: 'top',
+          },
+          styles: {
+            style: 'fill',
+            color: '#FDE68A',
+            backgroundColor: 'rgba(24, 24, 27, 0.86)',
+            borderRadius: 2,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 1,
+            paddingBottom: 1,
+            size: 9,
+            weight: '600',
+          },
+        },
+      )
+    }
+
+    return figures
+  },
+}
+
+export interface AutonomousEventPinExtendData {
+  actionKind: string
+  badgeText: string
+  color: string
+  placeBelow: boolean
+  isFocused: boolean
+  stackOffsetIndex?: number
+}
+
+export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> = {
+  name: 'autonomousEventPin',
+  totalStep: 2,
+  lock: true,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ coordinates, bounding, overlay }) => {
+    if (coordinates.length === 0) return []
+    const { x, y } = coordinates[0]
+    const ext = overlay.extendData
+    const placeBelow = ext?.placeBelow ?? true
+    const isFocused = Boolean(ext?.isFocused)
+    const color = ext?.color ?? '#089981'
+    const badgeText = ext?.badgeText ?? ''
+    const stackShift = (ext?.stackOffsetIndex ?? 0) * 18
+
+    const tipY = placeBelow ? y + 6 + stackShift : y - 6 - stackShift
+    const baseY = placeBelow ? tipY + 9 : tipY - 9
+    const textY = placeBelow ? baseY + 3 : baseY - 3
+
+    const figures: OverlayFigure[] = []
+
+    if (isFocused) {
+      figures.push(
+        {
+          type: 'line',
+          ignoreEvent: true,
+          attrs: {
+            coordinates: [
+              { x, y: 0 },
+              { x, y: bounding.height },
+            ],
+          },
+          styles: {
+            style: 'dashed',
+            color: 'rgba(251, 191, 36, 0.42)',
+            size: 1.25,
+            dashedValue: [3, 3],
+          },
+        },
+        {
+          type: 'circle',
+          ignoreEvent: true,
+          attrs: { x, y, r: 9 },
+          styles: {
+            style: 'stroke_fill',
+            color: 'rgba(251, 191, 36, 0.22)',
+            borderColor: '#FBBF24',
+            borderSize: 2,
+          },
+        },
+      )
+    }
+
+    figures.push(
+      {
+        type: 'circle',
+        ignoreEvent: true,
+        attrs: { x, y, r: isFocused ? 4.2 : 3.2 },
+        styles: {
+          style: 'stroke_fill',
+          color,
+          borderColor: '#FFFFFF',
+          borderSize: 1,
+        },
+      },
+      {
+        type: 'polygon',
+        ignoreEvent: true,
+        attrs: {
+          coordinates: [
+            { x, y: tipY },
+            { x: x - 5.5, y: baseY },
+            { x: x + 5.5, y: baseY },
+          ],
+        },
+        styles: {
+          style: 'fill',
+          color: isFocused ? '#FBBF24' : color,
+        },
+      },
+      {
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x,
+          y: textY,
+          text: isFocused ? `★ ${badgeText}` : badgeText,
+          align: 'center',
+          baseline: placeBelow ? 'top' : 'bottom',
+        },
+        styles: {
+          style: 'stroke_fill',
+          color: '#FFFFFF',
+          backgroundColor: color,
+          borderColor: isFocused ? '#FBBF24' : color,
+          borderSize: isFocused ? 1.5 : 0,
+          borderRadius: 3,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingTop: 2,
+          paddingBottom: 2,
+          size: isFocused ? 10.5 : 9.5,
+          weight: '700',
+        },
+      },
+    )
+
+    return figures
+  },
+}
+
 export const TRADINGVIEW_CUSTOM_OVERLAYS: OverlayTemplate[] = [
   longPosition,
   shortPosition,
@@ -649,4 +1061,7 @@ export const TRADINGVIEW_CUSTOM_OVERLAYS: OverlayTemplate[] = [
   backtestTradeMarker as OverlayTemplate,
   vnSessionBreakLine as OverlayTemplate,
   corporateEventMarker as OverlayTemplate,
+  autonomousCampaignZone as OverlayTemplate,
+  autonomousSlRatchetLine as OverlayTemplate,
+  autonomousEventPin as OverlayTemplate,
 ]

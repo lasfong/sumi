@@ -7,8 +7,7 @@ use sumi_data::{
     PrewarmConfig, PrewarmReportDto, ResolvedSymbol, SeriesKey, StoreStats, SymbolKey,
     SymbolSearchResult, VietnamPriceBand, VnFreshnessSummary, compute_rebased_comparison_series,
     default_priority_prewarm_tickers, evaluate_expression_ohlcv, is_synthetic_expression,
-    latest_expected_vn_trading_session_ms, parse_expression, prewarm_priority_universe,
-    yumeko_data_dir,
+    parse_expression, prewarm_priority_universe, yumeko_data_dir,
 };
 use sumi_yumeko_bridge::{ValuationQuarterDto, YumekoReadOnlyBridge};
 use tauri::State;
@@ -106,6 +105,16 @@ pub struct SyncProgressPayload {
     pub updated_bars: usize,
     pub failed_symbols: usize,
     pub done: bool,
+    #[serde(default)]
+    pub vnindex_latest_date: Option<String>,
+    #[serde(default)]
+    pub synced_unadjusted_symbols: usize,
+    #[serde(default)]
+    pub healed_post_dividend_bars: usize,
+    #[serde(default)]
+    pub pit_bctc_rows_in_store: usize,
+    #[serde(default)]
+    pub note_vi: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,7 +769,7 @@ pub async fn get_bars(
         .map(str::parse)
         .transpose()?
         .unwrap_or(Adjustment::Splits);
-    let page_limit = limit.unwrap_or(300).clamp(1, 5_000);
+    let page_limit = limit.unwrap_or(300).clamp(1, 8_000);
 
     // Wave 5/6: True Blind Replay Drill bar serving BEFORE `SymbolKey::parse` (only while unrevealed!).
     // Once revealed, `rt.base_bars` holds real VND bars so normal symbol resolution + VN bands apply cleanly.
@@ -1628,15 +1637,17 @@ pub async fn sync_vn_universe_catalog(
     })
 }
 
-/// Incrementally gap-fills stale Vietnam `1D` (`splits`) EOD bars across the requested scope
-/// (`"QMV30"`, `"QMV60"`, `"WATCHLIST"`, `"HOSE"`, `"HNX"`, `"UPCOM"`, `"ALL_VN"`) while streaming
-/// real-time progress over a Tauri IPC Channel (`Eliminates the Stale EOD Trap`).
+/// `"Đồng Bộ Chốt Phiên 15:05"` (`Chặng 4A`): Synchronizes `HOSE:VNINDEX` (Master Clock!) + `HOSE:VN30`
+/// + active Vietnam cash equities across **both** `Adjustment::Splits` and `Adjustment::Unadjusted`
+/// (eliminating the old `< 60` `Splits`-only cap), runs post-GDKHQ self-heal & `PIT BCTC` check,
+/// and invalidates live Screener / Analog / `"Tờ Lệnh Sáng T+1"` caches while streaming progress!
 #[tauri::command]
 pub async fn sync_universe_eod(
     state: State<'_, AppState>,
     scope: String,
     tickers: Option<Vec<String>>,
     max_symbols: Option<usize>,
+    sync_pit_bctc: Option<bool>,
     on_progress: Channel<SyncProgressPayload>,
 ) -> DesktopResult<SyncProgressPayload> {
     if state.is_offline() {
@@ -1646,107 +1657,73 @@ pub async fn sync_universe_eod(
     }
 
     let scope_upper = scope.trim().to_ascii_uppercase();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let (_, expected_ms) = latest_expected_vn_trading_session_ms(now_ms);
+    let cap = max_symbols.unwrap_or(500).clamp(1, 2_000);
+    let svc = state.active_market_service();
 
-    let explicit_keys: Option<Vec<SymbolKey>> = match scope_upper.as_str() {
-        "WATCHLIST" => Some(
-            tickers
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|t| SymbolKey::parse(t).ok())
-                .collect(),
-        ),
-        "QMV30" => Some(
-            sumi_core::scanner::qmv_universe::QMV30_SYMBOLS
-                .iter()
-                .filter_map(|s| {
-                    let ex = sumi_data::infer_vn_exchange_for_ticker(s, false);
-                    SymbolKey::new(ex, s).ok()
-                })
-                .collect(),
-        ),
-        "QMV60" => Some(
-            sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
-                .iter()
-                .filter_map(|s| {
-                    let ex = sumi_data::infer_vn_exchange_for_ticker(s, false);
-                    SymbolKey::new(ex, s).ok()
-                })
-                .collect(),
-        ),
-        "HOSE" | "HNX" | "UPCOM" => {
-            let ex_filter = scope_upper.clone();
-            let store = state.market_store.clone();
-            let found = tokio::task::spawn_blocking(move || {
-                store.search_local_symbols("", Some(&ex_filter), 2_000)
-            })
-            .await
-            .map_err(|e| DesktopError::Internal(e.to_string()))??;
-            Some(
-                found
-                    .into_iter()
-                    .filter_map(|h| SymbolKey::parse(&h.ticker).ok())
-                    .collect(),
-            )
-        }
-        _ => None, // ALL_VN cached symbols
+    let cfg = sumi_data::EodSyncConfig {
+        scope: scope_upper.clone(),
+        explicit_tickers: tickers,
+        max_symbols: cap,
+        num_bars: 120,
+        batch_chunk_size: 24,
+        include_pit_bctc_check: true,
+        sync_pit_bctc_online: sync_pit_bctc.unwrap_or(false),
     };
 
-    let store = state.market_store.clone();
-    let mut stale_list = tokio::task::spawn_blocking(move || {
-        store.list_stale_vn_symbols(explicit_keys.as_deref(), expected_ms)
-    })
-    .await
-    .map_err(|e| DesktopError::Internal(e.to_string()))??;
-
-    let cap = max_symbols.unwrap_or(500).clamp(1, 2_000);
-    stale_list.truncate(cap);
-
-    let total = stale_list.len();
-    let mut updated_symbols = 0_usize;
-    let mut updated_bars = 0_usize;
-    let mut failed_symbols = 0_usize;
-
-    let svc = state.active_market_service();
-    for (idx, (sym_key, _latest)) in stale_list.into_iter().enumerate() {
-        let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-        match svc.revalidate_series(&series, 300).await {
-            Ok(delta) => {
-                updated_symbols += 1;
-                updated_bars += delta.len();
-            }
-            Err(err) => {
-                debug!(ticker = %sym_key, error = %err, "EOD sync failed for symbol");
-                failed_symbols += 1;
-            }
-        }
-        let payload = SyncProgressPayload {
-            scope: scope_upper.clone(),
-            completed: idx + 1,
-            total,
-            current_ticker: sym_key.ticker(),
-            updated_symbols,
-            updated_bars,
-            failed_symbols,
+    let scope_prog = scope_upper.clone();
+    let ch_ref = &on_progress;
+    let rep = sumi_data::run_vn_eod_sync_pipeline(&svc, &cfg, |prog| {
+        let _ = ch_ref.send(SyncProgressPayload {
+            scope: scope_prog.clone(),
+            completed: prog.completed,
+            total: prog.total.max(1),
+            current_ticker: prog.current_ticker,
+            updated_symbols: prog.updated_symbols,
+            updated_bars: prog.updated_bars,
+            failed_symbols: prog.failed_symbols,
             done: false,
-        };
-        let _ = on_progress.send(payload);
-    }
+            vnindex_latest_date: prog.vnindex_latest_date,
+            synced_unadjusted_symbols: 0,
+            healed_post_dividend_bars: 0,
+            pit_bctc_rows_in_store: 0,
+            note_vi: None,
+        });
+    })
+    .await?;
 
-    if updated_bars > 0 {
-        state.invalidate_analog_memory_bank();
+    state.market_service.invalidate_ram_cache();
+    if let Ok(mut guard) = state.screener_cache.write() {
+        guard.clear();
     }
+    state.invalidate_analog_memory_bank();
+    crate::commands::autonomous_inspector::mark_eod_sync_completed_for_store(
+        state.market_store.path(),
+    );
 
+    let total_steps = (rep.candidate_equities + 2).max(1);
+    let total_bars = rep.splits_bars_written + rep.unadjusted_bars_written;
+    let note_vi = format!(
+        "Đồng bộ chốt phiên 15:05 hoàn tất (VNINDEX {}, Splits {} mã + Raw {} mã, tự lành {} nến GDKHQ, kho BCTC PIT {} dòng).",
+        rep.vnindex_latest_date.as_deref().unwrap_or("—"),
+        rep.splits_synced_symbols,
+        rep.unadjusted_synced_symbols,
+        rep.healed_post_dividend_bars,
+        rep.total_pit_bctc_rows,
+    );
     let final_payload = SyncProgressPayload {
         scope: scope_upper,
-        completed: total,
-        total,
+        completed: total_steps,
+        total: total_steps,
         current_ticker: String::new(),
-        updated_symbols,
-        updated_bars,
-        failed_symbols,
+        updated_symbols: rep.splits_synced_symbols + usize::from(rep.master_clock_synced),
+        updated_bars: total_bars,
+        failed_symbols: rep.failed_symbols,
         done: true,
+        vnindex_latest_date: rep.vnindex_latest_date,
+        synced_unadjusted_symbols: rep.unadjusted_synced_symbols,
+        healed_post_dividend_bars: rep.healed_post_dividend_bars,
+        pit_bctc_rows_in_store: rep.total_pit_bctc_rows,
+        note_vi: Some(note_vi),
     };
     let _ = on_progress.send(final_payload.clone());
     Ok(final_payload)

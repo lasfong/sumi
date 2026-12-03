@@ -1733,6 +1733,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -3308,6 +3309,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -4067,7 +4069,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sumi-agent-acp"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4079,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-agent-memory"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4097,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-cli"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -4115,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-core"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "log",
  "serde",
@@ -4124,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-data"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4132,6 +4134,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4150,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-desktop"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4180,7 +4183,7 @@ dependencies = [
 
 [[package]]
 name = "sumi-yumeko-bridge"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "hex",

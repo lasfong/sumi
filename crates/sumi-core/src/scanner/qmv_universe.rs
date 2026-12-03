@@ -11227,6 +11227,211 @@ impl PitQuarterlyUniverseTable {
     }
 }
 
+/// Resolves dynamic Point-in-Time `DT1 / DT2 / DT3` money tiers + `U4` Top-40 `ADTV_20` 15-session
+/// intra-quarter `DT3 -> DT2` promotion strictly causally at `cutoff_timestamp` (`Chặng 3B`),
+/// matching `AutonomousTraderSim` (`CAND_K`) 1:1 across Live Screener, Breadth/RRG, Scorecard & Agent.
+///
+/// Returns `symbol_upper -> (effective_money_tier, is_u4_promoted_dt2)`.
+#[must_use]
+pub fn resolve_live_pit_dt1_dt2_tiers(
+    feeds: &[PitUniverseFeedInput<'_>],
+    cutoff_timestamp: Option<i64>,
+) -> std::collections::HashMap<String, (QmvMoneyTier, bool)> {
+    let mut out = std::collections::HashMap::with_capacity(feeds.len());
+    if feeds.is_empty() {
+        return out;
+    }
+
+    let pit_table = PitQuarterlyUniverseTable::build(feeds, PitQuarterConfig::default());
+    let mut max_ts = 0_i64;
+    for f in feeds {
+        let sl = match cutoff_timestamp {
+            Some(cut) => {
+                let k = f
+                    .adjusted_candles
+                    .partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut);
+                &f.adjusted_candles[..k]
+            }
+            None => f.adjusted_candles,
+        };
+        if let Some(last) = sl.last() {
+            max_ts = max_ts.max(normalize_candle_ts_sec(last.timestamp));
+        }
+    }
+    if max_ts <= 0 {
+        return out;
+    }
+
+    let snap = pit_table.snapshot_at(max_ts);
+
+    // Collect the last 16 common trading timestamps (`<= max_ts`) to evaluate U4 15-session Top-40 ADTV_20 streak.
+    let mut session_ts_set = std::collections::BTreeSet::new();
+    for f in feeds {
+        let sl = match cutoff_timestamp {
+            Some(cut) => {
+                let k = f
+                    .adjusted_candles
+                    .partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut);
+                &f.adjusted_candles[..k]
+            }
+            None => f.adjusted_candles,
+        };
+        for b in sl.iter().rev().take(18) {
+            session_ts_set.insert(normalize_candle_ts_sec(b.timestamp));
+        }
+    }
+    let recent_sessions: Vec<i64> = session_ts_set
+        .into_iter()
+        .rev()
+        .take(15)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    struct SymEval<'a> {
+        sym_up: String,
+        adj_slice: &'a [crate::model::Candle],
+        raw_last_vnd: f64,
+        base_tier: QmvMoneyTier,
+        pit_bo_cung: bool,
+    }
+
+    let mut evals = Vec::with_capacity(feeds.len());
+    for f in feeds {
+        let sym_up = f
+            .symbol
+            .trim()
+            .rsplit_once(':')
+            .map_or(f.symbol.trim(), |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        let (sg, _) = resolve_vn_sector_and_group(&sym_up);
+        if sg == QmvSectorGroup::MarketIndex {
+            continue;
+        }
+        let adj_slice = match cutoff_timestamp {
+            Some(cut) => {
+                let k = f
+                    .adjusted_candles
+                    .partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut);
+                &f.adjusted_candles[..k]
+            }
+            None => f.adjusted_candles,
+        };
+        if adj_slice.is_empty() {
+            continue;
+        }
+        let raw_last_vnd = f
+            .raw_unadjusted_candles
+            .and_then(|rc| {
+                let k = match cutoff_timestamp {
+                    Some(cut) => {
+                        rc.partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut)
+                    }
+                    None => rc.len(),
+                };
+                if k > 0 {
+                    Some(normalize_nominal_vnd(rc[k - 1].close))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| normalize_nominal_vnd(adj_slice.last().unwrap().close));
+
+        let pit_entry = snap.and_then(|s| s.lookup(&sym_up));
+        let mut base_tier = pit_entry.map_or(QmvMoneyTier::Dt3, |e| e.money_tier);
+        if raw_last_vnd > 0.0 && raw_last_vnd < 10_000.0 {
+            base_tier = QmvMoneyTier::Dt3;
+        }
+        let pit_bo_cung = pit_entry.is_some_and(|e| e.is_bo_cung);
+        evals.push(SymEval {
+            sym_up,
+            adj_slice,
+            raw_last_vnd,
+            base_tier,
+            pit_bo_cung,
+        });
+    }
+
+    // Evaluate U4 15-session Top-40 ADTV_20 intra-quarter promotion when >= 20 symbols exist
+    let mut streak = vec![0usize; evals.len()];
+    if evals.len() >= 20 && recent_sessions.len() >= 15 {
+        let mut day_adtvs = Vec::with_capacity(evals.len());
+        for &sess_ts in &recent_sessions {
+            day_adtvs.clear();
+            let mut per_sym_adtv = vec![(0.0_f64, 0.0_f64, 0.0_f64); evals.len()];
+            for (idx, ev) in evals.iter().enumerate() {
+                let pos = ev
+                    .adj_slice
+                    .partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= sess_ts);
+                if pos < 25 {
+                    continue;
+                }
+                let bi = pos - 1;
+                if normalize_candle_ts_sec(ev.adj_slice[bi].timestamp) != sess_ts {
+                    continue;
+                }
+                let last_adj = ev.adj_slice.last().unwrap().close.max(1e-6);
+                let est_raw_px = ev.raw_last_vnd * (ev.adj_slice[bi].close / last_adj);
+                let win20 = &ev.adj_slice[bi.saturating_sub(19)..=bi];
+                let adtv20: f64 = win20
+                    .iter()
+                    .map(|b| (ev.raw_last_vnd * (b.close / last_adj)) * b.volume.max(0.0))
+                    .sum::<f64>()
+                    / (win20.len() as f64);
+                let win25 = &ev.adj_slice[bi.saturating_sub(24)..=bi];
+                let v_mean = win25.iter().map(|b| b.volume.max(0.0)).sum::<f64>() / 25.0;
+                let v_cv = if v_mean > 1.0 {
+                    let var = win25
+                        .iter()
+                        .map(|b| {
+                            let d = b.volume.max(0.0) - v_mean;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / 25.0;
+                    var.sqrt() / v_mean
+                } else {
+                    0.0
+                };
+                per_sym_adtv[idx] = (adtv20, est_raw_px, v_cv);
+                if est_raw_px >= 10_000.0 && v_cv > 0.17 && adtv20 > 0.0 {
+                    day_adtvs.push(adtv20);
+                }
+            }
+            if day_adtvs.len() < 15 {
+                continue;
+            }
+            let rank_k = 39.min(day_adtvs.len() / 2);
+            day_adtvs.select_nth_unstable_by(rank_k, |a, b| b.total_cmp(a));
+            let top40_cutoff = day_adtvs[rank_k];
+            for (idx, ev) in evals.iter().enumerate() {
+                let (adtv20, est_raw_px, v_cv) = per_sym_adtv[idx];
+                if !ev.pit_bo_cung
+                    && v_cv > 0.22
+                    && est_raw_px >= 15_000.0
+                    && adtv20 >= top40_cutoff
+                {
+                    streak[idx] += 1;
+                } else {
+                    streak[idx] = 0;
+                }
+            }
+        }
+    }
+
+    for (idx, ev) in evals.into_iter().enumerate() {
+        let promoted = ev.base_tier == QmvMoneyTier::Dt3 && streak[idx] >= 15;
+        let eff_tier = if promoted {
+            QmvMoneyTier::Dt2
+        } else {
+            ev.base_tier
+        };
+        out.insert(ev.sym_up, (eff_tier, promoted));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

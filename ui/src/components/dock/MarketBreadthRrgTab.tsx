@@ -6,6 +6,7 @@ import type { MarketBreadthRrgResponse, RrgQuadrant, SymbolBreadthRotation } fro
 
 const SCOPES = [
   { id: 'ALL_VN', label: 'Toàn VN' },
+  { id: 'PIT_DT1_DT2', label: '★ PIT DT1+DT2' },
   { id: 'QMV60', label: 'QMV60' },
   { id: 'QMV30', label: 'QMV30' },
   { id: 'DT1', label: 'DT1' },
@@ -203,6 +204,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const replay = useWorkspaceStore((s) => s.replay)
+  const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const [scope, setScope] = useState<string>('QMV60')
@@ -226,9 +228,11 @@ export const MarketBreadthRrgTab: React.FC = () => {
 
   useEffect(() => {
     void loadData()
-  }, [loadData, replay?.cutoffTimestampMs])
+  }, [loadData, replay?.cutoffTimestampMs, eodSyncCompletedNonce])
 
   const snap = data?.snapshot
+  const bb = data?.marketBreadthBb
+  const nb = data?.nineBallRotation
 
   return (
     <div className="flex flex-col h-full min-h-0 overflow-hidden">
@@ -308,6 +312,29 @@ export const MarketBreadthRrgTab: React.FC = () => {
           {data?.replayLocked && (
             <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-[#2962FF] text-white">
               REPLAY CAUSAL
+            </span>
+          )}
+          {bb && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+              style={{
+                backgroundColor:
+                  bb.exposureCode === '0/3'
+                    ? 'rgba(242, 54, 69, 0.2)'
+                    : bb.exposureCode === '3/3'
+                      ? 'rgba(16, 185, 129, 0.2)'
+                      : 'rgba(59, 130, 246, 0.18)',
+                color:
+                  bb.exposureCode === '0/3'
+                    ? '#F87171'
+                    : bb.exposureCode === '3/3'
+                      ? '#10B981'
+                      : '#60A5FA',
+              }}
+              title={`${bb.headlineVi}${nb?.leadingBallId ? ` · Bóng dẫn dắt: ${nb.leadingBallId}` : ''}`}
+            >
+              Trần 9 Bóng {bb.exposureCode} · BBS20 {bb.bbs20Pct.toFixed(0)}% / BBS50{' '}
+              {bb.bbs50Pct.toFixed(0)}%
             </span>
           )}
           {snap && (

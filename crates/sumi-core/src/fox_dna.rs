@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::data::{Timeframe, aggregate_ohlcv};
+use crate::backtest::PitFundamentalObs;
+use crate::data::{Timeframe, aggregate_ohlcv, days_from_civil};
 use crate::indicators::moving_averages::{compute_ema_slices, compute_sma_slices};
 use crate::indicators::oscillators::{compute_atr, compute_macd_slices, compute_rsi_slices};
 use crate::indicators::pa_medio::{
@@ -27,7 +28,10 @@ use crate::indicators::qmv_regime_div::{QmvRegimeDivBarPoint, compute_qmv_regime
 use crate::indicators::qmv_vpa::{QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
 use crate::indicators::qmv_zones::{QmvZoneBarPoint, compute_qmv_zone_3touch};
 use crate::model::Candle;
-use crate::scanner::qmv_universe::{QmvMoneyTier, lookup_qmv_profile};
+use crate::scanner::qmv_breadth::MarketExposureCeiling;
+use crate::scanner::qmv_universe::{
+    QmvMoneyTier, QmvSectorGroup, lookup_qmv_profile, resolve_vn_sector_and_group,
+};
 
 /// Behavioral personality archetype of an instrument (`Hồ sơ Tính nết Cáo — Fox DNA`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -552,6 +556,41 @@ pub fn compute_fox_dna_profile_for_symbol(
     }
 }
 
+/// Causal Point-in-Time (`PIT`) Quarterly `IAS-33 / VAS-30` Fundamental & Anti-Dilution Gate (`U6`, `Chặng 3B`),
+/// shared 1:1 between `CAND_K` (`AutonomousTraderSim`) and Live Screener / Co-Pilot / `KT01` surfaces.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePitBctcGateEvaluation {
+    pub has_pit_bctc: bool,
+    pub fiscal_year: Option<i32>,
+    pub fiscal_quarter: Option<u8>,
+    pub quarter_label: Option<String>,
+    pub eps_ttm: Option<f64>,
+    pub eps_yoy_pct: Option<f64>,
+    pub roe_pct: Option<f64>,
+    pub net_profit_yoy_pct: Option<f64>,
+    pub dilution_pct: Option<f64>,
+    pub roe_yoy_delta_pct: Option<f64>,
+    pub u6_passed: bool,
+    pub u6_veto_reason_vi: Option<String>,
+    pub rationale_tag_vi: Option<String>,
+}
+
+/// Causal Relative-Strength (`RS20 / RS60` vs `HOSE:VNINDEX`), Anti-SMA50-Chase, and Narrow-`2/3`
+/// Gate (`U3`, `Chặng 3B`) shared 1:1 with `CAND_K`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveU3TechnicalGateEvaluation {
+    pub rs20_vs_vnindex_pct: Option<f64>,
+    pub rs60_vs_vnindex_pct: Option<f64>,
+    pub ext_sma50_pct: Option<f64>,
+    pub dd_from_120d_high_pct: Option<f64>,
+    pub is_high_tight_flag_leader: bool,
+    pub dt2_narrow_2_3_restricted: bool,
+    pub u3_passed: bool,
+    pub u3_veto_reason_vi: Option<String>,
+}
+
 /// Complete latest-bar snapshot across all 07 Stock-Level Indicators (`5 QMV + 2 PA`) + `Fox DNA`
 /// powering the `QMV/PA Chart Co-Pilot` & `sumi_symbol_6step_diagnosis` MCP tool (`< 6 KB`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -572,6 +611,10 @@ pub struct QmvPaUnifiedDiagnosis {
     pub action_stance: String,
     pub action_label_vi: String,
     pub fox_advocate_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pit_bctc_gate: Option<LivePitBctcGateEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub u3_technical_gate: Option<LiveU3TechnicalGateEvaluation>,
 }
 
 /// Computes causal Weekly `EMA(200)` proximity and 120-bar drawdown for `S2` Safe Bottom validation.
@@ -699,6 +742,8 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         action_stance: String::new(),
         action_label_vi: String::new(),
         fox_advocate_warnings: Vec::new(),
+        pit_bctc_gate: None,
+        u3_technical_gate: None,
     };
     recompute_diagnosis_after_blackbox_override(
         &mut diag,
@@ -960,4 +1005,459 @@ pub fn recompute_diagnosis_after_blackbox_override(
     diag.action_stance = action_stance.to_owned();
     diag.action_label_vi = action_label_vi.to_owned();
     diag.fox_advocate_warnings = warnings;
+}
+
+/// Evaluates `CAND_K`'s Point-in-Time (`PIT`) Quarterly `U6 QualityAndAntiDilutionVeto` strictly
+/// causally at `as_of_ts_sec` (`public_visible_ts <= as_of_ts_sec`, `<= 280d` filing freshness).
+#[must_use]
+pub fn evaluate_live_u6_pit_bctc_gate(
+    obs: &[PitFundamentalObs],
+    as_of_ts_sec: i64,
+    money_tier: QmvMoneyTier,
+    sector_group: QmvSectorGroup,
+) -> LivePitBctcGateEvaluation {
+    let ts_sec = if as_of_ts_sec > 100_000_000_000 {
+        as_of_ts_sec.div_euclid(1_000)
+    } else {
+        as_of_ts_sec
+    };
+    let mut visible: Vec<PitFundamentalObs> = obs
+        .iter()
+        .copied()
+        .filter(|r| {
+            let vis = if r.public_visible_ts > 100_000_000_000 {
+                r.public_visible_ts.div_euclid(1_000)
+            } else {
+                r.public_visible_ts
+            };
+            vis <= ts_sec
+        })
+        .collect();
+    if visible.is_empty() {
+        return LivePitBctcGateEvaluation {
+            has_pit_bctc: false,
+            u6_passed: true,
+            ..LivePitBctcGateEvaluation::default()
+        };
+    }
+    visible.sort_by_key(|r| (r.fiscal_year, r.fiscal_quarter, r.public_visible_ts));
+    let cur_f = *visible.last().unwrap();
+    let (q_end_m, q_end_d) = match cur_f.fiscal_quarter {
+        1 => (3, 31),
+        2 => (6, 30),
+        3 => (9, 30),
+        _ => (12, 31),
+    };
+    let period_end_sec =
+        days_from_civil(cur_f.fiscal_year, q_end_m, q_end_d).saturating_mul(86_400);
+    if ts_sec > period_end_sec.saturating_add(280 * 86_400) {
+        return LivePitBctcGateEvaluation {
+            has_pit_bctc: false,
+            u6_passed: true,
+            ..LivePitBctcGateEvaluation::default()
+        };
+    }
+
+    let dilution_drag = if let Some(d) = cur_f.dilution_pct {
+        d.max(0.0)
+    } else if let (Some(np_g), Some(eps_g)) = (cur_f.net_profit_yoy_pct, cur_f.eps_yoy_pct)
+        && eps_g > -99.5
+        && np_g < 499.9
+    {
+        (((1.0 + np_g * 0.01) / (1.0 + eps_g * 0.01) - 1.0) * 100.0).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut roe_yoy_delta_pct = None;
+    if let Some(cur_roe) = cur_f.roe_pct {
+        for pf in visible[..visible.len() - 1].iter().rev() {
+            if pf.fiscal_year == cur_f.fiscal_year - 1 && pf.fiscal_quarter == cur_f.fiscal_quarter
+            {
+                if let Some(prev_roe) = pf.roe_pct {
+                    roe_yoy_delta_pct = Some(cur_roe - prev_roe);
+                }
+                break;
+            }
+        }
+    }
+
+    let is_dt1_financial_cap_raise =
+        money_tier == QmvMoneyTier::Dt1 && sector_group == QmvSectorGroup::Group1FinancialLeverage;
+    let dil_roe_min = if is_dt1_financial_cap_raise {
+        6.0
+    } else {
+        11.0
+    };
+
+    let mut u6_passed = true;
+    let mut u6_veto_reason_vi = None;
+    if cur_f.eps_ttm.is_some_and(|e| e <= 0.0) || cur_f.roe_pct.is_some_and(|r| r <= 0.0) {
+        u6_passed = false;
+        u6_veto_reason_vi = Some(
+            "CỔNG CHẶN U6 BCTC: Doanh nghiệp lỗ TTM hoặc Vốn CSH âm (EPS TTM ≤ 0 hoặc ROE ≤ 0%) — CẤM MUA!"
+                .to_owned(),
+        );
+    } else if dilution_drag >= 20.0
+        && cur_f.roe_pct.unwrap_or(0.0) < dil_roe_min
+        && cur_f.eps_yoy_pct.unwrap_or(-10.0) < 5.0
+    {
+        u6_passed = false;
+        u6_veto_reason_vi = Some(format!(
+            "CỔNG CHẶN U6 CHỐNG PHA LOÃNG IAS-33: Phát hành thêm giấy pha loãng {dilution_drag:.1}% (≥ 20%) kèm ROE yếu {:.1}% (< {dil_roe_min:.0}%) — CẤM MUA!",
+            cur_f.roe_pct.unwrap_or(0.0)
+        ));
+    } else if money_tier == QmvMoneyTier::Dt2 {
+        if let Some(r) = cur_f.roe_pct
+            && r < 3.5
+        {
+            u6_passed = false;
+            u6_veto_reason_vi = Some(format!(
+                "CỔNG CHẶN U6 BCTC: Midcap DT2 sinh lời quá mỏng (ROE {r:.1}% < 3.5%) — CẤM MUA!"
+            ));
+        } else if let Some(g) = cur_f.eps_yoy_pct
+            && g <= -40.0
+            && cur_f.roe_pct.unwrap_or(0.0) < 10.0
+        {
+            u6_passed = false;
+            u6_veto_reason_vi = Some(format!(
+                "CỔNG CHẶN U6 BCTC: Midcap DT2 suy thoái lợi nhuận gắt (EPS YoY {g:+.1}% ≤ -40%, ROE {:.1}% < 10%) — CẤM MUA!",
+                cur_f.roe_pct.unwrap_or(0.0)
+            ));
+        }
+    }
+
+    let q_lbl = format!("Q{}/{}", cur_f.fiscal_quarter, cur_f.fiscal_year);
+    let roe_txt = cur_f
+        .roe_pct
+        .map_or_else(|| "n/a".to_owned(), |r| format!("{r:.1}%"));
+    let eps_txt = cur_f
+        .eps_yoy_pct
+        .map_or_else(|| "n/a".to_owned(), |g| format!("{g:+.1}%"));
+    let tag =
+        format!("[PIT {q_lbl}: ROE {roe_txt}, EPS YoY {eps_txt}, Dilution {dilution_drag:+.1}%]");
+
+    LivePitBctcGateEvaluation {
+        has_pit_bctc: true,
+        fiscal_year: Some(cur_f.fiscal_year),
+        fiscal_quarter: Some(cur_f.fiscal_quarter),
+        quarter_label: Some(q_lbl),
+        eps_ttm: cur_f.eps_ttm,
+        eps_yoy_pct: cur_f.eps_yoy_pct,
+        roe_pct: cur_f.roe_pct,
+        net_profit_yoy_pct: cur_f.net_profit_yoy_pct,
+        dilution_pct: Some(dilution_drag),
+        roe_yoy_delta_pct,
+        u6_passed,
+        u6_veto_reason_vi,
+        rationale_tag_vi: Some(tag),
+    }
+}
+
+/// Evaluates `CAND_K`'s `U3` Relative-Strength (`RS20 / RS60` vs `HOSE:VNINDEX`), 120d Overhead-Supply,
+/// Anti-SMA50-Chase, and Narrow-`2/3` `DT2` Gate strictly causally on `candles`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_live_u3_technical_gate(
+    candles: &[Candle],
+    vnindex_candles: Option<&[Candle]>,
+    money_tier: QmvMoneyTier,
+    macro_ceiling: Option<MarketExposureCeiling>,
+    vni_uptrend: Option<bool>,
+    bbs20_pct: Option<f64>,
+    cycle_node: QmvCycleNode,
+    stars: u8,
+) -> LiveU3TechnicalGateEvaluation {
+    if candles.len() < 55 {
+        return LiveU3TechnicalGateEvaluation {
+            u3_passed: true,
+            ..LiveU3TechnicalGateEvaluation::default()
+        };
+    }
+    let last_idx = candles.len() - 1;
+    let close = candles[last_idx].close;
+    let closes: Vec<f64> = candles.iter().map(|b| b.close).collect();
+    let sma20 = compute_sma_slices(&closes, 20);
+    let sma50 = compute_sma_slices(&closes, 50);
+    let ma20 = sma20[last_idx].unwrap_or(close);
+    let ma50 = sma50[last_idx].unwrap_or(close);
+    let ma50_prev5 = sma50[last_idx.saturating_sub(5)].unwrap_or(ma50);
+    let ma50_rising = ma50 >= ma50_prev5 * 1.001;
+
+    let stk_c20 = candles[last_idx.saturating_sub(20)].close.max(1e-6);
+    let stk_c60 = candles[last_idx.saturating_sub(60)].close.max(1e-6);
+    let stk_ret20 = (close - stk_c20) / stk_c20;
+    let stk_ret60 = (close - stk_c60) / stk_c60;
+
+    let (vni_ret20, vni_ret60, inferred_vni_up) = if let Some(vni) = vnindex_candles
+        && vni.len() >= 25
+    {
+        let last_ts = candles[last_idx].timestamp;
+        let k = vni.partition_point(|b| b.timestamp <= last_ts);
+        let vi = if k > 0 { k - 1 } else { vni.len() - 1 };
+        let vc = vni[vi].close;
+        let vc20 = vni[vi.saturating_sub(20)].close.max(1e-6);
+        let vc60 = vni[vi.saturating_sub(60)].close.max(1e-6);
+        let v_closes: Vec<f64> = vni[..=vi].iter().map(|b| b.close).collect();
+        let vm20 = compute_sma_slices(&v_closes, 20)
+            .last()
+            .copied()
+            .flatten()
+            .unwrap_or(vc);
+        let vm50 = compute_sma_slices(&v_closes, 50)
+            .last()
+            .copied()
+            .flatten()
+            .unwrap_or(vc);
+        (
+            (vc - vc20) / vc20,
+            (vc - vc60) / vc60,
+            Some(vc >= vm50 && vm20 >= vm50 * 0.99),
+        )
+    } else {
+        (0.0, 0.0, None)
+    };
+
+    let rs20 = stk_ret20 - vni_ret20;
+    let rs60 = stk_ret60 - vni_ret60;
+    let ext50 = if ma50 > 0.0 {
+        (close - ma50) / ma50
+    } else {
+        0.0
+    };
+    let hi_120 = candles[last_idx.saturating_sub(120)..=last_idx]
+        .iter()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(b.high));
+    let dd_120 = if hi_120 > 0.0 {
+        ((hi_120 - close) / hi_120).max(0.0)
+    } else {
+        0.0
+    };
+
+    let is_high_tight_flag_leader = money_tier == QmvMoneyTier::Dt1
+        && cycle_node == QmvCycleNode::Node2Reaccum
+        && close >= ma20
+        && ma20 >= ma50
+        && ma50_rising
+        && stars >= 4
+        && rs20 >= 0.06
+        && rs60 >= 0.10
+        && ext50 < 0.24;
+
+    let eff_vni_up = vni_uptrend.or(inferred_vni_up).unwrap_or(true);
+    let narrow_divergence = !eff_vni_up || bbs20_pct.unwrap_or(60.0) < 55.0;
+    let dt2_narrow_2_3_restricted =
+        macro_ceiling == Some(MarketExposureCeiling::TwoThirds) && money_tier == QmvMoneyTier::Dt2;
+
+    let mut u3_passed = true;
+    let mut u3_veto_reason_vi = None;
+
+    if !matches!(money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) {
+        u3_passed = false;
+        u3_veto_reason_vi = Some(
+            "Cổng U3 Phân Tầng: Chỉ mở mua tự động trên cổ phiếu thanh khoản tổ chức DT1 + DT2!"
+                .to_owned(),
+        );
+    } else if macro_ceiling == Some(MarketExposureCeiling::OneThird)
+        && money_tier != QmvMoneyTier::Dt1
+    {
+        u3_passed = false;
+        u3_veto_reason_vi = Some(
+            "Cổng U3 (Trần 1/3): Giai đoạn dò đáy 1/3 chỉ mở vị thế mới trên trụ DT1!".to_owned(),
+        );
+    } else if close < hi_120 * 0.84 {
+        u3_passed = false;
+        u3_veto_reason_vi = Some(format!(
+            "Cổng U3 (Cung treo 120p): Giá còn thấp hơn đỉnh 120 phiên {:.1}% (> 16%) — tránh kẹp cung!",
+            dd_120 * 100.0
+        ));
+    } else if money_tier == QmvMoneyTier::Dt2 {
+        if rs60 < 0.0 || rs20 < 0.0 {
+            u3_passed = false;
+            u3_veto_reason_vi = Some(format!(
+                "Cổng U3 RS (DT2): Sức mạnh tương đối yếu hơn VNINDEX (RS20 {:+.1}%, RS60 {:+.1}%)!",
+                rs20 * 100.0,
+                rs60 * 100.0
+            ));
+        } else if ext50 >= 0.12 && !is_high_tight_flag_leader {
+            u3_passed = false;
+            u3_veto_reason_vi = Some(format!(
+                "Cổng U3 Chống Mua Đuổi (DT2): Giá kéo giãn {:+.1}% trên SMA50 (≥ +12%) — chờ tích lũy lại!",
+                ext50 * 100.0
+            ));
+        }
+    } else {
+        // DT1 leader checks
+        if narrow_divergence && rs60 < 0.01 && rs20 < 0.02 {
+            u3_passed = false;
+            u3_veto_reason_vi = Some(format!(
+                "Cổng U3 RS (Phân hóa hẹp): Trụ DT1 cần RS60 ≥ +1% hoặc RS20 ≥ +2% (hiện RS20 {:+.1}%, RS60 {:+.1}%)!",
+                rs20 * 100.0,
+                rs60 * 100.0
+            ));
+        } else if !narrow_divergence && rs60 < -0.02 && rs20 < 0.0 {
+            u3_passed = false;
+            u3_veto_reason_vi = Some(format!(
+                "Cổng U3 RS (DT1): Cổ phiếu tụt hậu so với VNINDEX (RS20 {:+.1}%, RS60 {:+.1}%)!",
+                rs20 * 100.0,
+                rs60 * 100.0
+            ));
+        } else if ext50 >= 0.18 && !is_high_tight_flag_leader {
+            u3_passed = false;
+            u3_veto_reason_vi = Some(format!(
+                "Cổng U3 Chống Mua Đuổi (DT1): Giá kéo giãn {:+.1}% trên SMA50 (≥ +18%) — cấm FOMO!",
+                ext50 * 100.0
+            ));
+        }
+    }
+
+    LiveU3TechnicalGateEvaluation {
+        rs20_vs_vnindex_pct: Some(rs20 * 100.0),
+        rs60_vs_vnindex_pct: Some(rs60 * 100.0),
+        ext_sma50_pct: Some(ext50 * 100.0),
+        dd_from_120d_high_pct: Some(dd_120 * 100.0),
+        is_high_tight_flag_leader,
+        dt2_narrow_2_3_restricted,
+        u3_passed,
+        u3_veto_reason_vi,
+    }
+}
+
+/// Resolves a Vietnam cash equity's effective Point-in-Time `QmvMoneyTier` (`DT1 / DT2 / DT3`)
+/// for single-symbol live surfaces (`QMV × PA Copilot`, `Sumi Agent`, `KT01`), enforcing:
+/// - Hard `< 10,000 VND` unadjusted penny demotion to `DT3` (`CAND_K` invariant).
+/// - Minimum `>= 15,000..20,000` 20-day average share liquidity floor.
+/// - Dynamic `ADTV_20` classification (`>= 60B -> DT1`, `>= 10B -> DT2`, else `DT3`) when not in
+///   static `lookup_qmv_profile` (replacing legacy `unwrap_or(Dt2)` survivorship bias).
+#[must_use]
+pub fn infer_live_equity_money_tier(
+    known_tier: Option<QmvMoneyTier>,
+    d1_candles: &[Candle],
+    raw_unadjusted_close_vnd: Option<f64>,
+) -> QmvMoneyTier {
+    let last_close = d1_candles.last().map_or(0.0, |c| c.close);
+    let norm_vnd = |px: f64| -> f64 {
+        if px > 0.0 && px < 1_000.0 {
+            px * 1_000.0
+        } else {
+            px
+        }
+    };
+    if let Some(raw_px) = raw_unadjusted_close_vnd
+        && raw_px.is_finite()
+        && raw_px > 0.0
+        && norm_vnd(raw_px) < 10_000.0
+    {
+        return QmvMoneyTier::Dt3;
+    }
+    let avg_vol_20 = if d1_candles.is_empty() {
+        0.0
+    } else {
+        let win = &d1_candles[d1_candles.len().saturating_sub(20)..];
+        win.iter()
+            .map(|c| {
+                if c.volume.is_finite() {
+                    c.volume.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f64>()
+            / (win.len() as f64)
+    };
+    if d1_candles.len() >= 20 && avg_vol_20 < 15_000.0 {
+        return QmvMoneyTier::Dt3;
+    }
+    if let Some(tier) = known_tier {
+        return tier;
+    }
+    let px_for_liq = raw_unadjusted_close_vnd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(norm_vnd)
+        .unwrap_or_else(|| norm_vnd(last_close));
+    if px_for_liq < 10_000.0 || avg_vol_20 < 20_000.0 {
+        return QmvMoneyTier::Dt3;
+    }
+    let adtv_20_vnd = avg_vol_20 * px_for_liq;
+    if adtv_20_vnd >= 60_000_000_000.0 {
+        QmvMoneyTier::Dt1
+    } else if adtv_20_vnd >= 10_000_000_000.0 || avg_vol_20 >= 400_000.0 {
+        QmvMoneyTier::Dt2
+    } else {
+        QmvMoneyTier::Dt3
+    }
+}
+
+/// Attaches `CAND_K` `U6` (`PIT BCTC IAS-33`) & `U3` (`RS / Anti-Chase`) evaluations onto a live
+/// [`QmvPaUnifiedDiagnosis`], enforcing single-brain veto parity on cash equities (`!is_derivatives_t0`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_live_cand_k_gates_to_diagnosis(
+    diag: &mut QmvPaUnifiedDiagnosis,
+    symbol: &str,
+    candles: &[Candle],
+    vnindex_candles: Option<&[Candle]>,
+    pit_obs: &[PitFundamentalObs],
+    effective_tier: QmvMoneyTier,
+    macro_ceiling: Option<MarketExposureCeiling>,
+    vni_uptrend: Option<bool>,
+    bbs20_pct: Option<f64>,
+    is_derivatives_t0: bool,
+) {
+    if is_derivatives_t0 || candles.is_empty() {
+        return;
+    }
+    let last_ts = candles.last().unwrap().timestamp;
+    let (sg, _) = resolve_vn_sector_and_group(symbol);
+    let u6 = evaluate_live_u6_pit_bctc_gate(pit_obs, last_ts, effective_tier, sg);
+    let u3 = evaluate_live_u3_technical_gate(
+        candles,
+        vnindex_candles,
+        effective_tier,
+        macro_ceiling,
+        vni_uptrend,
+        bbs20_pct,
+        diag.qmv_cycle.node,
+        diag.qmv_blackbox.stars,
+    );
+
+    let is_buy_stance = matches!(
+        diag.action_stance.as_str(),
+        "STRONG_TRIGGER"
+            | "BUY_PULLBACK_END"
+            | "DIAMOND_SPRING"
+            | "ACCUMULATE_1_3"
+            | "BOTTOM_PROBE_S2_1_3"
+    );
+
+    if !u6.u6_passed {
+        if let Some(ref reason) = u6.u6_veto_reason_vi
+            && !diag.fox_advocate_warnings.contains(reason)
+        {
+            diag.fox_advocate_warnings.insert(0, reason.clone());
+        }
+        diag.action_stance = "AVOID".to_owned();
+        diag.action_label_vi =
+            "Đứng Ngoài · Chặn Cứng Cổng U6 BCTC PIT (Lỗ TTM / Pha Loãng Giấy IAS-33)".to_owned();
+    } else if !u3.u3_passed {
+        if let Some(ref reason) = u3.u3_veto_reason_vi
+            && !diag.fox_advocate_warnings.contains(reason)
+        {
+            diag.fox_advocate_warnings.insert(0, reason.clone());
+        }
+        if is_buy_stance && diag.action_stance != "BOTTOM_PROBE_S2_1_3" {
+            if u3.ext_sma50_pct.unwrap_or(0.0) >= 12.0 {
+                diag.action_stance = "WAIT_AT_KEYLEVEL".to_owned();
+                diag.action_label_vi =
+                    "Chờ Hồi Nền · Cổng U3 Chống Mua Đuổi Kéo Giãn Trên SMA50".to_owned();
+            } else {
+                diag.action_stance = "STAND_ASIDE_OR_REDUCE".to_owned();
+                diag.action_label_vi =
+                    "Đứng Ngoài · Chưa Đạt Cổng U3 Sức Mạnh Tương Đối RS / Cung Treo 120p"
+                        .to_owned();
+            }
+        }
+    }
+
+    diag.pit_bctc_gate = Some(u6);
+    diag.u3_technical_gate = Some(u3);
 }

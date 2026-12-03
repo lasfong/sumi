@@ -88,6 +88,7 @@ export const PaperBrokerTab: React.FC = () => {
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
   const refreshBroker = useWorkspaceStore((s) => s.refreshBroker)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const paperBrokerDraft = useWorkspaceStore((s) => s.paperBrokerDraft)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
@@ -142,6 +143,22 @@ export const PaperBrokerTab: React.FC = () => {
   // entering/stepping/jumping Bar Replay (`BUG-034` + `BUG-041`)!
   useEffect(() => {
     if (!broker || broker.markPrice <= 0) return
+    if (
+      paperBrokerDraft &&
+      paperBrokerDraft.ticker.toUpperCase() === broker.ticker.toUpperCase()
+    ) {
+      setSide(paperBrokerDraft.side)
+      setVnOrderType('LO')
+      setQty(String(paperBrokerDraft.quantity))
+      setPrice(String(paperBrokerDraft.price))
+      setStopLoss(paperBrokerDraft.stopLoss !== null ? String(paperBrokerDraft.stopLoss) : '')
+      setTakeProfit(paperBrokerDraft.takeProfit !== null ? String(paperBrokerDraft.takeProfit) : '')
+      setBracketDraft({
+        sl: paperBrokerDraft.stopLoss !== null ? String(paperBrokerDraft.stopLoss) : '',
+        tp: paperBrokerDraft.takeProfit !== null ? String(paperBrokerDraft.takeProfit) : '',
+      })
+      return
+    }
     setPrice(String(snapMarkPriceToVenueTick(broker.markPrice, broker.venue)))
     const upper = broker.ticker.toUpperCase()
     if (upper.includes('VN30F') || upper.includes('VN301!')) {
@@ -154,7 +171,7 @@ export const PaperBrokerTab: React.FC = () => {
       setQty('10')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [broker?.ticker, broker?.boardLot, broker?.venue])
+  }, [broker?.ticker, broker?.boardLot, broker?.venue, paperBrokerDraft?.nonce])
 
   useEffect(() => {
     if (!broker || broker.markPrice <= 0) return

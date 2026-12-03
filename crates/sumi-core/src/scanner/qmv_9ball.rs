@@ -12,6 +12,7 @@ use crate::model::Candle;
 
 use super::qmv_breadth::{
     QmvMarketBreadthBbReport, QmvUniverseSymbolFeed, causal_slice, compute_qmv_market_breadth_bb,
+    compute_qmv_market_breadth_bb_with_vnindex,
 };
 use super::{QmvMoneyTier, QmvPriceTier, QmvSectorGroup};
 
@@ -537,6 +538,26 @@ pub fn compute_qmv_topdown_radar(
     let breadth = compute_qmv_market_breadth_bb(
         feeds,
         cutoff_timestamp,
+        nine_ball.dt3_overheat_warning,
+        nine_ball.guard_change_red_alert,
+    );
+    (breadth, nine_ball)
+}
+
+/// Evaluates `QMV_9BALL_ROTATION` and `QMV_MARKET_BREADTH_BB` with causal `HOSE:VNINDEX` trend
+/// gating (`CAND_K` unified single-brain parity across Backtest & Live surfaces, `Chặng 3B`).
+#[must_use]
+pub fn compute_qmv_topdown_radar_with_vnindex(
+    feeds: &[QmvUniverseSymbolFeed<'_>],
+    vnindex_candles: Option<&[Candle]>,
+    cutoff_timestamp: Option<i64>,
+) -> (QmvMarketBreadthBbReport, NineBallRotationReport) {
+    let nine_ball = compute_qmv_9ball_rotation(feeds, cutoff_timestamp);
+    let breadth = compute_qmv_market_breadth_bb_with_vnindex(
+        feeds,
+        vnindex_candles,
+        cutoff_timestamp,
+        Some(nine_ball.dt1_inflow_pct),
         nine_ball.dt3_overheat_warning,
         nine_ball.guard_change_red_alert,
     );

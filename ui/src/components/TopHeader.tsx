@@ -1158,12 +1158,12 @@ export const TopHeader: React.FC = () => {
                     <button
                       type="button"
                       disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
-                      onClick={() => void syncUniverseEod('ALL_VN', 150)}
+                      onClick={() => void syncUniverseEod('ALL_VN', 500)}
                       className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
-                      title="Cập nhật nến ngày EOD cho các mã VN bị cũ hơn phiên gần nhất"
+                      title="Đồng bộ chốt phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Unadjusted Raw VND) + tự lành GDKHQ & làm mới Tờ Lệnh Sáng T+1"
                     >
                       <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
-                      <span>{syncingEod ? 'Đang đồng bộ...' : 'Đồng bộ EOD VN'}</span>
+                      <span>{syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}</span>
                     </button>
                   </div>
 

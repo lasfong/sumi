@@ -12,10 +12,12 @@
 
 pub mod cache_service;
 pub mod cafef_importer;
+pub mod eod_sync;
 pub mod error;
 pub mod expression;
 pub mod logging;
 pub mod paths;
+pub mod pit_bctc_importer;
 pub mod prewarm;
 pub mod provider;
 pub mod ram_cache;
@@ -27,6 +29,10 @@ pub mod types;
 pub use cache_service::{BarsSwrPage, CachePolicy, MarketDataService, collect_bar_events_for};
 pub use cafef_importer::{
     CafeFImportConfig, CafeFImportSummary, CafeFImporter, maybe_auto_backfill_workspace_cafef_raw,
+};
+pub use eod_sync::{
+    EodSyncConfig, EodSyncProgress, EodSyncReport, discover_bundled_pit_bctc_csv,
+    maybe_auto_hydrate_bundled_pit_bctc, run_vn_eod_sync_pipeline,
 };
 pub use error::{DataError, Result};
 pub use expression::{
@@ -40,6 +46,12 @@ pub use paths::{
     sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
     user_home_dir, write_private_file_0600, yumeko_config_dir, yumeko_data_dir,
 };
+pub use pit_bctc_importer::{
+    DEFAULT_PIT_BCTC_CSV_FILENAME, DEFAULT_PIT_BCTC_MANIFEST_FILENAME, EnrichedPitQuarterRow,
+    PitBctcManifestV1, PitBctcSyncConfig, PitBctcSyncSummary, compute_ias33_pit_metrics_for_symbol,
+    import_pit_bctc_csv_to_store, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
+    sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
+};
 pub use prewarm::{
     DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, default_priority_prewarm_tickers,
     prewarm_priority_universe,
@@ -48,8 +60,10 @@ pub use provider::{BarSubscription, MarketDataProvider, QuoteSubscription};
 pub use ram_cache::{RamCacheStats, SeriesRamCache};
 pub use rate_limit::{RateLimitConfig, RateLimitPermit, RateLimitStats, TokenBucketRateLimiter};
 pub use storage::{
-    CacheBarsResult, CorporateEventMarker, FundamentalSnapshot, QuarterlyFundamentalRow,
-    SeriesMeta, SqliteMarketStore, StoreStats, VnFreshnessSummary,
+    CacheBarsResult, CorporateEventMarker, FundamentalSnapshot, PitQuarterlyFundamentalRecord,
+    QuarterlyFundamentalRow, SeriesMeta, SqliteMarketStore, StoreStats, VnFreshnessSummary,
+    canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
+    compute_pit_public_visible_ts_ms_with_fye,
 };
 pub use tradingview_feed::{TradingViewConfig, TradingViewFeed};
 pub use types::{

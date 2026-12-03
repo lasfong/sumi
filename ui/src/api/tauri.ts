@@ -10,6 +10,7 @@ import type {
   AnalogConeResponseDto,
   AskYumekoResponseDto,
   AutonomousDojoSparringReportDto,
+  AutonomousInspectorBundleDto,
   BarsPageResponse,
   BidirectionalFolderSyncResult,
   BlackboxCalibrationReportDto,
@@ -290,7 +291,7 @@ export async function syncVnUniverseCatalog(): Promise<VnUniverseSyncSummary> {
 }
 
 export async function syncUniverseEod(
-  opts: { scope?: string; tickers?: string[]; maxSymbols?: number },
+  opts: { scope?: string; tickers?: string[]; maxSymbols?: number; syncPitBctc?: boolean },
   onProgress: (payload: SyncProgressPayload) => void,
 ): Promise<SyncProgressPayload> {
   if (!isTauriRuntime()) {
@@ -303,6 +304,10 @@ export async function syncUniverseEod(
       updatedBars: 100,
       failedSymbols: 0,
       done: true,
+      vnindexLatestDate: '2026-12-01',
+      syncedUnadjustedSymbols: 10,
+      healedPostDividendBars: 0,
+      pitBctcRowsInStore: 76674,
     }
     onProgress(done)
     return done
@@ -313,7 +318,8 @@ export async function syncUniverseEod(
     return await invoke<SyncProgressPayload>('sync_universe_eod', {
       scope: opts.scope ?? 'ALL_VN',
       tickers: opts.tickers ?? null,
-      maxSymbols: opts.maxSymbols ?? null,
+      maxSymbols: opts.maxSymbols ?? 500,
+      syncPitBctc: opts.syncPitBctc ?? false,
       onProgress: channel,
     })
   } finally {
@@ -1443,4 +1449,22 @@ export async function forwardScorecardSettleNow(
 export async function forwardScorecardRun60dAudit(): Promise<ForwardScorecardDashboardDto> {
   if (!isTauriRuntime()) return webFallbackApi.forwardScorecardRun60dAudit()
   return invoke<ForwardScorecardDashboardDto>('forward_scorecard_run_60d_audit_cmd')
+}
+
+export async function autonomousInspectorLoad(
+  profile?: string | null,
+): Promise<AutonomousInspectorBundleDto> {
+  if (!isTauriRuntime()) return webFallbackApi.autonomousInspectorLoad(profile ?? null)
+  return invoke<AutonomousInspectorBundleDto>('autonomous_inspector_load_cmd', {
+    profile: profile ?? null,
+  })
+}
+
+export async function autonomousInspectorRunLive(
+  dialect?: string | null,
+): Promise<AutonomousInspectorBundleDto> {
+  if (!isTauriRuntime()) return webFallbackApi.autonomousInspectorRunLive(dialect ?? null)
+  return invoke<AutonomousInspectorBundleDto>('autonomous_inspector_run_live_cmd', {
+    dialect: dialect ?? null,
+  })
 }

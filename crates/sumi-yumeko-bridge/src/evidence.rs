@@ -15,22 +15,29 @@ use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Digest;
+use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::{Timeframe, aggregate_ohlcv};
-use sumi_core::indicators::compute_recalibrated_bb_v3;
+use sumi_core::fox_dna::{
+    evaluate_live_u3_technical_gate, evaluate_live_u6_pit_bctc_gate, infer_live_equity_money_tier,
+};
+use sumi_core::indicators::{
+    compute_qmv_blackbox_v2, compute_qmv_smart_money_cycle, compute_recalibrated_bb_v3,
+};
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    ConfluenceWeightProfile, MarketRegime, PrecomputedCatalogMatrix, SIGNAL_CATALOG,
-    SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal,
+    ConfluenceWeightProfile, MarketRegime, PrecomputedCatalogMatrix, QmvMoneyTier, SIGNAL_CATALOG,
+    SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
+    resolve_vn_sector_and_group,
 };
-use sumi_data::{OhlcvBar, sumi_data_dir, yumeko_data_dir};
+use sumi_data::{OhlcvBar, PitQuarterlyFundamentalRecord, sumi_data_dir, yumeko_data_dir};
 
 use crate::contract::{
     Basis, BridgeError, BridgeResult, CandleBarV1, CandleSeriesV1, HistoricalMode,
     IndicatorColumnV1, IndicatorFrameV1, KT01GateVerdictV1, Kt01AfcSummary, Kt01ExecutionLevels,
-    Kt01GateVerdict, MtfAlignmentSummary, QuantityUnit, SUMI_CONTRACT_VERSION_V1,
-    SUMI_KT01_VERDICT_VERSION_V1, Scale, TechnicalEvidenceBundleV1, TimeframeV1,
-    canonical_sha256_value, is_index_or_futures_symbol, normalize_sumi_vnd_to_kvnd,
-    strip_exchange_prefix,
+    Kt01GateVerdict, Kt01PitFundamentalSummary, Kt01U3GateSummary, MtfAlignmentSummary,
+    QuantityUnit, SUMI_CONTRACT_VERSION_V1, SUMI_KT01_VERDICT_VERSION_V1, Scale,
+    TechnicalEvidenceBundleV1, TimeframeV1, canonical_sha256_value, is_index_or_futures_symbol,
+    normalize_sumi_vnd_to_kvnd, strip_exchange_prefix,
 };
 use crate::reader::TopDownSymbolContextDto;
 
@@ -81,6 +88,34 @@ pub fn evaluate_kt01_gate(
     afc: Option<Kt01AfcSummary>,
     topdown: Option<&TopDownSymbolContextDto>,
     as_of_override: Option<&str>,
+) -> BridgeResult<KT01GateVerdictV1> {
+    evaluate_kt01_gate_with_pit_context(
+        ticker,
+        daily_bars,
+        hourly_bars,
+        afc,
+        topdown,
+        as_of_override,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Evaluates `KT01` with `CAND_K` single-brain parity (`Chặng 3B`): incorporates causal `PIT BCTC`
+/// (`U6 QualityAndAntiDilutionVeto`, IAS-33 dilution, TTM EPS/ROE YoY) and `U3` relative-strength /
+/// anti-SMA50-chase checks vs `HOSE:VNINDEX` while preserving strict read-only Yumeko boundaries.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn evaluate_kt01_gate_with_pit_context(
+    ticker: &str,
+    daily_bars: &[OhlcvBar],
+    hourly_bars: Option<&[OhlcvBar]>,
+    afc: Option<Kt01AfcSummary>,
+    topdown: Option<&TopDownSymbolContextDto>,
+    as_of_override: Option<&str>,
+    pit_records: Option<&[PitQuarterlyFundamentalRecord]>,
+    vnindex_bars: Option<&[OhlcvBar]>,
+    unadjusted_close_vnd: Option<f64>,
 ) -> BridgeResult<KT01GateVerdictV1> {
     if daily_bars.len() < 20 {
         return Err(BridgeError::Contract(format!(
@@ -319,24 +354,164 @@ pub fn evaluate_kt01_gate(
             score -= 8.0;
         }
     }
+
+    // 5B. Chặng 3B Single-Brain `CAND_K` Parity: Causal `PIT BCTC` (`U6`) & `RS / Anti-Chase` (`U3`)
+    let is_idx_or_fut = is_index_or_futures_symbol(&sym);
+    let mut dt3_speculative_blocked = false;
+    let (pit_fundamental_u6, u3_technical_gate) = if is_idx_or_fut {
+        (None, None)
+    } else {
+        let money_tier = infer_live_equity_money_tier(
+            lookup_qmv_profile(&sym).map(|p| p.money_tier),
+            &candles_d1,
+            unadjusted_close_vnd,
+        );
+        if money_tier == QmvMoneyTier::Dt3 {
+            dt3_speculative_blocked = true;
+        }
+        let (sector_group, _) = resolve_vn_sector_and_group(&sym);
+
+        let u6_opt = pit_records.and_then(|recs| {
+            if recs.is_empty() {
+                return None;
+            }
+            let obs: Vec<PitFundamentalObs> = recs
+                .iter()
+                .map(|r| PitFundamentalObs {
+                    fiscal_year: r.fiscal_year,
+                    fiscal_quarter: r.fiscal_quarter,
+                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                    eps_ttm: r.eps_ttm,
+                    eps_yoy_pct: r.eps_yoy_pct,
+                    roe_pct: r.roe_pct,
+                    net_profit_yoy_pct: r.net_profit_yoy_pct,
+                    dilution_pct: r.dilution_pct,
+                })
+                .collect();
+            let ev = evaluate_live_u6_pit_bctc_gate(
+                &obs,
+                last_bar.timestamp.div_euclid(1_000),
+                money_tier,
+                sector_group,
+            );
+            if !ev.has_pit_bctc {
+                return None;
+            }
+            if !ev.u6_passed {
+                score -= 26.0;
+            } else if ev.roe_pct.unwrap_or(0.0) >= 15.0
+                && ev.eps_yoy_pct.unwrap_or(0.0) >= 15.0
+                && ev.dilution_pct.unwrap_or(0.0) < 8.0
+            {
+                score += 6.0;
+            }
+            Some(Kt01PitFundamentalSummary {
+                has_pit_bctc: ev.has_pit_bctc,
+                quarter_label: ev.quarter_label,
+                eps_ttm: ev.eps_ttm,
+                eps_yoy_pct: ev.eps_yoy_pct,
+                roe_pct: ev.roe_pct,
+                net_profit_yoy_pct: ev.net_profit_yoy_pct,
+                dilution_pct: ev.dilution_pct,
+                u6_passed: ev.u6_passed,
+                u6_veto_reason_vi: ev.u6_veto_reason_vi,
+                rationale_tag_vi: ev.rationale_tag_vi,
+            })
+        });
+
+        let u3_opt = if candles_d1.len() >= 55 && vnindex_bars.is_some() {
+            let pit_vni_candles: Option<Vec<Candle>> = vnindex_bars.map(|v_raw| {
+                v_raw
+                    .iter()
+                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                    .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                    .collect()
+            });
+            let bb_v2 = compute_qmv_blackbox_v2(&candles_d1, 1.15);
+            let stars = bb_v2.bars.last().map_or(3, |b| b.stars);
+            let cyc = compute_qmv_smart_money_cycle(&candles_d1);
+            let cyc_node = cyc.last().map_or(
+                sumi_core::indicators::QmvCycleNode::Node1BreakoutStageD,
+                |c| c.node,
+            );
+            let ev_u3 = evaluate_live_u3_technical_gate(
+                &candles_d1,
+                pit_vni_candles.as_deref(),
+                money_tier,
+                None,
+                None,
+                None,
+                cyc_node,
+                stars,
+            );
+            if !ev_u3.u3_passed {
+                if ev_u3.ext_sma50_pct.unwrap_or(0.0) >= 12.0 {
+                    score -= 8.0;
+                } else {
+                    score -= 10.0;
+                }
+            }
+            Some(Kt01U3GateSummary {
+                money_tier: money_tier.code().to_owned(),
+                rs20_vs_vnindex_pct: ev_u3.rs20_vs_vnindex_pct,
+                rs60_vs_vnindex_pct: ev_u3.rs60_vs_vnindex_pct,
+                ext_sma50_pct: ev_u3.ext_sma50_pct,
+                dd_from_120d_high_pct: ev_u3.dd_from_120d_high_pct,
+                is_high_tight_flag_leader: ev_u3.is_high_tight_flag_leader,
+                u3_passed: ev_u3.u3_passed,
+                u3_veto_reason_vi: ev_u3.u3_veto_reason_vi,
+            })
+        } else {
+            None
+        };
+
+        (u6_opt, u3_opt)
+    };
+
     let confidence_score = score.clamp(5.0, 98.0);
 
-    let overbought =
-        rsi_14.is_some_and(|r| r >= 72.0) || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0);
-    let verdict = if daily_regime == MarketRegime::Downtrend || confidence_score < 42.0 {
-        Kt01GateVerdict::Reject
-    } else if overbought && confidence_score >= 55.0 {
-        Kt01GateVerdict::WaitPullback
-    } else if confidence_score >= 66.0 && rr_ratio_tp1 >= 1.5 {
-        Kt01GateVerdict::Pass
-    } else {
-        Kt01GateVerdict::Watch
-    };
+    let overbought = rsi_14.is_some_and(|r| r >= 72.0)
+        || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0)
+        || u3_technical_gate
+            .as_ref()
+            .is_some_and(|u3| !u3.u3_passed && u3.ext_sma50_pct.unwrap_or(0.0) >= 12.0);
+    let u6_hard_reject = pit_fundamental_u6.as_ref().is_some_and(|u6| !u6.u6_passed);
+    let u3_rs_failed = dt3_speculative_blocked
+        || u3_technical_gate
+            .as_ref()
+            .is_some_and(|u3| !u3.u3_passed && u3.ext_sma50_pct.unwrap_or(0.0) < 12.0);
+    let verdict =
+        if u6_hard_reject || daily_regime == MarketRegime::Downtrend || confidence_score < 42.0 {
+            Kt01GateVerdict::Reject
+        } else if overbought && confidence_score >= 50.0 {
+            Kt01GateVerdict::WaitPullback
+        } else if u3_rs_failed {
+            Kt01GateVerdict::Watch
+        } else if confidence_score >= 66.0 && rr_ratio_tp1 >= 1.5 {
+            Kt01GateVerdict::Pass
+        } else {
+            Kt01GateVerdict::Watch
+        };
 
     let flow_provenance =
         topdown.map_or_else(|| "local_proxy".to_owned(), |t| t.flow_provenance.clone());
     let mut caveats = topdown.map_or_else(Vec::new, |t| t.gaps.clone());
     caveats.push("advisory_only: Kết quả KT01 chỉ mang tính bằng chứng nghiên cứu định lượng, không phải lệnh đặt tự động.".to_owned());
+    if dt3_speculative_blocked && u3_technical_gate.is_none() {
+        caveats.push(
+            "Cổng U3 Phân Tầng: Cổ phiếu thuộc nhóm DT3 / Thị giá < 10,000 VND / Thanh khoản mỏng — không cấp xác nhận PASS tự động.".to_owned(),
+        );
+    }
+    if let Some(ref u6) = pit_fundamental_u6
+        && let Some(ref reason) = u6.u6_veto_reason_vi
+    {
+        caveats.push(reason.clone());
+    }
+    if let Some(ref u3) = u3_technical_gate
+        && let Some(ref reason) = u3.u3_veto_reason_vi
+    {
+        caveats.push(reason.clone());
+    }
 
     let mut invalidation_triggers = vec![format!(
         "Đóng cửa ngày thủng mốc cắt lỗ {:.0} VND ({:.2} kVND)",
@@ -351,10 +526,29 @@ pub fn evaluate_kt01_gate(
             m20
         ));
     }
+    if let Some(ref u6) = pit_fundamental_u6
+        && let Some(ref reason) = u6.u6_veto_reason_vi
+    {
+        invalidation_triggers.insert(0, reason.clone());
+    }
 
     // Build wire-identical `TechnicalEvidenceBundleV1` (`yumeko_sumi_contract_v1`)
-    let evidence_bundle =
+    let mut evidence_bundle =
         build_technical_evidence_bundle(&sym, &pit_daily, last_date, qmv_bb, &caveats)?;
+    if let Some(ref u6) = pit_fundamental_u6
+        && let Ok(val) = serde_json::to_value(u6)
+    {
+        evidence_bundle
+            .raw_qmv_signals
+            .insert("pit_bctc_u6".to_owned(), val);
+    }
+    if let Some(ref u3) = u3_technical_gate
+        && let Ok(val) = serde_json::to_value(u3)
+    {
+        evidence_bundle
+            .raw_qmv_signals
+            .insert("u3_rs_gate".to_owned(), val);
+    }
 
     let qmv_blackbox_snapshot = qmv_bb.and_then(|b| serde_json::to_value(b).ok());
     let generated_at_utc = Utc::now().to_rfc3339();
@@ -405,6 +599,8 @@ pub fn evaluate_kt01_gate(
             levels_source,
         },
         afc_summary: afc,
+        pit_fundamental_u6,
+        u3_technical_gate,
         qmv_blackbox_snapshot,
         dm01_is_real_holding: topdown.is_some_and(|t| t.dm01_real_holding.is_some()),
         dm01_is_yumeko_watchlist: topdown.is_some_and(|t| t.dm01_yumeko_watchlist.is_some()),
@@ -472,6 +668,32 @@ pub fn render_kt01_markdown(v: &KT01GateVerdictV1) -> String {
         md.push_str(&format!(
             "- **Nón xác suất lịch sử AFC (H={}):** Win-rate `{:.1}%`, Trung vị P50 `{:+.2}%`, Dải P10..P90 `{:+.2}% .. {:+.2}%`\n",
             afc.horizon_bars, afc.win_rate_pct, afc.expected_p50_pct, afc.p10_pct, afc.p90_pct
+        ));
+    }
+    if let Some(ref u6) = v.pit_fundamental_u6 {
+        md.push_str(&format!(
+            "- **Cổng U6 BCTC PIT (IAS-33):** **{}** · {}\n",
+            if u6.u6_passed {
+                "ĐẠT U6"
+            } else {
+                "CHẶN CỨNG U6"
+            },
+            u6.rationale_tag_vi
+                .as_deref()
+                .unwrap_or("Chưa có dữ liệu BCTC quý PIT"),
+        ));
+    }
+    if let Some(ref u3) = v.u3_technical_gate {
+        md.push_str(&format!(
+            "- **Cổng U3 (RS & Chống Mua Đuổi · `{}`):** **{}** · RS20 `{}` · RS60 `{}` · Ext SMA50 `{}`\n",
+            u3.money_tier,
+            if u3.u3_passed { "ĐẠT U3" } else { "CHƯA ĐẠT U3" },
+            u3.rs20_vs_vnindex_pct
+                .map_or_else(|| "—".to_owned(), |x| format!("{x:+.1}%")),
+            u3.rs60_vs_vnindex_pct
+                .map_or_else(|| "—".to_owned(), |x| format!("{x:+.1}%")),
+            u3.ext_sma50_pct
+                .map_or_else(|| "—".to_owned(), |x| format!("{x:+.1}%")),
         ));
     }
     if !v.mtf_alignment.active_signals.is_empty() {
@@ -966,6 +1188,160 @@ mod tests {
             v2.mtf_alignment.hourly_timing.as_deref(),
             Some("1H đang điều chỉnh (< MA20H)"),
             "1H timing must evaluate strictly on <= as_of bars and ignore future bullish spike!"
+        );
+    }
+
+    #[test]
+    fn kt01_gate_with_pit_context_enforces_u6_ias33_veto_and_u3_anti_chase_causally() {
+        let base_ms = NaiveDate::from_ymd_opt(2026, 2, 2)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let daily: Vec<OhlcvBar> = (0..75_i64)
+            .map(|i| {
+                let p = 80_000.0 + (i as f64) * 320.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 200.0,
+                    p + 350.0,
+                    p - 300.0,
+                    p,
+                    1_200_000.0,
+                )
+            })
+            .collect();
+        let vni: Vec<OhlcvBar> = (0..75_i64)
+            .map(|i| {
+                let vp = 1_200.0 + (i as f64) * 1.5;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    vp - 2.0,
+                    vp + 4.0,
+                    vp - 3.0,
+                    vp,
+                    500_000_000.0,
+                )
+            })
+            .collect();
+        let last_ts_ms = daily.last().unwrap().timestamp;
+
+        // 1. Visible TTM loss / IAS-33 dilution MUST reject KT01 even on a bullish price chart!
+        let bad_pit = vec![PitQuarterlyFundamentalRecord {
+            exchange: "HOSE".to_owned(),
+            symbol: "DIG".to_owned(),
+            fiscal_year: 2025,
+            fiscal_quarter: 4,
+            fye_month: Some(12),
+            period_end_ms: base_ms - 35 * 86_400_000,
+            published_at_ms: Some(base_ms - 5 * 86_400_000),
+            public_visible_ts_ms: base_ms - 5 * 86_400_000,
+            eps_ttm: Some(-250.0),
+            eps_yoy_pct: Some(-140.0),
+            roe_pct: Some(-2.8),
+            net_profit_yoy_pct: Some(-110.0),
+            dilution_pct: Some(32.0),
+            source: "test".to_owned(),
+            updated_at_ms: base_ms,
+        }];
+        let v_rej = evaluate_kt01_gate_with_pit_context(
+            "HOSE:DIG",
+            &daily,
+            None,
+            None,
+            None,
+            None,
+            Some(&bad_pit),
+            Some(&vni),
+            Some(daily.last().unwrap().close),
+        )
+        .unwrap();
+        assert_eq!(v_rej.verdict, Kt01GateVerdict::Reject);
+        assert!(!v_rej.pit_fundamental_u6.as_ref().unwrap().u6_passed);
+        assert!(
+            v_rej
+                .evidence_bundle
+                .as_ref()
+                .unwrap()
+                .raw_qmv_signals
+                .contains_key("pit_bctc_u6")
+        );
+        let md = render_kt01_markdown(&v_rej);
+        assert!(md.contains("CHẶN CỨNG U6"));
+
+        // 2. Future un-disclosed loss (`public_visible_ts_ms > last_ts_ms`) MUST NOT leak into past `as_of`!
+        let mut future_pit = bad_pit;
+        future_pit[0].public_visible_ts_ms = last_ts_ms + 20 * 86_400_000;
+        let v_clean = evaluate_kt01_gate_with_pit_context(
+            "HOSE:DIG",
+            &daily,
+            None,
+            None,
+            None,
+            None,
+            Some(&future_pit),
+            Some(&vni),
+            Some(daily.last().unwrap().close),
+        )
+        .unwrap();
+        assert_ne!(
+            v_clean.verdict,
+            Kt01GateVerdict::Reject,
+            "Un-disclosed future BCTC must never reject historical KT01!"
+        );
+        assert!(v_clean.pit_fundamental_u6.is_none());
+
+        // 3. Unadjusted penny `< 10,000 VND` (`4,500 VND` x `5M` volume = `22.5B VND` turnover) MUST
+        //    still be forced to `DT3` and blocked from `Pass` even without `vnindex_bars`!
+        let penny_bars: Vec<OhlcvBar> = (0..75_i64)
+            .map(|i| {
+                let p = 3_800.0 + (i as f64) * 12.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 20.0,
+                    p + 40.0,
+                    p - 30.0,
+                    p,
+                    5_000_000.0,
+                )
+            })
+            .collect();
+        let v_penny = evaluate_kt01_gate_with_pit_context(
+            "HOSE:PENNYX",
+            &penny_bars,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&vni),
+            Some(4_500.0),
+        )
+        .unwrap();
+        assert_eq!(
+            v_penny.u3_technical_gate.as_ref().unwrap().money_tier,
+            "DT3"
+        );
+        assert!(!v_penny.u3_technical_gate.as_ref().unwrap().u3_passed);
+        assert_ne!(v_penny.verdict, Kt01GateVerdict::Pass);
+
+        let v_penny_no_vni = evaluate_kt01_gate_with_pit_context(
+            "HOSE:PENNYX",
+            &penny_bars,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(4_500.0),
+        )
+        .unwrap();
+        assert_ne!(
+            v_penny_no_vni.verdict,
+            Kt01GateVerdict::Pass,
+            "Penny < 10,000 VND DT3 ticker must never receive KT01 Pass even when vnindex_bars is absent"
         );
     }
 }

@@ -10,7 +10,7 @@ export type GridLayoutKind = '1' | '2v' | '2h' | '3' | '4'
 
 export type MagnetMode = 'normal' | 'weak_magnet' | 'strong_magnet'
 
-export type BottomDockTab = 'paper' | 'strategy' | 'screener' | 'breadth' | 'scorecard'
+export type BottomDockTab = 'paper' | 'strategy' | 'screener' | 'breadth' | 'scorecard' | 'autonomous'
 
 export interface OhlcvBar {
   timestamp: number
@@ -203,6 +203,11 @@ export interface SyncProgressPayload {
   updatedBars: number
   failedSymbols: number
   done: boolean
+  vnindexLatestDate?: string | null
+  syncedUnadjustedSymbols?: number
+  healedPostDividendBars?: number
+  pitBctcRowsInStore?: number
+  noteVi?: string | null
 }
 
 export interface VnUniverseSyncSummary {
@@ -1109,6 +1114,8 @@ export interface SignalCatalogItemDto {
 export type ScreenerExchangeFilter =
   | 'ALL'
   | 'ALL_VN'
+  | 'PIT_DT1_DT2'
+  | 'PIT_DT1'
   | 'HOSE'
   | 'HNX'
   | 'UPCOM'
@@ -1158,11 +1165,17 @@ export interface StockScreenerInput {
   onlySafeAntiDelisting?: boolean | null
   asOfTimestampMs?: number | null
   respectReplayCursor?: boolean | null
+  // Chặng 3B Single-Brain `CAND_K`: PIT BCTC (IAS-33) & U3 RS / Anti-Chase
+  onlyU6QualityPass?: boolean | null
+  onlyU3LeaderPass?: boolean | null
+  minEpsYoy?: number | null
+  maxDilutionPct?: number | null
 }
 
 export interface QmvMarketBreadthBbDto {
   evaluatedTimestamp: number | null
   participatingCount: number
+  dt1Dt2BreadthCount?: number
   bbs20Pct: number
   bbs50Pct: number
   bbs200Pct: number
@@ -1180,6 +1193,8 @@ export interface QmvMarketBreadthBbDto {
   exposureCode: string
   exposureLabelVi: string
   maxExposurePct: number
+  vnindexUptrend?: boolean | null
+  vnindexDowntrend?: boolean | null
   headlineVi: string
 }
 
@@ -1269,6 +1284,19 @@ export interface ScreenerRowDto {
   beneishManipulatorRisk?: boolean
   paMedioTrend?: string
   paNukidaSignal?: string | null
+  // Chặng 3B Single-Brain `CAND_K` columns
+  pitQuarterLabel?: string | null
+  pitEpsYoyPct?: number | null
+  pitRoePct?: number | null
+  pitDilutionPct?: number | null
+  u6QualityPassed?: boolean
+  u6VetoReasonVi?: string | null
+  rs20Pct?: number | null
+  rs60Pct?: number | null
+  extSma50Pct?: number | null
+  u3GatePassed?: boolean
+  u3VetoReasonVi?: string | null
+  isU4PromotedDt2?: boolean
 }
 
 export interface StockScreenerResponse {
@@ -1856,6 +1884,8 @@ export interface MarketBreadthRrgResponse {
   replayLocked: boolean
   snapshot: MarketBreadthSnapshot
   sectors: SectorHeatmapGroupDto[]
+  marketBreadthBb?: QmvMarketBreadthBbDto | null
+  nineBallRotation?: NineBallRotationDto | null
   elapsedMs: number
 }
 
@@ -2348,6 +2378,31 @@ export interface QmvPaUnifiedDiagnosisDto {
   actionStance: string
   actionLabelVi: string
   foxAdvocateWarnings: string[]
+  pitBctcGate?: {
+    hasPitBctc: boolean
+    fiscalYear: number | null
+    fiscalQuarter: number | null
+    quarterLabel: string | null
+    epsTtm: number | null
+    epsYoyPct: number | null
+    roePct: number | null
+    netProfitYoyPct: number | null
+    dilutionPct: number | null
+    roeYoyDeltaPct: number | null
+    u6Passed: boolean
+    u6VetoReasonVi: string | null
+    rationaleTagVi: string | null
+  } | null
+  u3TechnicalGate?: {
+    rs20VsVnindexPct: number | null
+    rs60VsVnindexPct: number | null
+    extSma50Pct: number | null
+    ddFrom120dHighPct: number | null
+    isHighTightFlagLeader: boolean
+    dt2Narrow23Restricted: boolean
+    u3Passed: boolean
+    u3VetoReasonVi: string | null
+  } | null
 }
 
 export interface QmvPaCopilotResponseDto {
@@ -2631,4 +2686,325 @@ export interface SealBatchReceiptDto {
   sealedWaitLimit: number
   sealedHardVeto: number
   newlySettledEntries: number
+}
+
+// ============================================================================
+// Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector (2010 -> 2026)
+// ============================================================================
+
+export interface AutonomousProfileOptionDto {
+  profileId: string
+  labelVi: string
+}
+
+export interface AutonomousCurvePointDto {
+  timestampMs: number
+  date: string
+  cycleCode: string
+  sumiNavVnd: number
+  vnindexNavVnd: number
+  drawdownPct: number
+  investedPct: number
+  activePositions: number
+}
+
+export interface AutonomousSlRatchetPointDto {
+  timestampMs: number
+  date: string
+  adjStopLoss: number
+  rawStopLossVnd: number
+  label: string
+}
+
+export type AutonomousActionKind =
+  | 'BUY_LO_1'
+  | 'ADD_LO_2'
+  | 'ADD_LO_3'
+  | 'PARTIAL_TP_50'
+  | 'RESCUE_CUT_SETTLED'
+  | 'FLOOR_LOCK_BLOCKED'
+  | 'EXIT_ALL'
+  | string
+
+export interface AutonomousJournalRowDto {
+  seq: number
+  campaignId: number
+  date: string
+  timestampMs: number
+  signalBarTsMs: number | null
+  cycleCode: string
+  actionKind: AutonomousActionKind
+  ticker: string
+  playbook: string
+  pitMoneyTier: string
+  nineBallCeiling: string
+  leadingBall: string
+  trancheLabel: string
+  nominalShares: number
+  rawExecPriceVnd: number
+  adjExecPrice: number
+  rawAvgEntryVnd: number
+  adjAvgEntry: number
+  rawStopLossVnd: number
+  adjStopLoss: number
+  rawTargetPriceVnd: number
+  adjTargetPrice: number
+  adjSma50AtBar: number | null
+  grossValueVnd: number
+  feeAndTaxVnd: number
+  realizedPnlVnd: number | null
+  realizedReturnPct: number | null
+  cashAfterVnd: number
+  navAfterVnd: number
+  activePositionsAfter: number
+  rationaleVi: string
+}
+
+export interface AutonomousCampaignDto {
+  campaignId: number
+  tradeId: number | null
+  ticker: string
+  cycleCode: string
+  playbook: string
+  pitMoneyTier: string
+  nineBallCeilingAtEntry: string
+  leadingBallAtEntry: string
+  entryDate: string
+  entryTimestampMs: number
+  exitDate: string | null
+  exitTimestampMs: number | null
+  isOpen: boolean
+  barsHeld: number
+  maxTrancheReached: number
+  scaledOutPartial: boolean
+  floorLockDelays: number
+  adjInitialEntry: number
+  rawInitialEntryVnd: number
+  adjAvgEntry: number
+  rawAvgEntryVnd: number
+  adjInitialSl: number
+  rawInitialSlVnd: number
+  adjTargetPrice: number
+  rawTargetPriceVnd: number
+  adjExitOrMarkPrice: number
+  rawExitOrMarkPriceVnd: number
+  highestAdjSinceEntry: number
+  campaignCostVnd: number
+  netPnlVnd: number
+  returnPct: number
+  rMultiple: number | null
+  exitReasonLabel: string
+  entryRationaleVi: string
+  exitRationaleVi: string | null
+  journalSeqs: number[]
+  slRatchetPoints: AutonomousSlRatchetPointDto[]
+}
+
+export interface AutonomousHistoricalCycleScoreDto {
+  cycleCode: string
+  cycleLabelVi: string
+  startDate: string
+  endDate: string
+  sessions: number
+  startNavVnd: number
+  endNavVnd: number
+  cycleReturnPct: number
+  cagrPct: number
+  maxDrawdownPct: number
+  vnindexReturnPct: number
+  vnindexMaxDrawdownPct: number
+  alphaVsVnindexPct: number
+  closedTrades: number
+  winRatePct: number
+  profitFactor: number
+  avgActivePositions: number
+  pctDaysInCashDefense: number
+  floorLockEvents: number
+}
+
+export interface AutonomousMultiCycleWfoFoldDto {
+  foldIndex: number
+  isPeriod: string
+  oosPeriod: string
+  selectedCandidateId: string
+  isReturnPct: number
+  isMaxDdPct: number
+  isObjectiveScore: number
+  oosReturnPct: number
+  oosMaxDdPct: number
+  oosVnindexReturnPct: number
+  oosAlphaPct: number
+  oosProfitFactor: number
+}
+
+export interface AutonomousCandidateWfoSummaryRowDto {
+  candidateId: string
+  labelVi: string
+  isAblationControl: boolean
+  full16yReturnPct: number
+  full16yCagrPct: number
+  full16yMaxDdPct: number
+  full16yCalmar: number
+  full16yProfitFactor: number
+  meanOosObjectiveScore: number
+  meanOosAlphaPct: number
+  worstOosDdPct: number
+  worstBearCycleDdPct: number
+  compositeWfoScore: number
+  foldsWonInSample: number
+}
+
+export interface AutonomousStitchedOosSummaryDto {
+  startDate: string
+  endDate: string
+  totalSessions: number
+  totalReturnPct: number
+  cagrPct: number
+  maxDrawdownPct: number
+  sharpeRatio: number
+  calmarRatio: number
+  profitFactor: number
+  vnindexReturnPct: number
+  vnindexCagrPct: number
+  vnindexMaxDrawdownPct: number
+  alphaVsVnindexPct: number
+  totalClosedTrades: number
+}
+
+export interface AutonomousMultiCycleWfoDto {
+  folds: AutonomousMultiCycleWfoFoldDto[]
+  stitchedOosSummary: AutonomousStitchedOosSummaryDto
+  candidateRankings: AutonomousCandidateWfoSummaryRowDto[]
+  winningCandidate: {
+    candidateId: string
+    labelVi: string
+    maxPositionsBull: number
+    breakoutTimeStopBars: number | null
+    coreSma50DryVolBufferPct: number
+    partialTpFraction?: number
+    u6PitFundamentalMode?: string
+  }
+}
+
+export interface AutonomousAblationStepDto {
+  stepIndex: number
+  stepId: string
+  labelVi: string
+  finalNavVnd: number
+  totalReturnPct: number
+  deltaReturnVsPrevPct: number
+  cagrPct: number
+  maxDrawdownPct: number
+  sharpeRatio: number
+  calmarRatio: number
+  profitFactor: number
+  totalClosedTrades: number
+  c1ReturnPct: number
+  c1MaxDdPct: number
+  c4ReturnPct: number
+  c4MaxDdPct: number
+  c5ReturnPct: number
+  c5AlphaPct: number
+  dig2022Buys: number
+}
+
+export interface AutonomousAblationLadderDto {
+  startDate: string
+  endDate: string
+  initialCashVnd: number
+  steps: AutonomousAblationStepDto[]
+}
+
+export interface AutonomousArmedOrderDto {
+  priorityRank: number
+  actionKind: string
+  side: 'BUY' | 'SELL' | 'HOLD' | string
+  campaignId: number | null
+  signalDate: string
+  signalTimestampMs: number
+  ticker: string
+  exchange: string
+  playbook: string
+  pitMoneyTier: string
+  nineBallCeiling: string
+  leadingBall: string
+  trancheLabel: string
+  nominalShares: number
+  settledSharesT1: number
+  totalHeldShares: number
+  rawOrderPriceVnd: number
+  rawMaxAtoChaseVnd: number | null
+  maxGapChasePct: number
+  rawAvgEntryVnd: number | null
+  rawStopLossVnd: number
+  rawTargetPriceVnd: number
+  adjOrderPrice: number
+  adjStopLoss: number
+  adjTargetPrice: number
+  estimatedGrossVnd: number
+  estimatedFeeTaxVnd: number
+  riskPct: number
+  netRrRatio: number
+  currentReturnPct: number | null
+  currentRMultiple: number | null
+  latestSlRatchetLabel: string | null
+  pitQuarterLabel: string | null
+  pitRoePct: number | null
+  pitEpsYoyPct: number | null
+  pitDilutionPct: number | null
+  rationaleVi: string
+}
+
+export interface AutonomousInspectorBundleDto {
+  profileId: string
+  profileLabelVi: string
+  availableProfiles: AutonomousProfileOptionDto[]
+  startDate: string
+  endDate: string
+  vnindexLatestDate?: string | null
+  isLiveAutoRefreshed?: boolean
+  totalSessions: number
+  initialCashVnd: number
+  finalNavVnd: number
+  finalCashVnd: number
+  finalReceivableCashVnd: number
+  availableCashT1Vnd?: number
+  latestNineBallCeiling?: string
+  latestLeadingBall?: string
+  latestBbs20Pct?: number
+  totalReturnPct: number
+  cagrPct: number
+  maxDrawdownPct: number
+  sharpeRatio: number
+  sortinoRatio: number
+  calmarRatio: number
+  vnindexTotalReturnPct: number
+  vnindexCagrPct: number
+  vnindexMaxDrawdownPct: number
+  totalClosedTrades: number
+  winRatePct: number
+  profitFactor: number
+  expectancyR: number
+  totalFeesAndTaxesVnd: number
+  totalTranche2Adds: number
+  totalTranche3Adds: number
+  totalRescueHalfCuts: number
+  totalFloorLockDelays: number
+  avgConcurrentPositions: number
+  maxConcurrentPositionsReached: number
+  playbookTradeCounts: Record<string, number>
+  cycleScores: AutonomousHistoricalCycleScoreDto[]
+  equityCurve: AutonomousCurvePointDto[]
+  journal: AutonomousJournalRowDto[]
+  campaigns: AutonomousCampaignDto[]
+  armedNextSessionOrders?: AutonomousArmedOrderDto[]
+  wfoReport: AutonomousMultiCycleWfoDto | null
+  ablationLadder: AutonomousAblationLadderDto | null
+}
+
+export interface ActiveAutonomousCampaignOverlay {
+  profileId: string
+  focusedSeq: number
+  campaign: AutonomousCampaignDto
+  events: AutonomousJournalRowDto[]
 }

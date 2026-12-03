@@ -1068,10 +1068,19 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
       for (let k = Math.max(0, t - 20); k < Math.max(1, t); k++) {
         if (dataList[k].high > hi20) hi20 = dataList[k].high
       }
+      let hi12 = -Infinity
       let lo12 = Infinity
       for (let k = Math.max(0, t - 11); k <= t; k++) {
+        if (dataList[k].high > hi12) hi12 = dataList[k].high
         if (dataList[k].low < lo12) lo12 = dataList[k].low
       }
+      const range12 = Math.max(1e-9, hi12 - lo12)
+      const tightFlag12 =
+        t >= 25 &&
+        Number.isFinite(lo12) &&
+        lo12 > 0 &&
+        range12 <= 3.0 * atr[t] &&
+        range12 / lo12 <= 0.095
       let hi90 = -Infinity
       let lo150 = Infinity
       for (let k = Math.max(0, t - 150); k <= t; k++) {
@@ -1102,13 +1111,28 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
         ext >= 0.25 &&
         curBar.high - curBar.low >= 2.2 * atr[t] &&
         c <= curBar.open + 0.45 * (curBar.high - curBar.low)
+      const isHtfReaccum =
+        !postBreak &&
+        tightFlag12 &&
+        c >= ma20 * 0.985 &&
+        ma20 >= ma50 &&
+        rising &&
+        ext >= 0 &&
+        ext < 0.32
       let node = 0
       if (t < 25) node = 0
       else if (ext >= 0.34 || blowoff) node = 4
       else if (!postBreak && (c > hi30 || c > hi20) && (rising || rising20) && ext <= 0.14) node = 1
+      else if (isHtfReaccum) node = 2
       else if (box) {
         if (postBreak && (c <= ma50 * 1.02 || falling50)) node = 7
-        else if (c >= ma50 * 0.99 && !falling50 && ext < 0.16 && (!hadPriorRunup || !looseBox)) node = 2
+        else if (
+          c >= ma50 * 0.99 &&
+          !falling50 &&
+          ((ext < 0.16 && (!hadPriorRunup || !looseBox)) ||
+            (c >= ma20 * 0.985 && ma20 >= ma50 && rising && ext < 0.32 && !looseBox))
+        )
+          node = 2
         else if (hadPriorRunup && looseBox && (ext >= 0.08 || (!rising && c >= ma50 * 0.97))) node = 5
         else node = 0
       } else if (c > ma20 && ma20 >= ma50 && rising) node = 3

@@ -17,9 +17,11 @@ mod tests;
 pub mod walk_forward;
 
 pub use autonomous_sim::{
+    AblationLadderReport, AblationLadderStepRow, ArmedNextSessionOrder, AutonomousCampaignRecord,
     AutonomousSimConfig, AutonomousSimReport, AutonomousSymbolInput, AutonomousTraderSim,
-    CandidateWfoSummaryRow, HistoricalCycleScore, MultiCycleWalkForwardReport,
-    MultiCycleWfoFoldResult, PlaybookRoutingMode, QmvRealDailyObs, SimMethodologyDialect,
+    CampaignSlRatchetPoint, CandidateWfoSummaryRow, HistoricalCycleScore,
+    MultiCycleWalkForwardReport, MultiCycleWfoFoldResult, PitFundamentalFilterMode,
+    PitFundamentalObs, PlaybookRoutingMode, QmvRealDailyObs, SimMethodologyDialect,
     StitchedWalkForwardOosSummary, TraderJournalEntry, VN_FIVE_HISTORICAL_CYCLES,
     WalkForwardCandidateSpec,
 };

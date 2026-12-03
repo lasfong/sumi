@@ -158,6 +158,9 @@ pub fn run() {
             commands::backtest::export_backtest_report_html,
             commands::backtest::run_strategy_parameter_sweep,
             commands::backtest::run_strategy_presets_battle,
+            // 16-Year Autonomous Trade Inspector (`2010 -> 2026`, 5 Historical VN Cycles)
+            commands::autonomous_inspector::autonomous_inspector_load_cmd,
+            commands::autonomous_inspector::autonomous_inspector_run_live_cmd,
             commands::backtest::run_six_part_inventory_cmd,
             commands::backtest::run_strategy_ablation_cmd,
             commands::backtest::run_two_way_derivatives_cmd,

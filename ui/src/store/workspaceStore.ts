@@ -1,5 +1,9 @@
 import { create } from 'zustand'
 import type {
+  ActiveAutonomousCampaignOverlay,
+  AutonomousArmedOrderDto,
+  AutonomousCampaignDto,
+  AutonomousJournalRowDto,
   BacktestChartOverlayState,
   BottomDockTab,
   BrokerStateSnapshot,
@@ -74,6 +78,16 @@ export interface TradePlannerDraft {
   entryPrice?: number
   stopLoss?: number
   targetPrice?: number
+}
+
+export interface PaperBrokerDraft {
+  nonce: number
+  ticker: string
+  side: 'BUY' | 'SELL'
+  quantity: number
+  price: number
+  stopLoss: number | null
+  takeProfit: number | null
 }
 
 export const DEFAULT_SYNC: SyncOptions = {
@@ -186,9 +200,16 @@ export interface WorkspaceState {
   clearDrawingsNonce: number
   exportPngNonce: number
 
-  // Jump-to-timestamp command & Strategy Backtest chart overlay
-  scrollToTimestampCmd: { slotId: string; timestampMs: number; nonce: number } | null
+  // Jump-to-timestamp command & Strategy Backtest / 16-Year Autonomous Inspector chart overlays
+  scrollToTimestampCmd: {
+    slotId: string
+    timestampMs: number
+    ticker?: string
+    requiredHistoryBars?: number
+    nonce: number
+  } | null
   backtestOverlay: BacktestChartOverlayState | null
+  inspectedAutonomousCampaign: ActiveAutonomousCampaignOverlay | null
   agentBacktestSync: { preset: StrategyPresetSlug; result: StrategyBacktestResponse; nonce: number } | null
 
   // Panels layout
@@ -233,6 +254,7 @@ export interface WorkspaceState {
   editingIndicator: { slotId: string; indicatorId: string } | null
   tradePlannerOpen: boolean
   tradePlannerDraft: TradePlannerDraft | null
+  paperBrokerDraft: PaperBrokerDraft | null
   debriefModalOpen: boolean
   sumiAgentOpen: boolean
   sumiAgentWidth: number
@@ -252,6 +274,7 @@ export interface WorkspaceState {
   syncingCatalog: boolean
   syncingEod: boolean
   eodSyncProgress: SyncProgressPayload | null
+  eodSyncCompletedNonce: number
 
   // Causal Bar Replay state
   replay: ReplaySnapshotResponse | null
@@ -305,8 +328,16 @@ export interface WorkspaceState {
   triggerClearDrawings: () => void
   triggerExportPng: () => void
 
-  scrollActiveChartToTimestamp: (timestampMs: number) => void
+  scrollActiveChartToTimestamp: (timestampMs: number, requiredHistoryBars?: number) => void
   setBacktestOverlay: (overlay: BacktestChartOverlayState | null) => void
+  inspectAutonomousJournalEntry: (
+    entry: AutonomousJournalRowDto,
+    campaign: AutonomousCampaignDto,
+    events: AutonomousJournalRowDto[],
+    profileId?: string,
+  ) => void
+  stepAutonomousCampaignEvent: (delta: -1 | 1, preferredSlotId?: string) => void
+  clearAutonomousCampaignOverlay: () => void
   setAgentBacktestSync: (preset: StrategyPresetSlug, result: StrategyBacktestResponse) => void
   toggleBacktestOverlayVisible: () => void
   submitQuickLimitOrder: (
@@ -315,6 +346,7 @@ export interface WorkspaceState {
     side: 'BUY' | 'SELL',
     price: number,
   ) => Promise<void>
+  handoffArmedOrderToPaperBroker: (ord: AutonomousArmedOrderDto) => Promise<void>
   submitQuickBracket: (kind: 'sl' | 'tp', rawPrice: number) => Promise<void>
 
   setRightPanelOpen: (open: boolean) => void
@@ -419,7 +451,7 @@ export interface WorkspaceState {
   importCafeFDirectory: (dir: string, includeRaw?: boolean) => Promise<void>
   refreshSyncStatus: () => Promise<void>
   syncVnUniverseCatalog: () => Promise<void>
-  syncUniverseEod: (scope?: string, maxSymbols?: number) => Promise<void>
+  syncUniverseEod: (scope?: string, maxSymbols?: number, syncPitBctc?: boolean) => Promise<void>
 
   // Replay actions
   setReplaySelectingCut: (selecting: boolean) => void
@@ -467,9 +499,9 @@ let persistTimer: number | null = null
 const lastFlashTsByTicker = new Map<string, number>()
 
 function schedulePersistSettings(state: WorkspaceState): void {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
   // Detached auxiliary monitor windows don't overwrite the main workstation layout
-  if (window.location.search.includes('detached=1')) return
+  if (window.location?.search?.includes('detached=1')) return
   if (persistTimer !== null) {
     window.clearTimeout(persistTimer)
   }
@@ -520,6 +552,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   scrollToTimestampCmd: null,
   backtestOverlay: null,
+  inspectedAutonomousCampaign: null,
   agentBacktestSync: null,
 
   rightPanelOpen: true,
@@ -559,6 +592,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   editingIndicator: null,
   tradePlannerOpen: false,
   tradePlannerDraft: null,
+  paperBrokerDraft: null,
   debriefModalOpen: false,
   sumiAgentOpen: false,
   sumiAgentWidth: 360,
@@ -577,6 +611,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   syncingCatalog: false,
   syncingEod: false,
   eodSyncProgress: null,
+  eodSyncCompletedNonce: 0,
 
   replay: null,
   preBlindDrillState: null,
@@ -1023,18 +1058,135 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   triggerClearDrawings: () => set((s) => ({ clearDrawingsNonce: s.clearDrawingsNonce + 1 })),
   triggerExportPng: () => set((s) => ({ exportPngNonce: s.exportPngNonce + 1 })),
 
-  scrollActiveChartToTimestamp: (timestampMs) => {
+  scrollActiveChartToTimestamp: (timestampMs, requiredHistoryBars) => {
     const slotId = get().activeSlotId
     set((s) => ({
       scrollToTimestampCmd: {
         slotId,
         timestampMs,
+        requiredHistoryBars,
         nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
       },
     }))
   },
 
   setBacktestOverlay: (backtestOverlay) => set({ backtestOverlay }),
+
+  inspectAutonomousJournalEntry: (entry, campaign, events, profileId = 'winning_unified') => {
+    const state = get()
+    if (state.replay?.active) {
+      void state.stopReplay()
+      state.pushToast('info', 'Đã tự động tắt Bar Replay để soi trọn vẹn chiến dịch lịch sử 16 năm')
+    }
+    const maxEventDate = campaign.exitDate ?? entry.date
+    const unlockYumeko = Boolean(state.yumekoAsOf && state.yumekoAsOf < maxEventDate)
+    if (unlockYumeko) {
+      state.pushToast(
+        'info',
+        `Đã gỡ khóa mốc Yumeko As-Of (${state.yumekoAsOf}) để tải đủ nến chiến dịch ${entry.ticker}`,
+      )
+    }
+
+    const visibleCount =
+      state.gridLayout === '1'
+        ? 1
+        : state.gridLayout === '2v' || state.gridLayout === '2h'
+          ? 2
+          : state.gridLayout === '3'
+            ? 3
+            : 4
+    const visiblePanes = state.panes.slice(0, visibleCount)
+    const activePane = visiblePanes.find((p) => p.slotId === state.activeSlotId) ?? visiblePanes[0] ?? state.panes[0]
+    const targetPane =
+      activePane.interval === '1D'
+        ? activePane
+        : visiblePanes.find((p) => p.interval === '1D') ?? activePane
+    const targetSlotId = targetPane.slotId
+    const upperTicker = entry.ticker.toUpperCase()
+    const isVn =
+      upperTicker.startsWith('HOSE:') || upperTicker.startsWith('HNX:') || upperTicker.startsWith('UPCOM:')
+    const syncSymbol = state.sync.symbol
+    const sortedEvents = [...events].sort((a, b) => a.seq - b.seq)
+
+    set((s) => ({
+      activeSlotId: targetSlotId,
+      replaySelectingCut: false,
+      yumekoAsOf: unlockYumeko ? null : s.yumekoAsOf,
+      panes: s.panes.map((p) => {
+        if (p.slotId === targetSlotId) {
+          return { ...p, ticker: upperTicker, interval: '1D' as IntervalKey, showVnBands: isVn }
+        }
+        if (syncSymbol) {
+          return { ...p, ticker: upperTicker, showVnBands: isVn }
+        }
+        return p
+      }),
+      inspectedAutonomousCampaign: {
+        profileId,
+        focusedSeq: entry.seq,
+        campaign,
+        events: sortedEvents,
+      },
+      scrollToTimestampCmd: {
+        slotId: targetSlotId,
+        timestampMs: entry.timestampMs,
+        ticker: upperTicker,
+        requiredHistoryBars: 7500,
+        nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
+      },
+    }))
+    schedulePersistSettings(get())
+    if (syncSymbol) {
+      void api.broadcastSyncEvent('sumi:sync_symbol', { ticker: upperTicker })
+    }
+    void get().refreshBroker()
+    void get().loadYumekoForActiveTicker()
+  },
+
+  stepAutonomousCampaignEvent: (delta, preferredSlotId) => {
+    const state = get()
+    const cur = state.inspectedAutonomousCampaign
+    if (!cur || cur.events.length === 0) return
+    const curIdx = cur.events.findIndex((e) => e.seq === cur.focusedSeq)
+    const nextIdx = Math.max(0, Math.min(cur.events.length - 1, (curIdx >= 0 ? curIdx : 0) + delta))
+    const nextEv = cur.events[nextIdx]
+    if (!nextEv) return
+    const campTickerUpper = cur.campaign.ticker.toUpperCase()
+    const resolvedSlotId =
+      preferredSlotId ??
+      (state.panes.find(
+        (p) =>
+          p.slotId === state.activeSlotId &&
+          p.ticker.toUpperCase() === campTickerUpper &&
+          p.interval === '1D',
+      )?.slotId ??
+        state.panes.find(
+          (p) => p.ticker.toUpperCase() === campTickerUpper && p.interval === '1D',
+        )?.slotId ??
+        state.activeSlotId)
+    set((s) => ({
+      activeSlotId: resolvedSlotId,
+      inspectedAutonomousCampaign: s.inspectedAutonomousCampaign
+        ? { ...s.inspectedAutonomousCampaign, focusedSeq: nextEv.seq }
+        : null,
+      scrollToTimestampCmd: {
+        slotId: resolvedSlotId,
+        timestampMs: nextEv.timestampMs,
+        ticker: nextEv.ticker,
+        requiredHistoryBars: 7500,
+        nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
+      },
+    }))
+  },
+
+  clearAutonomousCampaignOverlay: () =>
+    set((s) => ({
+      inspectedAutonomousCampaign: null,
+      scrollToTimestampCmd:
+        s.scrollToTimestampCmd?.requiredHistoryBars && s.scrollToTimestampCmd.requiredHistoryBars >= 7000
+          ? null
+          : s.scrollToTimestampCmd,
+    })),
   setAgentBacktestSync: (preset, result) =>
     set((s) => ({
       agentBacktestSync: {
@@ -1096,6 +1248,57 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       )
     } catch (err) {
       get().pushToast('error', String(err))
+    }
+  },
+
+  handoffArmedOrderToPaperBroker: async (ord) => {
+    get().setActiveTicker(ord.ticker)
+    get().setActiveInterval('1D')
+    const snappedPrice = snapPriceToVenueTick(ord.ticker, ord.rawOrderPriceVnd)
+    const snappedSl = ord.rawStopLossVnd > 0 ? snapPriceToVenueTick(ord.ticker, ord.rawStopLossVnd) : null
+    const snappedTp =
+      ord.rawTargetPriceVnd > 0 ? snapPriceToVenueTick(ord.ticker, ord.rawTargetPriceVnd) : null
+    const lotQty =
+      ord.nominalShares >= 100
+        ? Math.max(100, Math.floor(Math.round(ord.nominalShares) / 100) * 100)
+        : 100
+    const draftSide: 'BUY' | 'SELL' = ord.side === 'SELL' ? 'SELL' : 'BUY'
+    const draft: PaperBrokerDraft = {
+      nonce: Date.now(),
+      ticker: ord.ticker,
+      side: draftSide,
+      quantity: lotQty,
+      price: snappedPrice,
+      stopLoss: snappedSl,
+      takeProfit: snappedTp,
+    }
+    set({ paperBrokerDraft: draft, bottomDockOpen: true, bottomDockTab: 'paper' })
+
+    if ((ord.side === 'BUY' || ord.side === 'SELL') && ord.nominalShares >= 100) {
+      try {
+        const snap = await api.brokerSubmitOrder({
+          ticker: ord.ticker,
+          interval: '1D',
+          side: ord.side,
+          vnOrderType: 'LO',
+          quantity: lotQty,
+          price: snappedPrice,
+          stopLoss: ord.side === 'BUY' ? snappedSl : null,
+          takeProfit: ord.side === 'BUY' ? snappedTp : null,
+        })
+        set({ broker: snap, bottomDockOpen: true, bottomDockTab: 'paper' })
+        get().pushToast(
+          'success',
+          `Đã đẩy Tờ Lệnh T+1 sang Paper Broker: LO ${ord.side === 'BUY' ? 'MUA' : 'BÁN'} ${lotQty.toLocaleString('en-US')} CP ${ord.ticker} @ ${snappedPrice.toLocaleString('en-US')}đ${snappedSl ? ` (SL ${snappedSl.toLocaleString('en-US')}đ)` : ''}`,
+        )
+      } catch (err) {
+        get().pushToast('error', String(err))
+      }
+    } else {
+      get().pushToast(
+        'info',
+        `Đã nạp mức chặn SL ${snappedSl ? `${snappedSl.toLocaleString('en-US')}đ` : '—'} / TP ${snappedTp ? `${snappedTp.toLocaleString('en-US')}đ` : '—'} của ${ord.ticker} vào Sổ Lệnh Nháp T+2`,
+      )
     }
   },
 
@@ -1667,7 +1870,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 150) => {
+  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 500, syncPitBctc = false) => {
     if (get().syncingEod) return
     set({
       syncingEod: true,
@@ -1689,11 +1892,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           scope,
           tickers: scope === 'WATCHLIST' ? (wl?.tickers ?? []) : undefined,
           maxSymbols,
+          syncPitBctc,
         },
         (progress) => set({ eodSyncProgress: progress }),
       )
       const status = await api.getDataStatus()
-      set({ dataStatus: status, syncingEod: false, eodSyncProgress: summary })
+      set((s) => ({
+        dataStatus: status,
+        syncingEod: false,
+        eodSyncProgress: summary,
+        eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1,
+      }))
       await Promise.all([
         get().refreshWatchlistQuotes(),
         get().refreshBroker(),
@@ -1706,11 +1915,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           .catch(() => {}),
       ])
       const stale = status.freshness?.stale_series ?? 0
+      const vniDate =
+        summary.vnindexLatestDate ?? status.freshness?.expected_session_date ?? 'phiên mới nhất'
+      const rawNote = summary.syncedUnadjustedSymbols
+        ? `, +${summary.syncedUnadjustedSymbols} mã Raw VND`
+        : ''
       get().pushToast(
         'success',
         stale === 0
-          ? `Đồng bộ EOD xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã) — đã cập nhật tới ${status.freshness?.expected_session_date ?? 'phiên mới nhất'}`
-          : `Đồng bộ EOD xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã) — còn ${stale} mã cũ hơn ${status.freshness?.expected_session_date ?? ''}`,
+          ? `Đồng Bộ Chốt Phiên 15:05 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}, Tờ Lệnh Sáng T+1 đã làm mới!`
+          : `Đồng Bộ Chốt Phiên 15:05 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}`,
       )
     } catch (err) {
       set({ syncingEod: false })
@@ -2212,7 +2426,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   pushToast: (kind, message) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }))
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
       window.setTimeout(() => get().dismissToast(id), 4200)
     }
   },

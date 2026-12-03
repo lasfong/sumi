@@ -34,6 +34,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
+  const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
@@ -68,7 +69,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
   useEffect(() => {
     void refresh()
-  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed])
+  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed, eodSyncCompletedNonce])
 
   const diag = data?.diagnosis ?? null
   const isBlind = Boolean(
@@ -544,6 +545,130 @@ export const QmvPaCopilotPanel: React.FC = () => {
               </span>
             </div>
           </div>
+
+          {!isBlind && (diag.pitBctcGate || diag.u3TechnicalGate) && (
+            <div
+              className="p-2 rounded space-y-1.5"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10.5px] font-bold text-[#10B981]">
+                  Cổng Định Lượng CAND_K (U6 BCTC PIT &amp; U3 RS)
+                </span>
+                <div className="inline-flex items-center gap-1">
+                  {diag.pitBctcGate && (
+                    <span
+                      className="px-1 py-0.5 rounded text-[9px] font-bold"
+                      style={{
+                        backgroundColor: diag.pitBctcGate.u6Passed
+                          ? 'rgba(16, 185, 129, 0.18)'
+                          : 'rgba(242, 54, 69, 0.22)',
+                        color: diag.pitBctcGate.u6Passed ? '#34D399' : '#F87171',
+                      }}
+                    >
+                      {diag.pitBctcGate.u6Passed ? 'ĐẠT U6' : 'CHẶN U6'}
+                    </span>
+                  )}
+                  {diag.u3TechnicalGate && (
+                    <span
+                      className="px-1 py-0.5 rounded text-[9px] font-bold"
+                      style={{
+                        backgroundColor: diag.u3TechnicalGate.u3Passed
+                          ? 'rgba(59, 130, 246, 0.18)'
+                          : 'rgba(245, 158, 11, 0.22)',
+                        color: diag.u3TechnicalGate.u3Passed ? '#60A5FA' : '#FBBF24',
+                      }}
+                    >
+                      {diag.u3TechnicalGate.u3Passed ? 'ĐẠT U3' : 'CHỜ U3'}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px] tabular-nums">
+                {diag.pitBctcGate?.hasPitBctc ? (
+                  <>
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>
+                      Kỳ BCTC PIT ({diag.pitBctcGate.quarterLabel ?? '—'}):
+                    </span>
+                    <span className="text-right font-semibold">
+                      ROE{' '}
+                      {diag.pitBctcGate.roePct !== null
+                        ? `${diag.pitBctcGate.roePct.toFixed(1)}%`
+                        : '—'}{' '}
+                      · EPS YoY{' '}
+                      {diag.pitBctcGate.epsYoyPct !== null
+                        ? `${diag.pitBctcGate.epsYoyPct >= 0 ? '+' : ''}${diag.pitBctcGate.epsYoyPct.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>
+                      Pha loãng giấy IAS-33:
+                    </span>
+                    <span
+                      className="text-right font-semibold"
+                      style={{
+                        color:
+                          (diag.pitBctcGate.dilutionPct ?? 0) >= 20 ? '#F87171' : '#34D399',
+                      }}
+                    >
+                      {diag.pitBctcGate.dilutionPct !== null
+                        ? `${diag.pitBctcGate.dilutionPct >= 0 ? '+' : ''}${diag.pitBctcGate.dilutionPct.toFixed(1)}%`
+                        : '0.0%'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>BCTC PIT:</span>
+                    <span className="text-right" style={{ color: 'var(--tv-text-muted)' }}>
+                      Chưa có kỳ BCTC công bố
+                    </span>
+                  </>
+                )}
+
+                {diag.u3TechnicalGate && (
+                  <>
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>
+                      RS20 / RS60 vs VNI:
+                    </span>
+                    <span
+                      className="text-right font-semibold"
+                      style={{
+                        color:
+                          (diag.u3TechnicalGate.rs20VsVnindexPct ?? 0) >= 0
+                            ? '#10B981'
+                            : '#F87171',
+                      }}
+                    >
+                      {diag.u3TechnicalGate.rs20VsVnindexPct !== null
+                        ? `${diag.u3TechnicalGate.rs20VsVnindexPct >= 0 ? '+' : ''}${diag.u3TechnicalGate.rs20VsVnindexPct.toFixed(1)}%`
+                        : '—'}{' '}
+                      /{' '}
+                      {diag.u3TechnicalGate.rs60VsVnindexPct !== null
+                        ? `${diag.u3TechnicalGate.rs60VsVnindexPct >= 0 ? '+' : ''}${diag.u3TechnicalGate.rs60VsVnindexPct.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>Độ giãn trên SMA50:</span>
+                    <span
+                      className="text-right font-semibold"
+                      style={{
+                        color:
+                          (diag.u3TechnicalGate.extSma50Pct ?? 0) >= 15
+                            ? '#FBBF24'
+                            : 'var(--tv-text-primary)',
+                      }}
+                    >
+                      {diag.u3TechnicalGate.extSma50Pct !== null
+                        ? `${diag.u3TechnicalGate.extSma50Pct >= 0 ? '+' : ''}${diag.u3TechnicalGate.extSma50Pct.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

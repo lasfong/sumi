@@ -520,6 +520,34 @@ pub struct Kt01AfcSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Kt01PitFundamentalSummary {
+    pub has_pit_bctc: bool,
+    pub quarter_label: Option<String>,
+    pub eps_ttm: Option<f64>,
+    pub eps_yoy_pct: Option<f64>,
+    pub roe_pct: Option<f64>,
+    pub net_profit_yoy_pct: Option<f64>,
+    pub dilution_pct: Option<f64>,
+    pub u6_passed: bool,
+    pub u6_veto_reason_vi: Option<String>,
+    pub rationale_tag_vi: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Kt01U3GateSummary {
+    pub money_tier: String,
+    pub rs20_vs_vnindex_pct: Option<f64>,
+    pub rs60_vs_vnindex_pct: Option<f64>,
+    pub ext_sma50_pct: Option<f64>,
+    pub dd_from_120d_high_pct: Option<f64>,
+    pub is_high_tight_flag_leader: bool,
+    pub u3_passed: bool,
+    pub u3_veto_reason_vi: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KT01GateVerdictV1 {
     pub schema_version: String,
     pub verdict_id: String,
@@ -537,6 +565,10 @@ pub struct KT01GateVerdictV1 {
     pub mtf_alignment: MtfAlignmentSummary,
     pub execution_levels: Kt01ExecutionLevels,
     pub afc_summary: Option<Kt01AfcSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pit_fundamental_u6: Option<Kt01PitFundamentalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub u3_technical_gate: Option<Kt01U3GateSummary>,
     pub qmv_blackbox_snapshot: Option<Value>,
     pub dm01_is_real_holding: bool,
     pub dm01_is_yumeko_watchlist: bool,

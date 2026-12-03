@@ -10,7 +10,7 @@ use crate::types::{
     normalize_exchange_alias,
 };
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Cached fundamental snapshot for an instrument (`fundamentals` table, Wave 4).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -48,6 +48,109 @@ pub struct QuarterlyFundamentalRow {
     pub net_income_yoy_pct: Option<f64>,
     pub source: String,
     pub updated_at_ms: i64,
+}
+
+/// Strictly Zero-Lookahead Point-in-Time (`PIT`) quarterly financial statement record (`Chặng 2B`),
+/// enforcing statutory Vietnam disclosure lag under **Thông tư `96/2020/TT-BTC`** (`+45d` regular
+/// quarters, `+60d` semi-annual review, `+90d` fiscal year-end audit).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitQuarterlyFundamentalRecord {
+    pub exchange: String,
+    pub symbol: String,
+    pub fiscal_year: i32,
+    pub fiscal_quarter: u8,
+    #[serde(default)]
+    pub fye_month: Option<u8>,
+    pub period_end_ms: i64,
+    pub published_at_ms: Option<i64>,
+    pub public_visible_ts_ms: i64,
+    pub eps_ttm: Option<f64>,
+    pub eps_yoy_pct: Option<f64>,
+    pub roe_pct: Option<f64>,
+    pub net_profit_yoy_pct: Option<f64>,
+    #[serde(default)]
+    pub dilution_pct: Option<f64>,
+    pub source: String,
+    pub updated_at_ms: i64,
+}
+
+/// Returns the canonical fiscal year-end month (`3, 6, 9, 12`) for a Vietnamese listed equity.
+///
+/// Most Vietnam enterprises follow the calendar year (`12`), whereas steel/industrial leaders
+/// (`HSG`, `IDV`, `GLT`) close their fiscal year on `09-30` (`9`) and sugar enterprises
+/// (`SBT`, `SLS`, `LSS`, `CBS`, `BHS`, `SEC`, `KTS`) close on `06-30` (`6`).
+#[inline]
+#[must_use]
+pub fn canonical_vn_fye_month(symbol: &str) -> u8 {
+    let sym = symbol
+        .trim()
+        .rsplit_once(':')
+        .map_or(symbol.trim(), |(_, s)| s.trim());
+    if sym.eq_ignore_ascii_case("HSG")
+        || sym.eq_ignore_ascii_case("IDV")
+        || sym.eq_ignore_ascii_case("GLT")
+    {
+        9
+    } else if sym.eq_ignore_ascii_case("SBT")
+        || sym.eq_ignore_ascii_case("SLS")
+        || sym.eq_ignore_ascii_case("LSS")
+        || sym.eq_ignore_ascii_case("CBS")
+        || sym.eq_ignore_ascii_case("BHS")
+        || sym.eq_ignore_ascii_case("SEC")
+        || sym.eq_ignore_ascii_case("KTS")
+    {
+        6
+    } else {
+        12
+    }
+}
+
+/// Computes the earliest Unix timestamp (ms) at which a quarterly statement ending at `period_end_ms`
+/// may be read by a causal backtest without look-ahead bias under **Thông tư `96/2020/TT-BTC`**:
+/// - **`+90` days** when `fiscal_quarter` corresponds to the audited fiscal year-end (`Q4` `12-31` for standard
+///   `fye_month == 12`, `Q3` `09-30` for `fye_month == 9`, `Q2` `06-30` for `fye_month == 6`, `Q1` `03-31` for `fye_month == 3`).
+/// - **`+60` days** when `fiscal_quarter` corresponds to the semi-annual reviewed statement (`Q2` `06-30`
+///   for standard `fye_month == 12`, `Q1` `03-31` for `fye_month == 9`, `Q4` `12-31` for `fye_month == 6`, `Q3` `09-30` for `fye_month == 3`).
+/// - **`+45` days** for regular unaudited consolidated quarters (`Q1` and `Q3` of the enterprise's fiscal year).
+#[inline]
+#[must_use]
+pub fn compute_pit_public_visible_ts_ms_with_fye(
+    period_end_ms: i64,
+    fiscal_quarter: u8,
+    fye_month: u8,
+    published_at_ms: Option<i64>,
+) -> i64 {
+    const DAY_MS: i64 = 86_400_000;
+    let eff_fye = match fye_month {
+        3 | 6 | 9 | 12 => fye_month,
+        _ => 12,
+    };
+    let q_month = fiscal_quarter.clamp(1, 4) * 3;
+    let statutory_lag_days = if q_month == eff_fye {
+        90_i64
+    } else if (q_month + 12 - eff_fye) % 12 == 6 {
+        60_i64
+    } else {
+        45_i64
+    };
+    let floor_visible = period_end_ms.saturating_add(statutory_lag_days * DAY_MS);
+    match published_at_ms {
+        Some(pub_ms) => pub_ms.max(floor_visible),
+        None => floor_visible,
+    }
+}
+
+/// Computes the earliest Unix timestamp (ms) at which a quarterly statement ending at `period_end_ms`
+/// may be read by a causal backtest without look-ahead bias (`+45d` Q1/Q3, `+60d` Q2 semi-annual review, `+90d` Q4 audit).
+#[inline]
+#[must_use]
+pub fn compute_pit_public_visible_ts_ms(
+    period_end_ms: i64,
+    fiscal_quarter: u8,
+    published_at_ms: Option<i64>,
+) -> i64 {
+    compute_pit_public_visible_ts_ms_with_fye(period_end_ms, fiscal_quarter, 12, published_at_ms)
 }
 
 /// Summary statistics for a single cached `(exchange, symbol, interval, adjustment)` series.
@@ -219,6 +322,57 @@ impl SqliteMarketStore {
             |r| r.get(0),
         )?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Returns `true` if `seed_ro` contains any daily (`1D`) `(exchange, symbol, adjustment)` series
+    /// that is completely absent from `self` OR has strictly deeper bar history (`seed_bars > cur_bars`).
+    ///
+    /// Unlike raw `COUNT(*)` across `series_meta`, this is never fooled when the user's live database
+    /// already caches `15m`/`1h` intraday series or extra live tickers while still lacking `HOSE:BSR`
+    /// (`splits`) or historical `2010–2016` delisted `PIT` symbols.
+    pub fn has_missing_d1_series_from_seed(&self, seed_ro: &Self) -> Result<bool> {
+        let cur_map: std::collections::HashMap<(String, String, String), i64> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            let mut stmt = conn.prepare(
+                "SELECT exchange, symbol, adjustment, bar_count FROM series_meta WHERE interval = '1D'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ),
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+
+        let seed_conn = seed_ro
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let mut stmt = seed_conn.prepare(
+            "SELECT exchange, symbol, adjustment, bar_count FROM series_meta WHERE interval = '1D' AND bar_count > 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let key = (
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            );
+            let seed_bars: i64 = r.get(3)?;
+            let cur_bars = cur_map.get(&key).copied().unwrap_or(0);
+            if seed_bars > cur_bars {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Loads the latest Point-in-Time (`timestamp_ms <= as_of_cutoff_ms`) daily (`1D`) close price
@@ -408,14 +562,66 @@ impl SqliteMarketStore {
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS idx_quarterly_funda_sym_ts
                 ON symbol_quarterly_fundamentals (symbol, period_end_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS symbol_pit_quarterly_fundamentals (
+                exchange             TEXT    NOT NULL,
+                symbol               TEXT    NOT NULL,
+                fiscal_year          INTEGER NOT NULL,
+                fiscal_quarter       INTEGER NOT NULL,
+                fye_month            INTEGER,
+                period_end_ms        INTEGER NOT NULL,
+                published_at_ms      INTEGER,
+                public_visible_ts_ms INTEGER NOT NULL,
+                eps_ttm              REAL,
+                eps_yoy_pct          REAL,
+                roe_pct              REAL,
+                net_profit_yoy_pct   REAL,
+                dilution_pct         REAL,
+                source               TEXT    NOT NULL DEFAULT 'offline_pit_csv',
+                updated_at_ms        INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (exchange, symbol, fiscal_year, fiscal_quarter)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_pit_qfunda_visible_ts
+                ON symbol_pit_quarterly_fundamentals (symbol, public_visible_ts_ms DESC);
             "#,
         )?;
+        Self::ensure_pit_quarterly_funda_columns(conn)?;
 
         if current_version < 2 {
             Self::migrate_to_v2(conn)?;
         }
 
+        if !in_memory || current_version < 4 {
+            let _ = Self::heal_post_tv_spliced_bars(conn)?;
+        }
+
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    fn ensure_pit_quarterly_funda_columns(conn: &Connection) -> Result<()> {
+        let mut cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(symbol_pit_quarterly_fundamentals)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in rows {
+                cols.insert(c?);
+            }
+        }
+        if !cols.is_empty() {
+            if !cols.contains("fye_month") {
+                conn.execute(
+                    "ALTER TABLE symbol_pit_quarterly_fundamentals ADD COLUMN fye_month INTEGER",
+                    [],
+                )?;
+            }
+            if !cols.contains("dilution_pct") {
+                conn.execute(
+                    "ALTER TABLE symbol_pit_quarterly_fundamentals ADD COLUMN dilution_pct REAL",
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -560,6 +766,169 @@ impl SqliteMarketStore {
         Ok(())
     }
 
+    /// Public entry point to run the post-GDKHQ `cafef_spliced` self-heal pass on demand
+    /// (also invoked automatically inside [`Self::configure_and_migrate`]).
+    pub fn heal_post_dividend_spliced_series(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        Self::heal_post_tv_spliced_bars(&conn)
+    }
+
+    /// Idempotent self-heal check (`v3.3.0` Foundation Fix):
+    /// Detects any Vietnam `1D` `splits` series whose latest `cafef_spliced` bars after the last
+    /// `tradingview` bar drifted from `unadjusted` (`cafef_raw` / `tradingview`) due to post-GDKHQ
+    /// cash dividends (e.g. `HOSE:FPT` `2026-11-27..2026-12-01` `+2.30%` drift vs `45,600 VND`)
+    /// or post-TV splits, and heals them cleanly in-place.
+    fn heal_post_tv_spliced_bars(conn: &Connection) -> Result<usize> {
+        let drifted: Vec<(String, String, f64, f64)> = {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT sm.exchange, sm.symbol, bs.close, bu.close
+                FROM series_meta sm
+                JOIN bars bs
+                  ON bs.exchange = sm.exchange
+                 AND bs.symbol = sm.symbol
+                 AND bs.interval = '1D'
+                 AND bs.adjustment = 'splits'
+                 AND bs.timestamp_ms = sm.latest_ms
+                JOIN bars bu
+                  ON bu.exchange = sm.exchange
+                 AND bu.symbol = sm.symbol
+                 AND bu.interval = '1D'
+                 AND bu.adjustment = 'unadjusted'
+                 AND bu.timestamp_ms = sm.latest_ms
+                WHERE sm.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                  AND sm.interval = '1D'
+                  AND sm.adjustment = 'splits'
+                  AND sm.bar_count > 0
+                  AND bs.source = 'cafef_spliced'
+                  AND bu.close > 0.0
+                  AND ABS(bs.close - bu.close) / bu.close > 0.0015
+                "#,
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?;
+            iter.filter_map(std::result::Result::ok).collect()
+        };
+
+        let mut healed_bars = 0_usize;
+        for (ex, sym, s_close, u_close) in drifted {
+            if !s_close.is_finite() || !u_close.is_finite() || s_close <= 0.0 || u_close <= 0.0 {
+                continue;
+            }
+            let ratio_s_over_u = s_close / u_close;
+            let last_tv_ts: Option<i64> = conn
+                .query_row(
+                    r#"
+                    SELECT MAX(timestamp_ms) FROM bars
+                    WHERE exchange = ?1 AND symbol = ?2
+                      AND interval = '1D' AND adjustment = 'splits' AND source = 'tradingview'
+                    "#,
+                    params![&ex, &sym],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            if (ratio_s_over_u - 1.0).abs() < 0.09 {
+                // Cash dividend post-GDKHQ drift (`< 9%`): replace post-TV `cafef_spliced` bars
+                // with exact `unadjusted` OHLCV (`1:1` TradingView `splits` parity, `0.00%` drift).
+                if let Some(tv_ts) = last_tv_ts {
+                    let updated = conn.execute(
+                        r#"
+                        UPDATE bars
+                        SET open = COALESCE(
+                                (SELECT u.open FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                open
+                            ),
+                            high = COALESCE(
+                                (SELECT u.high FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                high
+                            ),
+                            low = COALESCE(
+                                (SELECT u.low FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                low
+                            ),
+                            close = COALESCE(
+                                (SELECT u.close FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                close
+                            ),
+                            volume = COALESCE(
+                                (SELECT u.volume FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                volume
+                            ),
+                            turnover = COALESCE(
+                                (SELECT CASE WHEN u.turnover > 0.0 THEN u.turnover ELSE u.close * u.volume END
+                                 FROM bars u
+                                 WHERE u.exchange = bars.exchange AND u.symbol = bars.symbol
+                                   AND u.interval = '1D' AND u.adjustment = 'unadjusted'
+                                   AND u.timestamp_ms = bars.timestamp_ms),
+                                turnover
+                            )
+                        WHERE exchange = ?1
+                          AND symbol = ?2
+                          AND interval = '1D'
+                          AND adjustment = 'splits'
+                          AND source = 'cafef_spliced'
+                          AND timestamp_ms > ?3
+                        "#,
+                        params![&ex, &sym, tv_ts],
+                    )?;
+                    healed_bars = healed_bars.saturating_add(updated);
+                }
+            } else if (0.05..=20.0).contains(&ratio_s_over_u) {
+                // Genuine stock split `>= 9%` where post-split bars were inflated by `r_post`:
+                // anchor the entire `splits` series to `1.0x` post-split nominal price (`u_close / s_close`).
+                let inv = u_close / s_close;
+                let updated = conn.execute(
+                    r#"
+                    UPDATE bars
+                    SET open     = open * ?1,
+                        high     = high * ?1,
+                        low      = low * ?1,
+                        close    = close * ?1,
+                        volume   = volume / ?1,
+                        turnover = CASE
+                            WHEN turnover > 0.0 THEN turnover
+                            ELSE (close * ?1) * (volume / ?1)
+                        END
+                    WHERE exchange = ?2
+                      AND symbol = ?3
+                      AND interval = '1D'
+                      AND adjustment = 'splits'
+                    "#,
+                    params![inv, &ex, &sym],
+                )?;
+                healed_bars = healed_bars.saturating_add(updated);
+            }
+        }
+
+        Ok(healed_bars)
+    }
+
     /// Atomically upserts a slice of OHLCV bars for `key` and refreshes `series_meta`.
     ///
     /// Existing historical bars outside the incoming slice are **preserved** (never deleted),
@@ -571,11 +940,24 @@ impl SqliteMarketStore {
         source: &str,
         reached_start: Option<bool>,
     ) -> Result<usize> {
+        let (written, _) = self.upsert_bars_with_splice_info(key, bars, source, reached_start)?;
+        Ok(written)
+    }
+
+    /// Upserts `bars` and also reports (`true` in second tuple element) whether pre-existing `1D`
+    /// `splits` history was rescaled by corporate-action splicing (`splice_incoming_tradingview_tx`).
+    pub fn upsert_bars_with_splice_info(
+        &self,
+        key: &SeriesKey,
+        bars: &[OhlcvBar],
+        source: &str,
+        reached_start: Option<bool>,
+    ) -> Result<(usize, bool)> {
         if bars.is_empty() {
             if let Some(reached) = reached_start {
                 self.mark_reached_start(key, reached)?;
             }
-            return Ok(0);
+            return Ok((0, false));
         }
 
         let mut conn = self
@@ -588,66 +970,18 @@ impl SqliteMarketStore {
         let adj_str = key.adjustment.as_str();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // Ratio-splice pre-existing `cafef_adjusted` / `cafef_spliced` history seamlessly against
-        // incoming `tradingview` bars on exact overlap dates so multiple consecutive splits/dividends
-        // never create a step jump (`BUG-003` + `Audit Fix #4`).
-        if source == "tradingview"
+        // Ratio-splice pre-existing settled `1D` `splits` history (`'tradingview'`, `'cafef_adjusted'`,
+        // `'cafef_spliced'`, never unclosed `'tradingview_live'`) seamlessly against incoming
+        // `tradingview` bars on exact overlap dates so consecutive splits/bonuses never leave a step jump.
+        let spliced_rows = if source == "tradingview"
             && interval_str == "1D"
             && adj_str == "splits"
             && matches!(key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
-            && let Some(earliest_tv) = bars.iter().min_by_key(|b| b.timestamp)
         {
-            let mut overlap_ratio: Option<(f64, i64)> = None;
-            for tv_bar in bars {
-                let cf_close: Option<f64> = tx
-                    .query_row(
-                        r#"
-                        SELECT close FROM bars
-                        WHERE exchange = ?1 AND symbol = ?2 AND interval = '1D'
-                          AND adjustment = 'splits'
-                          AND source IN ('cafef_adjusted', 'cafef_spliced')
-                          AND timestamp_ms = ?3
-                        "#,
-                        params![&key.exchange, &key.symbol, tv_bar.timestamp],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(cf_c) = cf_close
-                    && cf_c > 0.0
-                    && tv_bar.close > 0.0
-                {
-                    let ratio = tv_bar.close / cf_c;
-                    if ratio.is_finite() && (0.02..=50.0).contains(&ratio) {
-                        overlap_ratio = Some((ratio, earliest_tv.timestamp));
-                        break;
-                    }
-                }
-            }
-            if let Some((ratio, cutoff_ts)) = overlap_ratio
-                && (ratio - 1.0).abs() > 0.002
-            {
-                let _ = tx.execute(
-                    r#"
-                    UPDATE bars
-                    SET open     = open * ?1,
-                        high     = high * ?1,
-                        low      = low * ?1,
-                        close    = close * ?1,
-                        volume   = volume / ?1,
-                        turnover = CASE
-                            WHEN turnover > 0.0 THEN turnover
-                            ELSE (close * ?1) * (volume / ?1)
-                        END,
-                        source   = 'cafef_spliced'
-                    WHERE exchange = ?2 AND symbol = ?3 AND interval = '1D'
-                      AND adjustment = 'splits'
-                      AND source IN ('cafef_adjusted', 'cafef_spliced')
-                      AND timestamp_ms < ?4
-                    "#,
-                    params![ratio, &key.exchange, &key.symbol, cutoff_ts],
-                );
-            }
-        }
+            splice_incoming_tradingview_tx(&tx, key, bars)?
+        } else {
+            0
+        };
 
         {
             let mut stmt = tx.prepare_cached(
@@ -688,7 +1022,7 @@ impl SqliteMarketStore {
 
         refresh_series_meta_tx(&tx, key, source, reached_start, now_ms)?;
         tx.commit()?;
-        Ok(bars.len())
+        Ok((bars.len(), spliced_rows > 0))
     }
 
     /// Upserts a single live-streaming bar into local storage (used for continuous archival).
@@ -705,6 +1039,23 @@ impl SqliteMarketStore {
         symbols: &[ResolvedSymbol],
         reached_start: bool,
     ) -> Result<usize> {
+        let (total_bars, _) = self.bulk_import_series_and_symbols_with_spliced_keys(
+            series_batches,
+            symbols,
+            reached_start,
+        )?;
+        Ok(total_bars)
+    }
+
+    /// Bulk-imports series/symbols and returns `(total_bars_written, spliced_series_keys)` so RAM LRU
+    /// callers (`MarketDataService::sync_batch`) can evict any series whose historical `1D` `splits`
+    /// bars were rescaled in SQLite.
+    pub fn bulk_import_series_and_symbols_with_spliced_keys(
+        &self,
+        series_batches: &[(SeriesKey, Vec<OhlcvBar>, String)],
+        symbols: &[ResolvedSymbol],
+        reached_start: bool,
+    ) -> Result<(usize, Vec<SeriesKey>)> {
         const CHUNK_SYMBOLS: usize = 25;
 
         let mut conn = self
@@ -713,6 +1064,7 @@ impl SqliteMarketStore {
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut total_bars = 0_usize;
+        let mut spliced_keys = Vec::new();
 
         for batch_chunk in series_batches.chunks(CHUNK_SYMBOLS) {
             let tx = conn.transaction()?;
@@ -742,13 +1094,23 @@ impl SqliteMarketStore {
                     let iv = key.interval.as_str();
                     let adj = key.adjustment.as_str();
 
+                    if source == "tradingview"
+                        && iv == "1D"
+                        && adj == "splits"
+                        && matches!(key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                        && splice_incoming_tradingview_tx(&tx, key, bars)? > 0
+                    {
+                        spliced_keys.push(key.clone());
+                    }
+
                     // If importing `cafef_adjusted` into a series that already has `tradingview` bars,
-                    // preserve the authoritative `tradingview` range `[first_ts..=last_ts]` and ratio-splice
-                    // earlier/later CafeF bars seamlessly (`BUG-003`).
+                    // preserve the authoritative `tradingview` range `[first_ts..=last_ts]` and splice
+                    // earlier/later CafeF bars without inflating post-GDKHQ bars (`v3.3.0` Fix).
                     let mut effective_source = source.as_str();
                     let mut scale_ratio_pre = 1.0_f64;
-                    let mut scale_ratio_post = 1.0_f64;
                     let mut tv_range_ts: Option<(i64, i64)> = None;
+                    let mut raw_post_bars: std::collections::HashMap<i64, OhlcvBar> =
+                        std::collections::HashMap::new();
                     if source == "cafef_adjusted" && iv == "1D" && adj == "splits" {
                         let first_tv: Option<(i64, f64)> = tx
                             .query_row(
@@ -785,7 +1147,6 @@ impl SqliteMarketStore {
                                 let r = first_tv_close / overlap_cf.close;
                                 if r.is_finite() && (0.05..=20.0).contains(&r) {
                                     scale_ratio_pre = r;
-                                    scale_ratio_post = r;
                                     if (r - 1.0).abs() > 0.002 {
                                         effective_source = "cafef_spliced";
                                     }
@@ -797,8 +1158,91 @@ impl SqliteMarketStore {
                                 && last_tv_close > 0.0
                             {
                                 let r_post = last_tv_close / overlap_last_cf.close;
-                                if r_post.is_finite() && (0.05..=20.0).contains(&r_post) {
-                                    scale_ratio_post = r_post;
+                                if r_post.is_finite()
+                                    && (0.05..=20.0).contains(&r_post)
+                                    && (r_post - 1.0).abs() > 0.002
+                                {
+                                    effective_source = "cafef_spliced";
+                                    if (r_post - 1.0).abs() >= 0.09 {
+                                        // Genuine stock split / bonus share (`>= 9%`) occurred after `last_ts`:
+                                        // rescale existing `splits` bars `<= last_ts` down by `1.0 / r_post`
+                                        // so the entire series anchors cleanly to `1.0x` post-split market price.
+                                        let inv = 1.0 / r_post;
+                                        let _ = tx.execute(
+                                            r#"
+                                            UPDATE bars
+                                            SET open     = open * ?1,
+                                                high     = high * ?1,
+                                                low      = low * ?1,
+                                                close    = close * ?1,
+                                                volume   = volume / ?1,
+                                                turnover = CASE
+                                                    WHEN turnover > 0.0 THEN turnover
+                                                    ELSE (close * ?1) * (volume / ?1)
+                                                END
+                                            WHERE exchange = ?2 AND symbol = ?3
+                                              AND interval = '1D' AND adjustment = 'splits'
+                                              AND timestamp_ms <= ?4
+                                            "#,
+                                            params![inv, &key.exchange, &key.symbol, last_ts],
+                                        );
+                                        scale_ratio_pre *= inv;
+                                        spliced_keys.push(key.clone());
+                                    } else {
+                                        // Cash dividend (`< 9%`) occurred after `last_ts` (e.g. `HOSE:FPT` GDKHQ):
+                                        // load matching `unadjusted` bars `> last_ts` so post-TV `splits` bars
+                                        // preserve exact `1.0x` nominal VND & exchange volume (`0.00%` post-GDKHQ drift).
+                                        let mut raw_stmt = tx.prepare(
+                                            r#"
+                                            SELECT timestamp_ms, open, high, low, close, volume, turnover
+                                            FROM bars
+                                            WHERE exchange = ?1 AND symbol = ?2
+                                              AND interval = '1D' AND adjustment = 'unadjusted'
+                                              AND timestamp_ms > ?3
+                                            "#,
+                                        )?;
+                                        let raw_iter = raw_stmt.query_map(
+                                            params![&key.exchange, &key.symbol, last_ts],
+                                            |r| {
+                                                Ok(OhlcvBar {
+                                                    timestamp: r.get(0)?,
+                                                    open: r.get(1)?,
+                                                    high: r.get(2)?,
+                                                    low: r.get(3)?,
+                                                    close: r.get(4)?,
+                                                    volume: r.get(5)?,
+                                                    turnover: r.get(6)?,
+                                                })
+                                            },
+                                        )?;
+                                        for rb in raw_iter.flatten() {
+                                            raw_post_bars.insert(rb.timestamp, rb);
+                                        }
+                                        if raw_post_bars.is_empty() {
+                                            // Fallback when `unadjusted` has not been loaded yet: anchor `<= last_ts`
+                                            // by `1 / r_post` so post-GDKHQ bars still remain exact `1.0x` market price.
+                                            let inv = 1.0 / r_post;
+                                            let _ = tx.execute(
+                                                r#"
+                                                UPDATE bars
+                                                SET open     = open * ?1,
+                                                    high     = high * ?1,
+                                                    low      = low * ?1,
+                                                    close    = close * ?1,
+                                                    volume   = volume / ?1,
+                                                    turnover = CASE
+                                                        WHEN turnover > 0.0 THEN turnover
+                                                        ELSE (close * ?1) * (volume / ?1)
+                                                    END
+                                                WHERE exchange = ?2 AND symbol = ?3
+                                                  AND interval = '1D' AND adjustment = 'splits'
+                                                  AND timestamp_ms <= ?4
+                                                "#,
+                                                params![inv, &key.exchange, &key.symbol, last_ts],
+                                            );
+                                            scale_ratio_pre *= inv;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -806,13 +1250,39 @@ impl SqliteMarketStore {
 
                     let mut written_this_series = 0_usize;
                     for bar in bars {
-                        let scale_ratio = if let Some((first_ts, last_ts)) = tv_range_ts {
+                        if let Some((first_ts, last_ts)) = tv_range_ts {
                             if bar.timestamp >= first_ts && bar.timestamp <= last_ts {
                                 continue;
-                            } else if bar.timestamp < first_ts {
+                            } else if bar.timestamp > last_ts
+                                && let Some(rb) = raw_post_bars.get(&bar.timestamp)
+                            {
+                                bar_stmt.execute(params![
+                                    &key.exchange,
+                                    &key.symbol,
+                                    iv,
+                                    adj,
+                                    rb.timestamp,
+                                    rb.open,
+                                    rb.high,
+                                    rb.low,
+                                    rb.close,
+                                    rb.volume,
+                                    if rb.turnover > 0.0 {
+                                        rb.turnover
+                                    } else {
+                                        rb.close * rb.volume
+                                    },
+                                    effective_source,
+                                ])?;
+                                written_this_series += 1;
+                                continue;
+                            }
+                        }
+                        let scale_ratio = if let Some((first_ts, _)) = tv_range_ts {
+                            if bar.timestamp < first_ts {
                                 scale_ratio_pre
                             } else {
-                                scale_ratio_post
+                                1.0
                             }
                         } else {
                             1.0
@@ -883,7 +1353,7 @@ impl SqliteMarketStore {
         }
 
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-        Ok(total_bars)
+        Ok((total_bars, spliced_keys))
     }
 
     fn mark_reached_start(&self, key: &SeriesKey, reached: bool) -> Result<()> {
@@ -1333,6 +1803,290 @@ impl SqliteMarketStore {
         Ok(val)
     }
 
+    /// Upserts strictly causal Point-in-Time quarterly fundamental statements (`Chặng 2B`),
+    /// enforcing `public_visible_ts_ms >= compute_pit_public_visible_ts_ms_with_fye(...)`
+    /// (`+45d` regular quarters, `+60d` semi-annual review, `+90d` annual audit)
+    /// so offline historical BCTC CSV/Parquet imports can never introduce look-ahead bias.
+    pub fn upsert_pit_quarterly_fundamentals(
+        &self,
+        rows: &[PitQuarterlyFundamentalRecord],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        Self::ensure_pit_quarterly_funda_columns(&conn)?;
+        let tx = conn.transaction()?;
+        let mut count = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO symbol_pit_quarterly_fundamentals (
+                    exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                    published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                    roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
+                    fye_month            = excluded.fye_month,
+                    period_end_ms        = excluded.period_end_ms,
+                    published_at_ms      = COALESCE(excluded.published_at_ms, symbol_pit_quarterly_fundamentals.published_at_ms),
+                    public_visible_ts_ms = excluded.public_visible_ts_ms,
+                    eps_ttm              = excluded.eps_ttm,
+                    eps_yoy_pct          = excluded.eps_yoy_pct,
+                    roe_pct              = excluded.roe_pct,
+                    net_profit_yoy_pct   = excluded.net_profit_yoy_pct,
+                    dilution_pct         = excluded.dilution_pct,
+                    source               = excluded.source,
+                    updated_at_ms        = excluded.updated_at_ms
+                "#,
+            )?;
+            for r in rows {
+                let ex = normalize_exchange_alias(&r.exchange);
+                let sym = r.symbol.trim().to_ascii_uppercase();
+                if ex.is_empty() || sym.is_empty() || !(1..=4).contains(&r.fiscal_quarter) {
+                    continue;
+                }
+                let eff_fye = r
+                    .fye_month
+                    .filter(|m| matches!(m, 3 | 6 | 9 | 12))
+                    .unwrap_or_else(|| canonical_vn_fye_month(&sym));
+                let safe_visible_ms = compute_pit_public_visible_ts_ms_with_fye(
+                    r.period_end_ms,
+                    r.fiscal_quarter,
+                    eff_fye,
+                    r.published_at_ms,
+                )
+                .max(r.public_visible_ts_ms);
+                stmt.execute(params![
+                    ex,
+                    sym,
+                    r.fiscal_year,
+                    i32::from(r.fiscal_quarter),
+                    i32::from(eff_fye),
+                    r.period_end_ms,
+                    r.published_at_ms,
+                    safe_visible_ms,
+                    r.eps_ttm,
+                    r.eps_yoy_pct,
+                    r.roe_pct,
+                    r.net_profit_yoy_pct,
+                    r.dilution_pct,
+                    &r.source,
+                    r.updated_at_ms,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Queries Point-in-Time quarterly fundamental statements visible on or before `as_of_ts_ms`
+    /// (`public_visible_ts_ms <= as_of_ts_ms`), ordered newest fiscal quarter first (`Chặng 2B`).
+    pub fn query_pit_quarterly_fundamentals_at(
+        &self,
+        symbol: &str,
+        as_of_ts_ms: i64,
+    ) -> Result<Vec<PitQuarterlyFundamentalRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(Vec::new());
+        }
+        let has_dil_col = table_has_column(
+            &conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "dilution_pct",
+        )?;
+        let has_fye_col = table_has_column(
+            &conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "fye_month",
+        )?;
+        let fye_expr = if has_fye_col { "fye_month" } else { "NULL" };
+        let dil_expr = if has_dil_col { "dilution_pct" } else { "NULL" };
+        let sym = symbol
+            .trim()
+            .rsplit_once(':')
+            .map_or(symbol.trim(), |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        let sql = format!(
+            r#"
+            SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
+                   published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                   roe_pct, net_profit_yoy_pct, {dil_expr}, source, updated_at_ms
+            FROM symbol_pit_quarterly_fundamentals
+            WHERE symbol = ?1 AND public_visible_ts_ms <= ?2
+            ORDER BY fiscal_year DESC, fiscal_quarter DESC, public_visible_ts_ms DESC
+            "#
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![sym, as_of_ts_ms], |r| {
+                Ok(PitQuarterlyFundamentalRecord {
+                    exchange: r.get(0)?,
+                    symbol: r.get(1)?,
+                    fiscal_year: r.get(2)?,
+                    fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
+                    fye_month: r.get::<_, Option<i32>>(4)?.map(|v| v.clamp(1, 12) as u8),
+                    period_end_ms: r.get(5)?,
+                    published_at_ms: r.get(6)?,
+                    public_visible_ts_ms: r.get(7)?,
+                    eps_ttm: r.get(8)?,
+                    eps_yoy_pct: r.get(9)?,
+                    roe_pct: r.get(10)?,
+                    net_profit_yoy_pct: r.get(11)?,
+                    dilution_pct: r.get(12)?,
+                    source: r.get(13)?,
+                    updated_at_ms: r.get(14)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Returns total rows stored in `symbol_pit_quarterly_fundamentals` (`0` if table does not exist yet).
+    pub fn count_pit_quarterly_fundamentals(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(0);
+        }
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM symbol_pit_quarterly_fundamentals",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Returns total rows in `symbol_pit_quarterly_fundamentals` that carry `IAS-33` `dilution_pct`.
+    pub fn count_pit_fundamentals_with_dilution(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        if !table_has_column(
+            &conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "dilution_pct",
+        )? {
+            return Ok(0);
+        }
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM symbol_pit_quarterly_fundamentals WHERE dilution_pct IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Returns `true` when `seed_ro` holds more `symbol_pit_quarterly_fundamentals` records than `self`
+    /// or holds upgraded `IAS-33` `dilution_pct` records absent from `self`.
+    pub fn has_missing_pit_fundamentals_from_seed(&self, seed_ro: &Self) -> Result<bool> {
+        let cur_cnt = self.count_pit_quarterly_fundamentals()?;
+        let seed_cnt = seed_ro.count_pit_quarterly_fundamentals()?;
+        if seed_cnt > cur_cnt {
+            return Ok(true);
+        }
+        let cur_dil = self.count_pit_fundamentals_with_dilution()?;
+        let seed_dil = seed_ro.count_pit_fundamentals_with_dilution()?;
+        Ok(seed_dil > cur_dil)
+    }
+
+    /// Bulk-loads all Point-in-Time quarterly fundamental records grouped by uppercase `symbol`,
+    /// sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)` per symbol for `AutonomousTraderSim`.
+    pub fn load_all_pit_quarterly_fundamentals(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<PitQuarterlyFundamentalRecord>>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let has_dil_col = table_has_column(
+            &conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "dilution_pct",
+        )?;
+        let has_fye_col = table_has_column(
+            &conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "fye_month",
+        )?;
+        let fye_expr = if has_fye_col { "fye_month" } else { "NULL" };
+        let dil_expr = if has_dil_col { "dilution_pct" } else { "NULL" };
+        let sql = format!(
+            r#"
+            SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
+                   published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                   roe_pct, net_profit_yoy_pct, {dil_expr}, source, updated_at_ms
+            FROM symbol_pit_quarterly_fundamentals
+            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC
+            "#
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut map: std::collections::HashMap<String, Vec<PitQuarterlyFundamentalRecord>> =
+            std::collections::HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let rec = PitQuarterlyFundamentalRecord {
+                exchange: r.get(0)?,
+                symbol: r.get(1)?,
+                fiscal_year: r.get(2)?,
+                fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
+                fye_month: r.get::<_, Option<i32>>(4)?.map(|v| v.clamp(1, 12) as u8),
+                period_end_ms: r.get(5)?,
+                published_at_ms: r.get(6)?,
+                public_visible_ts_ms: r.get(7)?,
+                eps_ttm: r.get(8)?,
+                eps_yoy_pct: r.get(9)?,
+                roe_pct: r.get(10)?,
+                net_profit_yoy_pct: r.get(11)?,
+                dilution_pct: r.get(12)?,
+                source: r.get(13)?,
+                updated_at_ms: r.get(14)?,
+            };
+            map.entry(rec.symbol.clone()).or_default().push(rec);
+        }
+        Ok(map)
+    }
+
     /// Looks up cached [`ResolvedSymbol`] plus its last-updated Unix millisecond timestamp.
     pub fn get_symbol(&self, key: &SymbolKey) -> Result<Option<(ResolvedSymbol, i64)>> {
         let conn = self
@@ -1516,6 +2270,57 @@ impl SqliteMarketStore {
                 "INSERT OR IGNORE INTO series_meta SELECT * FROM seed_db.series_meta",
                 [],
             )?;
+            let seed_has_pit_funda: Option<i32> = tx
+                .query_row(
+                    "SELECT 1 FROM seed_db.sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let inserted_pit = if seed_has_pit_funda.is_some() {
+                Self::ensure_pit_quarterly_funda_columns(&tx)?;
+                let seed_has_fye = table_has_column(
+                    &tx,
+                    "seed_db",
+                    "symbol_pit_quarterly_fundamentals",
+                    "fye_month",
+                )?;
+                let seed_has_dil = table_has_column(
+                    &tx,
+                    "seed_db",
+                    "symbol_pit_quarterly_fundamentals",
+                    "dilution_pct",
+                )?;
+                let s_fye = if seed_has_fye { "fye_month" } else { "NULL" };
+                let s_dil = if seed_has_dil { "dilution_pct" } else { "NULL" };
+                let sql = format!(
+                    r#"
+                    INSERT INTO symbol_pit_quarterly_fundamentals (
+                        exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                        published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                        roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms
+                    )
+                    SELECT exchange, symbol, fiscal_year, fiscal_quarter, {s_fye}, period_end_ms,
+                           published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                           roe_pct, net_profit_yoy_pct, {s_dil}, source, updated_at_ms
+                    FROM seed_db.symbol_pit_quarterly_fundamentals
+                    WHERE TRUE
+                    ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
+                        fye_month            = COALESCE(excluded.fye_month, symbol_pit_quarterly_fundamentals.fye_month),
+                        public_visible_ts_ms = excluded.public_visible_ts_ms,
+                        eps_ttm              = excluded.eps_ttm,
+                        eps_yoy_pct          = excluded.eps_yoy_pct,
+                        roe_pct              = excluded.roe_pct,
+                        net_profit_yoy_pct   = excluded.net_profit_yoy_pct,
+                        dilution_pct         = COALESCE(excluded.dilution_pct, symbol_pit_quarterly_fundamentals.dilution_pct),
+                        updated_at_ms        = MAX(excluded.updated_at_ms, symbol_pit_quarterly_fundamentals.updated_at_ms)
+                    WHERE symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL
+                    "#
+                );
+                tx.execute(&sql, [])?
+            } else {
+                0
+            };
 
             for (ex, sym, iv, adj, seed_reached) in overlapping {
                 let agg: Option<(i64, i64, i64)> = tx.query_row(
@@ -1559,7 +2364,7 @@ impl SqliteMarketStore {
             }
 
             tx.commit()?;
-            Ok(inserted_bars)
+            Ok(inserted_bars.saturating_add(inserted_pit))
         })();
 
         let _ = conn.execute("DETACH DATABASE seed_db", []);
@@ -1673,6 +2478,8 @@ impl SqliteMarketStore {
                 || sym.contains("INDEX")
                 || sym.starts_with("VN30")
                 || sym.ends_with("F1!")
+                || crate::cafef_importer::is_vn_covered_warrant_ticker(&sym)
+                || crate::cafef_importer::is_vn_etf_or_fund_ticker(&sym)
                 || matches!(
                     sym.as_str(),
                     "VN100" | "VNXALL" | "VNX50" | "VNMID" | "VNSML" | "VNFINLEAD" | "VNDIAMOND"
@@ -1813,8 +2620,9 @@ impl SqliteMarketStore {
         })
     }
 
-    /// Returns Vietnam symbols whose `1D` (`splits`) cached data is missing or older than
-    /// `expected_session_ms` (ordered most-stale / missing first so sync prioritizes gaps).
+    /// Returns Vietnam symbols whose `1D` (`splits` or `unadjusted` for cash equities) cached data
+    /// is missing or older than `expected_session_ms`, prioritizing Master Clock indices
+    /// (`HOSE:VNINDEX`, `HOSE:VN30`) and active recently-traded cash equities ahead of dormant/delisted shells.
     pub fn list_stale_vn_symbols(
         &self,
         scope_symbols: Option<&[SymbolKey]>,
@@ -1824,32 +2632,51 @@ impl SqliteMarketStore {
             .conn
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
-        let mut meta_map = std::collections::HashMap::<(String, String), i64>::new();
+        let mut splits_map = std::collections::HashMap::<(String, String), i64>::new();
+        let mut unadj_map = std::collections::HashMap::<(String, String), i64>::new();
         {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT exchange, symbol, latest_ms
+                SELECT exchange, symbol, adjustment, latest_ms
                 FROM series_meta
                 WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
                   AND interval = '1D'
-                  AND adjustment = 'splits'
+                  AND adjustment IN ('splits', 'unadjusted')
                 "#,
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })?;
             for row in rows {
-                let (ex, sym, latest) = row?;
-                meta_map.insert((ex, sym), latest);
+                let (ex, sym, adj, latest) = row?;
+                if adj == "unadjusted" {
+                    unadj_map.insert((ex, sym), latest);
+                } else {
+                    splits_map.insert((ex, sym), latest);
+                }
             }
         }
 
-        let candidates: Vec<SymbolKey> = if let Some(list) = scope_symbols {
-            list.to_vec()
+        let mut candidates: Vec<SymbolKey> = if let Some(list) = scope_symbols {
+            let mut v = Vec::with_capacity(list.len() + 2);
+            for master in [("HOSE", "VNINDEX"), ("HOSE", "VN30")] {
+                if let Ok(mk) = SymbolKey::new(master.0, master.1)
+                    && !v.contains(&mk)
+                {
+                    v.push(mk);
+                }
+            }
+            for item in list {
+                if !v.contains(item) {
+                    v.push(item.clone());
+                }
+            }
+            v
         } else {
             let mut stmt = conn.prepare(
                 r#"
@@ -1862,29 +2689,85 @@ impl SqliteMarketStore {
             let iter =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut out = Vec::new();
+            for master in [("HOSE", "VNINDEX"), ("HOSE", "VN30")] {
+                if let Ok(mk) = SymbolKey::new(master.0, master.1) {
+                    out.push(mk);
+                }
+            }
             for item in iter {
                 let (ex, sym) = item?;
-                if let Ok(sk) = SymbolKey::new(&ex, &sym) {
+                if crate::cafef_importer::is_vn_covered_warrant_ticker(&sym) {
+                    continue;
+                }
+                if let Ok(sk) = SymbolKey::new(&ex, &sym)
+                    && !out.contains(&sk)
+                {
                     out.push(sk);
                 }
             }
             out
         };
+        candidates.dedup();
 
+        // Treat symbols that have traded within the last 150 calendar days as active listings
+        // so historical delisted 2010–2022 shells never starve active 2026 equities!
+        let active_floor_ms = expected_session_ms.saturating_sub(150 * 86_400_000);
         let mut stale = Vec::new();
         for sk in candidates {
-            let latest_opt = meta_map
-                .get(&(sk.exchange.clone(), sk.symbol.clone()))
-                .copied();
-            let is_stale = match latest_opt {
+            let key_pair = (sk.exchange.clone(), sk.symbol.clone());
+            let splits_latest = splits_map.get(&key_pair).copied();
+            let is_idx_or_fut = ResolvedSymbol::is_vn_market_index_symbol(&sk.symbol)
+                || sk.symbol.starts_with("VN30F")
+                || sk.symbol.ends_with("F1!");
+            let splits_stale = match splits_latest {
                 None => true,
                 Some(ts) => crate::paths::count_missing_vn_sessions(ts, expected_session_ms) > 0,
             };
-            if is_stale {
-                stale.push((sk, latest_opt));
+            let unadj_stale = if is_idx_or_fut {
+                false
+            } else {
+                match unadj_map.get(&key_pair).copied() {
+                    None => splits_latest.is_some_and(|ts| ts >= active_floor_ms),
+                    Some(ts) => {
+                        crate::paths::count_missing_vn_sessions(ts, expected_session_ms) > 0
+                    }
+                }
+            };
+            if splits_stale || unadj_stale {
+                let eff_latest = match (splits_latest, unadj_map.get(&key_pair).copied()) {
+                    (Some(s), Some(u)) if !is_idx_or_fut => Some(s.min(u)),
+                    (s_opt, _) => s_opt,
+                };
+                stale.push((sk, eff_latest));
             }
         }
-        stale.sort_by_key(|(_, latest)| latest.unwrap_or(i64::MIN));
+        stale.sort_by(|(a_sk, a_ts), (b_sk, b_ts)| {
+            let prio = |sk: &SymbolKey, ts: Option<i64>| -> u8 {
+                if sk.symbol == "VNINDEX" {
+                    0
+                } else if sk.symbol == "VN30" || sk.symbol == "HNXINDEX" {
+                    1
+                } else if ts.is_some_and(|t| t >= active_floor_ms) {
+                    if sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&sk.symbol))
+                    {
+                        2
+                    } else {
+                        3
+                    }
+                } else if ts.is_none() {
+                    4
+                } else {
+                    5 // Historical dormant / delisted shell (> 150d stale)
+                }
+            };
+            let pa = prio(a_sk, *a_ts);
+            let pb = prio(b_sk, *b_ts);
+            pa.cmp(&pb)
+                .then_with(|| b_ts.unwrap_or(0).cmp(&a_ts.unwrap_or(0)))
+                .then_with(|| a_sk.symbol.cmp(&b_sk.symbol))
+        });
         Ok(stale)
     }
 
@@ -1963,6 +2846,97 @@ impl SqliteMarketStore {
         }
         Ok(events)
     }
+}
+
+fn splice_incoming_tradingview_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &SeriesKey,
+    bars: &[OhlcvBar],
+) -> Result<usize> {
+    if bars.is_empty() {
+        return Ok(0);
+    }
+    let mut sorted_bars: Vec<&OhlcvBar> = bars.iter().collect();
+    sorted_bars.sort_by_key(|b| b.timestamp);
+
+    let mut overlap_ratio: Option<(f64, i64)> = None;
+    for tv_bar in sorted_bars {
+        if tv_bar.open <= 0.0 || tv_bar.close <= 0.0 {
+            continue;
+        }
+        let existing_oc: Option<(f64, f64)> = tx
+            .query_row(
+                r#"
+                SELECT open, close FROM bars
+                WHERE exchange = ?1 AND symbol = ?2 AND interval = '1D'
+                  AND adjustment = 'splits'
+                  AND source != 'tradingview_live'
+                  AND timestamp_ms = ?3
+                "#,
+                params![&key.exchange, &key.symbol, tv_bar.timestamp],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ex_o, ex_c)) = existing_oc
+            && ex_o > 0.0
+            && ex_c > 0.0
+        {
+            let r_close = tv_bar.close / ex_c;
+            let r_open = tv_bar.open / ex_o;
+            // Genuine corporate-action split/bonus adjustments rescale BOTH Open and Close of a
+            // settled historical bar by the same factor (`<= 2.5%` tick-rounding tolerance),
+            // preventing intraday Close updates (`r_open == 1.0`, `r_close != 1.0`) from corrupting history!
+            if r_close.is_finite()
+                && r_open.is_finite()
+                && (0.02..=50.0).contains(&r_close)
+                && ((r_open / r_close) - 1.0).abs() <= 0.025
+            {
+                overlap_ratio = Some((r_close, tv_bar.timestamp));
+                break;
+            }
+        }
+    }
+
+    if let Some((ratio, matched_ts)) = overlap_ratio
+        && (ratio - 1.0).abs() > 0.002
+    {
+        let updated = tx.execute(
+            r#"
+            UPDATE bars
+            SET open     = open * ?1,
+                high     = high * ?1,
+                low      = low * ?1,
+                close    = close * ?1,
+                volume   = volume / ?1,
+                turnover = CASE
+                    WHEN turnover > 0.0 THEN turnover
+                    ELSE (close * ?1) * (volume / ?1)
+                END,
+                source   = CASE
+                    WHEN source = 'tradingview' THEN 'tradingview'
+                    ELSE 'cafef_spliced'
+                END
+            WHERE exchange = ?2 AND symbol = ?3 AND interval = '1D'
+              AND adjustment = 'splits'
+              AND timestamp_ms <= ?4
+            "#,
+            params![ratio, &key.exchange, &key.symbol, matched_ts],
+        )?;
+        return Ok(updated);
+    }
+    Ok(0)
+}
+
+fn table_has_column(conn: &Connection, schema: &str, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA {schema}.table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for item in rows {
+        if item?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn has_fundamental_fields(resolved: &ResolvedSymbol) -> bool {
@@ -2465,5 +3439,580 @@ mod tests {
             (raw_at_t0["FPT"] - 100_000.0).abs() < 1e-6,
             "Must return Unadjusted 100,000 VND rather than Splits 80,000 VND"
         );
+    }
+
+    #[test]
+    fn pit_quarterly_fundamentals_enforce_45d_and_90d_q4_disclosure_lag() {
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        let day_ms = 86_400_000_i64;
+        let q1_end_ms = 1_711_843_200_000_i64; // 2024-03-31
+        let q4_end_ms = 1_735_603_200_000_i64; // 2024-12-31
+
+        let inserted = store
+            .upsert_pit_quarterly_fundamentals(&[
+                PitQuarterlyFundamentalRecord {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    fiscal_year: 2024,
+                    fiscal_quarter: 1,
+                    fye_month: Some(12),
+                    period_end_ms: q1_end_ms,
+                    published_at_ms: Some(q1_end_ms + 20 * day_ms), // even if published early, floor is +45d
+                    public_visible_ts_ms: 0,
+                    eps_ttm: Some(5_200.0),
+                    eps_yoy_pct: Some(21.4),
+                    roe_pct: Some(27.5),
+                    net_profit_yoy_pct: Some(20.1),
+                    dilution_pct: Some(0.0),
+                    source: "unit_test".to_owned(),
+                    updated_at_ms: q1_end_ms,
+                },
+                PitQuarterlyFundamentalRecord {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    fiscal_year: 2024,
+                    fiscal_quarter: 4,
+                    fye_month: Some(12),
+                    period_end_ms: q4_end_ms,
+                    published_at_ms: None, // Q4 audited floor is +90d
+                    public_visible_ts_ms: 0,
+                    eps_ttm: Some(5_900.0),
+                    eps_yoy_pct: Some(24.0),
+                    roe_pct: Some(28.3),
+                    net_profit_yoy_pct: Some(22.8),
+                    dilution_pct: Some(0.0),
+                    source: "unit_test".to_owned(),
+                    updated_at_ms: q4_end_ms,
+                },
+            ])
+            .unwrap();
+        assert_eq!(inserted, 2);
+
+        // At Q1 + 44d: NOT yet visible!
+        assert!(
+            store
+                .query_pit_quarterly_fundamentals_at("HOSE:FPT", q1_end_ms + 44 * day_ms)
+                .unwrap()
+                .is_empty()
+        );
+        // At Q1 + 45d: Q1 becomes visible!
+        let vis_q1 = store
+            .query_pit_quarterly_fundamentals_at("FPT", q1_end_ms + 45 * day_ms)
+            .unwrap();
+        assert_eq!(vis_q1.len(), 1);
+        assert_eq!(vis_q1[0].fiscal_quarter, 1);
+
+        // At Q4 + 60d (< +90d): ONLY Q1 is visible, Q4 is still withheld!
+        let vis_pre_q4 = store
+            .query_pit_quarterly_fundamentals_at("FPT", q4_end_ms + 60 * day_ms)
+            .unwrap();
+        assert_eq!(vis_pre_q4.len(), 1);
+        // At Q4 + 90d: both Q4 and Q1 are visible (newest first)!
+        let vis_post_q4 = store
+            .query_pit_quarterly_fundamentals_at("FPT", q4_end_ms + 90 * day_ms)
+            .unwrap();
+        assert_eq!(vis_post_q4.len(), 2);
+        assert_eq!(vis_post_q4[0].fiscal_quarter, 4);
+    }
+
+    #[test]
+    fn pit_quarterly_fundamentals_enforce_tt96_q2_60d_non_dec_fye_90d_and_fiscal_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_path = dir.path().join("seed.db");
+        let app_path = dir.path().join("app.db");
+        let seed = SqliteMarketStore::open(&seed_path).unwrap();
+        let app = SqliteMarketStore::open(&app_path).unwrap();
+
+        let day_ms = 86_400_000_i64;
+        let q1_2024_end = 1_711_843_200_000_i64; // 2024-03-31
+        let q2_2024_end = 1_719_705_600_000_i64; // 2024-06-30
+        let q3_2024_end = 1_727_654_400_000_i64; // 2024-09-30 (HSG audited FYE!)
+        let q4_2024_end = 1_735_603_200_000_i64; // 2024-12-31
+        let q1_2025_end = 1_743_379_200_000_i64; // 2025-03-31
+
+        // Verify exact modular Thông tư 96/2020/TT-BTC lags across ALL 4 quarters for fye=9 (HSG) and fye=6 (SBT)!
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q1_2024_end, 1, 9, None),
+            q1_2024_end + 60 * day_ms,
+            "HSG 03-31 is fiscal Q2 semi-annual review -> +60d"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q2_2024_end, 2, 9, None),
+            q2_2024_end + 45 * day_ms,
+            "HSG 06-30 is regular fiscal Q3 -> +45d (never +60d!)"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q3_2024_end, 3, 9, None),
+            q3_2024_end + 90 * day_ms,
+            "HSG 09-30 is audited fiscal year-end -> +90d"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q4_2024_end, 4, 9, None),
+            q4_2024_end + 45 * day_ms,
+            "HSG 12-31 is regular fiscal Q1 -> +45d (never +90d!)"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q2_2024_end, 2, 6, None),
+            q2_2024_end + 90 * day_ms,
+            "SBT 06-30 is audited fiscal year-end -> +90d"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q4_2024_end, 4, 6, None),
+            q4_2024_end + 60 * day_ms,
+            "SBT 12-31 is fiscal Q2 semi-annual review -> +60d (never +90d!)"
+        );
+
+        seed.upsert_pit_quarterly_fundamentals(&[
+            // Standard Dec-FYE Q2 semi-annual review -> +60d floor
+            PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "FPT".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 2,
+                fye_month: Some(12),
+                period_end_ms: q2_2024_end,
+                published_at_ms: Some(q2_2024_end + 30 * day_ms),
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(5_400.0),
+                eps_yoy_pct: Some(22.5),
+                roe_pct: Some(27.8),
+                net_profit_yoy_pct: Some(22.5),
+                dilution_pct: Some(0.0),
+                source: "unit_test".to_owned(),
+                updated_at_ms: q2_2024_end,
+            },
+            // Non-December FYE (`HSG` 09-30 Q3) -> +90d annual audit floor!
+            PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "HSG".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 3,
+                fye_month: Some(9),
+                period_end_ms: q3_2024_end,
+                published_at_ms: Some(q3_2024_end + 30 * day_ms),
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(820.0),
+                eps_yoy_pct: Some(15.0),
+                roe_pct: Some(4.8),
+                net_profit_yoy_pct: Some(15.0),
+                dilution_pct: Some(0.8),
+                source: "unit_test".to_owned(),
+                updated_at_ms: q3_2024_end,
+            },
+            // Late-filed / restated 2024 Q4 (`published = 2025-05-25`, AFTER 2025 Q1 `+45d = 2025-05-15`!)
+            PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "HVN".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 4,
+                fye_month: Some(12),
+                period_end_ms: q4_2024_end,
+                published_at_ms: Some(q1_2025_end + 55 * day_ms),
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(1_100.0),
+                eps_yoy_pct: Some(30.0),
+                roe_pct: Some(-100.0),
+                net_profit_yoy_pct: Some(30.0),
+                dilution_pct: Some(40.5),
+                source: "unit_test".to_owned(),
+                updated_at_ms: q4_2024_end,
+            },
+            PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "HVN".to_owned(),
+                fiscal_year: 2025,
+                fiscal_quarter: 1,
+                fye_month: Some(12),
+                period_end_ms: q1_2025_end,
+                published_at_ms: Some(q1_2025_end + 30 * day_ms), // visible at +45d
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(1_450.0),
+                eps_yoy_pct: Some(42.0),
+                roe_pct: Some(18.0),
+                net_profit_yoy_pct: Some(42.0),
+                dilution_pct: Some(0.0),
+                source: "unit_test".to_owned(),
+                updated_at_ms: q1_2025_end,
+            },
+        ])
+        .unwrap();
+
+        // Q2 semi-annual review withheld at +59d, visible at +60d
+        assert!(
+            seed.query_pit_quarterly_fundamentals_at("FPT", q2_2024_end + 59 * day_ms)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            seed.query_pit_quarterly_fundamentals_at("FPT", q2_2024_end + 60 * day_ms)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // HSG 09-30 FYE audit withheld at +89d, visible at +90d
+        assert!(
+            seed.query_pit_quarterly_fundamentals_at("HSG", q3_2024_end + 89 * day_ms)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            seed.query_pit_quarterly_fundamentals_at("HSG", q3_2024_end + 90 * day_ms)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // At 2025-Q1 + 60d (both 2025-Q1 and delayed 2024-Q4 are visible): 2025-Q1 MUST come first!
+        let hvn_vis = seed
+            .query_pit_quarterly_fundamentals_at("HVN", q1_2025_end + 60 * day_ms)
+            .unwrap();
+        assert_eq!(hvn_vis.len(), 2);
+        assert_eq!(
+            (hvn_vis[0].fiscal_year, hvn_vis[0].fiscal_quarter),
+            (2025, 1)
+        );
+        assert_eq!(
+            (hvn_vis[1].fiscal_year, hvn_vis[1].fiscal_quarter),
+            (2024, 4)
+        );
+
+        // Verify merge_from_sqlite_path hydrates symbol_pit_quarterly_fundamentals into `app`!
+        let seed_ro = SqliteMarketStore::open_readonly(&seed_path).unwrap();
+        assert!(
+            app.has_missing_pit_fundamentals_from_seed(&seed_ro)
+                .unwrap()
+        );
+        let merged = app.merge_from_sqlite_path(&seed_path).unwrap();
+        assert_eq!(merged, 4);
+        assert_eq!(app.count_pit_quarterly_fundamentals().unwrap(), 4);
+        assert!(
+            !app.has_missing_pit_fundamentals_from_seed(&seed_ro)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn post_gdkhq_cafef_import_does_not_inflate_splits_and_self_heals_fpt_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("fpt_gdkhq.db");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
+        let splits_key = SeriesKey::new(&fpt, Interval::D1, Adjustment::Splits);
+        let unadj_key = SeriesKey::new(&fpt, Interval::D1, Adjustment::Unadjusted);
+
+        // Exact reproduction of `HOSE:FPT` Nov–Dec 2026 GDKHQ cash-dividend scenario:
+        // 2026-11-20 = last `tradingview` bar (`45,000`), 2026-11-26 = pre-GDKHQ (`44,500`),
+        // 2026-11-27 = GDKHQ 1,000 VND cash dividend (`44,600`), 2026-12-01 = `45,600`.
+        let ts_1119 = 1_763_510_400_000_i64; // 2025/2026 weekday timestamps
+        let ts_1120 = ts_1119 + 86_400_000;
+        let ts_1126 = ts_1120 + 6 * 86_400_000;
+        let ts_1127 = ts_1120 + 7 * 86_400_000;
+        let ts_1201 = ts_1120 + 11 * 86_400_000;
+
+        store
+            .upsert_bars(
+                &splits_key,
+                &[
+                    OhlcvBar::new(
+                        ts_1119,
+                        46_950.0,
+                        47_950.0,
+                        45_600.0,
+                        45_700.0,
+                        20_000_000.0,
+                    ),
+                    OhlcvBar::new(
+                        ts_1120,
+                        45_600.0,
+                        46_000.0,
+                        44_650.0,
+                        45_000.0,
+                        16_000_000.0,
+                    ),
+                ],
+                "tradingview",
+                Some(false),
+            )
+            .unwrap();
+
+        // Raw unadjusted bars (`CafeF Raw`)
+        let raw_bars = vec![
+            OhlcvBar::new(
+                ts_1119,
+                46_950.0,
+                47_950.0,
+                45_600.0,
+                45_700.0,
+                20_000_000.0,
+            ),
+            OhlcvBar::new(
+                ts_1120,
+                45_600.0,
+                46_000.0,
+                44_650.0,
+                45_000.0,
+                16_000_000.0,
+            ),
+            OhlcvBar::new(
+                ts_1126,
+                45_600.0,
+                46_450.0,
+                44_500.0,
+                44_500.0,
+                13_993_100.0,
+            ),
+            OhlcvBar::new(
+                ts_1127,
+                43_800.0,
+                45_300.0,
+                43_750.0,
+                44_600.0,
+                12_431_700.0,
+            ),
+            OhlcvBar::new(
+                ts_1201,
+                46_700.0,
+                46_700.0,
+                45_100.0,
+                45_600.0,
+                11_809_100.0,
+            ),
+        ];
+        store
+            .bulk_import_series_and_symbols(
+                &[(unadj_key.clone(), raw_bars, "cafef_raw".to_owned())],
+                &[],
+                true,
+            )
+            .unwrap();
+
+        // CafeF Adjusted CSV backward-scales pre-GDKHQ (`<= ts_1126`) by `1 / 1.0230179` while leaving `>= ts_1127` at `1.0`
+        let div_factor = 1.0 / 1.023_017_9;
+        let cf_adj_bars = vec![
+            OhlcvBar::new(
+                ts_1119,
+                46_950.0 * div_factor,
+                47_950.0 * div_factor,
+                45_600.0 * div_factor,
+                45_700.0 * div_factor,
+                20_000_000.0,
+            ),
+            OhlcvBar::new(
+                ts_1120,
+                45_600.0 * div_factor,
+                46_000.0 * div_factor,
+                44_650.0 * div_factor,
+                45_000.0 * div_factor,
+                16_000_000.0,
+            ),
+            OhlcvBar::new(
+                ts_1126,
+                45_600.0 * div_factor,
+                46_450.0 * div_factor,
+                44_500.0 * div_factor,
+                44_500.0 * div_factor,
+                13_993_100.0,
+            ),
+            OhlcvBar::new(
+                ts_1127,
+                43_800.0,
+                45_300.0,
+                43_750.0,
+                44_600.0,
+                12_431_700.0,
+            ),
+            OhlcvBar::new(
+                ts_1201,
+                46_700.0,
+                46_700.0,
+                45_100.0,
+                45_600.0,
+                11_809_100.0,
+            ),
+        ];
+        store
+            .bulk_import_series_and_symbols(
+                &[(splits_key.clone(), cf_adj_bars, "cafef_adjusted".to_owned())],
+                &[],
+                true,
+            )
+            .unwrap();
+
+        let page = store
+            .query_bars(&splits_key, BarQueryMode::Init, 10)
+            .unwrap();
+        assert_eq!(page.bars.len(), 5);
+        assert!((page.bars[2].close - 44_500.0).abs() < 1e-6);
+        assert!((page.bars[3].close - 44_600.0).abs() < 1e-6);
+        assert!(
+            (page.bars[4].close - 45_600.0).abs() < 1e-6,
+            "Post-GDKHQ 2026-12-01 FPT splits close must equal 45,600 VND (got {})",
+            page.bars[4].close
+        );
+        assert!((page.bars[4].volume - 11_809_100.0).abs() < 1.0);
+
+        // Now corrupt post-TV `cafef_spliced` bars with `+2.30%` drift directly in SQLite and verify
+        // reopening `SqliteMarketStore::open` self-heals them automatically!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE bars SET close = close * 1.0230179, open = open * 1.0230179, high = high * 1.0230179, low = low * 1.0230179 WHERE symbol = 'FPT' AND adjustment = 'splits' AND timestamp_ms > ?1",
+                params![ts_1120],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let reopened = SqliteMarketStore::open(&db_path).unwrap();
+        let healed_page = reopened
+            .query_bars(&splits_key, BarQueryMode::Init, 10)
+            .unwrap();
+        assert!(
+            (healed_page.bars[4].close - 45_600.0).abs() < 1e-6,
+            "Reopening SqliteMarketStore must self-heal +2.30% post-GDKHQ drift back to 45,600 VND (got {})",
+            healed_page.bars[4].close
+        );
+    }
+
+    #[test]
+    fn tradingview_split_batch_rescales_older_tradingview_and_cafef_bars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("tv_split.db")).unwrap();
+        let ssi = SymbolKey::new("HOSE", "SSI").unwrap();
+        let key = SeriesKey::new(&ssi, Interval::D1, Adjustment::Splits);
+
+        let t1 = 1_760_000_000_000_i64;
+        let t2 = t1 + 86_400_000;
+        let t3 = t2 + 86_400_000;
+        let t4 = t3 + 86_400_000;
+
+        // Pre-split: t1 = cafef_adjusted (60,000), t2..t3 = tradingview (62,000, 64,000)
+        store
+            .bulk_import_series_and_symbols(
+                &[(
+                    key.clone(),
+                    vec![OhlcvBar::new(
+                        t1,
+                        59_000.0,
+                        60_500.0,
+                        58_500.0,
+                        60_000.0,
+                        5_000_000.0,
+                    )],
+                    "cafef_adjusted".to_owned(),
+                )],
+                &[],
+                true,
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &key,
+                &[
+                    OhlcvBar::new(t2, 60_000.0, 62_500.0, 59_800.0, 62_000.0, 6_000_000.0),
+                    OhlcvBar::new(t3, 62_000.0, 64_500.0, 61_500.0, 64_000.0, 7_000_000.0),
+                ],
+                "tradingview",
+                None,
+            )
+            .unwrap();
+
+        // 2:1 split happens on t4! Incoming `sync_batch` (`bulk_import_series_and_symbols` with `source = 'tradingview'`)
+        // only brings [t3 (now 32,000), t4 (33,000)] — overlapping `t3` (`source = 'tradingview'`), NOT `t1`!
+        store
+            .bulk_import_series_and_symbols(
+                &[(
+                    key.clone(),
+                    vec![
+                        OhlcvBar::new(t3, 31_000.0, 32_250.0, 30_750.0, 32_000.0, 14_000_000.0),
+                        OhlcvBar::new(t4, 32_000.0, 33_500.0, 31_800.0, 33_000.0, 15_000_000.0),
+                    ],
+                    "tradingview".to_owned(),
+                )],
+                &[],
+                false,
+            )
+            .unwrap();
+
+        let page = store.query_bars(&key, BarQueryMode::Init, 10).unwrap();
+        assert_eq!(page.bars.len(), 4);
+        assert!(
+            (page.bars[0].close - 30_000.0).abs() < 1e-6,
+            "Older cafef bar t1 must rescale 2:1 to 30,000 (got {})",
+            page.bars[0].close
+        );
+        assert!(
+            (page.bars[1].close - 31_000.0).abs() < 1e-6,
+            "Older tradingview bar t2 must ALSO rescale 2:1 to 31,000 (got {})",
+            page.bars[1].close
+        );
+        assert!((page.bars[2].close - 32_000.0).abs() < 1e-6);
+        assert!((page.bars[3].close - 33_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn intraday_tradingview_live_bar_never_triggers_false_corporate_split_rescale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("intraday_live_guard.db")).unwrap();
+        let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
+        let key = SeriesKey::new(&fpt, Interval::D1, Adjustment::Splits);
+
+        let t1 = 1_764_000_000_000_i64;
+        let t2 = t1 + 86_400_000;
+        let t3 = t2 + 86_400_000;
+        let t4 = t3 + 86_400_000;
+
+        // Settled historical sessions t1 & t2 at 45,600 VND
+        store
+            .upsert_bars(
+                &key,
+                &[
+                    OhlcvBar::new(t1, 45_200.0, 45_800.0, 45_000.0, 45_600.0, 8_000_000.0),
+                    OhlcvBar::new(t2, 45_500.0, 46_000.0, 45_300.0, 45_600.0, 9_000_000.0),
+                ],
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+
+        // Morning 10:00 AM live tick on t3 (`source = 'tradingview_live'`, close = 45,600)
+        store
+            .upsert_bar(
+                &key,
+                &OhlcvBar::new(t3, 45_600.0, 45_700.0, 45_500.0, 45_600.0, 2_000_000.0),
+                "tradingview_live",
+            )
+            .unwrap();
+
+        // Stock rallies +6.9% intraday on t3 (`open = 45,600, close = 48,750`).
+        // Subsequent `revalidate_series` / EOD fetch brings `[t3 (48,750), t4 (49,000)]`.
+        let (_, spliced) = store
+            .upsert_bars_with_splice_info(
+                &key,
+                &[
+                    OhlcvBar::new(t3, 45_600.0, 48_750.0, 45_500.0, 48_750.0, 14_000_000.0),
+                    OhlcvBar::new(t4, 48_800.0, 49_400.0, 48_500.0, 49_000.0, 11_000_000.0),
+                ],
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        assert!(
+            !spliced,
+            "Intraday close move on tradingview_live bar MUST NOT trigger corporate split rescale"
+        );
+
+        let page = store.query_bars(&key, BarQueryMode::Init, 10).unwrap();
+        assert_eq!(page.bars.len(), 4);
+        assert!(
+            (page.bars[0].close - 45_600.0).abs() < 1e-6
+                && (page.bars[1].close - 45_600.0).abs() < 1e-6,
+            "Historical bars t1..t2 must remain untouched at 45,600 VND (got {}, {})",
+            page.bars[0].close,
+            page.bars[1].close
+        );
+        assert!((page.bars[2].close - 48_750.0).abs() < 1e-6);
     }
 }

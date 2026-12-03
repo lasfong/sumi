@@ -1,0 +1,1484 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use sumi_core::backtest::{
+    AblationLadderReport, ArmedNextSessionOrder, AutonomousCampaignRecord, AutonomousSimConfig,
+    AutonomousSimReport, HistoricalCycleScore, MultiCycleWalkForwardReport,
+};
+use sumi_core::data::{civil_from_days, format_utc_date};
+use sumi_data::{Adjustment, BarQueryMode, Interval, SeriesKey, SqliteMarketStore, SymbolKey};
+
+use crate::error::{DesktopError, DesktopResult};
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousProfileOptionDto {
+    pub profile_id: String,
+    pub label_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousCurvePointDto {
+    pub timestamp_ms: i64,
+    pub date: String,
+    pub cycle_code: String,
+    pub sumi_nav_vnd: f64,
+    pub vnindex_nav_vnd: f64,
+    pub drawdown_pct: f64,
+    pub invested_pct: f64,
+    pub active_positions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousSlRatchetPointDto {
+    pub timestamp_ms: i64,
+    pub date: String,
+    pub adj_stop_loss: f64,
+    pub raw_stop_loss_vnd: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousJournalRowDto {
+    pub seq: usize,
+    pub campaign_id: usize,
+    pub date: String,
+    pub timestamp_ms: i64,
+    pub signal_bar_ts_ms: Option<i64>,
+    pub cycle_code: String,
+    pub action_kind: String,
+    pub ticker: String,
+    pub playbook: String,
+    pub pit_money_tier: String,
+    pub nine_ball_ceiling: String,
+    pub leading_ball: String,
+    pub tranche_label: String,
+    pub nominal_shares: f64,
+    pub raw_exec_price_vnd: f64,
+    pub adj_exec_price: f64,
+    pub raw_avg_entry_vnd: f64,
+    pub adj_avg_entry: f64,
+    pub raw_stop_loss_vnd: f64,
+    pub adj_stop_loss: f64,
+    pub raw_target_price_vnd: f64,
+    pub adj_target_price: f64,
+    pub adj_sma50_at_bar: Option<f64>,
+    pub gross_value_vnd: f64,
+    pub fee_and_tax_vnd: f64,
+    pub realized_pnl_vnd: Option<f64>,
+    pub realized_return_pct: Option<f64>,
+    pub cash_after_vnd: f64,
+    pub nav_after_vnd: f64,
+    pub active_positions_after: usize,
+    pub rationale_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousCampaignDto {
+    pub campaign_id: usize,
+    pub trade_id: Option<u64>,
+    pub ticker: String,
+    pub cycle_code: String,
+    pub playbook: String,
+    pub pit_money_tier: String,
+    pub nine_ball_ceiling_at_entry: String,
+    pub leading_ball_at_entry: String,
+    pub entry_date: String,
+    pub entry_timestamp_ms: i64,
+    pub exit_date: Option<String>,
+    pub exit_timestamp_ms: Option<i64>,
+    pub is_open: bool,
+    pub bars_held: usize,
+    pub max_tranche_reached: u8,
+    pub scaled_out_partial: bool,
+    pub floor_lock_delays: usize,
+    pub adj_initial_entry: f64,
+    pub raw_initial_entry_vnd: f64,
+    pub adj_avg_entry: f64,
+    pub raw_avg_entry_vnd: f64,
+    pub adj_initial_sl: f64,
+    pub raw_initial_sl_vnd: f64,
+    pub adj_target_price: f64,
+    pub raw_target_price_vnd: f64,
+    pub adj_exit_or_mark_price: f64,
+    pub raw_exit_or_mark_price_vnd: f64,
+    pub highest_adj_since_entry: f64,
+    pub campaign_cost_vnd: f64,
+    pub net_pnl_vnd: f64,
+    pub return_pct: f64,
+    pub r_multiple: Option<f64>,
+    pub exit_reason_label: String,
+    pub entry_rationale_vi: String,
+    pub exit_rationale_vi: Option<String>,
+    pub journal_seqs: Vec<usize>,
+    pub sl_ratchet_points: Vec<AutonomousSlRatchetPointDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousArmedOrderDto {
+    pub priority_rank: usize,
+    pub action_kind: String,
+    pub side: String,
+    pub campaign_id: Option<usize>,
+    pub signal_date: String,
+    pub signal_timestamp_ms: i64,
+    pub ticker: String,
+    pub exchange: String,
+    pub playbook: String,
+    pub pit_money_tier: String,
+    pub nine_ball_ceiling: String,
+    pub leading_ball: String,
+    pub tranche_label: String,
+    pub nominal_shares: f64,
+    pub settled_shares_t1: f64,
+    pub total_held_shares: f64,
+    pub raw_order_price_vnd: f64,
+    pub raw_max_ato_chase_vnd: Option<f64>,
+    pub max_gap_chase_pct: f64,
+    pub raw_avg_entry_vnd: Option<f64>,
+    pub raw_stop_loss_vnd: f64,
+    pub raw_target_price_vnd: f64,
+    pub adj_order_price: f64,
+    pub adj_stop_loss: f64,
+    pub adj_target_price: f64,
+    pub estimated_gross_vnd: f64,
+    pub estimated_fee_tax_vnd: f64,
+    pub risk_pct: f64,
+    pub net_rr_ratio: f64,
+    pub current_return_pct: Option<f64>,
+    pub current_r_multiple: Option<f64>,
+    pub latest_sl_ratchet_label: Option<String>,
+    pub pit_quarter_label: Option<String>,
+    pub pit_roe_pct: Option<f64>,
+    pub pit_eps_yoy_pct: Option<f64>,
+    pub pit_dilution_pct: Option<f64>,
+    pub rationale_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousInspectorBundleDto {
+    pub profile_id: String,
+    pub profile_label_vi: String,
+    pub available_profiles: Vec<AutonomousProfileOptionDto>,
+    pub start_date: String,
+    pub end_date: String,
+    pub vnindex_latest_date: Option<String>,
+    pub is_live_auto_refreshed: bool,
+    pub total_sessions: usize,
+    pub initial_cash_vnd: f64,
+    pub final_nav_vnd: f64,
+    pub final_cash_vnd: f64,
+    pub final_receivable_cash_vnd: f64,
+    pub available_cash_t1_vnd: f64,
+    pub latest_nine_ball_ceiling: String,
+    pub latest_leading_ball: String,
+    pub latest_bbs20_pct: f64,
+    pub total_return_pct: f64,
+    pub cagr_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub sharpe_ratio: f64,
+    pub sortino_ratio: f64,
+    pub calmar_ratio: f64,
+    pub vnindex_total_return_pct: f64,
+    pub vnindex_cagr_pct: f64,
+    pub vnindex_max_drawdown_pct: f64,
+    pub total_closed_trades: usize,
+    pub win_rate_pct: f64,
+    pub profit_factor: f64,
+    pub expectancy_r: f64,
+    pub total_fees_and_taxes_vnd: f64,
+    pub total_tranche_2_adds: usize,
+    pub total_tranche_3_adds: usize,
+    pub total_rescue_half_cuts: usize,
+    pub total_floor_lock_delays: usize,
+    pub avg_concurrent_positions: f64,
+    pub max_concurrent_positions_reached: usize,
+    pub playbook_trade_counts: HashMap<String, usize>,
+    pub cycle_scores: Vec<HistoricalCycleScore>,
+    pub equity_curve: Vec<AutonomousCurvePointDto>,
+    pub journal: Vec<AutonomousJournalRowDto>,
+    pub campaigns: Vec<AutonomousCampaignDto>,
+    pub armed_next_session_orders: Vec<AutonomousArmedOrderDto>,
+    pub wfo_report: Option<MultiCycleWalkForwardReport>,
+    pub ablation_ladder: Option<AblationLadderReport>,
+}
+
+#[inline]
+fn to_ms(ts_sec_or_ms: i64) -> i64 {
+    if ts_sec_or_ms > 100_000_000_000 {
+        ts_sec_or_ms
+    } else {
+        ts_sec_or_ms.saturating_mul(1_000)
+    }
+}
+
+fn cycle_code_for_sec(ts_sec: i64) -> &'static str {
+    let (y, _, _) = civil_from_days(ts_sec.div_euclid(86_400));
+    if y <= 2012 {
+        "C1_2010_2012"
+    } else if y <= 2015 {
+        "C2_2013_2015"
+    } else if y <= 2019 {
+        "C3_2016_2019"
+    } else if y <= 2022 {
+        "C4_2020_2022"
+    } else {
+        "C5_2023_2026"
+    }
+}
+
+fn discover_evidence_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(explicit) = std::env::var("SUMI_EVIDENCE_DIR")
+        && !explicit.trim().is_empty()
+    {
+        push(PathBuf::from(explicit.trim()));
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        push(exe_dir.join("evidence_vn_2010_2026"));
+        push(exe_dir.join("seed").join("evidence_vn_2010_2026"));
+        if let Some(contents_dir) = exe_dir.parent() {
+            push(contents_dir.join("Resources").join("evidence_vn_2010_2026"));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..5 {
+            let Some(p) = cur else { break };
+            push(p.join("docs/qa/evidence_vn_2010_2026"));
+            cur = p.parent();
+        }
+    }
+
+    if let Some(ws_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        push(ws_root.join("docs/qa/evidence_vn_2010_2026"));
+    }
+
+    dirs
+}
+
+fn read_json_from_dirs<T: serde::de::DeserializeOwned>(
+    dirs: &[PathBuf],
+    filename: &str,
+) -> Option<T> {
+    for dir in dirs {
+        let p = dir.join(filename);
+        if p.is_file()
+            && let Ok(bytes) = std::fs::read(&p)
+            && let Ok(parsed) = serde_json::from_slice::<T>(&bytes)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn available_profile_options() -> Vec<AutonomousProfileOptionDto> {
+    vec![
+        AutonomousProfileOptionDto {
+            profile_id: "winning_unified".to_owned(),
+            label_vi: "Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)".to_owned(),
+        },
+        AutonomousProfileOptionDto {
+            profile_id: "u5_price_vol".to_owned(),
+            label_vi: "Thuần Giá–Khối Lượng U5 (CAND_A · Trước U6 PIT BCTC)".to_owned(),
+        },
+        AutonomousProfileOptionDto {
+            profile_id: "cand_c_v321".to_owned(),
+            label_vi: "Mốc đối chứng CAND_C v3.2.1+ (Max 10 CP · Chốt 50%)".to_owned(),
+        },
+        AutonomousProfileOptionDto {
+            profile_id: "baseline_v321".to_owned(),
+            label_vi: "Baseline v3.2.1 gốc (Trước tinh chỉnh 7 xung đột)".to_owned(),
+        },
+    ]
+}
+
+/// Converts a core [`AutonomousSimReport`] into the UI-ready [`AutonomousInspectorBundleDto`],
+/// aligning `VNINDEX` 1B VND buy-and-hold equity curve and synthesizing dual `ADJ/RAW` campaign
+/// coordinates seamlessly even when reading legacy JSON files that predate `campaigns`.
+pub fn build_inspector_bundle_from_report(
+    profile_id: &str,
+    profile_label_vi: &str,
+    rep: AutonomousSimReport,
+    market_store: &SqliteMarketStore,
+    wfo_report: Option<MultiCycleWalkForwardReport>,
+    ablation_ladder: Option<AblationLadderReport>,
+) -> AutonomousInspectorBundleDto {
+    // Build `ts_sec -> vnindex_close` lookup for 1,000,000,000 VND benchmark alignment
+    let mut vni_close_by_sec: HashMap<i64, f64> = HashMap::new();
+    let mut vnindex_latest_date: Option<String> = None;
+    if let Ok(vni_key) = SymbolKey::new("HOSE", "VNINDEX")
+        && let Ok(page) = market_store.query_bars(
+            &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits),
+            BarQueryMode::Init,
+            8_000,
+        )
+    {
+        if let Some(last_b) = page.bars.last() {
+            vnindex_latest_date = Some(format_utc_date(last_b.timestamp.div_euclid(1_000)));
+        }
+        for b in page.bars {
+            vni_close_by_sec.insert(b.timestamp.div_euclid(1_000), b.close);
+        }
+    }
+
+    let first_vni_close = rep
+        .equity_curve
+        .first()
+        .and_then(|pt| vni_close_by_sec.get(&pt.timestamp).copied())
+        .filter(|v| *v > 0.0);
+    let mut last_vni_nav = rep.initial_cash_vnd;
+
+    let equity_curve: Vec<AutonomousCurvePointDto> = rep
+        .equity_curve
+        .iter()
+        .map(|pt| {
+            let ts_sec = if pt.timestamp > 100_000_000_000 {
+                pt.timestamp.div_euclid(1_000)
+            } else {
+                pt.timestamp
+            };
+            if let (Some(v0), Some(&vc)) = (first_vni_close, vni_close_by_sec.get(&ts_sec))
+                && vc > 0.0
+            {
+                last_vni_nav = rep.initial_cash_vnd * (vc / v0);
+            }
+            let eq = pt.equity.max(0.0);
+            let invested_vnd = (eq - pt.cash).max(0.0);
+            let invested_pct = if eq > 1.0 {
+                ((invested_vnd / eq) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            AutonomousCurvePointDto {
+                timestamp_ms: to_ms(pt.timestamp),
+                date: format_utc_date(ts_sec),
+                cycle_code: cycle_code_for_sec(ts_sec).to_owned(),
+                sumi_nav_vnd: eq,
+                vnindex_nav_vnd: last_vni_nav,
+                drawdown_pct: pt.underwater_pct,
+                invested_pct,
+                active_positions: pt.position_qty.round().max(0.0) as usize,
+            }
+        })
+        .collect();
+
+    // Synthesize `campaigns` and dual coordinates if reading an older JSON without `rep.campaigns`
+    let mut journal_rows: Vec<AutonomousJournalRowDto> = Vec::with_capacity(rep.journal.len());
+    let mut campaign_dtos: Vec<AutonomousCampaignDto> = Vec::new();
+
+    if !rep.campaigns.is_empty() {
+        for j in &rep.journal {
+            let raw_exec = j.raw_exec_price_vnd.max(1.0);
+            let adj_exec = j.adj_exec_price.unwrap_or(raw_exec);
+            let adj_avg = j.adj_avg_entry.unwrap_or(adj_exec);
+            let raw_avg = j.raw_avg_entry_vnd.unwrap_or(raw_exec);
+            let adj_sl = j.adj_stop_loss.unwrap_or(adj_avg * 0.93);
+            let raw_sl = j.raw_stop_loss_vnd.unwrap_or(raw_avg * 0.93);
+            let adj_tp = j.adj_target_price.unwrap_or(adj_avg * 1.18);
+            let raw_tp = j.raw_target_price_vnd.unwrap_or(raw_avg * 1.18);
+            journal_rows.push(AutonomousJournalRowDto {
+                seq: j.seq,
+                campaign_id: j.campaign_id,
+                date: j.date.clone(),
+                timestamp_ms: to_ms(j.timestamp),
+                signal_bar_ts_ms: j.signal_bar_ts.map(to_ms),
+                cycle_code: j.cycle_code.clone(),
+                action_kind: j.action_kind.clone(),
+                ticker: j.ticker.clone(),
+                playbook: j.playbook.clone(),
+                pit_money_tier: j.pit_money_tier.clone(),
+                nine_ball_ceiling: j.nine_ball_ceiling.clone(),
+                leading_ball: j.leading_ball.clone(),
+                tranche_label: j.tranche_label.clone(),
+                nominal_shares: j.nominal_shares,
+                raw_exec_price_vnd: raw_exec,
+                adj_exec_price: adj_exec,
+                raw_avg_entry_vnd: raw_avg,
+                adj_avg_entry: adj_avg,
+                raw_stop_loss_vnd: raw_sl,
+                adj_stop_loss: adj_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_target_price: adj_tp,
+                adj_sma50_at_bar: j.adj_sma50_at_bar,
+                gross_value_vnd: j.gross_value_vnd,
+                fee_and_tax_vnd: j.fee_and_tax_vnd,
+                realized_pnl_vnd: j.realized_pnl_vnd,
+                realized_return_pct: j.realized_return_pct,
+                cash_after_vnd: j.cash_after_vnd,
+                nav_after_vnd: j.nav_after_vnd,
+                active_positions_after: j.active_positions_after,
+                rationale_vi: j.rationale_vi.clone(),
+            });
+        }
+        campaign_dtos = rep
+            .campaigns
+            .into_iter()
+            .map(convert_campaign_record)
+            .collect();
+    } else {
+        // Legacy JSON fallback: group sequential journal rows per ticker into campaigns,
+        // interpolating true `adj_close / raw_close` split factors from `market_store`!
+        let mut adj_ratio_cache: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+        let mut lookup_adj_per_raw = |ticker: &str, ts_ms: i64| -> f64 {
+            let pairs = adj_ratio_cache
+                .entry(ticker.to_owned())
+                .or_insert_with(|| load_adj_over_raw_series(market_store, ticker));
+            if pairs.is_empty() {
+                return 1.0;
+            }
+            let pos = pairs.partition_point(|(t, _)| *t <= ts_ms);
+            if pos == 0 {
+                pairs[0].1
+            } else if pos >= pairs.len() {
+                pairs[pairs.len() - 1].1
+            } else {
+                let (t_lo, r_lo) = pairs[pos - 1];
+                let (t_hi, r_hi) = pairs[pos];
+                if (ts_ms - t_lo).abs() <= (t_hi - ts_ms).abs() {
+                    r_lo
+                } else {
+                    r_hi
+                }
+            }
+        };
+
+        let mut open_by_ticker: HashMap<String, AutonomousCampaignDto> = HashMap::new();
+        let mut next_cid = 1usize;
+        for j in &rep.journal {
+            let ts_ms = to_ms(j.timestamp);
+            let raw_exec = j.raw_exec_price_vnd.max(1.0);
+            let adj_per_raw = lookup_adj_per_raw(&j.ticker, ts_ms);
+            let adj_exec = j
+                .adj_exec_price
+                .unwrap_or((raw_exec * adj_per_raw).max(0.01));
+            if j.action_kind == "BUY_LO_1" || !open_by_ticker.contains_key(&j.ticker) {
+                let cid = next_cid;
+                next_cid += 1;
+                let raw_init_sl = j.raw_stop_loss_vnd.unwrap_or(raw_exec * 0.93);
+                let adj_init_sl = j.adj_stop_loss.unwrap_or(adj_exec * 0.93);
+                let raw_init_tp = j.raw_target_price_vnd.unwrap_or(raw_exec * 1.18);
+                let adj_init_tp = j.adj_target_price.unwrap_or(adj_exec * 1.18);
+                open_by_ticker.insert(
+                    j.ticker.clone(),
+                    AutonomousCampaignDto {
+                        campaign_id: cid,
+                        trade_id: None,
+                        ticker: j.ticker.clone(),
+                        cycle_code: j.cycle_code.clone(),
+                        playbook: j.playbook.clone(),
+                        pit_money_tier: j.pit_money_tier.clone(),
+                        nine_ball_ceiling_at_entry: j.nine_ball_ceiling.clone(),
+                        leading_ball_at_entry: j.leading_ball.clone(),
+                        entry_date: j.date.clone(),
+                        entry_timestamp_ms: ts_ms,
+                        exit_date: None,
+                        exit_timestamp_ms: None,
+                        is_open: true,
+                        bars_held: 0,
+                        max_tranche_reached: 1,
+                        scaled_out_partial: false,
+                        floor_lock_delays: 0,
+                        adj_initial_entry: adj_exec,
+                        raw_initial_entry_vnd: raw_exec,
+                        adj_avg_entry: adj_exec,
+                        raw_avg_entry_vnd: raw_exec,
+                        adj_initial_sl: adj_init_sl,
+                        raw_initial_sl_vnd: raw_init_sl,
+                        adj_target_price: adj_init_tp,
+                        raw_target_price_vnd: raw_init_tp,
+                        adj_exit_or_mark_price: adj_exec,
+                        raw_exit_or_mark_price_vnd: raw_exec,
+                        highest_adj_since_entry: adj_exec,
+                        campaign_cost_vnd: j.gross_value_vnd + j.fee_and_tax_vnd,
+                        net_pnl_vnd: 0.0,
+                        return_pct: 0.0,
+                        r_multiple: None,
+                        exit_reason_label: "OPEN_END_OF_PERIOD".to_owned(),
+                        entry_rationale_vi: j.rationale_vi.clone(),
+                        exit_rationale_vi: None,
+                        journal_seqs: vec![j.seq],
+                        sl_ratchet_points: vec![AutonomousSlRatchetPointDto {
+                            timestamp_ms: ts_ms,
+                            date: j.date.clone(),
+                            adj_stop_loss: adj_init_sl,
+                            raw_stop_loss_vnd: raw_init_sl,
+                            label: "SL khởi điểm".to_owned(),
+                        }],
+                    },
+                );
+            } else if let Some(camp) = open_by_ticker.get_mut(&j.ticker) {
+                camp.journal_seqs.push(j.seq);
+                camp.highest_adj_since_entry = camp.highest_adj_since_entry.max(adj_exec);
+                if j.action_kind == "ADD_LO_2" {
+                    camp.max_tranche_reached = camp.max_tranche_reached.max(2);
+                    camp.campaign_cost_vnd += j.gross_value_vnd + j.fee_and_tax_vnd;
+                } else if j.action_kind == "ADD_LO_3" {
+                    camp.max_tranche_reached = camp.max_tranche_reached.max(3);
+                    camp.campaign_cost_vnd += j.gross_value_vnd + j.fee_and_tax_vnd;
+                } else if j.action_kind == "PARTIAL_TP_50" {
+                    camp.scaled_out_partial = true;
+                    camp.net_pnl_vnd += j.realized_pnl_vnd.unwrap_or(0.0);
+                } else if j.action_kind == "FLOOR_LOCK_BLOCKED" {
+                    camp.floor_lock_delays += 1;
+                } else if j.action_kind == "RESCUE_CUT_SETTLED" {
+                    camp.net_pnl_vnd += j.realized_pnl_vnd.unwrap_or(0.0);
+                }
+            }
+
+            let camp_ref = open_by_ticker.get(&j.ticker).unwrap();
+            let cid = camp_ref.campaign_id;
+            let raw_sl = j.raw_stop_loss_vnd.unwrap_or(camp_ref.raw_initial_sl_vnd);
+            let adj_sl = j.adj_stop_loss.unwrap_or(camp_ref.adj_initial_sl);
+            let raw_tp = j
+                .raw_target_price_vnd
+                .unwrap_or(camp_ref.raw_target_price_vnd);
+            let adj_tp = j.adj_target_price.unwrap_or(camp_ref.adj_target_price);
+            journal_rows.push(AutonomousJournalRowDto {
+                seq: j.seq,
+                campaign_id: cid,
+                date: j.date.clone(),
+                timestamp_ms: ts_ms,
+                signal_bar_ts_ms: None,
+                cycle_code: j.cycle_code.clone(),
+                action_kind: j.action_kind.clone(),
+                ticker: j.ticker.clone(),
+                playbook: j.playbook.clone(),
+                pit_money_tier: j.pit_money_tier.clone(),
+                nine_ball_ceiling: j.nine_ball_ceiling.clone(),
+                leading_ball: j.leading_ball.clone(),
+                tranche_label: j.tranche_label.clone(),
+                nominal_shares: j.nominal_shares,
+                raw_exec_price_vnd: raw_exec,
+                adj_exec_price: adj_exec,
+                raw_avg_entry_vnd: j.raw_avg_entry_vnd.unwrap_or(camp_ref.raw_avg_entry_vnd),
+                adj_avg_entry: j.adj_avg_entry.unwrap_or(camp_ref.adj_avg_entry),
+                raw_stop_loss_vnd: raw_sl,
+                adj_stop_loss: adj_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_target_price: adj_tp,
+                adj_sma50_at_bar: j.adj_sma50_at_bar,
+                gross_value_vnd: j.gross_value_vnd,
+                fee_and_tax_vnd: j.fee_and_tax_vnd,
+                realized_pnl_vnd: j.realized_pnl_vnd,
+                realized_return_pct: j.realized_return_pct,
+                cash_after_vnd: j.cash_after_vnd,
+                nav_after_vnd: j.nav_after_vnd,
+                active_positions_after: j.active_positions_after,
+                rationale_vi: j.rationale_vi.clone(),
+            });
+
+            if j.action_kind == "EXIT_ALL"
+                && let Some(mut closed) = open_by_ticker.remove(&j.ticker)
+            {
+                closed.is_open = false;
+                closed.exit_date = Some(j.date.clone());
+                closed.exit_timestamp_ms = Some(ts_ms);
+                closed.adj_exit_or_mark_price = adj_exec;
+                closed.raw_exit_or_mark_price_vnd = raw_exec;
+                closed.net_pnl_vnd += j.realized_pnl_vnd.unwrap_or(0.0);
+                closed.return_pct = j.realized_return_pct.unwrap_or(0.0);
+                closed.exit_reason_label = "SIGNAL_EXIT".to_owned();
+                closed.exit_rationale_vi = Some(j.rationale_vi.clone());
+                campaign_dtos.push(closed);
+            }
+        }
+        campaign_dtos.extend(open_by_ticker.into_values());
+        campaign_dtos.sort_by_key(|c| c.campaign_id);
+    }
+
+    let armed_dtos: Vec<AutonomousArmedOrderDto> = rep
+        .armed_next_session_orders
+        .into_iter()
+        .map(convert_armed_order)
+        .collect();
+    let avail_t1 = if rep.available_cash_t1_vnd > 0.0 || rep.final_cash_vnd <= 0.0 {
+        rep.available_cash_t1_vnd
+    } else {
+        rep.final_cash_vnd
+    };
+
+    AutonomousInspectorBundleDto {
+        profile_id: profile_id.to_owned(),
+        profile_label_vi: profile_label_vi.to_owned(),
+        available_profiles: available_profile_options(),
+        start_date: rep.start_date,
+        end_date: rep.end_date,
+        vnindex_latest_date,
+        is_live_auto_refreshed: false,
+        total_sessions: rep.total_sessions,
+        initial_cash_vnd: rep.initial_cash_vnd,
+        final_nav_vnd: rep.final_nav_vnd,
+        final_cash_vnd: rep.final_cash_vnd,
+        final_receivable_cash_vnd: rep.final_receivable_cash_vnd,
+        available_cash_t1_vnd: avail_t1,
+        latest_nine_ball_ceiling: rep.latest_nine_ball_ceiling,
+        latest_leading_ball: rep.latest_leading_ball,
+        latest_bbs20_pct: rep.latest_bbs20_pct,
+        total_return_pct: rep.total_return_pct,
+        cagr_pct: rep.cagr_pct,
+        max_drawdown_pct: rep.max_drawdown_pct,
+        sharpe_ratio: rep.sharpe_ratio,
+        sortino_ratio: rep.sortino_ratio,
+        calmar_ratio: rep.calmar_ratio,
+        vnindex_total_return_pct: rep.vnindex_total_return_pct,
+        vnindex_cagr_pct: rep.vnindex_cagr_pct,
+        vnindex_max_drawdown_pct: rep.vnindex_max_drawdown_pct,
+        total_closed_trades: rep.total_closed_trades,
+        win_rate_pct: rep.win_rate_pct,
+        profit_factor: rep.profit_factor,
+        expectancy_r: rep.expectancy_r,
+        total_fees_and_taxes_vnd: rep.total_fees_and_taxes_vnd,
+        total_tranche_2_adds: rep.total_tranche_2_adds,
+        total_tranche_3_adds: rep.total_tranche_3_adds,
+        total_rescue_half_cuts: rep.total_rescue_half_cuts,
+        total_floor_lock_delays: rep.total_floor_lock_delays,
+        avg_concurrent_positions: rep.avg_concurrent_positions,
+        max_concurrent_positions_reached: rep.max_concurrent_positions_reached,
+        playbook_trade_counts: rep.playbook_trade_counts,
+        cycle_scores: rep.cycle_scores,
+        equity_curve,
+        journal: journal_rows,
+        campaigns: campaign_dtos,
+        armed_next_session_orders: armed_dtos,
+        wfo_report,
+        ablation_ladder,
+    }
+}
+
+fn load_adj_over_raw_series(market_store: &SqliteMarketStore, ticker: &str) -> Vec<(i64, f64)> {
+    let Ok(sym) = SymbolKey::parse(ticker) else {
+        return Vec::new();
+    };
+    let Ok(adj_page) = market_store.query_bars(
+        &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+        BarQueryMode::Init,
+        8_000,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(raw_page) = market_store.query_bars(
+        &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+        BarQueryMode::Init,
+        8_000,
+    ) else {
+        return Vec::new();
+    };
+    if adj_page.bars.is_empty() || raw_page.bars.is_empty() {
+        return Vec::new();
+    }
+    let raw_by_day: HashMap<i64, f64> = raw_page
+        .bars
+        .into_iter()
+        .filter(|b| b.close > 0.0)
+        .map(|b| (b.timestamp.div_euclid(86_400_000), b.close))
+        .collect();
+    let mut out = Vec::with_capacity(adj_page.bars.len());
+    for ab in adj_page.bars {
+        if ab.close <= 0.0 {
+            continue;
+        }
+        let day_key = ab.timestamp.div_euclid(86_400_000);
+        if let Some(&rc) = raw_by_day.get(&day_key)
+            && rc > 0.0
+        {
+            out.push((ab.timestamp, ab.close / rc));
+        }
+    }
+    out.sort_by_key(|(t, _)| *t);
+    out
+}
+
+fn normalize_live_profile_id(raw_mode: &str) -> &'static str {
+    match raw_mode.trim() {
+        "legacy" | "baseline_v321" => "baseline_v321",
+        "cand_c_v321" => "cand_c_v321",
+        "u5_price_vol" => "u5_price_vol",
+        _ => "winning_unified",
+    }
+}
+
+fn convert_campaign_record(c: AutonomousCampaignRecord) -> AutonomousCampaignDto {
+    AutonomousCampaignDto {
+        campaign_id: c.campaign_id,
+        trade_id: c.trade_id,
+        ticker: c.ticker,
+        cycle_code: c.cycle_code,
+        playbook: c.playbook,
+        pit_money_tier: c.pit_money_tier,
+        nine_ball_ceiling_at_entry: c.nine_ball_ceiling_at_entry,
+        leading_ball_at_entry: c.leading_ball_at_entry,
+        entry_date: c.entry_date,
+        entry_timestamp_ms: to_ms(c.entry_timestamp),
+        exit_date: c.exit_date,
+        exit_timestamp_ms: c.exit_timestamp.map(to_ms),
+        is_open: c.is_open,
+        bars_held: c.bars_held,
+        max_tranche_reached: c.max_tranche_reached,
+        scaled_out_partial: c.scaled_out_partial,
+        floor_lock_delays: c.floor_lock_delays,
+        adj_initial_entry: c.adj_initial_entry,
+        raw_initial_entry_vnd: c.raw_initial_entry_vnd,
+        adj_avg_entry: c.adj_avg_entry,
+        raw_avg_entry_vnd: c.raw_avg_entry_vnd,
+        adj_initial_sl: c.adj_initial_sl,
+        raw_initial_sl_vnd: c.raw_initial_sl_vnd,
+        adj_target_price: c.adj_target_price,
+        raw_target_price_vnd: c.raw_target_price_vnd,
+        adj_exit_or_mark_price: c.adj_exit_or_mark_price,
+        raw_exit_or_mark_price_vnd: c.raw_exit_or_mark_price_vnd,
+        highest_adj_since_entry: c.highest_adj_since_entry,
+        campaign_cost_vnd: c.campaign_cost_vnd,
+        net_pnl_vnd: c.net_pnl_vnd,
+        return_pct: c.return_pct,
+        r_multiple: c.r_multiple,
+        exit_reason_label: c.exit_reason_label,
+        entry_rationale_vi: c.entry_rationale_vi,
+        exit_rationale_vi: c.exit_rationale_vi,
+        journal_seqs: c.journal_seqs,
+        sl_ratchet_points: c
+            .sl_ratchet_points
+            .into_iter()
+            .map(|p| AutonomousSlRatchetPointDto {
+                timestamp_ms: to_ms(p.timestamp),
+                date: p.date,
+                adj_stop_loss: p.adj_stop_loss,
+                raw_stop_loss_vnd: p.raw_stop_loss_vnd,
+                label: p.label,
+            })
+            .collect(),
+    }
+}
+
+fn convert_armed_order(o: ArmedNextSessionOrder) -> AutonomousArmedOrderDto {
+    AutonomousArmedOrderDto {
+        priority_rank: o.priority_rank,
+        action_kind: o.action_kind,
+        side: o.side,
+        campaign_id: o.campaign_id,
+        signal_date: o.signal_date,
+        signal_timestamp_ms: to_ms(o.signal_timestamp),
+        ticker: o.ticker,
+        exchange: o.exchange,
+        playbook: o.playbook,
+        pit_money_tier: o.pit_money_tier,
+        nine_ball_ceiling: o.nine_ball_ceiling,
+        leading_ball: o.leading_ball,
+        tranche_label: o.tranche_label,
+        nominal_shares: o.nominal_shares,
+        settled_shares_t1: o.settled_shares_t1,
+        total_held_shares: o.total_held_shares,
+        raw_order_price_vnd: o.raw_order_price_vnd,
+        raw_max_ato_chase_vnd: o.raw_max_ato_chase_vnd,
+        max_gap_chase_pct: o.max_gap_chase_pct,
+        raw_avg_entry_vnd: o.raw_avg_entry_vnd,
+        raw_stop_loss_vnd: o.raw_stop_loss_vnd,
+        raw_target_price_vnd: o.raw_target_price_vnd,
+        adj_order_price: o.adj_order_price,
+        adj_stop_loss: o.adj_stop_loss,
+        adj_target_price: o.adj_target_price,
+        estimated_gross_vnd: o.estimated_gross_vnd,
+        estimated_fee_tax_vnd: o.estimated_fee_tax_vnd,
+        risk_pct: o.risk_pct,
+        net_rr_ratio: o.net_rr_ratio,
+        current_return_pct: o.current_return_pct,
+        current_r_multiple: o.current_r_multiple,
+        latest_sl_ratchet_label: o.latest_sl_ratchet_label,
+        pit_quarter_label: o.pit_quarter_label,
+        pit_roe_pct: o.pit_roe_pct,
+        pit_eps_yoy_pct: o.pit_eps_yoy_pct,
+        pit_dilution_pct: o.pit_dilution_pct,
+        rationale_vi: o.rationale_vi,
+    }
+}
+
+type LiveInspectorCacheMap = HashMap<(String, String, u128), AutonomousInspectorBundleDto>;
+
+fn live_inspector_cache() -> &'static Mutex<LiveInspectorCacheMap> {
+    static CACHE: OnceLock<Mutex<LiveInspectorCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn eod_synced_store_paths() -> &'static Mutex<HashSet<String>> {
+    static PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Clears the live-computed `AutonomousInspectorBundleDto` cache (invoked automatically after EOD sync).
+pub fn invalidate_autonomous_inspector_live_cache() {
+    if let Ok(mut guard) = live_inspector_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Marks `db_path` as freshly synchronized via `"Đồng Bộ Chốt Phiên 15:05"` so subsequent
+/// `load_or_refresh_inspector_bundle` calls recompute `"Tờ Lệnh Sáng T+1"` live from `market_store`
+/// even when `HOSE:VNINDEX` date already equalled the bundled JSON's `end_date` (same-day intraday -> 15:05 close).
+pub fn mark_eod_sync_completed_for_store(db_path: &Path) {
+    invalidate_autonomous_inspector_live_cache();
+    if let Ok(mut guard) = eod_synced_store_paths().lock() {
+        guard.insert(db_path.display().to_string());
+    }
+}
+
+fn sqlite_family_mtime_ms_for(db_path: &Path) -> u128 {
+    let mut latest = 0_u128;
+    let base = db_path.as_os_str().to_string_lossy();
+    for cand in [
+        db_path.to_path_buf(),
+        PathBuf::from(format!("{base}-wal")),
+        PathBuf::from(format!("{base}-shm")),
+    ] {
+        if let Ok(meta) = std::fs::metadata(cand)
+            && let Ok(mod_t) = meta.modified()
+            && let Ok(dur) = mod_t.duration_since(UNIX_EPOCH)
+        {
+            latest = latest.max(dur.as_millis());
+        }
+    }
+    latest
+}
+
+fn latest_vnindex_ymd_in_store(market_store: &SqliteMarketStore) -> Option<String> {
+    let vni_key = SymbolKey::new("HOSE", "VNINDEX").ok()?;
+    let page = market_store
+        .query_bars(
+            &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits),
+            BarQueryMode::Init,
+            5,
+        )
+        .ok()?;
+    page.bars
+        .last()
+        .map(|b| format_utc_date(b.timestamp.div_euclid(1_000)))
+}
+
+fn config_for_profile(
+    profile_key: &str,
+    wfo_report: Option<&MultiCycleWalkForwardReport>,
+    extend_to_live_end: bool,
+) -> AutonomousSimConfig {
+    let mut cfg = match profile_key {
+        "baseline_v321" => AutonomousSimConfig::v321_baseline(),
+        "cand_c_v321" => AutonomousSimConfig::v321_unified_cand_c(),
+        "u5_price_vol" => AutonomousSimConfig {
+            u6_pit_fundamental_mode: sumi_core::backtest::PitFundamentalFilterMode::Off,
+            ..AutonomousSimConfig::default()
+        },
+        _ => wfo_report
+            .map(|w| w.winning_config.clone())
+            .unwrap_or_default(),
+    };
+    if extend_to_live_end {
+        cfg.end_ymd = cfg.end_ymd.max((2099, 12, 31));
+    }
+    cfg
+}
+
+/// Loads `AutonomousInspectorBundleDto` from `dirs`, automatically recomputing a fresh live report
+/// from `market_store` whenever `HOSE:VNINDEX` in `market_store` has a newer bar date than the
+/// bundled JSON's `end_date` (or when reading a pre-v3.3 JSON missing `armed_next_session_orders`
+/// while holding open end-of-period positions).
+pub fn load_or_refresh_inspector_bundle(
+    market_store: &SqliteMarketStore,
+    profile_key: &str,
+    dirs: &[PathBuf],
+) -> DesktopResult<AutonomousInspectorBundleDto> {
+    let wfo_report: Option<MultiCycleWalkForwardReport> =
+        read_json_from_dirs(dirs, "wfo_multi_cycle_report.json");
+    let ablation_ladder: Option<AblationLadderReport> =
+        read_json_from_dirs(dirs, "ablation_ladder_report.json");
+
+    let (file_candidates, label_vi): (&[&str], &str) = match profile_key {
+        "baseline_v321" => (
+            &["baseline_v321_report.json"],
+            "Baseline v3.2.1 gốc (Trước tinh chỉnh 7 xung đột)",
+        ),
+        "cand_c_v321" => (
+            &["cand_c_v321_report.json", "winning_unified_report.json"],
+            "Mốc đối chứng CAND_C v3.2.1+ (Max 10 CP · Chốt 50%)",
+        ),
+        "u5_price_vol" => (
+            &["cand_a_u5_report.json"],
+            "Thuần Giá–Khối Lượng U5 (CAND_A · Trước U6 PIT BCTC)",
+        ),
+        _ => (
+            &["winning_unified_report.json"],
+            "Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)",
+        ),
+    };
+
+    let mut loaded_rep: Option<AutonomousSimReport> = None;
+    for fname in file_candidates {
+        if let Some(r) = read_json_from_dirs(dirs, fname) {
+            loaded_rep = Some(r);
+            break;
+        }
+    }
+
+    let db_path_key = market_store.path().display().to_string();
+    let eod_synced_in_session = eod_synced_store_paths()
+        .lock()
+        .is_ok_and(|g| g.contains(&db_path_key));
+    let vni_latest = latest_vnindex_ymd_in_store(market_store);
+    let json_is_stale_or_missing_armed = eod_synced_in_session
+        || match (&loaded_rep, &vni_latest) {
+            (None, _) => true,
+            (Some(r), Some(vni_d)) if vni_d.as_str() > r.end_date.as_str() => true,
+            (Some(r), _)
+                if r.armed_next_session_orders.is_empty()
+                    && r.campaigns.iter().any(|c| c.is_open) =>
+            {
+                true
+            }
+            _ => false,
+        };
+
+    if json_is_stale_or_missing_armed && market_store.path().is_file() {
+        let mtime = sqlite_family_mtime_ms_for(market_store.path());
+        let cache_key = (
+            market_store.path().display().to_string(),
+            profile_key.to_owned(),
+            mtime,
+        );
+        if mtime > 0
+            && let Ok(guard) = live_inspector_cache().lock()
+            && let Some(cached) = guard.get(&cache_key)
+        {
+            return Ok(cached.clone());
+        }
+
+        match sumi_cli::engine::build_autonomous_trader_sim_from_store(
+            Some(market_store.path()),
+            sumi_core::scanner::PitQuarterConfig::default(),
+        ) {
+            Ok(sim) => {
+                let cfg = config_for_profile(profile_key, wfo_report.as_ref(), true);
+                let live_rep = sim.run(&cfg);
+                let live_lbl = format!("{label_vi} · Tự động cập nhật Live EOD");
+                let mut bundle = build_inspector_bundle_from_report(
+                    profile_key,
+                    &live_lbl,
+                    live_rep,
+                    market_store,
+                    wfo_report,
+                    ablation_ladder,
+                );
+                bundle.is_live_auto_refreshed = true;
+                if mtime > 0
+                    && let Ok(mut guard) = live_inspector_cache().lock()
+                {
+                    if guard.len() >= 8 {
+                        guard.clear();
+                    }
+                    guard.insert(cache_key, bundle.clone());
+                }
+                return Ok(bundle);
+            }
+            Err(err) => {
+                if loaded_rep.is_none() {
+                    return Err(DesktopError::Internal(err));
+                }
+            }
+        }
+    }
+
+    let rep = loaded_rep.ok_or_else(|| {
+        DesktopError::Internal(
+            "Không tìm thấy dữ liệu bằng chứng JSON hoặc kho sumi_market.db hợp lệ".to_owned(),
+        )
+    })?;
+
+    Ok(build_inspector_bundle_from_report(
+        profile_key,
+        label_vi,
+        rep,
+        market_store,
+        wfo_report,
+        ablation_ladder,
+    ))
+}
+
+#[tauri::command]
+pub async fn autonomous_inspector_load_cmd(
+    state: State<'_, AppState>,
+    profile: Option<String>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
+    let profile_key = profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("winning_unified")
+        .to_owned();
+    let market_store = state.market_store.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = discover_evidence_dirs();
+        load_or_refresh_inspector_bundle(&market_store, &profile_key, &dirs)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))?
+}
+
+#[tauri::command]
+pub async fn autonomous_inspector_run_live_cmd(
+    state: State<'_, AppState>,
+    dialect: Option<String>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
+    let market_store = state.market_store.clone();
+    let canonical_profile =
+        normalize_live_profile_id(dialect.as_deref().unwrap_or("winning_unified"));
+
+    tokio::task::spawn_blocking(move || {
+        invalidate_autonomous_inspector_live_cache();
+        let dirs = discover_evidence_dirs();
+        let wfo_report: Option<MultiCycleWalkForwardReport> =
+            read_json_from_dirs(&dirs, "wfo_multi_cycle_report.json");
+        let ablation_ladder: Option<AblationLadderReport> =
+            read_json_from_dirs(&dirs, "ablation_ladder_report.json");
+
+        let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store(
+            Some(market_store.path()),
+            sumi_core::scanner::PitQuarterConfig::default(),
+        )
+        .map_err(DesktopError::Internal)?;
+
+        let label_vi = match canonical_profile {
+            "baseline_v321" => "Chạy Trực Tiếp · Baseline v3.2.1 (Read-Only)",
+            "cand_c_v321" => "Chạy Trực Tiếp · CAND_C v3.2.1+ (Read-Only)",
+            "u5_price_vol" => "Chạy Trực Tiếp · Thuần Giá–KL U5 CAND_A (Read-Only)",
+            _ => "Chạy Trực Tiếp · Hợp Nhất Chiến Thắng v3.3 + U6 PIT BCTC (Read-Only)",
+        };
+        let cfg = config_for_profile(canonical_profile, wfo_report.as_ref(), true);
+
+        let rep = sim.run(&cfg);
+        let mut bundle = build_inspector_bundle_from_report(
+            canonical_profile,
+            label_vi,
+            rep,
+            &market_store,
+            wfo_report,
+            ablation_ladder,
+        );
+        bundle.is_live_auto_refreshed = true;
+        Ok(bundle)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(format!("Live sim worker join error: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumi_core::backtest::{BacktestEquityPoint, TraderJournalEntry};
+
+    #[test]
+    fn inspector_bundle_converts_seconds_to_ms_and_synthesizes_legacy_campaigns() {
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        let vni_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let vni_key = SeriesKey::new(&vni_sym, Interval::D1, Adjustment::Splits);
+        let t1_sec = 1_704_153_600_i64; // 2024-01-02
+        let t2_sec = t1_sec + 86_400 * 10;
+        store
+            .upsert_bars(
+                &vni_key,
+                &[
+                    sumi_data::OhlcvBar::new(
+                        t1_sec * 1_000,
+                        1_130.0,
+                        1_135.0,
+                        1_128.0,
+                        1_132.0,
+                        500_000_000.0,
+                    ),
+                    sumi_data::OhlcvBar::new(
+                        t2_sec * 1_000,
+                        1_160.0,
+                        1_168.0,
+                        1_155.0,
+                        1_165.96,
+                        520_000_000.0,
+                    ),
+                ],
+                "test",
+                Some(true),
+            )
+            .unwrap();
+
+        // Insert 2:1 split-adjusted (`48,000`) vs raw (`96,000`) FPT bars to verify legacy split interpolation!
+        let fpt_sym = SymbolKey::new("HOSE", "FPT").unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_sym, Interval::D1, Adjustment::Splits),
+                &[
+                    sumi_data::OhlcvBar::new(
+                        t1_sec * 1_000,
+                        48_000.0,
+                        48_500.0,
+                        47_500.0,
+                        48_000.0,
+                        1_000_000.0,
+                    ),
+                    sumi_data::OhlcvBar::new(
+                        t2_sec * 1_000,
+                        153_000.0,
+                        154_000.0,
+                        151_000.0,
+                        153_000.0,
+                        1_200_000.0,
+                    ),
+                ],
+                "test",
+                Some(true),
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_sym, Interval::D1, Adjustment::Unadjusted),
+                &[
+                    sumi_data::OhlcvBar::new(
+                        t1_sec * 1_000,
+                        96_000.0,
+                        97_000.0,
+                        95_000.0,
+                        96_000.0,
+                        500_000.0,
+                    ),
+                    sumi_data::OhlcvBar::new(
+                        t2_sec * 1_000,
+                        153_000.0,
+                        154_000.0,
+                        151_000.0,
+                        153_000.0,
+                        1_200_000.0,
+                    ),
+                ],
+                "test",
+                Some(true),
+            )
+            .unwrap();
+
+        let rep = AutonomousSimReport {
+            config: AutonomousSimConfig::default(),
+            start_date: "2024-01-02".to_owned(),
+            end_date: "2024-01-12".to_owned(),
+            total_sessions: 2,
+            initial_cash_vnd: 1_000_000_000.0,
+            final_nav_vnd: 1_085_000_000.0,
+            final_cash_vnd: 1_085_000_000.0,
+            final_receivable_cash_vnd: 0.0,
+            available_cash_t1_vnd: 1_085_000_000.0,
+            latest_nine_ball_ceiling: "3/3".to_owned(),
+            latest_leading_ball: "GROUP_2_DT1".to_owned(),
+            latest_bbs20_pct: 68.5,
+            total_return_pct: 8.5,
+            cagr_pct: 12.0,
+            max_drawdown_pct: 2.1,
+            sharpe_ratio: 1.4,
+            sortino_ratio: 1.9,
+            calmar_ratio: 5.7,
+            vnindex_total_return_pct: 3.0,
+            vnindex_cagr_pct: 5.0,
+            vnindex_max_drawdown_pct: 1.5,
+            total_closed_trades: 1,
+            win_rate_pct: 100.0,
+            profit_factor: 9.99,
+            expectancy_r: 2.1,
+            total_fees_and_taxes_vnd: 500_000.0,
+            total_tranche_2_adds: 0,
+            total_tranche_3_adds: 0,
+            total_rescue_half_cuts: 0,
+            total_floor_lock_delays: 0,
+            avg_concurrent_positions: 1.0,
+            max_concurrent_positions_reached: 1,
+            playbook_trade_counts: HashMap::from([("S10".to_owned(), 1)]),
+            cycle_scores: Vec::new(),
+            pit_quarter_count: 1,
+            sample_pit_quarters: Vec::new(),
+            equity_curve: vec![
+                BacktestEquityPoint {
+                    bar_index: 0,
+                    timestamp: t1_sec,
+                    equity: 1_000_000_000.0,
+                    cash: 850_000_000.0,
+                    drawdown_abs: 0.0,
+                    underwater_pct: 0.0,
+                    position_qty: 1.0,
+                },
+                BacktestEquityPoint {
+                    bar_index: 1,
+                    timestamp: t2_sec,
+                    equity: 1_085_000_000.0,
+                    cash: 1_085_000_000.0,
+                    drawdown_abs: 0.0,
+                    underwater_pct: 0.0,
+                    position_qty: 0.0,
+                },
+            ],
+            closed_trades: Vec::new(),
+            journal: vec![
+                TraderJournalEntry {
+                    seq: 1,
+                    campaign_id: 0,
+                    date: "2024-01-02".to_owned(),
+                    timestamp: t1_sec,
+                    signal_bar_ts: None,
+                    cycle_code: "C5_2023_2026".to_owned(),
+                    action_kind: "BUY_LO_1".to_owned(),
+                    ticker: "HOSE:FPT".to_owned(),
+                    playbook: "S10".to_owned(),
+                    pit_money_tier: "DT1".to_owned(),
+                    nine_ball_ceiling: "3/3".to_owned(),
+                    leading_ball: "GROUP_2_DT1".to_owned(),
+                    tranche_label: "Mở Lô 1/3".to_owned(),
+                    nominal_shares: 1_500.0,
+                    raw_exec_price_vnd: 96_000.0,
+                    adj_exec_price: None,
+                    raw_avg_entry_vnd: None,
+                    adj_avg_entry: None,
+                    raw_stop_loss_vnd: None,
+                    adj_stop_loss: None,
+                    raw_target_price_vnd: None,
+                    adj_target_price: None,
+                    adj_sma50_at_bar: None,
+                    gross_value_vnd: 144_000_000.0,
+                    fee_and_tax_vnd: 216_000.0,
+                    realized_pnl_vnd: None,
+                    realized_return_pct: None,
+                    cash_after_vnd: 855_784_000.0,
+                    nav_after_vnd: 1_000_000_000.0,
+                    active_positions_after: 1,
+                    rationale_vi: "Tam Hợp S10".to_owned(),
+                },
+                TraderJournalEntry {
+                    seq: 2,
+                    campaign_id: 0,
+                    date: "2024-01-12".to_owned(),
+                    timestamp: t2_sec,
+                    signal_bar_ts: None,
+                    cycle_code: "C5_2023_2026".to_owned(),
+                    action_kind: "EXIT_ALL".to_owned(),
+                    ticker: "HOSE:FPT".to_owned(),
+                    playbook: "S10".to_owned(),
+                    pit_money_tier: "DT1".to_owned(),
+                    nine_ball_ceiling: "3/3".to_owned(),
+                    leading_ball: "GROUP_2_DT1".to_owned(),
+                    tranche_label: "Đóng toàn bộ".to_owned(),
+                    nominal_shares: 1_500.0,
+                    raw_exec_price_vnd: 153_000.0,
+                    adj_exec_price: None,
+                    raw_avg_entry_vnd: None,
+                    adj_avg_entry: None,
+                    raw_stop_loss_vnd: None,
+                    adj_stop_loss: None,
+                    raw_target_price_vnd: None,
+                    adj_target_price: None,
+                    adj_sma50_at_bar: None,
+                    gross_value_vnd: 229_500_000.0,
+                    fee_and_tax_vnd: 573_750.0,
+                    realized_pnl_vnd: Some(84_710_250.0),
+                    realized_return_pct: Some(58.7),
+                    cash_after_vnd: 855_784_000.0,
+                    nav_after_vnd: 1_085_000_000.0,
+                    active_positions_after: 0,
+                    rationale_vi: "Gãy SMA50".to_owned(),
+                },
+            ],
+            campaigns: Vec::new(),
+            armed_next_session_orders: Vec::new(),
+        };
+
+        let bundle = build_inspector_bundle_from_report(
+            "winning_unified",
+            "Test Profile",
+            rep,
+            &store,
+            None,
+            None,
+        );
+        assert_eq!(bundle.equity_curve.len(), 2);
+        assert_eq!(bundle.equity_curve[0].timestamp_ms, t1_sec * 1_000);
+        assert!((bundle.equity_curve[0].invested_pct - 15.0).abs() < 1e-6);
+        assert!((bundle.equity_curve[1].vnindex_nav_vnd - 1_030_000_000.0).abs() < 1_000.0);
+        assert_eq!(bundle.campaigns.len(), 1);
+        assert!(!bundle.campaigns[0].is_open);
+        assert_eq!(bundle.journal[0].campaign_id, 1);
+        assert_eq!(bundle.journal[1].campaign_id, 1);
+        assert!(
+            (bundle.journal[0].adj_exec_price - 48_000.0).abs() < 1e-6,
+            "Legacy JSON fallback must interpolate 0.5x split factor from SqliteMarketStore"
+        );
+        assert!((bundle.campaigns[0].adj_initial_entry - 48_000.0).abs() < 1e-6);
+        assert_eq!(normalize_live_profile_id("legacy"), "baseline_v321");
+        assert_eq!(normalize_live_profile_id("baseline_v321"), "baseline_v321");
+        assert_eq!(normalize_live_profile_id("cand_c_v321"), "cand_c_v321");
+        assert_eq!(normalize_live_profile_id("unified"), "winning_unified");
+    }
+
+    #[test]
+    fn load_or_refresh_auto_recomputes_when_vnindex_advances_past_stale_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("sumi_market.db");
+        let ev_dir = tmp.path().join("evidence");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let base_ms = 1_760_054_400_000_i64; // 2025-10-10 UTC
+        for (ex, sym, is_idx) in [("HOSE", "VNINDEX", true), ("HOSE", "FPT", false)] {
+            let key = SymbolKey::new(ex, sym).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    ex, sym, is_idx,
+                ))
+                .unwrap();
+            let bars: Vec<sumi_data::OhlcvBar> = (0..130_i64)
+                .map(|i| {
+                    let px = if is_idx {
+                        1_220.0 + (i as f64) * 2.0
+                    } else {
+                        95_000.0 + (i as f64) * 400.0
+                    };
+                    sumi_data::OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        px - 150.0,
+                        px + 300.0,
+                        px - 200.0,
+                        px,
+                        1_500_000.0,
+                    )
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+            if !is_idx {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                        &bars,
+                        "test",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Write a deliberately STALE `winning_unified_report.json` (`end_date = 2025-12-01`)
+        // while `HOSE:VNINDEX` in `store` is already at `2026-02-16`!
+        let stale_rep = AutonomousSimReport {
+            config: AutonomousSimConfig::default(),
+            start_date: "2025-10-10".to_owned(),
+            end_date: "2025-12-01".to_owned(),
+            total_sessions: 35,
+            initial_cash_vnd: 1_000_000_000.0,
+            final_nav_vnd: 1_000_000_000.0,
+            final_cash_vnd: 1_000_000_000.0,
+            final_receivable_cash_vnd: 0.0,
+            available_cash_t1_vnd: 1_000_000_000.0,
+            latest_nine_ball_ceiling: "1/3".to_owned(),
+            latest_leading_ball: "NONE".to_owned(),
+            latest_bbs20_pct: 40.0,
+            total_return_pct: 0.0,
+            cagr_pct: 0.0,
+            max_drawdown_pct: 0.0,
+            sharpe_ratio: 0.0,
+            sortino_ratio: 0.0,
+            calmar_ratio: 0.0,
+            vnindex_total_return_pct: 0.0,
+            vnindex_cagr_pct: 0.0,
+            vnindex_max_drawdown_pct: 0.0,
+            total_closed_trades: 0,
+            win_rate_pct: 0.0,
+            profit_factor: 0.0,
+            expectancy_r: 0.0,
+            total_fees_and_taxes_vnd: 0.0,
+            total_tranche_2_adds: 0,
+            total_tranche_3_adds: 0,
+            total_rescue_half_cuts: 0,
+            total_floor_lock_delays: 0,
+            avg_concurrent_positions: 0.0,
+            max_concurrent_positions_reached: 0,
+            playbook_trade_counts: HashMap::new(),
+            cycle_scores: Vec::new(),
+            pit_quarter_count: 1,
+            sample_pit_quarters: Vec::new(),
+            equity_curve: Vec::new(),
+            closed_trades: Vec::new(),
+            journal: Vec::new(),
+            campaigns: Vec::new(),
+            armed_next_session_orders: Vec::new(),
+        };
+        std::fs::write(
+            ev_dir.join("winning_unified_report.json"),
+            serde_json::to_string(&stale_rep).unwrap(),
+        )
+        .unwrap();
+
+        invalidate_autonomous_inspector_live_cache();
+        let refreshed = load_or_refresh_inspector_bundle(
+            &store,
+            "winning_unified",
+            std::slice::from_ref(&ev_dir),
+        )
+        .unwrap();
+        assert!(
+            refreshed.is_live_auto_refreshed,
+            "Must auto-refresh live report when VNINDEX in market_store is newer than bundled JSON end_date"
+        );
+        assert!(
+            refreshed.end_date.as_str() > "2025-12-01",
+            "Refreshed end_date ({}) must match live VNINDEX rather than stale 2025-12-01",
+            refreshed.end_date
+        );
+
+        // Even when bundled JSON `end_date` ALREADY equals `VNINDEX` latest date (same-day intraday -> 15:05 close),
+        // `mark_eod_sync_completed_for_store` MUST force live recomputation instead of serving static JSON!
+        let mut same_day_json = stale_rep;
+        same_day_json.end_date = refreshed.end_date.clone();
+        same_day_json.final_nav_vnd = 777_777_777.0;
+        std::fs::write(
+            ev_dir.join("winning_unified_report.json"),
+            serde_json::to_string(&same_day_json).unwrap(),
+        )
+        .unwrap();
+        mark_eod_sync_completed_for_store(store.path());
+        let same_day_refreshed =
+            load_or_refresh_inspector_bundle(&store, "winning_unified", &[ev_dir]).unwrap();
+        assert!(
+            same_day_refreshed.is_live_auto_refreshed
+                && (same_day_refreshed.final_nav_vnd - 777_777_777.0).abs() > 1.0,
+            "Same-day 15:05 EOD sync must recompute live report from market_store rather than serving static JSON"
+        );
+    }
+}

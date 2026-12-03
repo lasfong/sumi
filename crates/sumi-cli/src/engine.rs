@@ -25,7 +25,7 @@ use sumi_data::{
 };
 use sumi_yumeko_bridge::{
     ExportedVerdictReceipt, KT01GateVerdictV1, TopDownSymbolContextDto, YumekoReadOnlyBridge,
-    evaluate_kt01_gate, export_kt01_verdict_to_disk,
+    evaluate_kt01_gate_with_pit_context, export_kt01_verdict_to_disk,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,13 +270,53 @@ pub fn analyze_kt01_headless(
         .map(|r| r.bars)
         .filter(|v| v.len() >= 20);
 
-    let verdict = evaluate_kt01_gate(
+    let pit_cut_ms = effective_as_of_str
+        .as_deref()
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms)
+        .or_else(|| daily_bars.last().map(|b| b.timestamp))
+        .unwrap_or(i64::MAX / 4);
+    let pit_records = store
+        .as_ref()
+        .and_then(|s| {
+            s.query_pit_quarterly_fundamentals_at(&sym.symbol, pit_cut_ms)
+                .ok()
+        })
+        .unwrap_or_default();
+    let vnindex_bars = store
+        .as_ref()
+        .and_then(|s| {
+            let vk = SymbolKey::new("HOSE", "VNINDEX").ok()?;
+            s.query_bars(
+                &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                h1_query_mode,
+                260,
+            )
+            .ok()
+        })
+        .map(|r| r.bars)
+        .filter(|v| v.len() >= 25);
+    let unadj_close = store
+        .as_ref()
+        .and_then(|s| {
+            s.query_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+                h1_query_mode,
+                1,
+            )
+            .ok()
+        })
+        .and_then(|r| r.bars.last().map(|b| b.close));
+
+    let verdict = evaluate_kt01_gate_with_pit_context(
         &sym.ticker(),
         &daily_bars,
         hourly_bars.as_deref(),
         None,
         Some(&topdown),
         effective_as_of_str.as_deref(),
+        (!pit_records.is_empty()).then_some(pit_records.as_slice()),
+        vnindex_bars.as_deref(),
+        unadj_close,
     )
     .map_err(|e| e.to_string())?;
 
@@ -895,6 +935,9 @@ pub fn build_autonomous_trader_sim_from_store(
 
     let bridge = YumekoReadOnlyBridge::discover_default();
     let bridge_ok = bridge.is_available();
+    let pit_funda_by_sym = store
+        .load_all_pit_quarterly_fundamentals()
+        .unwrap_or_default();
 
     let hits = store
         .search_local_symbols("", None, 2_000)
@@ -905,10 +948,10 @@ pub fn build_autonomous_trader_sim_from_store(
         if h.market_type == "index"
             || h.market_type == "futures"
             || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            || sumi_data::ResolvedSymbol::is_vn_market_index_symbol(&h.symbol)
+            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+            || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&h.symbol)
         {
-            continue;
-        }
-        if sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol) {
             continue;
         }
         let Ok(sym_key) = SymbolKey::parse(&h.ticker) else {
@@ -917,7 +960,7 @@ pub fn build_autonomous_trader_sim_from_store(
         let Ok(adj_res) = store.query_bars(
             &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
             BarQueryMode::Init,
-            7_000,
+            8_000,
         ) else {
             continue;
         };
@@ -928,7 +971,7 @@ pub fn build_autonomous_trader_sim_from_store(
             .query_bars(
                 &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
                 BarQueryMode::Init,
-                7_000,
+                8_000,
             )
             .map(|r| r.bars)
             .unwrap_or_default();
@@ -993,6 +1036,24 @@ pub fn build_autonomous_trader_sim_from_store(
             }
         }
 
+        let pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> = pit_funda_by_sym
+            .get(&sym_key.symbol)
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| sumi_core::backtest::PitFundamentalObs {
+                        fiscal_year: r.fiscal_year,
+                        fiscal_quarter: r.fiscal_quarter,
+                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                        eps_ttm: r.eps_ttm,
+                        eps_yoy_pct: r.eps_yoy_pct,
+                        roe_pct: r.roe_pct,
+                        net_profit_yoy_pct: r.net_profit_yoy_pct,
+                        dilution_pct: r.dilution_pct,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         inputs.push(sumi_core::backtest::AutonomousSymbolInput {
             ticker: h.ticker,
             symbol: sym_key.symbol,
@@ -1001,6 +1062,7 @@ pub fn build_autonomous_trader_sim_from_store(
             adjusted_candles: adj_candles,
             raw_unadjusted_candles: raw_candles,
             qmv_real_by_ts,
+            pit_fundamentals,
         });
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v3.2.1 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
+# Sumi Supercharts v3.3.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
 #   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` CLI
@@ -49,7 +49,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-3.2.1}"
+VERSION="${VERSION:-3.3.0}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."
@@ -90,6 +90,18 @@ chmod +x "${STAGE_APP}/Contents/MacOS/sumi"
 ICON_SRC="${REPO_ROOT}/crates/sumi-desktop/icons/icon.icns"
 if [[ -f "${ICON_SRC}" ]]; then
   cp "${ICON_SRC}" "${STAGE_APP}/Contents/Resources/icon.icns"
+fi
+
+EVIDENCE_SRC_DIR="${REPO_ROOT}/docs/qa/evidence_vn_2010_2026"
+if [[ -d "${EVIDENCE_SRC_DIR}" ]]; then
+  mkdir -p "${STAGE_APP}/Contents/Resources/evidence_vn_2010_2026"
+  cp "${EVIDENCE_SRC_DIR}"/*.json "${STAGE_APP}/Contents/Resources/evidence_vn_2010_2026/" 2>/dev/null || true
+fi
+
+BCTC_SRC_DIR="${REPO_ROOT}/data/raw/bctc"
+if [[ -d "${BCTC_SRC_DIR}" ]]; then
+  mkdir -p "${STAGE_APP}/Contents/Resources/bctc"
+  cp "${BCTC_SRC_DIR}"/*.csv "${BCTC_SRC_DIR}"/*.json "${STAGE_APP}/Contents/Resources/bctc/" 2>/dev/null || true
 fi
 
 cat > "${STAGE_APP}/Contents/Info.plist" <<EOF

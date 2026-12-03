@@ -288,6 +288,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const exportPngNonce = useWorkspaceStore((s) => s.exportPngNonce)
   const scrollToTimestampCmd = useWorkspaceStore((s) => s.scrollToTimestampCmd)
   const backtestOverlay = useWorkspaceStore((s) => s.backtestOverlay)
+  const inspectedAutonomousCampaign = useWorkspaceStore((s) => s.inspectedAutonomousCampaign)
+  const stepAutonomousCampaignEvent = useWorkspaceStore((s) => s.stepAutonomousCampaignEvent)
+  const clearAutonomousCampaignOverlay = useWorkspaceStore((s) => s.clearAutonomousCampaignOverlay)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
@@ -317,6 +320,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const submitQuickBracket = useWorkspaceStore((s) => s.submitQuickBracket)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
   const bumpDrawingsVersion = useWorkspaceStore((s) => s.bumpDrawingsVersion)
+  const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const lastLiveAlertTsRef = useRef<number>(0)
 
@@ -329,6 +333,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   replayActiveRef.current = isThisPaneReplaying
   const selectedDrawingRef = useRef(selectedDrawing)
   selectedDrawingRef.current = selectedDrawing
+  const consumedScrollNonceRef = useRef<number>(0)
 
   const scheduleSafeResize = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -756,16 +761,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             // Guarantee post-layout paint & non-blank Y-axis in multi-chart grids (fixes BUG-006!)
             scheduleSafeResize()
 
-            // If a trade row requested a deep historical timestamp, scroll immediately now that bars exist.
-            if (pendingScrollTsRef.current !== null) {
-              const targetTs = pendingScrollTsRef.current
-              pendingScrollTsRef.current = null
-              window.requestAnimationFrame(() => {
-                chartRef.current?.scrollToTimestamp(targetTs, 240)
-              })
-            }
-
             // Synchronize authoritative precision & exchange timezone once per ticker without loops (Audit Fix #3)
+            let willResyncPrecision = false
             if (page.symbolInfo && chartRef.current) {
               if (page.symbolInfo.timezone && page.symbolInfo.timezone.includes('/')) {
                 symbolTimezoneRef.current = page.symbolInfo.timezone
@@ -785,6 +782,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 precisionSyncedTickerRef.current !== cur.ticker &&
                 (curSym.pricePrecision !== realPricePrec || curSym.volumePrecision !== realVolPrec)
               ) {
+                willResyncPrecision = true
                 precisionSyncedTickerRef.current = cur.ticker
                 queueMicrotask(() => {
                   if (chartRef.current && paneRef.current.ticker === cur.ticker) {
@@ -798,6 +796,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               } else {
                 precisionSyncedTickerRef.current = cur.ticker
               }
+            }
+
+            // Scroll to requested historical timestamp ONLY after precision sync stabilizes (prevents second `init` from wiping 2010–2016 deep scroll!).
+            if (!willResyncPrecision && pendingScrollTsRef.current !== null) {
+              const targetTs = pendingScrollTsRef.current
+              pendingScrollTsRef.current = null
+              window.requestAnimationFrame(() => {
+                chartRef.current?.scrollToTimestamp(targetTs, 240)
+              })
             }
           }
         } catch {
@@ -979,7 +986,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (!tickerChanged && !intervalChanged && !adjChanged) return
 
     appliedPaneRef.current = { ticker: pane.ticker, interval: pane.interval, adjustment: curAdj }
-    historyLimitRef.current = 1000
+    const ws = useWorkspaceStore.getState()
+    const scrollCmd = ws.scrollToTimestampCmd
+    const autoInsp = ws.inspectedAutonomousCampaign
+    const matchingScrollCmd =
+      scrollCmd &&
+      scrollCmd.nonce !== consumedScrollNonceRef.current &&
+      scrollCmd.slotId === pane.slotId &&
+      (!scrollCmd.ticker || scrollCmd.ticker.toUpperCase() === pane.ticker.toUpperCase())
+        ? scrollCmd
+        : null
+    const matchingAutoInsp =
+      autoInsp && autoInsp.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() && pane.interval === '1D'
+        ? autoInsp
+        : null
+
+    if (matchingScrollCmd) {
+      consumedScrollNonceRef.current = matchingScrollCmd.nonce
+      historyLimitRef.current = Math.max(1000, matchingScrollCmd.requiredHistoryBars ?? 7500)
+      pendingScrollTsRef.current = matchingScrollCmd.timestampMs
+    } else if (matchingAutoInsp) {
+      historyLimitRef.current = 7500
+      if (adjChanged && !tickerChanged && !intervalChanged) {
+        const focusedEv = matchingAutoInsp.events.find((e) => e.seq === matchingAutoInsp.focusedSeq)
+        pendingScrollTsRef.current = focusedEv?.timestampMs ?? matchingAutoInsp.campaign.entryTimestampMs
+      }
+    } else {
+      historyLimitRef.current = 1000
+    }
 
     if (tickerChanged) {
       precisionSyncedTickerRef.current = null
@@ -1047,6 +1081,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     prevYumekoAsOfRef.current = yumekoAsOf
     chartRef.current?.resetData()
   }, [yumekoAsOf])
+
+  // 2e. Reload active chart & VNINDEX benchmark bars after 1-click `"Đồng Bộ Chốt Phiên 15:05"`
+  const prevEodNonceRef = useRef<number>(eodSyncCompletedNonce)
+  useEffect(() => {
+    if (prevEodNonceRef.current === eodSyncCompletedNonce) return
+    prevEodNonceRef.current = eodSyncCompletedNonce
+    if (replayActiveRef.current) return
+    clearAfcForecastCache()
+    void api
+      .getBars({ ticker: 'HOSE:VNINDEX', interval: '1D', mode: 'init', limit: 2500 })
+      .then((benchPage) => {
+        if (benchPage.bars.length > 0) {
+          setVnindexBenchmarkBars(benchPage.bars)
+        }
+      })
+      .catch(() => {})
+    chartRef.current?.resetData()
+  }, [eodSyncCompletedNonce])
 
   // 3. React to theme, chart style, Heikin-Ashi, interval label, and countdown toggle
   const prevStyleRef = useRef(pane.chartStyle)
@@ -1740,21 +1792,221 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     subscribeCallbackRef.current(bar)
   }, [replayStepEvent])
 
-  // 13. Scroll to specific trade timestamp (auto-widens history if trade is older than loaded window, fixes BUG-019!)
+  // 13. Scroll to specific trade timestamp (auto-widens up to 7,500 bars for 16-year 2010–2026 history!)
   useEffect(() => {
-    if (!scrollToTimestampCmd || scrollToTimestampCmd.slotId !== pane.slotId || !chartRef.current) {
+    if (
+      !scrollToTimestampCmd ||
+      scrollToTimestampCmd.nonce === consumedScrollNonceRef.current ||
+      scrollToTimestampCmd.slotId !== pane.slotId ||
+      !chartRef.current
+    ) {
       return
     }
+    if (
+      scrollToTimestampCmd.ticker &&
+      scrollToTimestampCmd.ticker.toUpperCase() !== pane.ticker.toUpperCase()
+    ) {
+      return
+    }
+    consumedScrollNonceRef.current = scrollToTimestampCmd.nonce
     const targetTs = scrollToTimestampCmd.timestampMs
+    const neededBars = Math.max(2500, scrollToTimestampCmd.requiredHistoryBars ?? 2500)
     const dataList = chartRef.current.getDataList()
-    if (dataList.length > 0 && targetTs < dataList[0].timestamp && historyLimitRef.current < 2500) {
-      historyLimitRef.current = 2500
+    if (dataList.length === 0) {
+      historyLimitRef.current = Math.max(historyLimitRef.current, neededBars)
+      pendingScrollTsRef.current = targetTs
+      return
+    }
+    if (targetTs < dataList[0].timestamp && historyLimitRef.current < neededBars) {
+      historyLimitRef.current = neededBars
       pendingScrollTsRef.current = targetTs
       chartRef.current.resetData()
       return
     }
     chartRef.current.scrollToTimestamp(targetTs, 260)
-  }, [scrollToTimestampCmd, pane.slotId])
+  }, [scrollToTimestampCmd, pane.slotId, pane.ticker])
+
+  // 13b. 16-Year Autonomous Trade Inspector Visual Overlays (`autonomous_inspector` group, dual ADJ / RAW!)
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    chart.removeOverlay({ groupId: 'autonomous_inspector' })
+
+    if (
+      !inspectedAutonomousCampaign ||
+      inspectedAutonomousCampaign.campaign.ticker.toUpperCase() !== pane.ticker.toUpperCase() ||
+      pane.interval !== '1D'
+    ) {
+      return
+    }
+
+    const dataList = chart.getDataList()
+    if (dataList.length === 0) return
+
+    const snapBar = (tsMs: number): KLineData => {
+      let lo = 0
+      let hi = dataList.length - 1
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (dataList[mid].timestamp < tsMs) {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      const candA = dataList[lo]
+      const candB = lo > 0 ? dataList[lo - 1] : candA
+      return Math.abs(candB.timestamp - tsMs) <= Math.abs(candA.timestamp - tsMs) ? candB : candA
+    }
+
+    const isAdj = curAdj === 'splits'
+    const camp = inspectedAutonomousCampaign.campaign
+    const events = inspectedAutonomousCampaign.events
+    const fmtPx = (v: number) =>
+      v >= 1000
+        ? `${Math.round(v).toLocaleString('en-US')}đ`
+        : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
+
+    const entryBar = snapBar(camp.entryTimestampMs)
+    const rawEndTs = camp.exitTimestampMs ?? dataList[dataList.length - 1].timestamp
+    const endBar = snapBar(Math.max(entryBar.timestamp, rawEndTs))
+
+    const entryScale =
+      camp.adjInitialEntry > 0 ? camp.rawInitialEntryVnd / camp.adjInitialEntry : 1
+    const initEntry = isAdj ? camp.adjInitialEntry : camp.rawInitialEntryVnd
+    const avgEntry = isAdj ? camp.adjAvgEntry : camp.rawAvgEntryVnd
+    const initSl = isAdj ? camp.adjInitialSl : camp.rawInitialSlVnd
+    const baseTp = isAdj ? camp.adjTargetPrice : camp.rawTargetPriceVnd
+    const wavePeak = isAdj
+      ? camp.highestAdjSinceEntry
+      : Math.max(camp.rawTargetPriceVnd, camp.highestAdjSinceEntry * entryScale)
+    const zoneTopPx = Math.max(baseTp, wavePeak, avgEntry * 1.02)
+    const exitOrMark = isAdj ? camp.adjExitOrMarkPrice : camp.rawExitOrMarkPriceVnd
+    const isProfit = camp.netPnlVnd >= 0
+    const rText = camp.rMultiple !== null ? ` (${camp.rMultiple >= 0 ? '+' : ''}${camp.rMultiple.toFixed(2)}R)` : ''
+    const modeTag = isAdj ? 'ADJ' : 'RAW'
+    const exceededTp = wavePeak > baseTp * 1.005
+
+    chart.createOverlay({
+      name: 'autonomousCampaignZone',
+      groupId: 'autonomous_inspector',
+      paneId: 'candle_pane',
+      lock: true,
+      points: [
+        { timestamp: entryBar.timestamp, value: avgEntry },
+        { timestamp: endBar.timestamp, value: zoneTopPx },
+        { timestamp: entryBar.timestamp, value: initSl },
+        { timestamp: endBar.timestamp, value: exitOrMark },
+        { timestamp: entryBar.timestamp, value: initEntry },
+      ],
+      extendData: {
+        headerText: `${camp.playbook} · ${camp.pitMoneyTier} · 9B ${camp.nineBallCeilingAtEntry} · ${camp.returnPct >= 0 ? '+' : ''}${camp.returnPct.toFixed(1)}%${rText} [${modeTag}]`,
+        tpLabel: exceededTp ? `Đỉnh sóng ${fmtPx(zoneTopPx)} · TP ${fmtPx(baseTp)}` : `TP ${fmtPx(baseTp)}`,
+        entryLabel: `Giá vốn TB ${fmtPx(avgEntry)}`,
+        slLabel: `SL đầu ${fmtPx(initSl)}`,
+        isProfit,
+        isOpen: camp.isOpen,
+      },
+    })
+
+    if (camp.slRatchetPoints.length > 0) {
+      const slPts: Array<{ timestamp: number; value: number }> = []
+      const stepLabels: string[] = []
+      for (const sp of camp.slRatchetPoints) {
+        const b = snapBar(sp.timestampMs)
+        const val = isAdj ? sp.adjStopLoss : sp.rawStopLossVnd
+        if (val <= 0) continue
+        slPts.push({ timestamp: b.timestamp, value: val })
+        stepLabels.push(sp.label)
+      }
+      if (slPts.length > 0) {
+        const lastPt = slPts[slPts.length - 1]
+        if (endBar.timestamp > lastPt.timestamp) {
+          slPts.push({ timestamp: endBar.timestamp, value: lastPt.value })
+          stepLabels.push('')
+        }
+        if (slPts.length >= 2) {
+          chart.createOverlay({
+            name: 'autonomousSlRatchetLine',
+            groupId: 'autonomous_inspector',
+            paneId: 'candle_pane',
+            lock: true,
+            points: slPts,
+            extendData: { stepLabels },
+          })
+        }
+      }
+    }
+
+    const barStackCount = new Map<string, number>()
+    for (const ev of events) {
+      if (isThisPaneReplaying && replay?.cutoffTimestampMs && ev.timestampMs > replay.cutoffTimestampMs) {
+        continue
+      }
+      const b = snapBar(ev.timestampMs)
+      const isBuySide =
+        ev.actionKind === 'BUY_LO_1' || ev.actionKind === 'ADD_LO_2' || ev.actionKind === 'ADD_LO_3'
+      const stackKey = `${b.timestamp}_${isBuySide ? 'B' : 'S'}`
+      const stackIdx = barStackCount.get(stackKey) ?? 0
+      barStackCount.set(stackKey, stackIdx + 1)
+
+      let color = '#089981'
+      let shortAction = ev.trancheLabel || ev.actionKind
+      if (ev.actionKind === 'BUY_LO_1') {
+        color = '#089981'
+        shortAction = 'MUA Lô 1/3'
+      } else if (ev.actionKind === 'ADD_LO_2') {
+        color = '#00BFA5'
+        shortAction = 'BỒI Lô 2/3'
+      } else if (ev.actionKind === 'ADD_LO_3') {
+        color = '#00BFA5'
+        shortAction = 'BỒI Lô 3/3'
+      } else if (ev.actionKind === 'PARTIAL_TP_50') {
+        color = '#2962FF'
+        shortAction = ev.trancheLabel || 'CHỐT SÓNG'
+      } else if (ev.actionKind === 'FLOOR_LOCK_BLOCKED') {
+        color = '#AB47BC'
+        shortAction = 'TẮC SÀN MẤT THANH KHOẢN'
+      } else if (ev.actionKind === 'RESCUE_CUT_SETTLED') {
+        color = '#FF9800'
+        shortAction = 'HẠ TỶ TRỌNG CỨU HỘ'
+      } else if (ev.actionKind === 'EXIT_ALL') {
+        color = (ev.realizedPnlVnd ?? camp.netPnlVnd) >= 0 ? '#10B981' : '#F23645'
+        const retSuffix =
+          ev.realizedReturnPct !== null
+            ? ` (${ev.realizedReturnPct >= 0 ? '+' : ''}${ev.realizedReturnPct.toFixed(1)}%)`
+            : ''
+        shortAction = `THOÁT HẾT${retSuffix}`
+      }
+
+      const execPx = isAdj ? ev.adjExecPrice : ev.rawExecPriceVnd
+      const anchorVal = isBuySide ? Math.min(b.low, execPx > 0 ? execPx : b.low) : Math.max(b.high, execPx > 0 ? execPx : b.high)
+
+      chart.createOverlay({
+        name: 'autonomousEventPin',
+        groupId: 'autonomous_inspector',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ timestamp: b.timestamp, value: anchorVal }],
+        extendData: {
+          actionKind: ev.actionKind,
+          badgeText: `${shortAction} @ ${fmtPx(execPx)}`,
+          color,
+          placeBelow: isBuySide,
+          isFocused: ev.seq === inspectedAutonomousCampaign.focusedSeq,
+          stackOffsetIndex: stackIdx,
+        },
+      })
+    }
+  }, [
+    inspectedAutonomousCampaign,
+    pane.ticker,
+    pane.interval,
+    curAdj,
+    dataReadyNonce,
+    isThisPaneReplaying,
+    replay?.cutoffTimestampMs,
+  ])
 
   // 14. Export PNG snapshot
   useEffect(() => {
@@ -2205,6 +2457,150 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         onDoubleClick={handleCanvasDoubleClick}
         onMouseLeave={() => crosshairBus.publish(pane.slotId, null)}
       >
+        {/* Floating 16-Year Autonomous Trade Inspector HUD (shown when inspecting a historical campaign on 1D) */}
+        {inspectedAutonomousCampaign &&
+          inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+          pane.interval === '1D' && (() => {
+            const camp = inspectedAutonomousCampaign.campaign
+            const evs = inspectedAutonomousCampaign.events
+            const focusedIdx = Math.max(
+              0,
+              evs.findIndex((e) => e.seq === inspectedAutonomousCampaign.focusedSeq),
+            )
+            const focusedEv = evs[focusedIdx] ?? evs[0]
+            if (!focusedEv) return null
+            const isAdj = curAdj === 'splits'
+            const dispExec = isAdj ? focusedEv.adjExecPrice : focusedEv.rawExecPriceVnd
+            const dispSl = isAdj ? focusedEv.adjStopLoss : focusedEv.rawStopLossVnd
+            const dispTp = isAdj ? focusedEv.adjTargetPrice : focusedEv.rawTargetPriceVnd
+            return (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="absolute top-2 right-20 z-20 max-w-[540px] rounded-md px-2.5 py-2 text-[11px] shadow-lg select-text"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 94%, transparent)',
+                  border: '1px solid var(--tv-border)',
+                  backdropFilter: 'blur(6px)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                    <span
+                      className="px-1.5 py-0.5 rounded font-bold text-[10px]"
+                      style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+                    >
+                      SOI LỆNH 16 NĂM #{focusedEv.seq}
+                    </span>
+                    <span className="font-bold">{camp.ticker}</span>
+                    <span
+                      className="px-1 py-0 rounded text-[10px] font-semibold"
+                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#10B981' }}
+                    >
+                      {camp.playbook} · {camp.pitMoneyTier}
+                    </span>
+                    <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      9 Bóng: <b>{focusedEv.nineBallCeiling}</b> ({focusedEv.leadingBall})
+                    </span>
+                    <span
+                      className="px-1 py-0 rounded text-[9.5px] font-semibold"
+                      style={{
+                        backgroundColor: isAdj ? 'rgba(41, 98, 255, 0.16)' : 'rgba(245, 158, 11, 0.18)',
+                        color: isAdj ? '#60A5FA' : '#FBBF24',
+                      }}
+                    >
+                      {isAdj ? 'ADJ Sau chia tách' : 'RAW Khớp gốc'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={focusedIdx <= 0}
+                      onClick={() => stepAutonomousCampaignEvent(-1, pane.slotId)}
+                      className="px-1.5 py-0.5 rounded text-[10px] border cursor-pointer disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-toolbar)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                      title="Bút toán trước trong cùng chiến dịch"
+                    >
+                      ◀ Trước
+                    </button>
+                    <span className="text-[10px] px-0.5" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {focusedIdx + 1}/{evs.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={focusedIdx >= evs.length - 1}
+                      onClick={() => stepAutonomousCampaignEvent(1, pane.slotId)}
+                      className="px-1.5 py-0.5 rounded text-[10px] border cursor-pointer disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-toolbar)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                      title="Bút toán tiếp theo trong cùng chiến dịch"
+                    >
+                      Sau ▶
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearAutonomousCampaignOverlay}
+                      className="ml-0.5 px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-toolbar)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-secondary)',
+                      }}
+                      title="Ẩn lớp phủ soi chiến dịch"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] mb-1">
+                  <span>
+                    Ngày: <b>{focusedEv.date}</b>
+                  </span>
+                  <span>
+                    Lệnh: <b>{focusedEv.trancheLabel}</b> ({focusedEv.actionKind})
+                  </span>
+                  <span>
+                    KL: <b>{Math.round(focusedEv.nominalShares).toLocaleString('en-US')}</b> CP ×{' '}
+                    <b>{Math.round(dispExec).toLocaleString('en-US')}đ</b> ={' '}
+                    <b>{(focusedEv.grossValueVnd / 1_000_000).toFixed(1)}tr</b>
+                  </span>
+                  <span style={{ color: '#F87171' }}>
+                    SL: <b>{Math.round(dispSl).toLocaleString('en-US')}đ</b>
+                  </span>
+                  <span style={{ color: '#34D399' }}>
+                    TP: <b>{Math.round(dispTp).toLocaleString('en-US')}đ</b>
+                  </span>
+                  <span
+                    style={{
+                      color: camp.netPnlVnd >= 0 ? '#10B981' : '#F23645',
+                      fontWeight: 700,
+                    }}
+                  >
+                    Chiến dịch: {camp.netPnlVnd >= 0 ? '+' : ''}
+                    {(camp.netPnlVnd / 1_000_000).toFixed(1)}tr ({camp.returnPct >= 0 ? '+' : ''}
+                    {camp.returnPct.toFixed(1)}%)
+                  </span>
+                </div>
+
+                <div
+                  className="text-[10.5px] leading-snug"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  {focusedEv.rationaleVi}
+                </div>
+              </div>
+            )
+          })()}
+
         {/* Keyboard-accessible Indicator Legend Controls (visually hidden until focused, fixes `BUG-035`) */}
         {pane.indicators.length > 0 && (
           <div

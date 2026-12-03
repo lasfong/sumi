@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::Timeframe;
+use sumi_core::fox_dna::{apply_live_cand_k_gates_to_diagnosis, infer_live_equity_money_tier};
 use sumi_core::indicators::{
     CandlestickPatternKind, MarketProfileConfig, VolumeProfileConfig, compute_anchored_vwap,
     compute_atr, compute_candlestick_patterns_and_scores, compute_session_market_profiles,
@@ -25,7 +27,12 @@ use sumi_core::model::Candle;
 use sumi_core::scanner::breadth::{
     BreadthFeedInput, MarketBreadthSnapshot, RrgQuadrant, compute_market_breadth_and_rrg,
 };
-use sumi_core::scanner::{QmvMoneyTier, QmvSector, QmvSectorGroup, lookup_qmv_profile};
+use sumi_core::scanner::{
+    MarketExposureCeiling, NineBallRotationReport, PitUniverseFeedInput, QmvMarketBreadthBbReport,
+    QmvMoneyTier, QmvSector, QmvSectorGroup, QmvUniverseSymbolFeed,
+    compute_qmv_topdown_radar_with_vnindex, lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
+    resolve_vn_sector_and_group,
+};
 use sumi_core::trading::{
     DomLadderConfig, DomLadderSnapshot, OrderStatus, PositionSide, PracticeDecisionLog,
     SessionDebriefReport, compute_causal_dom_ladder,
@@ -84,6 +91,8 @@ pub struct MarketBreadthRrgResponse {
     pub replay_locked: bool,
     pub snapshot: MarketBreadthSnapshot,
     pub sectors: Vec<SectorHeatmapGroupDto>,
+    pub market_breadth_bb: Option<QmvMarketBreadthBbReport>,
+    pub nine_ball_rotation: Option<NineBallRotationReport>,
     pub elapsed_ms: u64,
 }
 
@@ -156,34 +165,30 @@ pub async fn get_market_breadth_and_rrg(
             "HOSE" | "HNX" | "UPCOM" => Some(scope_clone.as_str()),
             _ => None,
         };
-        let symbols = store.search_local_symbols("", ex_filter, 2_000)?;
+        let symbols = store.search_local_symbols("", ex_filter, 2_500)?;
+        let cutoff_ms_opt = effective_cutoff_secs.map(|s| s.saturating_mul(1_000));
+        let unadj_map = store
+            .load_vn_unadjusted_close_map(cutoff_ms_opt)
+            .unwrap_or_default();
 
         struct OwnedFeed {
             ticker: String,
             symbol: String,
             exchange: String,
+            sector_group: QmvSectorGroup,
+            money_tier: QmvMoneyTier,
+            raw_px: Option<f64>,
             candles: Vec<Candle>,
         }
 
-        let mut owned = Vec::new();
+        let mut owned_all = Vec::new();
         for s in symbols {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
                 || s.symbol.ends_with("F1!")
                 || s.symbol.starts_with("VN30F")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
             {
-                continue;
-            }
-            let prof = lookup_qmv_profile(&s.symbol);
-            let keep = match scope_clone.as_str() {
-                "QMV30" => prof.is_some_and(|p| p.in_qmv30),
-                "QMV60" => prof.is_some_and(|p| p.in_qmv60),
-                "DT1" => prof.is_some_and(|p| p.money_tier == QmvMoneyTier::Dt1),
-                "DT2" => prof.is_some_and(|p| p.money_tier == QmvMoneyTier::Dt2),
-                "DT3" => prof.is_some_and(|p| p.money_tier == QmvMoneyTier::Dt3),
-                _ => true,
-            };
-            if !keep {
                 continue;
             }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
@@ -199,18 +204,104 @@ pub async fn get_market_breadth_and_rrg(
             if page.bars.len() < 30 {
                 continue;
             }
+            let sym_up = s.symbol.to_ascii_uppercase();
+            let prof = lookup_qmv_profile(&sym_up);
+            let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
+            let sg = prof.map_or(fallback_sg, |p| p.sector_group);
+            let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
+            let raw_px = unadj_map
+                .get(&s.ticker)
+                .or_else(|| unadj_map.get(&sym_up))
+                .copied();
+            if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                mt = QmvMoneyTier::Dt3;
+            }
             let candles: Vec<Candle> = page
                 .bars
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            owned.push(OwnedFeed {
+            owned_all.push(OwnedFeed {
                 ticker: s.ticker,
                 symbol: s.symbol,
                 exchange: s.exchange,
+                sector_group: sg,
+                money_tier: mt,
+                raw_px,
                 candles,
             });
         }
+
+        if owned_all.len() >= 100 {
+            let raw_anchors: Vec<Vec<Candle>> = owned_all
+                .iter()
+                .map(|f| match (f.raw_px, f.candles.last()) {
+                    (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
+                        open: rpx,
+                        high: rpx,
+                        low: rpx,
+                        close: rpx,
+                        ..last_c.clone()
+                    }],
+                    _ => Vec::new(),
+                })
+                .collect();
+            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
+                .iter()
+                .zip(raw_anchors.iter())
+                .map(|(f, ra)| PitUniverseFeedInput {
+                    symbol: &f.symbol,
+                    adjusted_candles: &f.candles,
+                    raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
+                })
+                .collect();
+            let dyn_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_inputs, effective_cutoff_secs);
+            for f in &mut owned_all {
+                if let Some(&(t, _)) = dyn_tiers.get(&f.symbol.to_ascii_uppercase()) {
+                    f.money_tier = t;
+                }
+                if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                    && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                {
+                    f.money_tier = QmvMoneyTier::Dt3;
+                }
+            }
+        }
+
+        let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
+            .iter()
+            .map(|f| QmvUniverseSymbolFeed {
+                symbol: &f.symbol,
+                sector_group: f.sector_group,
+                money_tier: f.money_tier,
+                candles: &f.candles,
+                raw_unadjusted_close: f.raw_px,
+            })
+            .collect();
+        let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
+            &radar_feeds,
+            (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
+            effective_cutoff_secs,
+        );
+        drop(radar_feeds);
+
+        let owned: Vec<OwnedFeed> = owned_all
+            .into_iter()
+            .filter(|f| {
+                let prof = lookup_qmv_profile(&f.symbol);
+                match scope_clone.as_str() {
+                    "PIT_DT1_DT2" => matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2),
+                    "PIT_DT1" | "DT1" => f.money_tier == QmvMoneyTier::Dt1,
+                    "DT2" => f.money_tier == QmvMoneyTier::Dt2,
+                    "DT3" => f.money_tier == QmvMoneyTier::Dt3,
+                    "QMV30" => prof.is_some_and(|p| p.in_qmv30),
+                    "QMV60" => prof.is_some_and(|p| p.in_qmv60),
+                    _ => true,
+                }
+            })
+            .collect();
 
         let feeds: Vec<BreadthFeedInput<'_>> = owned
             .iter()
@@ -322,6 +413,8 @@ pub async fn get_market_breadth_and_rrg(
             replay_locked,
             snapshot,
             sectors,
+            market_breadth_bb: Some(market_breadth_bb),
+            nine_ball_rotation: Some(nine_ball_rotation),
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     })
@@ -1433,7 +1526,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     || disp_ticker.starts_with("BINANCE:")
                     || disp_ticker.starts_with("OKX:")
                     || disp_ticker.starts_with("BYBIT:"));
-            let diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+            let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 (!blind_masked).then_some(disp_ticker.as_str()),
                 &candles,
                 vni_candles.as_deref(),
@@ -1442,6 +1535,117 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 None,
                 is_replay_t0,
             );
+            if !blind_masked
+                && !is_replay_t0
+                && let Ok(rep_sym) = SymbolKey::parse(&disp_ticker)
+                && matches!(rep_sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                && !sumi_yumeko_bridge::is_index_or_futures_symbol(&rep_sym.symbol)
+                && let Some(diag) = diagnosis.as_mut()
+            {
+                let cut_ms = bars.last().map_or(i64::MAX / 4, |b| b.timestamp);
+                // Prevent intraday (`15m`/`1h`) Bar Replay before 15:00 ICT (`08:00 UTC`) from
+                // peeking at the unclosed same-day EOD `1D` bar!
+                let d1_before_ms = if iv == Interval::D1 {
+                    cut_ms.saturating_add(1)
+                } else {
+                    let day_start_ms = cut_ms.div_euclid(86_400_000) * 86_400_000;
+                    if cut_ms >= day_start_ms + 8 * 3_600_000 {
+                        cut_ms.saturating_add(1)
+                    } else {
+                        day_start_ms
+                    }
+                };
+                let d1_mode = BarQueryMode::Forward {
+                    before_ms: d1_before_ms,
+                };
+                let d1_candles: Vec<Candle> = if iv == Interval::D1 {
+                    candles.clone()
+                } else {
+                    store
+                        .query_bars(
+                            &SeriesKey::new(&rep_sym, Interval::D1, Adjustment::Splits),
+                            d1_mode,
+                            260,
+                        )
+                        .map(|p| {
+                            p.bars
+                                .iter()
+                                .map(|b| b.to_core_candle(Interval::D1))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let d1_vni_candles: Option<Vec<Candle>> = SymbolKey::new("HOSE", "VNINDEX")
+                    .ok()
+                    .and_then(|vk| {
+                        store
+                            .query_bars(
+                                &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                                d1_mode,
+                                260,
+                            )
+                            .ok()
+                    })
+                    .map(|p| {
+                        p.bars
+                            .iter()
+                            .map(|b| b.to_core_candle(Interval::D1))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<Candle>| v.len() >= 25);
+                let rep_unadj = store
+                    .query_bars(
+                        &SeriesKey::new(&rep_sym, Interval::D1, Adjustment::Unadjusted),
+                        d1_mode,
+                        1,
+                    )
+                    .ok()
+                    .and_then(|p| p.bars.last().map(|b| b.close));
+                let pit_obs: Vec<PitFundamentalObs> = store
+                    .query_pit_quarterly_fundamentals_at(&rep_sym.symbol, cut_ms)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| PitFundamentalObs {
+                        fiscal_year: r.fiscal_year,
+                        fiscal_quarter: r.fiscal_quarter,
+                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                        eps_ttm: r.eps_ttm,
+                        eps_yoy_pct: r.eps_yoy_pct,
+                        roe_pct: r.roe_pct,
+                        net_profit_yoy_pct: r.net_profit_yoy_pct,
+                        dilution_pct: r.dilution_pct,
+                    })
+                    .collect();
+                let rep_ymd = sumi_data::format_ymd_utc(d1_before_ms.saturating_sub(1));
+                let (nb_code, _, _, vni_up, bbs20) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot(
+                        Some(&store),
+                        Some(&rep_ymd),
+                    );
+                let ceil_enum = match nb_code.as_str() {
+                    "0/3" => Some(MarketExposureCeiling::CashZero),
+                    "1/3" => Some(MarketExposureCeiling::OneThird),
+                    "2/3" => Some(MarketExposureCeiling::TwoThirds),
+                    "3/3" => Some(MarketExposureCeiling::FullThreeThirds),
+                    _ => None,
+                };
+                if !d1_candles.is_empty() {
+                    let known = lookup_qmv_profile(&rep_sym.symbol).map(|p| p.money_tier);
+                    let eff_tier = infer_live_equity_money_tier(known, &d1_candles, rep_unadj);
+                    apply_live_cand_k_gates_to_diagnosis(
+                        diag,
+                        &rep_sym.symbol,
+                        &d1_candles,
+                        d1_vni_candles.as_deref(),
+                        &pit_obs,
+                        eff_tier,
+                        ceil_enum,
+                        vni_up,
+                        bbs20,
+                        is_replay_t0,
+                    );
+                }
+            }
             let prov = if blind_masked {
                 "blind_normalized".to_owned()
             } else {
@@ -1641,7 +1845,8 @@ pub async fn compute_qmv_pa_copilot_cmd(
             .and_then(|d| d.blackbox_proxy_reliability.warning_vi())
             .map(ToOwned::to_owned);
 
-        // Upgrade `qmv_blackbox` to authentic Yumeko `qmv_real` whenever available!
+        // Upgrade `qmv_blackbox` to authentic Yumeko `qmv_real` whenever available, then apply
+        // Chặng 3B Single-Brain `CAND_K` Gates (`U6 PIT BCTC IAS-33` + `U3 RS / Anti-Chase`)!
         if !is_deriv_t0 {
             let pit_as_of = as_of_date
                 .as_deref()
@@ -1672,6 +1877,83 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     is_deriv_t0,
                     true,
                 );
+            }
+
+            if matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
+                && let Some(diag) = diagnosis.as_mut()
+            {
+                let eff_cut_ms = cutoff_ms
+                    .or_else(|| bars.last().map(|b| b.timestamp))
+                    .unwrap_or(i64::MAX / 4);
+                let pit_obs: Vec<PitFundamentalObs> = store
+                    .query_pit_quarterly_fundamentals_at(&sym.symbol, eff_cut_ms)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| PitFundamentalObs {
+                        fiscal_year: r.fiscal_year,
+                        fiscal_quarter: r.fiscal_quarter,
+                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                        eps_ttm: r.eps_ttm,
+                        eps_yoy_pct: r.eps_yoy_pct,
+                        roe_pct: r.roe_pct,
+                        net_profit_yoy_pct: r.net_profit_yoy_pct,
+                        dilution_pct: r.dilution_pct,
+                    })
+                    .collect();
+                let d1_candles: Vec<Candle> = if iv == Interval::D1 {
+                    candles.clone()
+                } else {
+                    store
+                        .query_bars(&SeriesKey::new(&sym, Interval::D1, Adjustment::Splits), mode, 260)
+                        .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
+                        .unwrap_or_default()
+                };
+                let d1_vni_candles: Option<Vec<Candle>> = if iv == Interval::D1 {
+                    vni_candles.clone()
+                } else {
+                    SymbolKey::new("HOSE", "VNINDEX")
+                        .ok()
+                        .and_then(|vk| {
+                            store
+                                .query_bars(
+                                    &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                                    mode,
+                                    260,
+                                )
+                                .ok()
+                        })
+                        .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
+                        .filter(|v: &Vec<Candle>| v.len() >= 25)
+                };
+                let (nb_code, _, _, vni_up, bbs20) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot(
+                        Some(&store),
+                        pit_as_of,
+                    );
+                let ceil_enum = match nb_code.as_str() {
+                    "0/3" => Some(MarketExposureCeiling::CashZero),
+                    "1/3" => Some(MarketExposureCeiling::OneThird),
+                    "2/3" => Some(MarketExposureCeiling::TwoThirds),
+                    "3/3" => Some(MarketExposureCeiling::FullThreeThirds),
+                    _ => None,
+                };
+                if !d1_candles.is_empty() {
+                    let eff_tier =
+                        infer_live_equity_money_tier(known_tier, &d1_candles, unadj_close);
+                    apply_live_cand_k_gates_to_diagnosis(
+                        diag,
+                        &sym.symbol,
+                        &d1_candles,
+                        d1_vni_candles.as_deref(),
+                        &pit_obs,
+                        eff_tier,
+                        ceil_enum,
+                        vni_up,
+                        bbs20,
+                        is_deriv_t0,
+                    );
+                }
             }
         }
 

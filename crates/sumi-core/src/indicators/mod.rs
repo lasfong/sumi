@@ -99,7 +99,7 @@ pub use proxy_bb::{
 };
 pub use qmv_cycle::{
     QmvCycleBarPoint, QmvCycleNode, QmvFoxRabbitPhase, QmvSentimentPhase,
-    compute_qmv_smart_money_cycle,
+    compute_qmv_smart_money_cycle, compute_qmv_smart_money_cycle_with_htf,
 };
 pub use qmv_regime_div::{QmvMarketMode, QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
 pub use qmv_vpa::{

@@ -100,6 +100,7 @@ export const StockScreenerTab: React.FC = () => {
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const eodSyncProgress = useWorkspaceStore((s) => s.eodSyncProgress)
+  const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
@@ -122,6 +123,8 @@ export const StockScreenerTab: React.FC = () => {
   const [defaultLiq50k, setDefaultLiq50k] = useState<boolean>(true)
   const [hideBoCung, setHideBoCung] = useState<boolean>(true)
   const [onlySafeAntiDelisting, setOnlySafeAntiDelisting] = useState<boolean>(false)
+  const [onlyU6QualityPass, setOnlyU6QualityPass] = useState<boolean>(false)
+  const [onlyU3LeaderPass, setOnlyU3LeaderPass] = useState<boolean>(false)
   const [showNineBallRadar, setShowNineBallRadar] = useState<boolean>(true)
   const replay = useWorkspaceStore((s) => s.replay)
 
@@ -218,6 +221,8 @@ export const StockScreenerTab: React.FC = () => {
     defaultLiq50k ||
       hideBoCung ||
       onlySafeAntiDelisting ||
+      onlyU6QualityPass ||
+      onlyU3LeaderPass ||
       moneyTierFilter ||
       selectedSignals.length > 0 ||
       sectorGroupFilter ||
@@ -244,6 +249,8 @@ export const StockScreenerTab: React.FC = () => {
     setDefaultLiq50k(false)
     setHideBoCung(false)
     setOnlySafeAntiDelisting(false)
+    setOnlyU6QualityPass(false)
+    setOnlyU3LeaderPass(false)
     setSelectedSignals([])
     setPendingSignalId('')
     setSectorGroupFilter('')
@@ -275,6 +282,8 @@ export const StockScreenerTab: React.FC = () => {
     defaultLiq50k,
     hideBoCung,
     onlySafeAntiDelisting,
+    onlyU6QualityPass,
+    onlyU3LeaderPass,
     categoryFilter,
     selectedSignals,
     regimeFilter,
@@ -306,6 +315,8 @@ export const StockScreenerTab: React.FC = () => {
       typeof filterJson.hideBoCung === 'boolean' ? filterJson.hideBoCung : true,
     )
     setOnlySafeAntiDelisting(Boolean(filterJson.onlySafeAntiDelisting ?? false))
+    setOnlyU6QualityPass(Boolean(filterJson.onlyU6QualityPass ?? false))
+    setOnlyU3LeaderPass(Boolean(filterJson.onlyU3LeaderPass ?? false))
     setCategoryFilter(String(filterJson.categoryFilter ?? 'all'))
     setSelectedSignals(Array.isArray(filterJson.selectedSignals) ? (filterJson.selectedSignals as string[]) : [])
     setRegimeFilter(String(filterJson.regimeFilter ?? ''))
@@ -351,6 +362,8 @@ export const StockScreenerTab: React.FC = () => {
         minAvgVol20: defaultLiq50k ? 50_000 : null,
         hideBoCung,
         onlySafeAntiDelisting,
+        onlyU6QualityPass,
+        onlyU3LeaderPass,
         respectReplayCursor: true,
         categoryFilter: categoryFilter !== 'all' && selectedSignals.length === 0 ? categoryFilter : undefined,
         regimeFilter: regimeFilter || undefined,
@@ -396,6 +409,8 @@ export const StockScreenerTab: React.FC = () => {
     defaultLiq50k,
     hideBoCung,
     onlySafeAntiDelisting,
+    onlyU6QualityPass,
+    onlyU3LeaderPass,
     selectedSignals,
     categoryFilter,
     regimeFilter,
@@ -403,6 +418,7 @@ export const StockScreenerTab: React.FC = () => {
     weeklyRegimeFilter,
     enableMtf1h,
     onlyMoneyInToday,
+    eodSyncCompletedNonce,
     replay?.active,
     replay?.cursorIndex,
     replay?.blindDrill?.revealed,
@@ -542,6 +558,8 @@ export const StockScreenerTab: React.FC = () => {
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="ALL_VN">Toàn TT VN (475 mã)</option>
+          <option value="PIT_DT1_DT2">★ Rổ PIT DT1+DT2 (CAND_K)</option>
+          <option value="PIT_DT1">★ Rổ PIT DT1 (Trụ Tổ Chức)</option>
           <option value="QMV60">★ Rổ QMV60</option>
           <option value="QMV30">★ Rổ QMV30</option>
           <option value="DT1">DT1 · Tạo lập</option>
@@ -658,6 +676,42 @@ export const StockScreenerTab: React.FC = () => {
             className="m-0"
           />
           <span className="font-medium">Không được chết</span>
+        </label>
+
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor: onlyU6QualityPass ? 'rgba(16, 185, 129, 0.16)' : 'var(--tv-bg-input)',
+            border: `1px solid ${onlyU6QualityPass ? 'rgba(16, 185, 129, 0.48)' : 'var(--tv-border)'}`,
+            color: onlyU6QualityPass ? '#10B981' : 'var(--tv-text-secondary)',
+          }}
+          title="Cổng U6 BCTC PIT (CAND_K): Loại lỗ TTM / ROE âm, loại pha loãng giấy IAS-33 >= 20% ROE yếu & DT2 suy thoái"
+        >
+          <input
+            type="checkbox"
+            checked={onlyU6QualityPass}
+            onChange={(e) => setOnlyU6QualityPass(e.target.checked)}
+            className="m-0"
+          />
+          <span className="font-medium">Cổng U6 BCTC</span>
+        </label>
+
+        <label
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor: onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.16)' : 'var(--tv-bg-input)',
+            border: `1px solid ${onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.48)' : 'var(--tv-border)'}`,
+            color: onlyU3LeaderPass ? '#60A5FA' : 'var(--tv-text-secondary)',
+          }}
+          title="Cổng U3 (CAND_K): Sức mạnh tương đối RS20/RS60 khỏe hơn VNINDEX, không kẹp cung 120p & không mua đuổi quá xa SMA50"
+        >
+          <input
+            type="checkbox"
+            checked={onlyU3LeaderPass}
+            onChange={(e) => setOnlyU3LeaderPass(e.target.checked)}
+            className="m-0"
+          />
+          <span className="font-medium">Cổng U3 RS</span>
         </label>
 
         <button
@@ -998,7 +1052,7 @@ export const StockScreenerTab: React.FC = () => {
                   type="button"
                   disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
                   onClick={() => {
-                    void syncUniverseEod(exchangeFilter, 120).then(() => runScan())
+                    void syncUniverseEod(exchangeFilter, 500).then(() => runScan())
                   }}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border cursor-pointer disabled:opacity-50"
                   style={{
@@ -1556,6 +1610,32 @@ export const StockScreenerTab: React.FC = () => {
                             SAFE
                           </span>
                         ) : null}
+                        {row.u6QualityPassed === false ? (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: '#F87171' }}
+                            title={row.u6VetoReasonVi ?? 'Chặn cứng Cổng U6 BCTC PIT'}
+                          >
+                            CHẶN U6
+                          </span>
+                        ) : row.pitQuarterLabel ? (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#10B981' }}
+                            title={`PIT ${row.pitQuarterLabel} · ROE ${row.pitRoePct != null ? `${row.pitRoePct.toFixed(1)}%` : '—'} · EPS YoY ${row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(1)}%` : '—'} · Pha loãng IAS-33 ${row.pitDilutionPct != null ? `${row.pitDilutionPct.toFixed(1)}%` : '0%'}`}
+                          >
+                            U6 {row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(0)}%` : '✓'}
+                          </span>
+                        ) : null}
+                        {row.u3GatePassed && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#60A5FA' }}
+                            title={`Đạt Cổng U3 RS · RS20 ${row.rs20Pct != null ? `${row.rs20Pct >= 0 ? '+' : ''}${row.rs20Pct.toFixed(1)}%` : '—'} · Ext SMA50 ${row.extSma50Pct != null ? `${row.extSma50Pct >= 0 ? '+' : ''}${row.extSma50Pct.toFixed(1)}%` : '—'}`}
+                          >
+                            U3
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="text-right text-[10.5px]">

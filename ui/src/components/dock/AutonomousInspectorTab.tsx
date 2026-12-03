@@ -1,0 +1,1892 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  Award,
+  BarChart3,
+  ClipboardList,
+  Crosshair,
+  FilterX,
+  Layers,
+  Play,
+  RefreshCw,
+  Search,
+  Send,
+  Zap,
+} from 'lucide-react'
+import * as api from '../../api/tauri'
+import { useWorkspaceStore } from '../../store/workspaceStore'
+import type {
+  AutonomousArmedOrderDto,
+  AutonomousCampaignDto,
+  AutonomousCurvePointDto,
+  AutonomousInspectorBundleDto,
+  AutonomousJournalRowDto,
+} from '../../types/market'
+
+const ROW_HEIGHT = 30
+const OVERSCAN_ROWS = 14
+
+const CYCLE_SHORT_LABELS: Record<string, string> = {
+  C1_2010_2012: 'C1 10–12',
+  C2_2013_2015: 'C2 13–15',
+  C3_2016_2019: 'C3 16–19',
+  C4_2020_2022: 'C4 20–22',
+  C5_2023_2026: 'C5 23–26',
+}
+
+function fmtBillions(vnd: number): string {
+  if (!Number.isFinite(vnd)) return '—'
+  return `${(vnd / 1_000_000_000).toFixed(2)} tỷ`
+}
+
+function fmtMillions(vnd: number | null | undefined): string {
+  if (vnd === null || vnd === undefined || !Number.isFinite(vnd)) return '—'
+  const m = vnd / 1_000_000
+  return `${m >= 0 ? '+' : ''}${m.toFixed(1)}tr`
+}
+
+function fmtSignedPct(pct: number | null | undefined, digits = 2): string {
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—'
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(digits)}%`
+}
+
+function fmtVndPrice(px: number | null | undefined): string {
+  if (px === null || px === undefined || !Number.isFinite(px) || px <= 0) return '—'
+  if (px < 1000) return px.toFixed(2)
+  return `${Math.round(px).toLocaleString('en-US')}đ`
+}
+
+function actionBadgeStyle(actionKind: string, pnlVnd?: number | null): {
+  bg: string
+  fg: string
+  label: string
+} {
+  switch (actionKind) {
+    case 'BUY_LO_1':
+      return { bg: 'rgba(8, 153, 129, 0.18)', fg: '#10B981', label: 'MUA LÔ 1/3' }
+    case 'ADD_LO_2':
+      return { bg: 'rgba(0, 191, 165, 0.18)', fg: '#2DD4BF', label: 'BỒI LÔ 2/3' }
+    case 'ADD_LO_3':
+      return { bg: 'rgba(0, 191, 165, 0.24)', fg: '#5EEAD4', label: 'BỒI LÔ 3/3' }
+    case 'PARTIAL_TP_50':
+      return { bg: 'rgba(41, 98, 255, 0.20)', fg: '#60A5FA', label: 'CHỐT SÓNG' }
+    case 'RESCUE_CUT_SETTLED':
+      return { bg: 'rgba(255, 152, 0, 0.20)', fg: '#FBBF24', label: 'CỨU HỘ 1/2' }
+    case 'FLOOR_LOCK_BLOCKED':
+      return { bg: 'rgba(171, 71, 188, 0.22)', fg: '#D8B4FE', label: 'TẮC SÀN' }
+    case 'HOLD_SL_RATCHET':
+      return { bg: 'rgba(59, 130, 246, 0.18)', fg: '#93C5FD', label: 'GIỮ & DỜI SL' }
+    case 'T_PLUS_LOCKED_EXIT_ALERT':
+      return { bg: 'rgba(245, 158, 11, 0.22)', fg: '#FCD34D', label: 'CHỜ HÀNG T+' }
+    case 'EXIT_ALL': {
+      const win = (pnlVnd ?? 0) >= 0
+      return {
+        bg: win ? 'rgba(16, 185, 129, 0.20)' : 'rgba(242, 54, 69, 0.20)',
+        fg: win ? '#34D399' : '#F87171',
+        label: 'THOÁT HẾT',
+      }
+    }
+    default:
+      return { bg: 'rgba(148, 163, 184, 0.16)', fg: '#CBD5E1', label: actionKind }
+  }
+}
+
+interface EquityCanvasProps {
+  curve: AutonomousCurvePointDto[]
+  scaleMode: 'vnd' | 'log'
+  selectedCycle: string
+  onSelectCycle: (cycle: string) => void
+}
+
+const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
+  curve,
+  scaleMode,
+  selectedCycle,
+  onSelectCycle,
+}) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: 460, h: 220 })
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0]?.contentRect
+      if (r && r.width > 40 && r.height > 28) {
+        setSize({ w: Math.floor(r.width), h: Math.floor(r.height) })
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const cycleSpans = useMemo(() => {
+    if (curve.length === 0) return []
+    const spans: Array<{ cycleCode: string; startIdx: number; endIdx: number }> = []
+    let curCode = curve[0].cycleCode
+    let startIdx = 0
+    for (let i = 1; i < curve.length; i++) {
+      if (curve[i].cycleCode !== curCode) {
+        spans.push({ cycleCode: curCode, startIdx, endIdx: i - 1 })
+        curCode = curve[i].cycleCode
+        startIdx = i
+      }
+    }
+    spans.push({ cycleCode: curCode, startIdx, endIdx: curve.length - 1 })
+    return spans
+  }, [curve])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || curve.length < 2) return
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    canvas.width = Math.max(1, Math.floor(size.w * dpr))
+    canvas.height = Math.max(1, Math.floor(size.h * dpr))
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.save()
+    ctx.scale(dpr, dpr)
+    ctx.clearRect(0, 0, size.w, size.h)
+
+    const compactH = size.h < 125
+    const padL = 8
+    const padR = 46
+    const padT = compactH ? 12 : 18
+    const padB = compactH ? 6 : 14
+    const plotW = Math.max(20, size.w - padL - padR)
+    const totalPlotH = Math.max(28, size.h - padT - padB)
+    const navH = Math.max(18, Math.floor(totalPlotH * 0.72))
+    const ddTop = padT + navH + 3
+    const ddH = Math.max(8, totalPlotH - navH - 3)
+
+    const n = curve.length
+    const xAt = (i: number) => padL + (i / Math.max(1, n - 1)) * plotW
+
+    // 1. Cycle background bands
+    cycleSpans.forEach((sp, idx) => {
+      const x1 = xAt(sp.startIdx)
+      const x2 = xAt(sp.endIdx)
+      const isSel = selectedCycle === sp.cycleCode
+      ctx.fillStyle = isSel
+        ? 'rgba(41, 98, 255, 0.14)'
+        : idx % 2 === 0
+          ? 'rgba(148, 163, 184, 0.03)'
+          : 'rgba(148, 163, 184, 0.07)'
+      ctx.fillRect(x1, padT, Math.max(1, x2 - x1), totalPlotH)
+      ctx.fillStyle = isSel ? '#60A5FA' : 'rgba(148, 163, 184, 0.72)'
+      ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif'
+      ctx.fillText(CYCLE_SHORT_LABELS[sp.cycleCode] ?? sp.cycleCode, x1 + 4, padT + 10)
+    })
+
+    // 2. Transform NAV values (`VND` linear or `Log`)
+    const valFn = (v: number) =>
+      scaleMode === 'log' ? Math.log(Math.max(1, v / 1_000_000_000)) : v / 1_000_000_000
+    let minV = Infinity
+    let maxV = -Infinity
+    let minDd = 0
+    for (const pt of curve) {
+      const sv = valFn(pt.sumiNavVnd)
+      const vv = valFn(pt.vnindexNavVnd)
+      if (sv < minV) minV = sv
+      if (vv < minV) minV = vv
+      if (sv > maxV) maxV = sv
+      if (vv > maxV) maxV = vv
+      if (pt.drawdownPct < minDd) minDd = pt.drawdownPct
+    }
+    const spanV = Math.max(1e-6, maxV - minV)
+    const yNav = (rawVnd: number) => padT + navH - ((valFn(rawVnd) - minV) / spanV) * (navH - 14)
+
+    // Gridlines & right axis labels
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)'
+    ctx.lineWidth = 1
+    for (let g = 0; g <= 3; g++) {
+      const gy = padT + 12 + ((navH - 14) * g) / 3
+      ctx.beginPath()
+      ctx.moveTo(padL, gy)
+      ctx.lineTo(padL + plotW, gy)
+      ctx.stroke()
+      const lv = maxV - (spanV * g) / 3
+      const vndBil = scaleMode === 'log' ? Math.exp(lv) : lv
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.8)'
+      ctx.font = '500 9px ui-monospace, SFMono-Regular, monospace'
+      ctx.fillText(`${vndBil.toFixed(1)}B`, padL + plotW + 4, gy + 3)
+    }
+
+    // 3. VNINDEX benchmark curve
+    ctx.beginPath()
+    for (let i = 0; i < n; i++) {
+      const x = xAt(i)
+      const y = yNav(curve[i].vnindexNavVnd)
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    }
+    ctx.strokeStyle = '#60A5FA'
+    ctx.lineWidth = 1.25
+    ctx.stroke()
+
+    // 4. Sumi NAV curve + subtle area gradient
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + navH)
+    grad.addColorStop(0, 'rgba(16, 185, 129, 0.26)')
+    grad.addColorStop(1, 'rgba(16, 185, 129, 0.01)')
+    ctx.beginPath()
+    ctx.moveTo(xAt(0), padT + navH)
+    for (let i = 0; i < n; i++) {
+      ctx.lineTo(xAt(i), yNav(curve[i].sumiNavVnd))
+    }
+    ctx.lineTo(xAt(n - 1), padT + navH)
+    ctx.closePath()
+    ctx.fillStyle = grad
+    ctx.fill()
+
+    ctx.beginPath()
+    for (let i = 0; i < n; i++) {
+      const x = xAt(i)
+      const y = yNav(curve[i].sumiNavVnd)
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    }
+    ctx.strokeStyle = '#10B981'
+    ctx.lineWidth = 1.85
+    ctx.stroke()
+
+    // 5. Underwater Drawdown % + Invested % sub-strip
+    const ddFloor = Math.min(-25, minDd * 1.05)
+    const yDd = (ddPct: number) => ddTop + (Math.min(0, ddPct) / ddFloor) * ddH
+    ctx.beginPath()
+    ctx.moveTo(xAt(0), ddTop)
+    for (let i = 0; i < n; i++) {
+      ctx.lineTo(xAt(i), yDd(curve[i].drawdownPct))
+    }
+    ctx.lineTo(xAt(n - 1), ddTop)
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(242, 54, 69, 0.25)'
+    ctx.fill()
+
+    // Subtle Invested % exposure trace inside the sub-strip (`0%` bottom -> `100%` top)
+    ctx.beginPath()
+    for (let i = 0; i < n; i++) {
+      const x = xAt(i)
+      const invRatio = Math.max(0, Math.min(1, curve[i].investedPct / 100))
+      const y = ddTop + ddH - invRatio * ddH
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    }
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.45)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    ctx.fillStyle = 'rgba(248, 113, 113, 0.85)'
+    ctx.font = '500 8.5px ui-monospace, SFMono-Regular, monospace'
+    ctx.fillText(`${minDd.toFixed(1)}%`, padL + plotW + 4, ddTop + ddH - 2)
+
+    // 6. Hover crosshair
+    if (hoverIdx !== null && curve[hoverIdx]) {
+      const hx = xAt(hoverIdx)
+      const hy = yNav(curve[hoverIdx].sumiNavVnd)
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)'
+      ctx.setLineDash([3, 3])
+      ctx.beginPath()
+      ctx.moveTo(hx, padT)
+      ctx.lineTo(hx, ddTop + ddH)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.beginPath()
+      ctx.arc(hx, hy, 3.5, 0, Math.PI * 2)
+      ctx.fillStyle = '#FBBF24'
+      ctx.fill()
+    }
+
+    ctx.restore()
+  }, [curve, cycleSpans, hoverIdx, scaleMode, selectedCycle, size.h, size.w])
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (curve.length < 2) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    const padL = 8
+    const padR = 46
+    const plotW = Math.max(20, rect.width - padL - padR)
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW))
+    setHoverIdx(Math.round(ratio * (curve.length - 1)))
+  }
+
+  const handleClick = () => {
+    if (hoverIdx === null || !curve[hoverIdx]) return
+    const clickedCycle = curve[hoverIdx].cycleCode
+    onSelectCycle(selectedCycle === clickedCycle ? 'ALL' : clickedCycle)
+  }
+
+  const activePoint = hoverIdx !== null ? curve[hoverIdx] : curve[curve.length - 1]
+
+  return (
+    <div
+      ref={wrapRef}
+      role="img"
+      aria-label="Biểu đồ đường cong NAV 16 năm, VNINDEX, sụt giảm và tỷ trọng cổ phiếu qua 5 chu kỳ"
+      className="relative w-full h-full min-h-[60px] select-none"
+    >
+      <canvas
+        ref={canvasRef}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHoverIdx(null)}
+        onClick={handleClick}
+        className="block w-full h-full cursor-crosshair"
+      />
+      {activePoint && (
+        <div
+          className="pointer-events-none absolute top-1 left-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-1.5 py-0.5 rounded text-[10px] tabular-nums"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 88%, transparent)',
+            border: '1px solid var(--tv-border)',
+          }}
+        >
+          <span className="font-semibold">{activePoint.date}</span>
+          <span style={{ color: '#10B981' }}>
+            Sumi: <b>{fmtBillions(activePoint.sumiNavVnd)}</b>
+          </span>
+          <span style={{ color: '#60A5FA' }}>
+            VNI: <b>{fmtBillions(activePoint.vnindexNavVnd)}</b>
+          </span>
+          <span style={{ color: '#F87171' }}>
+            DD: <b>{activePoint.drawdownPct.toFixed(2)}%</b>
+          </span>
+          <span style={{ color: 'var(--tv-text-secondary)' }}>
+            Tỷ trọng CP: <b>{activePoint.investedPct.toFixed(0)}%</b> ({activePoint.activePositions} mã)
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export const AutonomousInspectorTab: React.FC = () => {
+  const pushToast = useWorkspaceStore((s) => s.pushToast)
+  const inspectedCampaign = useWorkspaceStore((s) => s.inspectedAutonomousCampaign)
+  const inspectAutonomousJournalEntry = useWorkspaceStore((s) => s.inspectAutonomousJournalEntry)
+  const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const setActiveInterval = useWorkspaceStore((s) => s.setActiveInterval)
+  const scrollActiveChartToTimestamp = useWorkspaceStore((s) => s.scrollActiveChartToTimestamp)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const handoffArmedOrderToPaperBroker = useWorkspaceStore(
+    (s) => s.handoffArmedOrderToPaperBroker,
+  )
+  const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const syncingEod = useWorkspaceStore((s) => s.syncingEod)
+  const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
+  const offlineMode = useWorkspaceStore((s) => Boolean(s.dataStatus?.offlineMode))
+
+  const [bundle, setBundle] = useState<AutonomousInspectorBundleDto | null>(null)
+  const [profileId, setProfileId] = useState<string>('winning_unified')
+  const [loading, setLoading] = useState<boolean>(false)
+  const [runningLive, setRunningLive] = useState<boolean>(false)
+
+  // Filters & view modes
+  const [ledgerView, setLedgerView] = useState<
+    'order_sheet_t1' | 'journal' | 'campaigns' | 'wfo_ablation'
+  >('journal')
+  const [scaleMode, setScaleMode] = useState<'vnd' | 'log'>('log')
+  const [cycleFilter, setCycleFilter] = useState<string>('ALL')
+  const [playbookFilter, setPlaybookFilter] = useState<string>('ALL')
+  const [actionFilter, setActionFilter] = useState<string>('ALL')
+  const [tierFilter, setTierFilter] = useState<string>('ALL')
+  const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'WIN' | 'LOSS' | 'OPEN'>('ALL')
+  const [tickerQuery, setTickerQuery] = useState<string>('')
+
+  // Virtualized scroll state
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const [scrollTop, setScrollTop] = useState<number>(0)
+  const [viewportH, setViewportH] = useState<number>(240)
+
+  const loadBundle = useCallback(
+    async (targetProfile: string) => {
+      setLoading(true)
+      try {
+        const res = await api.autonomousInspectorLoad(targetProfile)
+        setBundle(res)
+        setProfileId(res.profileId)
+      } catch (err) {
+        pushToast('error', `Không tải được Đài Khảo Nghiệm 16 Năm: ${String(err)}`)
+      } finally {
+        setLoading(false)
+      }
+    },
+    [pushToast],
+  )
+
+  useEffect(() => {
+    void loadBundle(profileId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const prevEodNonceRef = useRef<number>(eodSyncCompletedNonce)
+  useEffect(() => {
+    if (eodSyncCompletedNonce !== prevEodNonceRef.current) {
+      prevEodNonceRef.current = eodSyncCompletedNonce
+      void loadBundle(profileId)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eodSyncCompletedNonce])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height
+      if (h && h > 40) setViewportH(h)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [ledgerView])
+
+  const resetScrollPosition = useCallback(() => {
+    setScrollTop(0)
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [])
+
+  const handleSwitchProfile = (nextProfile: string) => {
+    setProfileId(nextProfile)
+    resetScrollPosition()
+    void loadBundle(nextProfile)
+  }
+
+  const handleRunLive = async () => {
+    setRunningLive(true)
+    try {
+      const res = await api.autonomousInspectorRunLive(profileId)
+      setBundle(res)
+      setProfileId(res.profileId)
+      resetScrollPosition()
+      pushToast(
+        'success',
+        `Đã tái chạy trực tiếp 16 năm (${res.startDate} → ${res.endDate}): NAV ${fmtBillions(res.finalNavVnd)} (${fmtSignedPct(res.totalReturnPct)})`,
+      )
+    } catch (err) {
+      pushToast('error', `Chạy mô phỏng 16 năm thất bại: ${String(err)}`)
+    } finally {
+      setRunningLive(false)
+    }
+  }
+
+  // O(1) campaign & campaign-events lookup maps
+  const { campaignById, eventsByCampaignId } = useMemo(() => {
+    const cMap = new Map<number, AutonomousCampaignDto>()
+    const eMap = new Map<number, AutonomousJournalRowDto[]>()
+    if (!bundle) return { campaignById: cMap, eventsByCampaignId: eMap }
+    for (const c of bundle.campaigns) {
+      cMap.set(c.campaignId, c)
+    }
+    for (const j of bundle.journal) {
+      const arr = eMap.get(j.campaignId)
+      if (arr) arr.push(j)
+      else eMap.set(j.campaignId, [j])
+    }
+    return { campaignById: cMap, eventsByCampaignId: eMap }
+  }, [bundle])
+
+  const normalizedQuery = tickerQuery.trim().toUpperCase()
+
+  const filteredJournal = useMemo(() => {
+    if (!bundle) return []
+    return bundle.journal.filter((row) => {
+      if (cycleFilter !== 'ALL' && row.cycleCode !== cycleFilter) return false
+      if (playbookFilter !== 'ALL' && row.playbook !== playbookFilter) return false
+      if (actionFilter !== 'ALL' && row.actionKind !== actionFilter) return false
+      if (tierFilter !== 'ALL' && row.pitMoneyTier !== tierFilter) return false
+      if (normalizedQuery && !row.ticker.toUpperCase().includes(normalizedQuery)) return false
+      if (outcomeFilter !== 'ALL') {
+        const camp = campaignById.get(row.campaignId)
+        if (!camp) return false
+        if (outcomeFilter === 'OPEN' && !camp.isOpen) return false
+        if (outcomeFilter === 'WIN' && (camp.isOpen || camp.netPnlVnd <= 0)) return false
+        if (outcomeFilter === 'LOSS' && (camp.isOpen || camp.netPnlVnd > 0)) return false
+      }
+      return true
+    })
+  }, [
+    actionFilter,
+    bundle,
+    campaignById,
+    cycleFilter,
+    normalizedQuery,
+    outcomeFilter,
+    playbookFilter,
+    tierFilter,
+  ])
+
+  const filteredCampaigns = useMemo(() => {
+    if (!bundle) return []
+    return bundle.campaigns.filter((camp) => {
+      if (cycleFilter !== 'ALL' && camp.cycleCode !== cycleFilter) return false
+      if (playbookFilter !== 'ALL' && camp.playbook !== playbookFilter) return false
+      if (tierFilter !== 'ALL' && camp.pitMoneyTier !== tierFilter) return false
+      if (normalizedQuery && !camp.ticker.toUpperCase().includes(normalizedQuery)) return false
+      if (actionFilter !== 'ALL') {
+        const evs = eventsByCampaignId.get(camp.campaignId) ?? []
+        if (!evs.some((e) => e.actionKind === actionFilter)) return false
+      }
+      if (outcomeFilter === 'OPEN' && !camp.isOpen) return false
+      if (outcomeFilter === 'WIN' && (camp.isOpen || camp.netPnlVnd <= 0)) return false
+      if (outcomeFilter === 'LOSS' && (camp.isOpen || camp.netPnlVnd > 0)) return false
+      return true
+    })
+  }, [
+    actionFilter,
+    bundle,
+    cycleFilter,
+    eventsByCampaignId,
+    normalizedQuery,
+    outcomeFilter,
+    playbookFilter,
+    tierFilter,
+  ])
+
+  const handleInspectJournalRow = (row: AutonomousJournalRowDto) => {
+    const camp = campaignById.get(row.campaignId)
+    const evs = eventsByCampaignId.get(row.campaignId) ?? [row]
+    if (!camp) return
+    inspectAutonomousJournalEntry(row, camp, evs, bundle?.profileId ?? 'winning_unified')
+  }
+
+  const handleInspectCampaignRow = (camp: AutonomousCampaignDto) => {
+    const evs = eventsByCampaignId.get(camp.campaignId) ?? []
+    const entryEv = evs[0]
+    if (!entryEv) return
+    inspectAutonomousJournalEntry(entryEv, camp, evs, bundle?.profileId ?? 'winning_unified')
+  }
+
+  const armedOrders = useMemo<AutonomousArmedOrderDto[]>(
+    () => bundle?.armedNextSessionOrders ?? [],
+    [bundle],
+  )
+
+  const filteredArmedOrders = useMemo(() => {
+    return armedOrders.filter((ord) => {
+      if (playbookFilter !== 'ALL' && ord.playbook !== playbookFilter) return false
+      if (actionFilter !== 'ALL' && ord.actionKind !== actionFilter) return false
+      if (tierFilter !== 'ALL' && ord.pitMoneyTier !== tierFilter) return false
+      if (normalizedQuery && !ord.ticker.toUpperCase().includes(normalizedQuery)) return false
+      return true
+    })
+  }, [actionFilter, armedOrders, normalizedQuery, playbookFilter, tierFilter])
+
+  const handleInspectArmedOrder = (ord: AutonomousArmedOrderDto) => {
+    if (ord.campaignId !== null) {
+      const camp = campaignById.get(ord.campaignId)
+      if (camp) {
+        const evs = eventsByCampaignId.get(camp.campaignId) ?? []
+        const latestEv = evs[evs.length - 1]
+        if (latestEv) {
+          inspectAutonomousJournalEntry(latestEv, camp, evs, bundle?.profileId ?? 'winning_unified')
+          return
+        }
+      }
+    }
+    setActiveTicker(ord.ticker)
+    setActiveInterval('1D')
+    if (ord.signalTimestampMs > 0) {
+      scrollActiveChartToTimestamp(ord.signalTimestampMs, 220)
+    }
+  }
+
+  const handleOpenTradePlannerForOrder = (ord: AutonomousArmedOrderDto) => {
+    setActiveTicker(ord.ticker)
+    setActiveInterval('1D')
+    openTradePlanner({
+      ticker: ord.ticker,
+      side: 'LONG',
+      entryPrice: ord.rawOrderPriceVnd,
+      stopLoss: ord.rawStopLossVnd,
+      targetPrice: ord.rawTargetPriceVnd,
+    })
+  }
+
+  const handleSendOrderToPaperBroker = async (ord: AutonomousArmedOrderDto) => {
+    await handoffArmedOrderToPaperBroker(ord)
+  }
+
+  const resetFilters = () => {
+    setCycleFilter('ALL')
+    setPlaybookFilter('ALL')
+    setActionFilter('ALL')
+    setTierFilter('ALL')
+    setOutcomeFilter('ALL')
+    setTickerQuery('')
+    resetScrollPosition()
+  }
+
+  const playbookOptions = useMemo(() => {
+    const canonical: Array<{ code: string; label: string }> = [
+      { code: 'S1', label: 'S1 Hộp Chạm Đáy 3 Lần' },
+      { code: 'S2', label: 'S2 Đáy Hoảng Loạn' },
+      { code: 'S3', label: 'S3 Vượt Mây Ichimoku V7' },
+      { code: 'S4', label: 'S4 Nền Chồng Nền Stage-D' },
+      { code: 'S5', label: 'S5 Bùng Nổ Nén Chặt' },
+      { code: 'S7', label: 'S7 Phân Kỳ Ẩn BB(15, 1.5)' },
+      { code: 'S8', label: 'S8 Test Lại Tiết Cung 2A-2' },
+      { code: 'S9', label: 'S9 Medio CHoCH Thuận Xu Hướng' },
+      { code: 'S10', label: 'S10 Tam Hợp 123BO' },
+    ]
+    const seen = new Set(canonical.map((p) => p.code))
+    for (const k of Object.keys(bundle?.playbookTradeCounts ?? {})) {
+      if (!seen.has(k)) {
+        seen.add(k)
+        canonical.push({ code: k, label: k })
+      }
+    }
+    return canonical
+  }, [bundle])
+
+  const activeRowsCount = ledgerView === 'campaigns' ? filteredCampaigns.length : filteredJournal.length
+  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS)
+  const endIdx = Math.min(
+    activeRowsCount,
+    Math.ceil((scrollTop + viewportH) / ROW_HEIGHT) + OVERSCAN_ROWS,
+  )
+  const topPadPx = startIdx * ROW_HEIGHT
+  const bottomPadPx = Math.max(0, (activeRowsCount - endIdx) * ROW_HEIGHT)
+
+  return (
+    <div className="flex flex-col w-full h-full min-h-0 overflow-hidden text-[11.5px] select-none">
+      {/* 1. Top Control Strip: Profile + 5-Cycle Pills + Multi-Dimensional Filters */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 shrink-0"
+        style={{
+          backgroundColor: 'var(--tv-bg-toolbar)',
+          borderBottom: '1px solid var(--tv-border)',
+        }}
+      >
+        {/* Left: Profile Switcher & Cycle Pills */}
+        <div className="flex flex-wrap items-center gap-1 min-w-0">
+          <select
+            aria-label="Chọn hồ sơ kiểm định 16 năm"
+            value={profileId}
+            onChange={(e) => handleSwitchProfile(e.target.value)}
+            className="h-6 px-1.5 rounded text-[11px] font-semibold border outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            {(bundle?.availableProfiles ?? [
+              { profileId: 'winning_unified', labelVi: 'Chiến thắng WFO v3.3 (CAND_K + U6 PIT BCTC)' },
+              { profileId: 'u5_price_vol', labelVi: 'Thuần Giá–KL U5 (CAND_A)' },
+              { profileId: 'cand_c_v321', labelVi: 'Unified CAND_C (Max 10 CP)' },
+              { profileId: 'baseline_v321', labelVi: 'Baseline v3.2.1 (Legacy)' },
+            ]).map((opt) => (
+              <option key={opt.profileId} value={opt.profileId}>
+                {opt.labelVi}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCycleFilter('ALL')
+              resetScrollPosition()
+            }}
+            className="h-6 px-2 rounded text-[10.5px] font-semibold border cursor-pointer tabular-nums"
+            style={{
+              backgroundColor: cycleFilter === 'ALL' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+              borderColor: cycleFilter === 'ALL' ? 'var(--tv-accent)' : 'var(--tv-border)',
+              color: cycleFilter === 'ALL' ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+            }}
+          >
+            16Y {bundle ? fmtSignedPct(bundle.totalReturnPct, 1) : ''}
+          </button>
+
+          {(bundle?.cycleScores ?? []).map((cs) => {
+            const active = cycleFilter === cs.cycleCode
+            const pos = cs.cycleReturnPct >= 0
+            return (
+              <button
+                key={cs.cycleCode}
+                type="button"
+                onClick={() => {
+                  setCycleFilter(active ? 'ALL' : cs.cycleCode)
+                  resetScrollPosition()
+                }}
+                title={`${cs.cycleLabelVi}\nSumi: ${fmtSignedPct(cs.cycleReturnPct)} (DD ${cs.maxDrawdownPct.toFixed(1)}%) vs VNI ${fmtSignedPct(cs.vnindexReturnPct)} | Alpha ${fmtSignedPct(cs.alphaVsVnindexPct)}`}
+                className="h-6 px-1.5 rounded text-[10.5px] border cursor-pointer tabular-nums flex items-center gap-1"
+                style={{
+                  backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+                  borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: active ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                }}
+              >
+                <span className="font-semibold">{CYCLE_SHORT_LABELS[cs.cycleCode] ?? cs.cycleCode}</span>
+                <span style={{ color: pos ? '#10B981' : '#F87171', fontWeight: 700 }}>
+                  {fmtSignedPct(cs.cycleReturnPct, 1)}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Right: Filters & View Mode Switcher */}
+        <div className="flex flex-wrap items-center gap-1">
+          <div className="relative flex items-center">
+            <Search
+              className="w-3 h-3 absolute left-1.5 pointer-events-none"
+              style={{ color: 'var(--tv-text-muted)' }}
+            />
+            <input
+              type="text"
+              value={tickerQuery}
+              onChange={(e) => {
+                setTickerQuery(e.target.value)
+                resetScrollPosition()
+              }}
+              placeholder="Mã CP (FPT, BSR...)"
+              aria-label="Tìm mã cổ phiếu trong nhật ký 16 năm"
+              className="h-6 w-28 pl-5 pr-1.5 rounded text-[11px] border outline-none"
+              style={{
+                backgroundColor: 'var(--tv-bg-panel)',
+                borderColor: 'var(--tv-border)',
+                color: 'var(--tv-text-primary)',
+              }}
+            />
+          </div>
+
+          <select
+            aria-label="Lọc theo Playbook"
+            value={playbookFilter}
+            onChange={(e) => {
+              setPlaybookFilter(e.target.value)
+              resetScrollPosition()
+            }}
+            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <option value="ALL">Chiến thuật: Tất cả</option>
+            {playbookOptions.map((pb) => (
+              <option key={pb.code} value={pb.code}>
+                {pb.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Lọc theo hành động"
+            value={actionFilter}
+            onChange={(e) => {
+              setActionFilter(e.target.value)
+              resetScrollPosition()
+            }}
+            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <option value="ALL">Lệnh: Tất cả</option>
+            <option value="BUY_LO_1">BUY_LO_1 (Thăm dò 1/3)</option>
+            <option value="ADD_LO_2">ADD_LO_2 (Bồi 2/3)</option>
+            <option value="ADD_LO_3">ADD_LO_3 (Bồi 3/3)</option>
+            <option value="HOLD_SL_RATCHET">HOLD_SL_RATCHET (Gồng SL động)</option>
+            <option value="PARTIAL_TP_50">PARTIAL_TP (Chốt sóng)</option>
+            <option value="RESCUE_CUT_SETTLED">RESCUE_CUT (Cứu hộ)</option>
+            <option value="T_PLUS_LOCKED_EXIT_ALERT">T_PLUS_LOCKED (Chờ hàng T+)</option>
+            <option value="FLOOR_LOCK_BLOCKED">FLOOR_LOCK (Tắc sàn)</option>
+            <option value="EXIT_ALL">EXIT_ALL (Thoát hết)</option>
+          </select>
+
+          <select
+            aria-label="Lọc theo tầng thanh khoản PIT"
+            value={tierFilter}
+            onChange={(e) => {
+              setTierFilter(e.target.value)
+              resetScrollPosition()
+            }}
+            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <option value="ALL">Tầng: DT1+DT2</option>
+            <option value="DT1">DT1 (Trụ & Top 30)</option>
+            <option value="DT2">DT2 (Midcap thanh khoản)</option>
+          </select>
+
+          <select
+            aria-label="Lọc theo kết quả chiến dịch"
+            value={outcomeFilter}
+            onChange={(e) => {
+              setOutcomeFilter(e.target.value as 'ALL' | 'WIN' | 'LOSS' | 'OPEN')
+              resetScrollPosition()
+            }}
+            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <option value="ALL">KQ: Tất cả</option>
+            <option value="WIN">Thắng (PnL &gt; 0)</option>
+            <option value="LOSS">Thua (PnL ≤ 0)</option>
+            <option value="OPEN">Đang nắm giữ</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={resetFilters}
+            title="Xóa bộ lọc"
+            className="h-6 px-1.5 rounded border cursor-pointer flex items-center gap-0.5 text-[10.5px]"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-secondary)',
+            }}
+          >
+            <FilterX className="w-3 h-3" />
+          </button>
+
+          <div
+            role="group"
+            aria-label="Chế độ xem sổ kiểm định 16 năm"
+            className="flex items-center rounded border overflow-hidden"
+            style={{ borderColor: 'var(--tv-border)' }}
+          >
+            <button
+              type="button"
+              aria-pressed={ledgerView === 'order_sheet_t1'}
+              onClick={() => {
+                setLedgerView('order_sheet_t1')
+                resetScrollPosition()
+              }}
+              className="h-6 px-2 text-[10.5px] font-semibold border-0 cursor-pointer flex items-center gap-1"
+              style={{
+                backgroundColor:
+                  ledgerView === 'order_sheet_t1' ? '#089981' : 'var(--tv-bg-panel)',
+                color: ledgerView === 'order_sheet_t1' ? '#FFFFFF' : '#10B981',
+                borderBottom:
+                  ledgerView === 'order_sheet_t1' ? '2px solid #A7F3D0' : '2px solid transparent',
+              }}
+              title="Tờ Lệnh Sáng T+1: Lệnh chờ khớp ATO/LO, chốt sóng & dời SL đầu phiên kế tiếp"
+            >
+              <Zap className="w-3 h-3" />
+              Tờ Lệnh T+1 ({armedOrders.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={ledgerView === 'journal'}
+              onClick={() => {
+                setLedgerView('journal')
+                resetScrollPosition()
+              }}
+              className="h-6 px-2 text-[10.5px] font-semibold border-0 cursor-pointer flex items-center gap-1"
+              style={{
+                backgroundColor: ledgerView === 'journal' ? 'var(--tv-accent)' : 'var(--tv-bg-panel)',
+                color: ledgerView === 'journal' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                borderBottom:
+                  ledgerView === 'journal' ? '2px solid #93C5FD' : '2px solid transparent',
+              }}
+            >
+              <Activity className="w-3 h-3" />
+              Bút toán ({filteredJournal.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={ledgerView === 'campaigns'}
+              onClick={() => {
+                setLedgerView('campaigns')
+                resetScrollPosition()
+              }}
+              className="h-6 px-2 text-[10.5px] font-semibold border-0 cursor-pointer flex items-center gap-1"
+              style={{
+                backgroundColor: ledgerView === 'campaigns' ? 'var(--tv-accent)' : 'var(--tv-bg-panel)',
+                color: ledgerView === 'campaigns' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                borderBottom:
+                  ledgerView === 'campaigns' ? '2px solid #93C5FD' : '2px solid transparent',
+              }}
+            >
+              <Layers className="w-3 h-3" />
+              Chiến dịch ({filteredCampaigns.length})
+            </button>
+            <button
+              type="button"
+              aria-pressed={ledgerView === 'wfo_ablation'}
+              onClick={() => setLedgerView('wfo_ablation')}
+              className="h-6 px-2 text-[10.5px] font-semibold border-0 cursor-pointer flex items-center gap-1"
+              style={{
+                backgroundColor: ledgerView === 'wfo_ablation' ? 'var(--tv-accent)' : 'var(--tv-bg-panel)',
+                color: ledgerView === 'wfo_ablation' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                borderBottom:
+                  ledgerView === 'wfo_ablation' ? '2px solid #93C5FD' : '2px solid transparent',
+              }}
+            >
+              <Award className="w-3 h-3" />
+              WFO & Ablation
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={syncingEod || offlineMode}
+            onClick={() => void syncUniverseEod('ALL_VN', 500)}
+            title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
+            className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
+            {syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}
+          </button>
+
+          <button
+            type="button"
+            disabled={runningLive || loading}
+            onClick={() => void handleRunLive()}
+            title="Chạy lại trực tiếp mô phỏng 16 năm trên sumi_market.db cục bộ"
+            className="h-6 px-2 rounded text-[10.5px] font-semibold border cursor-pointer flex items-center gap-1 disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            {runningLive ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+            Tái chạy
+          </button>
+        </div>
+      </div>
+
+      {/* 2. Split Body: Left 16-Year NAV Curve + Summary KPIs | Right Virtualized Ledger or WFO/Ablation Audit */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Left Pane: 16-Year Equity Curve & Headline Metrics */}
+        <div
+          className="flex flex-col shrink-0 min-h-0 overflow-hidden"
+          style={{
+            width: '36%',
+            minWidth: 320,
+            maxWidth: 540,
+            borderRight: '1px solid var(--tv-border)',
+          }}
+        >
+          {/* Headline KPI Strip */}
+          {bundle && (
+            <div
+              className="grid grid-cols-4 gap-1 px-2.5 py-1.5 shrink-0 tabular-nums text-[10.5px]"
+              style={{ borderBottom: '1px solid var(--tv-border)' }}
+            >
+              <div>
+                <div style={{ color: 'var(--tv-text-muted)' }}>NAV Cuối (1B →)</div>
+                <div className="font-bold text-[11.5px]" style={{ color: '#10B981' }}>
+                  {fmtBillions(bundle.finalNavVnd)} ({fmtSignedPct(bundle.totalReturnPct, 1)})
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--tv-text-muted)' }}>CAGR / VNI</div>
+                <div className="font-bold text-[11.5px]">
+                  <span style={{ color: '#10B981' }}>{bundle.cagrPct.toFixed(2)}%</span>
+                  <span style={{ color: 'var(--tv-text-muted)' }}> vs </span>
+                  <span style={{ color: '#60A5FA' }}>{bundle.vnindexCagrPct.toFixed(2)}%</span>
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--tv-text-muted)' }}>MaxDD / VNI DD</div>
+                <div className="font-bold text-[11.5px]">
+                  <span style={{ color: '#FBBF24' }}>{bundle.maxDrawdownPct.toFixed(2)}%</span>
+                  <span style={{ color: 'var(--tv-text-muted)' }}> / </span>
+                  <span style={{ color: '#F87171' }}>{bundle.vnindexMaxDrawdownPct.toFixed(1)}%</span>
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--tv-text-muted)' }}>PF · Sharpe · Calmar</div>
+                <div className="font-bold text-[11.5px]">
+                  {bundle.profitFactor.toFixed(2)} · {bundle.sharpeRatio.toFixed(2)} ·{' '}
+                  {bundle.calmarRatio.toFixed(2)}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Curve Scale Switcher */}
+          <div className="flex items-center justify-between px-2.5 py-1 shrink-0 text-[10px]">
+            <span className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+              <BarChart3 className="w-3 h-3" />
+              Đường cong NAV 16 năm &amp; Sụt giảm (bấm vùng chu kỳ để lọc)
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setScaleMode('log')}
+                className="px-1.5 py-0.5 rounded border cursor-pointer text-[9.5px] font-semibold"
+                style={{
+                  backgroundColor: scaleMode === 'log' ? 'var(--tv-accent-soft)' : 'transparent',
+                  borderColor: scaleMode === 'log' ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: scaleMode === 'log' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                Thang Log
+              </button>
+              <button
+                type="button"
+                onClick={() => setScaleMode('vnd')}
+                className="px-1.5 py-0.5 rounded border cursor-pointer text-[9.5px] font-semibold"
+                style={{
+                  backgroundColor: scaleMode === 'vnd' ? 'var(--tv-accent-soft)' : 'transparent',
+                  borderColor: scaleMode === 'vnd' ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: scaleMode === 'vnd' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                VND Tuyến tính
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive Canvas */}
+          <div className="flex-1 min-h-0 px-1 pb-1">
+            {bundle && bundle.equityCurve.length > 1 ? (
+              <AutonomousEquityCanvas
+                curve={bundle.equityCurve}
+                scaleMode={scaleMode}
+                selectedCycle={cycleFilter}
+                onSelectCycle={(c) => {
+                  setCycleFilter(c)
+                  resetScrollPosition()
+                }}
+              />
+            ) : (
+              <div
+                className="w-full h-full flex items-center justify-center text-[11px]"
+                style={{ color: 'var(--tv-text-muted)' }}
+              >
+                {loading ? 'Đang tải hồ sơ khảo nghiệm 16 năm...' : 'Chưa có dữ liệu đường cong vốn'}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Pane: Tờ Lệnh Sáng T+1 | Virtualized Journal / Campaigns Table | 4-Fold WFO & Ablation */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {ledgerView === 'order_sheet_t1' ? (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              {/* T+1 Morning Order Sheet Status Banner */}
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 shrink-0 text-[10.5px] tabular-nums"
+                style={{
+                  backgroundColor: 'rgba(8, 153, 129, 0.08)',
+                  borderBottom: '1px solid var(--tv-border)',
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-bold text-[11.5px]" style={{ color: '#10B981' }}>
+                    ⚡ Tờ Lệnh Sáng T+1 (Sau phiên {bundle?.endDate ?? '—'})
+                  </span>
+                  {bundle?.isLiveAutoRefreshed ? (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.18)', color: '#34D399' }}
+                    >
+                      LIVE EOD TỰ LÀM MỚI
+                    </span>
+                  ) : bundle?.vnindexLatestDate &&
+                    bundle.vnindexLatestDate > bundle.endDate ? (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                      style={{ backgroundColor: 'rgba(245, 158, 11, 0.22)', color: '#FBBF24' }}
+                    >
+                      VNINDEX ĐÃ QUA {bundle.vnindexLatestDate} · BẤM TÁI CHẠY
+                    </span>
+                  ) : (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                      style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#93C5FD' }}
+                    >
+                      KHỚP VNINDEX {bundle?.vnindexLatestDate ?? bundle?.endDate ?? '—'}
+                    </span>
+                  )}
+                  <span>
+                    Trần 9 Bóng:{' '}
+                    <b style={{ color: '#60A5FA' }}>{bundle?.latestNineBallCeiling ?? '2/3'}</b>
+                    {bundle?.latestBbs20Pct !== undefined && (
+                      <span style={{ color: 'var(--tv-text-secondary)' }}>
+                        {' '}
+                        (BBS20 {bundle.latestBbs20Pct.toFixed(1)}% · Dẫn sóng{' '}
+                        {bundle.latestLeadingBall ?? '—'})
+                      </span>
+                    )}
+                  </span>
+                  <span>
+                    Sức mua T+1:{' '}
+                    <b style={{ color: '#10B981' }}>
+                      {fmtBillions(bundle?.availableCashT1Vnd ?? bundle?.finalCashVnd ?? 0)}
+                    </b>
+                  </span>
+                </div>
+                <span style={{ color: 'var(--tv-text-muted)' }}>
+                  Quy tắc VN: Lô chẵn 100 CP · Khóa T+2 · Cấm đua gap ATO &gt; +1.5%
+                </span>
+              </div>
+
+              <div
+                role="region"
+                aria-label="Bảng Tờ Lệnh Sáng T+1"
+                tabIndex={0}
+                className="flex-1 min-h-0 overflow-auto select-text"
+              >
+                {filteredArmedOrders.length === 0 ? (
+                  <div
+                    className="w-full h-full min-h-[120px] flex flex-col items-center justify-center gap-1.5 p-4 text-center"
+                    style={{ color: 'var(--tv-text-secondary)' }}
+                  >
+                    <div className="font-semibold text-[12px]">
+                      Không có lệnh chờ khớp hay vị thế mở cho sáng T+1
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--tv-text-muted)' }}>
+                      Hệ thống đang cầm tiền mặt quan sát hoặc bộ lọc hiện tại đã ẩn hết các dòng lệnh.
+                    </div>
+                  </div>
+                ) : (
+                  <table
+                    className="w-full text-[10.5px] tabular-nums"
+                    style={{ borderCollapse: 'separate', borderSpacing: 0 }}
+                  >
+                    <thead className="sticky top-0 z-10">
+                      <tr
+                        style={{
+                          backgroundColor: 'var(--tv-bg-toolbar)',
+                        }}
+                      >
+                        <th
+                          scope="col"
+                          className="text-left py-1.5 px-2 w-8"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          #
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-left py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          Lệnh T+1
+                        </th>
+                        <th
+                          scope="col"
+                          className="sticky left-0 z-[2] text-left py-1.5 px-1.5"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-toolbar)',
+                            borderBottom: '1px solid var(--tv-border)',
+                          }}
+                        >
+                          Mã · Tầng · PB
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-right py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          Khối lượng
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-right py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          Giá Đặt / Trần ATO
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-right py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          SL / TP (RAW VND)
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-right py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          R:R · Đệm Lãi
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-left py-1.5 px-1.5"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          BCTC PIT (IAS-33) &amp; Luận điểm
+                        </th>
+                        <th
+                          scope="col"
+                          className="text-right py-1.5 px-2"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          Thao tác
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredArmedOrders.map((ord) => {
+                        const badge = actionBadgeStyle(ord.actionKind, ord.currentReturnPct)
+                        return (
+                          <tr
+                            key={`${ord.priorityRank}_${ord.ticker}_${ord.actionKind}`}
+                            className="hover:bg-white/[0.03]"
+                          >
+                            <td
+                              className="py-1.5 px-2 font-semibold"
+                              style={{
+                                color: 'var(--tv-text-muted)',
+                                borderBottom: '1px solid var(--tv-border)',
+                              }}
+                            >
+                              {ord.priorityRank}
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <span
+                                className="px-1.5 py-0.5 rounded font-bold text-[9.5px]"
+                                style={{ backgroundColor: badge.bg, color: badge.fg }}
+                              >
+                                {badge.label}
+                              </span>
+                            </td>
+                            <th
+                              scope="row"
+                              className="sticky left-0 z-[1] py-1.5 px-1.5 text-left font-normal whitespace-nowrap"
+                              style={{
+                                backgroundColor: 'var(--tv-bg-panel)',
+                                borderBottom: '1px solid var(--tv-border)',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleInspectArmedOrder(ord)}
+                                className="font-bold hover:underline cursor-pointer bg-transparent border-0 p-0 text-left"
+                                style={{ color: 'var(--tv-text-primary)' }}
+                                title="Bấm để soi biểu đồ nến KLineChart của mã này"
+                              >
+                                {ord.ticker}
+                              </button>
+                              <span
+                                className="ml-1 text-[9.5px] px-1 py-0.5 rounded"
+                                style={{
+                                  backgroundColor: 'rgba(148, 163, 184, 0.14)',
+                                  color: 'var(--tv-text-secondary)',
+                                }}
+                              >
+                                {ord.pitMoneyTier} · {ord.playbook}
+                              </span>
+                            </th>
+                            <td
+                              className="py-1.5 px-1.5 text-right whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <div className="font-semibold">
+                                {Math.round(ord.nominalShares).toLocaleString('en-US')} CP
+                              </div>
+                              <div className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
+                                {ord.estimatedGrossVnd > 0
+                                  ? `${(ord.estimatedGrossVnd / 1_000_000).toFixed(1)}tr`
+                                  : `KD: ${Math.round(ord.settledSharesT1).toLocaleString('en-US')}`}
+                              </div>
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 text-right whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <div className="font-bold" style={{ color: '#60A5FA' }}>
+                                {fmtVndPrice(ord.rawOrderPriceVnd)}
+                              </div>
+                              {ord.rawMaxAtoChaseVnd !== null ? (
+                                <div className="text-[9.5px]" style={{ color: '#FBBF24' }}>
+                                  ATO ≤ {fmtVndPrice(ord.rawMaxAtoChaseVnd)}
+                                </div>
+                              ) : (
+                                <div className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
+                                  {ord.rawAvgEntryVnd
+                                    ? `Vốn TB ${fmtVndPrice(ord.rawAvgEntryVnd)}`
+                                    : 'Khớp thị trường'}
+                                </div>
+                              )}
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 text-right whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <div style={{ color: '#F87171' }}>
+                                SL {fmtVndPrice(ord.rawStopLossVnd)} (-{ord.riskPct.toFixed(1)}%)
+                              </div>
+                              <div style={{ color: '#10B981' }}>
+                                TP {fmtVndPrice(ord.rawTargetPriceVnd)}
+                              </div>
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 text-right whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <div className="font-semibold">{ord.netRrRatio.toFixed(2)}R</div>
+                              {ord.currentReturnPct !== null ? (
+                                <div
+                                  className="text-[9.5px] font-semibold"
+                                  style={{
+                                    color: ord.currentReturnPct >= 0 ? '#10B981' : '#F87171',
+                                  }}
+                                >
+                                  {fmtSignedPct(ord.currentReturnPct, 1)}
+                                </div>
+                              ) : (
+                                <div className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
+                                  Mở mới
+                                </div>
+                              )}
+                            </td>
+                            <td
+                              className="py-1.5 px-1.5 max-w-[340px]"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              {ord.pitQuarterLabel && (
+                                <div className="text-[9.5px] font-semibold" style={{ color: '#34D399' }}>
+                                  PIT {ord.pitQuarterLabel}
+                                  {ord.pitRoePct !== null ? ` · ROE ${ord.pitRoePct.toFixed(1)}%` : ''}
+                                  {ord.pitEpsYoyPct !== null
+                                    ? ` · EPS YoY ${fmtSignedPct(ord.pitEpsYoyPct, 1)}`
+                                    : ''}
+                                  {ord.pitDilutionPct !== null
+                                    ? ` · Pha loãng ${fmtSignedPct(ord.pitDilutionPct, 1)}`
+                                    : ''}
+                                </div>
+                              )}
+                              <div
+                                className="truncate text-[10px]"
+                                style={{ color: 'var(--tv-text-secondary)' }}
+                                title={ord.rationaleVi}
+                              >
+                                {ord.rationaleVi}
+                              </div>
+                            </td>
+                            <td
+                              className="py-1.5 px-2 text-right whitespace-nowrap"
+                              style={{ borderBottom: '1px solid var(--tv-border)' }}
+                            >
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleInspectArmedOrder(ord)}
+                                  title="Soi biểu đồ nến KLineChart"
+                                  className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
+                                  style={{
+                                    backgroundColor: 'var(--tv-bg-panel)',
+                                    borderColor: 'var(--tv-border)',
+                                    color: 'var(--tv-text-primary)',
+                                  }}
+                                >
+                                  <Crosshair className="w-2.5 h-2.5" />
+                                  Chart
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenTradePlannerForOrder(ord)}
+                                  title="Đẩy giá vào Lập Kế Hoạch Lệnh (Trade Planner)"
+                                  className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
+                                  style={{
+                                    backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                                    borderColor: 'rgba(96, 165, 250, 0.35)',
+                                    color: '#93C5FD',
+                                  }}
+                                >
+                                  <ClipboardList className="w-2.5 h-2.5" />
+                                  Kế hoạch
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSendOrderToPaperBroker(ord)}
+                                  title={
+                                    ord.side === 'BUY' || ord.side === 'SELL'
+                                      ? 'Chuyển sang Sổ Lệnh Nháp (Paper Broker T+2) & đặt lệnh giới hạn LO'
+                                      : 'Mở Sổ Lệnh Nháp (Paper Broker T+2) để giám sát vị thế'
+                                  }
+                                  className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
+                                  style={{
+                                    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                                    borderColor: 'rgba(52, 211, 153, 0.35)',
+                                    color: '#34D399',
+                                  }}
+                                >
+                                  <Send className="w-2.5 h-2.5" />
+                                  Paper
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          ) : ledgerView === 'wfo_ablation' ? (
+            <div
+              role="region"
+              aria-label="Bảng Kiểm Định Walk-Forward 4 Gấp và Ablation Luỹ Tiến"
+              tabIndex={0}
+              className="flex-1 min-h-0 overflow-auto p-2.5 space-y-3 select-text"
+            >
+              {/* Stitched Continuous Single-Account OOS Banner */}
+              {bundle?.wfoReport && (
+                <div
+                  className="p-2 rounded border text-[11px] tabular-nums"
+                  style={{
+                    backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                    borderColor: 'rgba(16, 185, 129, 0.35)',
+                  }}
+                >
+                  <div className="font-bold text-[11.5px] mb-0.5" style={{ color: '#10B981' }}>
+                    Kiểm Định Nối Chuỗi Độc Lập Ngoài Mẫu (Stitched Single-Account OOS:{' '}
+                    {bundle.wfoReport.stitchedOosSummary.startDate} →{' '}
+                    {bundle.wfoReport.stitchedOosSummary.endDate})
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    <span>
+                      Tỷ suất OOS: <b>{fmtSignedPct(bundle.wfoReport.stitchedOosSummary.totalReturnPct)}</b>{' '}
+                      (CAGR <b>{bundle.wfoReport.stitchedOosSummary.cagrPct.toFixed(2)}%</b>)
+                    </span>
+                    <span>
+                      VNINDEX cùng kỳ:{' '}
+                      <b>{fmtSignedPct(bundle.wfoReport.stitchedOosSummary.vnindexReturnPct)}</b> (MaxDD{' '}
+                      {bundle.wfoReport.stitchedOosSummary.vnindexMaxDrawdownPct.toFixed(2)}%)
+                    </span>
+                    <span style={{ color: '#10B981' }}>
+                      Alpha ròng OOS:{' '}
+                      <b>{fmtSignedPct(bundle.wfoReport.stitchedOosSummary.alphaVsVnindexPct)}</b>
+                    </span>
+                    <span>
+                      MaxDD OOS: <b>{bundle.wfoReport.stitchedOosSummary.maxDrawdownPct.toFixed(2)}%</b> · PF:{' '}
+                      <b>{bundle.wfoReport.stitchedOosSummary.profitFactor.toFixed(2)}</b> · Sharpe:{' '}
+                      <b>{bundle.wfoReport.stitchedOosSummary.sharpeRatio.toFixed(2)}</b>
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Progressive Ablation Table */}
+              {bundle?.ablationLadder && (
+                <div>
+                  <div className="font-bold mb-1 text-[11.5px]">
+                    1. Bảng Giải Phẫu Đóng Góp Biên {bundle.ablationLadder.steps.length} Bước (Progressive
+                    Ablation Ladder 2010 → 2026)
+                  </div>
+                  <table className="w-full border-collapse text-[10.5px] tabular-nums">
+                    <thead>
+                      <tr
+                        style={{
+                          backgroundColor: 'var(--tv-bg-toolbar)',
+                          borderBottom: '1px solid var(--tv-border)',
+                        }}
+                      >
+                        <th className="text-left py-1 px-1.5">Bước nâng cấp</th>
+                        <th className="text-right py-1 px-1.5">NAV Cuối</th>
+                        <th className="text-right py-1 px-1.5">Tổng Lãi</th>
+                        <th className="text-right py-1 px-1.5">Δ Biên</th>
+                        <th className="text-right py-1 px-1.5">CAGR</th>
+                        <th className="text-right py-1 px-1.5">MaxDD</th>
+                        <th className="text-right py-1 px-1.5">PF</th>
+                        <th className="text-right py-1 px-1.5">C5 (23–26)</th>
+                        <th className="text-right py-1 px-1.5">DIG 2022</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bundle.ablationLadder.steps.map((st) => (
+                        <tr
+                          key={st.stepId}
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
+                        >
+                          <td className="py-1 px-1.5 font-medium">{st.labelVi}</td>
+                          <td className="py-1 px-1.5 text-right font-semibold">
+                            {fmtBillions(st.finalNavVnd)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: '#10B981' }}>
+                            {fmtSignedPct(st.totalReturnPct)}
+                          </td>
+                          <td
+                            className="py-1 px-1.5 text-right font-semibold"
+                            style={{
+                              color:
+                                st.deltaReturnVsPrevPct > 0
+                                  ? '#10B981'
+                                  : st.deltaReturnVsPrevPct < 0
+                                    ? '#F87171'
+                                    : 'var(--tv-text-muted)',
+                            }}
+                          >
+                            {fmtSignedPct(st.deltaReturnVsPrevPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right">{st.cagrPct.toFixed(2)}%</td>
+                          <td className="py-1 px-1.5 text-right">{st.maxDrawdownPct.toFixed(2)}%</td>
+                          <td className="py-1 px-1.5 text-right">{st.profitFactor.toFixed(2)}</td>
+                          <td
+                            className="py-1 px-1.5 text-right font-semibold"
+                            style={{ color: st.c5ReturnPct >= 0 ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtSignedPct(st.c5ReturnPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right font-semibold" style={{ color: '#10B981' }}>
+                            {st.dig2022Buys} lệnh
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* 4-Fold WFO Table */}
+              {bundle?.wfoReport && (
+                <div>
+                  <div className="font-bold mb-1 text-[11.5px]">
+                    2. Walk-Forward 4 Gấp Zero-Snooping (Chọn trên In-Sample → Kiểm định mù trên OOS)
+                  </div>
+                  <table className="w-full border-collapse text-[10.5px] tabular-nums">
+                    <thead>
+                      <tr
+                        style={{
+                          backgroundColor: 'var(--tv-bg-toolbar)',
+                          borderBottom: '1px solid var(--tv-border)',
+                        }}
+                      >
+                        <th className="text-left py-1 px-1.5">Gấp</th>
+                        <th className="text-left py-1 px-1.5">In-Sample (IS)</th>
+                        <th className="text-left py-1 px-1.5">Out-of-Sample (OOS)</th>
+                        <th className="text-left py-1 px-1.5">Ứng viên thắng IS</th>
+                        <th className="text-right py-1 px-1.5">Lãi IS</th>
+                        <th className="text-right py-1 px-1.5">Lãi OOS</th>
+                        <th className="text-right py-1 px-1.5">VNI OOS</th>
+                        <th className="text-right py-1 px-1.5">Alpha OOS</th>
+                        <th className="text-right py-1 px-1.5">MaxDD OOS</th>
+                        <th className="text-right py-1 px-1.5">PF OOS</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bundle.wfoReport.folds.map((f) => (
+                        <tr key={f.foldIndex} style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                          <td className="py-1 px-1.5 font-semibold">#{f.foldIndex}</td>
+                          <td className="py-1 px-1.5">{f.isPeriod}</td>
+                          <td className="py-1 px-1.5 font-semibold">{f.oosPeriod}</td>
+                          <td className="py-1 px-1.5 font-mono text-[10px]">{f.selectedCandidateId}</td>
+                          <td className="py-1 px-1.5 text-right">{fmtSignedPct(f.isReturnPct)}</td>
+                          <td
+                            className="py-1 px-1.5 text-right font-bold"
+                            style={{ color: f.oosReturnPct >= 0 ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtSignedPct(f.oosReturnPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right">{fmtSignedPct(f.oosVnindexReturnPct)}</td>
+                          <td
+                            className="py-1 px-1.5 text-right font-semibold"
+                            style={{ color: f.oosAlphaPct >= 0 ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtSignedPct(f.oosAlphaPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right">{f.oosMaxDdPct.toFixed(2)}%</td>
+                          <td className="py-1 px-1.5 text-right">{f.oosProfitFactor.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Candidate Rankings Table */}
+              {bundle?.wfoReport?.candidateRankings && bundle.wfoReport.candidateRankings.length > 0 && (
+                <div>
+                  <div className="font-bold mb-1 text-[11.5px]">
+                    3. Bảng Xếp Hạng Ứng Viên Walk-Forward (IS Zero-Snooping + OOS Độc Lập + Toàn Kỳ 16Y)
+                  </div>
+                  <table className="w-full border-collapse text-[10.5px] tabular-nums">
+                    <thead>
+                      <tr
+                        style={{
+                          backgroundColor: 'var(--tv-bg-toolbar)',
+                          borderBottom: '1px solid var(--tv-border)',
+                        }}
+                      >
+                        <th className="text-left py-1 px-1.5">Ứng viên cấu hình</th>
+                        <th className="text-center py-1 px-1.5">Thắng IS</th>
+                        <th className="text-right py-1 px-1.5">Điểm IS WFO</th>
+                        <th className="text-right py-1 px-1.5">Điểm OOS TB</th>
+                        <th className="text-right py-1 px-1.5">Alpha OOS TB</th>
+                        <th className="text-right py-1 px-1.5">Lãi 16Y</th>
+                        <th className="text-right py-1 px-1.5">CAGR</th>
+                        <th className="text-right py-1 px-1.5">MaxDD 16Y</th>
+                        <th className="text-right py-1 px-1.5">PF 16Y</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bundle.wfoReport.candidateRankings.map((rk, idx) => (
+                        <tr
+                          key={rk.candidateId}
+                          style={{
+                            borderBottom: '1px solid var(--tv-border)',
+                            backgroundColor:
+                              idx === 0 && !rk.isAblationControl
+                                ? 'rgba(16, 185, 129, 0.08)'
+                                : 'transparent',
+                          }}
+                        >
+                          <td className="py-1 px-1.5 font-medium" title={rk.labelVi}>
+                            <span className="font-mono text-[10px] font-semibold">
+                              {rk.candidateId}
+                            </span>
+                            {rk.isAblationControl && (
+                              <span
+                                className="ml-1.5 px-1 py-0.5 rounded text-[9px]"
+                                style={{
+                                  backgroundColor: 'rgba(148, 163, 184, 0.16)',
+                                  color: 'var(--tv-text-secondary)',
+                                }}
+                              >
+                                ABLATION
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1 px-1.5 text-center font-semibold">
+                            {rk.foldsWonInSample} / 4
+                          </td>
+                          <td className="py-1 px-1.5 text-right font-semibold">
+                            {rk.compositeWfoScore.toFixed(3)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right">
+                            {rk.meanOosObjectiveScore.toFixed(3)}
+                          </td>
+                          <td
+                            className="py-1 px-1.5 text-right font-semibold"
+                            style={{ color: rk.meanOosAlphaPct >= 0 ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtSignedPct(rk.meanOosAlphaPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: '#10B981' }}>
+                            {fmtSignedPct(rk.full16yReturnPct)}
+                          </td>
+                          <td className="py-1 px-1.5 text-right">{rk.full16yCagrPct.toFixed(2)}%</td>
+                          <td className="py-1 px-1.5 text-right">{rk.full16yMaxDdPct.toFixed(2)}%</td>
+                          <td className="py-1 px-1.5 text-right">{rk.full16yProfitFactor.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              ref={scrollRef}
+              role="region"
+              aria-label="Sổ nhật ký giải trình giao dịch tự hành 16 năm"
+              tabIndex={0}
+              onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+              className="flex-1 min-h-0 overflow-auto outline-none"
+            >
+              {ledgerView === 'journal' ? (
+                <table className="w-full border-collapse text-[11px] tabular-nums">
+                  <thead
+                    className="sticky top-0 z-10"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-toolbar)',
+                      borderBottom: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <tr>
+                      <th className="text-left py-1 px-2 w-12">#</th>
+                      <th className="text-left py-1 px-1.5 w-24">Ngày</th>
+                      <th className="text-left py-1 px-1.5 w-24">Mã CP</th>
+                      <th className="text-left py-1 px-1.5 w-28">Hành động</th>
+                      <th className="text-left py-1 px-1.5 w-20">Bài · Tầng</th>
+                      <th className="text-left py-1 px-1.5 w-14">9 Bóng</th>
+                      <th className="text-right py-1 px-1.5 w-20">Giá gốc</th>
+                      <th className="text-right py-1 px-1.5 w-20">SL gốc</th>
+                      <th className="text-right py-1 px-1.5 w-20">Lãi/Lỗ chốt</th>
+                      <th className="text-left py-1 px-2">Giải trình lý do vào / ra lệnh (bấm để nhảy biểu đồ)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topPadPx > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={10} style={{ height: topPadPx, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                    {filteredJournal.slice(startIdx, endIdx).map((row) => {
+                      const badge = actionBadgeStyle(row.actionKind, row.realizedPnlVnd)
+                      const isSelected = inspectedCampaign?.focusedSeq === row.seq
+                      return (
+                        <tr
+                          key={row.seq}
+                          onClick={() => handleInspectJournalRow(row)}
+                          className="cursor-pointer transition-colors"
+                          style={{
+                            height: ROW_HEIGHT,
+                            contain: 'layout style paint',
+                            backgroundColor: isSelected
+                              ? 'color-mix(in srgb, var(--tv-accent) 18%, var(--tv-bg-panel))'
+                              : 'transparent',
+                            borderBottom: '1px solid var(--tv-border)',
+                          }}
+                        >
+                          <td className="px-2 font-mono text-[10px]" style={{ color: 'var(--tv-text-muted)' }}>
+                            <span className="inline-flex items-center gap-1">
+                              {isSelected && <Crosshair className="w-3 h-3 text-amber-400" />}
+                              {row.seq}
+                            </span>
+                          </td>
+                          <td className="px-1.5 font-medium">{row.date}</td>
+                          <td className="px-1.5 font-bold">{row.ticker.replace('HOSE:', '')}</td>
+                          <td className="px-1.5">
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                              style={{ backgroundColor: badge.bg, color: badge.fg }}
+                            >
+                              {badge.label}
+                            </span>
+                          </td>
+                          <td className="px-1.5 font-semibold">
+                            {row.playbook} ·{' '}
+                            <span style={{ color: 'var(--tv-text-secondary)' }}>{row.pitMoneyTier}</span>
+                          </td>
+                          <td className="px-1.5 font-semibold">{row.nineBallCeiling}</td>
+                          <td className="px-1.5 text-right">{fmtVndPrice(row.rawExecPriceVnd)}</td>
+                          <td className="px-1.5 text-right" style={{ color: '#F87171' }}>
+                            {fmtVndPrice(row.rawStopLossVnd)}
+                          </td>
+                          <td
+                            className="px-1.5 text-right font-semibold"
+                            style={{
+                              color:
+                                row.realizedPnlVnd === null
+                                  ? 'var(--tv-text-muted)'
+                                  : row.realizedPnlVnd >= 0
+                                    ? '#10B981'
+                                    : '#F87171',
+                            }}
+                          >
+                            {row.realizedPnlVnd !== null
+                              ? `${fmtMillions(row.realizedPnlVnd)} (${fmtSignedPct(row.realizedReturnPct, 1)})`
+                              : '—'}
+                          </td>
+                          <td
+                            className="px-2 truncate max-w-[420px]"
+                            style={{ color: 'var(--tv-text-secondary)' }}
+                            title={row.rationaleVi}
+                          >
+                            {row.rationaleVi}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                    {bottomPadPx > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={10} style={{ height: bottomPadPx, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="w-full border-collapse text-[11px] tabular-nums">
+                  <thead
+                    className="sticky top-0 z-10"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-toolbar)',
+                      borderBottom: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <tr>
+                      <th className="text-left py-1 px-2 w-12">CD#</th>
+                      <th className="text-left py-1 px-1.5 w-24">Mã CP</th>
+                      <th className="text-left py-1 px-1.5 w-24">Ngày Mua</th>
+                      <th className="text-left py-1 px-1.5 w-24">Ngày Bán</th>
+                      <th className="text-left py-1 px-1.5 w-20">Bài · Tầng</th>
+                      <th className="text-center py-1 px-1.5 w-16">Lô tối đa</th>
+                      <th className="text-right py-1 px-1.5 w-20">Giá vốn gốc</th>
+                      <th className="text-right py-1 px-1.5 w-24">PnL ròng</th>
+                      <th className="text-right py-1 px-1.5 w-20">% / R</th>
+                      <th className="text-left py-1 px-2">Kết cục &amp; Lý do thoát chiến dịch</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topPadPx > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={10} style={{ height: topPadPx, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                    {filteredCampaigns.slice(startIdx, endIdx).map((camp) => {
+                      const isSelected = inspectedCampaign?.campaign.campaignId === camp.campaignId
+                      const isWin = camp.netPnlVnd >= 0
+                      return (
+                        <tr
+                          key={camp.campaignId}
+                          onClick={() => handleInspectCampaignRow(camp)}
+                          className="cursor-pointer transition-colors"
+                          style={{
+                            height: ROW_HEIGHT,
+                            contain: 'layout style paint',
+                            backgroundColor: isSelected
+                              ? 'color-mix(in srgb, var(--tv-accent) 18%, var(--tv-bg-panel))'
+                              : 'transparent',
+                            borderBottom: '1px solid var(--tv-border)',
+                          }}
+                        >
+                          <td className="px-2 font-mono text-[10px]" style={{ color: 'var(--tv-text-muted)' }}>
+                            #{camp.campaignId}
+                          </td>
+                          <td className="px-1.5 font-bold">{camp.ticker.replace('HOSE:', '')}</td>
+                          <td className="px-1.5">{camp.entryDate}</td>
+                          <td className="px-1.5">{camp.exitDate ?? 'ĐANG MỞ'}</td>
+                          <td className="px-1.5 font-semibold">
+                            {camp.playbook} ·{' '}
+                            <span style={{ color: 'var(--tv-text-secondary)' }}>{camp.pitMoneyTier}</span>
+                          </td>
+                          <td className="px-1.5 text-center">
+                            {camp.maxTrancheReached}/3 {camp.scaledOutPartial ? '· TP' : ''}
+                          </td>
+                          <td className="px-1.5 text-right">{fmtVndPrice(camp.rawAvgEntryVnd)}</td>
+                          <td
+                            className="px-1.5 text-right font-bold"
+                            style={{ color: isWin ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtMillions(camp.netPnlVnd)}
+                          </td>
+                          <td
+                            className="px-1.5 text-right font-semibold"
+                            style={{ color: isWin ? '#10B981' : '#F87171' }}
+                          >
+                            {fmtSignedPct(camp.returnPct, 1)}
+                            {camp.rMultiple !== null ? ` (${camp.rMultiple.toFixed(1)}R)` : ''}
+                          </td>
+                          <td
+                            className="px-2 truncate max-w-[380px]"
+                            style={{ color: 'var(--tv-text-secondary)' }}
+                            title={camp.exitRationaleVi ?? camp.entryRationaleVi}
+                          >
+                            [{camp.exitReasonLabel}] {camp.exitRationaleVi ?? camp.entryRationaleVi}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                    {bottomPadPx > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={10} style={{ height: bottomPadPx, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

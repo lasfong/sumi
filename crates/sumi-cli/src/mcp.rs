@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 stdio MCP Server (`sumi-mcp`, `protocolVersion = "2025-03-26"`).
 //!
 //! Exposes 19 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
-//! `14` `< 6 KB` `Sumi Agent` `v3.2.0` Unified QMV × Medio × Nukida tools) to `agy acp`, Yumeko
+//! `14` `< 6 KB` `Sumi Agent` `v3.3.0` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
 //! agents, Claude, and Codex.
 
 use std::io::{self, BufRead, Write};
@@ -248,7 +248,7 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         // ====================================================================
-        // 14 Sumi Agent v3.2.0 Bounded (< 6 KB) Quantitative Tools
+        // 14 Sumi Agent v3.3.0 Bounded (< 6 KB) Quantitative Tools
         // ====================================================================
         {
             "name": "sumi_market_topdown_radar",

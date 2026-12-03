@@ -13,8 +13,8 @@ use crate::indicators::{
     QmvStarMomentum, QmvVnCandleClass, QmvVpaRegimeState, compute_atr, compute_bollinger_slices,
     compute_ema_slices, compute_ichimoku, compute_pa_medio_structure, compute_pa_nukida_123bo,
     compute_qmv_blackbox_v2_for_symbol, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
-    compute_qmv_smart_money_cycle, compute_qmv_zone_3touch, compute_sma_slices,
-    effective_vn_limit_pct_at, override_blackbox_bar_with_qmv_real,
+    compute_qmv_smart_money_cycle, compute_qmv_smart_money_cycle_with_htf, compute_qmv_zone_3touch,
+    compute_sma_slices, effective_vn_limit_pct_at, override_blackbox_bar_with_qmv_real,
 };
 use crate::model::Candle;
 use crate::scanner::{
@@ -81,7 +81,44 @@ pub struct QmvRealDailyObs {
     pub reversal_up_t_plus: bool,
 }
 
-/// Per-symbol historical OHLCV input fed into [`AutonomousTraderSim`].
+/// Strictly causal Point-in-Time quarterly fundamental observation (`Chặng 2B`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PitFundamentalObs {
+    pub fiscal_year: i32,
+    pub fiscal_quarter: u8,
+    /// Earliest Unix timestamp (seconds) at which this statement is publicly visible (`max(published_at, period_end + statutory_lag)`).
+    pub public_visible_ts: i64,
+    pub eps_ttm: Option<f64>,
+    pub eps_yoy_pct: Option<f64>,
+    pub roe_pct: Option<f64>,
+    pub net_profit_yoy_pct: Option<f64>,
+    /// True `IAS-33 / VAS-30` external share dilution percentage (`0%` for bonus shares/stock dividends).
+    #[serde(default)]
+    pub dilution_pct: Option<f64>,
+}
+
+/// `U6` Point-in-Time (`PIT`) Quarterly `EPS / ROE YoY & Anti-Dilution` filter mode (`Chặng 2B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PitFundamentalFilterMode {
+    /// Pure price-volume (`U1..U5`, `Chặng 2A` anchor — `0` fundamental inputs).
+    #[default]
+    Off,
+    /// Blocks unprofitable/insolvent (`EPS_TTM <= 0` or `ROE <= 0%`) and heavy external-dilution
+    /// paper-issuers (`dilution_drag >= 18%` with weak `ROE < 11%`) plus collapsing `DT2` midcaps,
+    /// while preserving cyclical `DT1` turnarounds (`SSI`, `HPG`).
+    QualityAndAntiDilutionVeto,
+    /// Combines `QualityAndAntiDilutionVeto` with `CANSLIM × QMV` rank conviction (`EPS YoY >= +18%`
+    /// & `ROE >= 15%` tie-break boost when slots are scarce, contracting-earnings rank penalty, and
+    /// `ADD_LO_3` unlock in `2/3` narrow divergence for non-dilutive high-ROE compounders).
+    QualityVetoPlusGrowthConviction,
+    /// Strict `CANSLIM` growth gate (`ROE >= 8%..10%` and `EPS YoY >= -10%..+10%` across non-washout
+    /// entries) included as an objective Walk-Forward candidate to test strict growth pruning on VN cycles.
+    StrictCanSlimGrowthGate,
+}
+
+/// Per-symbol historical OHLCV + Point-in-Time quarterly fundamental input fed into [`AutonomousTraderSim`].
 #[derive(Debug, Clone)]
 pub struct AutonomousSymbolInput {
     pub ticker: String,
@@ -91,6 +128,7 @@ pub struct AutonomousSymbolInput {
     pub adjusted_candles: Vec<Candle>,
     pub raw_unadjusted_candles: Vec<Candle>,
     pub qmv_real_by_ts: HashMap<i64, QmvRealDailyObs>,
+    pub pit_fundamentals: Vec<PitFundamentalObs>,
 }
 
 /// Rule-dialect switch enabling reproducible A/B verification between pre-fix `v3.2.1` Baseline
@@ -122,6 +160,10 @@ pub enum PlaybookRoutingMode {
     StaticS3Only,
 }
 
+const fn serde_default_partial_tp_50() -> f64 {
+    0.50
+}
+
 /// Full configuration for [`AutonomousTraderSim`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,8 +191,26 @@ pub struct AutonomousSimConfig {
     pub min_net_pretrade_rr: f64,
     /// Optional Nukida `Time-Stop` bars after settlement for stagnant breakout playbooks (`S5, S10`), e.g. `Some(4)`.
     pub breakout_time_stop_bars: Option<usize>,
-    /// Dry-volume `SMA50` tolerance buffer (`pct`) on the `50%` core runner (e.g. `1.2` means `< 1.2%` dip below `SMA50` on `RVol < 0.75` holds if `Medio` Keylevel holds).
+    /// Dry-volume `SMA50` tolerance buffer (`pct`) on the core runner (e.g. `1.2` means `< 1.2%` dip below `SMA50` on `RVol < 0.78` holds if `Medio` Keylevel holds).
     pub core_sma50_dry_vol_buffer_pct: f64,
+    /// Fraction of settled shares sold at `2/3` Wave partial profit-lock (`0.25..=0.50`, default `0.50` in WFO winner `CAND_A`).
+    #[serde(default = "serde_default_partial_tp_50")]
+    pub partial_tp_fraction: f64,
+    /// `U1`: Force-liquidate delisted/suspended positions halted `> 90` calendar days regardless of `pending_exit_kind` and record `UniverseRemoval` in `closed_trades`.
+    #[serde(default)]
+    pub enable_u1_delist_audit: bool,
+    /// `U2`: Venue-adaptive ceiling breakout cap (`±5%/±7%/±10%/±15%`) on `S4/S5` + High-Tight-Flag `Node2Reaccum` (`[16%, 32%)` above rising `SMA50`).
+    #[serde(default)]
+    pub enable_u2_super_stock_breakout: bool,
+    /// `U3`: Strict `DT2` `RS` (`||`), anti-extended `SMA50` chase, `DT2` `2/3` narrow-regime playbook filter, and proven-leader `ADD_LO_3` in `2/3`.
+    #[serde(default)]
+    pub enable_u3_narrow_dt2_and_leader_lo3: bool,
+    /// `U4`: Opportunity-cost conditional slot rotation when 100% full + causal intra-quarter `DT3 -> DT2` Top-50 `ADTV_20` 5-session promotion.
+    #[serde(default)]
+    pub enable_u4_slot_rotation_and_intraday_pit: bool,
+    /// `U6`: Point-in-Time (`PIT`) Quarterly `EPS / ROE YoY` (`IAS-33 / VAS-30`) & Anti-Dilution filter mode (`Chặng 2B`).
+    #[serde(default)]
+    pub u6_pit_fundamental_mode: PitFundamentalFilterMode,
     pub pit_quarter_config: PitQuarterConfig,
 }
 
@@ -162,7 +222,7 @@ impl Default for AutonomousSimConfig {
             end_ymd: (2026, 12, 31),
             dialect: SimMethodologyDialect::UnifiedVnMasterServant,
             routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
-            max_positions_bull: 10,
+            max_positions_bull: 8,
             lot_step_shares: 100.0,
             commission_bps: 15.0,
             sell_tax_bps: 10.0,
@@ -170,8 +230,14 @@ impl Default for AutonomousSimConfig {
             max_gap_chase_pct: 1.5,
             max_initial_sl_pct: 8.5,
             min_net_pretrade_rr: 1.0,
-            breakout_time_stop_bars: Some(5),
+            breakout_time_stop_bars: Some(4),
             core_sma50_dry_vol_buffer_pct: 1.2,
+            partial_tp_fraction: 0.50,
+            enable_u1_delist_audit: true,
+            enable_u2_super_stock_breakout: true,
+            enable_u3_narrow_dt2_and_leader_lo3: true,
+            enable_u4_slot_rotation_and_intraday_pit: true,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
             pit_quarter_config: PitQuarterConfig::default(),
         }
     }
@@ -187,6 +253,31 @@ impl AutonomousSimConfig {
             max_initial_sl_pct: 7.5,
             breakout_time_stop_bars: None,
             core_sma50_dry_vol_buffer_pct: 0.0,
+            partial_tp_fraction: 0.50,
+            enable_u1_delist_audit: false,
+            enable_u2_super_stock_breakout: false,
+            enable_u3_narrow_dt2_and_leader_lo3: false,
+            enable_u4_slot_rotation_and_intraday_pit: false,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `v3.2.1+` `CAND_C` reference anchor (`+317.32%`, `MaxDD 22.90%`, `C5 +6.29%`) for progressive `U1..U6` ablation.
+    #[must_use]
+    pub fn v321_unified_cand_c() -> Self {
+        Self {
+            dialect: SimMethodologyDialect::UnifiedVnMasterServant,
+            routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+            max_positions_bull: 10,
+            breakout_time_stop_bars: Some(5),
+            core_sma50_dry_vol_buffer_pct: 1.2,
+            partial_tp_fraction: 0.50,
+            enable_u1_delist_audit: false,
+            enable_u2_super_stock_breakout: false,
+            enable_u3_narrow_dt2_and_leader_lo3: false,
+            enable_u4_slot_rotation_and_intraday_pit: false,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             ..Self::default()
         }
     }
@@ -197,8 +288,12 @@ impl AutonomousSimConfig {
 #[serde(rename_all = "camelCase")]
 pub struct TraderJournalEntry {
     pub seq: usize,
+    #[serde(default)]
+    pub campaign_id: usize,
     pub date: String,
     pub timestamp: i64,
+    #[serde(default)]
+    pub signal_bar_ts: Option<i64>,
     pub cycle_code: String,
     /// `"BUY_LO_1"` | `"ADD_LO_2"` | `"ADD_LO_3"` | `"PARTIAL_TP_50"` | `"RESCUE_CUT_SETTLED"` | `"FLOOR_LOCK_BLOCKED"` | `"EXIT_ALL"`
     pub action_kind: String,
@@ -210,6 +305,22 @@ pub struct TraderJournalEntry {
     pub tranche_label: String,
     pub nominal_shares: f64,
     pub raw_exec_price_vnd: f64,
+    #[serde(default)]
+    pub adj_exec_price: Option<f64>,
+    #[serde(default)]
+    pub raw_avg_entry_vnd: Option<f64>,
+    #[serde(default)]
+    pub adj_avg_entry: Option<f64>,
+    #[serde(default)]
+    pub raw_stop_loss_vnd: Option<f64>,
+    #[serde(default)]
+    pub adj_stop_loss: Option<f64>,
+    #[serde(default)]
+    pub raw_target_price_vnd: Option<f64>,
+    #[serde(default)]
+    pub adj_target_price: Option<f64>,
+    #[serde(default)]
+    pub adj_sma50_at_bar: Option<f64>,
     pub gross_value_vnd: f64,
     pub fee_and_tax_vnd: f64,
     pub realized_pnl_vnd: Option<f64>,
@@ -218,6 +329,60 @@ pub struct TraderJournalEntry {
     pub nav_after_vnd: f64,
     pub active_positions_after: usize,
     pub rationale_vi: String,
+}
+
+/// Step-function stop-loss ratchet milestone within an [`AutonomousCampaignRecord`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignSlRatchetPoint {
+    pub timestamp: i64,
+    pub date: String,
+    pub adj_stop_loss: f64,
+    pub raw_stop_loss_vnd: f64,
+    pub label: String,
+}
+
+/// Complete lifecycle summary of a single multi-tranche stock campaign (`BUY_LO_1 .. EXIT_ALL` or End-of-Period Open).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomousCampaignRecord {
+    pub campaign_id: usize,
+    pub trade_id: Option<u64>,
+    pub ticker: String,
+    pub cycle_code: String,
+    pub playbook: String,
+    pub pit_money_tier: String,
+    pub nine_ball_ceiling_at_entry: String,
+    pub leading_ball_at_entry: String,
+    pub entry_date: String,
+    pub entry_timestamp: i64,
+    pub exit_date: Option<String>,
+    pub exit_timestamp: Option<i64>,
+    pub is_open: bool,
+    pub bars_held: usize,
+    pub max_tranche_reached: u8,
+    pub scaled_out_partial: bool,
+    pub floor_lock_delays: usize,
+    pub adj_initial_entry: f64,
+    pub raw_initial_entry_vnd: f64,
+    pub adj_avg_entry: f64,
+    pub raw_avg_entry_vnd: f64,
+    pub adj_initial_sl: f64,
+    pub raw_initial_sl_vnd: f64,
+    pub adj_target_price: f64,
+    pub raw_target_price_vnd: f64,
+    pub adj_exit_or_mark_price: f64,
+    pub raw_exit_or_mark_price_vnd: f64,
+    pub highest_adj_since_entry: f64,
+    pub campaign_cost_vnd: f64,
+    pub net_pnl_vnd: f64,
+    pub return_pct: f64,
+    pub r_multiple: Option<f64>,
+    pub exit_reason_label: String,
+    pub entry_rationale_vi: String,
+    pub exit_rationale_vi: Option<String>,
+    pub journal_seqs: Vec<usize>,
+    pub sl_ratchet_points: Vec<CampaignSlRatchetPoint>,
 }
 
 /// Performance scorecard for a single historical cycle (e.g. `2010–2012` or `2020–2022`).
@@ -245,6 +410,91 @@ pub struct HistoricalCycleScore {
     pub floor_lock_events: usize,
 }
 
+/// Actionable next-session (`T+1` morning `ATO / LO`) order or active `SL Ratchet` monitor
+/// emitted at the end of [`AutonomousTraderSim::run`] (`Chặng 3A` — `"Tờ Lệnh Sáng T+1"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArmedNextSessionOrder {
+    pub priority_rank: usize,
+    /// `"EXIT_ALL"` | `"RESCUE_CUT_SETTLED"` | `"PARTIAL_TP_50"` | `"T_PLUS_LOCKED_EXIT_ALERT"`
+    /// | `"ADD_LO_2"` | `"ADD_LO_3"` | `"BUY_LO_1"` | `"HOLD_SL_RATCHET"`
+    pub action_kind: String,
+    /// `"BUY"` | `"SELL"` | `"HOLD"`
+    pub side: String,
+    pub campaign_id: Option<usize>,
+    pub signal_date: String,
+    pub signal_timestamp: i64,
+    pub ticker: String,
+    pub exchange: String,
+    pub playbook: String,
+    pub pit_money_tier: String,
+    pub nine_ball_ceiling: String,
+    pub leading_ball: String,
+    pub tranche_label: String,
+    /// `100`-share board-lot rounded order quantity (or held quantity for `HOLD_SL_RATCHET`).
+    pub nominal_shares: f64,
+    /// Settled (`khả dụng`) shares available to sell on `T+1` morning.
+    pub settled_shares_t1: f64,
+    /// Total nominal shares currently held (`0` for new `BUY_LO_1`).
+    pub total_held_shares: f64,
+    /// Reference / Limit order price in nominal `RAW VND` (rounded to VN exchange tick size).
+    pub raw_order_price_vnd: f64,
+    /// Maximum allowed `ATO` opening fill price (`<= +1.5%` above `raw_order_price_vnd`) for `BUY/ADD` orders.
+    pub raw_max_ato_chase_vnd: Option<f64>,
+    pub max_gap_chase_pct: f64,
+    pub raw_avg_entry_vnd: Option<f64>,
+    pub raw_stop_loss_vnd: f64,
+    pub raw_target_price_vnd: f64,
+    pub adj_order_price: f64,
+    pub adj_stop_loss: f64,
+    pub adj_target_price: f64,
+    pub estimated_gross_vnd: f64,
+    pub estimated_fee_tax_vnd: f64,
+    pub risk_pct: f64,
+    pub net_rr_ratio: f64,
+    pub current_return_pct: Option<f64>,
+    pub current_r_multiple: Option<f64>,
+    pub latest_sl_ratchet_label: Option<String>,
+    pub pit_quarter_label: Option<String>,
+    pub pit_roe_pct: Option<f64>,
+    pub pit_eps_yoy_pct: Option<f64>,
+    pub pit_dilution_pct: Option<f64>,
+    pub rationale_vi: String,
+}
+
+#[inline]
+fn vn_tick_step_for_price(raw_vnd: f64, exchange: &str) -> f64 {
+    if exchange.eq_ignore_ascii_case("HOSE") {
+        if raw_vnd < 10_000.0 {
+            10.0
+        } else if raw_vnd < 50_000.0 {
+            50.0
+        } else {
+            100.0
+        }
+    } else {
+        100.0
+    }
+}
+
+#[inline]
+fn round_vn_tick_nearest(raw_vnd: f64, exchange: &str) -> f64 {
+    if !raw_vnd.is_finite() || raw_vnd <= 0.0 {
+        return 0.0;
+    }
+    let step = vn_tick_step_for_price(raw_vnd, exchange);
+    ((raw_vnd / step).round() * step).max(step)
+}
+
+#[inline]
+fn round_vn_tick_floor(raw_vnd: f64, exchange: &str) -> f64 {
+    if !raw_vnd.is_finite() || raw_vnd <= 0.0 {
+        return 0.0;
+    }
+    let step = vn_tick_step_for_price(raw_vnd, exchange);
+    ((raw_vnd / step).floor() * step).max(step)
+}
+
 /// Complete 16-year (`2010 → 2026`) output of [`AutonomousTraderSim`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +508,14 @@ pub struct AutonomousSimReport {
     pub final_cash_vnd: f64,
     #[serde(default)]
     pub final_receivable_cash_vnd: f64,
+    #[serde(default)]
+    pub available_cash_t1_vnd: f64,
+    #[serde(default)]
+    pub latest_nine_ball_ceiling: String,
+    #[serde(default)]
+    pub latest_leading_ball: String,
+    #[serde(default)]
+    pub latest_bbs20_pct: f64,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
     pub max_drawdown_pct: f64,
@@ -285,6 +543,10 @@ pub struct AutonomousSimReport {
     pub equity_curve: Vec<BacktestEquityPoint>,
     pub closed_trades: Vec<BacktestTrade>,
     pub journal: Vec<TraderJournalEntry>,
+    #[serde(default)]
+    pub campaigns: Vec<AutonomousCampaignRecord>,
+    #[serde(default)]
+    pub armed_next_session_orders: Vec<ArmedNextSessionOrder>,
 }
 
 /// Candidate parameter tuple evaluated during Multi-Cycle Walk-Forward (`IS / OOS`) Evolution.
@@ -297,6 +559,10 @@ pub struct WalkForwardCandidateSpec {
     pub max_positions_bull: usize,
     pub breakout_time_stop_bars: Option<usize>,
     pub core_sma50_dry_vol_buffer_pct: f64,
+    #[serde(default = "serde_default_partial_tp_50")]
+    pub partial_tp_fraction: f64,
+    #[serde(default)]
+    pub u6_pit_fundamental_mode: PitFundamentalFilterMode,
 }
 
 /// Single In-Sample -> Out-of-Sample fold result in [`MultiCycleWalkForwardReport`].
@@ -370,6 +636,41 @@ pub struct MultiCycleWalkForwardReport {
     pub winning_config: AutonomousSimConfig,
 }
 
+/// Single step in the progressive 6-step quantitative ablation ladder (`B0 -> U1 -> U2 -> U3 -> U4 -> U5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AblationLadderStepRow {
+    pub step_index: usize,
+    pub step_id: String,
+    pub label_vi: String,
+    pub final_nav_vnd: f64,
+    pub total_return_pct: f64,
+    pub delta_return_vs_prev_pct: f64,
+    pub cagr_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub sharpe_ratio: f64,
+    pub calmar_ratio: f64,
+    pub profit_factor: f64,
+    pub total_closed_trades: usize,
+    pub c1_return_pct: f64,
+    pub c1_max_dd_pct: f64,
+    pub c4_return_pct: f64,
+    pub c4_max_dd_pct: f64,
+    pub c5_return_pct: f64,
+    pub c5_alpha_pct: f64,
+    pub dig_2022_buys: usize,
+}
+
+/// Complete 6-step progressive ablation audit proving causal incremental contribution of `U1..U5`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AblationLadderReport {
+    pub start_date: String,
+    pub end_date: String,
+    pub initial_cash_vnd: f64,
+    pub steps: Vec<AblationLadderStepRow>,
+}
+
 // ============================================================================
 // Internal Precomputed Causal Series & Shared Ledger State
 // ============================================================================
@@ -437,6 +738,7 @@ struct PrecomputedSymbolTape {
     vpa: Vec<crate::indicators::QmvVpaBarPoint>,
     zones: Vec<crate::indicators::QmvZoneBarPoint>,
     cycle: Vec<crate::indicators::QmvCycleBarPoint>,
+    cycle_v321: Vec<crate::indicators::QmvCycleBarPoint>,
     reg_div: Vec<crate::indicators::QmvRegimeDivBarPoint>,
     blackbox: Vec<crate::indicators::QmvBlackboxBarV2>,
     has_qmv_real: Vec<bool>,
@@ -446,10 +748,37 @@ struct PrecomputedSymbolTape {
     legacy_waterfall_kl_blocked: Vec<bool>,
     bull_trap_rate_60: Vec<f64>,
     vol_cv_25: Vec<f64>,
+    adtv20_vnd: Vec<f64>,
+    clean_awakening_eligible: Vec<bool>,
+    promoted_dt2_at_bar: Vec<bool>,
+    pit_has_bctc: Vec<bool>,
+    pit_eps_ttm: Vec<Option<f64>>,
+    pit_eps_yoy_pct: Vec<Option<f64>>,
+    pit_roe_pct: Vec<Option<f64>>,
+    #[allow(dead_code)]
+    pit_net_profit_yoy_pct: Vec<Option<f64>>,
+    pit_dilution_drag_pct: Vec<f64>,
+    pit_roe_yoy_delta: Vec<Option<f64>>,
+    pit_quarter_fy_fq: Vec<(i16, u8)>,
 }
 
 impl PrecomputedSymbolTape {
     fn build(inp: &AutonomousSymbolInput) -> Option<Self> {
+        let sym_up = inp.symbol.trim().to_ascii_uppercase();
+        if sym_up.is_empty()
+            || sym_up == "E1VFVN30"
+            || sym_up.starts_with("FUE")
+            || sym_up.starts_with("FUC")
+            || sym_up.starts_with("VFMVF")
+            || sym_up.contains("INDEX")
+            || sym_up.starts_with("VN30")
+            || matches!(
+                sym_up.as_str(),
+                "VN100" | "VNXALL" | "VNX50" | "VNMID" | "VNSML" | "VNFINLEAD" | "VNDIAMOND"
+            )
+        {
+            return None;
+        }
         if inp.adjusted_candles.len() < 30 {
             return None;
         }
@@ -565,6 +894,7 @@ impl PrecomputedSymbolTape {
         let vpa = compute_qmv_merged_vpa(&adj, inp.venue_limit_pct);
         let zones = compute_qmv_zone_3touch(&adj);
         let cycle = compute_qmv_smart_money_cycle(&adj);
+        let cycle_v321 = compute_qmv_smart_money_cycle_with_htf(&adj, false);
         let reg_div = compute_qmv_regime_ribbon_div(&adj);
         let (mut bb_series, _) =
             compute_qmv_blackbox_v2_for_symbol(Some(&inp.symbol), &adj, inp.venue_limit_pct);
@@ -701,6 +1031,124 @@ impl PrecomputedSymbolTape {
             }
         }
 
+        let mut adtv20_vnd = vec![0.0_f64; n];
+        let mut clean_awakening_eligible = vec![false; n];
+        let mut roll_turn20 = 0.0_f64;
+        let mut roll_vol20 = 0.0_f64;
+        for i in 0..n {
+            let v_i = adj[i].volume.max(0.0);
+            let turn_i = raw_close_aligned[i] * v_i;
+            roll_turn20 += turn_i;
+            roll_vol20 += v_i;
+            if i >= 20 {
+                let old_v = adj[i - 20].volume.max(0.0);
+                roll_turn20 = (roll_turn20 - raw_close_aligned[i - 20] * old_v).max(0.0);
+                roll_vol20 = (roll_vol20 - old_v).max(0.0);
+            }
+            let win_len = (i + 1).min(20) as f64;
+            let avg_v20 = roll_vol20 / win_len;
+            adtv20_vnd[i] = roll_turn20 / win_len;
+            if i >= 55
+                && raw_close_aligned[i] >= 10_000.0
+                && vol_cv_25[i] > 0.17
+                && avg_v20 >= 25_000.0
+            {
+                let dormant_pump_shell = if i >= 80 {
+                    let prior_slice = &adj[i.saturating_sub(140)..i - 20];
+                    let prior_avg_v = prior_slice.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+                        / (prior_slice.len().max(1) as f64);
+                    prior_avg_v < 25_000.0 && avg_v20 >= prior_avg_v.max(1_000.0) * 8.0
+                } else {
+                    false
+                };
+                let pinned_cnt = adj[i - 19..=i]
+                    .iter()
+                    .filter(|b| b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004)
+                    .count();
+                clean_awakening_eligible[i] = !dormant_pump_shell && pinned_cnt < 7;
+            }
+        }
+
+        // Precompute strictly causal Point-in-Time quarterly fundamental arrays (`public_visible_ts <= bar_ts`,
+        // ordered newest fiscal quarter `(fiscal_year, fiscal_quarter)` first, fresh within 280 days of period end).
+        let mut pit_has_bctc = vec![false; n];
+        let mut pit_eps_ttm = vec![None; n];
+        let mut pit_eps_yoy_pct = vec![None; n];
+        let mut pit_roe_pct = vec![None; n];
+        let mut pit_net_profit_yoy_pct = vec![None; n];
+        let mut pit_dilution_drag_pct = vec![0.0_f64; n];
+        let mut pit_roe_yoy_delta = vec![None; n];
+        let mut pit_quarter_fy_fq = vec![(0_i16, 0_u8); n];
+
+        if !inp.pit_fundamentals.is_empty() {
+            let mut sorted_funda = inp.pit_fundamentals.clone();
+            for f in &mut sorted_funda {
+                f.public_visible_ts = norm_ts_sec(f.public_visible_ts);
+            }
+            sorted_funda.sort_by_key(|f| (f.fiscal_year, f.fiscal_quarter));
+            sorted_funda.dedup_by_key(|f| (f.fiscal_year, f.fiscal_quarter));
+
+            for (i, b) in adj.iter().enumerate() {
+                let bar_ts = b.timestamp;
+                // Find newest `(fiscal_year, fiscal_quarter)` whose `public_visible_ts <= bar_ts`
+                let mut latest_idx: Option<usize> = None;
+                for (fi, f) in sorted_funda.iter().enumerate().rev() {
+                    if f.public_visible_ts <= bar_ts {
+                        latest_idx = Some(fi);
+                        break;
+                    }
+                }
+                let Some(li) = latest_idx else {
+                    continue;
+                };
+                let cur_f = &sorted_funda[li];
+                let (q_end_m, q_end_d) = match cur_f.fiscal_quarter {
+                    1 => (3, 31),
+                    2 => (6, 30),
+                    3 => (9, 30),
+                    _ => (12, 31),
+                };
+                let period_end_sec =
+                    days_from_civil(cur_f.fiscal_year, q_end_m, q_end_d).saturating_mul(86_400);
+                // Guard against suspended shells that stopped filing BCTC > 280 days ago
+                if bar_ts > period_end_sec.saturating_add(280 * 86_400) {
+                    continue;
+                }
+                pit_has_bctc[i] = true;
+                pit_eps_ttm[i] = cur_f.eps_ttm;
+                pit_eps_yoy_pct[i] = cur_f.eps_yoy_pct;
+                pit_roe_pct[i] = cur_f.roe_pct;
+                pit_net_profit_yoy_pct[i] = cur_f.net_profit_yoy_pct;
+                pit_dilution_drag_pct[i] = if let Some(d) = cur_f.dilution_pct {
+                    d.max(0.0)
+                } else if let (Some(np_g), Some(eps_g)) =
+                    (cur_f.net_profit_yoy_pct, cur_f.eps_yoy_pct)
+                    && eps_g > -99.5
+                    && np_g < 499.9
+                {
+                    (((1.0 + np_g * 0.01) / (1.0 + eps_g * 0.01) - 1.0) * 100.0).max(0.0)
+                } else {
+                    0.0
+                };
+                pit_quarter_fy_fq[i] = (cur_f.fiscal_year as i16, cur_f.fiscal_quarter);
+
+                // Check YoY ROE expansion if `(fiscal_year - 1, fiscal_quarter)` is also visible
+                if let Some(cur_roe) = cur_f.roe_pct {
+                    for pf in sorted_funda[..li].iter().rev() {
+                        if pf.fiscal_year == cur_f.fiscal_year - 1
+                            && pf.fiscal_quarter == cur_f.fiscal_quarter
+                            && pf.public_visible_ts <= bar_ts
+                        {
+                            if let Some(prev_roe) = pf.roe_pct {
+                                pit_roe_yoy_delta[i] = Some(cur_roe - prev_roe);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let (sector_group, sector) = resolve_vn_sector_and_group(&inp.symbol);
 
         Some(Self {
@@ -732,6 +1180,7 @@ impl PrecomputedSymbolTape {
             vpa,
             zones,
             cycle,
+            cycle_v321,
             reg_div,
             blackbox: bb_series.bars,
             has_qmv_real,
@@ -741,6 +1190,17 @@ impl PrecomputedSymbolTape {
             legacy_waterfall_kl_blocked,
             bull_trap_rate_60,
             vol_cv_25,
+            adtv20_vnd,
+            clean_awakening_eligible,
+            promoted_dt2_at_bar: vec![false; n],
+            pit_has_bctc,
+            pit_eps_ttm,
+            pit_eps_yoy_pct,
+            pit_roe_pct,
+            pit_net_profit_yoy_pct,
+            pit_dilution_drag_pct,
+            pit_roe_yoy_delta,
+            pit_quarter_fy_fq,
         })
     }
 }
@@ -775,10 +1235,23 @@ struct PositionTrancheLot {
 
 #[derive(Debug, Clone)]
 struct ActiveSimPosition {
+    campaign_id: usize,
     sym_idx: usize,
     playbook: String,
     pit_tier_at_entry: QmvMoneyTier,
+    nine_ball_ceiling_at_entry: String,
+    leading_ball_at_entry: String,
+    entry_date: String,
+    entry_ts: i64,
+    entry_rationale_vi: String,
     tranches: Vec<PositionTrancheLot>,
+    max_tranche_reached: u8,
+    adj_initial_entry: f64,
+    raw_initial_entry_vnd: f64,
+    adj_initial_sl: f64,
+    raw_initial_sl_vnd: f64,
+    adj_target_price: f64,
+    raw_target_price_vnd: f64,
     adj_stop_loss: f64,
     adj_initial_one_r: f64,
     highest_adj_since_entry: f64,
@@ -792,16 +1265,25 @@ struct ActiveSimPosition {
     realized_partial_exit_tax_vnd: f64,
     pending_exit_kind: Option<&'static str>, // "EXIT_ALL" | "PARTIAL_TP_50" | "RESCUE_CUT_SETTLED"
     pending_exit_reason: String,
-    pending_add_tranche: Option<(u8, f64, String)>, // (tranche_no, ref_adj_px, reason)
+    pending_signal_ts: Option<i64>,
+    pending_add_tranche: Option<(u8, f64, i64, String)>, // (tranche_no, ref_adj_px, signal_ts, reason)
+    journal_seqs: Vec<usize>,
+    sl_ratchet_points: Vec<CampaignSlRatchetPoint>,
 }
 
 impl ActiveSimPosition {
     fn total_nominal_shares(&self) -> f64 {
-        self.tranches.iter().map(|t| t.nominal_shares).sum()
+        self.tranches
+            .iter()
+            .map(|t| t.nominal_shares)
+            .fold(0.0, |acc, v| acc + v)
     }
 
     fn total_adj_units(&self) -> f64 {
-        self.tranches.iter().map(|t| t.adj_units).sum()
+        self.tranches
+            .iter()
+            .map(|t| t.adj_units)
+            .fold(0.0, |acc, v| acc + v)
     }
 
     fn settled_nominal_shares(&self, day_idx: usize) -> f64 {
@@ -809,7 +1291,7 @@ impl ActiveSimPosition {
             .iter()
             .filter(|t| day_idx >= t.unlock_day_idx)
             .map(|t| t.nominal_shares)
-            .sum()
+            .fold(0.0, |acc, v| acc + v)
     }
 
     fn avg_adj_entry_price(&self) -> f64 {
@@ -838,8 +1320,10 @@ struct ArmedEntryCandidate {
     sym_idx: usize,
     playbook: &'static str,
     pit_tier: QmvMoneyTier,
+    signal_bar_ts: i64,
     ref_adj_price: f64,
     adj_stop_loss: f64,
+    adj_target_price: f64,
     adj_one_r: f64,
     rank_score: f64,
     rationale_vi: String,
@@ -930,10 +1414,31 @@ impl AutonomousTraderSim {
             vni_ts_map.insert(b.timestamp, i);
         }
 
-        let tapes: Vec<PrecomputedSymbolTape> = symbols
+        let raw_tapes: Vec<PrecomputedSymbolTape> = symbols
             .iter()
             .filter_map(PrecomputedSymbolTape::build)
             .collect();
+        let mut best_idx_by_sym: HashMap<String, usize> = HashMap::with_capacity(raw_tapes.len());
+        let mut tapes: Vec<PrecomputedSymbolTape> = Vec::with_capacity(raw_tapes.len());
+        for tp in raw_tapes {
+            if let Some(&pos) = best_idx_by_sym.get(&tp.symbol) {
+                let cur = &tapes[pos];
+                let cur_key = (
+                    cur.adj_candles.len(),
+                    cur.adj_candles.last().map_or(0, |b| b.timestamp),
+                );
+                let new_key = (
+                    tp.adj_candles.len(),
+                    tp.adj_candles.last().map_or(0, |b| b.timestamp),
+                );
+                if new_key > cur_key {
+                    tapes[pos] = tp;
+                }
+            } else {
+                best_idx_by_sym.insert(tp.symbol.clone(), tapes.len());
+                tapes.push(tp);
+            }
+        }
 
         let raw_slices: Vec<Vec<Candle>> = tapes
             .iter()
@@ -964,6 +1469,54 @@ impl AutonomousTraderSim {
             })
             .collect();
         let pit_table = PitQuarterlyUniverseTable::build(&pit_feeds, pit_cfg);
+
+        // Causal intra-quarter `DT3 -> DT2` liquidity promotion (`U4`):
+        // At each trading day `vb.timestamp`, rank strictly past/present `adtv20_vnd` across active clean stocks
+        // (`raw_close >= 10,000 VND`, `vol_cv_25 > 0.17`). Any clean non-bo-cung institutional-grade symbol
+        // (`raw_close >= 15,000 VND`) sustaining Top-40 `ADTV_20` for 15 consecutive sessions (`timestamp <= day_ts`)
+        // unlocks intra-quarter `DT2` eligibility (eliminating 90-day quarterly lag without chasing 5-day retail pumps).
+        let mut top40_streak = vec![0usize; tapes.len()];
+        let mut session_adtvs: Vec<f64> = Vec::with_capacity(tapes.len());
+        for vb in &vni {
+            let ts = vb.timestamp;
+            session_adtvs.clear();
+            for tp in &tapes {
+                if let Some(&bi) = tp.ts_to_bar_idx.get(&ts)
+                    && tp.sector_group != QmvSectorGroup::MarketIndex
+                    && tp.raw_close_aligned[bi] >= 10_000.0
+                    && tp.vol_cv_25[bi] > 0.17
+                    && tp.adtv20_vnd[bi] > 0.0
+                {
+                    session_adtvs.push(tp.adtv20_vnd[bi]);
+                }
+            }
+            if session_adtvs.len() < 15 {
+                continue;
+            }
+            let rank_k = 39.min(session_adtvs.len() / 2);
+            session_adtvs.select_nth_unstable_by(rank_k, |a, b| b.total_cmp(a));
+            let top40_cutoff = session_adtvs[rank_k];
+            let pit_snap = pit_table.snapshot_at(ts);
+            for (s_idx, tp) in tapes.iter_mut().enumerate() {
+                if let Some(&bi) = tp.ts_to_bar_idx.get(&ts) {
+                    let pit_bo_cung = pit_snap
+                        .and_then(|s| s.lookup(&tp.symbol))
+                        .is_some_and(|e| e.is_bo_cung);
+                    if !pit_bo_cung
+                        && tp.clean_awakening_eligible[bi]
+                        && tp.raw_close_aligned[bi] >= 15_000.0
+                        && tp.adtv20_vnd[bi] >= top40_cutoff
+                    {
+                        top40_streak[s_idx] += 1;
+                    } else {
+                        top40_streak[s_idx] = 0;
+                    }
+                    if top40_streak[s_idx] >= 15 {
+                        tp.promoted_dt2_at_bar[bi] = true;
+                    }
+                }
+            }
+        }
 
         Self {
             vni_candles: vni,
@@ -1288,7 +1841,11 @@ impl AutonomousTraderSim {
         let vpa = &tp.vpa[bi];
         let prev_vpa = &tp.vpa[bi - 1];
         let zone = &tp.zones[bi];
-        let cy = &tp.cycle[bi];
+        let cy = if cfg.enable_u2_super_stock_breakout {
+            &tp.cycle[bi]
+        } else {
+            &tp.cycle_v321[bi]
+        };
         let reg = &tp.reg_div[bi];
         let bb = &tp.blackbox[bi];
         let mp = &tp.medio[bi];
@@ -1328,8 +1885,10 @@ impl AutonomousTraderSim {
                     sym_idx,
                     playbook: "S2",
                     pit_tier,
+                    signal_bar_ts: bar.timestamp,
                     ref_adj_price: close,
                     adj_stop_loss: sl,
+                    adj_target_price: close + 2.5 * one_r,
                     adj_one_r: one_r,
                     rank_score: 82.0 + f64::from(bb.stars) * 4.0,
                     rationale_vi: format!(
@@ -1476,6 +2035,24 @@ impl AutonomousTraderSim {
             .iter()
             .fold(f64::NEG_INFINITY, |a, b| a.max(b.high));
 
+        let ext50 = if ma50 > 0.0 {
+            (close - ma50) / ma50
+        } else {
+            0.0
+        };
+        let eff_venue_limit = effective_vn_limit_pct_at(bar.timestamp, tp.venue_limit_pct);
+        let is_high_tight_flag_leader = !is_legacy
+            && cfg.enable_u2_super_stock_breakout
+            && pit_tier == QmvMoneyTier::Dt1
+            && cy.node == QmvCycleNode::Node2Reaccum
+            && close >= ma20
+            && ma20 >= ma50
+            && ma50_rising
+            && bb.stars >= 4
+            && rs_20 >= 0.06
+            && rs_60 >= 0.10
+            && ext50 < 0.24;
+
         if !is_legacy {
             // In OneThird (1/3) early-recovery probe regime, ONLY institutional DT1 leaders may open new positions!
             if macro_snap.ceiling == MarketExposureCeiling::OneThird
@@ -1488,7 +2065,27 @@ impl AutonomousTraderSim {
             if close < hi_120 * 0.84 {
                 return None;
             }
-            if narrow_divergence_regime {
+            if cfg.enable_u3_narrow_dt2_and_leader_lo3 {
+                if pit_tier == QmvMoneyTier::Dt2 {
+                    if rs_60 < 0.0 || rs_20 < 0.0 {
+                        return None;
+                    }
+                    if ext50 >= 0.12 && !is_high_tight_flag_leader {
+                        return None;
+                    }
+                } else {
+                    if narrow_divergence_regime {
+                        if rs_60 < 0.01 && rs_20 < 0.02 {
+                            return None;
+                        }
+                    } else if rs_60 < -0.02 && rs_20 < 0.0 {
+                        return None;
+                    }
+                    if ext50 >= 0.18 && !is_high_tight_flag_leader {
+                        return None;
+                    }
+                }
+            } else if narrow_divergence_regime {
                 if rs_60 < 0.01 && rs_20 < 0.02 {
                     return None;
                 }
@@ -1496,6 +2093,93 @@ impl AutonomousTraderSim {
                 return None;
             }
         }
+
+        // U6 (Chặng 2B): Point-in-Time (`PIT`) Quarterly `EPS/ROE YoY` (IAS-33 / VAS-30) & Anti-Dilution
+        let u6_mode = if is_legacy {
+            PitFundamentalFilterMode::Off
+        } else {
+            cfg.u6_pit_fundamental_mode
+        };
+        let mut u6_rank_bonus = 0.0_f64;
+        let mut u6_compounder_2_3 = false;
+        if u6_mode != PitFundamentalFilterMode::Off && tp.pit_has_bctc[bi] {
+            let eps_ttm = tp.pit_eps_ttm[bi];
+            let eps_yoy = tp.pit_eps_yoy_pct[bi];
+            let roe = tp.pit_roe_pct[bi];
+            let dil_drag = tp.pit_dilution_drag_pct[bi];
+            let roe_delta = tp.pit_roe_yoy_delta[bi].unwrap_or(0.0);
+
+            // 1. Quality & Anti-Dilution Hard Veto (shared across all active U6 modes):
+            //    - Block TTM loss / balance-sheet insolvency (`EPS_TTM <= 0` or `ROE <= 0%`),
+            //      plus `< 3.5%` marginal ROE or severe `-40%` YoY collapse on speculative `DT2`.
+            //    - Block value-destroying external dilution (`dilution >= 20%` with weak `ROE < 11%` & `EPS YoY < +5%`
+            //      on non-financials / DT2; for DT1 financial institutions raising regulatory Tier-1 capital, require `ROE >= 6%`).
+            if eps_ttm.is_some_and(|e| e <= 0.0) || roe.is_some_and(|r| r <= 0.0) {
+                return None;
+            }
+            let is_dt1_financial_cap_raise = pit_tier == QmvMoneyTier::Dt1
+                && tp.sector_group == QmvSectorGroup::Group1FinancialLeverage;
+            let dil_roe_min = if is_dt1_financial_cap_raise {
+                6.0
+            } else {
+                11.0
+            };
+            if dil_drag >= 20.0
+                && roe.unwrap_or(0.0) < dil_roe_min
+                && eps_yoy.unwrap_or(-10.0) < 5.0
+            {
+                return None;
+            }
+            if pit_tier == QmvMoneyTier::Dt2 {
+                if roe.is_some_and(|r| r < 3.5) {
+                    return None;
+                }
+                if eps_yoy.is_some_and(|g| g <= -40.0) && roe.unwrap_or(0.0) < 10.0 {
+                    return None;
+                }
+            }
+
+            // 2. Strict CANSLIM Growth Gate (when `StrictCanSlimGrowthGate` is active):
+            if u6_mode == PitFundamentalFilterMode::StrictCanSlimGrowthGate {
+                if pit_tier == QmvMoneyTier::Dt2 {
+                    if roe.unwrap_or(0.0) < 10.0 || eps_yoy.unwrap_or(-1.0) < 10.0 {
+                        return None;
+                    }
+                } else if roe.unwrap_or(0.0) < 8.0 || eps_yoy.unwrap_or(0.0) < -10.0 {
+                    return None;
+                }
+            }
+
+            // 3. Growth Conviction Rank Tie-Breaker & Narrow `2/3` Compounder Qualification:
+            if matches!(
+                u6_mode,
+                PitFundamentalFilterMode::QualityVetoPlusGrowthConviction
+                    | PitFundamentalFilterMode::StrictCanSlimGrowthGate
+            ) {
+                let r_v = roe.unwrap_or(0.0);
+                let g_v = eps_yoy.unwrap_or(0.0);
+                if r_v >= 20.0 && g_v >= 25.0 && dil_drag < 10.0 && roe_delta >= -1.0 {
+                    u6_rank_bonus = 14.0;
+                } else if r_v >= 15.0 && g_v >= 18.0 && dil_drag < 10.0 {
+                    u6_rank_bonus = 10.0;
+                } else if r_v >= 12.0 && g_v >= 10.0 && dil_drag < 12.0 {
+                    u6_rank_bonus = 5.0;
+                } else if (eps_yoy.is_some_and(|g| g <= -25.0) && r_v < 10.0)
+                    || (dil_drag >= 12.0 && r_v < 12.0)
+                {
+                    u6_rank_bonus = -8.0;
+                }
+                if r_v >= 16.0 && g_v >= 20.0 && dil_drag < 8.0 && bb.stars >= 4 && ext50 < 0.12 {
+                    u6_compounder_2_3 = true;
+                }
+            }
+        }
+
+        let dt2_narrow_2_3_restricted = !is_legacy
+            && cfg.enable_u3_narrow_dt2_and_leader_lo3
+            && macro_snap.ceiling == MarketExposureCeiling::TwoThirds
+            && pit_tier == QmvMoneyTier::Dt2
+            && !u6_compounder_2_3;
 
         let dt1_rank_bonus = if !is_legacy && pit_tier == QmvMoneyTier::Dt1 {
             12.0
@@ -1561,19 +2245,37 @@ impl AutonomousTraderSim {
             if !rr_pass {
                 return None;
             }
+            let rationale_with_pit = if u6_mode != PitFundamentalFilterMode::Off
+                && tp.pit_has_bctc[bi]
+            {
+                let (fy, fq) = tp.pit_quarter_fy_fq[bi];
+                let roe_txt = tp.pit_roe_pct[bi]
+                    .map(|r| format!("ROE {r:.1}%"))
+                    .unwrap_or_else(|| "ROE n/a".to_owned());
+                let eps_txt = tp.pit_eps_yoy_pct[bi]
+                    .map(|g| format!("EPS YoY {g:+.1}%"))
+                    .unwrap_or_else(|| "EPS YoY n/a".to_owned());
+                let dil_val = tp.pit_dilution_drag_pct[bi];
+                format!("{reason} [PIT Q{fq}/{fy}: {roe_txt}, {eps_txt}, Dilution {dil_val:+.1}%]")
+            } else {
+                reason
+            };
             Some(ArmedEntryCandidate {
                 sym_idx,
                 playbook,
                 pit_tier,
+                signal_bar_ts: bar.timestamp,
                 ref_adj_price: ref_px,
                 adj_stop_loss: sl,
+                adj_target_price: eff_target,
                 adj_one_r: (ref_px - sl).max(ref_px * 0.015),
                 rank_score: base_score
                     + sector_bonus
                     + dt1_rank_bonus
                     + rs_rank_bonus
+                    + u6_rank_bonus
                     + net_rr.min(4.0) * 3.0,
-                rationale_vi: reason,
+                rationale_vi: rationale_with_pit,
             })
         };
 
@@ -1669,11 +2371,12 @@ impl AutonomousTraderSim {
                 MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
             ) && !macro_snap.vni_sideways_box
         } else {
-            matches!(
-                macro_snap.ceiling,
-                MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
-            ) || (pit_tier == QmvMoneyTier::Dt1
-                && macro_snap.ceiling == MarketExposureCeiling::OneThird)
+            !dt2_narrow_2_3_restricted
+                && (matches!(
+                    macro_snap.ceiling,
+                    MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
+                ) || (pit_tier == QmvMoneyTier::Dt1
+                    && macro_snap.ceiling == MarketExposureCeiling::OneThird))
         };
         if s3_macro_ok
             && let (Some(tk), Some(kj), Some(top), Some(bot), Some(top_p)) = (
@@ -1709,17 +2412,23 @@ impl AutonomousTraderSim {
         }
 
         // Priority 2B: S4 Chu Kỳ Dòng Tiền — Nền Chồng Nền Stage-D Markup (`!is_legacy`)
+        let s4_node_ok = matches!(
+            cy.node,
+            QmvCycleNode::Node1BreakoutStageD
+                | QmvCycleNode::Node2Reaccum
+                | QmvCycleNode::Node3MarkupAcceleration
+        ) && (cy.node != QmvCycleNode::Node2Reaccum
+            || ext50 < 0.16
+            || is_high_tight_flag_leader);
+        let s4_dt2_narrow_ok = !dt2_narrow_2_3_restricted
+            || ((ext50 < 0.08 || is_high_tight_flag_leader) && bb.stars >= 4);
         if !is_legacy
             && matches!(
                 macro_snap.ceiling,
                 MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
             )
-            && matches!(
-                cy.node,
-                QmvCycleNode::Node1BreakoutStageD
-                    | QmvCycleNode::Node2Reaccum
-                    | QmvCycleNode::Node3MarkupAcceleration
-            )
+            && s4_node_ok
+            && s4_dt2_narrow_ok
             && close > ma20
             && ma20 > ma50
             && ma50_rising
@@ -1736,12 +2445,30 @@ impl AutonomousTraderSim {
             } else {
                 1.0
             };
-            if box10_width <= 0.095
+            let close_pos_s4 = (close - bar.low) / (bar.high - bar.low).max(1e-9);
+            let s4_max_bo = if cfg.enable_u2_super_stock_breakout
+                && pit_tier == QmvMoneyTier::Dt1
+                && box10_width <= 0.080
+                && prev_close >= hi10 * 0.970
+                && rvol5 >= 2.00
+                && close_pos_s4 >= 0.85
+                && bb.stars >= 4
+            {
+                1.0 + eff_venue_limit.min(0.07)
+            } else {
+                1.048
+            };
+            let max_box10 = if is_high_tight_flag_leader && ext50 >= 0.16 {
+                0.085
+            } else {
+                0.095
+            };
+            if box10_width <= max_box10
                 && prev_close <= hi10
                 && close > hi10
-                && close <= hi10 * 1.048
+                && close <= hi10 * s4_max_bo
                 && rvol5 >= 1.20
-                && (close - bar.low) >= 0.65 * (bar.high - bar.low).max(1e-9)
+                && close_pos_s4 >= 0.65
             {
                 let raw_sl = lo10.max(ma20 - 0.5 * atr);
                 let eff_sl = clamp_sl_for_ref(close, raw_sl);
@@ -1777,10 +2504,22 @@ impl AutonomousTraderSim {
             let body_2_3 = zone.breakout_body_2_3
                 || (body > 0.0 && close > hi15 && (close - hi15) >= (2.0 / 3.0) * body);
             let close_pos = (close - bar.low) / (bar.high - bar.low).max(1e-9);
+            let s5_max_bo = if cfg.enable_u2_super_stock_breakout
+                && pit_tier == QmvMoneyTier::Dt1
+                && bw_prev <= 11.0
+                && prev_close >= hi15 * 0.970
+                && rvol5 >= 2.00
+                && close_pos >= 0.85
+                && bb.stars >= 4
+            {
+                1.0 + eff_venue_limit.min(0.07)
+            } else {
+                1.050
+            };
             if tight_box
                 && prev_close <= hi15
                 && close > hi15
-                && close <= hi15 * 1.050
+                && close <= hi15 * s5_max_bo
                 && body_2_3
                 && close_pos >= 0.67
                 && rvol5 >= 1.30
@@ -1859,10 +2598,12 @@ impl AutonomousTraderSim {
         }
 
         // Priority 5: S9 Medio Pullback CHoCH / Diamond Confluence & S7 BB(15, 1.5) Hidden Bull Div
-        if matches!(
-            macro_snap.ceiling,
-            MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
-        ) && mp.trend == MedioTrendState::Uptrend
+        if !dt2_narrow_2_3_restricted
+            && matches!(
+                macro_snap.ceiling,
+                MarketExposureCeiling::TwoThirds | MarketExposureCeiling::FullThreeThirds
+            )
+            && mp.trend == MedioTrendState::Uptrend
             && (is_legacy || !mp.late_trend_paradox_warning)
             && !mp.false_break_trap
             && !eff_no_mans_land
@@ -1922,7 +2663,8 @@ impl AutonomousTraderSim {
         } else {
             zone.support_touches == 2 && ma50 >= ma50_prev5 * 0.999 && close >= ma50
         };
-        if close >= ma50 * 0.97
+        if !dt2_narrow_2_3_restricted
+            && close >= ma50 * 0.97
             && s1_touch_ok
             && zone
                 .support_zone_upper
@@ -1994,6 +2736,10 @@ impl AutonomousTraderSim {
                 final_nav_vnd: cfg.initial_cash_vnd,
                 final_cash_vnd: cfg.initial_cash_vnd,
                 final_receivable_cash_vnd: 0.0,
+                available_cash_t1_vnd: cfg.initial_cash_vnd,
+                latest_nine_ball_ceiling: "2/3".to_owned(),
+                latest_leading_ball: "NONE".to_owned(),
+                latest_bbs20_pct: 50.0,
                 total_return_pct: 0.0,
                 cagr_pct: 0.0,
                 max_drawdown_pct: 0.0,
@@ -2021,6 +2767,8 @@ impl AutonomousTraderSim {
                 equity_curve: Vec::new(),
                 closed_trades: Vec::new(),
                 journal: Vec::new(),
+                campaigns: Vec::new(),
+                armed_next_session_orders: Vec::new(),
             };
         }
 
@@ -2051,6 +2799,8 @@ impl AutonomousTraderSim {
 
         let mut journal: Vec<TraderJournalEntry> = Vec::new();
         let mut closed_trades: Vec<BacktestTrade> = Vec::new();
+        let mut campaigns: Vec<AutonomousCampaignRecord> = Vec::new();
+        let mut next_campaign_id = 1usize;
         let mut equity_curve: Vec<BacktestEquityPoint> = Vec::with_capacity(sim_vni_indices.len());
         let mut playbook_trade_counts: HashMap<String, usize> = HashMap::new();
 
@@ -2116,47 +2866,127 @@ impl AutonomousTraderSim {
             // ================================================================
             // STEP A: Morning Execution (`Open[day_idx]`)
             // ================================================================
-            // A1. Execute pending exits, rescue half-cuts & 50% partial wave TPs
+            // A1. Execute pending exits, rescue half-cuts, partial wave TPs & >90d delisting liquidations (`U1`)
             let mut idx_p = 0;
             while idx_p < active_positions.len() {
-                let Some(exit_kind) = active_positions[idx_p].pending_exit_kind else {
-                    idx_p += 1;
-                    continue;
-                };
                 let sym_idx = active_positions[idx_p].sym_idx;
                 let tp = &self.tapes[sym_idx];
                 let Some(&bi) = tp.ts_to_bar_idx.get(&day_ts) else {
-                    // Halted / suspended session -> keep exit queued for next active session unless delisted > 90 days!
                     let last_known_ts = tp.adj_candles.last().map_or(0, |b| b.timestamp);
-                    if day_ts > last_known_ts + 90 * 86_400 {
-                        // Force delisting liquidation at last known close with penalty
+                    let can_liquidate_delisted = (eff_cfg.enable_u1_delist_audit
+                        || active_positions[idx_p].pending_exit_kind.is_some())
+                        && day_ts > last_known_ts + 90 * 86_400;
+                    if can_liquidate_delisted {
                         let last_bi = tp.adj_candles.len() - 1;
                         let adj_px = tp.adj_candles[last_bi].close * 0.85;
                         let raw_px = tp.raw_close_aligned[last_bi] * 0.85;
-                        let pos = active_positions.remove(idx_p);
+                        let raw_scale_last = if tp.adj_candles[last_bi].close > 0.0 {
+                            tp.raw_close_aligned[last_bi] / tp.adj_candles[last_bi].close
+                        } else {
+                            1.0
+                        };
+                        let mut pos = active_positions.remove(idx_p);
+                        let avg_adj_entry = pos.avg_adj_entry_price();
                         let gross_vnd = pos.total_adj_units() * adj_px;
-                        let fee_tax = gross_vnd * (comm_rate + sell_tax_rate);
-                        let cost_vnd = pos.total_cost_basis_vnd();
-                        let net_pnl = (gross_vnd - fee_tax) - cost_vnd;
-                        cash_vnd += (gross_vnd - fee_tax).max(0.0);
+                        let exit_comm_vnd = gross_vnd * comm_rate;
+                        let exit_tax_vnd = gross_vnd * sell_tax_rate;
+                        let fee_tax = exit_comm_vnd + exit_tax_vnd;
+                        let rem_cost_vnd = pos.total_cost_basis_vnd();
+                        let final_leg_net_pnl = (gross_vnd - fee_tax) - rem_cost_vnd;
+                        let campaign_net_pnl = pos.realized_partial_net_pnl_vnd + final_leg_net_pnl;
+                        let campaign_cost_vnd =
+                            pos.initial_campaign_cost_vnd.max(rem_cost_vnd).max(1.0);
+                        let net_proceeds = (gross_vnd - fee_tax).max(0.0);
+                        if eff_cfg.enable_u1_delist_audit {
+                            receivable_cash_lots.push((day_idx + settle_bars, net_proceeds));
+                        } else {
+                            cash_vnd += net_proceeds;
+                        }
                         total_fees_and_taxes_vnd += fee_tax;
-                        let ret_pct = if cost_vnd > 0.0 {
-                            (net_pnl / cost_vnd) * 100.0
+                        let ret_pct = if eff_cfg.enable_u1_delist_audit {
+                            (campaign_net_pnl / campaign_cost_vnd) * 100.0
+                        } else if rem_cost_vnd > 0.0 {
+                            (final_leg_net_pnl / rem_cost_vnd) * 100.0
                         } else {
                             0.0
                         };
-                        let disp_sh = if raw_px > 1.0 {
-                            ((gross_vnd / raw_px) * 100.0).round() / 100.0
+                        let one_r_vnd = (campaign_cost_vnd
+                            * (pos.adj_initial_one_r / avg_adj_entry.max(1e-6)))
+                        .max(1.0);
+                        let r_mult = Some(campaign_net_pnl / one_r_vnd);
+                        let mut bt_trade_id = None;
+                        if eff_cfg.enable_u1_delist_audit {
+                            *playbook_trade_counts
+                                .entry(pos.playbook.clone())
+                                .or_insert(0) += 1;
+                            let first_t = &pos.tranches[0];
+                            let entry_fees_vnd = pos.realized_partial_entry_fee_vnd
+                                + pos.tranches.iter().map(|t| t.entry_fee_vnd).sum::<f64>();
+                            let rem_raw_cost: f64 = pos
+                                .tranches
+                                .iter()
+                                .map(|t| t.nominal_shares * t.raw_entry_price)
+                                .sum();
+                            let tid = (closed_trades.len() + 1) as u64;
+                            bt_trade_id = Some(tid);
+                            closed_trades.push(BacktestTrade {
+                                trade_id: tid,
+                                side: crate::trading::PositionSide::Long,
+                                entry_bar_index: first_t.entry_day_idx,
+                                exit_bar_index: day_idx,
+                                entry_timestamp: first_t.entry_ts,
+                                exit_timestamp: day_ts,
+                                entry_price: avg_adj_entry,
+                                exit_price: adj_px,
+                                quantity: pos.total_adj_units(),
+                                bars_held: day_idx.saturating_sub(first_t.entry_day_idx),
+                                gross_pnl: pos.realized_partial_gross_pnl_vnd
+                                    + (gross_vnd - rem_raw_cost),
+                                entry_fee: entry_fees_vnd,
+                                exit_fee: pos.realized_partial_exit_fee_vnd + exit_comm_vnd,
+                                exit_tax: pos.realized_partial_exit_tax_vnd + exit_tax_vnd,
+                                net_pnl: campaign_net_pnl,
+                                return_pct: ret_pct,
+                                r_multiple: r_mult,
+                                mae_pct: 0.0,
+                                mfe_pct: 0.0,
+                                exit_reason: super::metrics::BacktestExitReason::UniverseRemoval,
+                            });
+                        }
+                        let disp_sh = if raw_px > 0.0 {
+                            gross_vnd / raw_px
                         } else {
                             pos.total_nominal_shares()
                         };
+                        let entry_raw_scale = if pos.adj_initial_entry > 0.0 {
+                            pos.raw_initial_entry_vnd / pos.adj_initial_entry
+                        } else {
+                            raw_scale_last
+                        };
+                        let eff_adj_tp = pos
+                            .adj_target_price
+                            .max(avg_adj_entry + pos.adj_initial_one_r * 2.0);
+                        let eff_raw_tp =
+                            (eff_adj_tp * entry_raw_scale).max(pos.raw_target_price_vnd);
                         let nav_now = cash_vnd
                             + sum_receivables(&receivable_cash_lots)
                             + mark_portfolio_stock_val(&active_positions, day_ts);
+                        let seq = journal.len() + 1;
+                        let rationale = "Mã ngừng giao dịch / hủy niêm yết quá 90 ngày -> thanh lý bắt buộc chống kẹt vốn".to_owned();
+                        pos.journal_seqs.push(seq);
+                        pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                            timestamp: day_ts,
+                            date: day_str.clone(),
+                            adj_stop_loss: pos.adj_stop_loss,
+                            raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_last).max(1.0),
+                            label: "Tất toán hủy niêm yết".to_owned(),
+                        });
                         journal.push(TraderJournalEntry {
-                            seq: journal.len() + 1,
+                            seq,
+                            campaign_id: pos.campaign_id,
                             date: day_str.clone(),
                             timestamp: day_ts,
+                            signal_bar_ts: Some(last_known_ts),
                             cycle_code: cyc_code.to_owned(),
                             action_kind: "EXIT_ALL".to_owned(),
                             ticker: tp.ticker.clone(),
@@ -2167,17 +2997,70 @@ impl AutonomousTraderSim {
                             tranche_label: "Tất toán hủy niêm yết".to_owned(),
                             nominal_shares: disp_sh,
                             raw_exec_price_vnd: raw_px,
+                            adj_exec_price: Some(adj_px),
+                            raw_avg_entry_vnd: Some((avg_adj_entry * raw_scale_last).max(1.0)),
+                            adj_avg_entry: Some(avg_adj_entry),
+                            raw_stop_loss_vnd: Some((pos.adj_stop_loss * raw_scale_last).max(1.0)),
+                            adj_stop_loss: Some(pos.adj_stop_loss),
+                            raw_target_price_vnd: Some((eff_adj_tp * raw_scale_last).max(1.0)),
+                            adj_target_price: Some(eff_adj_tp),
+                            adj_sma50_at_bar: tp.sma50[last_bi],
                             gross_value_vnd: gross_vnd,
                             fee_and_tax_vnd: fee_tax,
-                            realized_pnl_vnd: Some(net_pnl),
+                            realized_pnl_vnd: Some(final_leg_net_pnl),
                             realized_return_pct: Some(ret_pct),
                             cash_after_vnd: cash_vnd,
                             nav_after_vnd: nav_now,
                             active_positions_after: active_positions.len(),
-                            rationale_vi: "Mã ngừng giao dịch / hủy niêm yết quá 90 ngày -> thanh lý bắt buộc chống kẹt vốn".to_owned(),
+                            rationale_vi: rationale.clone(),
+                        });
+                        let first_entry_day = pos.tranches[0].entry_day_idx;
+                        campaigns.push(AutonomousCampaignRecord {
+                            campaign_id: pos.campaign_id,
+                            trade_id: bt_trade_id,
+                            ticker: tp.ticker.clone(),
+                            cycle_code: cycle_code_for_ts(pos.entry_ts).to_owned(),
+                            playbook: pos.playbook,
+                            pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                            nine_ball_ceiling_at_entry: pos.nine_ball_ceiling_at_entry,
+                            leading_ball_at_entry: pos.leading_ball_at_entry,
+                            entry_date: pos.entry_date,
+                            entry_timestamp: pos.entry_ts,
+                            exit_date: Some(day_str.clone()),
+                            exit_timestamp: Some(day_ts),
+                            is_open: false,
+                            bars_held: day_idx.saturating_sub(first_entry_day),
+                            max_tranche_reached: pos.max_tranche_reached,
+                            scaled_out_partial: pos.scaled_out_half_wave,
+                            floor_lock_delays: pos.floor_lock_delays,
+                            adj_initial_entry: pos.adj_initial_entry,
+                            raw_initial_entry_vnd: pos.raw_initial_entry_vnd,
+                            adj_avg_entry: avg_adj_entry,
+                            raw_avg_entry_vnd: (avg_adj_entry * entry_raw_scale).max(1.0),
+                            adj_initial_sl: pos.adj_initial_sl,
+                            raw_initial_sl_vnd: pos.raw_initial_sl_vnd,
+                            adj_target_price: eff_adj_tp,
+                            raw_target_price_vnd: eff_raw_tp,
+                            adj_exit_or_mark_price: adj_px,
+                            raw_exit_or_mark_price_vnd: raw_px,
+                            highest_adj_since_entry: pos.highest_adj_since_entry,
+                            campaign_cost_vnd,
+                            net_pnl_vnd: campaign_net_pnl,
+                            return_pct: (campaign_net_pnl / campaign_cost_vnd) * 100.0,
+                            r_multiple: r_mult,
+                            exit_reason_label: "UNIVERSE_REMOVAL".to_owned(),
+                            entry_rationale_vi: pos.entry_rationale_vi,
+                            exit_rationale_vi: Some(rationale),
+                            journal_seqs: pos.journal_seqs,
+                            sl_ratchet_points: pos.sl_ratchet_points,
                         });
                         continue;
                     }
+                    idx_p += 1;
+                    continue;
+                };
+
+                let Some(exit_kind) = active_positions[idx_p].pending_exit_kind else {
                     idx_p += 1;
                     continue;
                 };
@@ -2189,6 +3072,11 @@ impl AutonomousTraderSim {
                     bar.open
                 };
                 let bar_rvol5 = tp.vpa[bi].rvol_sma5.unwrap_or(1.0);
+                let raw_scale_exit = if bar.close > 0.0 {
+                    tp.raw_close_aligned[bi] / bar.close
+                } else {
+                    1.0
+                };
 
                 // White-Bid Floor-Lock realism check (pre-2013 ±5% HOSE & partial-ATO illiquid floor locks)!
                 if is_white_bid_floor_locked(
@@ -2206,33 +3094,47 @@ impl AutonomousTraderSim {
                     let nav_now = cash_vnd
                         + sum_receivables(&receivable_cash_lots)
                         + mark_portfolio_stock_val(&active_positions, day_ts);
+                    let cur_active_len = active_positions.len();
+                    let seq = journal.len() + 1;
+                    let pos_ref = &mut active_positions[idx_p];
+                    let avg_adj_e = pos_ref.avg_adj_entry_price();
+                    pos_ref.journal_seqs.push(seq);
                     journal.push(TraderJournalEntry {
-                        seq: journal.len() + 1,
+                        seq,
+                        campaign_id: pos_ref.campaign_id,
                         date: day_str.clone(),
                         timestamp: day_ts,
+                        signal_bar_ts: pos_ref.pending_signal_ts,
                         cycle_code: cyc_code.to_owned(),
                         action_kind: "FLOOR_LOCK_BLOCKED".to_owned(),
                         ticker: tp.ticker.clone(),
-                        playbook: active_positions[idx_p].playbook.clone(),
-                        pit_money_tier: active_positions[idx_p].pit_tier_at_entry.code().to_owned(),
+                        playbook: pos_ref.playbook.clone(),
+                        pit_money_tier: pos_ref.pit_tier_at_entry.code().to_owned(),
                         nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
                         leading_ball: last_macro.leading_ball.to_owned(),
-                        tranche_label: format!(
-                            "Kẹt sàn ngày #{}",
-                            active_positions[idx_p].floor_lock_delays
-                        ),
-                        nominal_shares: active_positions[idx_p].total_nominal_shares(),
+                        tranche_label: format!("Kẹt sàn ngày #{}", pos_ref.floor_lock_delays),
+                        nominal_shares: pos_ref.total_nominal_shares(),
                         raw_exec_price_vnd: tp.raw_close_aligned[bi],
+                        adj_exec_price: Some(bar.close),
+                        raw_avg_entry_vnd: Some((avg_adj_e * raw_scale_exit).max(1.0)),
+                        adj_avg_entry: Some(avg_adj_e),
+                        raw_stop_loss_vnd: Some((pos_ref.adj_stop_loss * raw_scale_exit).max(1.0)),
+                        adj_stop_loss: Some(pos_ref.adj_stop_loss),
+                        raw_target_price_vnd: Some(
+                            (pos_ref.adj_target_price * raw_scale_exit).max(1.0),
+                        ),
+                        adj_target_price: Some(pos_ref.adj_target_price),
+                        adj_sma50_at_bar: tp.sma50[bi],
                         gross_value_vnd: 0.0,
                         fee_and_tax_vnd: 0.0,
                         realized_pnl_vnd: None,
                         realized_return_pct: None,
                         cash_after_vnd: cash_vnd,
                         nav_after_vnd: nav_now,
-                        active_positions_after: active_positions.len(),
+                        active_positions_after: cur_active_len,
                         rationale_vi: format!(
                             "Khóa sàn trắng bên mua (giá {:.0}đ) — lệnh bán `{}` chưa thể khớp, treo sang phiên kế!",
-                            tp.raw_close_aligned[bi], active_positions[idx_p].pending_exit_reason
+                            tp.raw_close_aligned[bi], pos_ref.pending_exit_reason
                         ),
                     });
                     idx_p += 1;
@@ -2248,15 +3150,11 @@ impl AutonomousTraderSim {
                 }
 
                 let adj_exec_px = bar.open * (1.0 - slip_rate);
-                let raw_scale_exit = if bar.close > 0.0 {
-                    tp.raw_close_aligned[bi] / bar.close
-                } else {
-                    1.0
-                };
                 let raw_exec_px = (adj_exec_px * raw_scale_exit).max(1.0);
 
                 if exit_kind == "EXIT_ALL" && settled_sh >= total_sh - 1e-6 {
-                    let pos = active_positions.remove(idx_p);
+                    let mut pos = active_positions.remove(idx_p);
+                    let avg_adj_entry = pos.avg_adj_entry_price();
                     let gross_vnd = pos.total_adj_units() * adj_exec_px;
                     let exit_comm_vnd = gross_vnd * comm_rate;
                     let exit_tax_vnd = gross_vnd * sell_tax_rate;
@@ -2271,13 +3169,15 @@ impl AutonomousTraderSim {
                     total_fees_and_taxes_vnd += fee_tax;
                     let ret_pct = (campaign_net_pnl / campaign_cost_vnd) * 100.0;
                     let one_r_vnd = (campaign_cost_vnd
-                        * (pos.adj_initial_one_r / pos.avg_adj_entry_price().max(1e-6)))
+                        * (pos.adj_initial_one_r / avg_adj_entry.max(1e-6)))
                     .max(1.0);
                     let r_mult = Some(campaign_net_pnl / one_r_vnd);
                     *playbook_trade_counts
                         .entry(pos.playbook.clone())
                         .or_insert(0) += 1;
                     let first_t = &pos.tranches[0];
+                    let first_entry_day = first_t.entry_day_idx;
+                    let first_entry_ts = first_t.entry_ts;
                     let entry_fees_vnd = pos.realized_partial_entry_fee_vnd
                         + pos.tranches.iter().map(|t| t.entry_fee_vnd).sum::<f64>();
                     let rem_raw_cost: f64 = pos
@@ -2285,17 +3185,37 @@ impl AutonomousTraderSim {
                         .iter()
                         .map(|t| t.nominal_shares * t.raw_entry_price)
                         .sum();
+                    let (bt_exit_reason, exit_lbl) = if pos.pending_exit_reason.contains("cắt lỗ")
+                    {
+                        (super::metrics::BacktestExitReason::StopLoss, "HARD_SL")
+                    } else if pos.pending_exit_reason.contains("Time-Stop") {
+                        (
+                            super::metrics::BacktestExitReason::SetupExpiredTimeStop,
+                            "TIME_STOP",
+                        )
+                    } else if pos.pending_exit_reason.contains("Hoán đổi ghế") {
+                        (
+                            super::metrics::BacktestExitReason::SignalReversal,
+                            "SLOT_ROTATION",
+                        )
+                    } else {
+                        (
+                            super::metrics::BacktestExitReason::SignalExit,
+                            "SIGNAL_EXIT",
+                        )
+                    };
+                    let tid = (closed_trades.len() + 1) as u64;
                     closed_trades.push(BacktestTrade {
-                        trade_id: (closed_trades.len() + 1) as u64,
+                        trade_id: tid,
                         side: crate::trading::PositionSide::Long,
-                        entry_bar_index: first_t.entry_day_idx,
+                        entry_bar_index: first_entry_day,
                         exit_bar_index: day_idx,
-                        entry_timestamp: first_t.entry_ts,
+                        entry_timestamp: first_entry_ts,
                         exit_timestamp: day_ts,
-                        entry_price: pos.avg_adj_entry_price(),
+                        entry_price: avg_adj_entry,
                         exit_price: adj_exec_px,
                         quantity: pos.total_adj_units(),
-                        bars_held: day_idx.saturating_sub(first_t.entry_day_idx),
+                        bars_held: day_idx.saturating_sub(first_entry_day),
                         gross_pnl: pos.realized_partial_gross_pnl_vnd + (gross_vnd - rem_raw_cost),
                         entry_fee: entry_fees_vnd,
                         exit_fee: pos.realized_partial_exit_fee_vnd + exit_comm_vnd,
@@ -2305,20 +3225,44 @@ impl AutonomousTraderSim {
                         r_multiple: r_mult,
                         mae_pct: 0.0,
                         mfe_pct: 0.0,
-                        exit_reason: super::metrics::BacktestExitReason::SignalExit,
+                        exit_reason: bt_exit_reason,
                     });
-                    let exec_sh_disp = ((gross_vnd / raw_exec_px) * 100.0).round() / 100.0;
+                    let exec_sh_disp = if raw_exec_px > 0.0 {
+                        gross_vnd / raw_exec_px
+                    } else {
+                        pos.total_nominal_shares()
+                    };
+                    let entry_raw_scale = if pos.adj_initial_entry > 0.0 {
+                        pos.raw_initial_entry_vnd / pos.adj_initial_entry
+                    } else {
+                        raw_scale_exit
+                    };
+                    let eff_adj_tp = pos
+                        .adj_target_price
+                        .max(avg_adj_entry + pos.adj_initial_one_r * 2.0);
                     let nav_now = cash_vnd
                         + sum_receivables(&receivable_cash_lots)
                         + mark_portfolio_stock_val(&active_positions, day_ts);
+                    let seq = journal.len() + 1;
+                    pos.journal_seqs.push(seq);
+                    pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                        timestamp: day_ts,
+                        date: day_str.clone(),
+                        adj_stop_loss: pos.adj_stop_loss,
+                        raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_exit).max(1.0),
+                        label: "Đóng chiến dịch".to_owned(),
+                    });
+                    let exit_rat = pos.pending_exit_reason.clone();
                     journal.push(TraderJournalEntry {
-                        seq: journal.len() + 1,
+                        seq,
+                        campaign_id: pos.campaign_id,
                         date: day_str.clone(),
                         timestamp: day_ts,
+                        signal_bar_ts: pos.pending_signal_ts,
                         cycle_code: cyc_code.to_owned(),
                         action_kind: "EXIT_ALL".to_owned(),
                         ticker: tp.ticker.clone(),
-                        playbook: pos.playbook,
+                        playbook: pos.playbook.clone(),
                         pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
                         nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
                         leading_ball: last_macro.leading_ball.to_owned(),
@@ -2327,6 +3271,14 @@ impl AutonomousTraderSim {
                         ),
                         nominal_shares: exec_sh_disp,
                         raw_exec_price_vnd: raw_exec_px,
+                        adj_exec_price: Some(adj_exec_px),
+                        raw_avg_entry_vnd: Some((avg_adj_entry * raw_scale_exit).max(1.0)),
+                        adj_avg_entry: Some(avg_adj_entry),
+                        raw_stop_loss_vnd: Some((pos.adj_stop_loss * raw_scale_exit).max(1.0)),
+                        adj_stop_loss: Some(pos.adj_stop_loss),
+                        raw_target_price_vnd: Some((eff_adj_tp * raw_scale_exit).max(1.0)),
+                        adj_target_price: Some(eff_adj_tp),
+                        adj_sma50_at_bar: tp.sma50[bi],
                         gross_value_vnd: gross_vnd,
                         fee_and_tax_vnd: fee_tax,
                         realized_pnl_vnd: Some(final_leg_net_pnl),
@@ -2334,18 +3286,62 @@ impl AutonomousTraderSim {
                         cash_after_vnd: cash_vnd,
                         nav_after_vnd: nav_now,
                         active_positions_after: active_positions.len(),
-                        rationale_vi: pos.pending_exit_reason,
+                        rationale_vi: exit_rat.clone(),
+                    });
+                    campaigns.push(AutonomousCampaignRecord {
+                        campaign_id: pos.campaign_id,
+                        trade_id: Some(tid),
+                        ticker: tp.ticker.clone(),
+                        cycle_code: cycle_code_for_ts(pos.entry_ts).to_owned(),
+                        playbook: pos.playbook,
+                        pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                        nine_ball_ceiling_at_entry: pos.nine_ball_ceiling_at_entry,
+                        leading_ball_at_entry: pos.leading_ball_at_entry,
+                        entry_date: pos.entry_date,
+                        entry_timestamp: pos.entry_ts,
+                        exit_date: Some(day_str.clone()),
+                        exit_timestamp: Some(day_ts),
+                        is_open: false,
+                        bars_held: day_idx.saturating_sub(first_entry_day),
+                        max_tranche_reached: pos.max_tranche_reached,
+                        scaled_out_partial: pos.scaled_out_half_wave,
+                        floor_lock_delays: pos.floor_lock_delays,
+                        adj_initial_entry: pos.adj_initial_entry,
+                        raw_initial_entry_vnd: pos.raw_initial_entry_vnd,
+                        adj_avg_entry: avg_adj_entry,
+                        raw_avg_entry_vnd: (avg_adj_entry * entry_raw_scale).max(1.0),
+                        adj_initial_sl: pos.adj_initial_sl,
+                        raw_initial_sl_vnd: pos.raw_initial_sl_vnd,
+                        adj_target_price: eff_adj_tp,
+                        raw_target_price_vnd: (eff_adj_tp * entry_raw_scale).max(1.0),
+                        adj_exit_or_mark_price: adj_exec_px,
+                        raw_exit_or_mark_price_vnd: raw_exec_px,
+                        highest_adj_since_entry: pos.highest_adj_since_entry,
+                        campaign_cost_vnd,
+                        net_pnl_vnd: campaign_net_pnl,
+                        return_pct: ret_pct,
+                        r_multiple: r_mult,
+                        exit_reason_label: exit_lbl.to_owned(),
+                        entry_rationale_vi: pos.entry_rationale_vi,
+                        exit_rationale_vi: Some(exit_rat),
+                        journal_seqs: pos.journal_seqs,
+                        sl_ratchet_points: pos.sl_ratchet_points,
                     });
                     continue;
                 }
 
                 // Partial exit: EITHER Rescue Cut of settled tranches while newer tranche is T+1 locked,
-                // OR 50% Hybrid Profit-Lock at 2/3 Wave!
+                // OR configurable Hybrid Profit-Lock (`25% / 30% / 50%`) at 2/3 Wave (`U5`)!
                 let is_rescue = exit_kind == "EXIT_ALL" || exit_kind == "RESCUE_CUT_SETTLED";
+                let tp_frac = if eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline {
+                    0.50
+                } else {
+                    eff_cfg.partial_tp_fraction.clamp(0.15, 0.75)
+                };
                 let target_sell_sh = if is_rescue {
                     settled_sh
                 } else {
-                    (((settled_sh * 0.5) / lot_step).floor() * lot_step).max(lot_step)
+                    (((settled_sh * tp_frac) / lot_step).floor() * lot_step).max(lot_step)
                 }
                 .min(settled_sh);
 
@@ -2395,6 +3391,8 @@ impl AutonomousTraderSim {
                         0.0
                     };
 
+                    let avg_adj_after = pos.avg_adj_entry_price();
+                    let sig_ts = pos.pending_signal_ts;
                     let action_tag = if is_rescue {
                         total_rescue_half_cuts += 1;
                         // Keep EXIT_ALL queued so remaining locked tranche sells as soon as it settles!
@@ -2402,21 +3400,44 @@ impl AutonomousTraderSim {
                         "RESCUE_CUT_SETTLED"
                     } else {
                         pos.scaled_out_half_wave = true;
-                        pos.adj_stop_loss = pos.adj_stop_loss.max(pos.avg_adj_entry_price());
+                        if avg_adj_after > pos.adj_stop_loss + 1e-6 {
+                            pos.adj_stop_loss = avg_adj_after;
+                            pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                                timestamp: day_ts,
+                                date: day_str.clone(),
+                                adj_stop_loss: pos.adj_stop_loss,
+                                raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_exit).max(1.0),
+                                label: "Khóa SL Hòa vốn sau Chốt sóng".to_owned(),
+                            });
+                        }
                         pos.pending_exit_kind = None;
+                        pos.pending_signal_ts = None;
                         "PARTIAL_TP_50"
                     };
-                    let exec_sh_disp = ((gross_vnd / raw_exec_px) * 100.0).round() / 100.0;
+                    let exec_sh_disp = if raw_exec_px > 0.0 {
+                        gross_vnd / raw_exec_px
+                    } else {
+                        target_sell_sh
+                    };
                     let reason_txt = pos.pending_exit_reason.clone();
                     let pb_clone = pos.playbook.clone();
                     let tier_clone = pos.pit_tier_at_entry.code().to_owned();
+                    let camp_id = pos.campaign_id;
+                    let cur_sl = pos.adj_stop_loss;
+                    let cur_tp = pos
+                        .adj_target_price
+                        .max(avg_adj_after + pos.adj_initial_one_r * 2.0);
+                    let seq = journal.len() + 1;
+                    pos.journal_seqs.push(seq);
                     let nav_now = cash_vnd
                         + sum_receivables(&receivable_cash_lots)
                         + mark_portfolio_stock_val(&active_positions, day_ts);
                     journal.push(TraderJournalEntry {
-                        seq: journal.len() + 1,
+                        seq,
+                        campaign_id: camp_id,
                         date: day_str.clone(),
                         timestamp: day_ts,
+                        signal_bar_ts: sig_ts,
                         cycle_code: cyc_code.to_owned(),
                         action_kind: action_tag.to_owned(),
                         ticker: tp.ticker.clone(),
@@ -2430,11 +3451,20 @@ impl AutonomousTraderSim {
                             )
                         } else {
                             format!(
-                                "Chốt 50% tại 2/3 Sóng ({exec_sh_disp:.0} CP · tiền về T+{settle_bars})"
+                                "Chốt {:.0}% tại 2/3 Sóng ({exec_sh_disp:.0} CP · tiền về T+{settle_bars})",
+                                tp_frac * 100.0
                             )
                         },
                         nominal_shares: exec_sh_disp,
                         raw_exec_price_vnd: raw_exec_px,
+                        adj_exec_price: Some(adj_exec_px),
+                        raw_avg_entry_vnd: Some((avg_adj_after * raw_scale_exit).max(1.0)),
+                        adj_avg_entry: Some(avg_adj_after),
+                        raw_stop_loss_vnd: Some((cur_sl * raw_scale_exit).max(1.0)),
+                        adj_stop_loss: Some(cur_sl),
+                        raw_target_price_vnd: Some((cur_tp * raw_scale_exit).max(1.0)),
+                        adj_target_price: Some(cur_tp),
+                        adj_sma50_at_bar: tp.sma50[bi],
                         gross_value_vnd: gross_vnd,
                         fee_and_tax_vnd: fee_tax,
                         realized_pnl_vnd: Some(net_pnl),
@@ -2481,7 +3511,8 @@ impl AutonomousTraderSim {
             // A2. Execute pending Tranche 2 (`2/3`) & Tranche 3 (`3/3`) Pyramiding adds
             let active_pos_len = active_positions.len();
             for pos in &mut active_positions {
-                let Some((tr_no, ref_adj_px, reason_vi)) = pos.pending_add_tranche.take() else {
+                let Some((tr_no, ref_adj_px, sig_ts, reason_vi)) = pos.pending_add_tranche.take()
+                else {
                     continue;
                 };
                 if rem_exposure_budget_vnd < lot_step * 10_000.0 || cash_vnd < lot_step * 10_000.0 {
@@ -2539,6 +3570,7 @@ impl AutonomousTraderSim {
                 } else {
                     total_tranche_3_adds += 1;
                 }
+                pos.max_tranche_reached = pos.max_tranche_reached.max(tr_no);
                 pos.initial_campaign_cost_vnd += gross_vnd + buy_fee;
                 pos.tranches.push(PositionTrancheLot {
                     tranche_no: tr_no,
@@ -2551,10 +3583,18 @@ impl AutonomousTraderSim {
                     unlock_day_idx: day_idx + settle_bars,
                     entry_ts: day_ts,
                 });
+                let avg_adj_now = pos.avg_adj_entry_price();
+                pos.adj_target_price = pos
+                    .adj_target_price
+                    .max(avg_adj_now + pos.adj_initial_one_r * 2.0);
+                let seq = journal.len() + 1;
+                pos.journal_seqs.push(seq);
                 journal.push(TraderJournalEntry {
-                    seq: journal.len() + 1,
+                    seq,
+                    campaign_id: pos.campaign_id,
                     date: day_str.clone(),
                     timestamp: day_ts,
+                    signal_bar_ts: Some(sig_ts),
                     cycle_code: cyc_code.to_owned(),
                     action_kind: if tr_no == 2 {
                         "ADD_LO_2".to_owned()
@@ -2571,6 +3611,14 @@ impl AutonomousTraderSim {
                     ),
                     nominal_shares: nom_sh,
                     raw_exec_price_vnd: raw_fill,
+                    adj_exec_price: Some(adj_fill),
+                    raw_avg_entry_vnd: Some((avg_adj_now * raw_scale).max(1.0)),
+                    adj_avg_entry: Some(avg_adj_now),
+                    raw_stop_loss_vnd: Some((pos.adj_stop_loss * raw_scale).max(1.0)),
+                    adj_stop_loss: Some(pos.adj_stop_loss),
+                    raw_target_price_vnd: Some((pos.adj_target_price * raw_scale).max(1.0)),
+                    adj_target_price: Some(pos.adj_target_price),
+                    adj_sma50_at_bar: tp.sma50[bi],
                     gross_value_vnd: gross_vnd,
                     fee_and_tax_vnd: buy_fee,
                     realized_pnl_vnd: None,
@@ -2673,10 +3721,22 @@ impl AutonomousTraderSim {
                 rem_exposure_budget_vnd = (rem_exposure_budget_vnd - gross_vnd).max(0.0);
                 total_fees_and_taxes_vnd += buy_fee;
 
+                let camp_id = next_campaign_id;
+                next_campaign_id += 1;
+                let raw_init_sl = (cand.adj_stop_loss * raw_scale).max(1.0);
+                let raw_init_tp = (cand.adj_target_price * raw_scale).max(1.0);
+                let seq = journal.len() + 1;
+
                 active_positions.push(ActiveSimPosition {
+                    campaign_id: camp_id,
                     sym_idx: cand.sym_idx,
                     playbook: cand.playbook.to_owned(),
                     pit_tier_at_entry: cand.pit_tier,
+                    nine_ball_ceiling_at_entry: last_macro.ceiling.code().to_owned(),
+                    leading_ball_at_entry: last_macro.leading_ball.to_owned(),
+                    entry_date: day_str.clone(),
+                    entry_ts: day_ts,
+                    entry_rationale_vi: cand.rationale_vi.clone(),
                     tranches: vec![PositionTrancheLot {
                         tranche_no: 1,
                         nominal_shares: nom_sh,
@@ -2688,6 +3748,13 @@ impl AutonomousTraderSim {
                         unlock_day_idx: day_idx + settle_bars,
                         entry_ts: day_ts,
                     }],
+                    max_tranche_reached: 1,
+                    adj_initial_entry: adj_fill,
+                    raw_initial_entry_vnd: raw_fill,
+                    adj_initial_sl: cand.adj_stop_loss,
+                    raw_initial_sl_vnd: raw_init_sl,
+                    adj_target_price: cand.adj_target_price,
+                    raw_target_price_vnd: raw_init_tp,
                     adj_stop_loss: cand.adj_stop_loss,
                     adj_initial_one_r: cand.adj_one_r,
                     highest_adj_since_entry: bar.high.max(adj_fill),
@@ -2701,16 +3768,27 @@ impl AutonomousTraderSim {
                     realized_partial_exit_tax_vnd: 0.0,
                     pending_exit_kind: None,
                     pending_exit_reason: String::new(),
+                    pending_signal_ts: None,
                     pending_add_tranche: None,
+                    journal_seqs: vec![seq],
+                    sl_ratchet_points: vec![CampaignSlRatchetPoint {
+                        timestamp: day_ts,
+                        date: day_str.clone(),
+                        adj_stop_loss: cand.adj_stop_loss,
+                        raw_stop_loss_vnd: raw_init_sl,
+                        label: "SL khởi điểm Lô 1".to_owned(),
+                    }],
                 });
 
                 let nav_now = cash_vnd
                     + sum_receivables(&receivable_cash_lots)
                     + mark_portfolio_stock_val(&active_positions, day_ts);
                 journal.push(TraderJournalEntry {
-                    seq: journal.len() + 1,
+                    seq,
+                    campaign_id: camp_id,
                     date: day_str.clone(),
                     timestamp: day_ts,
+                    signal_bar_ts: Some(cand.signal_bar_ts),
                     cycle_code: cyc_code.to_owned(),
                     action_kind: "BUY_LO_1".to_owned(),
                     ticker: tp.ticker.clone(),
@@ -2721,6 +3799,14 @@ impl AutonomousTraderSim {
                     tranche_label: format!("Mở Lô 1/3 ({nom_sh:.0} CP · khóa T+{settle_bars})"),
                     nominal_shares: nom_sh,
                     raw_exec_price_vnd: raw_fill,
+                    adj_exec_price: Some(adj_fill),
+                    raw_avg_entry_vnd: Some(raw_fill),
+                    adj_avg_entry: Some(adj_fill),
+                    raw_stop_loss_vnd: Some(raw_init_sl),
+                    adj_stop_loss: Some(cand.adj_stop_loss),
+                    raw_target_price_vnd: Some(raw_init_tp),
+                    adj_target_price: Some(cand.adj_target_price),
+                    adj_sma50_at_bar: tp.sma50[bi],
                     gross_value_vnd: gross_vnd,
                     fee_and_tax_vnd: buy_fee,
                     realized_pnl_vnd: None,
@@ -2765,14 +3851,18 @@ impl AutonomousTraderSim {
                 position_qty: cur_pos_cnt as f64,
             });
 
-            if day_idx + 1 >= sim_vni_indices.len() {
-                break;
-            }
-
             // Evaluate Top-Down 9-Ball & BBS causally at `Close[day_idx]`
+            // (including on the final session `day_idx == sim_vni_indices.len() - 1` so
+            // `armed_next_session_orders` reflects live T+1 morning execution orders!)
             let is_legacy = eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline;
             let macro_today = self.compute_macro_at(day_ts, vni_idx, is_legacy);
             last_macro = macro_today;
+
+            let vni_c_today = self.vni_candles[vni_idx].close;
+            let vni_c20_today = self.vni_candles[vni_idx.saturating_sub(20)].close.max(1e-6);
+            let vni_ret20_today = (vni_c_today - vni_c20_today) / vni_c20_today;
+            let vni_c60_today = self.vni_candles[vni_idx.saturating_sub(60)].close.max(1e-6);
+            let vni_ret60_today = (vni_c_today - vni_c60_today) / vni_c60_today;
 
             // B1. Manage Open Positions at `Close[day_idx]` -> arm exits / trims / adds for `day_idx + 1`
             for pos in &mut active_positions {
@@ -2782,7 +3872,27 @@ impl AutonomousTraderSim {
                 };
                 let bar = &tp.adj_candles[bi];
                 let close = bar.close;
+                let raw_scale_b1 = if close > 0.0 {
+                    tp.raw_close_aligned[bi] / close
+                } else {
+                    1.0
+                };
                 pos.highest_adj_since_entry = pos.highest_adj_since_entry.max(bar.high);
+                if let Some(last_rp) = pos.sl_ratchet_points.last()
+                    && last_rp.timestamp < day_ts
+                    && last_rp.adj_stop_loss > 0.0
+                {
+                    let prev_scale = last_rp.raw_stop_loss_vnd / last_rp.adj_stop_loss;
+                    if prev_scale > 0.0 && ((raw_scale_b1 / prev_scale) - 1.0).abs() > 0.018 {
+                        pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                            timestamp: day_ts,
+                            date: day_str.clone(),
+                            adj_stop_loss: pos.adj_stop_loss,
+                            raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_b1).max(1.0),
+                            label: "Điều chỉnh GDKHQ".to_owned(),
+                        });
+                    }
+                }
 
                 if pos.pending_exit_kind == Some("EXIT_ALL") {
                     continue;
@@ -2802,6 +3912,7 @@ impl AutonomousTraderSim {
                 // 1) Hard Stop-Loss breach
                 if close <= pos.adj_stop_loss {
                     pos.pending_exit_kind = Some("EXIT_ALL");
+                    pos.pending_signal_ts = Some(day_ts);
                     pos.pending_exit_reason = format!(
                         "Chạm ngưỡng cắt lỗ cấu trúc (Close < SL, lỗ {:.1}%)",
                         ((close - avg_entry) / avg_entry) * 100.0
@@ -2820,6 +3931,7 @@ impl AutonomousTraderSim {
                     || (vpa.kill_green && rvol5 >= 1.8 && close < avg_entry * 1.04)
                 {
                     pos.pending_exit_kind = Some("EXIT_ALL");
+                    pos.pending_signal_ts = Some(day_ts);
                     pos.pending_exit_reason = if macro_today.guard_change_alert {
                         "Báo động đỏ 'Đổi gác' 9 Quả Bóng + gãy SMA20 -> Thoát bảo vệ tiền mặt"
                             .to_owned()
@@ -2830,7 +3942,7 @@ impl AutonomousTraderSim {
                     continue;
                 }
 
-                // 3) Nukida Time-Stop (`T+4` stagnant breakout exit on `S5 / S10`)
+                // 3) Nukida Time-Stop (`T+4/T+5` stagnant breakout exit on `S5 / S10`)
                 if let Some(ts_bars) = eff_cfg.breakout_time_stop_bars
                     && matches!(pos.playbook.as_str(), "S5" | "S10")
                     && !pos.scaled_out_half_wave
@@ -2840,6 +3952,7 @@ impl AutonomousTraderSim {
                     let cur_r = (close - avg_entry) / one_r;
                     if held >= settle_bars + ts_bars && mfe_r < 0.55 && cur_r <= 0.12 {
                         pos.pending_exit_kind = Some("EXIT_ALL");
+                        pos.pending_signal_ts = Some(day_ts);
                         pos.pending_exit_reason = format!(
                             "Time-Stop Nukida (sau {held} phiên mua nổ không chạy, MFE={mfe_r:.2}R) -> Thu hồi vốn"
                         );
@@ -2847,10 +3960,20 @@ impl AutonomousTraderSim {
                     }
                 }
 
-                // 4) Hybrid Exit Part 1: Breakeven ratchet at `+2.6R/+18%` & 50% Profit-Lock at `2/3 Wave` (`>= +28%` in Unified)
+                // 4) Hybrid Exit Part 1: Breakeven ratchet at `+2.6R/+18%` & Partial Profit-Lock at `2/3 Wave` (`>= +28%` in Unified)
                 let wave_gain = pos.highest_adj_since_entry - avg_entry;
                 if !is_legacy && wave_gain >= (2.6 * one_r).max(avg_entry * 0.18) {
-                    pos.adj_stop_loss = pos.adj_stop_loss.max(avg_entry * 1.006);
+                    let be_sl = avg_entry * 1.006;
+                    if be_sl > pos.adj_stop_loss + 1e-6 {
+                        pos.adj_stop_loss = be_sl;
+                        pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                            timestamp: day_ts,
+                            date: day_str.clone(),
+                            adj_stop_loss: pos.adj_stop_loss,
+                            raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_b1).max(1.0),
+                            label: "Dời SL Hòa vốn (+0.6%)".to_owned(),
+                        });
+                    }
                 }
                 let partial_wave_min = if is_legacy {
                     (2.2 * one_r).max(avg_entry * 0.15)
@@ -2863,10 +3986,16 @@ impl AutonomousTraderSim {
                 {
                     let wave_2_3_stop = avg_entry + (2.0 / 3.0) * wave_gain;
                     if close <= wave_2_3_stop {
+                        let tp_pct = if is_legacy {
+                            50.0
+                        } else {
+                            (eff_cfg.partial_tp_fraction.clamp(0.15, 0.75) * 100.0).round()
+                        };
                         pos.pending_exit_kind = Some("PARTIAL_TP_50");
-                        pos.pending_exit_reason =
-                            "Chốt lời 50% bảo vệ thành quả tại mốc thoái lui 2/3 con sóng tăng, dời SL 50% lõi về Hòa vốn"
-                                .to_owned();
+                        pos.pending_signal_ts = Some(day_ts);
+                        pos.pending_exit_reason = format!(
+                            "Chốt lời {tp_pct:.0}% bảo vệ thành quả tại mốc thoái lui 2/3 con sóng tăng, dời SL phần lõi về Hòa vốn"
+                        );
                         continue;
                     }
                 }
@@ -2899,6 +4028,7 @@ impl AutonomousTraderSim {
                     };
                     if sma50_armed && (two_closes_below_m50 || deep_m50_break) {
                         pos.pending_exit_kind = Some("EXIT_ALL");
+                        pos.pending_signal_ts = Some(day_ts);
                         pos.pending_exit_reason =
                             "Đóng nốt hàng lõi trung hạn do gãy đường xu hướng SMA50 2 phiên xác nhận"
                                 .to_owned();
@@ -2921,6 +4051,34 @@ impl AutonomousTraderSim {
                     let next_tr = (pos.tranches.len() + 1) as u8;
                     let lo2_min_ret = if is_legacy { 1.8 } else { 5.0 };
                     let lo3_min_ret = if is_legacy { 4.0 } else { 10.0 };
+                    let stk_c20 = tp.adj_candles[bi.saturating_sub(20)].close.max(1e-6);
+                    let pos_rs20 = ((close - stk_c20) / stk_c20) - vni_ret20_today;
+                    let u6_conviction_active = !is_legacy
+                        && matches!(
+                            eff_cfg.u6_pit_fundamental_mode,
+                            PitFundamentalFilterMode::QualityVetoPlusGrowthConviction
+                                | PitFundamentalFilterMode::StrictCanSlimGrowthGate
+                        )
+                        && tp.pit_has_bctc[bi];
+                    let u6_lo3_veto_2_3 = u6_conviction_active
+                        && tp.pit_eps_yoy_pct[bi].is_some_and(|g| g <= -30.0)
+                        && tp.pit_roe_pct[bi].unwrap_or(0.0) < 8.0;
+                    let u6_compounder_lo3_2_3 = u6_conviction_active
+                        && tp.pit_roe_pct[bi].unwrap_or(0.0) >= 16.0
+                        && tp.pit_eps_yoy_pct[bi].unwrap_or(0.0) >= 18.0
+                        && tp.pit_dilution_drag_pct[bi] < 8.0
+                        && cur_ret_pct >= lo3_min_ret
+                        && tp.blackbox[bi].stars >= 4
+                        && pos_rs20 >= 0.03;
+                    let allow_lo3_leader_2_3 = !is_legacy
+                        && eff_cfg.enable_u3_narrow_dt2_and_leader_lo3
+                        && macro_today.ceiling == MarketExposureCeiling::TwoThirds
+                        && macro_today.vni_uptrend
+                        && !u6_lo3_veto_2_3
+                        && ((cur_ret_pct >= 12.0
+                            && tp.blackbox[bi].stars >= 4
+                            && pos_rs20 >= 0.05)
+                            || u6_compounder_lo3_2_3);
                     if next_tr == 2
                         && cur_ret_pct >= lo2_min_ret
                         && matches!(
@@ -2932,6 +4090,7 @@ impl AutonomousTraderSim {
                         pos.pending_add_tranche = Some((
                             2,
                             close,
+                            day_ts,
                             format!(
                                 "Lô 1 đã về tài khoản khả dụng & đang lãi đệm +{cur_ret_pct:.1}%, 9 Bóng mở {} -> Bồi Lô 2/3",
                                 macro_today.ceiling.code()
@@ -2939,17 +4098,39 @@ impl AutonomousTraderSim {
                         ));
                     } else if next_tr == 3
                         && cur_ret_pct >= lo3_min_ret
-                        && macro_today.ceiling == MarketExposureCeiling::FullThreeThirds
+                        && (macro_today.ceiling == MarketExposureCeiling::FullThreeThirds
+                            || allow_lo3_leader_2_3)
                         && (!is_legacy || rvol5 >= 1.05)
                         && (is_legacy || tp.blackbox[bi].stars >= 3)
                     {
-                        // Ratchet stop to initial Lô 1 entry once `+10%` cushion is proven (~8-9% below market)!
-                        pos.adj_stop_loss = pos.adj_stop_loss.max(pos.tranches[0].adj_entry_price);
+                        // Ratchet stop to initial Lô 1 entry once `+10%..+12%` cushion is proven (~8-9% below market)!
+                        let lo1_adj = pos.tranches[0].adj_entry_price;
+                        if lo1_adj > pos.adj_stop_loss + 1e-6 {
+                            pos.adj_stop_loss = lo1_adj;
+                            pos.sl_ratchet_points.push(CampaignSlRatchetPoint {
+                                timestamp: day_ts,
+                                date: day_str.clone(),
+                                adj_stop_loss: pos.adj_stop_loss,
+                                raw_stop_loss_vnd: (pos.adj_stop_loss * raw_scale_b1).max(1.0),
+                                label: "Nâng SL = Giá Lô 1".to_owned(),
+                            });
+                        }
+                        let regime_note =
+                            if macro_today.ceiling == MarketExposureCeiling::FullThreeThirds {
+                                "Đại sóng 3/3 xác nhận".to_owned()
+                            } else {
+                                format!(
+                                    "Pha 2/3 nhưng trụ dẫn sóng độc lập (RS20 {:+.1}%, {}★)",
+                                    pos_rs20 * 100.0,
+                                    tp.blackbox[bi].stars
+                                )
+                            };
                         pos.pending_add_tranche = Some((
                             3,
                             close,
+                            day_ts,
                             format!(
-                                "Lô 1+2 đã khả dụng & lãi đệm +{cur_ret_pct:.1}%, Đại sóng 3/3 xác nhận -> Bồi đủ Lô 3/3 (nâng SL về giá Lô 1)"
+                                "Lô 1+2 đã khả dụng & lãi đệm +{cur_ret_pct:.1}%, {regime_note} -> Bồi đủ Lô 3/3 (nâng SL về giá Lô 1)"
                             ),
                         ));
                     }
@@ -2991,9 +4172,25 @@ impl AutonomousTraderSim {
                     let Some(&bi) = tp.ts_to_bar_idx.get(&day_ts) else {
                         continue;
                     };
-                    let pit_tier = pit_snap
+                    let mut pit_tier = pit_snap
                         .and_then(|s| s.lookup(&tp.symbol))
                         .map_or(QmvMoneyTier::Dt3, |e| e.money_tier);
+                    if !is_legacy
+                        && eff_cfg.enable_u4_slot_rotation_and_intraday_pit
+                        && macro_today.ceiling == MarketExposureCeiling::FullThreeThirds
+                        && pit_tier == QmvMoneyTier::Dt3
+                        && tp.promoted_dt2_at_bar[bi]
+                        && tp.blackbox[bi].stars >= 4
+                        && tp.blackbox[bi].tmc > tp.blackbox[bi].tma20
+                        && tp.blackbox[bi].tma20 >= tp.blackbox[bi].tma50
+                        && tp.sma50[bi].is_some_and(|m50| {
+                            m50 > 0.0
+                                && tp.adj_candles[bi].close >= m50
+                                && tp.adj_candles[bi].close <= m50 * 1.07
+                        })
+                    {
+                        pit_tier = QmvMoneyTier::Dt2;
+                    }
                     if !matches!(pit_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) {
                         continue;
                     }
@@ -3017,10 +4214,791 @@ impl AutonomousTraderSim {
                 let open_room = ((next_slots as f64 - eff_active_slots).ceil().max(1.0)) as usize;
                 cands.truncate(open_room + 2);
                 armed_new_entries = cands;
+            } else if !is_legacy
+                && eff_cfg.enable_u4_slot_rotation_and_intraday_pit
+                && next_slots >= 4
+                && cash_vnd >= eod_nav * 0.09
+            {
+                // U4: Cash-backed opportunity-cost conditional slot rotation ONLY when portfolio is 100% full,
+                // settled spendable cash (`>= 9% NAV`) is ready for immediate T+0 replacement, AND a settled Lô 1/3
+                // unconfirmed losing laggard (`>= 16` settled bars, `close < SMA20`, `ret <= -0.5%`, `RS20 <= -2%`)
+                // can be swapped for an A+ DT1 super-stock leader (`rank >= 98`, `stars >= 4`, `+28` score edge)!
+                let mut weakest: Option<(usize, f64, usize)> = None;
+                for (p_i, pos) in active_positions.iter().enumerate() {
+                    if pos.pending_exit_kind.is_some()
+                        || pos.tranches.len() != 1
+                        || pos.scaled_out_half_wave
+                        || !pos.tranches.iter().all(|t| day_idx + 1 >= t.unlock_day_idx)
+                    {
+                        continue;
+                    }
+                    let held = held_bars(pos, day_idx);
+                    if held < settle_bars + 16 {
+                        continue;
+                    }
+                    let tp = &self.tapes[pos.sym_idx];
+                    let Some(&bi) = tp.ts_to_bar_idx.get(&day_ts) else {
+                        continue;
+                    };
+                    let close = tp.adj_candles[bi].close;
+                    let avg_e = pos.avg_adj_entry_price().max(1e-6);
+                    let cur_ret_pct = ((close - avg_e) / avg_e) * 100.0;
+                    if !tp.sma20[bi].is_some_and(|m20| close < m20)
+                        || !tp.sma50[bi].is_some_and(|m50| close < m50)
+                        || cur_ret_pct > -1.0
+                    {
+                        continue;
+                    }
+                    let stk_c20 = tp.adj_candles[bi.saturating_sub(20)].close.max(1e-6);
+                    let stk_c60 = tp.adj_candles[bi.saturating_sub(60)].close.max(1e-6);
+                    let rs20 = ((close - stk_c20) / stk_c20) - vni_ret20_today;
+                    let rs60 = ((close - stk_c60) / stk_c60) - vni_ret60_today;
+                    if rs20 > -0.02 {
+                        continue;
+                    }
+                    let held_score = 65.0
+                        + f64::from(tp.blackbox[bi].stars) * 4.0
+                        + (rs60 * 60.0 + rs20 * 40.0).clamp(-20.0, 35.0);
+                    if weakest.is_none_or(|(_, ws, _)| held_score < ws) {
+                        weakest = Some((p_i, held_score, held));
+                    }
+                }
+
+                if let Some((weak_idx, weak_score, weak_held)) = weakest {
+                    let pit_snap = self.pit_table.snapshot_at(day_ts);
+                    let mut top_leaders = Vec::new();
+                    for (sym_idx, tp) in self.tapes.iter().enumerate() {
+                        if active_positions.iter().any(|p| p.sym_idx == sym_idx) {
+                            continue;
+                        }
+                        let Some(&bi) = tp.ts_to_bar_idx.get(&day_ts) else {
+                            continue;
+                        };
+                        if tp.blackbox[bi].stars < 4 {
+                            continue;
+                        }
+                        let pit_tier = pit_snap
+                            .and_then(|s| s.lookup(&tp.symbol))
+                            .map_or(QmvMoneyTier::Dt3, |e| e.money_tier);
+                        if pit_tier != QmvMoneyTier::Dt1 {
+                            continue;
+                        }
+                        if let Some(cand) = self.evaluate_candidate_at_close(
+                            sym_idx,
+                            bi,
+                            pit_tier,
+                            &macro_today,
+                            eff_cfg,
+                        ) && cand.rank_score >= 98.0
+                            && cand.rank_score >= weak_score + 28.0
+                        {
+                            top_leaders.push(cand);
+                        }
+                    }
+                    top_leaders.sort_by(|a, b| {
+                        b.rank_score.total_cmp(&a.rank_score).then_with(|| {
+                            self.tapes[a.sym_idx]
+                                .symbol
+                                .cmp(&self.tapes[b.sym_idx].symbol)
+                        })
+                    });
+                    if let Some(best_leader) = top_leaders.into_iter().next() {
+                        let leader_ticker = self.tapes[best_leader.sym_idx].ticker.clone();
+                        let leader_pb = best_leader.playbook;
+                        active_positions[weak_idx].pending_exit_kind = Some("EXIT_ALL");
+                        active_positions[weak_idx].pending_signal_ts = Some(day_ts);
+                        active_positions[weak_idx].pending_exit_reason = format!(
+                            "Hoán đổi ghế chi phí cơ hội (kín ghế, nắm {weak_held}p dưới SMA20 & RS20<0) nhường chỗ siêu cổ `{leader_ticker}` ({leader_pb})"
+                        );
+                        armed_new_entries = vec![best_leader];
+                    } else {
+                        armed_new_entries.clear();
+                    }
+                } else {
+                    armed_new_entries.clear();
+                }
             } else {
                 armed_new_entries.clear();
             }
         }
+
+        // Snapshot any open end-of-period positions into `campaigns` (`is_open = true`)
+        let final_day_idx = sim_vni_indices.len().saturating_sub(1);
+        let final_day_ts = self.vni_candles[*sim_vni_indices.last().unwrap()].timestamp;
+        let final_day_str = format_utc_date(final_day_ts);
+
+        // Extract `Chặng 3A` `"Tờ Lệnh Sáng T+1"` (`armed_next_session_orders`) at `Close[final_day]`
+        let next_day_idx = final_day_idx + 1;
+        let settle_bars_t1 = if final_day_ts >= VN_T2_CUTOVER_TS_SEC {
+            2_usize
+        } else {
+            3_usize
+        };
+        let final_eff_cfg = fold_schedule
+            .and_then(|s| {
+                s.iter()
+                    .find(|(s_ts, e_ts, _)| final_day_ts >= *s_ts && final_day_ts <= *e_ts)
+                    .map(|(_, _, c)| c)
+            })
+            .unwrap_or(cfg);
+        let max_bull_slots_t1 = final_eff_cfg.max_positions_bull.clamp(3, 12);
+        let receivables_unlocking_t1: f64 = receivable_cash_lots
+            .iter()
+            .filter(|(u_idx, _)| next_day_idx >= *u_idx)
+            .map(|(_, amt)| *amt)
+            .sum();
+        let available_cash_t1_vnd = cash_vnd + receivables_unlocking_t1;
+        let mut sim_cash_t1 = available_cash_t1_vnd;
+
+        let resolve_end_price_and_pit = |sym_idx: usize, fallback_adj: f64, fallback_raw: f64| {
+            let tp = &self.tapes[sym_idx];
+            let ex = tp
+                .ticker
+                .split_once(':')
+                .map_or("HOSE", |(e, _)| e)
+                .to_owned();
+            let (bi_opt, ac, rc, sc) = match tp.ts_to_bar_idx.get(&final_day_ts) {
+                Some(&bi) => {
+                    let ac = tp.adj_candles[bi].close;
+                    let rc = tp.raw_close_aligned[bi];
+                    let sc = if ac > 0.0 { rc / ac } else { 1.0 };
+                    (Some(bi), ac, rc, sc)
+                }
+                None => {
+                    let k = tp
+                        .adj_candles
+                        .partition_point(|b| b.timestamp <= final_day_ts);
+                    if k > 0 {
+                        let bi = k - 1;
+                        let ac = tp.adj_candles[bi].close;
+                        let rc = tp.raw_close_aligned[bi];
+                        let sc = if ac > 0.0 { rc / ac } else { 1.0 };
+                        (Some(bi), ac, rc, sc)
+                    } else {
+                        (None, fallback_adj, fallback_raw, 1.0)
+                    }
+                }
+            };
+            let (pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag) = if let Some(bi) = bi_opt
+                && tp.pit_has_bctc[bi]
+            {
+                let (fy, fq) = tp.pit_quarter_fy_fq[bi];
+                let q_lbl = format!("Q{fq}/{fy}");
+                let roe = tp.pit_roe_pct[bi];
+                let eps = tp.pit_eps_yoy_pct[bi];
+                let dil = tp.pit_dilution_drag_pct[bi];
+                let roe_txt = roe.map_or_else(|| "ROE n/a".to_owned(), |r| format!("ROE {r:.1}%"));
+                let eps_txt =
+                    eps.map_or_else(|| "EPS YoY n/a".to_owned(), |g| format!("EPS YoY {g:+.1}%"));
+                let tag = format!("[PIT {q_lbl}: {roe_txt}, {eps_txt}, Dilution {dil:+.1}%]");
+                (Some(q_lbl), roe, eps, Some(dil), Some(tag))
+            } else {
+                (None, None, None, None, None)
+            };
+            (ex, ac, rc, sc, pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag)
+        };
+
+        let append_pit_if_missing = |reason: &str, pit_tag: &Option<String>| -> String {
+            if let Some(tag) = pit_tag
+                && !reason.contains("[PIT Q")
+            {
+                format!("{reason} {tag}")
+            } else {
+                reason.to_owned()
+            }
+        };
+
+        let mut armed_next_session_orders: Vec<ArmedNextSessionOrder> = Vec::new();
+        let mut projected_stock_val_t1 = mark_portfolio_stock_val(&active_positions, final_day_ts);
+        let mut projected_active_count = active_positions.len();
+        let mut projected_used_slots: f64 = active_positions
+            .iter()
+            .map(|p| {
+                if final_eff_cfg.dialect != SimMethodologyDialect::LegacyV321Baseline
+                    && p.scaled_out_half_wave
+                {
+                    0.5
+                } else {
+                    1.0
+                }
+            })
+            .sum();
+
+        let tp_frac_t1 = if final_eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline {
+            0.50
+        } else {
+            final_eff_cfg.partial_tp_fraction.clamp(0.15, 0.75)
+        };
+
+        // 1. Priority 1: Armed Exits / Partial Profit-Locks / T+ Rescue Cuts
+        for pos in &active_positions {
+            let Some(exit_kind) = pos.pending_exit_kind else {
+                continue;
+            };
+            let tp = &self.tapes[pos.sym_idx];
+            let avg_adj_e = pos.avg_adj_entry_price();
+            let (ex, mark_adj, mark_raw, scale_end, pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag) =
+                resolve_end_price_and_pit(pos.sym_idx, avg_adj_e, pos.raw_initial_entry_vnd);
+            let settled_t1 = pos.settled_nominal_shares(next_day_idx);
+            let total_sh = pos.total_nominal_shares();
+            let raw_exec = round_vn_tick_nearest(mark_raw * (1.0 - slip_rate), &ex);
+            let raw_sl = round_vn_tick_nearest((pos.adj_stop_loss * scale_end).max(1.0), &ex);
+            let eff_adj_tp = pos
+                .adj_target_price
+                .max(avg_adj_e + pos.adj_initial_one_r * 2.0);
+            let raw_tp = round_vn_tick_nearest((eff_adj_tp * scale_end).max(1.0), &ex);
+            let raw_avg_e = (avg_adj_e * scale_end).max(1.0);
+
+            let mark_gross = pos.total_adj_units() * mark_adj;
+            let rem_cost = pos.total_cost_basis_vnd();
+            let open_net_pnl = pos.realized_partial_net_pnl_vnd
+                + ((mark_gross - mark_gross * (comm_rate + sell_tax_rate)) - rem_cost);
+            let camp_cost = pos.initial_campaign_cost_vnd.max(rem_cost).max(1.0);
+            let cur_ret_pct = (open_net_pnl / camp_cost) * 100.0;
+            let one_r_vnd = (camp_cost * (pos.adj_initial_one_r / avg_adj_e.max(1e-6))).max(1.0);
+
+            let (act_code, tr_lbl, sell_sh) = if settled_t1 < lot_step {
+                let earliest_unlock = pos
+                    .tranches
+                    .iter()
+                    .map(|t| t.unlock_day_idx)
+                    .min()
+                    .unwrap_or(next_day_idx + 1);
+                let wait_sess = earliest_unlock.saturating_sub(next_day_idx).max(1);
+                (
+                    "T_PLUS_LOCKED_EXIT_ALERT",
+                    format!("Chờ hàng T+ về sau {wait_sess} phiên ({total_sh:.0} CP)"),
+                    0.0,
+                )
+            } else if exit_kind == "EXIT_ALL" && settled_t1 >= total_sh - 1e-6 {
+                projected_stock_val_t1 = (projected_stock_val_t1 - mark_gross).max(0.0);
+                projected_active_count = projected_active_count.saturating_sub(1);
+                projected_used_slots = (projected_used_slots
+                    - if final_eff_cfg.dialect != SimMethodologyDialect::LegacyV321Baseline
+                        && pos.scaled_out_half_wave
+                    {
+                        0.5
+                    } else {
+                        1.0
+                    })
+                .max(0.0);
+                (
+                    "EXIT_ALL",
+                    format!("Bán hết ATO/LO ({total_sh:.0} CP · tiền về T+{settle_bars_t1})"),
+                    total_sh,
+                )
+            } else if exit_kind == "EXIT_ALL" || exit_kind == "RESCUE_CUT_SETTLED" {
+                let frac_sold = (settled_t1 / total_sh.max(1.0)).clamp(0.0, 1.0);
+                projected_stock_val_t1 = (projected_stock_val_t1 - mark_gross * frac_sold).max(0.0);
+                (
+                    "RESCUE_CUT_SETTLED",
+                    format!(
+                        "Cắt cứu hộ lô khả dụng ({settled_t1:.0}/{total_sh:.0} CP · còn khóa T+)"
+                    ),
+                    settled_t1,
+                )
+            } else {
+                let sh = (((settled_t1 * tp_frac_t1) / lot_step).floor() * lot_step)
+                    .max(lot_step)
+                    .min(settled_t1);
+                let frac_sold = (sh / total_sh.max(1.0)).clamp(0.0, 1.0);
+                projected_stock_val_t1 = (projected_stock_val_t1 - mark_gross * frac_sold).max(0.0);
+                if final_eff_cfg.dialect != SimMethodologyDialect::LegacyV321Baseline
+                    && !pos.scaled_out_half_wave
+                {
+                    projected_used_slots = (projected_used_slots - 0.5).max(0.0);
+                }
+                (
+                    "PARTIAL_TP_50",
+                    format!(
+                        "Chốt {:.0}% tại 2/3 Sóng ({sh:.0} CP · nâng SL Hòa vốn)",
+                        tp_frac_t1 * 100.0
+                    ),
+                    sh,
+                )
+            };
+
+            let est_gross = sell_sh * raw_exec;
+            let est_fee_tax = est_gross * (comm_rate + sell_tax_rate);
+            let sig_ts = pos.pending_signal_ts.unwrap_or(final_day_ts);
+            let prio = armed_next_session_orders.len() + 1;
+            armed_next_session_orders.push(ArmedNextSessionOrder {
+                priority_rank: prio,
+                action_kind: act_code.to_owned(),
+                side: "SELL".to_owned(),
+                campaign_id: Some(pos.campaign_id),
+                signal_date: format_utc_date(sig_ts),
+                signal_timestamp: sig_ts,
+                ticker: tp.ticker.clone(),
+                exchange: ex,
+                playbook: pos.playbook.clone(),
+                pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
+                leading_ball: last_macro.leading_ball.to_owned(),
+                tranche_label: tr_lbl,
+                nominal_shares: sell_sh,
+                settled_shares_t1: settled_t1,
+                total_held_shares: total_sh,
+                raw_order_price_vnd: raw_exec,
+                raw_max_ato_chase_vnd: None,
+                max_gap_chase_pct: final_eff_cfg.max_gap_chase_pct,
+                raw_avg_entry_vnd: Some(raw_avg_e),
+                raw_stop_loss_vnd: raw_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_order_price: mark_adj,
+                adj_stop_loss: pos.adj_stop_loss,
+                adj_target_price: eff_adj_tp,
+                estimated_gross_vnd: est_gross,
+                estimated_fee_tax_vnd: est_fee_tax,
+                risk_pct: (((raw_exec - raw_sl) / raw_exec.max(1.0)) * 100.0).max(0.0),
+                net_rr_ratio: if raw_exec > raw_sl {
+                    ((raw_tp - raw_exec).max(0.0)) / (raw_exec - raw_sl)
+                } else {
+                    0.0
+                },
+                current_return_pct: Some(cur_ret_pct),
+                current_r_multiple: Some(open_net_pnl / one_r_vnd),
+                latest_sl_ratchet_label: pos.sl_ratchet_points.last().map(|r| r.label.clone()),
+                pit_quarter_label: pit_lbl,
+                pit_roe_pct: pit_roe,
+                pit_eps_yoy_pct: pit_eps,
+                pit_dilution_pct: pit_dil,
+                rationale_vi: append_pit_if_missing(&pos.pending_exit_reason, &pit_tag),
+            });
+        }
+
+        // Compute T+1 morning budget for Pyramiding Adds & New Lô 1 Entries
+        let final_nav_est = equity_curve
+            .last()
+            .map_or(cfg.initial_cash_vnd, |p| p.equity)
+            .max(1.0);
+        let eff_ceiling_pct_t1 = if last_macro.ceiling == MarketExposureCeiling::CashZero
+            && last_macro.washout_s2_open
+        {
+            33.33
+        } else {
+            last_macro.ceiling.max_pct()
+        };
+        let max_invested_t1 = final_nav_est * (eff_ceiling_pct_t1 * 0.01);
+        let mut rem_exposure_budget_t1 = (max_invested_t1 - projected_stock_val_t1).max(0.0);
+        let legacy_slot_t1 = final_nav_est / (max_bull_slots_t1 as f64);
+        let unified_slot_t1 =
+            final_nav_est * (1.20 / (max_bull_slots_t1 as f64)).clamp(0.125, 0.20);
+        let lo1_tranche_t1 = if final_eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline {
+            legacy_slot_t1 / 3.0
+        } else if last_macro.ceiling == MarketExposureCeiling::FullThreeThirds {
+            unified_slot_t1 * 0.45
+        } else {
+            unified_slot_t1 * 0.38
+        };
+        let add_tranche_t1 = if final_eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline {
+            legacy_slot_t1 / 3.0
+        } else {
+            unified_slot_t1 * 0.30
+        };
+        let fee_drag_t1 = (final_eff_cfg.commission_bps * 2.0
+            + final_eff_cfg.sell_tax_bps
+            + final_eff_cfg.slippage_bps * 2.0)
+            * 1e-4;
+
+        // 2. Priority 2: Armed Pyramiding Tranche Adds (`ADD_LO_2`, `ADD_LO_3`)
+        for pos in &active_positions {
+            if pos.pending_exit_kind.is_some() {
+                continue;
+            }
+            let Some((tr_no, ref_adj_px, sig_ts, reason_vi)) = &pos.pending_add_tranche else {
+                continue;
+            };
+            let tp = &self.tapes[pos.sym_idx];
+            let avg_adj_e = pos.avg_adj_entry_price();
+            let (ex, _, mark_raw, scale_end, pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag) =
+                resolve_end_price_and_pit(pos.sym_idx, avg_adj_e, pos.raw_initial_entry_vnd);
+            let raw_ref = round_vn_tick_nearest((*ref_adj_px * scale_end).max(1_000.0), &ex);
+            let raw_chase = round_vn_tick_floor(
+                raw_ref * (1.0 + final_eff_cfg.max_gap_chase_pct * 0.01),
+                &ex,
+            )
+            .max(raw_ref);
+            let alloc_vnd = add_tranche_t1
+                .min(rem_exposure_budget_t1)
+                .min(sim_cash_t1 * 0.99);
+            let nom_sh =
+                ((alloc_vnd / (raw_ref * (1.0 + comm_rate))) / lot_step).floor() * lot_step;
+            if nom_sh < lot_step || nom_sh * raw_ref * (1.0 + comm_rate) > sim_cash_t1 {
+                continue;
+            }
+            let est_gross = nom_sh * raw_ref;
+            let est_fee = est_gross * comm_rate;
+            sim_cash_t1 -= est_gross + est_fee;
+            rem_exposure_budget_t1 = (rem_exposure_budget_t1 - est_gross).max(0.0);
+
+            let raw_sl = round_vn_tick_nearest((pos.adj_stop_loss * scale_end).max(1.0), &ex);
+            let eff_adj_tp = pos
+                .adj_target_price
+                .max(avg_adj_e + pos.adj_initial_one_r * 2.0);
+            let raw_tp = round_vn_tick_nearest((eff_adj_tp * scale_end).max(1.0), &ex);
+            let settled_t1 = pos.settled_nominal_shares(next_day_idx);
+            let total_sh = pos.total_nominal_shares();
+            let mark_gross =
+                pos.total_adj_units() * (*ref_adj_px).max(mark_raw / scale_end.max(1e-6));
+            let rem_cost = pos.total_cost_basis_vnd();
+            let open_net_pnl = pos.realized_partial_net_pnl_vnd
+                + ((mark_gross - mark_gross * (comm_rate + sell_tax_rate)) - rem_cost);
+            let camp_cost = pos.initial_campaign_cost_vnd.max(rem_cost).max(1.0);
+            let one_r_vnd = (camp_cost * (pos.adj_initial_one_r / avg_adj_e.max(1e-6))).max(1.0);
+
+            let prio = armed_next_session_orders.len() + 1;
+            armed_next_session_orders.push(ArmedNextSessionOrder {
+                priority_rank: prio,
+                action_kind: if *tr_no == 2 {
+                    "ADD_LO_2".to_owned()
+                } else {
+                    "ADD_LO_3".to_owned()
+                },
+                side: "BUY".to_owned(),
+                campaign_id: Some(pos.campaign_id),
+                signal_date: format_utc_date(*sig_ts),
+                signal_timestamp: *sig_ts,
+                ticker: tp.ticker.clone(),
+                exchange: ex,
+                playbook: pos.playbook.clone(),
+                pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
+                leading_ball: last_macro.leading_ball.to_owned(),
+                tranche_label: format!(
+                    "Bồi Lô {tr_no}/3 ({nom_sh:.0} CP · LO ≤ {raw_chase:.0}đ · khóa T+{settle_bars_t1})"
+                ),
+                nominal_shares: nom_sh,
+                settled_shares_t1: settled_t1,
+                total_held_shares: total_sh,
+                raw_order_price_vnd: raw_ref,
+                raw_max_ato_chase_vnd: Some(raw_chase),
+                max_gap_chase_pct: final_eff_cfg.max_gap_chase_pct,
+                raw_avg_entry_vnd: Some((avg_adj_e * scale_end).max(1.0)),
+                raw_stop_loss_vnd: raw_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_order_price: *ref_adj_px,
+                adj_stop_loss: pos.adj_stop_loss,
+                adj_target_price: eff_adj_tp,
+                estimated_gross_vnd: est_gross,
+                estimated_fee_tax_vnd: est_fee,
+                risk_pct: (((raw_ref - raw_sl) / raw_ref.max(1.0)) * 100.0).max(0.0),
+                net_rr_ratio: {
+                    let gross_risk = (raw_ref - raw_sl) + raw_ref * fee_drag_t1;
+                    let net_reward = (raw_tp - raw_ref) - raw_tp * fee_drag_t1;
+                    if gross_risk > 1e-6 {
+                        (net_reward / gross_risk).max(0.0)
+                    } else {
+                        0.0
+                    }
+                },
+                current_return_pct: Some((open_net_pnl / camp_cost) * 100.0),
+                current_r_multiple: Some(open_net_pnl / one_r_vnd),
+                latest_sl_ratchet_label: pos.sl_ratchet_points.last().map(|r| r.label.clone()),
+                pit_quarter_label: pit_lbl,
+                pit_roe_pct: pit_roe,
+                pit_eps_yoy_pct: pit_eps,
+                pit_dilution_pct: pit_dil,
+                rationale_vi: append_pit_if_missing(reason_vi, &pit_tag),
+            });
+        }
+
+        // 3. Priority 3: Armed New Lô 1 (`1/3`) Entries (`BUY_LO_1`)
+        let allowed_slots_t1 = match last_macro.ceiling {
+            MarketExposureCeiling::CashZero => {
+                if last_macro.washout_s2_open {
+                    2
+                } else {
+                    0
+                }
+            }
+            MarketExposureCeiling::OneThird => (max_bull_slots_t1 / 2).max(2),
+            MarketExposureCeiling::TwoThirds => ((max_bull_slots_t1 * 3) / 4).max(4),
+            MarketExposureCeiling::FullThreeThirds => max_bull_slots_t1,
+        };
+        for cand in &armed_new_entries {
+            if projected_active_count >= max_bull_slots_t1
+                || projected_used_slots >= allowed_slots_t1 as f64
+            {
+                break;
+            }
+            if active_positions
+                .iter()
+                .any(|p| p.sym_idx == cand.sym_idx && p.pending_exit_kind != Some("EXIT_ALL"))
+            {
+                continue;
+            }
+            if rem_exposure_budget_t1 < lot_step * 10_000.0 || sim_cash_t1 < lot_step * 10_000.0 {
+                break;
+            }
+            let tp = &self.tapes[cand.sym_idx];
+            let (ex, _, _, scale_end, pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag) =
+                resolve_end_price_and_pit(cand.sym_idx, cand.ref_adj_price, cand.ref_adj_price);
+            let raw_ref = round_vn_tick_nearest((cand.ref_adj_price * scale_end).max(1_000.0), &ex);
+            let raw_chase = round_vn_tick_floor(
+                raw_ref * (1.0 + final_eff_cfg.max_gap_chase_pct * 0.01),
+                &ex,
+            )
+            .max(raw_ref);
+            let raw_sl = round_vn_tick_nearest((cand.adj_stop_loss * scale_end).max(1.0), &ex);
+            let raw_tp = round_vn_tick_nearest((cand.adj_target_price * scale_end).max(1.0), &ex);
+            if raw_ref <= raw_sl * 1.005 {
+                continue;
+            }
+            let alloc_vnd = lo1_tranche_t1
+                .min(rem_exposure_budget_t1)
+                .min(sim_cash_t1 * 0.99);
+            let nom_sh =
+                ((alloc_vnd / (raw_ref * (1.0 + comm_rate))) / lot_step).floor() * lot_step;
+            if nom_sh < lot_step || nom_sh * raw_ref * (1.0 + comm_rate) > sim_cash_t1 {
+                continue;
+            }
+            let est_gross = nom_sh * raw_ref;
+            let est_fee = est_gross * comm_rate;
+            sim_cash_t1 -= est_gross + est_fee;
+            rem_exposure_budget_t1 = (rem_exposure_budget_t1 - est_gross).max(0.0);
+            projected_active_count += 1;
+            projected_used_slots += 1.0;
+
+            let gross_risk =
+                (cand.ref_adj_price - cand.adj_stop_loss) + cand.ref_adj_price * fee_drag_t1;
+            let net_reward =
+                (cand.adj_target_price - cand.ref_adj_price) - cand.adj_target_price * fee_drag_t1;
+            let net_rr = if gross_risk > 1e-6 {
+                (net_reward / gross_risk).max(0.0)
+            } else {
+                0.0
+            };
+
+            let prio = armed_next_session_orders.len() + 1;
+            armed_next_session_orders.push(ArmedNextSessionOrder {
+                priority_rank: prio,
+                action_kind: "BUY_LO_1".to_owned(),
+                side: "BUY".to_owned(),
+                campaign_id: None,
+                signal_date: format_utc_date(cand.signal_bar_ts),
+                signal_timestamp: cand.signal_bar_ts,
+                ticker: tp.ticker.clone(),
+                exchange: ex,
+                playbook: cand.playbook.to_owned(),
+                pit_money_tier: cand.pit_tier.code().to_owned(),
+                nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
+                leading_ball: last_macro.leading_ball.to_owned(),
+                tranche_label: format!(
+                    "Mở Lô 1/3 ({nom_sh:.0} CP · LO {raw_ref:.0}đ, Trần ATO ≤ {raw_chase:.0}đ · khóa T+{settle_bars_t1})"
+                ),
+                nominal_shares: nom_sh,
+                settled_shares_t1: 0.0,
+                total_held_shares: 0.0,
+                raw_order_price_vnd: raw_ref,
+                raw_max_ato_chase_vnd: Some(raw_chase),
+                max_gap_chase_pct: final_eff_cfg.max_gap_chase_pct,
+                raw_avg_entry_vnd: None,
+                raw_stop_loss_vnd: raw_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_order_price: cand.ref_adj_price,
+                adj_stop_loss: cand.adj_stop_loss,
+                adj_target_price: cand.adj_target_price,
+                estimated_gross_vnd: est_gross,
+                estimated_fee_tax_vnd: est_fee,
+                risk_pct: (((raw_ref - raw_sl) / raw_ref.max(1.0)) * 100.0).max(0.0),
+                net_rr_ratio: net_rr,
+                current_return_pct: None,
+                current_r_multiple: None,
+                latest_sl_ratchet_label: Some("SL khởi điểm Lô 1".to_owned()),
+                pit_quarter_label: pit_lbl,
+                pit_roe_pct: pit_roe,
+                pit_eps_yoy_pct: pit_eps,
+                pit_dilution_pct: pit_dil,
+                rationale_vi: append_pit_if_missing(&cand.rationale_vi, &pit_tag),
+            });
+        }
+
+        // 4. Priority 4: Open-Position `SL Ratchet` Monitors (`HOLD_SL_RATCHET`)
+        for pos in &active_positions {
+            if pos.pending_exit_kind.is_some() || pos.pending_add_tranche.is_some() {
+                continue;
+            }
+            let tp = &self.tapes[pos.sym_idx];
+            let avg_adj_e = pos.avg_adj_entry_price();
+            let (ex, mark_adj, mark_raw, scale_end, pit_lbl, pit_roe, pit_eps, pit_dil, pit_tag) =
+                resolve_end_price_and_pit(pos.sym_idx, avg_adj_e, pos.raw_initial_entry_vnd);
+            let settled_t1 = pos.settled_nominal_shares(next_day_idx);
+            let total_sh = pos.total_nominal_shares();
+            let raw_mark = round_vn_tick_nearest(mark_raw, &ex);
+            let raw_sl = round_vn_tick_nearest((pos.adj_stop_loss * scale_end).max(1.0), &ex);
+            let eff_adj_tp = pos
+                .adj_target_price
+                .max(avg_adj_e + pos.adj_initial_one_r * 2.0);
+            let raw_tp = round_vn_tick_nearest((eff_adj_tp * scale_end).max(1.0), &ex);
+            let raw_avg_e = (avg_adj_e * scale_end).max(1.0);
+
+            let mark_gross = pos.total_adj_units() * mark_adj;
+            let rem_cost = pos.total_cost_basis_vnd();
+            let open_net_pnl = pos.realized_partial_net_pnl_vnd
+                + ((mark_gross - mark_gross * (comm_rate + sell_tax_rate)) - rem_cost);
+            let camp_cost = pos.initial_campaign_cost_vnd.max(rem_cost).max(1.0);
+            let cur_ret_pct = (open_net_pnl / camp_cost) * 100.0;
+            let one_r_vnd = (camp_cost * (pos.adj_initial_one_r / avg_adj_e.max(1e-6))).max(1.0);
+            let ratchet_lbl = pos
+                .sl_ratchet_points
+                .last()
+                .map_or_else(|| "SL khởi điểm".to_owned(), |r| r.label.clone());
+            let hold_reason = format!(
+                "Gồng lãi chiến dịch #{}: nắm {:.0} CP (khả dụng T+1: {:.0} CP, đã mở {}/3 lô{}), canh mốc chặn lãi/cắt lỗ động `{}` @ {:.0}đ",
+                pos.campaign_id,
+                total_sh,
+                settled_t1,
+                pos.max_tranche_reached,
+                if pos.scaled_out_half_wave {
+                    ", đã chốt sóng 50%"
+                } else {
+                    ""
+                },
+                ratchet_lbl,
+                raw_sl
+            );
+            let prio = armed_next_session_orders.len() + 1;
+            armed_next_session_orders.push(ArmedNextSessionOrder {
+                priority_rank: prio,
+                action_kind: "HOLD_SL_RATCHET".to_owned(),
+                side: "HOLD".to_owned(),
+                campaign_id: Some(pos.campaign_id),
+                signal_date: final_day_str.clone(),
+                signal_timestamp: final_day_ts,
+                ticker: tp.ticker.clone(),
+                exchange: ex,
+                playbook: pos.playbook.clone(),
+                pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
+                leading_ball: last_macro.leading_ball.to_owned(),
+                tranche_label: format!(
+                    "Giữ {total_sh:.0} CP ({settled_t1:.0} KD · Lô {}/3)",
+                    pos.max_tranche_reached
+                ),
+                nominal_shares: total_sh,
+                settled_shares_t1: settled_t1,
+                total_held_shares: total_sh,
+                raw_order_price_vnd: raw_mark,
+                raw_max_ato_chase_vnd: None,
+                max_gap_chase_pct: final_eff_cfg.max_gap_chase_pct,
+                raw_avg_entry_vnd: Some(raw_avg_e),
+                raw_stop_loss_vnd: raw_sl,
+                raw_target_price_vnd: raw_tp,
+                adj_order_price: mark_adj,
+                adj_stop_loss: pos.adj_stop_loss,
+                adj_target_price: eff_adj_tp,
+                estimated_gross_vnd: mark_gross,
+                estimated_fee_tax_vnd: 0.0,
+                risk_pct: (((raw_mark - raw_sl) / raw_mark.max(1.0)) * 100.0).max(0.0),
+                net_rr_ratio: if raw_mark > raw_sl {
+                    ((raw_tp - raw_mark).max(0.0)) / (raw_mark - raw_sl)
+                } else {
+                    0.0
+                },
+                current_return_pct: Some(cur_ret_pct),
+                current_r_multiple: Some(open_net_pnl / one_r_vnd),
+                latest_sl_ratchet_label: Some(ratchet_lbl),
+                pit_quarter_label: pit_lbl,
+                pit_roe_pct: pit_roe,
+                pit_eps_yoy_pct: pit_eps,
+                pit_dilution_pct: pit_dil,
+                rationale_vi: append_pit_if_missing(&hold_reason, &pit_tag),
+            });
+        }
+
+        for pos in &active_positions {
+            let tp = &self.tapes[pos.sym_idx];
+            let (mark_adj, mark_raw, scale_end) = match tp.ts_to_bar_idx.get(&final_day_ts) {
+                Some(&bi) => {
+                    let ac = tp.adj_candles[bi].close;
+                    let rc = tp.raw_close_aligned[bi];
+                    let sc = if ac > 0.0 { rc / ac } else { 1.0 };
+                    (ac, rc, sc)
+                }
+                None => {
+                    let k = tp
+                        .adj_candles
+                        .partition_point(|b| b.timestamp <= final_day_ts);
+                    if k > 0 {
+                        let ac = tp.adj_candles[k - 1].close;
+                        let rc = tp.raw_close_aligned[k - 1];
+                        let sc = if ac > 0.0 { rc / ac } else { 1.0 };
+                        (ac, rc, sc)
+                    } else {
+                        let ae = pos.avg_adj_entry_price();
+                        (ae, pos.raw_initial_entry_vnd, 1.0)
+                    }
+                }
+            };
+            let avg_adj_entry = pos.avg_adj_entry_price();
+            let mark_gross_vnd = pos.total_adj_units() * mark_adj;
+            let est_exit_fee_tax = mark_gross_vnd * (comm_rate + sell_tax_rate);
+            let rem_cost_vnd = pos.total_cost_basis_vnd();
+            let open_net_pnl = pos.realized_partial_net_pnl_vnd
+                + ((mark_gross_vnd - est_exit_fee_tax) - rem_cost_vnd);
+            let campaign_cost_vnd = pos.initial_campaign_cost_vnd.max(rem_cost_vnd).max(1.0);
+            let open_ret_pct = (open_net_pnl / campaign_cost_vnd) * 100.0;
+            let one_r_vnd =
+                (campaign_cost_vnd * (pos.adj_initial_one_r / avg_adj_entry.max(1e-6))).max(1.0);
+            let mut ratchets = pos.sl_ratchet_points.clone();
+            ratchets.push(CampaignSlRatchetPoint {
+                timestamp: final_day_ts,
+                date: final_day_str.clone(),
+                adj_stop_loss: pos.adj_stop_loss,
+                raw_stop_loss_vnd: (pos.adj_stop_loss * scale_end).max(1.0),
+                label: "Đang nắm giữ cuối kỳ".to_owned(),
+            });
+            let entry_raw_scale = if pos.adj_initial_entry > 0.0 {
+                pos.raw_initial_entry_vnd / pos.adj_initial_entry
+            } else {
+                scale_end
+            };
+            let eff_adj_tp = pos
+                .adj_target_price
+                .max(avg_adj_entry + pos.adj_initial_one_r * 2.0);
+            let first_entry_day = pos.tranches[0].entry_day_idx;
+            campaigns.push(AutonomousCampaignRecord {
+                campaign_id: pos.campaign_id,
+                trade_id: None,
+                ticker: tp.ticker.clone(),
+                cycle_code: cycle_code_for_ts(pos.entry_ts).to_owned(),
+                playbook: pos.playbook.clone(),
+                pit_money_tier: pos.pit_tier_at_entry.code().to_owned(),
+                nine_ball_ceiling_at_entry: pos.nine_ball_ceiling_at_entry.clone(),
+                leading_ball_at_entry: pos.leading_ball_at_entry.clone(),
+                entry_date: pos.entry_date.clone(),
+                entry_timestamp: pos.entry_ts,
+                exit_date: None,
+                exit_timestamp: None,
+                is_open: true,
+                bars_held: final_day_idx.saturating_sub(first_entry_day),
+                max_tranche_reached: pos.max_tranche_reached,
+                scaled_out_partial: pos.scaled_out_half_wave,
+                floor_lock_delays: pos.floor_lock_delays,
+                adj_initial_entry: pos.adj_initial_entry,
+                raw_initial_entry_vnd: pos.raw_initial_entry_vnd,
+                adj_avg_entry: avg_adj_entry,
+                raw_avg_entry_vnd: (avg_adj_entry * entry_raw_scale).max(1.0),
+                adj_initial_sl: pos.adj_initial_sl,
+                raw_initial_sl_vnd: pos.raw_initial_sl_vnd,
+                adj_target_price: eff_adj_tp,
+                raw_target_price_vnd: (eff_adj_tp * entry_raw_scale).max(1.0),
+                adj_exit_or_mark_price: mark_adj,
+                raw_exit_or_mark_price_vnd: mark_raw,
+                highest_adj_since_entry: pos.highest_adj_since_entry,
+                campaign_cost_vnd,
+                net_pnl_vnd: open_net_pnl,
+                return_pct: open_ret_pct,
+                r_multiple: Some(open_net_pnl / one_r_vnd),
+                exit_reason_label: "OPEN_END_OF_PERIOD".to_owned(),
+                entry_rationale_vi: pos.entry_rationale_vi.clone(),
+                exit_rationale_vi: None,
+                journal_seqs: pos.journal_seqs.clone(),
+                sl_ratchet_points: ratchets,
+            });
+        }
+        campaigns.sort_by_key(|c| c.campaign_id);
 
         // Compute overall tearsheet & 5-Cycle breakdown
         let open_entry_fee_sum: f64 = active_positions
@@ -3200,6 +5178,10 @@ impl AutonomousTraderSim {
             final_nav_vnd: final_nav,
             final_cash_vnd: cash_vnd,
             final_receivable_cash_vnd: final_receivable,
+            available_cash_t1_vnd,
+            latest_nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
+            latest_leading_ball: last_macro.leading_ball.to_owned(),
+            latest_bbs20_pct: last_macro.bbs20_pct,
             total_return_pct: ts.total_return_pct,
             cagr_pct: cagr_val,
             max_drawdown_pct: max_dd_pct,
@@ -3228,6 +5210,8 @@ impl AutonomousTraderSim {
             equity_curve,
             closed_trades,
             journal,
+            campaigns,
+            armed_next_session_orders,
         }
     }
 
@@ -3243,36 +5227,124 @@ impl AutonomousTraderSim {
     ) -> MultiCycleWalkForwardReport {
         let candidates = vec![
             WalkForwardCandidateSpec {
-                candidate_id: "CAND_A_DYNAMIC_8_TS4_BUF12".to_owned(),
-                label_vi: "Điều phối Động Đa Chiến Thuật · Max 8 CP · Time-Stop T+4 · Đệm SMA50 Vol cạn 1.2%".to_owned(),
+                candidate_id: "CAND_G_DYN_7_TP25_TS5_BUF12".to_owned(),
+                label_vi: "Điều phối Động Tập Trung · Max 7 CP · Chốt sóng 25% · Time-Stop T+5 · Đệm SMA50 1.2% (Thuần Giá–KL)".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 7,
+                breakout_time_stop_bars: Some(5),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.25,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_H_DYN_8_TP30_TS5_BUF12".to_owned(),
+                label_vi: "Điều phối Động Cân Bằng · Max 8 CP · Chốt sóng 30% · Time-Stop T+5 · Đệm SMA50 1.2% (Thuần Giá–KL)".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(5),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.30,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_J_DYN_8_TP30_TS4_BUF12".to_owned(),
+                label_vi: "Điều phối Động Đa Chiến Thuật · Max 8 CP · Chốt sóng 30% · Time-Stop T+4 · Đệm SMA50 1.2% (Thuần Giá–KL)".to_owned(),
                 routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
                 max_positions_bull: 8,
                 breakout_time_stop_bars: Some(4),
                 core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.30,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
             WalkForwardCandidateSpec {
-                candidate_id: "CAND_B_DYNAMIC_6_TS4_BUF12".to_owned(),
-                label_vi: "Điều phối Động Tập Trung · Max 6 CP · Time-Stop T+4 · Đệm SMA50 Vol cạn 1.2%".to_owned(),
+                candidate_id: "CAND_A_DYNAMIC_8_TS4_BUF12".to_owned(),
+                label_vi: "Điều phối Động Đa Chiến Thuật · Max 8 CP · Chốt sóng 50% · Time-Stop T+4 · Đệm SMA50 1.2% (Thuần Giá–KL U5)".to_owned(),
                 routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
-                max_positions_bull: 6,
+                max_positions_bull: 8,
                 breakout_time_stop_bars: Some(4),
                 core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
             WalkForwardCandidateSpec {
-                candidate_id: "CAND_C_DYNAMIC_10_TS5_BUF12".to_owned(),
-                label_vi: "Điều phối Động Rộng · Max 10 CP · Time-Stop T+5 · Đệm SMA50 Vol cạn 1.2%".to_owned(),
+                candidate_id: "CAND_K_U6_VETO_8_TS4_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Veto Lỗ & Pha Loãng Giấy) · Max 8 CP · Chốt 50% · TS T+4 · Đệm SMA50 1.2%".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_O_U6_VETO_8_TP30_TS5_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Veto Lỗ & Pha Loãng Giấy) · Max 8 CP · Chốt 30% · TS T+5 · Đệm SMA50 1.2%".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(5),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.30,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_L_U6_CONVICTION_8_TS4_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Veto Pha Loãng + Ưu Tiên Tăng Trưởng EPS/ROE YoY) · Max 8 CP · Chốt 50% · TS T+4".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_M_U6_CONVICTION_8_TP30_TS4_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Veto Pha Loãng + Tăng Trưởng EPS/ROE YoY) · Max 8 CP · Chốt 30% · TS T+4".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.30,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_N_U6_STRICT_CANSLIM_8_TS4_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Cổng Cứng CANSLIM: Chặn ROE<8..10% / EPS YoY âm) · Max 8 CP · Chốt 50% · TS T+4".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::StrictCanSlimGrowthGate,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_I_DYN_10_TP30_TS5_BUF12".to_owned(),
+                label_vi: "Điều phối Động Rộng · Max 10 CP · Chốt sóng 30% · Time-Stop T+5 · Đệm SMA50 1.2%".to_owned(),
                 routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
                 max_positions_bull: 10,
                 breakout_time_stop_bars: Some(5),
                 core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.30,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_C_DYNAMIC_10_TS5_BUF12".to_owned(),
+                label_vi: "Điều phối Động Rộng · Max 10 CP · Chốt sóng 50% · Time-Stop T+5 · Đệm SMA50 1.2%".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 10,
+                breakout_time_stop_bars: Some(5),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_D_DYNAMIC_8_NO_TS_NO_BUF".to_owned(),
-                label_vi: "Điều phối Động · Max 8 CP · Tắt Time-Stop & Tắt đệm SMA50 Vol cạn".to_owned(),
+                label_vi: "Điều phối Động · Max 8 CP · Chốt sóng 50% · Tắt Time-Stop & Tắt đệm SMA50 Vol cạn".to_owned(),
                 routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
                 max_positions_bull: 8,
                 breakout_time_stop_bars: None,
                 core_sma50_dry_vol_buffer_pct: 0.0,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_E_STATIC_S10_ONLY".to_owned(),
@@ -3281,6 +5353,8 @@ impl AutonomousTraderSim {
                 max_positions_bull: 6,
                 breakout_time_stop_bars: Some(4),
                 core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_F_STATIC_S3_ONLY".to_owned(),
@@ -3289,6 +5363,8 @@ impl AutonomousTraderSim {
                 max_positions_bull: 6,
                 breakout_time_stop_bars: None,
                 core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             },
         ];
 
@@ -3305,7 +5381,7 @@ impl AutonomousTraderSim {
             let calmar = rep.cagr_pct / rep.max_drawdown_pct.max(5.0);
             let alpha_cagr = rep.cagr_pct - rep.vnindex_cagr_pct;
             let pf_bonus = (rep.profit_factor - 1.0).clamp(-0.6, 1.8);
-            let dd_excess = (rep.max_drawdown_pct - 25.0).max(0.0) * 0.04;
+            let dd_excess = (rep.max_drawdown_pct - 23.0).max(0.0) * 0.06;
             calmar + 0.08 * alpha_cagr + 0.35 * pf_bonus - dd_excess
         };
 
@@ -3321,6 +5397,8 @@ impl AutonomousTraderSim {
                 max_positions_bull: spec.max_positions_bull,
                 breakout_time_stop_bars: spec.breakout_time_stop_bars,
                 core_sma50_dry_vol_buffer_pct: spec.core_sma50_dry_vol_buffer_pct,
+                partial_tp_fraction: spec.partial_tp_fraction,
+                u6_pit_fundamental_mode: spec.u6_pit_fundamental_mode,
                 ..base_cfg.clone()
             }
         };
@@ -3477,6 +5555,161 @@ impl AutonomousTraderSim {
             winning_config,
         }
     }
+
+    /// Runs the 7-step progressive ablation audit (`B0 -> +U1 -> +U2 -> +U3 -> +U4 -> +U5 -> +U6`)
+    /// proving the exact incremental contribution and safety invariants (`DIG 2022 == 0` buys) of every upgrade.
+    #[must_use]
+    pub fn run_ablation_ladder(
+        &self,
+        initial_cash_vnd: f64,
+        wfo_winning_cfg: &AutonomousSimConfig,
+    ) -> AblationLadderReport {
+        let b0 = AutonomousSimConfig {
+            initial_cash_vnd,
+            ..AutonomousSimConfig::v321_unified_cand_c()
+        };
+        let u1 = AutonomousSimConfig {
+            enable_u1_delist_audit: true,
+            ..b0.clone()
+        };
+        let u2 = AutonomousSimConfig {
+            enable_u2_super_stock_breakout: true,
+            ..u1.clone()
+        };
+        let u3 = AutonomousSimConfig {
+            enable_u3_narrow_dt2_and_leader_lo3: true,
+            ..u2.clone()
+        };
+        let u4 = AutonomousSimConfig {
+            enable_u4_slot_rotation_and_intraday_pit: true,
+            ..u3.clone()
+        };
+        let u5 = AutonomousSimConfig {
+            initial_cash_vnd,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            ..wfo_winning_cfg.clone()
+        };
+        let u6_eff_mode =
+            if wfo_winning_cfg.u6_pit_fundamental_mode != PitFundamentalFilterMode::Off {
+                wfo_winning_cfg.u6_pit_fundamental_mode
+            } else {
+                PitFundamentalFilterMode::QualityVetoPlusGrowthConviction
+            };
+        let u6 = AutonomousSimConfig {
+            u6_pit_fundamental_mode: u6_eff_mode,
+            ..u5.clone()
+        };
+
+        let specs = [
+            (
+                "B0_CAND_C_V321_PLUS",
+                "Mốc neo CAND_C v3.2.1+ (Max 10 CP · Chốt sóng 50% · trước nâng cấp U1..U6)",
+                b0,
+            ),
+            (
+                "U1_DELIST_90D_LEDGER",
+                "+U1 · Vá thanh lý hủy niêm yết >90d (HOSE:NHS) & khớp sổ closed_trades 100%",
+                u1,
+            ),
+            (
+                "U2_CEILING_BO_AND_NODE2_HTF",
+                "+U2 · Mở trần động S4/S5 theo sàn & Fix Node2 cờ đuôi nheo [16%, 32%)",
+                u2,
+            ),
+            (
+                "U3_NARROW_DT2_AND_LEADER_LO3",
+                "+U3 · Siết DT2 pha hẹp 2/3, chống mua đuổi & mở ADD_LO_3 trụ dẫn sóng",
+                u3,
+            ),
+            (
+                "U4_SLOT_ROTATION_AND_INTRADAY_PIT",
+                "+U4 · Hoán đổi ghế có điều kiện khi kín slot & thăng hạng DT3->DT2 nội quý nhân quả",
+                u4,
+            ),
+            (
+                "U5_PRICE_VOL_CONCENTRATION_TP",
+                "+U5 · Tập trung vốn & Chốt sóng thuần Giá–Khối lượng (Max 8 CP · TS T+4 · Đệm SMA50 1.2%)",
+                u5,
+            ),
+            (
+                "U6_PIT_BCTC_EPS_ROE_AND_ANTI_DILUTION",
+                "+U6 · Lọc BCTC Quý PIT (IAS-33 EPS/ROE YoY, TT 96/2020 +45d/+60d/+90d & Chống Pha Loãng Giấy)",
+                u6,
+            ),
+        ];
+
+        let mut steps = Vec::with_capacity(specs.len());
+        let mut prev_ret = 0.0_f64;
+        let mut start_date = String::new();
+        let mut end_date = String::new();
+
+        for (idx, (step_id, label_vi, cfg)) in specs.into_iter().enumerate() {
+            let rep = self.run(&cfg);
+            if idx == 0 {
+                start_date = rep.start_date.clone();
+                end_date = rep.end_date.clone();
+            }
+            let find_cyc = |code: &str| {
+                rep.cycle_scores
+                    .iter()
+                    .find(|c| c.cycle_code == code)
+                    .map(|c| {
+                        (
+                            c.cycle_return_pct,
+                            c.max_drawdown_pct,
+                            c.alpha_vs_vnindex_pct,
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0, 0.0))
+            };
+            let (c1_ret, c1_dd, _) = find_cyc("C1_2010_2012");
+            let (c4_ret, c4_dd, _) = find_cyc("C4_2020_2022");
+            let (c5_ret, _, c5_alpha) = find_cyc("C5_2023_2026");
+            let dig_2022_buys = rep
+                .journal
+                .iter()
+                .filter(|j| {
+                    j.ticker.ends_with("DIG")
+                        && j.date.starts_with("2022-")
+                        && j.action_kind.starts_with("BUY")
+                })
+                .count();
+            let delta = if idx == 0 {
+                0.0
+            } else {
+                rep.total_return_pct - prev_ret
+            };
+            prev_ret = rep.total_return_pct;
+            steps.push(AblationLadderStepRow {
+                step_index: idx,
+                step_id: step_id.to_owned(),
+                label_vi: label_vi.to_owned(),
+                final_nav_vnd: rep.final_nav_vnd,
+                total_return_pct: rep.total_return_pct,
+                delta_return_vs_prev_pct: delta,
+                cagr_pct: rep.cagr_pct,
+                max_drawdown_pct: rep.max_drawdown_pct,
+                sharpe_ratio: rep.sharpe_ratio,
+                calmar_ratio: rep.calmar_ratio,
+                profit_factor: rep.profit_factor,
+                total_closed_trades: rep.total_closed_trades,
+                c1_return_pct: c1_ret,
+                c1_max_dd_pct: c1_dd,
+                c4_return_pct: c4_ret,
+                c4_max_dd_pct: c4_dd,
+                c5_return_pct: c5_ret,
+                c5_alpha_pct: c5_alpha,
+                dig_2022_buys,
+            });
+        }
+
+        AblationLadderReport {
+            start_date,
+            end_date,
+            initial_cash_vnd,
+            steps,
+        }
+    }
 }
 
 #[inline]
@@ -3596,6 +5829,7 @@ mod tests {
             adjusted_candles: stk.clone(),
             raw_unadjusted_candles: stk,
             qmv_real_by_ts: HashMap::new(),
+            pit_fundamentals: Vec::new(),
         }];
         let sim = AutonomousTraderSim::new(&vni, &inputs, PitQuarterConfig::default());
         let rep = sim.run(&AutonomousSimConfig {
@@ -3819,6 +6053,7 @@ mod tests {
             adjusted_candles: adj,
             raw_unadjusted_candles: raw,
             qmv_real_by_ts: HashMap::new(),
+            pit_fundamentals: Vec::new(),
         }];
         let sim = AutonomousTraderSim::new(&vni, &inputs, PitQuarterConfig::default());
         let rep = sim.run(&AutonomousSimConfig {
@@ -3869,5 +6104,440 @@ mod tests {
         if rep.total_closed_trades > 0 {
             assert!(rep_15bps.final_nav_vnd <= rep.final_nav_vnd + 1e-6);
         }
+    }
+
+    #[test]
+    fn u1_delisting_liquidation_and_dual_adj_raw_campaign_coordinates_hold() {
+        let start_d = days_from_civil(2023, 1, 2);
+        let mut vni = Vec::new();
+        let mut nhs = Vec::new();
+        let mut s_idx = 0usize;
+        for i in 0..320 {
+            let d = start_d + i;
+            if crate::data::weekday_from_days(d) >= 5 {
+                continue;
+            }
+            let vp = 1_050.0 + (s_idx as f64) * 1.4;
+            vni.push(mk_candle(
+                d,
+                vp - 2.0,
+                vp + 4.0,
+                vp - 3.0,
+                vp,
+                550_000_000.0,
+            ));
+
+            // Stock builds tight 75-bar base, breaks out cleanly at bar 76 (triggering BUY_LO_1),
+            // holds comfortably above SL with no pending exit, then halts/delists after bar 92!
+            if s_idx <= 92 {
+                let p = if s_idx < 75 {
+                    25_000.0 + (((s_idx % 5) as f64) - 2.0) * 80.0
+                } else {
+                    25_600.0 + ((s_idx - 75) as f64) * 280.0
+                };
+                let vol = if (75..80).contains(&s_idx) {
+                    3_600_000.0
+                } else {
+                    1_200_000.0
+                };
+                nhs.push(mk_candle(d, p - 100.0, p + 180.0, p - 130.0, p, vol));
+            }
+            s_idx += 1;
+        }
+
+        // Simulate a 2:1 stock split on bar 84 (`raw = 2x adj` prior to bar 84, `raw = 1x adj` on/after bar 84)
+        // so the test exercises cross-split `RAW` vs `ADJ` campaign coordinate invariants!
+        let mut nhs_raw = nhs.clone();
+        for (idx, b) in nhs_raw.iter_mut().enumerate() {
+            if idx < 84 {
+                b.open *= 2.0;
+                b.high *= 2.0;
+                b.low *= 2.0;
+                b.close *= 2.0;
+                b.volume *= 0.5;
+            }
+        }
+
+        let inputs = vec![AutonomousSymbolInput {
+            ticker: "HOSE:NHS".to_owned(),
+            symbol: "NHS".to_owned(),
+            exchange: "HOSE".to_owned(),
+            venue_limit_pct: 0.07,
+            adjusted_candles: nhs,
+            raw_unadjusted_candles: nhs_raw,
+            qmv_real_by_ts: HashMap::new(),
+            pit_fundamentals: Vec::new(),
+        }];
+        let sim = AutonomousTraderSim::new(&vni, &inputs, PitQuarterConfig::default());
+        let rep = sim.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2024, 3, 31),
+            ..AutonomousSimConfig::default()
+        });
+
+        let exit_all_cnt = rep
+            .journal
+            .iter()
+            .filter(|j| j.action_kind == "EXIT_ALL")
+            .count();
+        assert_eq!(
+            rep.closed_trades.len(),
+            exit_all_cnt,
+            "closed_trades count must match journal EXIT_ALL count 1:1 (including delisted >90d liquidation)"
+        );
+        if exit_all_cnt > 0 {
+            assert!(
+                rep.closed_trades
+                    .iter()
+                    .any(|t| t.exit_reason == crate::backtest::BacktestExitReason::UniverseRemoval),
+                "Delisted >90d position without prior pending_exit_kind must liquidate via UniverseRemoval"
+            );
+        }
+
+        for j in &rep.journal {
+            assert!(j.campaign_id >= 1);
+            assert!(rep.campaigns.iter().any(|c| c.campaign_id == j.campaign_id));
+            assert!(j.adj_exec_price.unwrap_or(0.0) > 0.0);
+            assert!(j.adj_stop_loss.unwrap_or(0.0) > 0.0);
+            assert!(j.raw_stop_loss_vnd.unwrap_or(0.0) > 0.0);
+            assert!(j.adj_target_price.unwrap_or(0.0) > 0.0);
+            assert!(j.raw_target_price_vnd.unwrap_or(0.0) > 0.0);
+            if j.action_kind != "FLOOR_LOCK_BLOCKED" {
+                assert!(
+                    (j.nominal_shares * j.raw_exec_price_vnd - j.gross_value_vnd).abs() < 1e-4,
+                    "Accounting invariant failed on seq {}: {} * {} != {}",
+                    j.seq,
+                    j.nominal_shares,
+                    j.raw_exec_price_vnd,
+                    j.gross_value_vnd
+                );
+            }
+        }
+        for c in &rep.campaigns {
+            assert!(c.adj_initial_sl < c.adj_avg_entry);
+            assert!(c.adj_avg_entry < c.adj_target_price);
+            assert!(c.raw_initial_sl_vnd < c.raw_avg_entry_vnd);
+            assert!(c.raw_avg_entry_vnd < c.raw_target_price_vnd);
+        }
+    }
+
+    #[test]
+    fn u2b_high_tight_flag_reaccumulation_classifies_node2_not_node0_or_node5() {
+        let base_d = days_from_civil(2024, 1, 2);
+        let mut bars = Vec::new();
+        // 50 bars steady base at 20,000 -> 30 bars markup to 32,000 -> 22 bars tight 3% flag at 32,200 (~+22% above rising SMA50)
+        for i in 0..102 {
+            let p = if i < 50 {
+                20_000.0 + (i as f64) * 30.0
+            } else if i < 80 {
+                21_500.0 + ((i - 50) as f64) * 350.0
+            } else {
+                32_000.0 + (((i % 4) as f64) - 1.5) * 120.0
+            };
+            bars.push(mk_candle(
+                base_d + i,
+                p - 80.0,
+                p + 140.0,
+                p - 130.0,
+                p,
+                1_500_000.0,
+            ));
+        }
+        let cyc = compute_qmv_smart_money_cycle(&bars);
+        let last = cyc.last().unwrap();
+        assert_eq!(
+            last.node,
+            QmvCycleNode::Node2Reaccum,
+            "Tight high flag in [16%, 32%) above rising SMA20 >= SMA50 must classify as Node2Reaccum"
+        );
+    }
+
+    #[test]
+    fn u6_pit_bctc_vetoes_dilutive_losses_and_respects_public_visible_ts_causality() {
+        let start_d = days_from_civil(2023, 1, 2);
+        let mut vni = Vec::new();
+        let mut stk = Vec::new();
+        let mut quiet = Vec::new();
+        let mut s_idx = 0usize;
+        for i in 0..220 {
+            let d = start_d + i;
+            if crate::data::weekday_from_days(d) >= 5 {
+                continue;
+            }
+            let vp = if s_idx < 70 {
+                1_050.0 + (s_idx as f64) * 0.4
+            } else {
+                1_078.0 + ((s_idx - 70) as f64) * 3.2
+            };
+            vni.push(mk_candle(
+                d,
+                vp - 2.0,
+                vp + 5.0,
+                vp - 3.0,
+                vp,
+                600_000_000.0,
+            ));
+            let p = if s_idx < 60 {
+                20_000.0 + (s_idx as f64) * 70.0
+            } else if s_idx < 75 {
+                24_200.0 + (((s_idx % 5) as f64) - 2.0) * 60.0
+            } else {
+                24_750.0 + ((s_idx - 75) as f64) * 320.0
+            };
+            let vol = if (75..82).contains(&s_idx) {
+                4_200_000.0
+            } else {
+                1_300_000.0 + ((s_idx % 5) as f64) * 240_000.0
+            };
+            stk.push(mk_candle(d, p - 120.0, p + 80.0, p - 150.0, p, vol));
+            let qp = 18_000.0 - (s_idx as f64) * 12.0;
+            quiet.push(mk_candle(
+                d,
+                qp + 30.0,
+                qp + 60.0,
+                qp - 60.0,
+                qp,
+                600_000.0 + ((s_idx % 5) as f64) * 150_000.0,
+            ));
+            s_idx += 1;
+        }
+        let breakout_ts = stk[75].timestamp;
+        let quiet_inp = AutonomousSymbolInput {
+            ticker: "HOSE:QET".to_owned(),
+            symbol: "QET".to_owned(),
+            exchange: "HOSE".to_owned(),
+            venue_limit_pct: 0.07,
+            adjusted_candles: quiet.clone(),
+            raw_unadjusted_candles: quiet,
+            qmv_real_by_ts: HashMap::new(),
+            pit_fundamentals: Vec::new(),
+        };
+
+        // 1. Visible loss/dilution BCTC (`public_visible_ts < breakout_ts`) MUST veto entry when U6 is ON,
+        //    while allowing entry when U6 is OFF!
+        let sim_loss_visible = AutonomousTraderSim::new(
+            &vni,
+            &[
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FPT".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk.clone(),
+                    raw_unadjusted_candles: stk.clone(),
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: vec![PitFundamentalObs {
+                        fiscal_year: 2022,
+                        fiscal_quarter: 4,
+                        public_visible_ts: breakout_ts - 5 * 86_400,
+                        eps_ttm: Some(-350.0),
+                        eps_yoy_pct: Some(-120.0),
+                        roe_pct: Some(-4.5),
+                        net_profit_yoy_pct: Some(-40.0),
+                        dilution_pct: Some(50.0),
+                    }],
+                },
+                quiet_inp.clone(),
+            ],
+            PitQuarterConfig::default(),
+        );
+        let rep_u6_off = sim_loss_visible.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            ..AutonomousSimConfig::default()
+        });
+        let rep_u6_on = sim_loss_visible.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            ..AutonomousSimConfig::default()
+        });
+        assert!(
+            !rep_u6_off.journal.is_empty(),
+            "Price-volume breakout must trigger when U6 is Off"
+        );
+        assert!(
+            rep_u6_on.journal.is_empty(),
+            "U6 must veto breakout when TTM loss/negative ROE BCTC is already publicly visible"
+        );
+
+        // 1B. Collapsing profit + 100% external share dilution (`np_yoy = -95%`, `eps_yoy = -97.5%` ->
+        //     broken naive `np - eps = 2.5%`, true `dilution_pct = 100%`!) MUST be vetoed!
+        let sim_collapsing_diluter = AutonomousTraderSim::new(
+            &vni,
+            &[
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FPT".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk.clone(),
+                    raw_unadjusted_candles: stk.clone(),
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: vec![PitFundamentalObs {
+                        fiscal_year: 2022,
+                        fiscal_quarter: 4,
+                        public_visible_ts: breakout_ts - 5 * 86_400,
+                        eps_ttm: Some(250.0),
+                        eps_yoy_pct: Some(-97.5),
+                        roe_pct: Some(5.2),
+                        net_profit_yoy_pct: Some(-95.0),
+                        dilution_pct: Some(100.0),
+                    }],
+                },
+                quiet_inp.clone(),
+            ],
+            PitQuarterConfig::default(),
+        );
+        let rep_dil_veto = sim_collapsing_diluter.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+            ..AutonomousSimConfig::default()
+        });
+        assert!(
+            rep_dil_veto.journal.is_empty(),
+            "100% external share dilution with collapsing profit (-95% -> -97.5% EPS) and 5.2% ROE must be vetoed!"
+        );
+
+        // 2. Zero Look-Ahead Invariant: If the loss BCTC is NOT YET publicly visible (`public_visible_ts > breakout_ts`),
+        //    U6 MUST NOT peek into the future to veto the trade!
+        let sim_loss_future = AutonomousTraderSim::new(
+            &vni,
+            &[
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FPT".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk.clone(),
+                    raw_unadjusted_candles: stk.clone(),
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: vec![PitFundamentalObs {
+                        fiscal_year: 2023,
+                        fiscal_quarter: 1,
+                        public_visible_ts: stk.last().unwrap().timestamp + 30 * 86_400,
+                        eps_ttm: Some(-350.0),
+                        eps_yoy_pct: Some(-120.0),
+                        roe_pct: Some(-4.5),
+                        net_profit_yoy_pct: Some(-40.0),
+                        dilution_pct: Some(50.0),
+                    }],
+                },
+                quiet_inp.clone(),
+            ],
+            PitQuarterConfig::default(),
+        );
+        let rep_future = sim_loss_future.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            ..AutonomousSimConfig::default()
+        });
+        assert_eq!(
+            rep_future.journal.len(),
+            rep_u6_off.journal.len(),
+            "Future un-disclosed BCTC must NEVER affect past entry decisions (zero look-ahead)"
+        );
+
+        // 3. Visible High-Growth Compounder BCTC (`ROE 26.5%, EPS YoY +28%`) passes U6 and records PIT tag in journal,
+        //    while ETFs (`HOSE:FUEVFVND`) are strictly rejected from the cash-equity simulator!
+        let sim_compounder = AutonomousTraderSim::new(
+            &vni,
+            &[
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FUEVFVND".to_owned(),
+                    symbol: "FUEVFVND".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk.clone(),
+                    raw_unadjusted_candles: stk.clone(),
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: Vec::new(),
+                },
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FPT".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk.clone(),
+                    raw_unadjusted_candles: stk,
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: vec![PitFundamentalObs {
+                        fiscal_year: 2022,
+                        fiscal_quarter: 4,
+                        public_visible_ts: breakout_ts - 5 * 86_400,
+                        eps_ttm: Some(5_100.0),
+                        eps_yoy_pct: Some(28.0),
+                        roe_pct: Some(26.5),
+                        net_profit_yoy_pct: Some(28.0),
+                        dilution_pct: Some(0.0),
+                    }],
+                },
+                quiet_inp,
+            ],
+            PitQuarterConfig::default(),
+        );
+        let rep_comp = sim_compounder.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            ..AutonomousSimConfig::default()
+        });
+        assert!(!rep_comp.journal.is_empty());
+        assert!(
+            rep_comp.journal.iter().all(|j| j.ticker != "HOSE:FUEVFVND"),
+            "Domestic ETFs must never be traded by the cash-equity AutonomousTraderSim"
+        );
+        assert!(
+            rep_comp.journal[0].rationale_vi.contains("PIT Q4/2022")
+                && rep_comp.journal[0].rationale_vi.contains("Dilution"),
+            "Entry rationale must surface visible PIT BCTC + Dilution provenance, got: {}",
+            rep_comp.journal[0].rationale_vi
+        );
+
+        // 4. Verify `Chặng 3A` `"Tờ Lệnh Sáng T+1"` (`armed_next_session_orders`) at signal close (`BUY_LO_1`)
+        //    and on entry day (`HOLD_SL_RATCHET` / `ADD_LO_2`)!
+        let sig_ts = rep_comp.journal[0].signal_bar_ts.expect("signal_bar_ts");
+        let sig_ymd = crate::data::civil_from_days(sig_ts.div_euclid(86_400));
+        let rep_t0_signal = sim_compounder.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: sig_ymd,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            ..AutonomousSimConfig::default()
+        });
+        let buy_ord = rep_t0_signal
+            .armed_next_session_orders
+            .iter()
+            .find(|o| o.ticker == "HOSE:FPT" && o.action_kind == "BUY_LO_1")
+            .expect("Armed BUY_LO_1 order for HOSE:FPT on signal EOD");
+        assert_eq!(buy_ord.side, "BUY");
+        assert!(buy_ord.nominal_shares >= 100.0 && (buy_ord.nominal_shares % 100.0).abs() < 1e-6);
+        let max_chase = buy_ord.raw_max_ato_chase_vnd.expect("ATO gap ceiling");
+        assert!(max_chase >= buy_ord.raw_order_price_vnd);
+        assert!(max_chase <= buy_ord.raw_order_price_vnd * 1.0151);
+        assert!(buy_ord.raw_stop_loss_vnd < buy_ord.raw_order_price_vnd);
+        assert!(buy_ord.raw_target_price_vnd > buy_ord.raw_order_price_vnd);
+        assert!(buy_ord.rationale_vi.contains("PIT Q4/2022"));
+        assert!(buy_ord.rationale_vi.contains("Dilution +0.0%"));
+
+        let entry_ymd =
+            crate::data::civil_from_days(rep_comp.journal[0].timestamp.div_euclid(86_400));
+        let rep_t1_open = sim_compounder.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: entry_ymd,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+            ..AutonomousSimConfig::default()
+        });
+        assert!(
+            rep_t1_open
+                .armed_next_session_orders
+                .iter()
+                .any(|o| o.ticker == "HOSE:FPT"
+                    && matches!(o.action_kind.as_str(), "HOLD_SL_RATCHET" | "ADD_LO_2")),
+            "Open campaign must emit HOLD_SL_RATCHET or ADD_LO_2 in armed_next_session_orders, got {:?}",
+            rep_t1_open.armed_next_session_orders
+        );
     }
 }

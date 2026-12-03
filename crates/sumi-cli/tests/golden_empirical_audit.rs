@@ -1399,3 +1399,228 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
         .expect("live dashboard");
     assert!(live_dash.sha256_all_verified);
 }
+
+/// `GOLDEN-08`: Sumi `v3.3.0` (`Bước 0 + Chặng 3A/3B + Chặng 4A`) Regression Gate:
+/// 1. Locks workspace version `3.3.0` across `sumi-cli` / MCP server info.
+/// 2. Verifies `SqliteMarketStore` `SCHEMA_VERSION = 4` post-GDKHQ corporate-action self-heal
+///    eliminates `+2.30%` cash-dividend drift on `HOSE:FPT` (`2026-12-01` `splits == unadjusted == 45,600 VND`).
+/// 3. Locks `2010–2026` 4-Fold Zero-Snooping WFO + 7-Step Ablation + `U6 PIT BCTC` invariants
+///    (`CAND_K_U6_VETO_8_TS4_BUF12`, `Ret >= +560%`, `MaxDD <= 17.5%`, `PF >= 2.20`, `DIG 2022 == 0`).
+/// 4. Verifies `"Tờ Lệnh Sáng T+1"` (`armedNextSessionOrders`) lot-100, `<= +1.5%` ATO chase cap,
+///    `RAW VND` pricing, and `[PIT Q.../20..]` provenance.
+/// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
+#[test]
+fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.0");
+
+    // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let evidence_dir = repo_root.join("docs/qa/evidence_vn_2010_2026");
+    let winning_path = evidence_dir.join("winning_unified_report.json");
+    let ablation_path = evidence_dir.join("ablation_ladder_report.json");
+    let wfo_path = evidence_dir.join("wfo_multi_cycle_report.json");
+    assert!(
+        winning_path.is_file() && ablation_path.is_file() && wfo_path.is_file(),
+        "Expected regenerated v3.3.0 WFO evidence JSON bundle under {}",
+        evidence_dir.display()
+    );
+
+    let winning_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&winning_path).unwrap()).unwrap();
+    let ablation_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ablation_path).unwrap()).unwrap();
+    let wfo_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&wfo_path).unwrap()).unwrap();
+
+    assert_eq!(
+        wfo_val["winningCandidate"]["candidateId"].as_str(),
+        Some("CAND_K_U6_VETO_8_TS4_BUF12")
+    );
+    let stitched_alpha = wfo_val["stitchedOosSummary"]["alphaVsVnindexPct"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let stitched_dd = wfo_val["stitchedOosSummary"]["maxDrawdownPct"]
+        .as_f64()
+        .unwrap_or(100.0);
+    assert!(
+        stitched_alpha >= 10.0 && stitched_dd <= 20.0,
+        "Stitched 2014-2026 OOS must beat VNINDEX with controlled DD (alpha={stitched_alpha:.2}%, dd={stitched_dd:.2}%)"
+    );
+
+    let win_ret = winning_val["totalReturnPct"].as_f64().unwrap_or(0.0);
+    let win_cagr = winning_val["cagrPct"].as_f64().unwrap_or(0.0);
+    let win_dd = winning_val["maxDrawdownPct"].as_f64().unwrap_or(100.0);
+    let win_pf = winning_val["profitFactor"].as_f64().unwrap_or(0.0);
+    assert!(
+        win_ret >= 560.0 && win_cagr >= 11.8 && win_dd <= 17.5 && win_pf >= 2.20,
+        "CAND_K U6 16y invariants violated: ret={win_ret:.2}% cagr={win_cagr:.2}% dd={win_dd:.2}% pf={win_pf:.2}"
+    );
+
+    let steps = ablation_val["steps"].as_array().expect("ablation steps");
+    assert_eq!(steps.len(), 7, "Expected 7-step ablation ladder (B0..U6)");
+    for st in steps {
+        assert_eq!(
+            st["dig2022Buys"].as_u64(),
+            Some(0),
+            "DIG 2022 waterfall crash buys must remain strictly 0 across all ablation steps"
+        );
+    }
+    let u5_ret = steps[5]["totalReturnPct"].as_f64().unwrap_or(0.0);
+    let u5_dd = steps[5]["maxDrawdownPct"].as_f64().unwrap_or(100.0);
+    let u6_ret = steps[6]["totalReturnPct"].as_f64().unwrap_or(0.0);
+    let u6_dd = steps[6]["maxDrawdownPct"].as_f64().unwrap_or(100.0);
+    assert!(
+        u6_ret - u5_ret >= 80.0 && u6_dd < u5_dd,
+        "U6 PIT BCTC must expand return by >= +80% and reduce MaxDD vs U5 (U5={u5_ret:.2}%/{u5_dd:.2}% -> U6={u6_ret:.2}%/{u6_dd:.2}%)"
+    );
+
+    // 2. Verify Chặng 3A Armed Next-Session Order Sheet (`armedNextSessionOrders`) invariants
+    let armed = winning_val["armedNextSessionOrders"]
+        .as_array()
+        .expect("armedNextSessionOrders array");
+    assert!(
+        !armed.is_empty(),
+        "Expected non-empty T+1 armed order/ratchet sheet on winning_unified_report.json"
+    );
+    for (idx, ord) in armed.iter().enumerate() {
+        assert_eq!(ord["priorityRank"].as_u64(), Some((idx + 1) as u64));
+        let shares = ord["nominalShares"].as_f64().unwrap_or(0.0);
+        assert!(
+            shares >= 100.0 && (shares % 100.0).abs() < 1e-6,
+            "VN cash equity armed order must respect 100-share lot step, got {shares}"
+        );
+        let max_chase = ord["maxGapChasePct"].as_f64().unwrap_or(99.0);
+        assert!(
+            max_chase <= 1.5 + 1e-6,
+            "Armed order must enforce <= +1.5% morning ATO gap ceiling, got {max_chase}"
+        );
+        let px = ord["rawOrderPriceVnd"].as_f64().unwrap_or(0.0);
+        let sl = ord["rawStopLossVnd"].as_f64().unwrap_or(0.0);
+        assert!(
+            px >= 1_000.0 && sl > 0.0,
+            "Expected RAW VND order/SL prices, got px={px}, sl={sl}"
+        );
+        let rationale = ord["rationaleVi"].as_str().unwrap_or("");
+        assert!(
+            rationale.contains("[PIT Q"),
+            "Armed order rationale must carry causal PIT BCTC tag, got: {rationale}"
+        );
+    }
+
+    // 3. Verify Bước 0 post-GDKHQ `HOSE:FPT` self-heal & Chặng 3B Single-Brain parity on isolated TempDir DB
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let market_copy = tmp.path().join("sumi_market_v330_copy.db");
+    std::fs::copy(&real_db, &market_copy).expect("copy sumi_market.db");
+
+    // Deliberately inject `+2.30%` post-GDKHQ cash-dividend drift on `HOSE:FPT` `2026-12-01` `splits`
+    // and downgrade `PRAGMA user_version = 3` to prove automatic migration v4 self-heal on open!
+    {
+        let raw_conn = rusqlite::Connection::open(&market_copy).expect("open raw sqlite");
+        raw_conn
+            .execute_batch(
+                "PRAGMA user_version = 3;
+                 UPDATE bars
+                 SET open = open * 1.023, high = high * 1.023, low = low * 1.023, close = 46649.0, source = 'cafef_spliced'
+                 WHERE exchange = 'HOSE' AND symbol = 'FPT' AND interval = '1D'
+                   AND adjustment = 'splits' AND timestamp_ms >= 1764201600000;",
+            )
+            .expect("inject synthetic post-GDKHQ drift");
+    }
+
+    let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open & auto-heal store");
+    let _hydrated_pit = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store)
+        .expect("auto-hydrate bundled PIT BCTC into isolated market_copy");
+    let fpt_key = sumi_data::SymbolKey::parse("HOSE:FPT").unwrap();
+    let fpt_splits = store
+        .query_bars(
+            &sumi_data::SeriesKey::new(
+                &fpt_key,
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Splits,
+            ),
+            sumi_data::BarQueryMode::Init,
+            10,
+        )
+        .unwrap()
+        .bars;
+    let fpt_unadj = store
+        .query_bars(
+            &sumi_data::SeriesKey::new(
+                &fpt_key,
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Unadjusted,
+            ),
+            sumi_data::BarQueryMode::Init,
+            10,
+        )
+        .unwrap()
+        .bars;
+    let last_sp = fpt_splits.last().expect("FPT splits bar");
+    let last_un = fpt_unadj.last().expect("FPT unadjusted bar");
+    assert_eq!(last_sp.timestamp, last_un.timestamp);
+    assert!(
+        (last_sp.close - 45_600.0).abs() < 1e-3 && (last_sp.close - last_un.close).abs() < 1e-3,
+        "HOSE:FPT post-GDKHQ splits close must self-heal to exact 45,600 VND (got splits={}, unadj={})",
+        last_sp.close,
+        last_un.close
+    );
+
+    // 4. Verify Chặng 3B Single-Brain parity (`sumi_market_topdown_radar` <-> `winning_unified_report` 9-Ball ceiling & `KT01` PIT BCTC)
+    let radar_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 801,
+        "method": "tools/call",
+        "params": {
+            "name": "sumi_market_topdown_radar",
+            "arguments": { "as_of": "2026-11-30" }
+        }
+    });
+    let radar_resp_str = sumi_cli::mcp::handle_jsonrpc_line(
+        &radar_req.to_string(),
+        Some(&market_copy),
+        Some(tmp.path()),
+    )
+    .expect("mcp radar response");
+    let radar_resp: serde_json::Value = serde_json::from_str(&radar_resp_str).unwrap();
+    let live_ceiling = radar_resp["result"]["structuredContent"]["exposureCeiling"]
+        .as_str()
+        .unwrap_or("");
+    let live_ceiling_code = match live_ceiling {
+        "CashZero" => "0/3",
+        "OneThird" => "1/3",
+        "TwoThirds" => "2/3",
+        "FullThreeThirds" => "3/3",
+        other => other,
+    };
+    let bt_ceiling = winning_val["latestNineBallCeiling"].as_str().unwrap_or("");
+    assert!(
+        live_ceiling_code.starts_with(bt_ceiling) && !bt_ceiling.is_empty(),
+        "Live sumi_market_topdown_radar ceiling ({live_ceiling} -> {live_ceiling_code}) must match AutonomousTraderSim CAND_K ceiling ({bt_ceiling}) on 2026-11-30"
+    );
+    let (copilot_ceiling_code, _, _, copilot_vni_up, copilot_bbs20) =
+        sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot(Some(&store), Some("2026-11-30"));
+    assert_eq!(
+        copilot_ceiling_code, live_ceiling_code,
+        "QMV x PA Copilot / Sumi Agent 9-Ball ceiling must match sumi_market_topdown_radar & CAND_K 1:1"
+    );
+    assert!(copilot_vni_up.is_some() && copilot_bbs20.is_some());
+
+    let kt01 = sumi_cli::engine::analyze_kt01_headless(
+        "HOSE:FPT",
+        Some("2026-11-30"),
+        Some(&market_copy),
+        Some(tmp.path()),
+    )
+    .expect("KT01 headless with PIT BCTC + U3");
+    assert!(kt01.verdict.advisory_only);
+    assert!(
+        kt01.verdict.pit_fundamental_u6.is_some() && kt01.verdict.u3_technical_gate.is_some(),
+        "KT01GateVerdictV1 must embed causal U6 PIT BCTC and U3 RS/Anti-Chase gate summaries"
+    );
+}

@@ -5,18 +5,22 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::Timeframe;
+use sumi_core::fox_dna::{evaluate_live_u3_technical_gate, evaluate_live_u6_pit_bctc_gate};
 use sumi_core::indicators::{
-    MedioTrendState, NukidaDirection, compute_pa_medio_structure, compute_pa_nukida_123bo,
-    compute_qmv_blackbox_v2_for_symbol, override_blackbox_bar_with_qmv_real,
+    MedioTrendState, NukidaDirection, QmvCycleNode, compute_pa_medio_structure,
+    compute_pa_nukida_123bo, compute_qmv_blackbox_v2_for_symbol, compute_qmv_smart_money_cycle,
+    override_blackbox_bar_with_qmv_real,
 };
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    BBHorizon, ConfluenceWeightProfile, MarketRegime, NineBallRotationReport,
+    BBHorizon, ConfluenceWeightProfile, MarketRegime, NineBallRotationReport, PitUniverseFeedInput,
     PrecomputedCatalogMatrix, QmvMarketBreadthBbReport, QmvMoneyTier, QmvPriceTier, QmvSector,
     QmvSectorGroup, QmvUniverseSymbolFeed, SIGNAL_CATALOG, SignalCategory, SignalDirection,
-    SignalOutputType, catalog_entry_index, compute_qmv_topdown_radar, detect_bo_cung_manipulation,
-    evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile, resolve_vn_sector_and_group,
+    SignalOutputType, catalog_entry_index, compute_qmv_topdown_radar_with_vnindex,
+    detect_bo_cung_manipulation, evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
+    resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, BarsRequest, FundamentalSnapshot, Interval, SeriesKey,
@@ -139,6 +143,15 @@ pub struct StockScreenerInput {
     pub as_of_timestamp_ms: Option<i64>,
     #[serde(default)]
     pub respect_replay_cursor: Option<bool>,
+    // === Chặng 3B Single-Brain `CAND_K` Gates: PIT BCTC (IAS-33) & U3 RS / Anti-Chase ===
+    #[serde(default)]
+    pub only_u6_quality_pass: Option<bool>,
+    #[serde(default)]
+    pub only_u3_leader_pass: Option<bool>,
+    #[serde(default)]
+    pub min_eps_yoy: Option<f64>,
+    #[serde(default)]
+    pub max_dilution_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +212,19 @@ pub struct ScreenerRowDto {
     pub beneish_manipulator_risk: bool,
     pub pa_medio_trend: String,
     pub pa_nukida_signal: Option<String>,
+    // Chặng 3B Single-Brain `CAND_K`: PIT BCTC (IAS-33), U3 RS / Anti-Chase & U4 Promotion
+    pub pit_quarter_label: Option<String>,
+    pub pit_eps_yoy_pct: Option<f64>,
+    pub pit_roe_pct: Option<f64>,
+    pub pit_dilution_pct: Option<f64>,
+    pub u6_quality_passed: bool,
+    pub u6_veto_reason_vi: Option<String>,
+    pub rs20_pct: Option<f64>,
+    pub rs60_pct: Option<f64>,
+    pub ext_sma50_pct: Option<f64>,
+    pub u3_gate_passed: bool,
+    pub u3_veto_reason_vi: Option<String>,
+    pub is_u4_promoted_dt2: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,6 +383,8 @@ struct CachedScreenerAuxMaps {
     created_at: Instant,
     local_funda_map: HashMap<String, FundamentalSnapshot>,
     raw_unadj_map: HashMap<String, f64>,
+    pit_bctc_map: HashMap<String, Vec<PitFundamentalObs>>,
+    vni_candles: Vec<Candle>,
     yumeko_val_map: HashMap<String, ValuationQuarterDto>,
     yumeko_qmv_map: HashMap<String, QmvScreenerSnapshotDto>,
     yumeko_div_map: HashMap<String, DivisionSymbolEntryDto>,
@@ -407,9 +435,8 @@ fn normalize_vn_cache_scope(ex_upper: &str) -> Option<&'static str> {
         "HOSE" => Some("HOSE"),
         "HNX" => Some("HNX"),
         "UPCOM" => Some("UPCOM"),
-        "" | "ALL" | "ALL_VN" | "QMV30" | "QMV60" | "CORE10" | "DT1" | "DT2" | "DT3" => {
-            Some("ALL_VN")
-        }
+        "" | "ALL" | "ALL_VN" | "PIT_DT1_DT2" | "PIT_DT1" | "QMV30" | "QMV60" | "CORE10"
+        | "DT1" | "DT2" | "DT3" => Some("ALL_VN"),
         _ => None,
     }
 }
@@ -436,7 +463,7 @@ fn load_or_build_aux_maps(
     }
 
     let (
-        (local_funda_map, raw_unadj_map),
+        (local_funda_map, raw_unadj_map, pit_bctc_map, vni_candles),
         (yumeko_val_map, yumeko_qmv_map),
         yumeko_div_map,
         yumeko_safety_map,
@@ -446,7 +473,53 @@ fn load_or_build_aux_maps(
             let unadj = store
                 .load_vn_unadjusted_close_map(replay_cutoff_ms)
                 .unwrap_or_default();
-            (funda, unadj)
+            let pit_raw = store
+                .load_all_pit_quarterly_fundamentals()
+                .unwrap_or_default();
+            let mut pit_map: HashMap<String, Vec<PitFundamentalObs>> =
+                HashMap::with_capacity(pit_raw.len());
+            for (sym_k, rows) in pit_raw {
+                let obs = rows
+                    .into_iter()
+                    .map(|r| PitFundamentalObs {
+                        fiscal_year: r.fiscal_year,
+                        fiscal_quarter: r.fiscal_quarter,
+                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                        eps_ttm: r.eps_ttm,
+                        eps_yoy_pct: r.eps_yoy_pct,
+                        roe_pct: r.roe_pct,
+                        net_profit_yoy_pct: r.net_profit_yoy_pct,
+                        dilution_pct: r.dilution_pct,
+                    })
+                    .collect();
+                pit_map.insert(sym_k, obs);
+            }
+            let vni_qmode = match replay_cutoff_ms {
+                Some(cut) => BarQueryMode::Forward {
+                    before_ms: cut.saturating_add(1),
+                },
+                None => BarQueryMode::Init,
+            };
+            let vni_cs: Vec<Candle> = SymbolKey::new("HOSE", "VNINDEX")
+                .ok()
+                .and_then(|vk| {
+                    store
+                        .query_bars(
+                            &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                            vni_qmode,
+                            260,
+                        )
+                        .ok()
+                })
+                .map(|p| {
+                    p.bars
+                        .into_iter()
+                        .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                        .map(|b| b.to_core_candle(Interval::D1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (funda, unadj, pit_map, vni_cs)
         });
         let h_val_qmv = s.spawn(|| {
             let val = bridge
@@ -483,6 +556,8 @@ fn load_or_build_aux_maps(
         created_at: Instant::now(),
         local_funda_map,
         raw_unadj_map,
+        pit_bctc_map,
+        vni_candles,
         yumeko_val_map,
         yumeko_qmv_map,
         yumeko_div_map,
@@ -495,7 +570,7 @@ fn load_or_build_aux_maps(
 }
 
 fn build_universe_snapshot(
-    universe_series: Vec<(SymbolKey, String, Vec<Candle>, QmvSectorGroup, QmvMoneyTier)>,
+    mut universe_series: Vec<(SymbolKey, String, Vec<Candle>, QmvSectorGroup, QmvMoneyTier)>,
     aux: Option<&CachedScreenerAuxMaps>,
     blind_masked: bool,
     market_mtime_ms: u64,
@@ -504,6 +579,61 @@ fn build_universe_snapshot(
     replay_cutoff_ms: Option<i64>,
 ) -> CachedUniverseSnapshot {
     let cutoff_sec_opt = replay_cutoff_ms.map(|ms| ms.div_euclid(1_000));
+    let mut u4_promoted_map: HashMap<String, bool> = HashMap::new();
+    if !blind_masked && universe_series.len() >= 100 {
+        let raw_anchors: Vec<Vec<Candle>> = universe_series
+            .iter()
+            .map(|(sk, _, cs, _, _)| {
+                let sym_up = sk.symbol.to_ascii_uppercase();
+                let raw_px = aux.and_then(|a| {
+                    a.raw_unadj_map
+                        .get(&sk.ticker())
+                        .or_else(|| a.raw_unadj_map.get(&sym_up))
+                        .copied()
+                });
+                match (raw_px, cs.last()) {
+                    (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
+                        open: rpx,
+                        high: rpx,
+                        low: rpx,
+                        close: rpx,
+                        ..last_c.clone()
+                    }],
+                    _ => Vec::new(),
+                }
+            })
+            .collect();
+        let pit_feeds: Vec<PitUniverseFeedInput<'_>> = universe_series
+            .iter()
+            .zip(raw_anchors.iter())
+            .map(|((sk, _, cs, _, _), ra)| PitUniverseFeedInput {
+                symbol: sk.symbol.as_str(),
+                adjusted_candles: cs.as_slice(),
+                raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
+            })
+            .collect();
+        let dyn_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_feeds, cutoff_sec_opt);
+        for (sk, _, _, _, mt) in &mut universe_series {
+            let sym_up = sk.symbol.to_ascii_uppercase();
+            if let Some(&(dyn_mt, promoted)) = dyn_tiers.get(&sym_up) {
+                *mt = dyn_mt;
+                if promoted {
+                    u4_promoted_map.insert(sym_up.clone(), true);
+                }
+            }
+            if let Some(raw_px) = aux.and_then(|a| a.raw_unadj_map.get(&sym_up).copied())
+                && raw_px > 0.0
+                && raw_px < 10_000.0
+                && matches!(*mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                *mt = QmvMoneyTier::Dt3;
+            }
+        }
+    }
+
+    let vni_candles_opt = aux
+        .map(|a| a.vni_candles.as_slice())
+        .filter(|cs| !cs.is_empty());
     let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = universe_series
         .iter()
         .map(|(sk, _, cs, sg, mt)| {
@@ -519,9 +649,13 @@ fn build_universe_snapshot(
         })
         .collect();
     let (market_breadth_bb, nine_ball_rotation) =
-        compute_qmv_topdown_radar(&radar_feeds, cutoff_sec_opt);
+        compute_qmv_topdown_radar_with_vnindex(&radar_feeds, vni_candles_opt, cutoff_sec_opt);
+    let macro_ceiling = market_breadth_bb.exposure_ceiling;
+    let vni_uptrend = market_breadth_bb.vnindex_uptrend;
+    let bbs20_pct = market_breadth_bb.bbs20_pct;
     let total_universe_len = radar_feeds.len();
     drop(radar_feeds);
+    let u4_promoted_ref = &u4_promoted_map;
 
     let num_workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -715,6 +849,53 @@ fn build_universe_snapshot(
                     let mtf_w_d = is_bullish_or_pullback_regime(weekly_reg)
                         && is_bullish_or_pullback_regime(scan_row.regime);
 
+                    // Chặng 3B Single-Brain `CAND_K` Gates: Causal PIT BCTC (`U6`) & RS / Anti-Chase (`U3`)
+                    let (
+                        pit_quarter_label,
+                        pit_eps_yoy_pct,
+                        pit_roe_pct,
+                        pit_dilution_pct,
+                        u6_quality_passed,
+                        u6_veto_reason_vi,
+                    ) = if blind_masked {
+                        (None, None, None, None, true, None)
+                    } else {
+                        let pit_slice = aux
+                            .and_then(|a| a.pit_bctc_map.get(&sym_up))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let u6 = evaluate_live_u6_pit_bctc_gate(
+                            pit_slice,
+                            scan_row.last_timestamp,
+                            *eff_mt,
+                            *eff_sg,
+                        );
+                        (
+                            u6.quarter_label,
+                            u6.eps_yoy_pct,
+                            u6.roe_pct,
+                            u6.dilution_pct,
+                            u6.u6_passed,
+                            u6.u6_veto_reason_vi,
+                        )
+                    };
+                    let eff_roe = roe.or(pit_roe_pct);
+                    let cyc_node = compute_qmv_smart_money_cycle(candles)
+                        .last()
+                        .map_or(QmvCycleNode::Node1BreakoutStageD, |c| c.node);
+                    let u3_ev = evaluate_live_u3_technical_gate(
+                        candles,
+                        vni_candles_opt,
+                        *eff_mt,
+                        (!blind_masked).then_some(macro_ceiling),
+                        vni_uptrend,
+                        (!blind_masked).then_some(bbs20_pct),
+                        cyc_node,
+                        star_rating,
+                    );
+                    let is_u4_promoted_dt2 =
+                        !blind_masked && u4_promoted_ref.get(&sym_up).copied().unwrap_or(false);
+
                     let base_row = ScreenerRowDto {
                         ticker: ticker_str,
                         exchange: sym_key.exchange.clone(),
@@ -758,7 +939,7 @@ fn build_universe_snapshot(
                         mtf_aligned: mtf_w_d,
                         pe,
                         pb,
-                        roe,
+                        roe: eff_roe,
                         market_cap_bn,
                         qmv_real_tmc: y_qmv.and_then(|q| q.tmc),
                         qmv_real_dspi: y_qmv.and_then(|q| q.dspi),
@@ -776,6 +957,18 @@ fn build_universe_snapshot(
                         beneish_manipulator_risk,
                         pa_medio_trend,
                         pa_nukida_signal,
+                        pit_quarter_label,
+                        pit_eps_yoy_pct,
+                        pit_roe_pct,
+                        pit_dilution_pct,
+                        u6_quality_passed,
+                        u6_veto_reason_vi,
+                        rs20_pct: u3_ev.rs20_vs_vnindex_pct,
+                        rs60_pct: u3_ev.rs60_vs_vnindex_pct,
+                        ext_sma50_pct: u3_ev.ext_sma50_pct,
+                        u3_gate_passed: u3_ev.u3_passed,
+                        u3_veto_reason_vi: u3_ev.u3_veto_reason_vi,
+                        is_u4_promoted_dt2,
                     };
 
                     local.push(CachedSymbolScanEntry {
@@ -1000,7 +1193,7 @@ pub async fn run_stock_screener(
                         if has_enough {
                             cached += 1;
                             if want_refresh_stale
-                                && stale.len() < 60
+                                && stale.len() < 500
                                 && meta.is_some_and(|m| m.latest_ms < expected_session_ms)
                             {
                                 stale.push(k);
@@ -1023,9 +1216,27 @@ pub async fn run_stock_screener(
             }
             if want_refresh_stale && !stale_list.is_empty() {
                 let svc = state.active_market_service();
-                let _ = svc
-                    .sync_batch(&stale_list, Interval::D1, Adjustment::Splits, 120)
-                    .await;
+                if let (Ok(vni), Ok(vn30)) = (
+                    SymbolKey::new("HOSE", "VNINDEX"),
+                    SymbolKey::new("HOSE", "VN30"),
+                ) {
+                    let _ = svc
+                        .sync_batch(&[vni, vn30], Interval::D1, Adjustment::Splits, 120)
+                        .await;
+                }
+                for chunk in stale_list.chunks(60) {
+                    let _ = svc
+                        .sync_batch(chunk, Interval::D1, Adjustment::Splits, 120)
+                        .await;
+                    let _ = svc
+                        .sync_batch(chunk, Interval::D1, Adjustment::Unadjusted, 120)
+                        .await;
+                }
+                let _ = store.heal_post_dividend_spliced_series();
+                if let Ok(mut g) = state.screener_cache.write() {
+                    g.clear();
+                }
+                crate::commands::autonomous_inspector::invalidate_autonomous_inspector_live_cache();
             }
         }
     }
@@ -1288,8 +1499,18 @@ pub async fn run_stock_screener(
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty() && s != "ALL")
             .or_else(|| {
-                matches!(ex_upper.as_str(), "QMV30" | "QMV60" | "CORE10").then(|| ex_upper.clone())
+                matches!(
+                    ex_upper.as_str(),
+                    "PIT_DT1_DT2" | "PIT_DT1" | "QMV30" | "QMV60" | "CORE10"
+                )
+                .then(|| ex_upper.clone())
             });
+        let only_u6_quality = input.only_u6_quality_pass.unwrap_or(false);
+        let only_u3_leader = input.only_u3_leader_pass.unwrap_or(false);
+        let min_eps_yoy = input.min_eps_yoy.filter(|v| v.is_finite());
+        let max_dilution_pct = input
+            .max_dilution_pct
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let sector_group_target = input
             .sector_group_filter
             .as_deref()
@@ -1341,6 +1562,8 @@ pub async fn run_stock_screener(
             let prof_opt = lookup_qmv_profile(&entry.sym_key.symbol);
             if let Some(ref b) = basket_target {
                 let ok = match b.as_str() {
+                    "PIT_DT1_DT2" => matches!(entry.eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2),
+                    "PIT_DT1" => entry.eff_mt == QmvMoneyTier::Dt1,
                     "QMV30" => prof_opt.is_some_and(|p| p.in_qmv30),
                     "QMV60" => prof_opt.is_some_and(|p| p.in_qmv60),
                     "CORE10" => prof_opt.is_some_and(|p| p.in_yumeko_core10),
@@ -1403,6 +1626,22 @@ pub async fn run_stock_screener(
             }
             if only_safe_anti_delisting
                 && (r.safety_passed == Some(false) || r.beneish_manipulator_risk)
+            {
+                continue;
+            }
+            if only_u6_quality && !r.u6_quality_passed {
+                continue;
+            }
+            if only_u3_leader && !r.u3_gate_passed {
+                continue;
+            }
+            if let Some(lo_eps) = min_eps_yoy
+                && r.pit_eps_yoy_pct.is_none_or(|v| v < lo_eps)
+            {
+                continue;
+            }
+            if let Some(cap_dil) = max_dilution_pct
+                && r.pit_dilution_pct.is_some_and(|v| v > cap_dil)
             {
                 continue;
             }

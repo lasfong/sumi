@@ -559,18 +559,120 @@ fn seed_candidate_roots() -> Vec<PathBuf> {
 /// co-located seed SQLite DB or CafeF CSV directory if present (never required on Clean-Slate
 /// Windows PCs, which hydrate directly via Yumeko Read-Only + TradingView Catalog/EOD sync!).
 fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
-    let symbol_count = market_store.stats().map(|s| s.total_symbols).unwrap_or(0);
     let roots = seed_candidate_roots();
+    maybe_auto_seed_cafef_from_roots(market_store, &roots, 1_000_000);
+}
+
+fn maybe_auto_seed_pit_bctc_csv_from_roots(market_store: &SqliteMarketStore, roots: &[PathBuf]) {
+    if market_store.count_pit_quarterly_fundamentals().unwrap_or(0) > 0
+        && market_store
+            .count_pit_fundamentals_with_dilution()
+            .unwrap_or(0)
+            > 0
+    {
+        return;
+    }
+    for root in roots {
+        for rel in [
+            "data/raw/bctc/vn_pit_quarterly_bctc_2005_2026.csv",
+            "bctc/vn_pit_quarterly_bctc_2005_2026.csv",
+            "vn_pit_quarterly_bctc_2005_2026.csv",
+        ] {
+            let csv_candidate = root.join(rel);
+            if !csv_candidate.is_file() {
+                continue;
+            }
+            match sumi_data::import_pit_bctc_csv_to_store(&csv_candidate, market_store) {
+                Ok(summary) if summary.db_rows_upserted > 0 => {
+                    info!(
+                        csv = %csv_candidate.display(),
+                        upserted = summary.db_rows_upserted,
+                        symbols = summary.distinct_symbols,
+                        "auto-seeded PIT quarterly fundamentals into SUMI_DATA_DIR market store"
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        csv = %csv_candidate.display(),
+                        error = %err,
+                        "failed auto-seeding PIT BCTC CSV; trying next candidate"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn maybe_auto_seed_cafef_from_roots(
+    market_store: &SqliteMarketStore,
+    roots: &[PathBuf],
+    min_seed_db_bytes: u64,
+) {
+    let symbol_count = market_store.stats().map(|s| s.total_symbols).unwrap_or(0);
 
     if symbol_count >= 100 {
-        // Milestone M1: Even if `Splits` was already seeded earlier, ensure `Adjustment::Unadjusted`
-        // (`CafeF Raw`) is present (`>= 50` series) for historical `Trà đá (< 10,000 VND)` face-value filtering!
-        let unadj_count = market_store
+        let cur_unadj_count = market_store
             .count_series_by_adjustment(sumi_data::Adjustment::Unadjusted)
             .unwrap_or(0);
-        if unadj_count < 50 {
+
+        // Chặng 1 & Chặng 2B: If a newer/more complete seed SQLite DB (e.g. `data/cache/sumi_market.db`
+        // containing `HOSE:BSR splits`, delisted `PIT` symbols, or `symbol_pit_quarterly_fundamentals`)
+        // has any `1D` series or PIT BCTC records missing from `SUMI_DATA_DIR/sumi_market.db`,
+        // idempotently backfill via `INSERT OR IGNORE`!
+        for root in roots {
+            for rel in ["data/cache/sumi_market.db", "sumi_market.db"] {
+                let candidate = root.join(rel);
+                if !candidate.exists() || candidate == market_store.path() {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&candidate) else {
+                    continue;
+                };
+                if meta.len() < min_seed_db_bytes {
+                    continue;
+                }
+                let needs_delta_merge = SqliteMarketStore::open_readonly(&candidate)
+                    .ok()
+                    .map(|seed_ro| {
+                        market_store
+                            .has_missing_d1_series_from_seed(&seed_ro)
+                            .unwrap_or(false)
+                            || market_store
+                                .has_missing_pit_fundamentals_from_seed(&seed_ro)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if needs_delta_merge {
+                    match market_store.merge_from_sqlite_path(&candidate) {
+                        Ok(inserted) if inserted > 0 => {
+                            info!(
+                                seed = %candidate.display(),
+                                inserted_rows = inserted,
+                                "auto-synced missing 1D series / PIT quarterly fundamentals from seed SQLite DB"
+                            );
+                            maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                seed = %candidate.display(),
+                                error = %err,
+                                "failed incremental merge from seed SQLite DB"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Milestone M1: Even if `Splits` was already seeded earlier, ensure `Adjustment::Unadjusted`
+        // (`CafeF Raw`) is present (`>= 50` series) for historical `Trà đá (< 10,000 VND)` face-value filtering!
+        if cur_unadj_count < 50 {
             let importer = CafeFImporter::default();
-            for root in &roots {
+            for root in roots {
                 for rel in ["data/raw/cafef", "cafef"] {
                     let candidate = root.join(rel);
                     if let Ok(Some(summary)) =
@@ -582,16 +684,17 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
                             raw_bars = summary.total_bars_written,
                             "auto-backfilled missing CafeF Raw (Unadjusted) face-value series"
                         );
-                        return;
+                        break;
                     }
                 }
             }
         }
+        maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
         return;
     }
 
     // 1. Prefer merging an already-seeded SQLite market DB (instant ~300ms for 473 symbols / 950k bars).
-    for root in &roots {
+    for root in roots {
         for rel in ["data/cache/sumi_market.db", "sumi_market.db"] {
             let candidate = root.join(rel);
             if !candidate.exists() || candidate == market_store.path() {
@@ -600,7 +703,7 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
             let Ok(meta) = std::fs::metadata(&candidate) else {
                 continue;
             };
-            if meta.len() < 1_000_000 {
+            if meta.len() < min_seed_db_bytes {
                 continue;
             }
             match market_store.merge_from_sqlite_path(&candidate) {
@@ -610,6 +713,7 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
                         inserted_bars = inserted,
                         "auto-merged seeded SQLite market history into canonical SUMI_DATA_DIR database"
                     );
+                    maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
                     return;
                 }
                 Ok(_) => {}
@@ -625,7 +729,7 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
     }
 
     // 2. Fallback: import CafeF CSV archives directly if present.
-    for root in &roots {
+    for root in roots {
         for rel in ["data/raw/cafef", "cafef"] {
             let candidate = root.join(rel);
             let has_csv = std::fs::read_dir(&candidate)
@@ -649,10 +753,12 @@ fn maybe_auto_seed_cafef(market_store: &SqliteMarketStore) {
                         "completed automatic cold-start CafeF seed"
                     );
                 }
+                maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
                 return;
             }
         }
     }
+    maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
 }
 
 #[cfg(test)]
@@ -683,5 +789,150 @@ mod tests {
                 resolved
             );
         }
+    }
+
+    #[test]
+    fn auto_seed_cafef_backfills_missing_hose_bsr_splits_idempotently_when_over_100_symbols() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let app_db_path = tmp.path().join("app_market.db");
+        let seed_root = tmp.path().join("seed_root");
+        let seed_cache_dir = seed_root.join("data/cache");
+        std::fs::create_dir_all(&seed_cache_dir).expect("seed dir");
+        let seed_db_path = seed_cache_dir.join("sumi_market.db");
+
+        let app_store = SqliteMarketStore::open(&app_db_path).expect("app store");
+        let seed_store = SqliteMarketStore::open(&seed_db_path).expect("seed store");
+
+        // Populate 105 symbols in both `app_store` and `seed_store` so `symbol_count >= 100`
+        let base_ts = 1_700_000_000_000_i64;
+        for i in 0..105 {
+            let sym_code = format!("S{i:03}");
+            let resolved =
+                sumi_data::ResolvedSymbol::from_cafef_vn_ticker("HOSE", &sym_code, false);
+            app_store.upsert_symbol(&resolved).unwrap();
+            seed_store.upsert_symbol(&resolved).unwrap();
+            let key = sumi_data::SeriesKey::new(
+                &sumi_data::SymbolKey::new("HOSE", &sym_code).unwrap(),
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Splits,
+            );
+            let bar = sumi_data::OhlcvBar::new(
+                base_ts, 20_000.0, 20_500.0, 19_800.0, 20_200.0, 100_000.0,
+            );
+            app_store
+                .upsert_bars(&key, &[bar], "cafef", Some(true))
+                .unwrap();
+            seed_store
+                .upsert_bars(&key, &[bar], "cafef", Some(true))
+                .unwrap();
+        }
+
+        // Give `app_store` extra `15m` intraday and live symbols so its raw `series_meta` `Splits`
+        // count (110) EXCEEDS `seed_store` (106) while still missing `HOSE:BSR` (`1D`, `splits`)!
+        for m in 0..5 {
+            let iv_key = sumi_data::SeriesKey::new(
+                &sumi_data::SymbolKey::new("HOSE", format!("S{m:03}")).unwrap(),
+                sumi_data::Interval::M15,
+                sumi_data::Adjustment::Splits,
+            );
+            let bar =
+                sumi_data::OhlcvBar::new(base_ts, 20_000.0, 20_500.0, 19_800.0, 20_200.0, 15_000.0);
+            app_store
+                .upsert_bars(&iv_key, &[bar], "tradingview", Some(false))
+                .unwrap();
+        }
+
+        // `seed_store` additionally has `HOSE:BSR` (`splits`) which `app_store` is missing!
+        let bsr_sym = sumi_data::SymbolKey::new("HOSE", "BSR").unwrap();
+        seed_store
+            .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                "HOSE", "BSR", false,
+            ))
+            .unwrap();
+        let bsr_splits = sumi_data::SeriesKey::new(
+            &bsr_sym,
+            sumi_data::Interval::D1,
+            sumi_data::Adjustment::Splits,
+        );
+        let bsr_bars = vec![
+            sumi_data::OhlcvBar::new(base_ts, 18_500.0, 19_100.0, 18_300.0, 19_000.0, 4_500_000.0),
+            sumi_data::OhlcvBar::new(
+                base_ts + 86_400_000,
+                19_000.0,
+                19_600.0,
+                18_900.0,
+                19_400.0,
+                5_200_000.0,
+            ),
+        ];
+        seed_store
+            .upsert_bars(&bsr_splits, &bsr_bars, "cafef", Some(true))
+            .unwrap();
+        drop(seed_store);
+
+        assert_eq!(
+            app_store
+                .query_bars(&bsr_splits, sumi_data::BarQueryMode::Init, 100)
+                .unwrap()
+                .bars
+                .len(),
+            0
+        );
+
+        let roots = vec![seed_root];
+        maybe_auto_seed_cafef_from_roots(&app_store, &roots, 1_024);
+
+        let synced_bsr = app_store
+            .query_bars(&bsr_splits, sumi_data::BarQueryMode::Init, 100)
+            .unwrap()
+            .bars;
+        assert_eq!(
+            synced_bsr.len(),
+            2,
+            "Missing HOSE:BSR splits series must be backfilled automatically even when symbol_count >= 100"
+        );
+
+        // Second invocation must be 100% idempotent (0 duplicate bars)
+        maybe_auto_seed_cafef_from_roots(&app_store, &roots, 1_024);
+        assert_eq!(
+            app_store
+                .query_bars(&bsr_splits, sumi_data::BarQueryMode::Init, 100)
+                .unwrap()
+                .bars
+                .len(),
+            2
+        );
+
+        // Chặng 2B: Even when all OHLCV series already match (`0` missing bars), adding PIT quarterly
+        // fundamentals to `seed_store` auto-hydrates `app_store` on next Desktop startup!
+        let seed_store_2 = SqliteMarketStore::open(&seed_db_path).expect("reopen seed store");
+        seed_store_2
+            .upsert_pit_quarterly_fundamentals(&[sumi_data::PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "BSR".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 3,
+                fye_month: Some(12),
+                period_end_ms: 1_727_654_400_000,
+                published_at_ms: None,
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(2_400.0),
+                eps_yoy_pct: Some(18.5),
+                roe_pct: Some(14.2),
+                net_profit_yoy_pct: Some(18.5),
+                dilution_pct: Some(0.0),
+                source: "unit_test".to_owned(),
+                updated_at_ms: 1_727_654_400_000,
+            }])
+            .unwrap();
+        drop(seed_store_2);
+
+        assert_eq!(app_store.count_pit_quarterly_fundamentals().unwrap(), 0);
+        maybe_auto_seed_cafef_from_roots(&app_store, &roots, 1_024);
+        assert_eq!(
+            app_store.count_pit_quarterly_fundamentals().unwrap(),
+            1,
+            "Desktop startup must auto-seed missing PIT quarterly fundamentals from seed DB"
+        );
     }
 }

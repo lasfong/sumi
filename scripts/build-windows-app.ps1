@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Sumi Supercharts v3.2.1 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
+    Sumi Supercharts v3.3.0 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
 .DESCRIPTION
     Mirrors Yumeko's `scripts/build-windows-app.ps1` architecture:
     - Clean-slate compatible (requires Rust MSVC toolchain + Node.js >= 20 + Edge WebView2; zero hardcoded paths)
@@ -41,7 +41,7 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.2.1" }
+$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.3.0" }
 
 Write-Host "==> Building Sumi Supercharts v$Version for Windows x64" -ForegroundColor Cyan
 
@@ -103,6 +103,21 @@ Copy-Item $CliExe (Join-Path $StageDir "sumi.exe")
 $IconIco = Join-Path $RepoRoot "crates\sumi-desktop\icons\icon.ico"
 if (Test-Path $IconIco) {
     Copy-Item $IconIco (Join-Path $StageDir "Sumi.ico")
+}
+
+$EvidenceSrcDir = Join-Path $RepoRoot "docs\qa\evidence_vn_2010_2026"
+if (Test-Path $EvidenceSrcDir) {
+    $StageEvidenceDir = Join-Path $StageDir "seed\evidence_vn_2010_2026"
+    New-Item -ItemType Directory -Path $StageEvidenceDir -Force | Out-Null
+    Copy-Item (Join-Path $EvidenceSrcDir "*.json") $StageEvidenceDir -Force -ErrorAction SilentlyContinue
+}
+
+$BctcSrcDir = Join-Path $RepoRoot "data\raw\bctc"
+if (Test-Path $BctcSrcDir) {
+    $StageBctcDir = Join-Path $StageDir "seed\bctc"
+    New-Item -ItemType Directory -Path $StageBctcDir -Force | Out-Null
+    Copy-Item (Join-Path $BctcSrcDir "*.csv") $StageBctcDir -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $BctcSrcDir "*.json") $StageBctcDir -Force -ErrorAction SilentlyContinue
 }
 
 $LauncherCmd = @"

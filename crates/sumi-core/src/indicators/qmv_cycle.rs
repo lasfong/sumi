@@ -99,9 +99,19 @@ pub struct QmvCycleBarPoint {
     pub dist_to_weekly_ema200_pct: Option<f64>,
 }
 
-/// Evaluates `QMV_SMART_MONEY_CYCLE` causally in $O(N)$ linear time.
+/// Evaluates `QMV_SMART_MONEY_CYCLE` causally in $O(N)$ linear time (`v3.3` with `U2b` High-Tight-Flag enabled).
 #[must_use]
 pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint> {
+    compute_qmv_smart_money_cycle_with_htf(candles, true)
+}
+
+/// Evaluates `QMV_SMART_MONEY_CYCLE` causally in $O(N)$ linear time, allowing ablation/baseline runs
+/// (`enable_htf_reaccum = false`) to reproduce exact pre-`U2b` `v3.2.1` `CAND_C` anchors without contamination.
+#[must_use]
+pub fn compute_qmv_smart_money_cycle_with_htf(
+    candles: &[Candle],
+    enable_htf_reaccum: bool,
+) -> Vec<QmvCycleBarPoint> {
     let n = candles.len();
     if n == 0 {
         return Vec::new();
@@ -141,10 +151,18 @@ pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint
         for prev_bar in candles.iter().take(t.max(1)).skip(t.saturating_sub(20)) {
             hi20 = hi20.max(prev_bar.high);
         }
+        let mut hi12 = f64::NEG_INFINITY;
         let mut lo12 = f64::INFINITY;
         for bar_k in &candles[t.saturating_sub(11)..=t] {
+            hi12 = hi12.max(bar_k.high);
             lo12 = lo12.min(bar_k.low);
         }
+        let range12 = (hi12 - lo12).max(1.0e-9);
+        let is_tight_flag12 = t >= 25
+            && lo12.is_finite()
+            && lo12 > 0.0
+            && range12 <= 3.0 * atr
+            && (range12 / lo12) <= 0.095;
         let mut hi90 = f64::NEG_INFINITY;
         let mut lo150 = f64::INFINITY;
         for bar_k in &candles[t.saturating_sub(150)..=t] {
@@ -187,6 +205,14 @@ pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint
             post_breakdown_memory = false;
         }
 
+        let is_htf_reaccum = enable_htf_reaccum
+            && !post_breakdown_memory
+            && is_tight_flag12
+            && c.close >= ma20 * 0.985
+            && ma20 >= ma50
+            && ma50_rising
+            && (0.0..0.32).contains(&ext_above_ma50);
+
         let node = if t < 25 {
             QmvCycleNode::Node0Accumulation
         } else if ext_above_ma50 >= 0.34 || blowoff_climax_bar {
@@ -197,13 +223,20 @@ pub fn compute_qmv_smart_money_cycle(candles: &[Candle]) -> Vec<QmvCycleBarPoint
             && ext_above_ma50 <= 0.14
         {
             QmvCycleNode::Node1BreakoutStageD
+        } else if is_htf_reaccum {
+            QmvCycleNode::Node2Reaccum
         } else if is_sideways_box {
             if post_breakdown_memory && (c.close <= ma50 * 1.02 || ma50_falling) {
                 QmvCycleNode::Node7Redistrib
             } else if c.close >= ma50 * 0.99
                 && !ma50_falling
-                && ext_above_ma50 < 0.16
-                && (!had_prior_major_runup || !is_loose_top_box)
+                && ((ext_above_ma50 < 0.16 && (!had_prior_major_runup || !is_loose_top_box))
+                    || (enable_htf_reaccum
+                        && c.close >= ma20 * 0.985
+                        && ma20 >= ma50
+                        && ma50_rising
+                        && ext_above_ma50 < 0.32
+                        && !is_loose_top_box))
             {
                 QmvCycleNode::Node2Reaccum
             } else if had_prior_major_runup

@@ -10,12 +10,16 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol;
+use sumi_core::backtest::PitFundamentalObs;
+use sumi_core::fox_dna::{
+    apply_live_cand_k_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_for_symbol,
+};
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    QmvMoneyTier, QmvSector, QmvSectorGroup, QmvUniverseSymbolFeed, compute_qmv_topdown_radar,
-    lookup_qmv_profile,
+    MarketExposureCeiling, PitUniverseFeedInput, QmvMoneyTier, QmvSector, QmvSectorGroup,
+    QmvUniverseSymbolFeed, compute_qmv_topdown_radar_with_vnindex, lookup_qmv_profile,
+    resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey,
@@ -229,6 +233,7 @@ impl SumiAgentMemoryStore {
             tier: QmvMoneyTier,
             in_qmv60: bool,
             raw_px: Option<f64>,
+            raw_candles: Vec<Candle>,
             matched_vni_date: bool,
             candles: Vec<Candle>,
         }
@@ -245,10 +250,9 @@ impl SumiAgentMemoryStore {
             {
                 continue;
             }
-            let Some(prof) = lookup_qmv_profile(&s.symbol) else {
-                continue;
-            };
-            if !prof.in_qmv60 && loaded.len() >= 140 {
+            let prof_opt = lookup_qmv_profile(&s.symbol);
+            let in_qmv60 = prof_opt.is_some_and(|p| p.in_qmv60);
+            if !in_qmv60 && loaded.len() >= 220 {
                 continue;
             }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
@@ -269,15 +273,21 @@ impl SumiAgentMemoryStore {
             }
             let last_sym_day = page.bars.last().unwrap().timestamp.div_euclid(86_400_000);
             let matched_vni_date = last_sym_day == vni_day;
-            let raw_px = market_store
+            let raw_bars = market_store
                 .query_bars(
                     &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
                     sym_qmode,
-                    1,
+                    30,
                 )
-                .ok()
-                .and_then(|p| p.bars.last().map(|b| b.close));
-            let mut eff_tier = prof.money_tier;
+                .map(|p| p.bars)
+                .unwrap_or_default();
+            let raw_px = raw_bars.last().map(|b| b.close);
+            let raw_candles: Vec<Candle> = raw_bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
+            let (sg, sec) = resolve_vn_sector_and_group(&s.symbol);
+            let mut eff_tier = prof_opt.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             if let Some(rpx) = raw_px
                 && rpx > 0.0
                 && rpx < 10_000.0
@@ -289,10 +299,15 @@ impl SumiAgentMemoryStore {
                 ticker: s.ticker,
                 symbol: s.symbol,
                 exchange: s.exchange,
-                group: sector_group_for(prof.sector),
+                group: if sg == QmvSectorGroup::MarketIndex {
+                    sector_group_for(sec)
+                } else {
+                    sg
+                },
                 tier: eff_tier,
-                in_qmv60: prof.in_qmv60,
+                in_qmv60,
                 raw_px,
+                raw_candles,
                 matched_vni_date,
                 candles: page
                     .bars
@@ -300,6 +315,25 @@ impl SumiAgentMemoryStore {
                     .map(|b| b.to_core_candle(Interval::D1))
                     .collect(),
             });
+        }
+
+        let cutoff_sec = Some(effective_cut_ms.div_euclid(1_000));
+        if loaded.len() >= 100 {
+            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = loaded
+                .iter()
+                .map(|l| PitUniverseFeedInput {
+                    symbol: &l.ticker,
+                    adjusted_candles: &l.candles,
+                    raw_unadjusted_candles: (!l.raw_candles.is_empty())
+                        .then_some(l.raw_candles.as_slice()),
+                })
+                .collect();
+            let dynamic_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_inputs, cutoff_sec);
+            for l in &mut loaded {
+                if let Some(&(dyn_tier, _)) = dynamic_tiers.get(&l.symbol.to_ascii_uppercase()) {
+                    l.tier = dyn_tier;
+                }
+            }
         }
 
         let feeds: Vec<QmvUniverseSymbolFeed<'_>> = loaded
@@ -312,8 +346,8 @@ impl SumiAgentMemoryStore {
                 candles: &l.candles,
             })
             .collect();
-        let cutoff_sec = Some(effective_cut_ms.div_euclid(1_000));
-        let (breadth, nine_ball) = compute_qmv_topdown_radar(&feeds, cutoff_sec);
+        let (breadth, nine_ball) =
+            compute_qmv_topdown_radar_with_vnindex(&feeds, Some(&vni_candles), cutoff_sec);
         let ceiling_code = breadth.exposure_ceiling.code().to_owned();
         let guard_alert = nine_ball.guard_change_red_alert;
         let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
@@ -326,10 +360,10 @@ impl SumiAgentMemoryStore {
         let mut veto_cands: Vec<(f64, ForwardShadowEntryDto)> = Vec::new();
         let now_ms = Utc::now().timestamp_millis();
 
-        for item in loaded
-            .iter()
-            .filter(|l| l.in_qmv60 && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2))
-        {
+        for item in loaded.iter().filter(|l| {
+            matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                && (l.in_qmv60 || loaded.len() >= 100)
+        }) {
             let lim_pct = match item.exchange.as_str() {
                 "UPCOM" => 0.15,
                 "HNX" => 0.10,
@@ -375,6 +409,34 @@ impl SumiAgentMemoryStore {
                     true,
                 );
             }
+
+            let pit_obs: Vec<PitFundamentalObs> = market_store
+                .query_pit_quarterly_fundamentals_at(&item.symbol, effective_cut_ms)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| PitFundamentalObs {
+                    fiscal_year: r.fiscal_year,
+                    fiscal_quarter: r.fiscal_quarter,
+                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                    eps_ttm: r.eps_ttm,
+                    eps_yoy_pct: r.eps_yoy_pct,
+                    roe_pct: r.roe_pct,
+                    net_profit_yoy_pct: r.net_profit_yoy_pct,
+                    dilution_pct: r.dilution_pct,
+                })
+                .collect();
+            apply_live_cand_k_gates_to_diagnosis(
+                &mut diag,
+                &item.symbol,
+                &item.candles,
+                Some(vni_candles.as_slice()),
+                &pit_obs,
+                item.tier,
+                Some(breadth.exposure_ceiling),
+                breadth.vnindex_uptrend,
+                Some(breadth.bbs20_pct),
+                false,
+            );
 
             let last_px = diag.last_close;
             let tier_code = item.tier.code().to_owned();
@@ -707,10 +769,40 @@ impl SumiAgentMemoryStore {
             );
         }
 
-        // Quick 9-Ball check at `seal_ymd`
-        let batch_preview = self.compute_nine_ball_at_ymd(market_store, &seal_ymd);
-        let (ceiling_code, guard_alert) = batch_preview;
+        // Quick 9-Ball check at `seal_ymd` + single-brain U6/U3 gates
+        let (ceiling_code, guard_alert, exp_ceil, vni_up, bbs20) =
+            self.compute_nine_ball_at_ymd(market_store, &seal_ymd);
         let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
+        let is_deriv = sym.symbol.starts_with("VN30F");
+        if !is_deriv && sym.exchange != "INDEX" {
+            let pit_obs: Vec<PitFundamentalObs> = market_store
+                .query_pit_quarterly_fundamentals_at(&sym.symbol, sym_last.timestamp)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| PitFundamentalObs {
+                    fiscal_year: r.fiscal_year,
+                    fiscal_quarter: r.fiscal_quarter,
+                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                    eps_ttm: r.eps_ttm,
+                    eps_yoy_pct: r.eps_yoy_pct,
+                    roe_pct: r.roe_pct,
+                    net_profit_yoy_pct: r.net_profit_yoy_pct,
+                    dilution_pct: r.dilution_pct,
+                })
+                .collect();
+            apply_live_cand_k_gates_to_diagnosis(
+                &mut diag,
+                &sym.symbol,
+                &candles,
+                (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+                &pit_obs,
+                known_tier.unwrap_or(QmvMoneyTier::Dt2),
+                exp_ceil,
+                vni_up,
+                bbs20,
+                false,
+            );
+        }
 
         let last_px = diag.last_close;
         let is_veto = macro_locked_zero
@@ -882,13 +974,37 @@ impl SumiAgentMemoryStore {
         &self,
         market_store: &SqliteMarketStore,
         ymd: &str,
-    ) -> (String, bool) {
+    ) -> (
+        String,
+        bool,
+        Option<MarketExposureCeiling>,
+        Option<bool>,
+        Option<f64>,
+    ) {
         let Some(cut_ms) = end_of_day_ms(ymd) else {
-            return ("2/3".to_owned(), false);
+            return ("2/3".to_owned(), false, None, None, None);
         };
         let qmode = BarQueryMode::Forward {
             before_ms: cut_ms.saturating_add(1),
         };
+        let vni_candles: Vec<Candle> = SymbolKey::new("HOSE", "VNINDEX")
+            .ok()
+            .and_then(|vk| {
+                market_store
+                    .query_bars(
+                        &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                        qmode,
+                        220,
+                    )
+                    .ok()
+            })
+            .map(|p| {
+                p.bars
+                    .iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect()
+            })
+            .unwrap_or_default();
         struct MiniSym {
             symbol: String,
             group: QmvSectorGroup,
@@ -911,7 +1027,7 @@ impl SumiAgentMemoryStore {
             let Some(prof) = lookup_qmv_profile(&s.symbol) else {
                 continue;
             };
-            if !prof.in_qmv60 && owned.len() >= 120 {
+            if !prof.in_qmv60 && owned.len() >= 140 {
                 continue;
             }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
@@ -956,7 +1072,7 @@ impl SumiAgentMemoryStore {
             });
         }
         if owned.len() < 12 {
-            return ("2/3".to_owned(), false);
+            return ("2/3".to_owned(), false, None, None, None);
         }
         let feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned
             .iter()
@@ -968,10 +1084,17 @@ impl SumiAgentMemoryStore {
                 candles: &o.candles,
             })
             .collect();
-        let (b, nb) = compute_qmv_topdown_radar(&feeds, Some(cut_ms.div_euclid(1_000)));
+        let (b, nb) = compute_qmv_topdown_radar_with_vnindex(
+            &feeds,
+            (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+            Some(cut_ms.div_euclid(1_000)),
+        );
         (
             b.exposure_ceiling.code().to_owned(),
             nb.guard_change_red_alert,
+            Some(b.exposure_ceiling),
+            b.vnindex_uptrend,
+            Some(b.bbs20_pct),
         )
     }
 

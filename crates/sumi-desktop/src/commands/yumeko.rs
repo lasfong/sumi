@@ -5,7 +5,8 @@ use sumi_yumeko_bridge::{
     BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
     ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, QmvRealChartSeriesDto,
     ResearchExportVerificationDto, TopDownSymbolContextDto, YumekoBridgeStatus,
-    YumekoReadOnlyBridge, evaluate_kt01_gate, export_kt01_verdict_to_disk, list_exported_verdicts,
+    YumekoReadOnlyBridge, evaluate_kt01_gate_with_pit_context, export_kt01_verdict_to_disk,
+    list_exported_verdicts,
 };
 use tauri::State;
 
@@ -255,13 +256,44 @@ pub async fn yumeko_export_kt01_verdict(
             .map(|r| r.bars)
             .filter(|v| v.len() >= 20);
 
-        let verdict = evaluate_kt01_gate(
+        let pit_cut_ms = h1_cutoff_ms
+            .or_else(|| daily_bars.last().map(|b| b.timestamp))
+            .unwrap_or(i64::MAX / 4);
+        let pit_records = store
+            .query_pit_quarterly_fundamentals_at(&sym_key.symbol, pit_cut_ms)
+            .unwrap_or_default();
+        let vnindex_bars = SymbolKey::new("HOSE", "VNINDEX")
+            .ok()
+            .and_then(|vk| {
+                store
+                    .query_bars(
+                        &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                        h1_query_mode,
+                        260,
+                    )
+                    .ok()
+            })
+            .map(|r| r.bars)
+            .filter(|v| v.len() >= 25);
+        let unadj_close = store
+            .query_bars(
+                &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
+                h1_query_mode,
+                1,
+            )
+            .ok()
+            .and_then(|r| r.bars.last().map(|b| b.close));
+
+        let verdict = evaluate_kt01_gate_with_pit_context(
             &canonical_ticker,
             &daily_bars,
             hourly_bars.as_deref(),
             afc_summary,
             topdown.as_ref(),
             effective_as_of_for_topdown.as_deref(),
+            (!pit_records.is_empty()).then_some(pit_records.as_slice()),
+            vnindex_bars.as_deref(),
+            unadj_close,
         )
         .map_err(|e| DesktopError::Validation(e.to_string()))?;
 

@@ -113,6 +113,8 @@ impl MarketSentimentState {
 pub struct QmvMarketBreadthBbReport {
     pub evaluated_timestamp: Option<i64>,
     pub participating_count: usize,
+    #[serde(default)]
+    pub dt1_dt2_breadth_count: usize,
     pub bbs20_pct: f64,
     pub bbs50_pct: f64,
     pub bbs200_pct: f64,
@@ -130,6 +132,10 @@ pub struct QmvMarketBreadthBbReport {
     pub exposure_code: String,
     pub exposure_label_vi: String,
     pub max_exposure_pct: f64,
+    #[serde(default)]
+    pub vnindex_uptrend: Option<bool>,
+    #[serde(default)]
+    pub vnindex_downtrend: Option<bool>,
     pub headline_vi: String,
 }
 
@@ -153,10 +159,41 @@ pub fn compute_qmv_market_breadth_bb(
     dt3_overheat_warning: bool,
     guard_change_red_alert: bool,
 ) -> QmvMarketBreadthBbReport {
-    // Enforce liquidity floor (`avg_vol_20 >= 20,000`) on broad universes while allowing compact unit-test baskets.
+    compute_qmv_market_breadth_bb_with_vnindex(
+        feeds,
+        None,
+        cutoff_timestamp,
+        None,
+        dt3_overheat_warning,
+        guard_change_red_alert,
+    )
+}
+
+/// Computes causal `QMV_MARKET_BREADTH_BB` unified with `CAND_K` (`AutonomousTraderSim`):
+/// - Evaluates `BBS20 / BBS50 / BBS200` over institutional/midcap `DT1 + DT2` feeds (`avg_vol_20 >= 15,000`
+///   on full universes, falling back to all feeds only on synthetic unit-test slices lacking `DT1/DT2`).
+/// - Incorporates `HOSE:VNINDEX` `SMA20 / SMA50` trend gating (`vni_uptrend` / `vni_downtrend`) and
+///   `dt1_inflow_pct` when provided so Live `MarketBreadthRrgTab`, `StockScreenerTab`, `ForwardScorecardTab`,
+///   and `Sumi Agent` (`sumi_market_topdown_radar`) match `CAND_K`'s `0/3 .. 3/3` exposure ceiling 1:1.
+#[must_use]
+pub fn compute_qmv_market_breadth_bb_with_vnindex(
+    feeds: &[QmvUniverseSymbolFeed<'_>],
+    vnindex_candles: Option<&[Candle]>,
+    cutoff_timestamp: Option<i64>,
+    dt1_inflow_pct: Option<f64>,
+    dt3_overheat_warning: bool,
+    guard_change_red_alert: bool,
+) -> QmvMarketBreadthBbReport {
+    // Enforce `avg_vol_20 >= 15,000` liquidity floor on broad universes (`autonomous_sim.rs:1497`)
+    // while allowing compact synthetic unit-test baskets (`< 25` feeds).
     let enforce_liq = feeds.len() >= 25;
+    let has_dt1_dt2_universe = feeds.iter().any(|f| {
+        matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            && causal_slice(f.candles, cutoff_timestamp).len() >= 21
+    });
 
     let mut latest_ts: Option<i64> = None;
+    let mut participating_total = 0usize;
     let mut n20_denom = 0usize;
     let mut n50_denom = 0usize;
     let mut n200_denom = 0usize;
@@ -183,63 +220,66 @@ pub fn compute_qmv_market_breadth_bb(
         if !last_c.close.is_finite() || last_c.close <= 0.0 {
             continue;
         }
-        if enforce_liq {
-            let avg_v20: f64 = slice[last_idx - 20..last_idx]
-                .iter()
-                .map(|b| {
-                    if b.volume.is_finite() {
-                        b.volume.max(0.0)
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f64>()
-                / 20.0;
-            if avg_v20 < 20_000.0 {
-                continue;
-            }
+        let avg_v20: f64 = slice[last_idx - 20..last_idx]
+            .iter()
+            .map(|b| {
+                if b.volume.is_finite() {
+                    b.volume.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f64>()
+            / 20.0;
+        if enforce_liq && avg_v20 < 15_000.0 {
+            continue;
         }
 
+        participating_total += 1;
         latest_ts = Some(latest_ts.map_or(last_c.timestamp, |prev| prev.max(last_c.timestamp)));
 
-        let closes: Vec<f64> = slice.iter().map(|b| b.close).collect();
-        let sma20 = compute_sma_slices(&closes, 20);
-        let sma50 = compute_sma_slices(&closes, 50);
-        let sma200 = compute_sma_slices(&closes, 200);
+        let include_in_bbs = !has_dt1_dt2_universe
+            || matches!(feed.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2);
+        if include_in_bbs {
+            let closes: Vec<f64> = slice.iter().map(|b| b.close).collect();
+            let sma20 = compute_sma_slices(&closes, 20);
+            let sma50 = compute_sma_slices(&closes, 50);
+            let sma200 = compute_sma_slices(&closes, 200);
 
-        if let Some(s20) = sma20[last_idx] {
-            n20_denom += 1;
-            if last_c.close >= s20 {
-                above20_curr += 1;
-            }
-        }
-        for lag in 1..=10 {
-            if last_idx >= lag
-                && let Some(s20_l) = sma20[last_idx - lag]
-            {
-                denom20_lag[lag - 1] += 1;
-                if closes[last_idx - lag] >= s20_l {
-                    above20_lag[lag - 1] += 1;
+            if let Some(s20) = sma20[last_idx] {
+                n20_denom += 1;
+                if last_c.close >= s20 {
+                    above20_curr += 1;
                 }
             }
-        }
+            for lag in 1..=10 {
+                if last_idx >= lag
+                    && let Some(s20_l) = sma20[last_idx - lag]
+                {
+                    denom20_lag[lag - 1] += 1;
+                    if closes[last_idx - lag] >= s20_l {
+                        above20_lag[lag - 1] += 1;
+                    }
+                }
+            }
 
-        if let Some(s50) = sma50[last_idx] {
-            n50_denom += 1;
-            if last_c.close >= s50 {
-                above50_curr += 1;
+            if let Some(s50) = sma50[last_idx] {
+                n50_denom += 1;
+                if last_c.close >= s50 {
+                    above50_curr += 1;
+                }
             }
-        }
-        if let Some(s200) = sma200[last_idx] {
-            n200_denom += 1;
-            if last_c.close >= s200 {
-                above200_curr += 1;
-            }
-        } else if let Some(s50) = sma50[last_idx] {
-            // Graceful fallback when history is 55..199 bars so BBS200 remains informative.
-            n200_denom += 1;
-            if last_c.close >= s50 * 1.02 {
-                above200_curr += 1;
+            if let Some(s200) = sma200[last_idx] {
+                n200_denom += 1;
+                if last_c.close >= s200 {
+                    above200_curr += 1;
+                }
+            } else if !enforce_liq && let Some(s50) = sma50[last_idx] {
+                // Graceful fallback for compact `< 200`-bar synthetic unit tests.
+                n200_denom += 1;
+                if last_c.close >= s50 * 1.02 {
+                    above200_curr += 1;
+                }
             }
         }
 
@@ -293,9 +333,35 @@ pub fn compute_qmv_market_breadth_bb(
     };
 
     let saturation_warning = bbs20_pct >= 80.0;
-    // QMV Post-Distribution Bull-Trap: BBS200 stays pinned > 80% while short-term BBS20 diverges sharply downward!
-    let post_distribution_bull_trap =
-        n20_denom > 0 && bbs200_pct >= 80.0 && (bbs20_pct < 55.0 || bbs20_drop_10d >= 18.0);
+    let eff_dt1_inflow = dt1_inflow_pct.unwrap_or(mba_inflow_pct);
+
+    let vni_trend_state: Option<(bool, bool)> = vnindex_candles.and_then(|vni| {
+        let v_slice = causal_slice(vni, cutoff_timestamp);
+        if v_slice.len() < 20 {
+            return None;
+        }
+        let v_last = v_slice.len() - 1;
+        let v_closes: Vec<f64> = v_slice.iter().map(|b| b.close).collect();
+        let v_sma20 = compute_sma_slices(&v_closes, 20);
+        let v_sma50 = compute_sma_slices(&v_closes, 50);
+        let vc = v_closes[v_last];
+        let m20 = v_sma20[v_last].unwrap_or(vc);
+        let m50 = v_sma50[v_last].unwrap_or(vc);
+        let m50_prev = v_last
+            .checked_sub(5)
+            .and_then(|k| v_sma50[k])
+            .unwrap_or(m50);
+        let vni_downtrend = vc < m20 && vc < m50 && m50 < m50_prev * 0.998;
+        let vni_uptrend = vc >= m50 && m20 >= m50 * 0.99;
+        Some((vni_uptrend, vni_downtrend))
+    });
+
+    // QMV Post-Distribution Bull-Trap (`CAND_K` unified threshold when full `DT1+DT2` breadth + `VNINDEX` present)
+    let post_distribution_bull_trap = if vni_trend_state.is_some() && n200_denom >= 20 {
+        bbs200_pct >= 80.0 && bbs20_pct < 48.0 && eff_dt1_inflow < 38.0
+    } else {
+        n20_denom > 0 && bbs200_pct >= 80.0 && (bbs20_pct < 55.0 || bbs20_drop_10d >= 18.0)
+    };
 
     let sentiment = if guard_change_red_alert || post_distribution_bull_trap {
         MarketSentimentState::PostDistributionBullTrap
@@ -303,23 +369,50 @@ pub fn compute_qmv_market_breadth_bb(
         MarketSentimentState::OverheatedSaturation
     } else if bbs20_pct <= 18.0 && bbs50_pct <= 30.0 {
         MarketSentimentState::ExtremePanicWashout
-    } else if bbs20_pct >= 55.0 && bbs50_pct >= 50.0 {
+    } else if bbs20_pct >= 48.0 && bbs50_pct >= 45.0 && vni_trend_state.is_none_or(|(up, _)| up) {
         MarketSentimentState::BroadExpansion
-    } else if bbs50_pct < 40.0 && bbs20_slope_5d < -3.0 {
+    } else if (bbs50_pct < 40.0 && bbs20_slope_5d < -3.0)
+        || vni_trend_state.is_some_and(|(_, dn)| dn && bbs50_pct < 42.0)
+    {
         MarketSentimentState::BearishContraction
     } else {
         MarketSentimentState::HealthyAccumulation
     };
 
-    let exposure_ceiling = if n20_denom == 0
+    let exposure_ceiling = if let Some((vni_uptrend, vni_downtrend)) = vni_trend_state {
+        if n20_denom == 0
+            || guard_change_red_alert
+            || post_distribution_bull_trap
+            || (vni_downtrend && eff_dt1_inflow < 35.0 && bbs20_pct < 30.0)
+            || (vni_downtrend && bbs50_pct < 40.0 && eff_dt1_inflow < 42.0)
+            || (!vni_uptrend && bbs20_pct < 36.0 && bbs50_pct < 40.0 && eff_dt1_inflow < 40.0)
+        {
+            MarketExposureCeiling::CashZero
+        } else if bbs20_pct < 34.0
+            || bbs20_pct >= 88.0
+            || (vni_downtrend && eff_dt1_inflow < 48.0)
+            || (!vni_uptrend && bbs50_pct < 42.0 && eff_dt1_inflow < 42.0)
+        {
+            MarketExposureCeiling::OneThird
+        } else if dt3_overheat_warning
+            || saturation_warning
+            || bbs20_pct < 48.0
+            || bbs50_pct < 45.0
+            || (!vni_uptrend && eff_dt1_inflow < 55.0)
+        {
+            MarketExposureCeiling::TwoThirds
+        } else {
+            MarketExposureCeiling::FullThreeThirds
+        }
+    } else if n20_denom == 0
         || guard_change_red_alert
         || post_distribution_bull_trap
         || (bbs20_pct < 22.0 && bbs50_pct < 32.0 && bbs20_slope_5d < -4.0)
     {
         MarketExposureCeiling::CashZero
-    } else if bbs20_pct >= 85.0 || bbs20_pct < 38.0 {
+    } else if bbs20_pct >= 88.0 || bbs20_pct < 34.0 {
         MarketExposureCeiling::OneThird
-    } else if dt3_overheat_warning || saturation_warning || bbs20_pct < 58.0 || bbs50_pct < 50.0 {
+    } else if dt3_overheat_warning || saturation_warning || bbs20_pct < 48.0 || bbs50_pct < 45.0 {
         MarketExposureCeiling::TwoThirds
     } else {
         MarketExposureCeiling::FullThreeThirds
@@ -356,7 +449,8 @@ pub fn compute_qmv_market_breadth_bb(
 
     QmvMarketBreadthBbReport {
         evaluated_timestamp: latest_ts,
-        participating_count: n20_denom,
+        participating_count: participating_total,
+        dt1_dt2_breadth_count: n20_denom,
         bbs20_pct,
         bbs50_pct,
         bbs200_pct,
@@ -374,6 +468,8 @@ pub fn compute_qmv_market_breadth_bb(
         exposure_code: exposure_ceiling.code().to_owned(),
         exposure_label_vi: exposure_ceiling.label_vi().to_owned(),
         max_exposure_pct: exposure_ceiling.max_pct(),
+        vnindex_uptrend: vni_trend_state.map(|(up, _)| up),
+        vnindex_downtrend: vni_trend_state.map(|(_, dn)| dn),
         headline_vi,
     }
 }

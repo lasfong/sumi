@@ -111,7 +111,14 @@ impl CafeFImporter {
             }
         }
 
-        discovered.sort_by(|a, b| a.1.cmp(&b.1));
+        discovered.sort_by(|a, b| {
+            let prio = |k: CafeFFileKind| match k {
+                CafeFFileKind::RawStocks(_) => 0_u8,
+                CafeFFileKind::Index => 1_u8,
+                CafeFFileKind::AdjustedStocks(_) => 2_u8,
+            };
+            prio(a.0).cmp(&prio(b.0)).then_with(|| a.1.cmp(&b.1))
+        });
         if discovered.is_empty() {
             return Err(DataError::Import(format!(
                 "no CafeF CSV files (CafeF.INDEX*.csv / CafeF.SolieuGD.*.csv / CafeF.HSX|HNX|UPCOM*.csv) found in {}",
@@ -468,6 +475,24 @@ pub fn is_vn_covered_warrant_ticker(symbol: &str) -> bool {
         && (bytes[0] == b'C' || bytes[0] == b'c')
         && bytes[1..4].iter().all(u8::is_ascii_alphabetic)
         && bytes[4..8].iter().all(u8::is_ascii_digit)
+}
+
+/// Filters out domestic Vietnam ETFs and closed-end fund certificates (`E1VFVN30`, `FUEVFVND`,
+/// `FUESSVFL`, `FUEMAV30`, `FUEDCMID`, `FUEVN100`, `FUCTVGF*`, `FUCVREIT`, `VFMVF*`) so corporate
+/// cash-equity universes and `AutonomousTraderSim` remain 100% pure equities.
+#[inline]
+#[must_use]
+pub fn is_vn_etf_or_fund_ticker(symbol: &str) -> bool {
+    let sym = symbol
+        .trim()
+        .rsplit_once(':')
+        .map_or(symbol.trim(), |(_, s)| s.trim())
+        .to_ascii_uppercase();
+    sym == "E1VFVN30"
+        || sym.starts_with("FUE")
+        || sym.starts_with("FUC")
+        || sym.starts_with("VFMVF")
+        || matches!(sym.as_str(), "MAFPF1" | "PRUBF1" | "BF1")
 }
 
 fn is_vn_weekend_timestamp_ms(timestamp_ms: i64) -> bool {

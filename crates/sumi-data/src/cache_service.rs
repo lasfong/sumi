@@ -141,6 +141,11 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
     }
 
     #[must_use]
+    pub fn provider_arc(&self) -> Arc<P> {
+        Arc::clone(&self.provider)
+    }
+
+    #[must_use]
     pub fn policy(&self) -> &CachePolicy {
         &self.policy
     }
@@ -865,12 +870,20 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
                 .iter()
                 .map(|(k, bars, _)| (k.clone(), bars.clone()))
                 .collect();
-            let _ = tokio::task::spawn_blocking(move || {
-                store.bulk_import_series_and_symbols(&to_store, &[], false)
+            let spliced_keys = tokio::task::spawn_blocking(move || {
+                store.bulk_import_series_and_symbols_with_spliced_keys(&to_store, &[], false)
             })
-            .await;
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .map_or_else(Vec::new, |(_, sk)| sk);
+            let spliced_set: HashSet<SeriesKey> = spliced_keys.into_iter().collect();
             for (k, bars) in to_merge {
-                ram.merge_bars(&k, &bars, None);
+                if spliced_set.contains(&k) {
+                    ram.invalidate_series(&k);
+                } else {
+                    ram.merge_bars(&k, &bars, None);
+                }
             }
         }
         batch
@@ -1161,17 +1174,23 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
         let src = source.to_owned();
         let bars_for_ram = bars.clone();
         let sym_for_ram = sym_info.clone();
-        let updated_meta = tokio::task::spawn_blocking(move || -> Result<Option<SeriesMeta>> {
-            store.upsert_bars(&key_owned, &bars, &src, reached_start)?;
-            if let Some(info) = sym_info {
-                store.upsert_symbol(&info)?;
-            }
-            store.series_meta(&key_owned)
-        })
-        .await
-        .map_err(|e| crate::error::DataError::Storage(e.to_string()))??;
+        let (updated_meta, spliced_history) =
+            tokio::task::spawn_blocking(move || -> Result<(Option<SeriesMeta>, bool)> {
+                let (_, spliced) =
+                    store.upsert_bars_with_splice_info(&key_owned, &bars, &src, reached_start)?;
+                if let Some(info) = sym_info {
+                    store.upsert_symbol(&info)?;
+                }
+                Ok((store.series_meta(&key_owned)?, spliced))
+            })
+            .await
+            .map_err(|e| crate::error::DataError::Storage(e.to_string()))??;
 
-        self.ram_cache.merge_bars(key, &bars_for_ram, updated_meta);
+        if spliced_history {
+            self.ram_cache.invalidate_series(key);
+        } else {
+            self.ram_cache.merge_bars(key, &bars_for_ram, updated_meta);
+        }
         if let Some(info) = sym_for_ram {
             self.ram_cache.put_symbol(
                 key.symbol_key(),

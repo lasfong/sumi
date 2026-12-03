@@ -1,7 +1,8 @@
-//! Headless Sumi Supercharts v3.0 CLI & MCP Server (`sumi`).
+//! Headless Sumi Supercharts v3.3.0 CLI & MCP Server (`sumi`).
 //!
 //! Usage:
 //!   sumi mcp | --mcp-serve
+//!   sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 120] [--max-symbols 500] [--sync-bctc] [--offline] [--db <path>] [--json]
 //!   sumi bridge status [--json]
 //!   sumi sync [--status | --now [--folder <dir>] | --export <path> | --import <path>] [--json]
 //!   sumi kt01 --symbol HOSE:FPT [--as-of YYYY-MM-DD] [--export] [--json]
@@ -55,6 +56,8 @@ fn main() -> ExitCode {
         "backtest" => run_backtest_cmd(&args[2..]),
         "breadth" => run_breadth_cmd(&args[2..]),
         "prewarm" => run_prewarm_cmd(&args[2..]),
+        "sync-eod" => run_sync_eod_cmd(&args[2..]),
+        "sync-pit-bctc" => run_sync_pit_bctc_cmd(&args[2..]),
         "autonomous-sim" => run_autonomous_sim_cmd(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {other}\n");
@@ -443,7 +446,400 @@ fn run_prewarm_cmd(args: &[String]) -> ExitCode {
     })
 }
 
+fn default_cli_market_db_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("SUMI_MARKET_DB")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    let repo_cache = PathBuf::from("data/cache/sumi_market.db");
+    if repo_cache.exists() {
+        return repo_cache;
+    }
+    sumi_data::sumi_data_dir().join("sumi_market.db")
+}
+
+fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
+    if has_flag(args, &["--help", "-h"]) {
+        println!(
+            "Usage: sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 120] [--max-symbols 500] [--sync-bctc] [--offline] [--db <path>] [--cash 1000000000] [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let want_json = has_flag(args, &["--json"]);
+    let offline_only = has_flag(args, &["--offline"]);
+    let sync_bctc = has_flag(args, &["--sync-bctc"]);
+    let scope = flag_val(args, &["--scope"]).unwrap_or_else(|| "ALL_VN".to_owned());
+    let bars_per_symbol = flag_val(args, &["--bars"])
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(120);
+    let max_symbols = flag_val(args, &["--max-symbols"])
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(500);
+    let cash = flag_val(args, &["--cash"])
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1_000_000_000.0);
+    let db_path = flag_val(args, &["--db"])
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cli_market_db_path);
+
+    let store = match sumi_data::SqliteMarketStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Market DB open error ({}): {err}", db_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let sync_report = if offline_only {
+        let healed = store.heal_post_dividend_spliced_series().unwrap_or(0);
+        let hydrated = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store).unwrap_or(0);
+        let pit_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (exp_ymd, _) = sumi_data::latest_expected_vn_trading_session_ms(now_ms);
+        let vni_ymd = sumi_data::SymbolKey::new("HOSE", "VNINDEX")
+            .ok()
+            .and_then(|vk| {
+                store
+                    .query_bars(
+                        &sumi_data::SeriesKey::new(
+                            &vk,
+                            sumi_data::Interval::D1,
+                            sumi_data::Adjustment::Splits,
+                        ),
+                        sumi_data::BarQueryMode::Init,
+                        1,
+                    )
+                    .ok()
+            })
+            .and_then(|p| {
+                p.bars
+                    .last()
+                    .map(|b| sumi_data::format_ymd_utc(b.timestamp))
+            });
+        sumi_data::EodSyncReport {
+            scope,
+            expected_session_date: exp_ymd,
+            vnindex_latest_date: vni_ymd,
+            vn30_latest_date: None,
+            master_clock_synced: false,
+            candidate_equities: store.stats().map(|s| s.total_symbols).unwrap_or(0),
+            splits_synced_symbols: 0,
+            splits_bars_written: 0,
+            unadjusted_synced_symbols: 0,
+            unadjusted_bars_written: 0,
+            failed_symbols: 0,
+            healed_post_dividend_bars: healed,
+            pit_bctc_rows_upserted: hydrated,
+            total_pit_bctc_rows: pit_rows,
+            elapsed_ms: 0,
+        }
+    } else {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Tokio runtime error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let provider = std::sync::Arc::new(sumi_data::TradingViewFeed::new(
+            sumi_data::TradingViewConfig::default(),
+        ));
+        let svc = sumi_data::MarketDataService::new(
+            provider,
+            store.clone(),
+            sumi_data::CachePolicy::default(),
+        );
+        let eod_cfg = sumi_data::EodSyncConfig {
+            scope,
+            num_bars: bars_per_symbol,
+            max_symbols,
+            include_pit_bctc_check: true,
+            sync_pit_bctc_online: sync_bctc,
+            ..sumi_data::EodSyncConfig::default()
+        };
+        match rt.block_on(async move {
+            sumi_data::run_vn_eod_sync_pipeline(&svc, &eod_cfg, |prog| {
+                if !want_json {
+                    eprintln!(
+                        "  [sync-eod:{}] {}/{} ({} bars) — {}",
+                        prog.phase,
+                        prog.completed,
+                        prog.total,
+                        prog.updated_bars,
+                        prog.current_ticker
+                    );
+                }
+            })
+            .await
+        }) {
+            Ok(rep) => rep,
+            Err(err) => {
+                eprintln!("EOD sync error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    drop(store);
+
+    let live_sim_opt = build_autonomous_trader_sim_from_store(
+        Some(&db_path),
+        sumi_core::scanner::PitQuarterConfig::default(),
+    )
+    .ok()
+    .map(|sim| {
+        sim.run(&sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            end_ymd: (2099, 12, 31),
+            ..sumi_core::backtest::AutonomousSimConfig::default()
+        })
+    });
+
+    if want_json {
+        let payload = serde_json::json!({
+            "eodSync": sync_report,
+            "liveAsOfDate": live_sim_opt.as_ref().map(|r| &r.end_date),
+            "nineBallCeiling": live_sim_opt.as_ref().map(|r| &r.latest_nine_ball_ceiling),
+            "leadingBall": live_sim_opt.as_ref().map(|r| &r.latest_leading_ball),
+            "bbs20Pct": live_sim_opt.as_ref().map(|r| r.latest_bbs20_pct),
+            "availableCashT1Vnd": live_sim_opt.as_ref().map(|r| r.available_cash_t1_vnd),
+            "armedNextSessionOrders": live_sim_opt.as_ref().map(|r| &r.armed_next_session_orders),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!("=== Đồng Bộ Chốt Phiên 15:05 (Sumi EOD Pipeline) ===");
+        println!(
+            "  VNINDEX Master Clock: {} (Expected: {})",
+            sync_report.vnindex_latest_date.as_deref().unwrap_or("—"),
+            sync_report.expected_session_date
+        );
+        println!(
+            "  Synced Equities:      Splits={} ({} bars) | Unadjusted={} ({} bars) | Candidates={} | Failed={}",
+            sync_report.splits_synced_symbols,
+            sync_report.splits_bars_written,
+            sync_report.unadjusted_synced_symbols,
+            sync_report.unadjusted_bars_written,
+            sync_report.candidate_equities,
+            sync_report.failed_symbols
+        );
+        println!(
+            "  Self-Heal & PIT BCTC: HealedBars={} | PitRows={} (+{}) | Elapsed={}ms",
+            sync_report.healed_post_dividend_bars,
+            sync_report.total_pit_bctc_rows,
+            sync_report.pit_bctc_rows_upserted,
+            sync_report.elapsed_ms
+        );
+        if let Some(ref rep) = live_sim_opt {
+            print_armed_t1_order_sheet(rep);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_armed_t1_order_sheet(rep: &sumi_core::backtest::AutonomousSimReport) {
+    println!(
+        "\n=== Tờ Lệnh Sáng T+1 (Sau chốt phiên {} · 9 Bóng `{}` · Sức mua T+1: {:.0} VND) ===",
+        rep.end_date, rep.latest_nine_ball_ceiling, rep.available_cash_t1_vnd
+    );
+    if rep.armed_next_session_orders.is_empty() {
+        println!("  (Không có lệnh chờ khớp hoặc vị thế mở cho sáng T+1 — Cầm tiền quan sát)");
+        return;
+    }
+    for ord in &rep.armed_next_session_orders {
+        let chase_str = ord
+            .raw_max_ato_chase_vnd
+            .map_or_else(|| "—".to_owned(), |c| format!("≤ {c:.0}đ"));
+        println!(
+            "  #{:02} [{} · {}] {:<9} ({} · {}) | {} | Giá {:.0}đ (Trần ATO {}) | SL {:.0}đ | TP {:.0}đ",
+            ord.priority_rank,
+            ord.side,
+            ord.action_kind,
+            ord.ticker,
+            ord.pit_money_tier,
+            ord.playbook,
+            ord.tranche_label,
+            ord.raw_order_price_vnd,
+            chase_str,
+            ord.raw_stop_loss_vnd,
+            ord.raw_target_price_vnd,
+        );
+        println!("       ↳ {}", ord.rationale_vi);
+    }
+}
+
+fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
+    if has_flag(args, &["--help", "-h"]) {
+        println!(
+            "Usage: sumi sync-pit-bctc [--csv <path>] [--recompute-csv <path>] [--db <path>] [--out-csv <path>] [--from-year 2005] [--to-year 2026] [--no-gap-fill] [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let want_json = has_flag(args, &["--json"]);
+    let csv_in = flag_val(args, &["--csv"]).map(PathBuf::from);
+    let recompute_csv_in = flag_val(args, &["--recompute-csv"]).map(PathBuf::from);
+    let db_path = flag_val(args, &["--db"])
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cli_market_db_path);
+    let out_csv = flag_val(args, &["--out-csv"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("data/raw/bctc").join(sumi_data::DEFAULT_PIT_BCTC_CSV_FILENAME)
+        });
+    let from_year = flag_val(args, &["--from-year"])
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(2005);
+    let to_year = flag_val(args, &["--to-year"])
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(2026);
+    let skip_gap_fill = has_flag(args, &["--no-gap-fill"]);
+
+    let store = match sumi_data::SqliteMarketStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Market DB open error ({}): {err}", db_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(recomp_path) = recompute_csv_in {
+        return match sumi_data::recompute_pit_bctc_csv_and_hydrate(&recomp_path, &store) {
+            Ok(summary) => {
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                } else {
+                    println!("=== Sumi PIT Quarterly BCTC Recompute & Freeze ===");
+                    println!(
+                        "  Frozen CSV:      {} (SHA-256: {})",
+                        summary.csv_path, summary.csv_sha256
+                    );
+                    if let Some(ref mp) = summary.manifest_path {
+                        println!("  SHA-256 Manifest:{mp}");
+                    }
+                    println!("  Target DB:       {}", summary.db_path);
+                    println!(
+                        "  Hydrated rows:   {} ({} symbols | EPS YoY={} | ROE={})",
+                        summary.db_rows_upserted,
+                        summary.distinct_symbols,
+                        summary.records_with_eps_yoy,
+                        summary.records_with_roe
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("PIT BCTC CSV recompute error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+    }
+
+    if let Some(csv_path) = csv_in {
+        return match sumi_data::import_pit_bctc_csv_to_store(&csv_path, &store) {
+            Ok(summary) => {
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                } else {
+                    println!("=== Sumi PIT Quarterly BCTC Offline Import ===");
+                    println!(
+                        "  CSV source:      {} (SHA-256: {})",
+                        summary.csv_path, summary.csv_sha256
+                    );
+                    if let Some(ref mp) = summary.manifest_path {
+                        println!("  Manifest check:  VERIFIED ({mp})");
+                    }
+                    println!("  Target DB:       {}", summary.db_path);
+                    println!(
+                        "  Hydrated rows:   {} ({} symbols | EPS YoY={} | ROE={})",
+                        summary.db_rows_upserted,
+                        summary.distinct_symbols,
+                        summary.records_with_eps_yoy,
+                        summary.records_with_roe
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("PIT BCTC CSV import error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Tokio runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cfg = sumi_data::PitBctcSyncConfig {
+        from_year,
+        to_year,
+        out_csv_path: out_csv,
+        enable_targeted_gap_fill: !skip_gap_fill,
+        ..sumi_data::PitBctcSyncConfig::default()
+    };
+
+    rt.block_on(async move {
+        match sumi_data::sync_pit_bctc_online(&store, &cfg).await {
+            Ok(summary) => {
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "=== Sumi PIT Quarterly BCTC Sync & Freeze ({from_year} -> {to_year}) ==="
+                    );
+                    println!("  Frozen CSV:      {}", summary.csv_path);
+                    if let Some(ref mp) = summary.manifest_path {
+                        println!("  SHA-256 Manifest:{mp}");
+                    }
+                    println!("  CSV SHA-256:     {}", summary.csv_sha256);
+                    println!("  Target DB:       {}", summary.db_path);
+                    println!(
+                        "  Hydrated rows:   {} ({} symbols | EPS YoY={} | ROE={})",
+                        summary.db_rows_upserted,
+                        summary.distinct_symbols,
+                        summary.records_with_eps_yoy,
+                        summary.records_with_roe
+                    );
+                    println!("  Source counts:   {:?}", summary.source_breakdown);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("PIT BCTC online sync error: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
 fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
+    if has_flag(args, &["--help", "-h"]) {
+        println!(
+            "Usage: sumi autonomous-sim [--wfo] [--baseline] [--db <path>] [--out-dir <dir>] [--cash <vnd>] [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
     let want_baseline = has_flag(args, &["--baseline"]);
     let want_wfo = has_flag(args, &["--wfo"]);
     let want_json = has_flag(args, &["--json"]);
@@ -452,6 +848,15 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
     let cash = flag_val(args, &["--cash"])
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(1_000_000_000.0);
+
+    if out_dir.is_some() || has_flag(args, &["--heal-db"]) {
+        let heal_target = db_override
+            .clone()
+            .unwrap_or_else(default_cli_market_db_path);
+        if heal_target.is_file() {
+            let _ = sumi_data::SqliteMarketStore::open(&heal_target);
+        }
+    }
 
     let sim = match build_autonomous_trader_sim_from_store(
         db_override.as_deref(),
@@ -487,6 +892,16 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
             initial_cash_vnd: cash,
             ..sumi_core::backtest::AutonomousSimConfig::v321_baseline()
         });
+        let cand_c_v321_rep = sim.run(&sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            ..sumi_core::backtest::AutonomousSimConfig::v321_unified_cand_c()
+        });
+        let cand_a_u5_rep = sim.run(&sumi_core::backtest::AutonomousSimConfig {
+            initial_cash_vnd: cash,
+            u6_pit_fundamental_mode: sumi_core::backtest::PitFundamentalFilterMode::Off,
+            ..sumi_core::backtest::AutonomousSimConfig::default()
+        });
+        let ablation_ladder = sim.run_ablation_ladder(cash, &wfo.winning_config);
         if let Some(ref dir) = out_dir {
             let _ = std::fs::create_dir_all(dir);
             let _ = std::fs::write(
@@ -494,15 +909,33 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
                 serde_json::to_string_pretty(&wfo).unwrap_or_default(),
             );
             let _ = std::fs::write(
+                dir.join("ablation_ladder_report.json"),
+                serde_json::to_string_pretty(&ablation_ladder).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
                 dir.join("baseline_v321_report.json"),
                 serde_json::to_string_pretty(&baseline_rep).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                dir.join("cand_c_v321_report.json"),
+                serde_json::to_string_pretty(&cand_c_v321_rep).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                dir.join("cand_a_u5_report.json"),
+                serde_json::to_string_pretty(&cand_a_u5_rep).unwrap_or_default(),
             );
             let _ = std::fs::write(
                 dir.join("winning_unified_report.json"),
                 serde_json::to_string_pretty(&winning_rep).unwrap_or_default(),
             );
-            let acceptance_json =
-                build_acceptance_summary_json(&baseline_rep, &winning_rep, &stress_15bps_rep, &wfo);
+            let acceptance_json = build_acceptance_summary_json(
+                &baseline_rep,
+                &cand_c_v321_rep,
+                &winning_rep,
+                &stress_15bps_rep,
+                &wfo,
+                &ablation_ladder,
+            );
             let _ = std::fs::write(
                 dir.join("acceptance_summary_2010_2026.json"),
                 serde_json::to_string_pretty(&acceptance_json).unwrap_or_default(),
@@ -512,6 +945,28 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
             println!("{}", serde_json::to_string_pretty(&wfo).unwrap_or_default());
         } else {
             print_sim_summary("BASELINE v3.2.1 (Pre-Refinement)", &baseline_rep);
+            println!(
+                "\n=== {}-STEP PROGRESSIVE ABLATION LADDER (2010 -> 2026) ===",
+                ablation_ladder.steps.len()
+            );
+            for st_row in &ablation_ladder.steps {
+                println!(
+                    "  [{}] {}: NAV={:.0} VND ({:+.2}%, Δ={:+.2}%) | CAGR {:.2}% | MaxDD {:.2}% | Calmar {:.2} | PF {:.2} | Trades={} | C5={:+.2}% (Alpha {:+.2}%) | DIG2022Buys={}",
+                    st_row.step_id,
+                    st_row.label_vi,
+                    st_row.final_nav_vnd,
+                    st_row.total_return_pct,
+                    st_row.delta_return_vs_prev_pct,
+                    st_row.cagr_pct,
+                    st_row.max_drawdown_pct,
+                    st_row.calmar_ratio,
+                    st_row.profit_factor,
+                    st_row.total_closed_trades,
+                    st_row.c5_return_pct,
+                    st_row.c5_alpha_pct,
+                    st_row.dig_2022_buys,
+                );
+            }
             println!("\n=== WALK-FORWARD (IS -> OOS) MULTI-CYCLE FOLDS ===");
             for f in &wfo.folds {
                 println!(
@@ -676,6 +1131,7 @@ fn print_sim_summary(title: &str, rep: &sumi_core::backtest::AutonomousSimReport
             c.floor_lock_events,
         );
     }
+    print_armed_t1_order_sheet(rep);
 }
 
 fn compact_sim_report_json(rep: &sumi_core::backtest::AutonomousSimReport) -> serde_json::Value {
@@ -709,6 +1165,10 @@ fn compact_sim_report_json(rep: &sumi_core::backtest::AutonomousSimReport) -> se
         "initialCashVnd": rep.initial_cash_vnd,
         "finalNavVnd": rep.final_nav_vnd,
         "finalCashVnd": rep.final_cash_vnd,
+        "availableCashT1Vnd": rep.available_cash_t1_vnd,
+        "latestNineBallCeiling": rep.latest_nine_ball_ceiling,
+        "latestLeadingBall": rep.latest_leading_ball,
+        "latestBbs20Pct": rep.latest_bbs20_pct,
         "totalReturnPct": rep.total_return_pct,
         "cagrPct": rep.cagr_pct,
         "maxDrawdownPct": rep.max_drawdown_pct,
@@ -733,21 +1193,26 @@ fn compact_sim_report_json(rep: &sumi_core::backtest::AutonomousSimReport) -> se
         "cycleScores": rep.cycle_scores,
         "pitQuarterCount": rep.pit_quarter_count,
         "samplePitQuarters": rep.sample_pit_quarters,
+        "armedNextSessionOrders": rep.armed_next_session_orders,
         "sampleJournalHighlights": highlights,
     })
 }
 
 fn build_acceptance_summary_json(
     baseline_rep: &sumi_core::backtest::AutonomousSimReport,
+    cand_c_v321_rep: &sumi_core::backtest::AutonomousSimReport,
     winning_rep: &sumi_core::backtest::AutonomousSimReport,
     stress_15bps_rep: &sumi_core::backtest::AutonomousSimReport,
     wfo: &sumi_core::backtest::MultiCycleWalkForwardReport,
+    ablation_ladder: &sumi_core::backtest::AblationLadderReport,
 ) -> serde_json::Value {
     serde_json::json!({
         "asOfDate": winning_rep.end_date,
         "marketFocus": "100% Vietnam Stock Market (HOSE, HNX, UPCOM + VN30F1M)",
         "legacyV321Baseline": compact_sim_report_json(baseline_rep),
+        "candCV321Anchor": compact_sim_report_json(cand_c_v321_rep),
         "winningUnifiedMasterServant": compact_sim_report_json(winning_rep),
+        "ablationLadder": ablation_ladder,
         "slippage15BpsStressSummary": {
             "slippageBps": stress_15bps_rep.config.slippage_bps,
             "finalNavVnd": stress_15bps_rep.final_nav_vnd,
@@ -771,6 +1236,10 @@ fn print_help() {
          \n\
          COMMANDS:\n\
            sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (19 tools)\n\
+           sumi sync-eod [--scope ALL_VN|QMV60] [--bars 120]     Sync 15:05 EOD close (VNINDEX Master Clock + Splits +\n\
+                         [--max-symbols 500] [--sync-bctc]       Unadjusted + PIT BCTC check) & print T+1 Order Sheet\n\
+           sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\
+                              [--out-csv <path>] [--json]        Vietcap IQ + CafeF), freeze CSV+SHA256 & hydrate SQLite\n\
            sumi autonomous-sim [--baseline | --wfo]              Run 1-account VND multi-cycle simulator (2010 -> 2026)\n\
                                [--db <path>] [--out-dir <dir>] [--cash 1000000000] [--json]\n\
            sumi bridge status [--json]                           Inspect read-only Yumeko SQLite bridge & as_of dates\n\

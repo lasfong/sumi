@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod analog_cone;
 pub mod analytics;
+pub mod autonomous_inspector;
 pub mod backtest;
 pub mod broker;
 pub mod market;

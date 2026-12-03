@@ -993,9 +993,16 @@ async fn perform_oauth_refresh_locked(
         .append_pair("refresh_token", rt)
         .finish();
 
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if base_url.starts_with("http://127.0.0.1")
+        || base_url.starts_with("http://localhost")
+        || base_url.starts_with("http://[::1]")
+    {
+        builder = builder.no_proxy();
+    }
+    let http = builder
         .build()
         .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
@@ -1147,9 +1154,16 @@ impl DoraemiSyncTransport {
                 "Thiếu Bearer token Doraemi OAuth 2.1".to_owned(),
             ));
         }
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if normalized.starts_with("http://127.0.0.1")
+            || normalized.starts_with("http://localhost")
+            || normalized.starts_with("http://[::1]")
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         Ok(Self {
