@@ -899,6 +899,7 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
         let cand_a_u5_rep = sim.run(&sumi_core::backtest::AutonomousSimConfig {
             initial_cash_vnd: cash,
             u6_pit_fundamental_mode: sumi_core::backtest::PitFundamentalFilterMode::Off,
+            enable_u7_index_breadth_divergence_defense: false,
             ..sumi_core::backtest::AutonomousSimConfig::default()
         });
         let ablation_ladder = sim.run_ablation_ladder(cash, &wfo.winning_config);
@@ -1235,7 +1236,7 @@ fn print_help() {
         "Sumi Supercharts v{} — Headless QMV KT01 CLI & MCP Server\n\
          \n\
          COMMANDS:\n\
-           sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (19 tools)\n\
+           sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (20 tools)\n\
            sumi sync-eod [--scope ALL_VN|QMV60] [--bars 120]     Sync 15:05 EOD close (VNINDEX Master Clock + Splits +\n\
                          [--max-symbols 500] [--sync-bctc]       Unadjusted + PIT BCTC check) & print T+1 Order Sheet\n\
            sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\

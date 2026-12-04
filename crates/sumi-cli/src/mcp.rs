@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 stdio MCP Server (`sumi-mcp`, `protocolVersion = "2025-03-26"`).
 //!
-//! Exposes 19 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
-//! `14` `< 6 KB` `Sumi Agent` `v3.3.0` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
+//! Exposes 20 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
+//! `15` `< 6 KB` `Sumi Agent` `v3.3.0` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
 //! agents, Claude, and Codex.
 
 use std::io::{self, BufRead, Write};
@@ -88,13 +88,39 @@ pub fn handle_jsonrpc_line(
             "id": req_id,
             "result": {}
         }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": mcp_tool_definitions()
-            }
-        }),
+        "tools/list" => {
+            let blind_lock_active = std::env::var("SUMI_BLIND_LOCK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let tools = if blind_lock_active {
+                let all = mcp_tool_definitions();
+                let filtered: Vec<Value> = all
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| {
+                        matches!(
+                            t.get("name").and_then(Value::as_str).unwrap_or(""),
+                            "sumi_knowledge_search"
+                                | "sumi_skill_view"
+                                | "sumi_skill_propose_evolution"
+                                | "sumi_propose_trade_plan_overlay"
+                        )
+                    })
+                    .collect();
+                Value::Array(filtered)
+            } else {
+                mcp_tool_definitions()
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": tools
+                }
+            })
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params
@@ -433,11 +459,23 @@ pub fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["skill_name", "wfo_run_id", "patch_markdown"]
             }
+        },
+        {
+            "name": "sumi_pit_bctc_and_armed_orders",
+            "description": "Truy vấn BCTC Quý Point-in-Time nhân quả (IAS-33 EPS/ROE YoY, Thông tư 96/2020 +45d/+60d/+90d), cổng U6 chống pha loãng giấy & Tờ Lệnh Sáng T+1 (armedNextSessionOrders) của CAND_Q/CAND_K — bị khóa tuyệt đối khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Mã kiểm tra BCTC PIT (VD: HOSE:FPT)" },
+                    "as_of": { "type": "string", "description": "Ngày neo nhân quả YYYY-MM-DD (tùy chọn)" },
+                    "max_orders": { "type": "integer", "default": 6 }
+                }
+            }
         }
     ])
 }
 
-/// Guarantees every MCP tool response (`19/19` tools) serializes to **100% valid JSON**
+/// Guarantees every MCP tool response (`20/20` tools) serializes to **100% valid JSON**
 /// strictly `<= max_bytes` (`BUG-V32-012`), never slicing mid-token.
 fn shrink_json_value_step(v: &mut Value, max_arr_len: usize, max_str_bytes: usize) {
     match v {
@@ -744,7 +782,7 @@ mod tests {
         assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(init_resp["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
 
-        // 2. tools/list -> 5 legacy + 14 Sumi Agent = 19 tools!
+        // 2. tools/list -> 5 legacy + 15 Sumi Agent = 20 tools!
         let list_resp: Value = serde_json::from_str(
             &handle_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
@@ -755,7 +793,7 @@ mod tests {
         )
         .unwrap();
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 19);
+        assert_eq!(tools_arr.len(), 20);
 
         // 3. Legacy v3.1.0 tool `sumi_kt01_analyze_symbol` works identically
         let call_resp: Value = serde_json::from_str(
@@ -819,6 +857,10 @@ mod tests {
                 17,
                 r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","user_playbook":"S4","agent_playbook":"S10"}}}"#,
             ),
+            (
+                18,
+                r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"sumi_pit_bctc_and_armed_orders","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            ),
         ] {
             let resp_val: Value = serde_json::from_str(
                 &handle_jsonrpc_line(call_json, Some(&db_path), Some(tmp.path())).unwrap(),
@@ -876,6 +918,10 @@ mod tests {
             (
                 106,
                 r#"{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","user_playbook":"S4","agent_playbook":"S10"}}}"#,
+            ),
+            (
+                107,
+                r#"{"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"sumi_pit_bctc_and_armed_orders","arguments":{"symbol":"HOSE:FPT","max_orders":6}}}"#,
             ),
         ] {
             let raw = handle_jsonrpc_line(call_line, Some(&real_db), Some(tmp.path())).unwrap();

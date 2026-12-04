@@ -128,9 +128,10 @@ pub fn run() {
             commands::workspace::open_detached_window,
             commands::workspace::broadcast_sync_event,
             commands::workspace::take_pending_deeplink,
-            // Causal Bar Replay (+ Save/Resume Sessions v2.2 + True Blind Drill Wave 5)
+            // Causal Bar Replay (+ Save/Resume Sessions v2.2 + True Blind Drill Wave 5 + Campaign Dojo Replay v3.3)
             commands::replay::replay_start,
             commands::replay::replay_start_random_blind_drill,
+            commands::replay::replay_start_campaign_blind_drill,
             commands::replay::replay_reveal_blind_drill,
             commands::replay::replay_step,
             commands::replay::replay_jump,

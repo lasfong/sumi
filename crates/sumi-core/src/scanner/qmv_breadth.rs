@@ -136,6 +136,12 @@ pub struct QmvMarketBreadthBbReport {
     pub vnindex_uptrend: Option<bool>,
     #[serde(default)]
     pub vnindex_downtrend: Option<bool>,
+    #[serde(default)]
+    pub median_rs20_pct: f64,
+    #[serde(default)]
+    pub pct_beating_vni20: f64,
+    #[serde(default)]
+    pub index_breadth_divergence: bool,
     pub headline_vi: String,
 }
 
@@ -209,6 +215,18 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
     let mut inflow_active = 0usize;
     let mut z50_sum = 0.0_f64;
     let mut z50_cnt = 0usize;
+    let mut bbs_rs20_vals: Vec<f64> = Vec::with_capacity(96);
+    let mut beating_vni20 = 0usize;
+
+    let vni_ret20_pct_opt: Option<f64> = vnindex_candles.and_then(|vni| {
+        let v_slice = causal_slice(vni, cutoff_timestamp);
+        if v_slice.len() < 21 {
+            return None;
+        }
+        let vc = v_slice[v_slice.len() - 1].close;
+        let vc20 = v_slice[v_slice.len() - 21].close.max(1e-6);
+        Some(((vc - vc20) / vc20) * 100.0)
+    });
 
     for feed in feeds {
         let slice = causal_slice(feed.candles, cutoff_timestamp);
@@ -241,6 +259,14 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         let include_in_bbs = !has_dt1_dt2_universe
             || matches!(feed.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2);
         if include_in_bbs {
+            if let Some(vni_r20) = vni_ret20_pct_opt {
+                let stk_c20 = slice[last_idx - 20].close.max(1e-6);
+                let rs20_pct = ((last_c.close - stk_c20) / stk_c20) * 100.0 - vni_r20;
+                bbs_rs20_vals.push(rs20_pct);
+                if rs20_pct > 0.0 {
+                    beating_vni20 += 1;
+                }
+            }
             let closes: Vec<f64> = slice.iter().map(|b| b.close).collect();
             let sma20 = compute_sma_slices(&closes, 20);
             let sma50 = compute_sma_slices(&closes, 50);
@@ -379,7 +405,21 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         MarketSentimentState::HealthyAccumulation
     };
 
-    let exposure_ceiling = if let Some((vni_uptrend, vni_downtrend)) = vni_trend_state {
+    let pct_beating_vni20 = pct(beating_vni20, bbs_rs20_vals.len());
+    let median_rs20_pct = if bbs_rs20_vals.is_empty() {
+        0.0
+    } else {
+        let mid = bbs_rs20_vals.len() / 2;
+        bbs_rs20_vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        bbs_rs20_vals[mid]
+    };
+    let index_breadth_divergence = bbs_rs20_vals.len() >= 15
+        && vni_trend_state.is_some_and(|(up, _)| up)
+        && vni_ret20_pct_opt.is_some_and(|r| r >= 2.0)
+        && pct_beating_vni20 < 32.0
+        && median_rs20_pct <= -3.0;
+
+    let mut exposure_ceiling = if let Some((vni_uptrend, vni_downtrend)) = vni_trend_state {
         if n20_denom == 0
             || guard_change_red_alert
             || post_distribution_bull_trap
@@ -418,6 +458,18 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         MarketExposureCeiling::FullThreeThirds
     };
 
+    // U7 (`Chặng 5B` Single-Brain Parity with `CAND_Q`): Causal narrow pillar-driven `Index-Breadth Divergence` defense (`Kéo trụ xanh vỏ đỏ lòng`)
+    if index_breadth_divergence {
+        if exposure_ceiling == MarketExposureCeiling::FullThreeThirds {
+            exposure_ceiling = MarketExposureCeiling::TwoThirds;
+        } else if exposure_ceiling == MarketExposureCeiling::TwoThirds
+            && bbs50_pct < 48.0
+            && median_rs20_pct <= -4.0
+        {
+            exposure_ceiling = MarketExposureCeiling::OneThird;
+        }
+    }
+
     let headline_vi = if guard_change_red_alert {
         "BÁO ĐỘNG ĐỎ 'ĐỔI GÁC' (DT3 gãy sau kéo nóng + DT1 suy yếu) → Cầm 100% Tiền mặt (0/3)!"
             .to_owned()
@@ -425,6 +477,13 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         format!(
             "BẪY PHÂN PHỐI ĐỈNH: BBS200 neo cao {:.0}% nhưng BBS20 tụt về {:.0}% → Hạ về 0/3 Tiền mặt!",
             bbs200_pct, bbs20_pct
+        )
+    } else if index_breadth_divergence {
+        format!(
+            "CẢNH BÁO PHÂN KỲ KÉO TRỤ (U7 Xanh vỏ đỏ lòng): VNINDEX tăng nhưng {:.0}% CP tụt lại (Median RS20 {:+.1}%) → Hạ trần vốn {}.",
+            100.0 - pct_beating_vni20,
+            median_rs20_pct,
+            exposure_ceiling.code()
         )
     } else if saturation_warning {
         format!(
@@ -470,6 +529,202 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         max_exposure_pct: exposure_ceiling.max_pct(),
         vnindex_uptrend: vni_trend_state.map(|(up, _)| up),
         vnindex_downtrend: vni_trend_state.map(|(_, dn)| dn),
+        median_rs20_pct,
+        pct_beating_vni20,
+        index_breadth_divergence,
         headline_vi,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_candle(day: i64, close: f64) -> Candle {
+        Candle {
+            timestamp: 1_700_000_000 + day * 86_400,
+            date_label: format!("D{day}"),
+            open: close * 0.996,
+            high: close * 1.006,
+            low: close * 0.992,
+            close,
+            volume: 500_000.0,
+        }
+    }
+
+    #[test]
+    fn chang5b_u7_index_breadth_divergence_steps_down_live_ceiling_identically_to_cand_q() {
+        // VNINDEX surges +6% over last 20 sessions well above rising SMA20 & SMA50 (`vni_uptrend = true`)
+        let vni: Vec<Candle> = (0..60)
+            .map(|d| {
+                let px = if d < 40 {
+                    1_200.0 + (d as f64) * 1.5
+                } else {
+                    1_260.0 + ((d - 40) as f64) * 4.2
+                };
+                mk_candle(d, px)
+            })
+            .collect();
+
+        // Case 1 (`3/3 -> 2/3`): 4 mega-cap pillars surge +11%, 8 midcaps drift +0.8% (above SMA20/SMA50),
+        // and 8 weak midcaps slip -1.5% below SMA20 -> BBS20 = 60% (in [48%, 80%), pre-U7 ceiling = 3/3),
+        // while 80% of DT1+DT2 lag VNINDEX (`pct_beating = 20% < 32%`, `median_rs20 <= -5%`).
+        let mut series: Vec<(String, QmvMoneyTier, Vec<Candle>)> = Vec::new();
+        for idx in 0..20 {
+            let sym = format!("SYM{idx:02}");
+            let tier = if idx < 8 {
+                QmvMoneyTier::Dt1
+            } else {
+                QmvMoneyTier::Dt2
+            };
+            let bars: Vec<Candle> = (0..60)
+                .map(|d| {
+                    let px = if idx < 4 {
+                        50_000.0 + (d as f64) * 280.0
+                    } else if idx < 12 {
+                        if d < 40 {
+                            30_000.0 + (d as f64) * 80.0
+                        } else {
+                            33_200.0 + ((d - 40) as f64) * 12.0
+                        }
+                    } else if d < 40 {
+                        30_000.0 + (d as f64) * 80.0
+                    } else {
+                        33_100.0 - ((d - 40) as f64) * 25.0
+                    };
+                    mk_candle(d, px)
+                })
+                .collect();
+            series.push((sym, tier, bars));
+        }
+        let feeds: Vec<QmvUniverseSymbolFeed<'_>> = series
+            .iter()
+            .map(|(sym, tier, bars)| QmvUniverseSymbolFeed {
+                symbol: sym.as_str(),
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                money_tier: *tier,
+                candles: bars.as_slice(),
+                raw_unadjusted_close: Some(35_000.0),
+            })
+            .collect();
+
+        let rep = compute_qmv_market_breadth_bb_with_vnindex(
+            &feeds,
+            Some(&vni),
+            None,
+            Some(60.0),
+            false,
+            false,
+        );
+        assert!(
+            rep.index_breadth_divergence,
+            "Expected U7 index_breadth_divergence to fire when VNINDEX surges while 80% of DT1+DT2 lag: pct_beating={:.1}%, median_rs20={:+.2}%",
+            rep.pct_beating_vni20, rep.median_rs20_pct
+        );
+        assert_eq!(
+            rep.exposure_ceiling,
+            MarketExposureCeiling::TwoThirds,
+            "U7 must step down 3/3 -> 2/3 under narrow mega-cap pillar distortion (bbs20={:.1}%, bbs50={:.1}%)",
+            rep.bbs20_pct,
+            rep.bbs50_pct
+        );
+        assert!(rep.headline_vi.contains("U7"));
+
+        // Case 2 (`2/3 -> 1/3`): BBS20 = 40% (in [34%, 48%), pre-U7 ceiling = 2/3) and BBS50 < 48%, median_rs20 <= -4% -> steps down to 1/3
+        let mut weaker_series: Vec<(String, QmvMoneyTier, Vec<Candle>)> = Vec::new();
+        for idx in 0..20 {
+            let sym = format!("WK{idx:02}");
+            let tier = if idx < 8 {
+                QmvMoneyTier::Dt1
+            } else {
+                QmvMoneyTier::Dt2
+            };
+            let bars: Vec<Candle> = (0..60)
+                .map(|d| {
+                    let px = if idx < 4 {
+                        50_000.0 + (d as f64) * 280.0
+                    } else if idx < 8 {
+                        if d < 40 {
+                            30_000.0 + (d as f64) * 80.0
+                        } else {
+                            33_200.0 + ((d - 40) as f64) * 10.0
+                        }
+                    } else if d < 35 {
+                        34_000.0 - (d as f64) * 40.0
+                    } else {
+                        32_600.0 - ((d - 35) as f64) * 35.0
+                    };
+                    mk_candle(d, px)
+                })
+                .collect();
+            weaker_series.push((sym, tier, bars));
+        }
+        let weaker_feeds: Vec<QmvUniverseSymbolFeed<'_>> = weaker_series
+            .iter()
+            .map(|(sym, tier, bars)| QmvUniverseSymbolFeed {
+                symbol: sym.as_str(),
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                money_tier: *tier,
+                candles: bars.as_slice(),
+                raw_unadjusted_close: Some(32_000.0),
+            })
+            .collect();
+        let rep_weak = compute_qmv_market_breadth_bb_with_vnindex(
+            &weaker_feeds,
+            Some(&vni),
+            None,
+            Some(55.0),
+            false,
+            false,
+        );
+        assert!(rep_weak.index_breadth_divergence);
+        assert_eq!(
+            rep_weak.exposure_ceiling,
+            MarketExposureCeiling::OneThird,
+            "U7 must step down 2/3 -> 1/3 when bbs50 < 48% and median_rs20 <= -4% (bbs20={:.1}%, bbs50={:.1}%, med_rs20={:+.2}%)",
+            rep_weak.bbs20_pct,
+            rep_weak.bbs50_pct,
+            rep_weak.median_rs20_pct
+        );
+
+        // Case 3 (Broad bull rally): 14/20 stocks outperform VNINDEX -> U7 stays false and ceiling stays 3/3
+        let mut broad_series: Vec<(String, QmvMoneyTier, Vec<Candle>)> = Vec::new();
+        for idx in 0..20 {
+            let sym = format!("BR{idx:02}");
+            let bars: Vec<Candle> = (0..60)
+                .map(|d| {
+                    let px = if idx < 14 {
+                        40_000.0 + (d as f64) * 260.0
+                    } else {
+                        32_000.0 - (d as f64) * 15.0
+                    };
+                    mk_candle(d, px)
+                })
+                .collect();
+            broad_series.push((sym, QmvMoneyTier::Dt1, bars));
+        }
+        let broad_feeds: Vec<QmvUniverseSymbolFeed<'_>> = broad_series
+            .iter()
+            .map(|(sym, tier, bars)| QmvUniverseSymbolFeed {
+                symbol: sym.as_str(),
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                money_tier: *tier,
+                candles: bars.as_slice(),
+                raw_unadjusted_close: Some(45_000.0),
+            })
+            .collect();
+        let rep_broad = compute_qmv_market_breadth_bb_with_vnindex(
+            &broad_feeds,
+            Some(&vni),
+            None,
+            Some(70.0),
+            false,
+            false,
+        );
+        assert!(!rep_broad.index_breadth_divergence);
+        assert_eq!(
+            rep_broad.exposure_ceiling,
+            MarketExposureCeiling::FullThreeThirds
+        );
     }
 }

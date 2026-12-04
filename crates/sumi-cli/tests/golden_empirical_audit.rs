@@ -935,8 +935,8 @@ console.log(`PARITY_OK:${totalBars}`);
         assert!(String::from_utf8_lossy(&out.stdout).contains("PARITY_OK:"));
     }
 
-    // 2. All 19/19 MCP Tools <= 6 KB Valid JSON (`BUG-V32-012`)
-    let all_19_calls = [
+    // 2. All 20/20 MCP Tools <= 6 KB Valid JSON (`BUG-V32-012` + `Chặng 5A`)
+    let all_20_calls = [
         ("sumi_kt01_analyze_symbol", json!({"ticker": "HOSE:FPT"})),
         ("sumi_mtf_screen", json!({"scope": "QMV30", "limit": 15})),
         (
@@ -998,9 +998,13 @@ console.log(`PARITY_OK:${totalBars}`);
             "sumi_skill_propose_evolution",
             json!({"action": "list_proposals"}),
         ),
+        (
+            "sumi_pit_bctc_and_armed_orders",
+            json!({"symbol": "HOSE:FPT", "max_orders": 6}),
+        ),
     ];
-    assert_eq!(all_19_calls.len(), 19);
-    for (idx, (tool_name, args)) in all_19_calls.iter().enumerate() {
+    assert_eq!(all_20_calls.len(), 20);
+    for (idx, (tool_name, args)) in all_20_calls.iter().enumerate() {
         let req = json!({
             "jsonrpc": "2.0",
             "id": 2000 + idx,
@@ -1437,7 +1441,7 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
 
     assert_eq!(
         wfo_val["winningCandidate"]["candidateId"].as_str(),
-        Some("CAND_K_U6_VETO_8_TS4_BUF12")
+        Some("CAND_Q_U7_BREADTH_DIV_RANK_CONVICTION_8_TS4_BUF12")
     );
     let stitched_alpha = wfo_val["stitchedOosSummary"]["alphaVsVnindexPct"]
         .as_f64()
@@ -1446,7 +1450,7 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
         .as_f64()
         .unwrap_or(100.0);
     assert!(
-        stitched_alpha >= 10.0 && stitched_dd <= 20.0,
+        stitched_alpha >= 20.0 && stitched_dd <= 18.5,
         "Stitched 2014-2026 OOS must beat VNINDEX with controlled DD (alpha={stitched_alpha:.2}%, dd={stitched_dd:.2}%)"
     );
 
@@ -1455,12 +1459,12 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
     let win_dd = winning_val["maxDrawdownPct"].as_f64().unwrap_or(100.0);
     let win_pf = winning_val["profitFactor"].as_f64().unwrap_or(0.0);
     assert!(
-        win_ret >= 560.0 && win_cagr >= 11.8 && win_dd <= 17.5 && win_pf >= 2.20,
-        "CAND_K U6 16y invariants violated: ret={win_ret:.2}% cagr={win_cagr:.2}% dd={win_dd:.2}% pf={win_pf:.2}"
+        win_ret >= 720.0 && win_cagr >= 13.2 && win_dd <= 18.5 && win_pf >= 2.40,
+        "CAND_Q U7+U6 16y invariants violated: ret={win_ret:.2}% cagr={win_cagr:.2}% dd={win_dd:.2}% pf={win_pf:.2}"
     );
 
     let steps = ablation_val["steps"].as_array().expect("ablation steps");
-    assert_eq!(steps.len(), 7, "Expected 7-step ablation ladder (B0..U6)");
+    assert_eq!(steps.len(), 8, "Expected 8-step ablation ladder (B0..U7)");
     for st in steps {
         assert_eq!(
             st["dig2022Buys"].as_u64(),
@@ -1472,9 +1476,24 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
     let u5_dd = steps[5]["maxDrawdownPct"].as_f64().unwrap_or(100.0);
     let u6_ret = steps[6]["totalReturnPct"].as_f64().unwrap_or(0.0);
     let u6_dd = steps[6]["maxDrawdownPct"].as_f64().unwrap_or(100.0);
+    let u7_ret = steps[7]["totalReturnPct"].as_f64().unwrap_or(0.0);
+    let u7_pf = steps[7]["profitFactor"].as_f64().unwrap_or(0.0);
     assert!(
         u6_ret - u5_ret >= 80.0 && u6_dd < u5_dd,
         "U6 PIT BCTC must expand return by >= +80% and reduce MaxDD vs U5 (U5={u5_ret:.2}%/{u5_dd:.2}% -> U6={u6_ret:.2}%/{u6_dd:.2}%)"
+    );
+    assert!(
+        u7_ret - u6_ret >= 150.0 && u7_pf >= 2.40,
+        "U7 Index-Breadth Divergence + Pure Rank Conviction must expand return by >= +150% over U6 with PF >= 2.40 (U6={u6_ret:.2}% -> U7={u7_ret:.2}%, pf={u7_pf:.2})"
+    );
+    let cand_a_u5_path = evidence_dir.join("cand_a_u5_report.json");
+    let cand_a_u5_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cand_a_u5_path).unwrap()).unwrap();
+    let cand_a_nav = cand_a_u5_val["finalNavVnd"].as_f64().unwrap_or(0.0);
+    let step_u5_nav = steps[5]["finalNavVnd"].as_f64().unwrap_or(-100.0);
+    assert!(
+        (cand_a_nav - step_u5_nav).abs() < 1.0,
+        "cand_a_u5_report.json ({cand_a_nav:.2}) must match Ablation Step 5 U5 ({step_u5_nav:.2}) 1:1"
     );
 
     // 2. Verify Chặng 3A Armed Next-Session Order Sheet (`armedNextSessionOrders`) invariants
@@ -1623,4 +1642,198 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
         kt01.verdict.pit_fundamental_u6.is_some() && kt01.verdict.u3_technical_gate.is_some(),
         "KT01GateVerdictV1 must embed causal U6 PIT BCTC and U3 RS/Anti-Chase gate summaries"
     );
+}
+
+/// `GOLDEN-09`: Sumi `v3.3.0` (`Chặng 4B + Chặng 5A + Chặng 5B`) End-to-End Gate:
+/// 1. Spawns isolated `sumi mcp` subprocess with `SUMI_BLIND_LOCK=1` and proves `tools/list` & `tools/call`
+///    strictly exclude/block `sumi_pit_bctc_and_armed_orders` (0% spoiler in Blind Dojo Drill).
+/// 2. Verifies `sumi_pit_bctc_and_armed_orders` returns `<= 6 KB` valid JSON with `symbolPitBctc`,
+///    `macroRegime.indexBreadthDivergence`, and `armedNextSessionOrders`.
+/// 3. Verifies `Forward Shadow Scorecard v2` (`seal_daily_shadow_batch`) scans the `PIT DT1+DT2` universe,
+///    enforces `0` stale bars & `60`-session burn-in target, and round-trips immutably across devices.
+/// 4. Verifies `YumekoReadOnlyBridge::available_qmv_real_symbols()` opens strictly read-only (`PRAGMA query_only = ON`).
+#[test]
+fn golden_09_v330_chang4b_5a_5b_scorecard_blind_lock_and_qmv_real_audit() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Subprocess `sumi mcp` under `SUMI_BLIND_LOCK=1` (zero unsafe env mutation in test runner!)
+    let sumi_bin = env!("CARGO_BIN_EXE_sumi");
+    let mut child = Command::new(sumi_bin)
+        .arg("mcp")
+        .env("SUMI_BLIND_LOCK", "1")
+        .env("SUMI_DATA_DIR", tmp.path())
+        .env("SUMI_CONFIG_DIR", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sumi mcp under SUMI_BLIND_LOCK=1");
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"sumi_pit_bctc_and_armed_orders","arguments":{{"symbol":"HOSE:FPT"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().expect("wait sumi mcp");
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let blind_tools = lines[0]["result"]["tools"].as_array().expect("tools list");
+    assert_eq!(
+        blind_tools.len(),
+        4,
+        "SUMI_BLIND_LOCK=1 tools/list must expose ONLY the 4 non-DB tools, got {blind_tools:?}"
+    );
+    assert!(
+        blind_tools
+            .iter()
+            .all(|t| t["name"].as_str() != Some("sumi_pit_bctc_and_armed_orders")),
+        "sumi_pit_bctc_and_armed_orders MUST be excluded when SUMI_BLIND_LOCK=1"
+    );
+    assert_eq!(lines[1]["result"]["isError"], true);
+    let err_txt = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(err_txt.contains("BLIND_DRILL_LOCK"));
+
+    // 2. Verify `YumekoReadOnlyBridge::available_qmv_real_symbols()` read-only invariant if available
+    let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+    if bridge.is_available() {
+        let qmv_syms = bridge
+            .available_qmv_real_symbols()
+            .expect("available_qmv_real_symbols");
+        assert!(
+            qmv_syms.len() >= 40 && qmv_syms.contains("FPT"),
+            "Expected >= 40 real QMV symbols including FPT from read-only Yumeko SQLite, got {}",
+            qmv_syms.len()
+        );
+    }
+
+    // 3. Real DB (isolated TempDir copy) empirical check for `sumi_pit_bctc_and_armed_orders` & Chặng 4B Scorecard v2
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let market_copy = tmp.path().join("sumi_market_g09.db");
+    std::fs::copy(&real_db, &market_copy).expect("copy sumi_market.db");
+    let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open market copy");
+    let _ = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store);
+
+    let mcp_call = json!({
+        "jsonrpc": "2.0",
+        "id": 901,
+        "method": "tools/call",
+        "params": {
+            "name": "sumi_pit_bctc_and_armed_orders",
+            "arguments": { "symbol": "HOSE:FPT", "as_of": "2026-11-30", "max_orders": 6 }
+        }
+    });
+    let raw_mcp =
+        handle_jsonrpc_line(&mcp_call.to_string(), Some(&market_copy), Some(tmp.path())).unwrap();
+    assert!(
+        raw_mcp.len() <= 6_144,
+        "Full JSON-RPC envelope must remain <= 6 KB (got {} bytes)",
+        raw_mcp.len()
+    );
+    let parsed_mcp: Value = serde_json::from_str(&raw_mcp).unwrap();
+    assert_eq!(parsed_mcp["result"]["isError"], false);
+    let sc = &parsed_mcp["result"]["structuredContent"];
+    assert_eq!(sc["symbolPitBctc"]["ticker"].as_str(), Some("HOSE:FPT"));
+    assert_eq!(
+        sc["symbolPitBctc"]["u6Gate"]["passed"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        sc["symbolPitBctc"]["u6Gate"]["u6Passed"].as_bool(),
+        Some(true)
+    );
+    assert!(sc["macroRegime"]["indexBreadthDivergence"].is_boolean());
+    assert!(sc["armedNextSessionOrders"].is_array());
+
+    // Boundary check: max_orders = 0 returns empty armedNextSessionOrders without error, and invalid symbol errors cleanly
+    let zero_ord_call = json!({
+        "jsonrpc": "2.0",
+        "id": 902,
+        "method": "tools/call",
+        "params": {
+            "name": "sumi_pit_bctc_and_armed_orders",
+            "arguments": { "symbol": "HOSE:FPT", "as_of": "2026-11-30", "max_orders": 0 }
+        }
+    });
+    let zero_ord_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line(
+            &zero_ord_call.to_string(),
+            Some(&market_copy),
+            Some(tmp.path()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(zero_ord_resp["result"]["isError"], false);
+    assert_eq!(
+        zero_ord_resp["result"]["structuredContent"]["armedNextSessionOrders"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    let bad_sym_call = json!({
+        "jsonrpc": "2.0",
+        "id": 903,
+        "method": "tools/call",
+        "params": {
+            "name": "sumi_pit_bctc_and_armed_orders",
+            "arguments": { "symbol": ":::" }
+        }
+    });
+    let bad_sym_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line(
+            &bad_sym_call.to_string(),
+            Some(&market_copy),
+            Some(tmp.path()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_sym_resp["result"]["isError"], true);
+
+    // Seal PIT DT1+DT2 daily shadow batch & verify cross-device sync export/merge
+    let brain_a = tmp.path().join("brain_a");
+    let brain_b = tmp.path().join("brain_b");
+    let mem_a = sumi_agent_memory::SumiAgentMemoryStore::open(&brain_a, None).unwrap();
+    let mem_b = sumi_agent_memory::SumiAgentMemoryStore::open(&brain_b, None).unwrap();
+    let receipt = mem_a
+        .seal_daily_shadow_batch(&store, Some("2026-11-30"), "live_eod")
+        .expect("seal Chặng 4B PIT DT1+DT2 batch");
+    assert!(
+        receipt.pit_universe_scanned >= 50,
+        "Expected >= 50 Zero-Stale-Bar PIT DT1+DT2 symbols scanned, got {}",
+        receipt.pit_universe_scanned
+    );
+    let dash_a = mem_a.get_forward_scorecard_dashboard("live_eod").unwrap();
+    assert_eq!(dash_a.burn_in_target_sessions, 60);
+    assert_eq!(dash_a.stale_bars_count, 0);
+    assert!(dash_a.sha256_all_verified);
+
+    let exported = mem_a.export_forward_shadow_scorecard_for_sync().unwrap();
+    assert!(!exported.is_empty());
+    let merged_cnt = mem_b
+        .merge_forward_shadow_entries_immutable(&exported)
+        .unwrap();
+    assert_eq!(merged_cnt, exported.len());
+    let dash_b = mem_b.get_forward_scorecard_dashboard("live_eod").unwrap();
+    assert_eq!(dash_b.total_sealed_entries, dash_a.total_sealed_entries);
+    assert!(dash_b.sha256_all_verified);
 }

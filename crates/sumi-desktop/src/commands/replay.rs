@@ -383,7 +383,7 @@ pub async fn replay_start(
     for &cand_iv in &tracked_intervals {
         let series = SeriesKey::new(&sym, cand_iv, Adjustment::Splits);
         let mut cand_bars = svc
-            .get_bars_instant(&BarsRequest::init(series.clone(), 4_000))
+            .get_bars_instant(&BarsRequest::init(series.clone(), 8_000))
             .await
             .map(|p| p.bars)
             .unwrap_or_default();
@@ -622,6 +622,193 @@ pub async fn replay_start_random_blind_drill(
 
     let real_venue_enforce_t2 =
         crate::commands::broker::infer_venue_for_ticker(&real_ticker).is_vn_cash_equity();
+    {
+        let mut rg = state.replay.lock().await;
+        *rg = Some(ReplayRuntime {
+            ticker: real_ticker,
+            interval: chosen_iv,
+            tracked_intervals: vec![chosen_iv],
+            base_bars: scaled_bars.clone(),
+            base_candles: base_candles.clone(),
+            raw_base_bars: Some(raw_bars),
+            controller,
+            speed_multiplier: 1.0,
+            blind_drill: Some(drill_meta.clone()),
+        });
+    }
+
+    let broker_snapshot = reset_replay_broker_for_blind_drill(
+        &state,
+        &alias_code,
+        chosen_iv,
+        scaled_bars,
+        base_candles,
+        cut_idx,
+        real_venue_enforce_t2,
+    )
+    .await?;
+
+    Ok(ReplaySnapshotResponse {
+        active: true,
+        status,
+        ticker: alias_code,
+        interval: chosen_iv.as_str().to_owned(),
+        tracked_intervals: vec![chosen_iv.as_str().to_owned()],
+        cursor_index: cut_idx,
+        total_bars,
+        cutoff_timestamp_ms: cutoff_ms,
+        speed_multiplier: 1.0,
+        visible_bars,
+        stepped_bar: None,
+        stepped_bars_by_interval: HashMap::new(),
+        cutoff_bar,
+        prev_cutoff_close,
+        vn_band: None,
+        triggered_alerts: Vec::new(),
+        broker: Some(broker_snapshot),
+        blind_drill: Some(drill_meta.masked_for_ui()),
+    })
+}
+
+pub(crate) fn resolve_campaign_blind_drill_cut_index(
+    raw_bars: &[OhlcvBar],
+    ticker_label: &str,
+    anchor_timestamp_ms: i64,
+    step_back_one_bar: bool,
+) -> DesktopResult<(usize, f64)> {
+    if raw_bars.len() < 15 {
+        return Err(DesktopError::Validation(format!(
+            "Mã {} không đủ nến lịch sử (cần >= 15 nến) để mở Dojo Replay chiến dịch",
+            ticker_label
+        )));
+    }
+    let anchor_ms = if anchor_timestamp_ms.abs() < 100_000_000_000 {
+        anchor_timestamp_ms.saturating_mul(1_000)
+    } else {
+        anchor_timestamp_ms
+    };
+    let anchor_day = anchor_ms.div_euclid(86_400_000);
+    let raw_cut = if step_back_one_bar {
+        // `anchor_ms` is `BUY_LO_1` morning execution -> select the last bar strictly before `anchor_day`
+        let first_at_or_after =
+            raw_bars.partition_point(|b| b.timestamp.div_euclid(86_400_000) < anchor_day);
+        first_at_or_after.saturating_sub(1)
+    } else {
+        // `anchor_ms` is `signal_bar_ts` -> select the bar at or before `anchor_day` (zero look-ahead on gaps!)
+        let first_after =
+            raw_bars.partition_point(|b| b.timestamp.div_euclid(86_400_000) <= anchor_day);
+        first_after.saturating_sub(1)
+    };
+    let max_cut = raw_bars.len().saturating_sub(2);
+    let cut_idx = raw_cut.clamp(5.min(max_cut), max_cut);
+    let raw_cut_bar = raw_bars[cut_idx];
+    let price_scale = if raw_cut_bar.close.is_finite() && raw_cut_bar.close > 0.0 {
+        100.0 / raw_cut_bar.close
+    } else {
+        1.0
+    };
+    Ok((cut_idx, price_scale))
+}
+
+/// Chặng 5A: 1-Click Campaign Dojo Replay — launches a True Blind Replay Drill anchored at the
+/// EOD signal bar immediately preceding a historical campaign's `BUY_LO_1` execution (`step_back_one_bar = true`)
+/// or directly on `signal_bar_ts` (`step_back_one_bar = false`), normalizing prices to `100.00`
+/// and shifting timestamps so the user can spar causally against `CAND_Q / CAND_K` with 0% spoiler!
+#[tauri::command]
+pub async fn replay_start_campaign_blind_drill(
+    state: State<'_, AppState>,
+    ticker: String,
+    interval: Option<String>,
+    anchor_timestamp_ms: i64,
+    step_back_one_bar: Option<bool>,
+) -> DesktopResult<ReplaySnapshotResponse> {
+    let sym = SymbolKey::parse(&ticker)?;
+    let chosen_iv: Interval = interval
+        .as_deref()
+        .unwrap_or("1D")
+        .parse()
+        .unwrap_or(Interval::D1);
+    let step_back = step_back_one_bar.unwrap_or(true);
+
+    let store = state.market_store.clone();
+    let sym_clone = sym.clone();
+    let raw_bars = tokio::task::spawn_blocking(move || -> DesktopResult<Vec<OhlcvBar>> {
+        let series = SeriesKey::new(&sym_clone, chosen_iv, Adjustment::Splits);
+        let page = store
+            .query_bars(&series, BarQueryMode::Init, 8_000)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if page.bars.len() < 15 {
+            return Err(DesktopError::Validation(format!(
+                "Mã {} không đủ nến lịch sử (cần >= 15 nến) để mở Dojo Replay chiến dịch",
+                sym_clone.ticker()
+            )));
+        }
+        Ok(page.bars)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    let (cut_idx, price_scale) = resolve_campaign_blind_drill_cut_index(
+        &raw_bars,
+        &sym.ticker(),
+        anchor_timestamp_ms,
+        step_back,
+    )?;
+    let raw_cut_bar = raw_bars[cut_idx];
+    let anchor_ms = if anchor_timestamp_ms.abs() < 100_000_000_000 {
+        anchor_timestamp_ms.saturating_mul(1_000)
+    } else {
+        anchor_timestamp_ms
+    };
+    let time_shift_ms = compute_blind_time_shift_ms(raw_bars[0].timestamp);
+    let scaled_bars = scale_and_shift_ohlcv_bars(&raw_bars, price_scale, time_shift_ms);
+    let base_candles: Vec<Candle> = scaled_bars
+        .iter()
+        .map(|b| b.to_core_candle(chosen_iv))
+        .collect();
+
+    let mut rng_state = Utc::now()
+        .timestamp_nanos_opt()
+        .map(|n| n as u64)
+        .unwrap_or(0x554D_495F_5633_005A)
+        ^ (anchor_ms as u64);
+    if rng_state == 0 {
+        rng_state = 0x554D_495F_5633_005A;
+    }
+    let alias_num = 1000 + (splitmix64_next(&mut rng_state) % 9000);
+    let alias_code = format!("MÃ ẨN #{alias_num:04}");
+    let real_ticker = sym.ticker();
+    let cut_date = Utc
+        .timestamp_millis_opt(raw_cut_bar.timestamp)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let drill_meta = BlindDrillMeta {
+        enabled: true,
+        alias_code: alias_code.clone(),
+        price_scale,
+        revealed: false,
+        real_ticker: real_ticker.clone(),
+        cut_date,
+        time_shift_ms,
+    };
+
+    let mut controller = ReplayController::new();
+    controller.start_at_base_index(&base_candles, cut_idx);
+
+    let visible_bars = scaled_bars[..=cut_idx].to_vec();
+    let cutoff_bar = scaled_bars.get(cut_idx).copied();
+    let prev_cutoff_close = cut_idx
+        .checked_sub(1)
+        .and_then(|i| scaled_bars.get(i))
+        .map(|b| b.close);
+    let cutoff_ms = cutoff_bar.map(|b| b.timestamp);
+    let total_bars = scaled_bars.len();
+    let status = controller.status;
+    let real_venue_enforce_t2 =
+        crate::commands::broker::infer_venue_for_ticker(&real_ticker).is_vn_cash_equity();
+
     {
         let mut rg = state.replay.lock().await;
         *rg = Some(ReplayRuntime {
@@ -1593,5 +1780,65 @@ mod tests {
             fired.is_empty(),
             "Real ticker alert must NEVER fire during unrevealed Blind Drill!"
         );
+    }
+
+    #[test]
+    fn chang5a_campaign_blind_drill_cut_steps_back_before_buy_lo1_and_never_leaks_on_holiday_gap() {
+        let step = 86_400_000_i64;
+        let base = 1_704_067_200_000_i64; // 2024-01-01 UTC
+
+        // 1. Short history (< 15 bars) rejects cleanly
+        let short_bars: Vec<OhlcvBar> = (0..10)
+            .map(|i| OhlcvBar::new(base + i * step, 50_000.0, 51_000.0, 49_500.0, 50_500.0, 1e5))
+            .collect();
+        assert!(
+            resolve_campaign_blind_drill_cut_index(&short_bars, "HOSE:FPT", base + 6 * step, true)
+                .is_err()
+        );
+
+        // 2. Build 30 daily bars with a 4-day holiday gap between index 14 (day 14) and index 15 (day 19)
+        let bars: Vec<OhlcvBar> = (0..30)
+            .map(|i| {
+                let day_off = if i < 15 { i } else { i + 4 };
+                let close = 40_000.0 + (i as f64) * 500.0;
+                OhlcvBar::new(
+                    base + day_off * step,
+                    close * 0.99,
+                    close * 1.01,
+                    close * 0.98,
+                    close,
+                    250_000.0,
+                )
+            })
+            .collect();
+
+        // BUY_LO_1 on index 15 (day 19) with step_back = true -> lands on index 14 (day 14 EOD signal bar), scaled to 100.00!
+        let (cut_step, scale_step) =
+            resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", bars[15].timestamp, true)
+                .unwrap();
+        assert_eq!(cut_step, 14);
+        assert!((bars[cut_step].close * scale_step - 100.0).abs() < 1e-9);
+
+        // Direct signal bar in seconds (`< 100_000_000_000`) with step_back = false -> lands on index 14
+        let sig_sec = bars[14].timestamp / 1_000;
+        let (cut_sig, _) =
+            resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", sig_sec, false).unwrap();
+        assert_eq!(cut_sig, 14);
+
+        // Holiday gap timestamp (day 16, between bar 14 and bar 15) with step_back = false -> MUST stay on bar 14 (zero future leak!)
+        let holiday_ts = base + 16 * step;
+        let (cut_gap, _) =
+            resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", holiday_ts, false).unwrap();
+        assert_eq!(cut_gap, 14);
+
+        // Boundary clamps: index 0 clamps to >= 5, far future clamps to <= len - 2 (leaves >= 1 forward bar to step)
+        let (cut_early, _) =
+            resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", bars[0].timestamp, true)
+                .unwrap();
+        assert_eq!(cut_early, 5);
+        let (cut_late, _) =
+            resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", base + 999 * step, false)
+                .unwrap();
+        assert_eq!(cut_late, bars.len() - 2);
     }
 }

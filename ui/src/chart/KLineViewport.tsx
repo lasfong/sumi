@@ -291,6 +291,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const inspectedAutonomousCampaign = useWorkspaceStore((s) => s.inspectedAutonomousCampaign)
   const stepAutonomousCampaignEvent = useWorkspaceStore((s) => s.stepAutonomousCampaignEvent)
   const clearAutonomousCampaignOverlay = useWorkspaceStore((s) => s.clearAutonomousCampaignOverlay)
+  const startCampaignDojoBlindDrill = useWorkspaceStore((s) => s.startCampaignDojoBlindDrill)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
@@ -2514,6 +2515,26 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const buyEv = evs.find((e) => e.actionKind === 'BUY_LO_1') ?? evs[0]
+                        const sigTs =
+                          buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
+                            ? buyEv.signalBarTsMs
+                            : null
+                        void startCampaignDojoBlindDrill(camp, sigTs)
+                      }}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer active:scale-[0.97]"
+                      style={{
+                        backgroundColor: 'rgba(139, 92, 246, 0.18)',
+                        borderColor: 'rgba(167, 139, 250, 0.45)',
+                        color: '#C4B5FD',
+                      }}
+                      title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay): Mở phòng tập mù chuẩn hóa 100.00 ngay tại cây nến EOD trước BUY_LO_1"
+                    >
+                      🥋 Dojo Replay
+                    </button>
                     <button
                       type="button"
                       disabled={focusedIdx <= 0}

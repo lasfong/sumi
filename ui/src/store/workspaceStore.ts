@@ -458,6 +458,10 @@ export interface WorkspaceState {
   setReplayBlindMode: (blind: boolean) => void
   startReplay: (cutTimestampMs?: number | null) => Promise<void>
   startRandomBlindDrill: (theme?: string) => Promise<void>
+  startCampaignDojoBlindDrill: (
+    campaign: AutonomousCampaignDto,
+    signalTimestampMs?: number | null,
+  ) => Promise<void>
   revealBlindDrill: () => Promise<void>
   stepReplay: (delta: number) => Promise<void>
   jumpReplay: (targetTimestampMs: number) => Promise<void>
@@ -2013,6 +2017,56 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       )
     } catch (err) {
       get().pushToast('error', `Không thể khởi động Blind Drill: ${String(err)}`)
+    }
+  },
+
+  startCampaignDojoBlindDrill: async (campaign, signalTimestampMs) => {
+    try {
+      const slot = get().activeSlotId
+      const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
+      const savedOrigin =
+        curPane && !curPane.ticker.startsWith('MÃ ẨN')
+          ? {
+              slotId: curPane.slotId,
+              ticker: curPane.ticker,
+              interval: curPane.interval,
+              showVnBands: curPane.showVnBands,
+            }
+          : get().preBlindDrillState
+      const hasDirectSignalBar = Boolean(
+        signalTimestampMs && signalTimestampMs > 0 && signalTimestampMs < campaign.entryTimestampMs,
+      )
+      const anchorMs = hasDirectSignalBar ? (signalTimestampMs as number) : campaign.entryTimestampMs
+      const snap = await api.replayStartCampaignBlindDrill(
+        campaign.ticker,
+        anchorMs,
+        !hasDirectSignalBar,
+        '1D',
+      )
+      set((s) => ({
+        inspectedAutonomousCampaign: null,
+        bottomDockMaximized: false,
+        preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
+        panes: s.panes.map((p) =>
+          p.slotId === slot
+            ? { ...p, ticker: snap.ticker, interval: '1D', showVnBands: false }
+            : p,
+        ),
+        replay: snap,
+        replayBlindMode: true,
+        replaySelectingCut: false,
+        replayPlaying: false,
+        replaySteppedBar: null,
+        replayStepEvent: null,
+        replayResetNonce: s.replayResetNonce + 1,
+        broker: snap.broker ?? s.broker,
+      }))
+      get().pushToast(
+        'success',
+        `🥋 Luyện Tập Mù Chiến Dịch #${campaign.campaignId} (${snap.ticker} · Chuẩn hóa 100.00 ngay trước nến BUY_LO_1)`,
+      )
+    } catch (err) {
+      get().pushToast('error', `Không thể mở Dojo Replay chiến dịch: ${String(err)}`)
     }
   },
 

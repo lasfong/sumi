@@ -13,6 +13,10 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sumi_agent_memory::{
+    ForwardShadowEntryDto, SumiAgentMemoryStore, default_agent_brain_dir,
+    verify_forward_entry_integrity,
+};
 use sumi_data::{
     sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir, write_private_file_0600,
 };
@@ -107,6 +111,8 @@ pub struct CliMergeReport {
     pub merged_replay_sessions: usize,
     pub merged_saved_screens: usize,
     pub merged_symbol_flags: usize,
+    #[serde(default)]
+    pub merged_forward_scorecard: usize,
     pub applied_tombstones: usize,
 }
 
@@ -561,7 +567,7 @@ fn build_bundle_from_conn(conn: &Connection, device_id: &str) -> Result<BundleEn
         }
     }
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "kvEntries": kv_entries,
         "watchlists": watchlists,
         "layouts": layouts,
@@ -575,6 +581,18 @@ fn build_bundle_from_conn(conn: &Connection, device_id: &str) -> Result<BundleEn
         "symbolFlags": symbol_flags,
         "tombstones": tombstones,
     });
+    if let Some(data_dir) = conn.path().and_then(|p| Path::new(p).parent()) {
+        let brain_dir = default_agent_brain_dir(Some(data_dir));
+        if brain_dir.join("sumi_agent_memory.sqlite").is_file()
+            && let Ok(mem) = SumiAgentMemoryStore::open(&brain_dir, None)
+            && let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync()
+            && !entries.is_empty()
+            && let Ok(entries_val) = serde_json::to_value(&entries)
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("forwardShadowScorecard".to_owned(), entries_val);
+        }
+    }
     let payload_sha256 = canonical_sha256_value(&payload)?;
     Ok(BundleEnvelope {
         schema_version: SUMI_WORKSPACE_BUNDLE_SCHEMA_V1.to_owned(),
@@ -598,6 +616,18 @@ fn verify_bundle(bundle: &BundleEnvelope) -> Result<(), String> {
             "SHA-256 mismatch (expected {}, got {computed})",
             bundle.payload_sha256
         ));
+    }
+    if let Some(fsc_val) = bundle.payload.get("forwardShadowScorecard") {
+        let entries: Vec<ForwardShadowEntryDto> =
+            serde_json::from_value(fsc_val.clone()).map_err(|e| e.to_string())?;
+        for e in &entries {
+            if !verify_forward_entry_integrity(e) {
+                return Err(format!(
+                    "Lỗi toàn vẹn SHA-256 bản ghi Sổ Tiền Kiểm ({})",
+                    e.entry_id
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -928,6 +958,21 @@ fn merge_bundle_into_conn(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+
+    if let Some(fsc_val) = bundle.payload.get("forwardShadowScorecard") {
+        let entries: Vec<ForwardShadowEntryDto> =
+            serde_json::from_value(fsc_val.clone()).map_err(|e| e.to_string())?;
+        if !entries.is_empty()
+            && let Some(data_dir) = conn.path().and_then(|p| Path::new(p).parent())
+        {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            let mem = SumiAgentMemoryStore::open(&brain_dir, None).map_err(|e| e.to_string())?;
+            report.merged_forward_scorecard = mem
+                .merge_forward_shadow_entries_immutable(&entries)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
     Ok(report)
 }
 

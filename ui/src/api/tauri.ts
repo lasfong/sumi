@@ -751,6 +751,28 @@ export async function replayStartRandomBlindDrill(
   })
 }
 
+export async function replayStartCampaignBlindDrill(
+  ticker: string,
+  anchorTimestampMs: number,
+  stepBackOneBar = true,
+  interval: IntervalKey = '1D',
+): Promise<ReplaySnapshotResponse> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.replayStartCampaignBlindDrill(
+      ticker,
+      anchorTimestampMs,
+      stepBackOneBar,
+      interval,
+    )
+  }
+  return invoke<ReplaySnapshotResponse>('replay_start_campaign_blind_drill', {
+    ticker,
+    interval,
+    anchorTimestampMs,
+    stepBackOneBar,
+  })
+}
+
 export async function replayRevealBlindDrill(): Promise<ReplaySnapshotResponse> {
   if (!isTauriRuntime()) return webFallbackApi.replayRevealBlindDrill()
   return invoke<ReplaySnapshotResponse>('replay_reveal_blind_drill')

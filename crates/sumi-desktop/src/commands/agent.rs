@@ -394,7 +394,7 @@ pub async fn agent_chat_turn_cmd(
     Ok(AgentChatTurnResponseDto {
         reply_markdown: final_offline_md,
         runtime_mode: "deterministic_offline".to_owned(),
-        model_used: "sumi-rust-advisor-v3.2".to_owned(),
+        model_used: "sumi-rust-advisor-v3.3".to_owned(),
         tool_calls: vec![
             "sumi_symbol_6step_diagnosis".to_owned(),
             "sumi_propose_trade_plan_overlay".to_owned(),

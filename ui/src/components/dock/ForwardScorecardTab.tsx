@@ -75,7 +75,7 @@ export const ForwardScorecardTab: React.FC = () => {
       setDashboard(fresh)
       pushToast(
         'success',
-        `Đã đóng dấu SHA-256 ngày ${receipt.asOfDate} (9-Ball ${receipt.nineBallCeiling}): ${receipt.sealedActionable} Mua · ${receipt.sealedWaitLimit} Chờ Limit · ${receipt.sealedHardVeto} Hard Veto`,
+        `Đã đóng dấu SHA-256 ngày ${receipt.asOfDate} (9-Ball ${receipt.nineBallCeiling} · PIT ${receipt.pitUniverseScanned ?? 80} mã): ${receipt.sealedActionable} Mua (${receipt.candKArmedSealed ?? 0} lệnh T+1) · ${receipt.sealedWaitLimit} Chờ Limit · ${receipt.sealedHardVeto} Hard Veto`,
       )
     } catch (err) {
       pushToast('error', `Đóng dấu lô EOD thất bại: ${String(err)}`)
@@ -218,10 +218,10 @@ export const ForwardScorecardTab: React.FC = () => {
             disabled={busyAction !== null}
             onClick={() => void handleSealDailyBatch()}
             className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#089981] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-            title="Quét toàn bộ rổ QMV60 (DT1 + DT2) cuối phiên hôm nay và niêm phong bất biến SHA-256 vào Sổ Tiền Kiểm"
+            title="Niêm phong trực tiếp vũ trụ PIT DT1 + DT2 (U1..U7 + Tờ Lệnh Sáng T+1) cuối phiên hôm nay bằng SHA-256 bất biến & đồng bộ Doraemi đa máy"
           >
             <ShieldCheck className="w-3 h-3 shrink-0" />
-            <span>{busyAction === 'seal_batch' ? 'Đang niêm phong...' : 'Đóng Dấu Lô EOD Hôm Nay'}</span>
+            <span>{busyAction === 'seal_batch' ? 'Đang niêm phong...' : 'Đóng Dấu PIT & Lệnh T+1 Hôm Nay'}</span>
           </button>
 
           <button
@@ -292,9 +292,32 @@ export const ForwardScorecardTab: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center gap-3 text-[10.5px]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Thử lửa 60 phiên: </span>
+                  <strong>
+                    {dashboard.distinctSealedDays}/{dashboard.burnInTargetSessions ?? 60}
+                  </strong>
+                  <span
+                    className="inline-block w-14 h-1.5 rounded overflow-hidden"
+                    style={{ backgroundColor: 'rgba(148, 163, 184, 0.25)' }}
+                    title={`Tiến độ thử lửa: ${(dashboard.burnInProgressPct ?? 0).toFixed(0)}%`}
+                  >
+                    <span
+                      className="block h-full bg-[#089981]"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, dashboard.burnInProgressPct ?? (dashboard.distinctSealedDays / 60) * 100))}%`,
+                      }}
+                    />
+                  </span>
+                  <span style={{ color: 'var(--tv-text-muted)' }}>
+                    ({dashboard.totalSealedEntries} lệnh · ⚡T+1: {dashboard.candKArmedEntriesCount ?? 0})
+                  </span>
+                </span>
                 <span>
-                  <span style={{ color: 'var(--tv-text-secondary)' }}>Phiên niêm phong: </span>
-                  <strong>{dashboard.distinctSealedDays}</strong> ({dashboard.totalSealedEntries} lệnh)
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Nến trễ: </span>
+                  <strong style={{ color: (dashboard.staleBarsCount ?? 0) === 0 ? '#089981' : '#F23645' }}>
+                    {dashboard.staleBarsCount ?? 0}
+                  </strong>
                 </span>
                 <span>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Hit T+3/10/20: </span>

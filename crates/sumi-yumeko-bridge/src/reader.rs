@@ -13,7 +13,7 @@
 //! 5. **Clean-Slate Graceful Degradation:** When `yumeko-app.sqlite` is absent on a fresh Windows/Mac
 //!    installation, returns `available = false` with zero errors.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -424,6 +424,55 @@ impl YumekoReadOnlyBridge {
             Some(p) => open_strict_readonly_sqlite(p),
             None => Ok(None),
         }
+    }
+
+    /// Returns the `O(1)` lookup set of all uppercase ticker symbols (`~57` symbols, including those
+    /// outside `QMV60`) that have authentic `qmv_real` Blackbox / Active-Money / Foreign-Flow rows
+    /// across `yumeko-app.sqlite` and `qmv-shared.sqlite`, opening each database at most **once**
+    /// in strict read-only mode (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+    pub fn available_qmv_real_symbols(&self) -> BridgeResult<HashSet<String>> {
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        let mut syms = HashSet::new();
+
+        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if !table_exists(conn, "qmv_compact_rows")? {
+                continue;
+            }
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT UPPER(TRIM(entity))
+                 FROM qmv_compact_rows
+                 WHERE family IN (
+                     'technical_metrics',
+                     'active_money',
+                     'foreign_flow',
+                     'symbol_foreign_flow_current'
+                 )
+                   AND entity IS NOT NULL
+                   AND TRIM(entity) <> ''",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for sym in rows.flatten() {
+                if !sym.is_empty() {
+                    syms.insert(sym);
+                }
+            }
+            let has_mkt_idx: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE family = 'market_index' LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_mkt_idx {
+                syms.insert("VNINDEX".to_owned());
+            }
+        }
+
+        Ok(syms)
     }
 
     /// Inspects Yumeko DB availability, latest PIT `as_of` dates, and table coverage.
@@ -3006,5 +3055,55 @@ mod tests {
             .map(|v| v.period.as_str())
             .collect();
         assert_eq!(periods_jun, vec!["Q1/2026", "Q4/2025"]);
+    }
+
+    #[test]
+    fn chang5b_available_qmv_real_symbols_unions_primary_and_shared_ro_beyond_qmv60() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary_path = tmp.path().join("yumeko-app.sqlite");
+        let shared_path = tmp.path().join("qmv-shared.sqlite");
+        for (p, entities) in [
+            (&primary_path, &["fpt", "ANV", "CSV"][..]),
+            (&shared_path, &["HPG", "BMP", "DRC"][..]),
+        ] {
+            let rw = Connection::open(p).unwrap();
+            rw.execute_batch(
+                "CREATE TABLE qmv_compact_rows (
+                    family TEXT NOT NULL,
+                    entity TEXT,
+                    content_date TEXT,
+                    values_json TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for e in entities {
+                rw.execute(
+                    "INSERT INTO qmv_compact_rows (family, entity, content_date, values_json)
+                     VALUES ('technical_metrics', ?1, '2026-11-30', '[100.0]')",
+                    params![e],
+                )
+                .unwrap();
+            }
+        }
+        let bridge = YumekoReadOnlyBridge::new(primary_path, Some(shared_path));
+        // Enforce query_only = ON invariant on both connections
+        for conn_opt in [
+            bridge.open_readonly_conn().unwrap(),
+            bridge.open_readonly_qmv_shared_conn().unwrap(),
+        ] {
+            let conn = conn_opt.expect("ro conn");
+            let qo: i64 = conn
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap();
+            assert_eq!(qo, 1);
+        }
+        let set = bridge.available_qmv_real_symbols().unwrap();
+        for expected in ["FPT", "HPG", "ANV", "CSV", "BMP", "DRC"] {
+            assert!(
+                set.contains(expected),
+                "Expected {expected} in available_qmv_real_symbols(), got {set:?}"
+            );
+        }
+        assert_eq!(set.len(), 6);
     }
 }

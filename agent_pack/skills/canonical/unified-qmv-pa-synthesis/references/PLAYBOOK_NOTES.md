@@ -24,12 +24,12 @@ Khi 3 trụ cột cho tín hiệu khác nhau, Sumi Agent **BẮT BUỘC** tuân 
 3. **Tầng 3 (Đồng Thuận Tam Hợp `S10`):** Khi Tầng 1 & 2 xanh đèn: `QMV >= 3★ (không Kém hơn)` + `Medio Uptrend` (ngoài No-Man's Land) + `Nukida 123BO / CHoCH / 2/3 Breakout` + `Vol >= SMA5` + `R:R > 1.0` $\rightarrow$ **`TAM_HOP_LONG_TRIGGER`**!
 
 ## 3. Thích Ứng Song Hành 2 Chế Độ Vi Cấu Trúc Sàn
-| Thuộc tính | **Cổ phiếu Cơ sở VN (`S1..S10` — `T+2` Long-Only)** | **Phái sinh `VN30F1M` & Crypto (`S11` — `T+0` 2 Chiều)** |
+| Thuộc tính | **Cổ phiếu Cơ sở VN (`S1..S10` — `T+2` Long-Only, `0 -> 8` CP)** | **Phái sinh `VN30F1M` & Crypto (`S11` — `T+0` 2 Chiều)** |
 | :--- | :--- | :--- |
-| **Chiều giao dịch** | Chỉ `Long` (cấm Short cơ sở, tuân biên độ `±7%/±10%/±15%`) | Đánh cả `Long` & `Short` theo xu hướng `HTF` + Ngón Tay `>= 2.5R` |
-| **Đi vốn** | Chia **3 Lô `1/3 – 1/3 – 1/3`** (`max_pyramiding = 3`), bội số `100` cổ | Định cỡ theo **`1.0%–2.0% NAV / (1R * 100.000đ)`** (`ký quỹ >= 17%`) |
-| **Phòng thủ `SL`** | **2 tầng:** Lô 2 gãy hỗ trợ gần giá vốn $\rightarrow$ **`Cắt 1/2`** phần khả dụng `T+2`; mất `Medio Keylevel (2 nến)` / `2 nến < SMA50` $\rightarrow$ Thoát `100%` | **1 tầng đứt khoát:** Ngay dưới/trên `Điểm 3` (`1R`); chạm **`+1.0R`** tự dời `SL` về **`Breakeven`**; hủy `Limit` nếu chạy bỏ xa **`>= 1.5R`** |
-| **Gồng lãi** | Bỏ TP cứng `12%`, trailing `2/3` sóng parabolic (`>= +28%`) & thoát cấu trúc | Chốt theo `Optimal Fixed R` (`2R–3R`) hoặc `Medio Keylevel` đối diện |
+| **Chiều giao dịch** | Chỉ `Long` (cấm Short cơ sở, tuân biên độ động `±5%/±7%/±10%/±15%` `U2`) | Đánh cả `Long` & `Short` theo xu hướng `HTF` + Ngón Tay `>= 2.5R` |
+| **Đi vốn & Tờ Lệnh Sáng** | Chia **3 Lô `1/3 – 1/3 – 1/3`**, bội số `100` CP, `RAW VND`, trần đuổi `ATO <= +1.5%` | Định cỡ theo **`1.0%–2.0% NAV / (1R * 100.000đ)`** (`ký quỹ >= 17%`) |
+| **Phòng thủ `SL` & `Time-Stop`** | **`Time-Stop T+4`** cho nổ xịt (`S5, S10`); **`Cắt cứu hộ`** lô khả dụng `T+2`; `2 nến < SMA50` (đệm Vol cạn `1.2%`) thoát lõi | **1 tầng đứt khoát:** Ngay dưới/trên `Điểm 3` (`1R`); chạm **`+1.0R`** tự dời `SL` về **`Breakeven`**; hủy `Limit` ở **`>= 1.5R`** |
+| **Gồng lãi & Cổng BCTC** | Chặn lỗ/pha loãng `U6 BCTC PIT IAS-33`, hạ trần kéo trụ `U7`, chốt `50%` tại `2/3` sóng (`>= +28%`) | Chốt theo `Optimal Fixed R` (`2R–3R`) hoặc `Medio Keylevel` đối diện |
 
 ## 4. Luật Thống Kê Bất Biến: Cách Ly `"Vào Sai Quy Tắc"` (`Quarantine`)
 - Trong Nhật ký & Đấu trường **`Bạn vs. Sumi Agent` (`sumi_compare_with_user`)**, mọi giao dịch vi phạm quy tắc (`is_rule_violation_quarantined = true`, như không đặt SL lúc mở lệnh hoặc FOMO vào `Hộp 7`) được tách riêng thành **`Chi phí Rò rỉ Kỷ luật (Discipline Leak VND)`** để phân định rõ: *cần sửa chiến lược hay cần sửa kỷ luật thực thi!*

@@ -26,6 +26,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValu
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sumi_agent_memory::{
+    ForwardShadowEntryDto, SumiAgentMemoryStore, default_agent_brain_dir,
+    verify_forward_entry_integrity,
+};
 use sumi_data::{
     open_url_in_system_browser, sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir,
     sumi_data_dir, write_private_file_0600, yumeko_config_dir,
@@ -151,6 +155,8 @@ pub struct SumiWorkspacePayloadV1 {
     pub saved_screens: Vec<SavedScreenRecord>,
     #[serde(default)]
     pub symbol_flags: Vec<SymbolFlagRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_shadow_scorecard: Vec<ForwardShadowEntryDto>,
     pub tombstones: Vec<SyncTombstoneRecord>,
 }
 
@@ -184,6 +190,17 @@ impl SumiWorkspaceBundleV1 {
             .filter(|kv| !is_secret_kv_key(&kv.key))
             .collect();
 
+        let mut forward_shadow_scorecard = Vec::new();
+        if let Some(data_dir) = store.path().parent() {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            if brain_dir.join("sumi_agent_memory.sqlite").is_file()
+                && let Ok(mem) = SumiAgentMemoryStore::open(&brain_dir, None)
+                && let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync()
+            {
+                forward_shadow_scorecard = entries;
+            }
+        }
+
         let payload = SumiWorkspacePayloadV1 {
             kv_entries,
             watchlists: store.list_watchlists()?,
@@ -196,6 +213,7 @@ impl SumiWorkspaceBundleV1 {
             replay_sessions: store.list_replay_sessions()?,
             saved_screens: store.list_saved_screens()?,
             symbol_flags: store.list_symbol_flags()?,
+            forward_shadow_scorecard,
             tombstones: store.list_tombstones()?,
         };
         let payload_val = serde_json::to_value(&payload)?;
@@ -209,7 +227,8 @@ impl SumiWorkspaceBundleV1 {
         })
     }
 
-    /// Fail-closed SHA-256 verification before touching any local SQLite state.
+    /// Fail-closed SHA-256 verification (both bundle envelope AND per-entry Forward Shadow Scorecard SHA-256)
+    /// before touching any local SQLite state.
     pub fn verify_integrity(&self) -> DesktopResult<()> {
         if self.schema_version != SUMI_WORKSPACE_BUNDLE_SCHEMA_V1 {
             return Err(DesktopError::Validation(format!(
@@ -217,13 +236,38 @@ impl SumiWorkspaceBundleV1 {
                 self.schema_version
             )));
         }
+        let expected = self.payload_sha256.trim().to_ascii_lowercase();
         let payload_val = serde_json::to_value(&self.payload)?;
         let computed = canonical_sha256_value(&payload_val)?;
-        if computed != self.payload_sha256.trim().to_ascii_lowercase() {
-            return Err(DesktopError::Validation(format!(
-                "Lỗi kiểm chứng toàn vẹn SHA-256 gói đồng bộ (mong đợi {}, thực tế {computed})",
-                self.payload_sha256
-            )));
+        if computed != expected {
+            let mut matched_explicit_empty = false;
+            if self.payload.forward_shadow_scorecard.is_empty()
+                && let Value::Object(mut map) = payload_val
+            {
+                map.insert(
+                    "forwardShadowScorecard".to_owned(),
+                    Value::Array(Vec::new()),
+                );
+                if let Ok(alt_sha) = canonical_sha256_value(&Value::Object(map))
+                    && alt_sha == expected
+                {
+                    matched_explicit_empty = true;
+                }
+            }
+            if !matched_explicit_empty {
+                return Err(DesktopError::Validation(format!(
+                    "Lỗi kiểm chứng toàn vẹn SHA-256 gói đồng bộ (mong đợi {}, thực tế {computed})",
+                    self.payload_sha256
+                )));
+            }
+        }
+        for entry in &self.payload.forward_shadow_scorecard {
+            if !verify_forward_entry_integrity(entry) {
+                return Err(DesktopError::Validation(format!(
+                    "Lỗi kiểm chứng toàn vẹn SHA-256 bản ghi Sổ Tiền Kiểm ({})",
+                    entry.entry_id
+                )));
+            }
         }
         Ok(())
     }
@@ -248,6 +292,8 @@ pub struct WorkspaceMergeReport {
     pub merged_saved_screens: usize,
     #[serde(default)]
     pub merged_symbol_flags: usize,
+    #[serde(default)]
+    pub merged_forward_scorecard: usize,
     pub applied_tombstones: usize,
 }
 
@@ -465,6 +511,16 @@ pub fn merge_bundle_into_store(
         }
         workspace.set_symbol_flag_with_ts(fl)?;
         report.merged_symbol_flags += 1;
+    }
+
+    // 13. Merge Immutable SHA-256 Forward Shadow Scorecard (`Chặng 4B`, 60-Session Burn-In Ledger)
+    if !bundle.payload.forward_shadow_scorecard.is_empty() {
+        let brain_dir = default_agent_brain_dir(Some(data_dir));
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        report.merged_forward_scorecard = mem
+            .merge_forward_shadow_entries_immutable(&bundle.payload.forward_shadow_scorecard)
+            .map_err(|e| DesktopError::Validation(e.to_string()))?;
     }
 
     if workspace.list_watchlists()?.is_empty() {
@@ -2684,6 +2740,305 @@ mod tests {
         let mac_wls = mac_ws.list_watchlists().unwrap();
         assert!(mac_wls.iter().any(|w| w.id == "wl_cloud"));
         assert!(mac_wls.iter().any(|w| w.id == "wl_win_local"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn chang4b_forward_shadow_scorecard_syncs_immutably_across_mac_and_windows_vault_doraemi()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_data = tmp.path().join("mac_data");
+        let mac_cfg = tmp.path().join("mac_cfg");
+        let win_data = tmp.path().join("win_data");
+        let win_cfg = tmp.path().join("win_cfg");
+        let shared_vault = tmp.path().join("vault");
+        fs::create_dir_all(&mac_data).unwrap();
+        fs::create_dir_all(&mac_cfg).unwrap();
+        fs::create_dir_all(&win_data).unwrap();
+        fs::create_dir_all(&win_cfg).unwrap();
+        fs::create_dir_all(&shared_vault).unwrap();
+
+        let sumi_cred = shared_vault.join("sumi_doraemi_credentials.json");
+        let yumeko_cred = shared_vault.join("yumeko_doraemi_credentials.json");
+
+        // Local loopback Doraemi `/sync/v1/{push,pull}` mock server inside TempDir test
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let remote_items: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let remote_clone = remote_items.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let store = remote_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(65_536);
+                    let mut chunk = [0_u8; 8192];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let first = hdr_str.lines().next().unwrap_or("");
+                    let body_str = String::from_utf8_lossy(
+                        &buf[hdr_end..(hdr_end + content_len).min(buf.len())],
+                    );
+                    let (status_line, resp_body) = if first.starts_with("POST /sync/v1/push") {
+                        let parsed: Value = serde_json::from_str(&body_str)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        let mut guard = store.lock().unwrap();
+                        let mut ins = 0usize;
+                        if let Some(arr) = parsed.get("items").and_then(Value::as_array) {
+                            for it in arr {
+                                let seq = (guard.len() + 1) as i64;
+                                let mut row = it.clone();
+                                if let Some(obj) = row.as_object_mut() {
+                                    obj.insert("revision_seq".to_owned(), serde_json::json!(seq));
+                                }
+                                guard.push(row);
+                                ins += 1;
+                            }
+                        }
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "inserted": ins,
+                                "updated": 0,
+                                "skipped_identical": 0,
+                                "head_revision_seq": guard.len() as i64
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /sync/v1/pull") {
+                        let guard = store.lock().unwrap();
+                        let bundles: Vec<Value> = guard
+                            .iter()
+                            .filter(|it| it["entity_kind"] == DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+                            .cloned()
+                            .collect();
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "items": bundles,
+                                "head_revision_seq": guard.len() as i64
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Seal Doraemi credentials inside VaultEnvelopeV1 (AES-256-GCM, URL_SAFE_NO_PAD, AAD="doraemi_sync")
+        let creds = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "drm_at_valid_chang4b".to_owned(),
+            refresh_token: Some("drm_rt_chang4b".to_owned()),
+            client_id: Some("cli_yumeko_shared".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::hours(1)).to_rfc3339()),
+            scope: Some("sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "mac-workstation".to_owned(),
+            updated_at: None,
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &creds).unwrap();
+
+        // 1. Machine A (Mac) seals an OPEN_PENDING CAND_K T+1 entry in agent_brain/sumi_agent_memory.sqlite
+        let mac_ws = WorkspaceStore::open(mac_data.join("sumi_workspace.db")).unwrap();
+        let mac_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&mac_data)), None).unwrap();
+        let sha_fpt = sumi_agent_memory::compute_forward_entry_sha256(
+            "live_eod",
+            "2026-11-28",
+            "HOSE:FPT",
+            "ACTIONABLE_LONG",
+            "LIMIT_TOUCH_LINE",
+            "2/3",
+            135_000.0,
+            Some(135_000.0),
+            Some(128_000.0),
+            Some(150_000.0),
+        );
+        let mac_entry = ForwardShadowEntryDto {
+            entry_id: "fsc_live_eod_2026-11-28_FPT_cand_k_t1".to_owned(),
+            seal_mode: "live_eod".to_owned(),
+            seal_date: "2026-11-28".to_owned(),
+            sealed_at_ms: 1_764_316_800_000,
+            ticker: "HOSE:FPT".to_owned(),
+            money_tier: "DT1".to_owned(),
+            source_actor: "cand_k_armed_t1".to_owned(),
+            strategy_id: "S10".to_owned(),
+            verdict_kind: "ACTIONABLE_LONG".to_owned(),
+            order_type: "LIMIT_TOUCH_LINE".to_owned(),
+            nine_ball_ceiling: "2/3".to_owned(),
+            guard_change_alert: false,
+            vnindex_matched_date: true,
+            blackbox_provenance: "qmv_real".to_owned(),
+            blackbox_stars: 5,
+            signal_close_price: 135_000.0,
+            planned_entry_price: Some(135_000.0),
+            stop_loss_price: Some(128_000.0),
+            target_tp1_price: Some(150_000.0),
+            dojo_discipline_score: 95.0,
+            payload_sha256: sha_fpt.clone(),
+            sha256_valid: true,
+            fill_status: "PENDING".to_owned(),
+            filled_date: None,
+            filled_price: None,
+            ret_t3_net_pct: None,
+            ret_t10_net_pct: None,
+            ret_t20_net_pct: None,
+            realized_r_t20: None,
+            mfe_20d_pct: None,
+            mae_20d_pct: None,
+            veto_saved_loss: false,
+            status_stage: "OPEN_PENDING".to_owned(),
+            last_graded_bar_date: None,
+        };
+        mac_mem
+            .merge_forward_shadow_entries_immutable(std::slice::from_ref(&mac_entry))
+            .unwrap();
+
+        // Push Mac bundle to Doraemi
+        let mac_push = doraemi_cloud_push_workspace_and_verdicts(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(mac_push.ok);
+
+        // 2. Machine B (Windows) pulls from Doraemi -> receives verified immutable entry in its agent_brain!
+        let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
+        let win_pull = doraemi_cloud_pull_workspace(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(win_pull.ok);
+        assert_eq!(
+            win_pull
+                .merge_report
+                .as_ref()
+                .unwrap()
+                .merged_forward_scorecard,
+            1
+        );
+        let win_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&win_data)), None).unwrap();
+        let win_dash = win_mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(win_dash.total_sealed_entries, 1);
+        assert_eq!(win_dash.cand_k_armed_entries_count, 1);
+        assert!(win_dash.sha256_all_verified);
+
+        // 3. Machine B settles T+20 forward outcome (`COMPLETED_T20`) and pushes back to Doraemi
+        let mut settled_entry = mac_entry.clone();
+        settled_entry.fill_status = "FILLED_LIMIT".to_owned();
+        settled_entry.filled_date = Some("2026-12-01".to_owned());
+        settled_entry.filled_price = Some(135_000.0);
+        settled_entry.ret_t3_net_pct = Some(3.2);
+        settled_entry.ret_t10_net_pct = Some(7.5);
+        settled_entry.ret_t20_net_pct = Some(10.85);
+        settled_entry.realized_r_t20 = Some(2.09);
+        settled_entry.mfe_20d_pct = Some(11.4);
+        settled_entry.mae_20d_pct = Some(-1.2);
+        settled_entry.status_stage = "COMPLETED_T20".to_owned();
+        settled_entry.last_graded_bar_date = Some("2026-12-26".to_owned());
+        win_mem
+            .merge_forward_shadow_entries_immutable(std::slice::from_ref(&settled_entry))
+            .unwrap();
+        let win_push2 = doraemi_cloud_push_workspace_and_verdicts(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(win_push2.ok);
+
+        // 4. Machine A pulls -> advances monotonically to COMPLETED_T20 while keeping original SHA-256!
+        let mac_pull2 = doraemi_cloud_pull_workspace(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(mac_pull2.ok);
+        let mac_dash2 = mac_mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(mac_dash2.settled_t20_trades_count, 1);
+        assert_eq!(mac_dash2.entries[0].payload_sha256, sha_fpt);
+        assert_eq!(mac_dash2.entries[0].status_stage, "COMPLETED_T20");
+
+        // 5. Tampering with a sealed entry's price inside a bundle MUST fail-closed in `verify_integrity()`!
+        let mut tampered_bundle = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac").unwrap();
+        tampered_bundle.payload.forward_shadow_scorecard[0].planned_entry_price = Some(99_000.0);
+        let recomputed_outer =
+            canonical_sha256_value(&serde_json::to_value(&tampered_bundle.payload).unwrap())
+                .unwrap();
+        tampered_bundle.payload_sha256 = recomputed_outer;
+        assert!(
+            tampered_bundle.verify_integrity().is_err(),
+            "Inner per-entry SHA-256 mismatch must fail-closed even if outer bundle hash was recomputed"
+        );
+
+        // 6. Legacy bundle without `forwardShadowScorecard` key must deserialize & verify cleanly (`#[serde(default)]`)
+        let empty_ws = WorkspaceStore::open(tmp.path().join("legacy_ws.db")).unwrap();
+        let legacy_bundle = SumiWorkspaceBundleV1::build_from_store(&empty_ws, "legacy").unwrap();
+        let raw_json = serde_json::to_string(&legacy_bundle).unwrap();
+        assert!(!raw_json.contains("forwardShadowScorecard"));
+        let reparsed: SumiWorkspaceBundleV1 = serde_json::from_str(&raw_json).unwrap();
+        assert!(reparsed.verify_integrity().is_ok());
 
         srv.abort();
     }

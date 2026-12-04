@@ -935,6 +935,11 @@ pub fn build_autonomous_trader_sim_from_store(
 
     let bridge = YumekoReadOnlyBridge::discover_default();
     let bridge_ok = bridge.is_available();
+    let qmv_real_syms = if bridge_ok {
+        bridge.available_qmv_real_symbols().unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
     let pit_funda_by_sym = store
         .load_all_pit_quarterly_fundamentals()
         .unwrap_or_default();
@@ -966,7 +971,7 @@ pub fn build_autonomous_trader_sim_from_store(
         };
         if adj_res.bars.len() < 40 {
             continue;
-        }
+        };
         let raw_bars = store
             .query_bars(
                 &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
@@ -994,7 +999,7 @@ pub fn build_autonomous_trader_sim_from_store(
 
         let mut qmv_real_by_ts = std::collections::HashMap::new();
         if bridge_ok
-            && lookup_qmv_profile(&sym_key.symbol).is_some_and(|p| p.in_qmv60)
+            && qmv_real_syms.contains(&sym_key.symbol.to_ascii_uppercase())
             && let Ok(q_ser) = bridge.load_qmv_stock_series(&sym_key.symbol, None)
             && q_ser.source_provenance == "qmv_real"
         {

@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Swords,
   Zap,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
@@ -371,6 +372,7 @@ export const AutonomousInspectorTab: React.FC = () => {
   const handoffArmedOrderToPaperBroker = useWorkspaceStore(
     (s) => s.handoffArmedOrderToPaperBroker,
   )
+  const startCampaignDojoBlindDrill = useWorkspaceStore((s) => s.startCampaignDojoBlindDrill)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
@@ -555,6 +557,24 @@ export const AutonomousInspectorTab: React.FC = () => {
     inspectAutonomousJournalEntry(entryEv, camp, evs, bundle?.profileId ?? 'winning_unified')
   }
 
+  const handleStartDojoReplayForCampaign = useCallback(
+    (camp: AutonomousCampaignDto) => {
+      const evs = eventsByCampaignId.get(camp.campaignId) ?? []
+      const buyEv = evs.find((e) => e.actionKind === 'BUY_LO_1') ?? evs[0]
+      const sigTs =
+        buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
+          ? buyEv.signalBarTsMs
+          : null
+      void startCampaignDojoBlindDrill(camp, sigTs)
+    },
+    [eventsByCampaignId, startCampaignDojoBlindDrill],
+  )
+
+  const dojoTargetCampaign = useMemo<AutonomousCampaignDto | null>(() => {
+    if (inspectedCampaign?.campaign) return inspectedCampaign.campaign
+    return filteredCampaigns[0] ?? null
+  }, [filteredCampaigns, inspectedCampaign])
+
   const armedOrders = useMemo<AutonomousArmedOrderDto[]>(
     () => bundle?.armedNextSessionOrders ?? [],
     [bundle],
@@ -670,7 +690,10 @@ export const AutonomousInspectorTab: React.FC = () => {
             }}
           >
             {(bundle?.availableProfiles ?? [
-              { profileId: 'winning_unified', labelVi: 'Chiến thắng WFO v3.3 (CAND_K + U6 PIT BCTC)' },
+              {
+                profileId: 'winning_unified',
+                labelVi: 'Chiến thắng WFO v3.3 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)',
+              },
               { profileId: 'u5_price_vol', labelVi: 'Thuần Giá–KL U5 (CAND_A)' },
               { profileId: 'cand_c_v321', labelVi: 'Unified CAND_C (Max 10 CP)' },
               { profileId: 'baseline_v321', labelVi: 'Baseline v3.2.1 (Legacy)' },
@@ -932,6 +955,30 @@ export const AutonomousInspectorTab: React.FC = () => {
 
           <button
             type="button"
+            disabled={!dojoTargetCampaign}
+            onClick={() => {
+              if (dojoTargetCampaign) {
+                handleStartDojoReplayForCampaign(dojoTargetCampaign)
+              }
+            }}
+            title={
+              dojoTargetCampaign
+                ? `Mở phòng tập mù ngay tại cây nến tín hiệu EOD trước BUY_LO_1 của chiến dịch #${dojoTargetCampaign.campaignId} (ẩn tên mã dưới MÃ ẨN & chuẩn hóa giá 100.00)`
+                : 'Chọn một chiến dịch để luyện tập mù Dojo Replay'
+            }
+            className="h-6 px-2 rounded text-[10.5px] font-semibold border cursor-pointer flex items-center gap-1 disabled:opacity-45 active:scale-[0.98] transition-transform"
+            style={{
+              backgroundColor: 'rgba(139, 92, 246, 0.16)',
+              borderColor: 'rgba(167, 139, 250, 0.45)',
+              color: '#C4B5FD',
+            }}
+          >
+            <Swords className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>Luyện Tập Mù Chiến Dịch Này (Dojo Replay)</span>
+          </button>
+
+          <button
+            type="button"
             disabled={syncingEod || offlineMode}
             onClick={() => void syncUniverseEod('ALL_VN', 500)}
             title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
@@ -1118,6 +1165,15 @@ export const AutonomousInspectorTab: React.FC = () => {
                       </span>
                     )}
                   </span>
+                  {bundle?.latestIndexBreadthDivergence && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                      style={{ backgroundColor: 'rgba(245, 158, 11, 0.22)', color: '#FBBF24' }}
+                      title="U7 Phòng thủ kéo trụ xanh vỏ đỏ lòng: VNINDEX tăng trên SMA50 nhưng đa số CP DT1+DT2 tụt lại sau chỉ số"
+                    >
+                      ⚠️ U7 KÉO TRỤ PHÂN KỲ
+                    </span>
+                  )}
                   <span>
                     Sức mua T+1:{' '}
                     <b style={{ color: '#10B981' }}>
@@ -1811,14 +1867,15 @@ export const AutonomousInspectorTab: React.FC = () => {
                       <th className="text-center py-1 px-1.5 w-16">Lô tối đa</th>
                       <th className="text-right py-1 px-1.5 w-20">Giá vốn gốc</th>
                       <th className="text-right py-1 px-1.5 w-24">PnL ròng</th>
-                      <th className="text-right py-1 px-1.5 w-20">% / R</th>
-                      <th className="text-left py-1 px-2">Kết cục &amp; Lý do thoát chiến dịch</th>
+                      <th scope="col" className="text-right py-1 px-1.5 w-20">% / R</th>
+                      <th scope="col" className="text-left py-1 px-2">Kết cục &amp; Lý do thoát chiến dịch</th>
+                      <th scope="col" className="text-right py-1 px-2 w-24">Dojo</th>
                     </tr>
                   </thead>
                   <tbody>
                     {topPadPx > 0 && (
                       <tr aria-hidden="true">
-                        <td colSpan={10} style={{ height: topPadPx, padding: 0, border: 0 }} />
+                        <td colSpan={11} style={{ height: topPadPx, padding: 0, border: 0 }} />
                       </tr>
                     )}
                     {filteredCampaigns.slice(startIdx, endIdx).map((camp) => {
@@ -1866,18 +1923,38 @@ export const AutonomousInspectorTab: React.FC = () => {
                             {camp.rMultiple !== null ? ` (${camp.rMultiple.toFixed(1)}R)` : ''}
                           </td>
                           <td
-                            className="px-2 truncate max-w-[380px]"
+                            className="px-2 truncate max-w-[340px]"
                             style={{ color: 'var(--tv-text-secondary)' }}
                             title={camp.exitRationaleVi ?? camp.entryRationaleVi}
                           >
                             [{camp.exitReasonLabel}] {camp.exitRationaleVi ?? camp.entryRationaleVi}
+                          </td>
+                          <td className="px-2 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              aria-label={`Dojo Replay chiến dịch #${camp.campaignId}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleStartDojoReplayForCampaign(camp)
+                              }}
+                              title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay): Ẩn mã & chuẩn hóa giá 100.00 ngay trước nến BUY_LO_1"
+                              className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5 active:scale-[0.97]"
+                              style={{
+                                backgroundColor: 'rgba(139, 92, 246, 0.16)',
+                                borderColor: 'rgba(167, 139, 250, 0.40)',
+                                color: '#C4B5FD',
+                              }}
+                            >
+                              <Swords className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                              <span>Dojo Replay</span>
+                            </button>
                           </td>
                         </tr>
                       )
                     })}
                     {bottomPadPx > 0 && (
                       <tr aria-hidden="true">
-                        <td colSpan={10} style={{ height: bottomPadPx, padding: 0, border: 0 }} />
+                        <td colSpan={11} style={{ height: bottomPadPx, padding: 0, border: 0 }} />
                       </tr>
                     )}
                   </tbody>

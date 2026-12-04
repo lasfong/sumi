@@ -113,6 +113,10 @@ pub enum PitFundamentalFilterMode {
     /// & `ROE >= 15%` tie-break boost when slots are scarce, contracting-earnings rank penalty, and
     /// `ADD_LO_3` unlock in `2/3` narrow divergence for non-dilutive high-ROE compounders).
     QualityVetoPlusGrowthConviction,
+    /// Combines `QualityAndAntiDilutionVeto` with pure `EPS / ROE YoY` slot rank tie-breaking when
+    /// multiple setups compete for scarce slots — while keeping `U3` narrow `2/3` `DT2` restrictions
+    /// and `ADD_LO_3` leader thresholds 100% strict (`Chặng 5B`).
+    QualityVetoPlusPureRankConviction,
     /// Strict `CANSLIM` growth gate (`ROE >= 8%..10%` and `EPS YoY >= -10%..+10%` across non-washout
     /// entries) included as an objective Walk-Forward candidate to test strict growth pruning on VN cycles.
     StrictCanSlimGrowthGate,
@@ -211,6 +215,9 @@ pub struct AutonomousSimConfig {
     /// `U6`: Point-in-Time (`PIT`) Quarterly `EPS / ROE YoY` (`IAS-33 / VAS-30`) & Anti-Dilution filter mode (`Chặng 2B`).
     #[serde(default)]
     pub u6_pit_fundamental_mode: PitFundamentalFilterMode,
+    /// `U7`: Causal narrow pillar-driven `Index-Breadth Divergence` defense (`VNINDEX >= SMA50` while `PIT DT1+DT2` `BBS50` / `median_rs20_pct` / `pct_beating_vni20` diverges, `Chặng 5B`).
+    #[serde(default)]
+    pub enable_u7_index_breadth_divergence_defense: bool,
     pub pit_quarter_config: PitQuarterConfig,
 }
 
@@ -237,7 +244,8 @@ impl Default for AutonomousSimConfig {
             enable_u2_super_stock_breakout: true,
             enable_u3_narrow_dt2_and_leader_lo3: true,
             enable_u4_slot_rotation_and_intraday_pit: true,
-            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusPureRankConviction,
+            enable_u7_index_breadth_divergence_defense: true,
             pit_quarter_config: PitQuarterConfig::default(),
         }
     }
@@ -259,6 +267,7 @@ impl AutonomousSimConfig {
             enable_u3_narrow_dt2_and_leader_lo3: false,
             enable_u4_slot_rotation_and_intraday_pit: false,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            enable_u7_index_breadth_divergence_defense: false,
             ..Self::default()
         }
     }
@@ -278,6 +287,7 @@ impl AutonomousSimConfig {
             enable_u3_narrow_dt2_and_leader_lo3: false,
             enable_u4_slot_rotation_and_intraday_pit: false,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            enable_u7_index_breadth_divergence_defense: false,
             ..Self::default()
         }
     }
@@ -516,6 +526,12 @@ pub struct AutonomousSimReport {
     pub latest_leading_ball: String,
     #[serde(default)]
     pub latest_bbs20_pct: f64,
+    #[serde(default)]
+    pub latest_bbs50_pct: f64,
+    #[serde(default)]
+    pub latest_median_rs20_pct: f64,
+    #[serde(default)]
+    pub latest_index_breadth_divergence: bool,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
     pub max_drawdown_pct: f64,
@@ -563,6 +579,8 @@ pub struct WalkForwardCandidateSpec {
     pub partial_tp_fraction: f64,
     #[serde(default)]
     pub u6_pit_fundamental_mode: PitFundamentalFilterMode,
+    #[serde(default)]
+    pub enable_u7_index_breadth_divergence_defense: bool,
 }
 
 /// Single In-Sample -> Out-of-Sample fold result in [`MultiCycleWalkForwardReport`].
@@ -1215,6 +1233,9 @@ struct DailyMacroSnapshot {
     #[allow(dead_code)]
     vni_uptrend: bool,
     bbs20_pct: f64,
+    bbs50_pct: f64,
+    median_rs20_pct: f64,
+    index_breadth_divergence: bool,
     group_heat: [f64; 3],
     leading_ball: &'static str,
 }
@@ -1534,13 +1555,25 @@ impl AutonomousTraderSim {
         &self.pit_table
     }
 
-    fn compute_macro_at(&self, ts_sec: i64, vni_idx: usize, is_legacy: bool) -> DailyMacroSnapshot {
+    fn compute_macro_at(
+        &self,
+        ts_sec: i64,
+        vni_idx: usize,
+        is_legacy: bool,
+        enable_u7: bool,
+    ) -> DailyMacroSnapshot {
         let mut above20 = 0usize;
         let mut above50 = 0usize;
         let mut above200 = 0usize;
         let mut denom20 = 0usize;
         let mut denom50 = 0usize;
         let mut denom200 = 0usize;
+        let mut bbs_rs20_vals: Vec<f64> = Vec::with_capacity(96);
+        let mut beating_vni20 = 0usize;
+
+        let vni_c = self.vni_candles[vni_idx].close;
+        let vni_c20 = self.vni_candles[vni_idx.saturating_sub(20)].close.max(1e-6);
+        let vni_ret20_pct = ((vni_c - vni_c20) / vni_c20) * 100.0;
 
         let mut tier_cnt = [0usize; 3];
         let mut tier_inflow = [0usize; 3];
@@ -1598,6 +1631,12 @@ impl AutonomousTraderSim {
                 matches!(tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && avg_v20 >= 15_000.0
             };
             if include_in_bbs {
+                let stk_c20 = tp.adj_candles[bi - 20].close.max(1e-6);
+                let rs20_pct = ((c - stk_c20) / stk_c20) * 100.0 - vni_ret20_pct;
+                bbs_rs20_vals.push(rs20_pct);
+                if rs20_pct > 0.0 {
+                    beating_vni20 += 1;
+                }
                 if let Some(s20) = tp.sma20[bi] {
                     denom20 += 1;
                     if c >= s20 {
@@ -1709,7 +1748,15 @@ impl AutonomousTraderSim {
 
         let post_dist_trap = denom200 >= 20 && bbs200 >= 80.0 && bbs20 < 48.0 && dt1_inflow < 38.0;
 
-        let vni_c = self.vni_candles[vni_idx].close;
+        let pct_beating_vni20 = pct(beating_vni20, bbs_rs20_vals.len());
+        let median_rs20_pct = if bbs_rs20_vals.is_empty() {
+            0.0
+        } else {
+            let mid = bbs_rs20_vals.len() / 2;
+            bbs_rs20_vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            bbs_rs20_vals[mid]
+        };
+
         let vni_m20 = self.vni_sma20[vni_idx].unwrap_or(vni_c);
         let vni_m50 = self.vni_sma50[vni_idx].unwrap_or(vni_c);
         let vni_m50_prev = vni_idx
@@ -1721,7 +1768,17 @@ impl AutonomousTraderSim {
         let vni_sideways_box =
             self.vni_reg.get(vni_idx).map(|r| r.mode) == Some(QmvMarketMode::SidewaysBox);
 
-        let ceiling = if denom20 == 0
+        let has_breadth_sample = bbs_rs20_vals.len() >= 15;
+        // True narrow mega-cap pillar distortion (`Kéo trụ xanh vỏ đỏ lòng`):
+        // VNINDEX rises >= +2.0% over 20 sessions above SMA50 while >68% of DT1+DT2 stocks lag VNINDEX
+        // and the median DT1+DT2 stock trails VNINDEX by >= 3.0% (never fires in broad early bull recoveries!).
+        let index_breadth_divergence = has_breadth_sample
+            && vni_uptrend
+            && vni_ret20_pct >= 2.0
+            && pct_beating_vni20 < 32.0
+            && median_rs20_pct <= -3.0;
+
+        let mut ceiling = if denom20 == 0
             || guard_change_alert
             || post_dist_trap
             || (vni_downtrend && dt1_inflow < 35.0 && bbs20 < 30.0)
@@ -1752,6 +1809,18 @@ impl AutonomousTraderSim {
         } else {
             MarketExposureCeiling::FullThreeThirds
         };
+
+        // U7 (`Chặng 5B`): Causal narrow pillar-driven `Index-Breadth Divergence` defense (`Kéo trụ xanh vỏ đỏ lòng`)
+        if !is_legacy && enable_u7 && index_breadth_divergence {
+            if ceiling == MarketExposureCeiling::FullThreeThirds {
+                ceiling = MarketExposureCeiling::TwoThirds;
+            } else if ceiling == MarketExposureCeiling::TwoThirds
+                && bbs50 < 48.0
+                && median_rs20_pct <= -4.0
+            {
+                ceiling = MarketExposureCeiling::OneThird;
+            }
+        }
 
         let washout_s2_open = !guard_change_alert && bbs20 <= 18.0 && bbs50 <= 28.0;
 
@@ -1791,6 +1860,9 @@ impl AutonomousTraderSim {
             vni_sideways_box,
             vni_uptrend,
             bbs20_pct: bbs20,
+            bbs50_pct: bbs50,
+            median_rs20_pct,
+            index_breadth_divergence,
             group_heat,
             leading_ball: best_ball,
         }
@@ -2061,8 +2133,14 @@ impl AutonomousTraderSim {
                 return None;
             }
             // Never chase laggards buried >16% under 120d bagholder supply or underperforming VNINDEX
-            let narrow_divergence_regime = !macro_snap.vni_uptrend || macro_snap.bbs20_pct < 55.0;
+            let u7_div_active = cfg.enable_u7_index_breadth_divergence_defense
+                && macro_snap.index_breadth_divergence;
+            let narrow_divergence_regime =
+                !macro_snap.vni_uptrend || macro_snap.bbs20_pct < 55.0 || u7_div_active;
             if close < hi_120 * 0.84 {
+                return None;
+            }
+            if u7_div_active && rs_20 < 0.0 {
                 return None;
             }
             if cfg.enable_u3_narrow_dt2_and_leader_lo3 {
@@ -2154,6 +2232,7 @@ impl AutonomousTraderSim {
             if matches!(
                 u6_mode,
                 PitFundamentalFilterMode::QualityVetoPlusGrowthConviction
+                    | PitFundamentalFilterMode::QualityVetoPlusPureRankConviction
                     | PitFundamentalFilterMode::StrictCanSlimGrowthGate
             ) {
                 let r_v = roe.unwrap_or(0.0);
@@ -2169,7 +2248,13 @@ impl AutonomousTraderSim {
                 {
                     u6_rank_bonus = -8.0;
                 }
-                if r_v >= 16.0 && g_v >= 20.0 && dil_drag < 8.0 && bb.stars >= 4 && ext50 < 0.12 {
+                if u6_mode != PitFundamentalFilterMode::QualityVetoPlusPureRankConviction
+                    && r_v >= 16.0
+                    && g_v >= 20.0
+                    && dil_drag < 8.0
+                    && bb.stars >= 4
+                    && ext50 < 0.12
+                {
                     u6_compounder_2_3 = true;
                 }
             }
@@ -2422,6 +2507,9 @@ impl AutonomousTraderSim {
             || is_high_tight_flag_leader);
         let s4_dt2_narrow_ok = !dt2_narrow_2_3_restricted
             || ((ext50 < 0.08 || is_high_tight_flag_leader) && bb.stars >= 4);
+        let s4_u7_breadth_div_ok = !(cfg.enable_u7_index_breadth_divergence_defense
+            && macro_snap.index_breadth_divergence)
+            || (bb.stars >= 4 && rs_20 >= 0.03);
         if !is_legacy
             && matches!(
                 macro_snap.ceiling,
@@ -2429,6 +2517,7 @@ impl AutonomousTraderSim {
             )
             && s4_node_ok
             && s4_dt2_narrow_ok
+            && s4_u7_breadth_div_ok
             && close > ma20
             && ma20 > ma50
             && ma50_rising
@@ -2740,6 +2829,9 @@ impl AutonomousTraderSim {
                 latest_nine_ball_ceiling: "2/3".to_owned(),
                 latest_leading_ball: "NONE".to_owned(),
                 latest_bbs20_pct: 50.0,
+                latest_bbs50_pct: 50.0,
+                latest_median_rs20_pct: 0.0,
+                latest_index_breadth_divergence: false,
                 total_return_pct: 0.0,
                 cagr_pct: 0.0,
                 max_drawdown_pct: 0.0,
@@ -2793,6 +2885,9 @@ impl AutonomousTraderSim {
             vni_sideways_box: false,
             vni_uptrend: false,
             bbs20_pct: 50.0,
+            bbs50_pct: 50.0,
+            median_rs20_pct: 0.0,
+            index_breadth_divergence: false,
             group_heat: [0.0; 3],
             leading_ball: "NONE",
         };
@@ -3855,7 +3950,12 @@ impl AutonomousTraderSim {
             // (including on the final session `day_idx == sim_vni_indices.len() - 1` so
             // `armed_next_session_orders` reflects live T+1 morning execution orders!)
             let is_legacy = eff_cfg.dialect == SimMethodologyDialect::LegacyV321Baseline;
-            let macro_today = self.compute_macro_at(day_ts, vni_idx, is_legacy);
+            let macro_today = self.compute_macro_at(
+                day_ts,
+                vni_idx,
+                is_legacy,
+                eff_cfg.enable_u7_index_breadth_divergence_defense,
+            );
             last_macro = macro_today;
 
             let vni_c_today = self.vni_candles[vni_idx].close;
@@ -4079,8 +4179,13 @@ impl AutonomousTraderSim {
                             && tp.blackbox[bi].stars >= 4
                             && pos_rs20 >= 0.05)
                             || u6_compounder_lo3_2_3);
+                    let lo2_u7_breadth_div_ok = !(eff_cfg
+                        .enable_u7_index_breadth_divergence_defense
+                        && macro_today.index_breadth_divergence)
+                        || (pos_rs20 >= 0.015 && cur_ret_pct >= 6.5);
                     if next_tr == 2
                         && cur_ret_pct >= lo2_min_ret
+                        && lo2_u7_breadth_div_ok
                         && matches!(
                             macro_today.ceiling,
                             MarketExposureCeiling::TwoThirds
@@ -5182,6 +5287,9 @@ impl AutonomousTraderSim {
             latest_nine_ball_ceiling: last_macro.ceiling.code().to_owned(),
             latest_leading_ball: last_macro.leading_ball.to_owned(),
             latest_bbs20_pct: last_macro.bbs20_pct,
+            latest_bbs50_pct: last_macro.bbs50_pct,
+            latest_median_rs20_pct: last_macro.median_rs20_pct,
+            latest_index_breadth_divergence: last_macro.index_breadth_divergence,
             total_return_pct: ts.total_return_pct,
             cagr_pct: cagr_val,
             max_drawdown_pct: max_dd_pct,
@@ -5235,6 +5343,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.25,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_H_DYN_8_TP30_TS5_BUF12".to_owned(),
@@ -5245,6 +5354,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.30,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_J_DYN_8_TP30_TS4_BUF12".to_owned(),
@@ -5255,6 +5365,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.30,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_A_DYNAMIC_8_TS4_BUF12".to_owned(),
@@ -5265,6 +5376,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_K_U6_VETO_8_TS4_BUF12".to_owned(),
@@ -5275,6 +5387,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_O_U6_VETO_8_TP30_TS5_BUF12".to_owned(),
@@ -5285,6 +5398,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.30,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_L_U6_CONVICTION_8_TS4_BUF12".to_owned(),
@@ -5295,6 +5409,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_M_U6_CONVICTION_8_TP30_TS4_BUF12".to_owned(),
@@ -5305,6 +5420,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.30,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusGrowthConviction,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_N_U6_STRICT_CANSLIM_8_TS4_BUF12".to_owned(),
@@ -5315,6 +5431,29 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::StrictCanSlimGrowthGate,
+                enable_u7_index_breadth_divergence_defense: false,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_P_U6_PURE_RANK_CONVICTION_8_TS4_BUF12".to_owned(),
+                label_vi: "U6 PIT BCTC (Veto Pha Loãng + Ưu Tiên Xếp Hạng Ghế EPS/ROE YoY Thuần Túy) · Max 8 CP · Chốt 50% · TS T+4".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusPureRankConviction,
+                enable_u7_index_breadth_divergence_defense: false,
+            },
+            WalkForwardCandidateSpec {
+                candidate_id: "CAND_Q_U7_BREADTH_DIV_RANK_CONVICTION_8_TS4_BUF12".to_owned(),
+                label_vi: "U7 Phòng Thủ Phân Kỳ Kéo Trụ + U6 Ưu Tiên Xếp Hạng Ghế EPS/ROE YoY · Max 8 CP · Chốt 50% · TS T+4".to_owned(),
+                routing_mode: PlaybookRoutingMode::DynamicRegimeAndFoxDna,
+                max_positions_bull: 8,
+                breakout_time_stop_bars: Some(4),
+                core_sma50_dry_vol_buffer_pct: 1.2,
+                partial_tp_fraction: 0.50,
+                u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusPureRankConviction,
+                enable_u7_index_breadth_divergence_defense: true,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_I_DYN_10_TP30_TS5_BUF12".to_owned(),
@@ -5325,6 +5464,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.30,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_C_DYNAMIC_10_TS5_BUF12".to_owned(),
@@ -5335,6 +5475,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_D_DYNAMIC_8_NO_TS_NO_BUF".to_owned(),
@@ -5345,6 +5486,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 0.0,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_E_STATIC_S10_ONLY".to_owned(),
@@ -5355,6 +5497,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
             WalkForwardCandidateSpec {
                 candidate_id: "CAND_F_STATIC_S3_ONLY".to_owned(),
@@ -5365,6 +5508,7 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: 1.2,
                 partial_tp_fraction: 0.50,
                 u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+                enable_u7_index_breadth_divergence_defense: false,
             },
         ];
 
@@ -5399,6 +5543,8 @@ impl AutonomousTraderSim {
                 core_sma50_dry_vol_buffer_pct: spec.core_sma50_dry_vol_buffer_pct,
                 partial_tp_fraction: spec.partial_tp_fraction,
                 u6_pit_fundamental_mode: spec.u6_pit_fundamental_mode,
+                enable_u7_index_breadth_divergence_defense: spec
+                    .enable_u7_index_breadth_divergence_defense,
                 ..base_cfg.clone()
             }
         };
@@ -5587,20 +5733,16 @@ impl AutonomousTraderSim {
         let u5 = AutonomousSimConfig {
             initial_cash_vnd,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
+            enable_u7_index_breadth_divergence_defense: false,
             ..wfo_winning_cfg.clone()
         };
-        let u6_eff_mode =
-            if wfo_winning_cfg.u6_pit_fundamental_mode != PitFundamentalFilterMode::Off {
-                wfo_winning_cfg.u6_pit_fundamental_mode
-            } else {
-                PitFundamentalFilterMode::QualityVetoPlusGrowthConviction
-            };
         let u6 = AutonomousSimConfig {
-            u6_pit_fundamental_mode: u6_eff_mode,
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityAndAntiDilutionVeto,
+            enable_u7_index_breadth_divergence_defense: false,
             ..u5.clone()
         };
 
-        let specs = [
+        let mut specs = vec![
             (
                 "B0_CAND_C_V321_PLUS",
                 "Mốc neo CAND_C v3.2.1+ (Max 10 CP · Chốt sóng 50% · trước nâng cấp U1..U6)",
@@ -5637,6 +5779,16 @@ impl AutonomousTraderSim {
                 u6,
             ),
         ];
+        if wfo_winning_cfg.enable_u7_index_breadth_divergence_defense {
+            specs.push((
+                "U7_INDEX_BREADTH_DIVERGENCE_DEFENSE",
+                "+U7 · Phòng thủ Phân kỳ Chỉ số–Độ rộng (Kéo trụ xanh vỏ đỏ lòng) & Ưu tiên ghế EPS/ROE YoY",
+                AutonomousSimConfig {
+                    initial_cash_vnd,
+                    ..wfo_winning_cfg.clone()
+                },
+            ));
+        }
 
         let mut steps = Vec::with_capacity(specs.len());
         let mut prev_ret = 0.0_f64;

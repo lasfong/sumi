@@ -593,12 +593,11 @@ impl SumiAgentMemoryStore {
         let conn = self.connect()?;
         let existing_cnt: i64 =
             conn.query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))?;
-        if existing_cnt > 12 {
-            return Ok(());
-        }
         drop(conn);
 
-        // Always index embedded Constitution + 12 Canonical Skills + 5 Steering docs first
+        // Always verify/refresh embedded Constitution + 12 Canonical Skills + 5 Steering docs
+        // (`upsert_markdown_documents` is O(1) no-op per chunk when SHA-256 matches, while seamlessly
+        // upgrading changed SKILL.md chunks across versions such as v3.2 -> v3.3).
         let mut docs: Vec<(String, String, String)> = Vec::new();
         docs.push((
             "agent_pack/CONSTITUTION.md".to_owned(),
@@ -621,13 +620,15 @@ impl SumiAgentMemoryStore {
             ));
         }
 
-        // Also index full `docs/qmv_research/` (`01..10*.md`, `lecture_digests/*.md`, `pa_digests/*.md`) when available
-        let resolved_root = docs_root
-            .map(Path::to_path_buf)
-            .filter(|p| p.is_dir())
-            .or_else(default_qmv_research_docs_dir);
-        if let Some(root) = resolved_root {
-            collect_markdown_files(&root, &root, &mut docs);
+        // Only walk `docs/qmv_research/` on cold-start initialization (`existing_cnt <= 12`).
+        if existing_cnt <= 12 {
+            let resolved_root = docs_root
+                .map(Path::to_path_buf)
+                .filter(|p| p.is_dir())
+                .or_else(default_qmv_research_docs_dir);
+            if let Some(root) = resolved_root {
+                collect_markdown_files(&root, &root, &mut docs);
+            }
         }
 
         self.upsert_markdown_documents(&docs)?;

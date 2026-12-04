@@ -2651,6 +2651,10 @@ export interface ForwardScorecardDashboardDto {
   sealMode: 'live_eod' | 'replay_60d_audit' | string
   totalSealedEntries: number
   distinctSealedDays: number
+  burnInTargetSessions?: number
+  burnInProgressPct?: number
+  staleBarsCount?: number
+  candKArmedEntriesCount?: number
   sha256AllVerified: boolean
   tamperedEntriesCount: number
   actionableFilledCount: number
@@ -2686,6 +2690,8 @@ export interface SealBatchReceiptDto {
   sealedWaitLimit: number
   sealedHardVeto: number
   newlySettledEntries: number
+  pitUniverseScanned?: number
+  candKArmedSealed?: number
 }
 
 // ============================================================================
@@ -2972,6 +2978,9 @@ export interface AutonomousInspectorBundleDto {
   latestNineBallCeiling?: string
   latestLeadingBall?: string
   latestBbs20Pct?: number
+  latestBbs50Pct?: number
+  latestMedianRs20Pct?: number
+  latestIndexBreadthDivergence?: boolean
   totalReturnPct: number
   cagrPct: number
   maxDrawdownPct: number

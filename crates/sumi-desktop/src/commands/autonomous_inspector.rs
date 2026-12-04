@@ -185,6 +185,12 @@ pub struct AutonomousInspectorBundleDto {
     pub latest_nine_ball_ceiling: String,
     pub latest_leading_ball: String,
     pub latest_bbs20_pct: f64,
+    #[serde(default)]
+    pub latest_bbs50_pct: f64,
+    #[serde(default)]
+    pub latest_median_rs20_pct: f64,
+    #[serde(default)]
+    pub latest_index_breadth_divergence: bool,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
     pub max_drawdown_pct: f64,
@@ -302,7 +308,8 @@ fn available_profile_options() -> Vec<AutonomousProfileOptionDto> {
     vec![
         AutonomousProfileOptionDto {
             profile_id: "winning_unified".to_owned(),
-            label_vi: "Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)".to_owned(),
+            label_vi: "Chiến thắng WFO v3.3 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)"
+                .to_owned(),
         },
         AutonomousProfileOptionDto {
             profile_id: "u5_price_vol".to_owned(),
@@ -641,6 +648,9 @@ pub fn build_inspector_bundle_from_report(
         latest_nine_ball_ceiling: rep.latest_nine_ball_ceiling,
         latest_leading_ball: rep.latest_leading_ball,
         latest_bbs20_pct: rep.latest_bbs20_pct,
+        latest_bbs50_pct: rep.latest_bbs50_pct,
+        latest_median_rs20_pct: rep.latest_median_rs20_pct,
+        latest_index_breadth_divergence: rep.latest_index_breadth_divergence,
         total_return_pct: rep.total_return_pct,
         cagr_pct: rep.cagr_pct,
         max_drawdown_pct: rep.max_drawdown_pct,
@@ -889,6 +899,7 @@ fn config_for_profile(
         "cand_c_v321" => AutonomousSimConfig::v321_unified_cand_c(),
         "u5_price_vol" => AutonomousSimConfig {
             u6_pit_fundamental_mode: sumi_core::backtest::PitFundamentalFilterMode::Off,
+            enable_u7_index_breadth_divergence_defense: false,
             ..AutonomousSimConfig::default()
         },
         _ => wfo_report
@@ -930,7 +941,7 @@ pub fn load_or_refresh_inspector_bundle(
         ),
         _ => (
             &["winning_unified_report.json"],
-            "Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)",
+            "Chiến thắng WFO v3.3 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)",
         ),
     };
 
@@ -1073,7 +1084,9 @@ pub async fn autonomous_inspector_run_live_cmd(
             "baseline_v321" => "Chạy Trực Tiếp · Baseline v3.2.1 (Read-Only)",
             "cand_c_v321" => "Chạy Trực Tiếp · CAND_C v3.2.1+ (Read-Only)",
             "u5_price_vol" => "Chạy Trực Tiếp · Thuần Giá–KL U5 CAND_A (Read-Only)",
-            _ => "Chạy Trực Tiếp · Hợp Nhất Chiến Thắng v3.3 + U6 PIT BCTC (Read-Only)",
+            _ => {
+                "Chạy Trực Tiếp · Hợp Nhất Chiến Thắng v3.3 CAND_Q (U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)"
+            }
         };
         let cfg = config_for_profile(canonical_profile, wfo_report.as_ref(), true);
 
@@ -1197,6 +1210,9 @@ mod tests {
             latest_nine_ball_ceiling: "3/3".to_owned(),
             latest_leading_ball: "GROUP_2_DT1".to_owned(),
             latest_bbs20_pct: 68.5,
+            latest_bbs50_pct: 62.0,
+            latest_median_rs20_pct: 1.8,
+            latest_index_breadth_divergence: false,
             total_return_pct: 8.5,
             cagr_pct: 12.0,
             max_drawdown_pct: 2.1,
@@ -1409,6 +1425,9 @@ mod tests {
             latest_nine_ball_ceiling: "1/3".to_owned(),
             latest_leading_ball: "NONE".to_owned(),
             latest_bbs20_pct: 40.0,
+            latest_bbs50_pct: 42.0,
+            latest_median_rs20_pct: -0.5,
+            latest_index_breadth_divergence: false,
             total_return_pct: 0.0,
             cagr_pct: 0.0,
             max_drawdown_pct: 0.0,

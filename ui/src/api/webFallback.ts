@@ -525,6 +525,56 @@ export const webFallbackApi = {
     }
   },
 
+  replayStartCampaignBlindDrill(
+    ticker: string,
+    anchorTimestampMs: number,
+    stepBackOneBar = true,
+    interval: IntervalKey = '1D',
+  ): ReplaySnapshotResponse {
+    const raw = generateSeries(ticker, interval, 320)
+    const targetMs =
+      Math.abs(anchorTimestampMs) < 100_000_000_000 ? anchorTimestampMs * 1000 : anchorTimestampMs
+    let matchedIdx = raw.findIndex((b) => b.timestamp >= targetMs)
+    if (matchedIdx < 0) matchedIdx = Math.max(150, raw.length - 40)
+    const cutIdx = Math.max(20, Math.min(raw.length - 5, stepBackOneBar ? matchedIdx - 1 : matchedIdx))
+    const cutClose = raw[cutIdx]?.close || 100
+    const scale = 100 / cutClose
+    const scaled = raw.map((b) => ({
+      ...b,
+      open: Number((b.open * scale).toFixed(2)),
+      high: Number((b.high * scale).toFixed(2)),
+      low: Number((b.low * scale).toFixed(2)),
+      close: Number((b.close * scale).toFixed(2)),
+    }))
+    const alias = `MÃ ẨN #${1000 + Math.floor(Math.random() * 9000)}`
+    webReplay = { ticker: alias, interval, bars: scaled, cursor: cutIdx, speed: 1 }
+    return {
+      active: true,
+      status: 'Paused',
+      ticker: alias,
+      interval,
+      trackedIntervals: [interval],
+      cursorIndex: cutIdx,
+      totalBars: scaled.length,
+      cutoffTimestampMs: scaled[cutIdx]?.timestamp ?? null,
+      speedMultiplier: 1,
+      visibleBars: scaled.slice(0, cutIdx + 1),
+      steppedBar: null,
+      cutoffBar: scaled[cutIdx] ?? null,
+      prevCutoffClose: scaled[cutIdx - 1]?.close ?? null,
+      vnBand: null,
+      broker: null,
+      blindDrill: {
+        enabled: true,
+        aliasCode: alias,
+        priceScale: scale,
+        revealed: false,
+        realTicker: '',
+        cutDate: '',
+      },
+    }
+  },
+
   replayRevealBlindDrill(): ReplaySnapshotResponse {
     const prevAlias = webReplay?.ticker ?? 'MÃ ẨN'
     if (webReplay) {
@@ -2493,7 +2543,7 @@ export const webFallbackApi = {
         `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
         `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`,
       runtimeMode: 'deterministic_offline',
-      modelUsed: input.model ?? 'sumi-rust-advisor-v3.2',
+      modelUsed: input.model ?? 'sumi-rust-advisor-v3.3',
       toolCalls: ['sumi_symbol_6step_diagnosis', 'sumi_propose_trade_plan_overlay'],
       steeringFiles: blind ? ['mode_blind_dojo.md'] : ['sector_bds_cyclical.md'],
       blindMasked: blind,
@@ -2676,6 +2726,10 @@ export const webFallbackApi = {
       sealMode,
       totalSealedEntries: entries.length,
       distinctSealedDays: entries.length > 0 ? 12 : 0,
+      burnInTargetSessions: 60,
+      burnInProgressPct: entries.length > 0 ? 20 : 0,
+      staleBarsCount: 0,
+      candKArmedEntriesCount: entries.length,
       sha256AllVerified: true,
       tamperedEntriesCount: 0,
       actionableFilledCount: entries.length,
@@ -2749,6 +2803,8 @@ export const webFallbackApi = {
       sealedWaitLimit: 2,
       sealedHardVeto: 2,
       newlySettledEntries: 0,
+      pitUniverseScanned: 80,
+      candKArmedSealed: 2,
     }
   },
 

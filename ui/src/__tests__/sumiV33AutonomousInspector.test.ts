@@ -303,4 +303,44 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 500)
     expect(useWorkspaceStore.getState().eodSyncCompletedNonce).toBe(beforeNonce + 1)
   })
+
+  it('launches Chặng 5A 1-click Dojo Replay masked at 100.00 before BUY_LO_1 and exposes Chặng 4B 60-session burn-in dashboard', async () => {
+    const bundle = await api.autonomousInspectorLoad('winning_unified')
+    const camp = bundle.campaigns[0]
+    const evs = bundle.journal.filter((j) => j.campaignId === camp.campaignId)
+    const buyEv = evs.find((e) => e.actionKind === 'BUY_LO_1')!
+
+    useWorkspaceStore.getState().setActiveTicker('HOSE:VCB')
+    useWorkspaceStore.getState().inspectAutonomousJournalEntry(buyEv, camp, evs, bundle.profileId)
+    expect(useWorkspaceStore.getState().inspectedAutonomousCampaign).not.toBeNull()
+
+    await useWorkspaceStore
+      .getState()
+      .startCampaignDojoBlindDrill(camp, buyEv.signalBarTsMs ?? null)
+
+    const st = useWorkspaceStore.getState()
+    expect(st.inspectedAutonomousCampaign).toBeNull()
+    expect(st.replayBlindMode).toBe(true)
+    expect(st.replay?.active).toBe(true)
+    expect(st.replay?.ticker.startsWith('MÃ ẨN #')).toBe(true)
+    expect(st.replay?.cutoffBar?.close).toBeCloseTo(100, 1)
+    const activePane = st.panes.find((p) => p.slotId === st.activeSlotId)!
+    expect(activePane.ticker).toBe(st.replay?.ticker)
+    expect(activePane.showVnBands).toBe(false)
+
+    // Also verify passing signalTimestampMs === entryTimestampMs still steps back 1 bar cleanly
+    await useWorkspaceStore
+      .getState()
+      .startCampaignDojoBlindDrill(camp, camp.entryTimestampMs)
+    expect(useWorkspaceStore.getState().replay?.cutoffBar?.close).toBeCloseTo(100, 1)
+
+    // Chặng 4B: Forward Shadow Scorecard v2 60-session burn-in & Zero Stale-Bar fields
+    const receipt = await api.forwardScorecardSealBatch({ sealMode: 'live_eod' })
+    expect(receipt.pitUniverseScanned).toBeGreaterThanOrEqual(50)
+    expect(receipt.candKArmedSealed).toBeGreaterThanOrEqual(1)
+    const dash = await api.forwardScorecardGetDashboard('live_eod')
+    expect(dash.burnInTargetSessions).toBe(60)
+    expect(dash.staleBarsCount).toBe(0)
+    expect(dash.sha256AllVerified).toBe(true)
+  })
 })

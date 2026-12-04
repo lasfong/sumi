@@ -7,19 +7,24 @@
 //! - Evaluates all **05 Live Capital Promotion Gates** (`Zero Stale-Bar`, `100% Macro 9-Ball Gate`,
 //!   `Positive Net Expectancy PF >= 1.35 & E[R] >= +0.20R`, `Shadow MaxDD <= 6.0%`, `Dojo >= 85/100`).
 
-use chrono::{NaiveDate, TimeZone, Utc};
-use rusqlite::params;
+use std::collections::{HashMap, HashSet};
+
+use chrono::{Datelike, NaiveDate, TimeZone, Utc};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sumi_core::backtest::PitFundamentalObs;
+use sumi_core::backtest::{
+    AutonomousSimConfig, AutonomousSymbolInput, AutonomousTraderSim, PitFundamentalObs,
+    QmvRealDailyObs,
+};
 use sumi_core::fox_dna::{
     apply_live_cand_k_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_for_symbol,
 };
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    MarketExposureCeiling, PitUniverseFeedInput, QmvMoneyTier, QmvSector, QmvSectorGroup,
-    QmvUniverseSymbolFeed, compute_qmv_topdown_radar_with_vnindex, lookup_qmv_profile,
-    resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
+    MarketExposureCeiling, PitQuarterConfig, PitUniverseFeedInput, QmvMoneyTier, QmvSector,
+    QmvSectorGroup, QmvUniverseSymbolFeed, compute_qmv_topdown_radar_with_vnindex,
+    lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey,
@@ -29,6 +34,11 @@ use sumi_yumeko_bridge::YumekoReadOnlyBridge;
 use crate::{MemoryResult, SumiAgentMemoryStore, sha256_str};
 
 const ROUND_TRIP_FEE_TAX_PCT: f64 = 0.25;
+pub const LIVE_BURN_IN_TARGET_SESSIONS: usize = 60;
+
+const fn default_burn_in_target_60() -> usize {
+    LIVE_BURN_IN_TARGET_SESSIONS
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +98,14 @@ pub struct ForwardScorecardDashboardDto {
     pub seal_mode: String,
     pub total_sealed_entries: usize,
     pub distinct_sealed_days: usize,
+    #[serde(default = "default_burn_in_target_60")]
+    pub burn_in_target_sessions: usize,
+    #[serde(default)]
+    pub burn_in_progress_pct: f64,
+    #[serde(default)]
+    pub stale_bars_count: usize,
+    #[serde(default)]
+    pub cand_k_armed_entries_count: usize,
     pub sha256_all_verified: bool,
     pub tampered_entries_count: usize,
     pub actionable_filled_count: usize,
@@ -126,6 +144,32 @@ pub struct SealBatchReceiptDto {
     pub sealed_wait_limit: usize,
     pub sealed_hard_veto: usize,
     pub newly_settled_entries: usize,
+    #[serde(default)]
+    pub pit_universe_scanned: usize,
+    #[serde(default)]
+    pub cand_k_armed_sealed: usize,
+}
+
+#[must_use]
+pub fn verify_forward_entry_integrity(e: &ForwardShadowEntryDto) -> bool {
+    let expected = compute_forward_entry_sha256(
+        &e.seal_mode,
+        &e.seal_date,
+        &e.ticker,
+        &e.verdict_kind,
+        &e.order_type,
+        &e.nine_ball_ceiling,
+        e.signal_close_price,
+        e.planned_entry_price,
+        e.stop_loss_price,
+        e.target_tp1_price,
+    );
+    expected == e.payload_sha256.trim().to_ascii_lowercase()
+}
+
+fn parse_ymd_tuple(ymd: &str) -> Option<(i32, u32, u32)> {
+    let d = NaiveDate::parse_from_str(ymd.trim(), "%Y-%m-%d").ok()?;
+    Some((d.year(), d.month(), d.day()))
 }
 
 #[must_use]
@@ -231,7 +275,6 @@ impl SumiAgentMemoryStore {
             exchange: String,
             group: QmvSectorGroup,
             tier: QmvMoneyTier,
-            in_qmv60: bool,
             raw_px: Option<f64>,
             raw_candles: Vec<Candle>,
             matched_vni_date: bool,
@@ -245,16 +288,15 @@ impl SumiAgentMemoryStore {
         for s in all_syms {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
+                || s.market_type == "futures"
                 || s.symbol.starts_with("VN30F")
+                || sumi_data::ResolvedSymbol::is_vn_market_index_symbol(&s.symbol)
                 || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
             {
                 continue;
             }
             let prof_opt = lookup_qmv_profile(&s.symbol);
-            let in_qmv60 = prof_opt.is_some_and(|p| p.in_qmv60);
-            if !in_qmv60 && loaded.len() >= 220 {
-                continue;
-            }
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
                 continue;
             };
@@ -264,7 +306,7 @@ impl SumiAgentMemoryStore {
             let Ok(page) = market_store.query_bars(
                 &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
                 sym_qmode,
-                220,
+                280,
             ) else {
                 continue;
             };
@@ -277,11 +319,14 @@ impl SumiAgentMemoryStore {
                 .query_bars(
                     &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
                     sym_qmode,
-                    30,
+                    280,
                 )
                 .map(|p| p.bars)
                 .unwrap_or_default();
-            let raw_px = raw_bars.last().map(|b| b.close);
+            let raw_px = raw_bars
+                .last()
+                .map(|b| b.close)
+                .or_else(|| page.bars.last().map(|b| b.close));
             let raw_candles: Vec<Candle> = raw_bars
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
@@ -305,7 +350,6 @@ impl SumiAgentMemoryStore {
                     sg
                 },
                 tier: eff_tier,
-                in_qmv60,
                 raw_px,
                 raw_candles,
                 matched_vni_date,
@@ -318,7 +362,7 @@ impl SumiAgentMemoryStore {
         }
 
         let cutoff_sec = Some(effective_cut_ms.div_euclid(1_000));
-        if loaded.len() >= 100 {
+        if loaded.len() >= 80 {
             let pit_inputs: Vec<PitUniverseFeedInput<'_>> = loaded
                 .iter()
                 .map(|l| PitUniverseFeedInput {
@@ -332,6 +376,14 @@ impl SumiAgentMemoryStore {
             for l in &mut loaded {
                 if let Some(&(dyn_tier, _)) = dynamic_tiers.get(&l.symbol.to_ascii_uppercase()) {
                     l.tier = dyn_tier;
+                } else {
+                    l.tier = QmvMoneyTier::Dt3;
+                }
+            }
+        } else if loaded.len() <= 20 {
+            for l in &mut loaded {
+                if l.tier == QmvMoneyTier::Dt3 && l.raw_px.unwrap_or(0.0) >= 10_000.0 {
+                    l.tier = QmvMoneyTier::Dt2;
                 }
             }
         }
@@ -354,16 +406,222 @@ impl SumiAgentMemoryStore {
 
         let bridge = YumekoReadOnlyBridge::discover_default();
         let bridge_avail = bridge.is_available();
+        let qmv_real_syms: HashSet<String> = if bridge_avail {
+            bridge.available_qmv_real_symbols().unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let all_pit_funda = market_store
+            .load_all_pit_quarterly_fundamentals()
+            .unwrap_or_default();
+
+        let now_ms = Utc::now().timestamp_millis();
+
+        // Chặng 4B: Run causal AutonomousTraderSim (`CAND_Q / CAND_K` PIT DT1/DT2 + U1..U7) up to `effective_ymd`
+        // to seal `ArmedNextSessionOrder` (`BUY_LO_1 / ADD_LO_2 / ADD_LO_3`) directly from the live/PIT engine!
+        let mut cand_k_armed_entries: Vec<ForwardShadowEntryDto> = Vec::new();
+        let mut cand_k_armed_syms: HashSet<String> = HashSet::new();
+        if !macro_locked_zero && let Some(end_ymd_tup) = parse_ymd_tuple(&effective_ymd) {
+            let start_bar_ts = vni_bars
+                .get(vni_bars.len().saturating_sub(140))
+                .map_or(last_vni_bar.timestamp, |b| b.timestamp);
+            let start_ymd_tup =
+                parse_ymd_tuple(&format_ms_ymd(start_bar_ts)).unwrap_or(end_ymd_tup);
+            let mut sim_inputs: Vec<AutonomousSymbolInput> = Vec::new();
+            for item in loaded.iter().filter(|l| {
+                l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            }) {
+                let sym_upper = item.symbol.to_ascii_uppercase();
+                let mut qmv_real_by_ts = HashMap::new();
+                if bridge_avail
+                    && qmv_real_syms.contains(&sym_upper)
+                    && let Ok(q_ser) = bridge.load_qmv_stock_series(&sym_upper, None)
+                    && q_ser.source_provenance == "qmv_real"
+                {
+                    for pt in q_ser.stock_bb {
+                        if pt.timestamp_ms > effective_cut_ms {
+                            continue;
+                        }
+                        let ts_sec = pt.timestamp_ms.div_euclid(1_000);
+                        let stars_est = match (pt.tmc, pt.tma20, pt.tma50, pt.dspi) {
+                            (Some(tmc), Some(t20), Some(t50), dspi_opt) => {
+                                let mut sc = 0.0_f64;
+                                if tmc > t20 {
+                                    sc += 2.0;
+                                }
+                                if tmc > t50 {
+                                    sc += 1.5;
+                                }
+                                if t20 >= t50 {
+                                    sc += 1.0;
+                                }
+                                if dspi_opt.unwrap_or(0.0) > 0.0 {
+                                    sc += 0.5;
+                                }
+                                Some(sc.clamp(0.0, 5.0))
+                            }
+                            _ => None,
+                        };
+                        qmv_real_by_ts.insert(
+                            ts_sec,
+                            QmvRealDailyObs {
+                                tmc: pt.tmc,
+                                tma20: pt.tma20,
+                                tma50: pt.tma50,
+                                dspi: pt.dspi,
+                                mpicp_all: pt.mpicp_all,
+                                trading_score: stars_est,
+                                money_in_today: pt
+                                    .tmc
+                                    .zip(pt.tma20)
+                                    .is_some_and(|(tmc, t20)| tmc > t20),
+                                reversal_up_t_plus: pt.dspi.is_some_and(|d| d > 0.0),
+                            },
+                        );
+                    }
+                }
+                let pit_fundamentals: Vec<PitFundamentalObs> = all_pit_funda
+                    .get(&sym_upper)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|r| r.public_visible_ts_ms <= effective_cut_ms)
+                            .map(|r| PitFundamentalObs {
+                                fiscal_year: r.fiscal_year,
+                                fiscal_quarter: r.fiscal_quarter,
+                                public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                                eps_ttm: r.eps_ttm,
+                                eps_yoy_pct: r.eps_yoy_pct,
+                                roe_pct: r.roe_pct,
+                                net_profit_yoy_pct: r.net_profit_yoy_pct,
+                                dilution_pct: r.dilution_pct,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let venue_limit_pct = match item.exchange.as_str() {
+                    "UPCOM" => 0.15,
+                    "HNX" => 0.10,
+                    _ => 0.07,
+                };
+                sim_inputs.push(AutonomousSymbolInput {
+                    ticker: item.ticker.clone(),
+                    symbol: item.symbol.clone(),
+                    exchange: item.exchange.clone(),
+                    venue_limit_pct,
+                    adjusted_candles: item.candles.clone(),
+                    raw_unadjusted_candles: if item.raw_candles.is_empty() {
+                        item.candles.clone()
+                    } else {
+                        item.raw_candles.clone()
+                    },
+                    qmv_real_by_ts,
+                    pit_fundamentals,
+                });
+            }
+            if !sim_inputs.is_empty() {
+                let sim = AutonomousTraderSim::new(
+                    &vni_candles,
+                    &sim_inputs,
+                    PitQuarterConfig::default(),
+                );
+                let sim_cfg = AutonomousSimConfig {
+                    start_ymd: start_ymd_tup,
+                    end_ymd: end_ymd_tup,
+                    ..AutonomousSimConfig::default()
+                };
+                let sim_rep = sim.run(&sim_cfg);
+                if sim_rep.latest_nine_ball_ceiling != "0/3" {
+                    for ord in sim_rep.armed_next_session_orders {
+                        if !matches!(
+                            ord.action_kind.as_str(),
+                            "BUY_LO_1" | "ADD_LO_2" | "ADD_LO_3"
+                        ) {
+                            continue;
+                        }
+                        let sym_clean = ord
+                            .ticker
+                            .split(':')
+                            .next_back()
+                            .unwrap_or(&ord.ticker)
+                            .to_ascii_uppercase();
+                        if !cand_k_armed_syms.insert(sym_clean.clone()) {
+                            continue;
+                        }
+                        let sig_px = ord.adj_order_price.max(1e-6);
+                        let ent_px = Some(sig_px);
+                        let sl_px = Some(ord.adj_stop_loss.max(1e-6));
+                        let tp1_px = Some(ord.adj_target_price.max(sig_px * 1.02));
+                        let sha = compute_forward_entry_sha256(
+                            mode_clean,
+                            &effective_ymd,
+                            &ord.ticker,
+                            "ACTIONABLE_LONG",
+                            "LIMIT_TOUCH_LINE",
+                            &ceiling_code,
+                            sig_px,
+                            ent_px,
+                            sl_px,
+                            tp1_px,
+                        );
+                        let prov = if qmv_real_syms.contains(&sym_clean) {
+                            "qmv_real".to_owned()
+                        } else {
+                            "local_proxy_calibrated".to_owned()
+                        };
+                        cand_k_armed_entries.push(ForwardShadowEntryDto {
+                            entry_id: format!(
+                                "fsc_{mode_clean}_{effective_ymd}_{sym_clean}_cand_k_t1"
+                            ),
+                            seal_mode: mode_clean.to_owned(),
+                            seal_date: effective_ymd.clone(),
+                            sealed_at_ms: now_ms,
+                            ticker: ord.ticker,
+                            money_tier: ord.pit_money_tier,
+                            source_actor: "cand_k_armed_t1".to_owned(),
+                            strategy_id: ord.playbook,
+                            verdict_kind: "ACTIONABLE_LONG".to_owned(),
+                            order_type: "LIMIT_TOUCH_LINE".to_owned(),
+                            nine_ball_ceiling: ceiling_code.clone(),
+                            guard_change_alert: guard_alert,
+                            vnindex_matched_date: true,
+                            blackbox_provenance: prov,
+                            blackbox_stars: 4,
+                            signal_close_price: sig_px,
+                            planned_entry_price: ent_px,
+                            stop_loss_price: sl_px,
+                            target_tp1_price: tp1_px,
+                            dojo_discipline_score: 95.0,
+                            payload_sha256: sha,
+                            sha256_valid: true,
+                            fill_status: "PENDING".to_owned(),
+                            filled_date: None,
+                            filled_price: None,
+                            ret_t3_net_pct: None,
+                            ret_t10_net_pct: None,
+                            ret_t20_net_pct: None,
+                            realized_r_t20: None,
+                            mfe_20d_pct: None,
+                            mae_20d_pct: None,
+                            veto_saved_loss: false,
+                            status_stage: "OPEN_PENDING".to_owned(),
+                            last_graded_bar_date: None,
+                        });
+                    }
+                }
+            }
+        }
 
         let mut actionable_cands: Vec<(f64, ForwardShadowEntryDto)> = Vec::new();
         let mut wait_cands: Vec<(f64, ForwardShadowEntryDto)> = Vec::new();
         let mut veto_cands: Vec<(f64, ForwardShadowEntryDto)> = Vec::new();
-        let now_ms = Utc::now().timestamp_millis();
+        let mut pit_universe_scanned = 0usize;
 
         for item in loaded.iter().filter(|l| {
-            matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-                && (l.in_qmv60 || loaded.len() >= 100)
+            // Strictly enforce Zero Stale-Bar (`l.matched_vni_date`) across full PIT DT1 + DT2 universe!
+            l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
         }) {
+            pit_universe_scanned += 1;
+            let sym_upper = item.symbol.to_ascii_uppercase();
             let lim_pct = match item.exchange.as_str() {
                 "UPCOM" => 0.15,
                 "HNX" => 0.10,
@@ -386,6 +644,7 @@ impl SumiAgentMemoryStore {
                 .provenance_code_when_proxy()
                 .to_owned();
             if bridge_avail
+                && qmv_real_syms.contains(&sym_upper)
                 && let Ok(td) = bridge.load_topdown_context(&item.symbol, Some(&effective_ymd))
                 && let Some(real_bb) = td.hp01_blackbox
             {
@@ -410,21 +669,24 @@ impl SumiAgentMemoryStore {
                 );
             }
 
-            let pit_obs: Vec<PitFundamentalObs> = market_store
-                .query_pit_quarterly_fundamentals_at(&item.symbol, effective_cut_ms)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| PitFundamentalObs {
-                    fiscal_year: r.fiscal_year,
-                    fiscal_quarter: r.fiscal_quarter,
-                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
-                    eps_ttm: r.eps_ttm,
-                    eps_yoy_pct: r.eps_yoy_pct,
-                    roe_pct: r.roe_pct,
-                    net_profit_yoy_pct: r.net_profit_yoy_pct,
-                    dilution_pct: r.dilution_pct,
+            let pit_obs: Vec<PitFundamentalObs> = all_pit_funda
+                .get(&sym_upper)
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|r| r.public_visible_ts_ms <= effective_cut_ms)
+                        .map(|r| PitFundamentalObs {
+                            fiscal_year: r.fiscal_year,
+                            fiscal_quarter: r.fiscal_quarter,
+                            public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                            eps_ttm: r.eps_ttm,
+                            eps_yoy_pct: r.eps_yoy_pct,
+                            roe_pct: r.roe_pct,
+                            net_profit_yoy_pct: r.net_profit_yoy_pct,
+                            dilution_pct: r.dilution_pct,
+                        })
+                        .collect()
                 })
-                .collect();
+                .unwrap_or_default();
             apply_live_cand_k_gates_to_diagnosis(
                 &mut diag,
                 &item.symbol,
@@ -607,6 +869,9 @@ impl SumiAgentMemoryStore {
                 status_stage: "OPEN_PENDING".to_owned(),
                 last_graded_bar_date: None,
             };
+            if cand_k_armed_syms.contains(&sym_upper) {
+                continue;
+            }
             if verdict_kind == "ACTIONABLE_LONG" {
                 actionable_cands.push((rank_score, dto));
             } else {
@@ -618,15 +883,20 @@ impl SumiAgentMemoryStore {
         wait_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
         veto_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let max_act = match ceiling_code.as_str() {
-            "3/3" => 4,
-            "2/3" => 3,
+        let max_act_total = match ceiling_code.as_str() {
+            "3/3" => 6,
+            "2/3" => 4,
             "1/3" => 2,
             _ => 0,
         };
+        let cand_k_sealed: Vec<ForwardShadowEntryDto> = cand_k_armed_entries
+            .into_iter()
+            .take(max_act_total)
+            .collect();
+        let rem_act = max_act_total.saturating_sub(cand_k_sealed.len());
         let sel_act: Vec<ForwardShadowEntryDto> = actionable_cands
             .into_iter()
-            .take(max_act)
+            .take(rem_act)
             .map(|(_, d)| d)
             .collect();
         let sel_wait: Vec<ForwardShadowEntryDto> = wait_cands
@@ -640,8 +910,12 @@ impl SumiAgentMemoryStore {
             .map(|(_, d)| d)
             .collect();
 
+        let cand_k_armed_sealed = cand_k_sealed.len();
+        let total_actionable = cand_k_armed_sealed + sel_act.len();
+
         let mut to_insert = Vec::new();
-        to_insert.extend(sel_act.iter().cloned());
+        to_insert.extend(cand_k_sealed);
+        to_insert.extend(sel_act);
         to_insert.extend(sel_wait.iter().cloned());
         to_insert.extend(sel_veto.iter().cloned());
         self.insert_sealed_entries_immutable(&to_insert)?;
@@ -653,10 +927,12 @@ impl SumiAgentMemoryStore {
             as_of_date: effective_ymd,
             nine_ball_ceiling: ceiling_code,
             guard_change_alert: guard_alert,
-            sealed_actionable: sel_act.len(),
+            sealed_actionable: total_actionable,
             sealed_wait_limit: sel_wait.len(),
             sealed_hard_veto: sel_veto.len(),
             newly_settled_entries: newly_settled,
+            pit_universe_scanned,
+            cand_k_armed_sealed,
         })
     }
 
@@ -1006,10 +1282,12 @@ impl SumiAgentMemoryStore {
             })
             .unwrap_or_default();
         struct MiniSym {
+            ticker: String,
             symbol: String,
             group: QmvSectorGroup,
             tier: QmvMoneyTier,
             raw_px: Option<f64>,
+            raw_candles: Vec<Candle>,
             candles: Vec<Candle>,
         }
         let mut owned = Vec::new();
@@ -1019,17 +1297,15 @@ impl SumiAgentMemoryStore {
         {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
+                || s.market_type == "futures"
                 || s.symbol.starts_with("VN30F")
+                || sumi_data::ResolvedSymbol::is_vn_market_index_symbol(&s.symbol)
                 || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
             {
                 continue;
             }
-            let Some(prof) = lookup_qmv_profile(&s.symbol) else {
-                continue;
-            };
-            if !prof.in_qmv60 && owned.len() >= 140 {
-                continue;
-            }
+            let prof_opt = lookup_qmv_profile(&s.symbol);
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
                 continue;
             };
@@ -1043,15 +1319,24 @@ impl SumiAgentMemoryStore {
             if page.bars.len() < 25 {
                 continue;
             }
-            let raw_px = market_store
+            let raw_bars = market_store
                 .query_bars(
                     &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
                     qmode,
-                    1,
+                    30,
                 )
-                .ok()
-                .and_then(|p| p.bars.last().map(|b| b.close));
-            let mut eff_tier = prof.money_tier;
+                .map(|p| p.bars)
+                .unwrap_or_default();
+            let raw_px = raw_bars
+                .last()
+                .map(|b| b.close)
+                .or_else(|| page.bars.last().map(|b| b.close));
+            let raw_candles: Vec<Candle> = raw_bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
+            let (sg, sec) = resolve_vn_sector_and_group(&s.symbol);
+            let mut eff_tier = prof_opt.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             if let Some(rpx) = raw_px
                 && rpx > 0.0
                 && rpx < 10_000.0
@@ -1060,16 +1345,42 @@ impl SumiAgentMemoryStore {
                 eff_tier = QmvMoneyTier::Dt3;
             }
             owned.push(MiniSym {
+                ticker: s.ticker,
                 symbol: s.symbol,
-                group: sector_group_for(prof.sector),
+                group: if sg == QmvSectorGroup::MarketIndex {
+                    sector_group_for(sec)
+                } else {
+                    sg
+                },
                 tier: eff_tier,
                 raw_px,
+                raw_candles,
                 candles: page
                     .bars
                     .iter()
                     .map(|b| b.to_core_candle(Interval::D1))
                     .collect(),
             });
+        }
+        let cutoff_sec = Some(cut_ms.div_euclid(1_000));
+        if owned.len() >= 80 {
+            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned
+                .iter()
+                .map(|o| PitUniverseFeedInput {
+                    symbol: &o.ticker,
+                    adjusted_candles: &o.candles,
+                    raw_unadjusted_candles: (!o.raw_candles.is_empty())
+                        .then_some(o.raw_candles.as_slice()),
+                })
+                .collect();
+            let dynamic_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_inputs, cutoff_sec);
+            for o in &mut owned {
+                if let Some(&(dyn_tier, _)) = dynamic_tiers.get(&o.symbol.to_ascii_uppercase()) {
+                    o.tier = dyn_tier;
+                } else {
+                    o.tier = QmvMoneyTier::Dt3;
+                }
+            }
         }
         if owned.len() < 12 {
             return ("2/3".to_owned(), false, None, None, None);
@@ -1594,9 +1905,21 @@ impl SumiAgentMemoryStore {
             90.0
         };
 
-        let gate1_ok = total > 0 && stale_free_pct >= 99.0 && tampered == 0;
+        let stale_bars_count = entries.iter().filter(|e| !e.vnindex_matched_date).count();
+        let cand_k_armed_entries_count = entries
+            .iter()
+            .filter(|e| e.source_actor == "cand_k_armed_t1")
+            .count();
+        let distinct_days = days_set.len();
+        let burn_in_progress_pct =
+            ((distinct_days as f64 / LIVE_BURN_IN_TARGET_SESSIONS as f64) * 100.0).min(100.0);
+
+        let gate1_ok = total > 0 && stale_bars_count == 0 && tampered == 0;
         let gate2_ok = macro_violations == 0;
-        let gate3_ok = t20_vals.len() >= 20
+        let burn_in_sessions_ok =
+            mode_clean != "live_eod" || distinct_days >= LIVE_BURN_IN_TARGET_SESSIONS;
+        let gate3_ok = burn_in_sessions_ok
+            && t20_vals.len() >= 20
             && profit_factor.unwrap_or(0.0) >= 1.35
             && expectancy_r.unwrap_or(0.0) >= 0.20;
         let gate4_ok = max_dd_pct <= 6.0;
@@ -1605,13 +1928,14 @@ impl SumiAgentMemoryStore {
         let gates = vec![
             PromotionGateCheckDto {
                 gate_id: "GATE_1_DATA_SHA256".to_owned(),
-                title_vi: "Cổng 1 · Độ Trễ Bằng 0 & Toàn Vẹn SHA-256".to_owned(),
+                title_vi: "Cổng 1 · Độ Trễ Bằng 0 (Zero Stale-Bar) & Toàn Vẹn SHA-256".to_owned(),
                 passed: gate1_ok,
                 metric_label: format!(
-                    "Khớp VNINDEX {:.0}% · QMV Thật {:.0}% · Giả mạo: {}",
-                    stale_free_pct, qmv_real_pct, tampered
+                    "Nến trễ: {} · Khớp VNI {:.0}% · QMV Thật {:.0}% · Giả mạo: {}",
+                    stale_bars_count, stale_free_pct, qmv_real_pct, tampered
                 ),
-                target_label: "100% khớp ngày & 0 bản ghi lệch SHA-256".to_owned(),
+                target_label: "0 nến trễ (100% khớp ngày VNINDEX) & 0 bản ghi lệch SHA-256"
+                    .to_owned(),
             },
             PromotionGateCheckDto {
                 gate_id: "GATE_2_MACRO_9BALL".to_owned(),
@@ -1626,15 +1950,25 @@ impl SumiAgentMemoryStore {
             },
             PromotionGateCheckDto {
                 gate_id: "GATE_3_EXPECTANCY".to_owned(),
-                title_vi: "Cổng 3 · Kỳ Vọng Dương Ròng Sau Phí Thuế (≥20 lệnh)".to_owned(),
+                title_vi: if mode_clean == "live_eod" {
+                    "Cổng 3 · Thử Lửa 60 Phiên & Kỳ Vọng Dương Ròng (PF ≥ 1.35)".to_owned()
+                } else {
+                    "Cổng 3 · Kỳ Vọng Dương Ròng Sau Phí Thuế (≥20 lệnh)".to_owned()
+                },
                 passed: gate3_ok,
                 metric_label: format!(
-                    "{}/20 lệnh T+20 · PF {} · E[R] {}",
+                    "{}/{} phiên · {}/20 lệnh T+20 · PF {} · E[R] {}",
+                    distinct_days,
+                    LIVE_BURN_IN_TARGET_SESSIONS,
                     t20_vals.len(),
                     profit_factor.map_or_else(|| "—".to_owned(), |v| format!("{v:.2}")),
                     expectancy_r.map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}R")),
                 ),
-                target_label: "≥ 20 lệnh đã đóng · PF ≥ 1.35 · E[R] ≥ +0.20R".to_owned(),
+                target_label: if mode_clean == "live_eod" {
+                    "≥ 60 phiên niêm phong · ≥ 20 lệnh T+20 · PF ≥ 1.35 · E[R] ≥ +0.20R".to_owned()
+                } else {
+                    "≥ 20 lệnh đã đóng · PF ≥ 1.35 · E[R] ≥ +0.20R".to_owned()
+                },
             },
             PromotionGateCheckDto {
                 gate_id: "GATE_4_DRAWDOWN".to_owned(),
@@ -1658,10 +1992,13 @@ impl SumiAgentMemoryStore {
             },
         ];
 
-        let (promotion_verdict, promotion_verdict_vi) = if tampered > 0 || !gate2_ok {
+        let (promotion_verdict, promotion_verdict_vi) = if tampered > 0
+            || !gate2_ok
+            || (total > 0 && stale_bars_count > 0)
+        {
             (
                 "GATE_FAILED",
-                "⛔ Chưa Đạt Cổng An Toàn — Phát hiện vi phạm vĩ mô hoặc dữ liệu lệch chuẩn",
+                "⛔ Chưa Đạt Cổng An Toàn — Phát hiện nến trễ (Stale-Bar), vi phạm 9 Bóng 0/3 hoặc sai lệch SHA-256",
             )
         } else if !gate4_ok {
             (
@@ -1671,19 +2008,23 @@ impl SumiAgentMemoryStore {
         } else if gate1_ok && gate2_ok && gate3_ok && gate4_ok && gate5_ok {
             (
                 "READY_LIVE_CAPITAL",
-                "✅ ĐẠT ĐỦ 5/5 CỔNG ĐỊNH LƯỢNG — Đủ tiêu chuẩn nâng quy mô vốn thật theo kỷ luật 9 Quả Bóng",
+                "✅ ĐẠT ĐỦ 5/5 CỔNG ĐỊNH LƯỢNG (60 PHIÊN THỬ LỬA) — Đủ tiêu chuẩn nâng quy mô vốn thật theo kỷ luật 9 Quả Bóng",
             )
         } else {
             (
                 "SHADOW_ACCUMULATING_SAMPLES",
-                "⏳ Đang Tích Lũy Mẫu Tiền Kiểm (Cần ≥ 20 lệnh T+20 hoàn tất & PF ≥ 1.35 để mở khóa vốn lớn)",
+                "⏳ Đang Tích Lũy Mẫu Thử Lửa 60 Phiên (Cần đủ 60 phiên niêm phong, ≥ 20 lệnh T+20 hoàn tất, PF ≥ 1.35 & E[R] ≥ +0.20R)",
             )
         };
 
         Ok(ForwardScorecardDashboardDto {
             seal_mode: mode_clean.to_owned(),
             total_sealed_entries: total,
-            distinct_sealed_days: days_set.len(),
+            distinct_sealed_days: distinct_days,
+            burn_in_target_sessions: LIVE_BURN_IN_TARGET_SESSIONS,
+            burn_in_progress_pct,
+            stale_bars_count,
+            cand_k_armed_entries_count,
             sha256_all_verified: tampered == 0,
             tampered_entries_count: tampered,
             actionable_filled_count: filled.len(),
@@ -1709,6 +2050,309 @@ impl SumiAgentMemoryStore {
             gates,
             entries,
         })
+    }
+
+    /// Exports all verified live shadow scorecard rows (`seal_mode != 'replay_60d_audit'`) in deterministic
+    /// `(seal_date ASC, entry_id ASC)` canonical order for Cross-Device `SumiWorkspacePayloadV1` sync (`Chặng 4B`).
+    pub fn export_forward_shadow_scorecard_for_sync(
+        &self,
+    ) -> MemoryResult<Vec<ForwardShadowEntryDto>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                entry_id, seal_mode, seal_date, sealed_at_ms, ticker, money_tier,
+                source_actor, strategy_id, verdict_kind, order_type, nine_ball_ceiling,
+                guard_change_alert, vnindex_matched_date, blackbox_provenance, blackbox_stars,
+                signal_close_price, planned_entry_price, stop_loss_price, target_tp1_price,
+                dojo_discipline_score, payload_sha256, fill_status, filled_date, filled_price,
+                ret_t3_net_pct, ret_t10_net_pct, ret_t20_net_pct, realized_r_t20,
+                mfe_20d_pct, mae_20d_pct, veto_saved_loss, status_stage, last_graded_bar_date
+             FROM forward_shadow_scorecard
+             WHERE seal_mode != 'replay_60d_audit'
+             ORDER BY seal_date ASC, entry_id ASC",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            let mode: String = r.get(1)?;
+            let sdate: String = r.get(2)?;
+            let tk: String = r.get(4)?;
+            let vkind: String = r.get(8)?;
+            let otype: String = r.get(9)?;
+            let ceil: String = r.get(10)?;
+            let sig_px: f64 = r.get(15)?;
+            let ent_px: Option<f64> = r.get(16)?;
+            let sl_px: Option<f64> = r.get(17)?;
+            let tp1_px: Option<f64> = r.get(18)?;
+            let stored_sha: String = r.get(20)?;
+            let expected_sha = compute_forward_entry_sha256(
+                &mode, &sdate, &tk, &vkind, &otype, &ceil, sig_px, ent_px, sl_px, tp1_px,
+            );
+            Ok(ForwardShadowEntryDto {
+                entry_id: r.get(0)?,
+                seal_mode: mode,
+                seal_date: sdate,
+                sealed_at_ms: r.get(3)?,
+                ticker: tk,
+                money_tier: r.get(5)?,
+                source_actor: r.get(6)?,
+                strategy_id: r.get(7)?,
+                verdict_kind: vkind,
+                order_type: otype,
+                nine_ball_ceiling: ceil,
+                guard_change_alert: r.get::<_, i64>(11)? != 0,
+                vnindex_matched_date: r.get::<_, i64>(12)? != 0,
+                blackbox_provenance: r.get(13)?,
+                blackbox_stars: r.get::<_, i64>(14)?.clamp(0, 5) as u8,
+                signal_close_price: sig_px,
+                planned_entry_price: ent_px,
+                stop_loss_price: sl_px,
+                target_tp1_price: tp1_px,
+                dojo_discipline_score: r.get(19)?,
+                sha256_valid: stored_sha == expected_sha,
+                payload_sha256: stored_sha,
+                fill_status: r.get(21)?,
+                filled_date: r.get(22)?,
+                filled_price: r.get(23)?,
+                ret_t3_net_pct: r.get(24)?,
+                ret_t10_net_pct: r.get(25)?,
+                ret_t20_net_pct: r.get(26)?,
+                realized_r_t20: r.get(27)?,
+                mfe_20d_pct: r.get(28)?,
+                mae_20d_pct: r.get(29)?,
+                veto_saved_loss: r.get::<_, i64>(30)? != 0,
+                status_stage: r.get(31)?,
+                last_graded_bar_date: r.get(32)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in iter {
+            let entry = row?;
+            if entry.sha256_valid {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merges incoming cross-device `forward_shadow_scorecard` entries (`Chặng 4B`) with:
+    /// 1. **Fail-closed `SHA-256` verification** on every incoming entry before touching SQLite.
+    /// 2. **Deterministic first-seal-wins immutability** (`(sealed_at_ms, payload_sha256)`) on sealed decision columns.
+    /// 3. **Monotonic settlement progression** (`OPEN_PENDING -> SETTLED_T3 -> SETTLED_T10 -> COMPLETED_T20`) on forward outcomes.
+    pub fn merge_forward_shadow_entries_immutable(
+        &self,
+        incoming: &[ForwardShadowEntryDto],
+    ) -> MemoryResult<usize> {
+        for e in incoming {
+            if !verify_forward_entry_integrity(e) {
+                return Err(crate::AgentMemoryError::Validation(format!(
+                    "Lỗi toàn vẹn SHA-256 bản ghi Sổ Tiền Kiểm ({})",
+                    e.entry_id
+                )));
+            }
+        }
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+
+        let stage_rank = |stage: &str| -> u8 {
+            match stage {
+                "COMPLETED_T20" => 3,
+                "SETTLED_T10" => 2,
+                "SETTLED_T3" => 1,
+                _ => 0,
+            }
+        };
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut merged = 0usize;
+
+        for e in incoming {
+            if e.seal_mode == "replay_60d_audit" {
+                continue;
+            }
+            let existing: Option<(i64, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT sealed_at_ms, payload_sha256, status_stage, last_graded_bar_date
+                     FROM forward_shadow_scorecard
+                     WHERE entry_id = ?1",
+                    params![e.entry_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            match existing {
+                None => {
+                    tx.execute(
+                        "INSERT INTO forward_shadow_scorecard (
+                            entry_id, seal_mode, seal_date, sealed_at_ms, ticker, money_tier,
+                            source_actor, strategy_id, verdict_kind, order_type, nine_ball_ceiling,
+                            guard_change_alert, vnindex_matched_date, blackbox_provenance, blackbox_stars,
+                            signal_close_price, planned_entry_price, stop_loss_price, target_tp1_price,
+                            dojo_discipline_score, payload_sha256, fill_status, filled_date, filled_price,
+                            ret_t3_net_pct, ret_t10_net_pct, ret_t20_net_pct, realized_r_t20,
+                            mfe_20d_pct, mae_20d_pct, veto_saved_loss, status_stage, last_graded_bar_date
+                        ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, ?6,
+                            ?7, ?8, ?9, ?10, ?11,
+                            ?12, ?13, ?14, ?15,
+                            ?16, ?17, ?18, ?19,
+                            ?20, ?21, ?22, ?23, ?24,
+                            ?25, ?26, ?27, ?28,
+                            ?29, ?30, ?31, ?32, ?33
+                        )",
+                        params![
+                            e.entry_id,
+                            e.seal_mode,
+                            e.seal_date,
+                            e.sealed_at_ms,
+                            e.ticker,
+                            e.money_tier,
+                            e.source_actor,
+                            e.strategy_id,
+                            e.verdict_kind,
+                            e.order_type,
+                            e.nine_ball_ceiling,
+                            i64::from(e.guard_change_alert),
+                            i64::from(e.vnindex_matched_date),
+                            e.blackbox_provenance,
+                            i64::from(e.blackbox_stars),
+                            e.signal_close_price,
+                            e.planned_entry_price,
+                            e.stop_loss_price,
+                            e.target_tp1_price,
+                            e.dojo_discipline_score,
+                            e.payload_sha256.trim().to_ascii_lowercase(),
+                            e.fill_status,
+                            e.filled_date,
+                            e.filled_price,
+                            e.ret_t3_net_pct,
+                            e.ret_t10_net_pct,
+                            e.ret_t20_net_pct,
+                            e.realized_r_t20,
+                            e.mfe_20d_pct,
+                            e.mae_20d_pct,
+                            i64::from(e.veto_saved_loss),
+                            e.status_stage,
+                            e.last_graded_bar_date,
+                        ],
+                    )?;
+                    merged += 1;
+                }
+                Some((loc_sealed_ms, loc_sha, loc_stage, loc_graded)) => {
+                    let inc_sha = e.payload_sha256.trim().to_ascii_lowercase();
+                    let loc_sha_norm = loc_sha.trim().to_ascii_lowercase();
+                    if inc_sha != loc_sha_norm {
+                        if (e.sealed_at_ms, inc_sha.as_str())
+                            < (loc_sealed_ms, loc_sha_norm.as_str())
+                        {
+                            tx.execute(
+                                "DELETE FROM forward_shadow_scorecard WHERE entry_id = ?1",
+                                params![e.entry_id],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO forward_shadow_scorecard (
+                                    entry_id, seal_mode, seal_date, sealed_at_ms, ticker, money_tier,
+                                    source_actor, strategy_id, verdict_kind, order_type, nine_ball_ceiling,
+                                    guard_change_alert, vnindex_matched_date, blackbox_provenance, blackbox_stars,
+                                    signal_close_price, planned_entry_price, stop_loss_price, target_tp1_price,
+                                    dojo_discipline_score, payload_sha256, fill_status, filled_date, filled_price,
+                                    ret_t3_net_pct, ret_t10_net_pct, ret_t20_net_pct, realized_r_t20,
+                                    mfe_20d_pct, mae_20d_pct, veto_saved_loss, status_stage, last_graded_bar_date
+                                ) VALUES (
+                                    ?1, ?2, ?3, ?4, ?5, ?6,
+                                    ?7, ?8, ?9, ?10, ?11,
+                                    ?12, ?13, ?14, ?15,
+                                    ?16, ?17, ?18, ?19,
+                                    ?20, ?21, ?22, ?23, ?24,
+                                    ?25, ?26, ?27, ?28,
+                                    ?29, ?30, ?31, ?32, ?33
+                                )",
+                                params![
+                                    e.entry_id,
+                                    e.seal_mode,
+                                    e.seal_date,
+                                    e.sealed_at_ms,
+                                    e.ticker,
+                                    e.money_tier,
+                                    e.source_actor,
+                                    e.strategy_id,
+                                    e.verdict_kind,
+                                    e.order_type,
+                                    e.nine_ball_ceiling,
+                                    i64::from(e.guard_change_alert),
+                                    i64::from(e.vnindex_matched_date),
+                                    e.blackbox_provenance,
+                                    i64::from(e.blackbox_stars),
+                                    e.signal_close_price,
+                                    e.planned_entry_price,
+                                    e.stop_loss_price,
+                                    e.target_tp1_price,
+                                    e.dojo_discipline_score,
+                                    inc_sha,
+                                    e.fill_status,
+                                    e.filled_date,
+                                    e.filled_price,
+                                    e.ret_t3_net_pct,
+                                    e.ret_t10_net_pct,
+                                    e.ret_t20_net_pct,
+                                    e.realized_r_t20,
+                                    e.mfe_20d_pct,
+                                    e.mae_20d_pct,
+                                    i64::from(e.veto_saved_loss),
+                                    e.status_stage,
+                                    e.last_graded_bar_date,
+                                ],
+                            )?;
+                            merged += 1;
+                        }
+                    } else {
+                        let inc_prog = (
+                            stage_rank(&e.status_stage),
+                            e.last_graded_bar_date.as_deref().unwrap_or(""),
+                        );
+                        let loc_prog =
+                            (stage_rank(&loc_stage), loc_graded.as_deref().unwrap_or(""));
+                        if inc_prog > loc_prog {
+                            tx.execute(
+                                "UPDATE forward_shadow_scorecard
+                                 SET fill_status = ?1,
+                                     filled_date = ?2,
+                                     filled_price = ?3,
+                                     ret_t3_net_pct = ?4,
+                                     ret_t10_net_pct = ?5,
+                                     ret_t20_net_pct = ?6,
+                                     realized_r_t20 = ?7,
+                                     mfe_20d_pct = ?8,
+                                     mae_20d_pct = ?9,
+                                     veto_saved_loss = ?10,
+                                     status_stage = ?11,
+                                     last_graded_bar_date = ?12
+                                 WHERE entry_id = ?13",
+                                params![
+                                    e.fill_status,
+                                    e.filled_date,
+                                    e.filled_price,
+                                    e.ret_t3_net_pct,
+                                    e.ret_t10_net_pct,
+                                    e.ret_t20_net_pct,
+                                    e.realized_r_t20,
+                                    e.mfe_20d_pct,
+                                    e.mae_20d_pct,
+                                    i64::from(e.veto_saved_loss),
+                                    e.status_stage,
+                                    e.last_graded_bar_date,
+                                    e.entry_id,
+                                ],
+                            )?;
+                            merged += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(merged)
     }
 }
 
@@ -1777,5 +2421,120 @@ mod forward_scorecard_tests {
         assert!(!dash_tampered.sha256_all_verified);
         assert_eq!(dash_tampered.tampered_entries_count, 1);
         assert_eq!(dash_tampered.promotion_verdict, "GATE_FAILED");
+    }
+
+    #[test]
+    fn chang4b_burn_in_60_sessions_gate_zero_stale_bar_and_first_seal_wins_merge() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain_4b"), None).unwrap();
+
+        // 1. Empty slice merge is a clean no-op
+        assert_eq!(mem.merge_forward_shadow_entries_immutable(&[]).unwrap(), 0);
+
+        let mk_entry = |day_idx: usize, matched_vni: bool, stage: &str| -> ForwardShadowEntryDto {
+            let base = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+            let sdate = (base + chrono::Days::new(day_idx as u64))
+                .format("%Y-%m-%d")
+                .to_string();
+            let sha = compute_forward_entry_sha256(
+                "live_eod",
+                &sdate,
+                "HOSE:FPT",
+                "ACTIONABLE_LONG",
+                "LIMIT_TOUCH_LINE",
+                "2/3",
+                120_000.0,
+                Some(120_000.0),
+                Some(114_000.0),
+                Some(132_000.0),
+            );
+            ForwardShadowEntryDto {
+                entry_id: format!("fsc_live_eod_{sdate}_FPT_cand_k_t1"),
+                seal_mode: "live_eod".to_owned(),
+                seal_date: sdate.clone(),
+                sealed_at_ms: 1_754_000_000_000 + (day_idx as i64) * 86_400_000,
+                ticker: "HOSE:FPT".to_owned(),
+                money_tier: "DT1".to_owned(),
+                source_actor: "cand_k_armed_t1".to_owned(),
+                strategy_id: "S4".to_owned(),
+                verdict_kind: "ACTIONABLE_LONG".to_owned(),
+                order_type: "LIMIT_TOUCH_LINE".to_owned(),
+                nine_ball_ceiling: "2/3".to_owned(),
+                guard_change_alert: false,
+                vnindex_matched_date: matched_vni,
+                blackbox_provenance: "qmv_real".to_owned(),
+                blackbox_stars: 5,
+                signal_close_price: 120_000.0,
+                planned_entry_price: Some(120_000.0),
+                stop_loss_price: Some(114_000.0),
+                target_tp1_price: Some(132_000.0),
+                dojo_discipline_score: 95.0,
+                payload_sha256: sha,
+                sha256_valid: true,
+                fill_status: "FILLED_LIMIT".to_owned(),
+                filled_date: Some(sdate.clone()),
+                filled_price: Some(120_000.0),
+                ret_t3_net_pct: Some(2.1),
+                ret_t10_net_pct: Some(4.8),
+                ret_t20_net_pct: if stage == "COMPLETED_T20" {
+                    Some(8.5)
+                } else {
+                    None
+                },
+                realized_r_t20: if stage == "COMPLETED_T20" {
+                    Some(1.7)
+                } else {
+                    None
+                },
+                mfe_20d_pct: Some(9.4),
+                mae_20d_pct: Some(-0.9),
+                veto_saved_loss: false,
+                status_stage: stage.to_owned(),
+                last_graded_bar_date: Some(sdate),
+            }
+        };
+
+        // 2. 59 distinct sessions (< 60 target) with 59 winning T+20 trades -> still SHADOW_ACCUMULATING_SAMPLES!
+        let batch_59: Vec<ForwardShadowEntryDto> = (0..59)
+            .map(|i| mk_entry(i, true, "COMPLETED_T20"))
+            .collect();
+        assert_eq!(
+            mem.merge_forward_shadow_entries_immutable(&batch_59)
+                .unwrap(),
+            59
+        );
+        let dash_59 = mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(dash_59.distinct_sealed_days, 59);
+        assert_eq!(dash_59.burn_in_target_sessions, 60);
+        assert_eq!(dash_59.stale_bars_count, 0);
+        assert_eq!(dash_59.promotion_verdict, "SHADOW_ACCUMULATING_SAMPLES");
+
+        // 3. Monotonic progression guard: attempting to regress day 0 back to OPEN_PENDING is ignored (0 rows updated)
+        let regressed = mk_entry(0, true, "OPEN_PENDING");
+        assert_eq!(
+            mem.merge_forward_shadow_entries_immutable(&[regressed])
+                .unwrap(),
+            0
+        );
+
+        // 4. Sealing the 60th distinct session unlocks READY_LIVE_CAPITAL (`5/5` gates green)!
+        let day_60 = mk_entry(59, true, "COMPLETED_T20");
+        assert_eq!(
+            mem.merge_forward_shadow_entries_immutable(&[day_60])
+                .unwrap(),
+            1
+        );
+        let dash_60 = mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(dash_60.distinct_sealed_days, 60);
+        assert!((dash_60.burn_in_progress_pct - 100.0).abs() < 1e-6);
+        assert_eq!(dash_60.promotion_verdict, "READY_LIVE_CAPITAL");
+
+        // 5. Zero Stale-Bar Gate: a single stale-bar entry (`vnindex_matched_date == false`) fails Gate 1 -> GATE_FAILED
+        let stale_61 = mk_entry(60, false, "OPEN_PENDING");
+        mem.merge_forward_shadow_entries_immutable(&[stale_61])
+            .unwrap();
+        let dash_stale = mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(dash_stale.stale_bars_count, 1);
+        assert_eq!(dash_stale.promotion_verdict, "GATE_FAILED");
     }
 }
