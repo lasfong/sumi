@@ -372,13 +372,14 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_wfo_and_ablation",
-            "description": "Chạy kiểm định Walk-Forward 5-Fold ngoài mẫu + Tách lớp 5 biến thể Ablation và đăng ký bằng chứng WFO cho cổng thăng cấp Learned Skill (<6KB).",
+            "description": "Chạy kiểm định Walk-Forward 5-Fold ngoài mẫu + Tách lớp 5 biến thể Ablation từ RAM (0-byte ghi đĩa mặc định cho Read-Only Chat; chỉ lưu bằng chứng WFO khi persist_run = true) (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string" },
                     "playbook": { "type": "string", "default": "S10" },
-                    "folds": { "type": "integer", "default": 5 }
+                    "folds": { "type": "integer", "default": 5 },
+                    "persist_run": { "type": "boolean", "default": false, "description": "Ghi bản ghi WFO vào sumi_agent_memory.sqlite để thăng cấp Learned Skill (mặc định false: 0-byte ghi đĩa)." }
                 },
                 "required": ["symbol"]
             }
@@ -1155,6 +1156,87 @@ mod tests {
         assert_eq!(
             payload["symbolPitBctc"]["u6Gate"]["staleOrMissingBctcVeto"],
             true
+        );
+    }
+
+    #[test]
+    fn wave1_sumi_wfo_and_ablation_defaults_to_zero_byte_readonly_and_persists_only_when_explicit()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_wfo_ro.db");
+        let data_dir = tmp.path().join("isolated_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let sym = SymbolKey::new("HOSE", "FPT").unwrap();
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let bars: Vec<OhlcvBar> = (0..180_i64)
+            .map(|i| {
+                let p = 100_000.0 + (i as f64) * 160.0 + ((i as f64) * 0.22).sin() * 1_400.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 250.0,
+                    p + 700.0,
+                    p - 650.0,
+                    p + 150.0,
+                    1_400_000.0,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        // 1. Default call (`persist_run` omitted) MUST NOT create/touch `agent_brain` or `sumi_agent_memory.sqlite`
+        let ro_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"sumi_wfo_and_ablation","arguments":{"symbol":"HOSE:FPT","playbook":"S10","folds":5}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let ro_json: Value = serde_json::from_str(&ro_raw).unwrap();
+        assert_eq!(ro_json["result"]["isError"], false);
+        let ro_payload: Value =
+            serde_json::from_str(ro_json["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(ro_payload["wfoRunId"].is_null());
+        assert_eq!(ro_payload["persisted"], false);
+        assert!(
+            !data_dir.join("agent_brain").exists(),
+            "Read-Only default sumi_wfo_and_ablation must perform 0-byte disk open/write on agent_brain"
+        );
+
+        // 2. Explicit `persist_run = true` in Operator mode persists `wfo_...` run ID cleanly
+        let rw_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"sumi_wfo_and_ablation","arguments":{"symbol":"HOSE:FPT","playbook":"S10","folds":5,"persist_run":true}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let rw_json: Value = serde_json::from_str(&rw_raw).unwrap();
+        assert_eq!(rw_json["result"]["isError"], false);
+        let rw_payload: Value =
+            serde_json::from_str(rw_json["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(
+            rw_payload["wfoRunId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("wfo_"))
+        );
+        assert_eq!(rw_payload["persisted"], true);
+        assert!(
+            data_dir
+                .join("agent_brain")
+                .join("sumi_agent_memory.sqlite")
+                .is_file()
         );
     }
 }

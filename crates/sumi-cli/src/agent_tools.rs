@@ -2532,41 +2532,71 @@ pub fn dispatch_agent_mcp_tool(
             );
             let ablation = run_qmv_pa_ablation_study(&sym.ticker(), Timeframe::D1, &candles, &cfg);
 
-            let mem_dir = default_agent_brain_dir(data_dir_override);
-            let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+            let readonly_mode = std::env::var("SUMI_MCP_READONLY")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let persist_run = args
+                .get("persist_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !readonly_mode;
+
             let wfe_val = wf.wfe_pct.unwrap_or(55.0);
             let pf_val = wf.stitched_oos_tearsheet.profit_factor.unwrap_or(1.1);
-            let wfo_rec = mem
-                .register_wfo_validation_run(WfoValidationInput {
-                    wfo_run_id: None,
-                    hypothesis_title: format!(
-                        "WFO {folds}-Fold {} trên {}",
-                        playbook_short_code(preset),
-                        sym.ticker()
-                    ),
-                    playbook_id: playbook_short_code(preset).to_owned(),
-                    sample_trades: wf.stitched_oos_tearsheet.num_trades,
-                    folds,
-                    wfe_pct: wfe_val,
-                    oos_profit_factor: pf_val,
-                    oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
-                    evidence_json: json!({
-                        "verdict": wf.verdict.label(),
-                        "profitableFolds": wf.profitable_folds,
+            let sample_trades = wf.stitched_oos_tearsheet.num_trades;
+            let hypothesis_title = format!(
+                "WFO {folds}-Fold {} trên {}",
+                playbook_short_code(preset),
+                sym.ticker()
+            );
+            let evidence_json_str = json!({
+                "verdict": wf.verdict.label(),
+                "profitableFolds": wf.profitable_folds,
+            })
+            .to_string();
+
+            let (wfo_run_id, passed_gate) = if persist_run {
+                let mem_dir = default_agent_brain_dir(data_dir_override);
+                let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+                let wfo_rec = mem
+                    .register_wfo_validation_run(WfoValidationInput {
+                        wfo_run_id: None,
+                        hypothesis_title,
+                        playbook_id: playbook_short_code(preset).to_owned(),
+                        sample_trades,
+                        folds,
+                        wfe_pct: wfe_val,
+                        oos_profit_factor: pf_val,
+                        oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
+                        evidence_json: evidence_json_str,
+                        created_at_ms: Utc::now().timestamp_millis(),
                     })
-                    .to_string(),
-                    created_at_ms: Utc::now().timestamp_millis(),
-                })
-                .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?;
+                (Value::String(wfo_rec.wfo_run_id), wfo_rec.passed_gate)
+            } else {
+                let constitution_ok =
+                    sumi_agent_memory::check_constitution_compliance(&hypothesis_title).is_ok()
+                        && sumi_agent_memory::check_constitution_compliance(&evidence_json_str)
+                            .is_ok();
+                let passed = constitution_ok
+                    && folds >= 5
+                    && sample_trades >= 30
+                    && wfe_val.is_finite()
+                    && wfe_val >= 50.0
+                    && pf_val.is_finite()
+                    && pf_val >= 1.05;
+                (Value::Null, passed)
+            };
 
             json!({
-                "wfoRunId": wfo_rec.wfo_run_id,
-                "passedSkillPromotionGate": wfo_rec.passed_gate,
+                "wfoRunId": wfo_run_id,
+                "persisted": persist_run,
+                "passedSkillPromotionGate": passed_gate,
                 "verdict": wf.verdict.label(),
                 "folds": folds,
                 "profitableFolds": wf.profitable_folds,
                 "wfePct": wfe_val,
-                "oosTrades": wf.stitched_oos_tearsheet.num_trades,
+                "oosTrades": sample_trades,
                 "oosReturnPct": wf.stitched_oos_tearsheet.total_return_pct,
                 "oosProfitFactor": pf_val,
                 "ablationVariants": ablation.variants,

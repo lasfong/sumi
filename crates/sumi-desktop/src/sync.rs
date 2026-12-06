@@ -813,14 +813,29 @@ pub struct ResolvedDoraemiSession {
     pub vault_encrypted: bool,
 }
 
+fn access_token_strictly_expired(creds: &DoraemiSyncCredentials) -> bool {
+    if creds.access_token.trim().is_empty() {
+        return true;
+    }
+    if let Some(ref exp_raw) = creds.expires_at {
+        match parse_rfc3339_utc(exp_raw) {
+            Some(exp) => exp <= Utc::now(),
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
 fn credentials_have_active_auth(creds: &DoraemiSyncCredentials) -> bool {
     let has_url = !creds.base_url.trim().is_empty();
-    let has_at = !creds.access_token.trim().is_empty();
+    let has_at_usable =
+        !creds.access_token.trim().is_empty() && !access_token_strictly_expired(creds);
     let has_rt = creds
         .refresh_token
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    has_url && (has_at || has_rt) && creds.auth_mode.trim() != "logged_out"
+    has_url && (has_at_usable || has_rt) && creds.auth_mode.trim() != "logged_out"
 }
 
 fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
@@ -850,30 +865,68 @@ fn normalize_doraemi_base_url(raw: &str) -> DesktopResult<String> {
 
 /// Resolves Doraemi credentials checking:
 /// 1. Explicit env override `DORAEMI_SYNC_CREDENTIALS_PATH` (if set and no explicit paths given)
-/// 2. Sumi standalone vault (`<SUMI_CONFIG_DIR>/doraemi_sync.json`) if active
-/// 3. Shared Yumeko `VaultEnvelopeV1` (`<YUMEKO_CONFIG_DIR>/doraemi_sync.json`, 0-Login!)
+/// 2. Sumi standalone vault (`<SUMI_CONFIG_DIR>/doraemi_sync.json`) if active and fresh
+/// 3. Shared Yumeko `VaultEnvelopeV1` (`<YUMEKO_CONFIG_DIR>/doraemi_sync.json`, 0-Login!) —
+///    automatically preferred when Sumi's standalone session is expired/stale while Yumeko's
+///    shared vault holds a newer or non-expired live session.
 pub fn resolve_doraemi_session_with_paths(
     sumi_path: &Path,
     yumeko_path: &Path,
 ) -> Option<ResolvedDoraemiSession> {
-    let candidates = [(sumi_path, false), (yumeko_path, true)];
-    for (path, is_yumeko) in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        if let Ok((creds, vault_encrypted)) =
-            read_vault_json_readonly::<DoraemiSyncCredentials>(path, DORAEMI_VAULT_AAD)
-            && credentials_have_active_auth(&creds)
-        {
-            return Some(ResolvedDoraemiSession {
+    let sumi_session = if sumi_path.is_file() {
+        read_vault_json_readonly::<DoraemiSyncCredentials>(sumi_path, DORAEMI_VAULT_AAD)
+            .ok()
+            .filter(|(creds, _)| credentials_have_active_auth(creds))
+            .map(|(creds, vault_encrypted)| ResolvedDoraemiSession {
                 creds,
-                source_path: path.to_path_buf(),
-                borrowed_from_yumeko: is_yumeko,
+                source_path: sumi_path.to_path_buf(),
+                borrowed_from_yumeko: false,
                 vault_encrypted,
-            });
+            })
+    } else {
+        None
+    };
+
+    let yumeko_session = if yumeko_path != sumi_path && yumeko_path.is_file() {
+        read_vault_json_readonly::<DoraemiSyncCredentials>(yumeko_path, DORAEMI_VAULT_AAD)
+            .ok()
+            .filter(|(creds, _)| credentials_have_active_auth(creds))
+            .map(|(creds, vault_encrypted)| ResolvedDoraemiSession {
+                creds,
+                source_path: yumeko_path.to_path_buf(),
+                borrowed_from_yumeko: true,
+                vault_encrypted,
+            })
+    } else {
+        None
+    };
+
+    match (sumi_session, yumeko_session) {
+        (Some(sumi_s), Some(yk_s)) => {
+            let sumi_needs = token_needs_refresh(&sumi_s.creds);
+            let yk_needs = token_needs_refresh(&yk_s.creds);
+            if sumi_needs && !yk_needs {
+                return Some(yk_s);
+            }
+            if sumi_needs {
+                let sumi_upd = sumi_s
+                    .creds
+                    .updated_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc);
+                let yk_upd = yk_s.creds.updated_at.as_deref().and_then(parse_rfc3339_utc);
+                if let (Some(su), Some(yu)) = (sumi_upd, yk_upd)
+                    && yu > su
+                {
+                    return Some(yk_s);
+                }
+            }
+            Some(sumi_s)
         }
+        (Some(sumi_s), None) => Some(sumi_s),
+        (None, Some(yk_s)) => Some(yk_s),
+        (None, None) => None,
     }
-    None
 }
 
 fn default_credential_paths() -> (PathBuf, PathBuf) {
@@ -968,66 +1021,121 @@ fn token_needs_refresh(creds: &DoraemiSyncCredentials) -> bool {
     }
 }
 
+const REFRESH_FILE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(16);
+const REFRESH_FILE_LOCK_SAFETY_CEILING: Duration = Duration::from_secs(45);
+
 struct RefreshFileLockGuard {
     lock_path: PathBuf,
+    owner_pid: u32,
 }
 
 impl RefreshFileLockGuard {
-    async fn acquire(cred_path: &Path) -> Option<Self> {
+    async fn acquire(cred_path: &Path) -> DesktopResult<Self> {
+        Self::acquire_with_timeout(cred_path, REFRESH_FILE_LOCK_WAIT_TIMEOUT).await
+    }
+
+    async fn acquire_with_timeout(cred_path: &Path, timeout: Duration) -> DesktopResult<Self> {
         let lock_path = cred_path.with_extension("json.refresh.lock");
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
             let _ = fs::create_dir_all(parent);
         }
-        for _ in 0..40 {
-            if let Ok(meta) = fs::metadata(&lock_path)
-                && let Ok(modified) = meta.modified()
-                && modified.elapsed().unwrap_or_default() > Duration::from_secs(20)
-            {
-                let _ = fs::remove_file(&lock_path);
+        let self_pid = std::process::id();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            if let Ok(meta) = fs::metadata(&lock_path) {
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .unwrap_or_default();
+                let lock_pid = fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok());
+                let should_evict = match lock_pid {
+                    Some(pid) => {
+                        !crate::deeplink::is_pid_alive(pid)
+                            || age > REFRESH_FILE_LOCK_SAFETY_CEILING
+                    }
+                    None => age > Duration::from_secs(5),
+                };
+                if should_evict {
+                    let _ = fs::remove_file(&lock_path);
+                }
             }
+
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    let _ = std::io::Write::write_all(
-                        &mut f,
-                        format!("{}", std::process::id()).as_bytes(),
-                    );
-                    return Some(Self { lock_path });
+                    let _ = std::io::Write::write_all(&mut f, format!("{self_pid}").as_bytes());
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        lock_path,
+                        owner_pid: self_pid,
+                    });
                 }
                 Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(DesktopError::Internal(
+                            "Khóa làm mới phiên Doraemi đang bận bởi tiến trình song sinh quá 16 giây (fail-closed chống refresh_token replay). Vui lòng thử lại sau giây lát."
+                                .to_owned(),
+                        ));
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
-        None
     }
 }
 
 impl Drop for RefreshFileLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let can_remove = match fs::read_to_string(&self.lock_path) {
+            Ok(raw) => raw
+                .trim()
+                .parse::<u32>()
+                .map_or(true, |pid| pid == self.owner_pid),
+            Err(_) => true,
+        };
+        if can_remove {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OAuthRefreshFailure {
+    http_status: Option<u16>,
+    error: DesktopError,
+}
+
+impl OAuthRefreshFailure {
+    fn is_revoked_or_unusable_grant(&self) -> bool {
+        matches!(self.http_status, Some(400 | 401 | 403))
+            || matches!(self.error, DesktopError::Validation(_))
     }
 }
 
 async fn perform_oauth_refresh_locked(
     session: &ResolvedDoraemiSession,
-) -> DesktopResult<ResolvedDoraemiSession> {
+) -> Result<ResolvedDoraemiSession, OAuthRefreshFailure> {
     let rt = session
         .creds
         .refresh_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            DesktopError::Validation(
+        .ok_or_else(|| OAuthRefreshFailure {
+            http_status: None,
+            error: DesktopError::Validation(
                 "Phiên OAuth Doraemi đã hết hạn và thiếu refresh_token. Vui lòng đăng nhập lại."
                     .to_owned(),
-            )
+            ),
         })?;
     let cid = session
         .creds
@@ -1035,13 +1143,19 @@ async fn perform_oauth_refresh_locked(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            DesktopError::Validation(
+        .ok_or_else(|| OAuthRefreshFailure {
+            http_status: None,
+            error: DesktopError::Validation(
                 "Thiếu client_id để tự làm mới phiên Doraemi. Vui lòng đăng nhập lại.".to_owned(),
-            )
+            ),
         })?;
 
-    let base_url = normalize_doraemi_base_url(&session.creds.base_url)?;
+    let base_url = normalize_doraemi_base_url(&session.creds.base_url).map_err(|error| {
+        OAuthRefreshFailure {
+            http_status: None,
+            error,
+        }
+    })?;
     let token_url = format!("{base_url}/oauth/token");
     let form_body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
@@ -1058,9 +1172,10 @@ async fn perform_oauth_refresh_locked(
     {
         builder = builder.no_proxy();
     }
-    let http = builder
-        .build()
-        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let http = builder.build().map_err(|e| OAuthRefreshFailure {
+        http_status: None,
+        error: DesktopError::Internal(e.to_string()),
+    })?;
 
     let resp = http
         .post(&token_url)
@@ -1072,13 +1187,16 @@ async fn perform_oauth_refresh_locked(
         .body(form_body)
         .send()
         .await
-        .map_err(|e| DesktopError::Internal(format!("doraemi_oauth_refresh_network_error: {e}")))?;
+        .map_err(|e| OAuthRefreshFailure {
+            http_status: None,
+            error: DesktopError::Internal(format!("doraemi_oauth_refresh_network_error: {e}")),
+        })?;
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let body = resp.text().await.map_err(|e| OAuthRefreshFailure {
+        http_status: Some(status.as_u16()),
+        error: DesktopError::Internal(e.to_string()),
+    })?;
     if !status.is_success() {
         // Cross-process rotation recovery (`MED-02`): if sibling `Yumeko.app` just rotated a
         // single-use refresh token into the shared vault file, adopt the fresh token cleanly!
@@ -1096,20 +1214,27 @@ async fn perform_oauth_refresh_locked(
                 vault_encrypted: enc,
             });
         }
-        return Err(DesktopError::Internal(format!(
-            "Tự làm mới phiên Doraemi thất bại (HTTP {}). Vui lòng đăng nhập lại trên Yumeko hoặc Sumi.",
-            status.as_u16()
-        )));
+        return Err(OAuthRefreshFailure {
+            http_status: Some(status.as_u16()),
+            error: DesktopError::Internal(format!(
+                "Tự làm mới phiên Doraemi thất bại (HTTP {}). Vui lòng đăng nhập lại trên Yumeko hoặc Sumi.",
+                status.as_u16()
+            )),
+        });
     }
-    let tok_json: Value = serde_json::from_str(&body)?;
+    let tok_json: Value = serde_json::from_str(&body).map_err(|e| OAuthRefreshFailure {
+        http_status: Some(status.as_u16()),
+        error: DesktopError::from(e),
+    })?;
     let new_at = tok_json
         .get("access_token")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            DesktopError::Internal("refresh_response_missing_access_token".to_owned())
+        .ok_or_else(|| OAuthRefreshFailure {
+            http_status: Some(status.as_u16()),
+            error: DesktopError::Internal("refresh_response_missing_access_token".to_owned()),
         })?;
     let new_rt = tok_json
         .get("refresh_token")
@@ -1155,7 +1280,12 @@ async fn perform_oauth_refresh_locked(
     };
 
     // Atomically re-seal as VaultEnvelopeV1 (`0600`) so both Yumeko and Sumi share the rotated token
-    write_vault_json(&session.source_path, DORAEMI_VAULT_AAD, &updated)?;
+    write_vault_json(&session.source_path, DORAEMI_VAULT_AAD, &updated).map_err(|error| {
+        OAuthRefreshFailure {
+            http_status: None,
+            error: DesktopError::from(error),
+        }
+    })?;
     Ok(ResolvedDoraemiSession {
         creds: updated,
         source_path: session.source_path.clone(),
@@ -1164,11 +1294,64 @@ async fn perform_oauth_refresh_locked(
     })
 }
 
+async fn refresh_single_vault_session_locked(
+    target_path: &Path,
+    borrowed_from_yumeko: bool,
+    fallback_initial: ResolvedDoraemiSession,
+    force_refresh: bool,
+    failed_access_token: Option<&str>,
+) -> Result<ResolvedDoraemiSession, OAuthRefreshFailure> {
+    let _file_lock = RefreshFileLockGuard::acquire(target_path)
+        .await
+        .map_err(|error| OAuthRefreshFailure {
+            http_status: None,
+            error,
+        })?;
+
+    // Anti-replay disk re-read BEFORE calling `/oauth/token`: if sibling `Yumeko.app` (or a concurrent
+    // worker) already rotated a fresh `access_token` different from `failed_access_token`, adopt it!
+    let latest =
+        match read_vault_json_readonly::<DoraemiSyncCredentials>(target_path, DORAEMI_VAULT_AAD) {
+            Ok((reloaded_creds, vault_encrypted))
+                if credentials_have_active_auth(&reloaded_creds) =>
+            {
+                ResolvedDoraemiSession {
+                    creds: reloaded_creds,
+                    source_path: target_path.to_path_buf(),
+                    borrowed_from_yumeko,
+                    vault_encrypted,
+                }
+            }
+            _ => fallback_initial,
+        };
+
+    if !latest.creds.access_token.trim().is_empty() && !token_needs_refresh(&latest.creds) {
+        if !force_refresh {
+            return Ok(latest);
+        }
+        if let Some(failed_tok) = failed_access_token.map(str::trim).filter(|s| !s.is_empty())
+            && latest.creds.access_token.trim() != failed_tok
+        {
+            return Ok(latest);
+        }
+    }
+
+    perform_oauth_refresh_locked(&latest).await
+}
+
 /// Resolves active Doraemi credentials (preferring Sumi standalone, falling back 0-login to
 /// Yumeko's shared `VaultEnvelopeV1`) and auto-refreshes if `expires_at` is within `< 60s`.
 pub async fn ensure_fresh_doraemi_session(
     explicit_paths: Option<(&Path, &Path)>,
     force_refresh: bool,
+) -> DesktopResult<ResolvedDoraemiSession> {
+    ensure_fresh_doraemi_session_with_failed_token(explicit_paths, force_refresh, None).await
+}
+
+pub async fn ensure_fresh_doraemi_session_with_failed_token(
+    explicit_paths: Option<(&Path, &Path)>,
+    force_refresh: bool,
+    failed_access_token: Option<&str>,
 ) -> DesktopResult<ResolvedDoraemiSession> {
     let (def_sumi, def_yumeko) = default_credential_paths();
     let (sumi_p, yumeko_p) = explicit_paths.unwrap_or((&def_sumi, &def_yumeko));
@@ -1183,14 +1366,55 @@ pub async fn ensure_fresh_doraemi_session(
         return Ok(initial);
     }
 
+    let eff_failed_tok = failed_access_token
+        .map(ToOwned::to_owned)
+        .or_else(|| force_refresh.then(|| initial.creds.access_token.clone()));
+
     let _guard = doraemi_refresh_mutex().lock().await;
-    let _file_lock = RefreshFileLockGuard::acquire(&initial.source_path).await;
-    // Re-read inside both intra-process & cross-process locks in case Yumeko already rotated the token
-    let latest = resolve_doraemi_session_with_paths(sumi_p, yumeko_p).unwrap_or(initial);
-    if !force_refresh && !token_needs_refresh(&latest.creds) {
-        return Ok(latest);
+    let target_path = initial.source_path.clone();
+    let is_borrowed = initial.borrowed_from_yumeko;
+
+    match refresh_single_vault_session_locked(
+        &target_path,
+        is_borrowed,
+        initial,
+        force_refresh,
+        eff_failed_tok.as_deref(),
+    )
+    .await
+    {
+        Ok(refreshed) => Ok(refreshed),
+        Err(primary_fail) => {
+            // If standalone `sumi_p` is expired or revoked (`400`/`401`) while shared Yumeko vault
+            // `~/.config/yumeko/doraemi_sync.json` has an active session, fall back seamlessly!
+            if !is_borrowed
+                && sumi_p != yumeko_p
+                && primary_fail.is_revoked_or_unusable_grant()
+                && yumeko_p.is_file()
+                && let Ok((yk_creds, yk_enc)) =
+                    read_vault_json_readonly::<DoraemiSyncCredentials>(yumeko_p, DORAEMI_VAULT_AAD)
+                && credentials_have_active_auth(&yk_creds)
+            {
+                let yk_initial = ResolvedDoraemiSession {
+                    creds: yk_creds,
+                    source_path: yumeko_p.to_path_buf(),
+                    borrowed_from_yumeko: true,
+                    vault_encrypted: yk_enc,
+                };
+                let yk_res = if !token_needs_refresh(&yk_initial.creds) {
+                    Ok(yk_initial)
+                } else {
+                    refresh_single_vault_session_locked(yumeko_p, true, yk_initial, false, None)
+                        .await
+                };
+                if let Ok(adopted_yumeko) = yk_res {
+                    let _ = fs::remove_file(sumi_p);
+                    return Ok(adopted_yumeko);
+                }
+            }
+            Err(primary_fail.error)
+        }
     }
-    perform_oauth_refresh_locked(&latest).await
 }
 
 /// Active async HTTP client for Doraemi `/sync/v1/{status,push,pull}` (`rustls-tls`, zero redirects).
@@ -1556,7 +1780,13 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
         Err((Some(StatusCode::UNAUTHORIZED), _))
             if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
         {
-            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            let failed_at = session.creds.access_token.clone();
+            session = ensure_fresh_doraemi_session_with_failed_token(
+                explicit_cred_paths,
+                true,
+                Some(&failed_at),
+            )
+            .await?;
             transport = DoraemiSyncTransport::new(
                 &session.creds.base_url,
                 &session.creds.access_token,
@@ -1608,7 +1838,13 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
         Err((Some(StatusCode::UNAUTHORIZED), _))
             if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
         {
-            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            let failed_at = session.creds.access_token.clone();
+            session = ensure_fresh_doraemi_session_with_failed_token(
+                explicit_cred_paths,
+                true,
+                Some(&failed_at),
+            )
+            .await?;
             let retry_transport = DoraemiSyncTransport::new(
                 &session.creds.base_url,
                 &session.creds.access_token,
@@ -1670,7 +1906,13 @@ pub async fn doraemi_cloud_pull_workspace(
         Err((Some(StatusCode::UNAUTHORIZED), _))
             if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
         {
-            session = ensure_fresh_doraemi_session(explicit_cred_paths, true).await?;
+            let failed_at = session.creds.access_token.clone();
+            session = ensure_fresh_doraemi_session_with_failed_token(
+                explicit_cred_paths,
+                true,
+                Some(&failed_at),
+            )
+            .await?;
             let retry_transport = DoraemiSyncTransport::new(
                 &session.creds.base_url,
                 &session.creds.access_token,
@@ -3039,6 +3281,151 @@ mod tests {
         assert!(!raw_json.contains("forwardShadowScorecard"));
         let reparsed: SumiWorkspaceBundleV1 = serde_json::from_str(&raw_json).unwrap();
         assert!(reparsed.verify_integrity().is_ok());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave1_refresh_lock_evicts_dead_pid_fails_closed_on_live_pid_and_falls_back_to_yumeko()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let sumi_cred = vault_dir.join("sumi_doraemi_sync.json");
+        let yumeko_cred = vault_dir.join("yumeko_doraemi_sync.json");
+        let lock_path = sumi_cred.with_extension("json.refresh.lock");
+
+        // 1. Orphaned lock written by a dead PID (`u32::MAX - 1`) is evicted immediately
+        fs::write(&lock_path, format!("{}", u32::MAX - 1)).unwrap();
+        let guard =
+            RefreshFileLockGuard::acquire_with_timeout(&sumi_cred, Duration::from_millis(200))
+                .await
+                .expect("dead PID lock must be evicted");
+        drop(guard);
+        assert!(!lock_path.exists());
+
+        // 2. Active lock held by a live PID (`std::process::id()`) fails-closed after timeout
+        fs::write(&lock_path, format!("{}", std::process::id())).unwrap();
+        let busy_err =
+            RefreshFileLockGuard::acquire_with_timeout(&sumi_cred, Duration::from_millis(120))
+                .await;
+        assert!(busy_err.is_err(), "live PID lock must fail-closed");
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Anti-replay + Automatic fallback to shared Yumeko vault on standalone HTTP 400/401
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let token_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = token_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (status_line, body) = if req_txt.contains("drm_rt_revoked_sumi") {
+                        (
+                            "HTTP/1.1 400 Bad Request",
+                            serde_json::json!({
+                                "error": "invalid_grant",
+                                "error_description": "refresh_token_revoked"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "access_token": "drm_at_yumeko_fresh_v3",
+                                "refresh_token": "drm_rt_yumeko_fresh_v3",
+                                "expires_in": 3600,
+                                "scope": "sync:rw portfolio:read personal:read personal:write"
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 3a. Anti-replay: disk already rotated from `at_old` -> `at_rotated_by_yumeko`
+        let rotated_on_disk = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "at_rotated_by_yumeko".to_owned(),
+            refresh_token: Some("rt_rotated_by_yumeko".to_owned()),
+            client_id: Some("cli_yumeko".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::minutes(14)).to_rfc3339()),
+            scope: Some("sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "yumeko-mac".to_owned(),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &rotated_on_disk).unwrap();
+
+        let no_replay = ensure_fresh_doraemi_session_with_failed_token(
+            Some((&sumi_cred, &yumeko_cred)),
+            true,
+            Some("at_stale_failed"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_replay.creds.access_token, "at_rotated_by_yumeko");
+        assert_eq!(
+            token_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Anti-replay re-read must adopt rotated disk token with 0 /oauth/token calls"
+        );
+
+        // 3b. Standalone Sumi file has expired access_token + revoked refresh_token, while Yumeko
+        //     shared vault ALSO needs refresh with a valid refresh_token -> Sumi tries sumi_cred,
+        //     gets HTTP 400, retires dead sumi_cred, refreshes & adopts Yumeko shared vault!
+        let dead_sumi = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "at_expired_sumi".to_owned(),
+            refresh_token: Some("drm_rt_revoked_sumi".to_owned()),
+            client_id: Some("cli_sumi_standalone".to_owned()),
+            expires_at: Some((Utc::now() - TimeDelta::minutes(20)).to_rfc3339()),
+            scope: Some("sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "sumi-mac".to_owned(),
+            updated_at: Some((Utc::now() + TimeDelta::seconds(5)).to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        let expired_but_valid_yumeko = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "at_expired_yumeko".to_owned(),
+            refresh_token: Some("drm_rt_valid_yumeko".to_owned()),
+            client_id: Some("cli_yumeko_shared".to_owned()),
+            expires_at: Some((Utc::now() - TimeDelta::minutes(5)).to_rfc3339()),
+            scope: Some("sync:rw portfolio:read".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "yumeko-mac".to_owned(),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&sumi_cred, DORAEMI_VAULT_AAD, &dead_sumi).unwrap();
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &expired_but_valid_yumeko).unwrap();
+
+        let adopted = ensure_fresh_doraemi_session(Some((&sumi_cred, &yumeko_cred)), false)
+            .await
+            .expect("must fall back to shared Yumeko vault when standalone Sumi grant is revoked");
+        assert!(adopted.borrowed_from_yumeko);
+        assert_eq!(adopted.creds.access_token, "drm_at_yumeko_fresh_v3");
+        assert!(
+            !sumi_cred.exists(),
+            "revoked standalone sumi_cred must be retired so it no longer shadows Yumeko vault"
+        );
 
         srv.abort();
     }

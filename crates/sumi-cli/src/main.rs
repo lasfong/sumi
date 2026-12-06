@@ -44,6 +44,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "mcp" | "--mcp-serve" => {
+            if has_flag(&args[2..], &["--readonly"]) {
+                // SAFETY: set once at single-threaded CLI startup before spawning any threads.
+                unsafe {
+                    std::env::set_var("SUMI_MCP_READONLY", "1");
+                }
+            }
             if let Err(err) = run_stdio_mcp_server() {
                 eprintln!("sumi-mcp error: {err}");
                 return ExitCode::FAILURE;
