@@ -105,6 +105,8 @@ export const TopHeader: React.FC = () => {
   const refreshSyncStatus = useWorkspaceStore((s) => s.refreshSyncStatus)
   const syncVnUniverseCatalog = useWorkspaceStore((s) => s.syncVnUniverseCatalog)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const eodSyncIncludePitBctc = useWorkspaceStore((s) => s.eodSyncIncludePitBctc)
+  const setEodSyncIncludePitBctc = useWorkspaceStore((s) => s.setEodSyncIncludePitBctc)
   const bootstrap = useWorkspaceStore((s) => s.bootstrap)
   const setRightPanelOpen = useWorkspaceStore((s) => s.setRightPanelOpen)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
@@ -1158,7 +1160,7 @@ export const TopHeader: React.FC = () => {
                     <button
                       type="button"
                       disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
-                      onClick={() => void syncUniverseEod('ALL_VN', 500)}
+                      onClick={() => void syncUniverseEod('ALL_VN', 500, eodSyncIncludePitBctc)}
                       className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
                       title="Đồng bộ chốt phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Unadjusted Raw VND) + tự lành GDKHQ & làm mới Tờ Lệnh Sáng T+1"
                     >
@@ -1166,6 +1168,26 @@ export const TopHeader: React.FC = () => {
                       <span>{syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}</span>
                     </button>
                   </div>
+
+                  <label
+                    className="flex items-center gap-1.5 text-[10.5px] cursor-pointer py-1 px-1.5 rounded select-none"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      border: '1px solid var(--tv-border)',
+                      color: 'var(--tv-text-secondary)',
+                    }}
+                    title="Bật cập nhật thêm các kỳ BCTC Quý mới theo nguyên tắc append-only (tự nối tối thiểu 8 quý lịch sử liền trước từ SQLite trước khi tính EPS YoY / ROE TTM / pha loãng, tuyệt đối không ghi đè làm mất kỳ cũ đã niêm phong)"
+                  >
+                    <input
+                      type="checkbox"
+                      name="topHeaderEodSyncIncludePitBctc"
+                      checked={eodSyncIncludePitBctc}
+                      disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
+                      onChange={(e) => setEodSyncIncludePitBctc(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-[#089981] cursor-pointer shrink-0"
+                    />
+                    <span>Kèm cập nhật BCTC Quý mới an toàn (append-only · nối 8 quý)</span>
+                  </label>
 
                   {eodSyncProgress && syncingEod && (
                     <div

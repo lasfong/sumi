@@ -191,6 +191,14 @@ pub struct AutonomousInspectorBundleDto {
     pub latest_median_rs20_pct: f64,
     #[serde(default)]
     pub latest_index_breadth_divergence: bool,
+    #[serde(default)]
+    pub latest_guard_change_alert: bool,
+    #[serde(default)]
+    pub latest_dt3_overheat: bool,
+    #[serde(default)]
+    pub qmv_real_enabled: bool,
+    #[serde(default)]
+    pub qmv_real_symbol_count: usize,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
     pub max_drawdown_pct: f64,
@@ -651,6 +659,10 @@ pub fn build_inspector_bundle_from_report(
         latest_bbs50_pct: rep.latest_bbs50_pct,
         latest_median_rs20_pct: rep.latest_median_rs20_pct,
         latest_index_breadth_divergence: rep.latest_index_breadth_divergence,
+        latest_guard_change_alert: rep.latest_guard_change_alert,
+        latest_dt3_overheat: rep.latest_dt3_overheat,
+        qmv_real_enabled: rep.qmv_real_enabled,
+        qmv_real_symbol_count: rep.qmv_real_symbol_count,
         total_return_pct: rep.total_return_pct,
         cagr_pct: rep.cagr_pct,
         max_drawdown_pct: rep.max_drawdown_pct,
@@ -828,7 +840,8 @@ fn convert_armed_order(o: ArmedNextSessionOrder) -> AutonomousArmedOrderDto {
     }
 }
 
-type LiveInspectorCacheMap = HashMap<(String, String, u128), AutonomousInspectorBundleDto>;
+type LiveInspectorCacheMap =
+    HashMap<(String, String, u128, Option<bool>), AutonomousInspectorBundleDto>;
 
 fn live_inspector_cache() -> &'static Mutex<LiveInspectorCacheMap> {
     static CACHE: OnceLock<Mutex<LiveInspectorCacheMap>> = OnceLock::new();
@@ -921,6 +934,18 @@ pub fn load_or_refresh_inspector_bundle(
     profile_key: &str,
     dirs: &[PathBuf],
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
+    load_or_refresh_inspector_bundle_with_options(market_store, profile_key, dirs, None)
+}
+
+/// Loads `AutonomousInspectorBundleDto` with optional explicit `use_yumeko_qmv_real` override.
+/// When `use_yumeko_qmv_real` is explicitly toggled (`Some(false)` for pure local proxy reproducibility,
+/// or `Some(true)` when Yumeko bridge is available), recomputes live if the static JSON's provenance differs.
+pub fn load_or_refresh_inspector_bundle_with_options(
+    market_store: &SqliteMarketStore,
+    profile_key: &str,
+    dirs: &[PathBuf],
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
     let wfo_report: Option<MultiCycleWalkForwardReport> =
         read_json_from_dirs(dirs, "wfo_multi_cycle_report.json");
     let ablation_ladder: Option<AblationLadderReport> =
@@ -958,7 +983,18 @@ pub fn load_or_refresh_inspector_bundle(
         .lock()
         .is_ok_and(|g| g.contains(&db_path_key));
     let vni_latest = latest_vnindex_ymd_in_store(market_store);
+    let qmv_real_override_mismatch = match (use_yumeko_qmv_real, &loaded_rep) {
+        (Some(false), Some(r)) if r.qmv_real_enabled => true,
+        (Some(true), Some(r))
+            if !r.qmv_real_enabled
+                && sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default().is_available() =>
+        {
+            true
+        }
+        _ => false,
+    };
     let json_is_stale_or_missing_armed = eod_synced_in_session
+        || qmv_real_override_mismatch
         || match (&loaded_rep, &vni_latest) {
             (None, _) => true,
             (Some(r), Some(vni_d)) if vni_d.as_str() > r.end_date.as_str() => true,
@@ -977,6 +1013,7 @@ pub fn load_or_refresh_inspector_bundle(
             market_store.path().display().to_string(),
             profile_key.to_owned(),
             mtime,
+            use_yumeko_qmv_real,
         );
         if mtime > 0
             && let Ok(guard) = live_inspector_cache().lock()
@@ -985,9 +1022,10 @@ pub fn load_or_refresh_inspector_bundle(
             return Ok(cached.clone());
         }
 
-        match sumi_cli::engine::build_autonomous_trader_sim_from_store(
+        match sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
             Some(market_store.path()),
             sumi_core::scanner::PitQuarterConfig::default(),
+            use_yumeko_qmv_real,
         ) {
             Ok(sim) => {
                 let cfg = config_for_profile(profile_key, wfo_report.as_ref(), true);
@@ -1040,6 +1078,7 @@ pub fn load_or_refresh_inspector_bundle(
 pub async fn autonomous_inspector_load_cmd(
     state: State<'_, AppState>,
     profile: Option<String>,
+    use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
     let profile_key = profile
         .as_deref()
@@ -1051,7 +1090,12 @@ pub async fn autonomous_inspector_load_cmd(
 
     tokio::task::spawn_blocking(move || {
         let dirs = discover_evidence_dirs();
-        load_or_refresh_inspector_bundle(&market_store, &profile_key, &dirs)
+        load_or_refresh_inspector_bundle_with_options(
+            &market_store,
+            &profile_key,
+            &dirs,
+            use_yumeko_qmv_real,
+        )
     })
     .await
     .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))?
@@ -1061,6 +1105,7 @@ pub async fn autonomous_inspector_load_cmd(
 pub async fn autonomous_inspector_run_live_cmd(
     state: State<'_, AppState>,
     dialect: Option<String>,
+    use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
     let market_store = state.market_store.clone();
     let canonical_profile =
@@ -1074,9 +1119,10 @@ pub async fn autonomous_inspector_run_live_cmd(
         let ablation_ladder: Option<AblationLadderReport> =
             read_json_from_dirs(&dirs, "ablation_ladder_report.json");
 
-        let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store(
+        let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
             Some(market_store.path()),
             sumi_core::scanner::PitQuarterConfig::default(),
+            use_yumeko_qmv_real,
         )
         .map_err(DesktopError::Internal)?;
 
@@ -1213,6 +1259,10 @@ mod tests {
             latest_bbs50_pct: 62.0,
             latest_median_rs20_pct: 1.8,
             latest_index_breadth_divergence: false,
+            latest_guard_change_alert: false,
+            latest_dt3_overheat: false,
+            qmv_real_enabled: false,
+            qmv_real_symbol_count: 0,
             total_return_pct: 8.5,
             cagr_pct: 12.0,
             max_drawdown_pct: 2.1,
@@ -1428,6 +1478,10 @@ mod tests {
             latest_bbs50_pct: 42.0,
             latest_median_rs20_pct: -0.5,
             latest_index_breadth_divergence: false,
+            latest_guard_change_alert: false,
+            latest_dt3_overheat: false,
+            qmv_real_enabled: false,
+            qmv_real_symbol_count: 0,
             total_return_pct: 0.0,
             cagr_pct: 0.0,
             max_drawdown_pct: 0.0,

@@ -698,7 +698,37 @@ pub fn run_portfolio_backtest_with_universe(
         && universe.is_none())
     .then(UniverseDefinition::bundled_vn30_pit);
 
+    // Deduplicate multi-exchange transferred Vietnam equities (e.g. `UPCOM:BSR` -> `HOSE:BSR`)
+    // so a single company never consumes two concurrent portfolio slots (`v3.3.1` parity with `AutonomousTraderSim::new`).
+    let mut deduped_feeds: Vec<&WatchlistFeedEntry> = Vec::with_capacity(feeds.len());
+    let mut best_pos_by_sym: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(feeds.len());
     for feed in feeds {
+        let sym_key = feed.symbol.trim().to_ascii_uppercase();
+        if sym_key.is_empty() {
+            deduped_feeds.push(feed);
+            continue;
+        }
+        let cand_rank = (
+            feed.candles.len(),
+            feed.candles.last().map_or(0, |c| c.timestamp),
+        );
+        if let Some(&pos) = best_pos_by_sym.get(&sym_key) {
+            let cur = deduped_feeds[pos];
+            let cur_rank = (
+                cur.candles.len(),
+                cur.candles.last().map_or(0, |c| c.timestamp),
+            );
+            if cand_rank > cur_rank {
+                deduped_feeds[pos] = feed;
+            }
+        } else {
+            best_pos_by_sym.insert(sym_key, deduped_feeds.len());
+            deduped_feeds.push(feed);
+        }
+    }
+
+    for feed in deduped_feeds {
         if universe_filter == PortfolioUniverseFilter::Vn30EquitiesOnly {
             let is_vn30_feed = if feed.preset == DataSourcePreset::Vn30Basket {
                 true

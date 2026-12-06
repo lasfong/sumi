@@ -1475,18 +1475,26 @@ export async function forwardScorecardRun60dAudit(): Promise<ForwardScorecardDas
 
 export async function autonomousInspectorLoad(
   profile?: string | null,
+  useYumekoQmvReal?: boolean | null,
 ): Promise<AutonomousInspectorBundleDto> {
-  if (!isTauriRuntime()) return webFallbackApi.autonomousInspectorLoad(profile ?? null)
+  if (!isTauriRuntime()) {
+    return webFallbackApi.autonomousInspectorLoad(profile ?? null, useYumekoQmvReal ?? null)
+  }
   return invoke<AutonomousInspectorBundleDto>('autonomous_inspector_load_cmd', {
     profile: profile ?? null,
+    useYumekoQmvReal: useYumekoQmvReal ?? null,
   })
 }
 
 export async function autonomousInspectorRunLive(
   dialect?: string | null,
+  useYumekoQmvReal?: boolean | null,
 ): Promise<AutonomousInspectorBundleDto> {
-  if (!isTauriRuntime()) return webFallbackApi.autonomousInspectorRunLive(dialect ?? null)
+  if (!isTauriRuntime()) {
+    return webFallbackApi.autonomousInspectorRunLive(dialect ?? null, useYumekoQmvReal ?? null)
+  }
   return invoke<AutonomousInspectorBundleDto>('autonomous_inspector_run_live_cmd', {
     dialect: dialect ?? null,
+    useYumekoQmvReal: useYumekoQmvReal ?? null,
   })
 }

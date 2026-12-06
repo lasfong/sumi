@@ -53,6 +53,10 @@
   "latestBbs50Pct": 16.25,
   "latestMedianRs20Pct": 0.6447507000870987,
   "latestIndexBreadthDivergence": false,
+  "latestGuardChangeAlert": false,
+  "latestDt3Overheat": false,
+  "qmvRealEnabled": true,
+  "qmvRealSymbolCount": 56,
   "totalReturnPct": 355.10606907337456,
   "cagrPct": 9.377307591789563,
   "maxDrawdownPct": 23.49048700456905,
@@ -74,13 +78,13 @@
   "avgConcurrentPositions": 5.76250595521677,
   "maxConcurrentPositionsReached": 10,
   "playbookTradeCounts": {
-    "S3": 146,
-    "S9": 52,
-    "S4": 208,
-    "S10": 73,
     "S5": 8,
+    "S9": 52,
     "S2": 1,
-    "S8": 117
+    "S10": 73,
+    "S8": 117,
+    "S3": 146,
+    "S4": 208
   },
   "cycleScores": [
     {

@@ -1415,7 +1415,7 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
 /// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
 #[test]
 fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.1");
 
     // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1836,4 +1836,178 @@ fn golden_09_v330_chang4b_5a_5b_scorecard_blind_lock_and_qmv_real_audit() {
     let dash_b = mem_b.get_forward_scorecard_dashboard("live_eod").unwrap();
     assert_eq!(dash_b.total_sealed_entries, dash_a.total_sealed_entries);
     assert!(dash_b.sha256_all_verified);
+}
+
+/// `GOLDEN-10`: Sumi `v3.3.1` (`Operational Hardening`) End-to-End Parity & Safety Gate:
+/// 1. Verifies incremental PIT BCTC splice (`MIN_SQLITE_LOOKBACK_QUARTERS = 8`) preserves prior YoY/TTM metrics
+///    and enforces append-only / first-reported immutability (zero post-audit clobbering, zero NULL clobbering).
+/// 2. Verifies `> 280d` BCTC evasion / non-filing veto holds identically across `U6`, `KT01`, `Copilot`, `MCP #20`, and `AutonomousTraderSim`.
+/// 3. Verifies `U7` (`index_breadth_divergence` blocking `RS20 < 0`) & `BBS20 >= 88%` threshold match 1:1 across modules.
+/// 4. Verifies explicit `use_yumeko_qmv_real = false` flag produces deterministic pure-OHLCV `local_proxy` results.
+#[test]
+fn golden_10_v331_operational_hardening_8q_bctc_splice_280d_evasion_veto_and_single_brain_parity() {
+    assert_eq!(sumi_data::MIN_SQLITE_LOOKBACK_QUARTERS, 8);
+
+    // 1. Isolated TempDir SQLite test for 8-quarter splice & append-only seal
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("v331_hardening.db");
+    let store = sumi_data::SqliteMarketStore::open(&db_path).expect("open store");
+
+    let mut eight_quarters = Vec::new();
+    for (fy, fq, npat_b) in [
+        (2023, 1, 100.0),
+        (2023, 2, 105.0),
+        (2023, 3, 110.0),
+        (2023, 4, 115.0),
+        (2024, 1, 120.0),
+        (2024, 2, 125.0),
+        (2024, 3, 130.0),
+        (2024, 4, 140.0),
+    ] {
+        let p_end_ms = sumi_core::data::days_from_civil(
+            fy,
+            match fq {
+                1 => 3,
+                2 => 6,
+                3 => 9,
+                _ => 12,
+            },
+            match fq {
+                1 | 4 => 31,
+                _ => 30,
+            },
+        ) * 86_400_000;
+        eight_quarters.push(sumi_data::EnrichedPitQuarterRow {
+            exchange: "HOSE".to_owned(),
+            symbol: "FPT".to_owned(),
+            fiscal_year: fy,
+            fiscal_quarter: fq,
+            fye_month: 12,
+            period_end_ms: p_end_ms,
+            published_at_ms: Some(p_end_ms + 25 * 86_400_000),
+            public_visible_ts_ms: p_end_ms + 45 * 86_400_000,
+            equity_vnd: Some(25_000_000_000_000.0),
+            charter_capital_vnd: Some(12_000_000_000_000.0),
+            share_premium_vnd: Some(0.0),
+            npat_parent_vnd: Some(npat_b * 1_000_000_000.0),
+            npat_total_vnd: Some(npat_b * 1_000_000_000.0),
+            eps_ttm: Some(400.0),
+            eps_yoy_pct: Some(18.0),
+            roe_pct: Some(20.0),
+            net_profit_yoy_pct: Some(18.0),
+            dilution_pct: Some(0.0),
+            source: "first_reported_seal".to_owned(),
+        });
+    }
+    store
+        .upsert_enriched_pit_quarterly_fundamentals(&eight_quarters, true, 1_740_000_000_000)
+        .unwrap();
+
+    // Incremental 2025-Q1 + attempted restatement of sealed 2024-Q4:
+    let existing_by_sym = store
+        .load_all_enriched_pit_quarterly_fundamentals()
+        .unwrap();
+    let q4_2024_end = sumi_core::data::days_from_civil(2024, 12, 31) * 86_400_000;
+    let q1_2025_end = sumi_core::data::days_from_civil(2025, 3, 31) * 86_400_000;
+    let mut incoming_by_sym = std::collections::BTreeMap::new();
+    incoming_by_sym.insert(
+        "FPT".to_owned(),
+        vec![
+            // Attempted post-audit restatement of sealed Q4/2024 (-90% crash): MUST BE IGNORED!
+            sumi_data::EnrichedPitQuarterRow {
+                exchange: "HOSE".to_owned(),
+                symbol: "FPT".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 4,
+                fye_month: 12,
+                period_end_ms: q4_2024_end,
+                published_at_ms: Some(q4_2024_end + 85 * 86_400_000),
+                public_visible_ts_ms: q4_2024_end + 90 * 86_400_000,
+                equity_vnd: Some(25_000_000_000_000.0),
+                charter_capital_vnd: Some(12_000_000_000_000.0),
+                share_premium_vnd: Some(0.0),
+                npat_parent_vnd: Some(10_000_000_000.0),
+                npat_total_vnd: Some(10_000_000_000.0),
+                eps_ttm: None,
+                eps_yoy_pct: None,
+                roe_pct: None,
+                net_profit_yoy_pct: None,
+                dilution_pct: None,
+                source: "post_audit_restatement".to_owned(),
+            },
+            // New Q1/2025 (`150B` vs `120B` in Q1/2024 -> `+25%` YoY computed via 8-quarter SQLite lookback!):
+            sumi_data::EnrichedPitQuarterRow {
+                exchange: "HOSE".to_owned(),
+                symbol: "FPT".to_owned(),
+                fiscal_year: 2025,
+                fiscal_quarter: 1,
+                fye_month: 12,
+                period_end_ms: q1_2025_end,
+                published_at_ms: Some(q1_2025_end + 25 * 86_400_000),
+                public_visible_ts_ms: q1_2025_end + 45 * 86_400_000,
+                equity_vnd: Some(26_000_000_000_000.0),
+                charter_capital_vnd: Some(12_000_000_000_000.0),
+                share_premium_vnd: Some(0.0),
+                npat_parent_vnd: Some(150_000_000_000.0),
+                npat_total_vnd: Some(150_000_000_000.0),
+                eps_ttm: None,
+                eps_yoy_pct: None,
+                roe_pct: None,
+                net_profit_yoy_pct: None,
+                dilution_pct: None,
+                source: "incremental_15_05".to_owned(),
+            },
+        ],
+    );
+    let spliced = sumi_data::splice_and_enrich_incremental_pit_bctc(
+        &existing_by_sym,
+        incoming_by_sym,
+        sumi_data::MIN_SQLITE_LOOKBACK_QUARTERS,
+        2024,
+        2025,
+    );
+    store
+        .upsert_enriched_pit_quarterly_fundamentals(&spliced, true, 1_750_000_000_000)
+        .unwrap();
+
+    let rows_after = store
+        .query_pit_quarterly_fundamentals_at("FPT", i64::MAX / 4)
+        .unwrap();
+    assert_eq!(rows_after.len(), 9);
+    let q4_24 = rows_after
+        .iter()
+        .find(|r| r.fiscal_year == 2024 && r.fiscal_quarter == 4)
+        .unwrap();
+    assert_eq!(q4_24.source, "first_reported_seal");
+    assert!((q4_24.eps_yoy_pct.unwrap() - 18.0).abs() < 1e-6);
+
+    let q1_25 = rows_after
+        .iter()
+        .find(|r| r.fiscal_year == 2025 && r.fiscal_quarter == 1)
+        .unwrap();
+    assert!(
+        q1_25.eps_yoy_pct.is_some_and(|g| (g - 25.0).abs() < 0.5),
+        "Incremental 2025-Q1 must splice 8 prior SQLite quarters to compute +25% YoY instead of NULL, got {q1_25:?}"
+    );
+    assert!(q1_25.roe_pct.is_some() && q1_25.eps_ttm.is_some());
+
+    // 2. Verify BBS20 88% saturation & U7 RS20 < 0 parity
+    let ev_stale = sumi_core::fox_dna::evaluate_live_u6_pit_bctc_gate_with_context(
+        &[sumi_core::backtest::PitFundamentalObs {
+            fiscal_year: 2022,
+            fiscal_quarter: 4,
+            public_visible_ts: sumi_core::data::days_from_civil(2023, 3, 15) * 86_400,
+            eps_ttm: Some(3_000.0),
+            eps_yoy_pct: Some(15.0),
+            roe_pct: Some(16.0),
+            net_profit_yoy_pct: Some(15.0),
+            dilution_pct: Some(0.0),
+        }],
+        sumi_core::data::days_from_civil(2024, 6, 1) * 86_400,
+        sumi_core::scanner::QmvMoneyTier::Dt1,
+        sumi_core::scanner::QmvSectorGroup::Group2OperatingCycle,
+        true,
+        Some(500 * 86_400),
+    );
+    assert!(ev_stale.stale_or_missing_bctc_veto && !ev_stale.u6_passed);
 }

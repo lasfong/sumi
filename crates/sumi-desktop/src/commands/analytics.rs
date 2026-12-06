@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::Timeframe;
-use sumi_core::fox_dna::{apply_live_cand_k_gates_to_diagnosis, infer_live_equity_money_tier};
+use sumi_core::fox_dna::{apply_live_cand_q_gates_to_diagnosis, infer_live_equity_money_tier};
 use sumi_core::indicators::{
     CandlestickPatternKind, MarketProfileConfig, VolumeProfileConfig, compute_anchored_vwap,
     compute_atr, compute_candlestick_patterns_and_scores, compute_session_market_profiles,
@@ -1617,8 +1617,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     })
                     .collect();
                 let rep_ymd = sumi_data::format_ymd_utc(d1_before_ms.saturating_sub(1));
-                let (nb_code, _, _, vni_up, bbs20) =
-                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot(
+                let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+                let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
                         Some(&store),
                         Some(&rep_ymd),
                     );
@@ -1632,7 +1633,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 if !d1_candles.is_empty() {
                     let known = lookup_qmv_profile(&rep_sym.symbol).map(|p| p.money_tier);
                     let eff_tier = infer_live_equity_money_tier(known, &d1_candles, rep_unadj);
-                    apply_live_cand_k_gates_to_diagnosis(
+                    apply_live_cand_q_gates_to_diagnosis(
                         diag,
                         &rep_sym.symbol,
                         &d1_candles,
@@ -1642,6 +1643,8 @@ pub async fn compute_qmv_pa_copilot_cmd(
                         ceil_enum,
                         vni_up,
                         bbs20,
+                        idx_breadth_div,
+                        pit_populated,
                         is_replay_t0,
                     );
                 }
@@ -1905,7 +1908,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     candles.clone()
                 } else {
                     store
-                        .query_bars(&SeriesKey::new(&sym, Interval::D1, Adjustment::Splits), mode, 260)
+                        .query_bars(&SeriesKey::new(&sym, Interval::D1, Adjustment::Splits), mode, 420)
                         .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
                         .unwrap_or_default()
                 };
@@ -1919,15 +1922,16 @@ pub async fn compute_qmv_pa_copilot_cmd(
                                 .query_bars(
                                     &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
                                     mode,
-                                    260,
+                                    420,
                                 )
                                 .ok()
                         })
                         .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
                         .filter(|v: &Vec<Candle>| v.len() >= 25)
                 };
-                let (nb_code, _, _, vni_up, bbs20) =
-                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot(
+                let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+                let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
                         Some(&store),
                         pit_as_of,
                     );
@@ -1941,7 +1945,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 if !d1_candles.is_empty() {
                     let eff_tier =
                         infer_live_equity_money_tier(known_tier, &d1_candles, unadj_close);
-                    apply_live_cand_k_gates_to_diagnosis(
+                    apply_live_cand_q_gates_to_diagnosis(
                         diag,
                         &sym.symbol,
                         &d1_candles,
@@ -1951,6 +1955,8 @@ pub async fn compute_qmv_pa_copilot_cmd(
                         ceil_enum,
                         vni_up,
                         bbs20,
+                        idx_breadth_div,
+                        pit_populated,
                         is_deriv_t0,
                     );
                 }

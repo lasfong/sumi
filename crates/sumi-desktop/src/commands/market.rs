@@ -1702,13 +1702,19 @@ pub async fn sync_universe_eod(
 
     let total_steps = (rep.candidate_equities + 2).max(1);
     let total_bars = rep.splits_bars_written + rep.unadjusted_bars_written;
+    let bctc_delta_txt = if rep.pit_bctc_rows_upserted > 0 {
+        format!(" (+{} quý mới append-only)", rep.pit_bctc_rows_upserted)
+    } else {
+        String::new()
+    };
     let note_vi = format!(
-        "Đồng bộ chốt phiên 15:05 hoàn tất (VNINDEX {}, Splits {} mã + Raw {} mã, tự lành {} nến GDKHQ, kho BCTC PIT {} dòng).",
+        "Đồng bộ chốt phiên 15:05 hoàn tất (VNINDEX {}, Splits {} mã + Raw {} mã, tự lành {} nến GDKHQ, kho BCTC PIT {} dòng{}).",
         rep.vnindex_latest_date.as_deref().unwrap_or("—"),
         rep.splits_synced_symbols,
         rep.unadjusted_synced_symbols,
         rep.healed_post_dividend_bars,
         rep.total_pit_bctc_rows,
+        bctc_delta_txt,
     );
     let final_payload = SyncProgressPayload {
         scope: scope_upper,

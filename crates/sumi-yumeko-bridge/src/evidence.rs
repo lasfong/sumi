@@ -18,16 +18,17 @@ use sha2::Digest;
 use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::{Timeframe, aggregate_ohlcv};
 use sumi_core::fox_dna::{
-    evaluate_live_u3_technical_gate, evaluate_live_u6_pit_bctc_gate, infer_live_equity_money_tier,
+    evaluate_live_u3_technical_gate_with_u7, evaluate_live_u6_pit_bctc_gate_with_context,
+    infer_live_equity_money_tier,
 };
 use sumi_core::indicators::{
     compute_qmv_blackbox_v2, compute_qmv_smart_money_cycle, compute_recalibrated_bb_v3,
 };
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    ConfluenceWeightProfile, MarketRegime, PrecomputedCatalogMatrix, QmvMoneyTier, SIGNAL_CATALOG,
-    SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
-    resolve_vn_sector_and_group,
+    ConfluenceWeightProfile, MarketExposureCeiling, MarketRegime, PrecomputedCatalogMatrix,
+    QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal,
+    lookup_qmv_profile, resolve_vn_sector_and_group,
 };
 use sumi_data::{OhlcvBar, PitQuarterlyFundamentalRecord, sumi_data_dir, yumeko_data_dir};
 
@@ -116,6 +117,42 @@ pub fn evaluate_kt01_gate_with_pit_context(
     pit_records: Option<&[PitQuarterlyFundamentalRecord]>,
     vnindex_bars: Option<&[OhlcvBar]>,
     unadjusted_close_vnd: Option<f64>,
+) -> BridgeResult<KT01GateVerdictV1> {
+    evaluate_kt01_gate_with_macro_and_pit_context(
+        ticker,
+        daily_bars,
+        hourly_bars,
+        afc,
+        topdown,
+        as_of_override,
+        pit_records,
+        vnindex_bars,
+        unadjusted_close_vnd,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Evaluates `KT01` with full `CAND_Q` (`v3.3.1`) single-brain parity (`U3 + U6 + U7 + BBS20 88%`):
+/// incorporates causal `PIT BCTC` (`> 280d` evasion veto + IAS-33 dilution + TTM EPS/ROE YoY),
+/// `9-Ball` macro ceiling, `BBS20` saturation (`>= 88%`), and `U7` narrow `Index-Breadth Divergence`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn evaluate_kt01_gate_with_macro_and_pit_context(
+    ticker: &str,
+    daily_bars: &[OhlcvBar],
+    hourly_bars: Option<&[OhlcvBar]>,
+    afc: Option<Kt01AfcSummary>,
+    topdown: Option<&TopDownSymbolContextDto>,
+    as_of_override: Option<&str>,
+    pit_records: Option<&[PitQuarterlyFundamentalRecord]>,
+    vnindex_bars: Option<&[OhlcvBar]>,
+    unadjusted_close_vnd: Option<f64>,
+    macro_ceiling: Option<MarketExposureCeiling>,
+    vni_uptrend: Option<bool>,
+    bbs20_pct: Option<f64>,
+    index_breadth_divergence: Option<bool>,
 ) -> BridgeResult<KT01GateVerdictV1> {
     if daily_bars.len() < 20 {
         return Err(BridgeError::Contract(format!(
@@ -371,10 +408,12 @@ pub fn evaluate_kt01_gate_with_pit_context(
         }
         let (sector_group, _) = resolve_vn_sector_and_group(&sym);
 
+        let listed_span_sec = candles_d1
+            .first()
+            .zip(candles_d1.last())
+            .map(|(f, l)| l.timestamp.saturating_sub(f.timestamp));
+
         let u6_opt = pit_records.and_then(|recs| {
-            if recs.is_empty() {
-                return None;
-            }
             let obs: Vec<PitFundamentalObs> = recs
                 .iter()
                 .map(|r| PitFundamentalObs {
@@ -388,13 +427,15 @@ pub fn evaluate_kt01_gate_with_pit_context(
                     dilution_pct: r.dilution_pct,
                 })
                 .collect();
-            let ev = evaluate_live_u6_pit_bctc_gate(
+            let ev = evaluate_live_u6_pit_bctc_gate_with_context(
                 &obs,
                 last_bar.timestamp.div_euclid(1_000),
                 money_tier,
                 sector_group,
+                true,
+                listed_span_sec,
             );
-            if !ev.has_pit_bctc {
+            if !ev.has_pit_bctc && ev.u6_passed {
                 return None;
             }
             if !ev.u6_passed {
@@ -427,6 +468,11 @@ pub fn evaluate_kt01_gate_with_pit_context(
                     .map(|b| b.to_core_candle(sumi_data::Interval::D1))
                     .collect()
             });
+            let eff_vni_up = vni_uptrend.or_else(|| {
+                let pv = pit_vni_candles.as_deref()?;
+                let m50 = sma_tail(pv, 50)?;
+                Some(pv.last()?.close >= m50)
+            });
             let bb_v2 = compute_qmv_blackbox_v2(&candles_d1, 1.15);
             let stars = bb_v2.bars.last().map_or(3, |b| b.stars);
             let cyc = compute_qmv_smart_money_cycle(&candles_d1);
@@ -434,13 +480,14 @@ pub fn evaluate_kt01_gate_with_pit_context(
                 sumi_core::indicators::QmvCycleNode::Node1BreakoutStageD,
                 |c| c.node,
             );
-            let ev_u3 = evaluate_live_u3_technical_gate(
+            let ev_u3 = evaluate_live_u3_technical_gate_with_u7(
                 &candles_d1,
                 pit_vni_candles.as_deref(),
                 money_tier,
-                None,
-                None,
-                None,
+                macro_ceiling,
+                eff_vni_up,
+                bbs20_pct,
+                index_breadth_divergence,
                 cyc_node,
                 stars,
             );
@@ -470,13 +517,16 @@ pub fn evaluate_kt01_gate_with_pit_context(
 
     let confidence_score = score.clamp(5.0, 98.0);
 
-    let overbought = rsi_14.is_some_and(|r| r >= 72.0)
-        || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0)
-        || u3_technical_gate
-            .as_ref()
-            .is_some_and(|u3| !u3.u3_passed && u3.ext_sma50_pct.unwrap_or(0.0) >= 12.0);
+    let macro_cash_zero_blocked = macro_ceiling == Some(MarketExposureCeiling::CashZero);
+    let overbought = !macro_cash_zero_blocked
+        && (rsi_14.is_some_and(|r| r >= 72.0)
+            || qmv_bb.and_then(|b| b.dspi).is_some_and(|d| d >= 78.0)
+            || u3_technical_gate
+                .as_ref()
+                .is_some_and(|u3| !u3.u3_passed && u3.ext_sma50_pct.unwrap_or(0.0) >= 12.0));
     let u6_hard_reject = pit_fundamental_u6.as_ref().is_some_and(|u6| !u6.u6_passed);
     let u3_rs_failed = dt3_speculative_blocked
+        || macro_cash_zero_blocked
         || u3_technical_gate
             .as_ref()
             .is_some_and(|u3| !u3.u3_passed && u3.ext_sma50_pct.unwrap_or(0.0) < 12.0);
@@ -1343,5 +1393,83 @@ mod tests {
             Kt01GateVerdict::Pass,
             "Penny < 10,000 VND DT3 ticker must never receive KT01 Pass even when vnindex_bars is absent"
         );
+
+        // 4. `v3.3.1` Company that stopped filing BCTC > 280 days ago MUST be hard-rejected (`Kt01GateVerdict::Reject`)!
+        let stale_pit = vec![PitQuarterlyFundamentalRecord {
+            exchange: "HOSE".to_owned(),
+            symbol: "DIG".to_owned(),
+            fiscal_year: 2023,
+            fiscal_quarter: 1,
+            fye_month: Some(12),
+            period_end_ms: base_ms - 650 * 86_400_000,
+            published_at_ms: Some(base_ms - 600 * 86_400_000),
+            public_visible_ts_ms: base_ms - 600 * 86_400_000,
+            eps_ttm: Some(2_800.0),
+            eps_yoy_pct: Some(22.0),
+            roe_pct: Some(18.0),
+            net_profit_yoy_pct: Some(22.0),
+            dilution_pct: Some(0.0),
+            source: "test".to_owned(),
+            updated_at_ms: base_ms,
+        }];
+        let v_stale = evaluate_kt01_gate_with_pit_context(
+            "HOSE:DIG",
+            &daily,
+            None,
+            None,
+            None,
+            None,
+            Some(&stale_pit),
+            Some(&vni),
+            Some(daily.last().unwrap().close),
+        )
+        .unwrap();
+        assert_eq!(
+            v_stale.verdict,
+            Kt01GateVerdict::Reject,
+            "Company evading BCTC > 280d must be rejected by KT01, got {v_stale:?}"
+        );
+        assert!(!v_stale.pit_fundamental_u6.as_ref().unwrap().u6_passed);
+
+        // 5. `v3.3.1` Macro `0/3 CashZero` ("Đổi gác") MUST block `Kt01GateVerdict::Pass` even on clean DT1 compounders!
+        let good_pit = vec![PitQuarterlyFundamentalRecord {
+            exchange: "HOSE".to_owned(),
+            symbol: "FPT".to_owned(),
+            fiscal_year: 2024,
+            fiscal_quarter: 3,
+            fye_month: Some(12),
+            period_end_ms: last_ts_ms - 50 * 86_400_000,
+            published_at_ms: Some(last_ts_ms - 25 * 86_400_000),
+            public_visible_ts_ms: last_ts_ms - 5 * 86_400_000,
+            eps_ttm: Some(5_200.0),
+            eps_yoy_pct: Some(24.0),
+            roe_pct: Some(26.0),
+            net_profit_yoy_pct: Some(24.0),
+            dilution_pct: Some(0.0),
+            source: "test".to_owned(),
+            updated_at_ms: last_ts_ms,
+        }];
+        let v_cash_zero = evaluate_kt01_gate_with_macro_and_pit_context(
+            "HOSE:FPT",
+            &daily,
+            None,
+            None,
+            None,
+            None,
+            Some(&good_pit),
+            Some(&vni),
+            Some(daily.last().unwrap().close),
+            Some(MarketExposureCeiling::CashZero),
+            Some(false),
+            Some(28.0),
+            Some(false),
+        )
+        .unwrap();
+        assert_ne!(
+            v_cash_zero.verdict,
+            Kt01GateVerdict::Pass,
+            "KT01 must never issue Pass on DT1 during 9-Ball 0/3 CashZero, got {v_cash_zero:?}"
+        );
+        assert!(!v_cash_zero.u3_technical_gate.as_ref().unwrap().u3_passed);
     }
 }

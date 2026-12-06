@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 stdio MCP Server (`sumi-mcp`, `protocolVersion = "2025-03-26"`).
 //!
 //! Exposes 20 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
-//! `15` `< 6 KB` `Sumi Agent` `v3.3.0` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
+//! `15` `< 6 KB` `Sumi Agent` `v3.3.1` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
 //! agents, Claude, and Codex.
 
 use std::io::{self, BufRead, Write};
@@ -274,7 +274,7 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         // ====================================================================
-        // 14 Sumi Agent v3.3.0 Bounded (< 6 KB) Quantitative Tools
+        // 15 Sumi Agent v3.3.1 Bounded (< 6 KB) Quantitative Tools
         // ====================================================================
         {
             "name": "sumi_market_topdown_radar",
@@ -468,7 +468,8 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "symbol": { "type": "string", "description": "Mã kiểm tra BCTC PIT (VD: HOSE:FPT)" },
                     "as_of": { "type": "string", "description": "Ngày neo nhân quả YYYY-MM-DD (tùy chọn)" },
-                    "max_orders": { "type": "integer", "default": 6 }
+                    "max_orders": { "type": "integer", "default": 6 },
+                    "use_yumeko_qmv_real": { "type": "boolean", "description": "Bật/tắt nạp chuỗi Hộp đen thật qmv_real từ Yumeko (tùy chọn, mặc định theo cấu hình)" }
                 }
             }
         }
@@ -937,5 +938,223 @@ mod tests {
                 txt.len()
             );
         }
+    }
+
+    #[test]
+    fn v331_mcp_tool_20_retains_dt3_for_guard_change_alert_and_vetoes_stale_bctc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_v331_guard.db");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        // Seed 60 dummy PIT rows on unrelated symbols so `pit_universe_populated` is true AND
+        // `maybe_auto_hydrate_bundled_pit_bctc` sees `with_raw_vas > 0` without hydrating 76k rows in unit test!
+        let mut dummy_rows = Vec::with_capacity(61);
+        for k in 0..60_u32 {
+            dummy_rows.push(sumi_data::EnrichedPitQuarterRow {
+                exchange: "HOSE".to_owned(),
+                symbol: format!("SEED{k:02}"),
+                fiscal_year: 2025,
+                fiscal_quarter: 1,
+                fye_month: 12,
+                period_end_ms: base_ms + 89 * 86_400_000,
+                published_at_ms: Some(base_ms + 120 * 86_400_000),
+                public_visible_ts_ms: base_ms + 120 * 86_400_000,
+                equity_vnd: Some(1_000_000_000_000.0),
+                charter_capital_vnd: Some(500_000_000_000.0),
+                share_premium_vnd: Some(0.0),
+                npat_parent_vnd: Some(40_000_000_000.0),
+                npat_total_vnd: Some(40_000_000_000.0),
+                eps_ttm: Some(2_000.0),
+                eps_yoy_pct: Some(12.0),
+                roe_pct: Some(15.0),
+                net_profit_yoy_pct: Some(12.0),
+                dilution_pct: Some(0.0),
+                source: "unit_test".to_owned(),
+            });
+        }
+        // Target `ZZZ` stopped filing BCTC after Q1/2023 (`> 280d` before 2025-08):
+        dummy_rows.push(sumi_data::EnrichedPitQuarterRow {
+            exchange: "HOSE".to_owned(),
+            symbol: "ZZZ".to_owned(),
+            fiscal_year: 2023,
+            fiscal_quarter: 1,
+            fye_month: 12,
+            period_end_ms: NaiveDate::from_ymd_opt(2023, 3, 31)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis(),
+            published_at_ms: Some(
+                NaiveDate::from_ymd_opt(2023, 4, 25)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+            ),
+            public_visible_ts_ms: NaiveDate::from_ymd_opt(2023, 4, 25)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis(),
+            equity_vnd: Some(1_000_000_000_000.0),
+            charter_capital_vnd: Some(500_000_000_000.0),
+            share_premium_vnd: Some(0.0),
+            npat_parent_vnd: Some(45_000_000_000.0),
+            npat_total_vnd: Some(45_000_000_000.0),
+            eps_ttm: Some(3_000.0),
+            eps_yoy_pct: Some(20.0),
+            roe_pct: Some(18.0),
+            net_profit_yoy_pct: Some(20.0),
+            dilution_pct: Some(0.0),
+            source: "unit_test".to_owned(),
+        });
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(&dummy_rows, true, base_ms)
+            .unwrap();
+
+        let n_bars = 220_i64;
+        // 1. Seed VNINDEX
+        let vni_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let vni_bars: Vec<OhlcvBar> = (0..n_bars)
+            .map(|i| {
+                let p = 1_220.0 + (i as f64) * 0.4 + ((i as f64) * 0.2).sin() * 6.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 2.0,
+                    p + 5.0,
+                    p - 5.0,
+                    p,
+                    600_000_000.0,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_sym, Interval::D1, Adjustment::Splits),
+                &vni_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        // 2. Seed 4 DT1 liquid leaders (`>= 50,000 VND`, `2M` vol) rolling below SMA20 with `-3.5%` on last bar
+        for sym_code in ["ZZZ", "VCB", "HPG", "SSI"] {
+            let sk = SymbolKey::new("HOSE", sym_code).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    "HOSE", sym_code, false,
+                ))
+                .unwrap();
+            let bars: Vec<OhlcvBar> = (0..n_bars)
+                .map(|i| {
+                    let base = 60_000.0 + ((i as f64) * 0.31).sin() * 1_500.0;
+                    let c = if i == n_bars - 1 {
+                        base * 0.94
+                    } else if i >= n_bars - 6 {
+                        base * 0.975
+                    } else {
+                        base
+                    };
+                    let vol = 2_000_000.0 + ((i % 9) as f64) * 350_000.0;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        c * 1.01,
+                        c * 1.018,
+                        c * 0.988,
+                        c,
+                        vol,
+                    )
+                })
+                .collect();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&sk, Interval::D1, adj),
+                        &bars,
+                        "seed",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 3. Seed 3 DT3 penny stocks (`6,000 VND < 10,000 VND`, `500k` vol) that surged `+12%` over prior 5 bars
+        //    (`dt3_prior_hot = 100% >= 48%`) then plunged `-5.5%` on the last bar (`dt3_ret1d <= -2.2%`)!
+        for sym_code in ["DLG", "HQC", "ITA"] {
+            let sk = SymbolKey::new("HOSE", sym_code).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    "HOSE", sym_code, false,
+                ))
+                .unwrap();
+            let bars: Vec<OhlcvBar> = (0..n_bars)
+                .map(|i| {
+                    let base = 5_800.0 + ((i as f64) * 0.27).sin() * 220.0;
+                    let c = if i == n_bars - 1 {
+                        6_350.0 // -5.9% crash from 6_750 on final session
+                    } else if i >= n_bars - 5 {
+                        6_000.0 + ((i - (n_bars - 6)) as f64) * 150.0 // +12.5% hot surge across prior 5 bars
+                    } else {
+                        base
+                    };
+                    let vol = 500_000.0 + ((i % 7) as f64) * 110_000.0;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        c * 1.008,
+                        c * 1.02,
+                        c * 0.985,
+                        c,
+                        vol,
+                    )
+                })
+                .collect();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&sk, Interval::D1, adj),
+                        &bars,
+                        "seed",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"sumi_pit_bctc_and_armed_orders","arguments":{"symbol":"HOSE:ZZZ","use_yumeko_qmv_real":false}}}"#,
+            Some(&db_path),
+            Some(tmp.path()),
+        )
+        .unwrap();
+        assert!(raw.len() <= MAX_AGENT_MCP_BYTES + 2_048);
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["result"]["isError"], false, "MCP failed: {parsed}");
+        let txt = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.len() <= MAX_AGENT_MCP_BYTES);
+        let payload: Value = serde_json::from_str(txt).unwrap();
+
+        assert_eq!(
+            payload["macroRegime"]["guardChangeAlert"], true,
+            "MCP tool #20 must retain DT3 tapes so '0/3 Đổi gác' fires when DT3 crashes after hot surge: {payload}"
+        );
+        assert_eq!(payload["macroRegime"]["nineBallCeiling"], "0/3");
+        assert_eq!(payload["macroRegime"]["qmvRealEnabled"], false);
+        assert_eq!(
+            payload["symbolPitBctc"]["u6Gate"]["u6Passed"], false,
+            "Company ZZZ with stale BCTC > 280d must fail U6 gate: {payload}"
+        );
+        assert_eq!(
+            payload["symbolPitBctc"]["u6Gate"]["staleOrMissingBctcVeto"],
+            true
+        );
     }
 }

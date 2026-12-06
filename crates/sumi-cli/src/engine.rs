@@ -15,9 +15,10 @@ use sumi_core::scanner::breadth::{
     BreadthFeedInput, MarketBreadthSnapshot, compute_market_breadth_and_rrg,
 };
 use sumi_core::scanner::{
-    ConfluenceWeightProfile, PitQuarterConfig, PitQuarterlyUniverseTable, PitUniverseFeedInput,
-    PrecomputedCatalogMatrix, QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType, catalog_entry_index,
-    evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile, resolve_vn_sector_and_group,
+    ConfluenceWeightProfile, MarketExposureCeiling, PitQuarterConfig, PitQuarterlyUniverseTable,
+    PitUniverseFeedInput, PrecomputedCatalogMatrix, QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType,
+    catalog_entry_index, evaluate_symbol_scan, is_qmv_screener_signal, lookup_qmv_profile,
+    resolve_vn_sector_and_group,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey,
@@ -25,7 +26,7 @@ use sumi_data::{
 };
 use sumi_yumeko_bridge::{
     ExportedVerdictReceipt, KT01GateVerdictV1, TopDownSymbolContextDto, YumekoReadOnlyBridge,
-    evaluate_kt01_gate_with_pit_context, export_kt01_verdict_to_disk,
+    evaluate_kt01_gate_with_macro_and_pit_context, export_kt01_verdict_to_disk,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,16 +308,36 @@ pub fn analyze_kt01_headless(
         })
         .and_then(|r| r.bars.last().map(|b| b.close));
 
-    let verdict = evaluate_kt01_gate_with_pit_context(
+    let pit_populated = store
+        .as_ref()
+        .is_some_and(|s| s.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50);
+    let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
+        crate::agent_tools::evaluate_live_nine_ball_snapshot_v2(
+            store.as_ref(),
+            effective_as_of_str.as_deref(),
+        );
+    let macro_ceil = match nb_code.as_str() {
+        "0/3" => Some(MarketExposureCeiling::CashZero),
+        "1/3" => Some(MarketExposureCeiling::OneThird),
+        "2/3" => Some(MarketExposureCeiling::TwoThirds),
+        "3/3" => Some(MarketExposureCeiling::FullThreeThirds),
+        _ => None,
+    };
+
+    let verdict = evaluate_kt01_gate_with_macro_and_pit_context(
         &sym.ticker(),
         &daily_bars,
         hourly_bars.as_deref(),
         None,
         Some(&topdown),
         effective_as_of_str.as_deref(),
-        (!pit_records.is_empty()).then_some(pit_records.as_slice()),
+        (pit_populated || !pit_records.is_empty()).then_some(pit_records.as_slice()),
         vnindex_bars.as_deref(),
         unadj_close,
+        macro_ceil,
+        vni_up,
+        bbs20,
+        idx_breadth_div,
     )
     .map_err(|e| e.to_string())?;
 
@@ -904,12 +925,42 @@ pub fn compute_breadth_rrg_headless(
     ))
 }
 
+/// Resolves whether read-only `Yumeko qmv_real` series should be fused into `AutonomousTraderSim`
+/// (`explicit` argument > `SUMI_USE_YUMEKO_QMV_REAL` env var > default `true`).
+#[must_use]
+pub fn resolve_use_yumeko_qmv_real(explicit: Option<bool>) -> bool {
+    if let Some(v) = explicit {
+        return v;
+    }
+    if let Ok(raw) = std::env::var("SUMI_USE_YUMEKO_QMV_REAL") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+        if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    true
+}
+
 /// Builds a full-market (`HOSE + HNX + UPCOM`, `2008 → 2026+`) [`sumi_core::backtest::AutonomousTraderSim`]
 /// from `SqliteMarketStore` (`Adjustment::Splits` + `Adjustment::Unadjusted`) plus optional read-only
 /// `Yumeko qmv_real` series where available.
 pub fn build_autonomous_trader_sim_from_store(
     market_db_override: Option<&Path>,
     pit_cfg: sumi_core::scanner::PitQuarterConfig,
+) -> Result<sumi_core::backtest::AutonomousTraderSim, String> {
+    build_autonomous_trader_sim_from_store_with_options(market_db_override, pit_cfg, None)
+}
+
+/// Builds [`sumi_core::backtest::AutonomousTraderSim`] with explicit control over whether local
+/// read-only `Yumeko qmv_real` series are fused (`use_yumeko_qmv_real = Some(false)` forces 100%
+/// deterministic pure-OHLCV `local_proxy` parity across machines with vs. without `yumeko-app.sqlite`).
+pub fn build_autonomous_trader_sim_from_store_with_options(
+    market_db_override: Option<&Path>,
+    pit_cfg: sumi_core::scanner::PitQuarterConfig,
+    use_yumeko_qmv_real: Option<bool>,
 ) -> Result<sumi_core::backtest::AutonomousTraderSim, String> {
     let db_path = market_db_override
         .map(Path::to_path_buf)
@@ -933,8 +984,9 @@ pub fn build_autonomous_trader_sim_from_store(
         .map(|b| b.to_core_candle(Interval::D1))
         .collect();
 
+    let want_qmv_real = resolve_use_yumeko_qmv_real(use_yumeko_qmv_real);
     let bridge = YumekoReadOnlyBridge::discover_default();
-    let bridge_ok = bridge.is_available();
+    let bridge_ok = want_qmv_real && bridge.is_available();
     let qmv_real_syms = if bridge_ok {
         bridge.available_qmv_real_symbols().unwrap_or_default()
     } else {
@@ -945,7 +997,7 @@ pub fn build_autonomous_trader_sim_from_store(
         .unwrap_or_default();
 
     let hits = store
-        .search_local_symbols("", None, 2_000)
+        .search_local_symbols("", None, 2_500)
         .map_err(|e| e.to_string())?;
 
     let mut inputs = Vec::with_capacity(hits.len());

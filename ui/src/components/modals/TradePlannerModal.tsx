@@ -18,6 +18,7 @@ export const TradePlannerModal: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const broker = useWorkspaceStore((s) => s.broker)
+  const userActualCapitalVnd = useWorkspaceStore((s) => s.userActualCapitalVnd)
   const replay = useWorkspaceStore((s) => s.replay)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
@@ -45,8 +46,19 @@ export const TradePlannerModal: React.FC = () => {
     if (!dlg) return
     if (open) {
       if (!dlg.open) dlg.showModal()
-      const baseEq = broker?.metrics.equity && broker.metrics.equity > 0 ? broker.metrics.equity : 500_000_000
-      const baseCash = broker?.metrics.cash_balance && broker.metrics.cash_balance > 0 ? broker.metrics.cash_balance : baseEq
+      const customCap = draft?.accountEquity ?? userActualCapitalVnd
+      const baseEq =
+        customCap && customCap > 0
+          ? customCap
+          : broker?.metrics.equity && broker.metrics.equity > 0
+            ? broker.metrics.equity
+            : 500_000_000
+      const baseCash =
+        customCap && customCap > 0
+          ? customCap
+          : broker?.metrics.cash_balance && broker.metrics.cash_balance > 0
+            ? broker.metrics.cash_balance
+            : baseEq
       const mark = broker?.markPrice && broker.markPrice > 0 ? broker.markPrice : 100_000
       setSide(draft?.side ?? 'LONG')
       setEquity(String(Math.round(baseEq)))
@@ -59,7 +71,14 @@ export const TradePlannerModal: React.FC = () => {
     } else if (dlg.open) {
       dlg.close()
     }
-  }, [open, draft, broker?.metrics.equity, broker?.metrics.cash_balance, broker?.markPrice])
+  }, [
+    open,
+    draft,
+    userActualCapitalVnd,
+    broker?.metrics.equity,
+    broker?.metrics.cash_balance,
+    broker?.markPrice,
+  ])
 
   useEffect(() => {
     const dlg = dialogRef.current

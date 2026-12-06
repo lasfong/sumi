@@ -100,7 +100,7 @@ impl MarketSentimentState {
             Self::ExtremePanicWashout => "Hoảng loạn Cạn kiệt (Rình đáy DT1)",
             Self::HealthyAccumulation => "Tích lũy & Hồi phục Lành mạnh",
             Self::BroadExpansion => "Lan tỏa Đồng thuận Sóng tăng",
-            Self::OverheatedSaturation => "Bão hòa Quá nhiệt (BBS20 ≥ 80%)",
+            Self::OverheatedSaturation => "Bão hòa Quá nhiệt (BBS20 ≥ 88%)",
             Self::PostDistributionBullTrap => "Bẫy Phân phối Đỉnh (BBS200 neo cao, BBS20 gãy)",
             Self::BearishContraction => "Thu hẹp Suy yếu (Ưu tiên phòng thủ)",
         }
@@ -358,7 +358,9 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         50.0
     };
 
-    let saturation_warning = bbs20_pct >= 80.0;
+    // Single-Brain Parity with `AutonomousTraderSim` (`CAND_K` / `CAND_Q`): extreme `BBS20 >= 88.0%`
+    // marks overheated euphoria (`1/3` ceiling), keeping `[48%, 88%)` aligned at `3/3` in broad bull waves.
+    let saturation_warning = bbs20_pct >= 88.0;
     let eff_dt1_inflow = dt1_inflow_pct.unwrap_or(mba_inflow_pct);
 
     let vni_trend_state: Option<(bool, bool)> = vnindex_candles.and_then(|vni| {
@@ -435,7 +437,6 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         {
             MarketExposureCeiling::OneThird
         } else if dt3_overheat_warning
-            || saturation_warning
             || bbs20_pct < 48.0
             || bbs50_pct < 45.0
             || (!vni_uptrend && eff_dt1_inflow < 55.0)
@@ -452,7 +453,7 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         MarketExposureCeiling::CashZero
     } else if bbs20_pct >= 88.0 || bbs20_pct < 34.0 {
         MarketExposureCeiling::OneThird
-    } else if dt3_overheat_warning || saturation_warning || bbs20_pct < 48.0 || bbs50_pct < 45.0 {
+    } else if dt3_overheat_warning || bbs20_pct < 48.0 || bbs50_pct < 45.0 {
         MarketExposureCeiling::TwoThirds
     } else {
         MarketExposureCeiling::FullThreeThirds
@@ -487,7 +488,7 @@ pub fn compute_qmv_market_breadth_bb_with_vnindex(
         )
     } else if saturation_warning {
         format!(
-            "CẢNH BÁO BÃO HÒA: BBS20 đạt {:.0}% (≥80%) → Cấm mua đuổi Breakout, tỉa lãi chủ động ({}).",
+            "CẢNH BÁO BÃO HÒA: BBS20 đạt {:.0}% (≥88%) → Cấm mua đuổi Breakout, tỉa lãi chủ động ({}).",
             bbs20_pct,
             exposure_ceiling.code()
         )
@@ -726,5 +727,82 @@ mod tests {
             rep_broad.exposure_ceiling,
             MarketExposureCeiling::FullThreeThirds
         );
+
+        // Case 4 (v3.3.1 BBS20 85% vs 90% Single-Brain Parity with AutonomousTraderSim):
+        // At 17/20 = 85% (< 88%), broad bull expansion stays `FullThreeThirds (3/3)`;
+        // at 18/20 = 90% (>= 88%), `saturation_warning` fires and steps down to `OneThird (1/3)`!
+        let mut bull_85: Vec<(String, QmvMoneyTier, Vec<Candle>)> = Vec::new();
+        let mut bull_90: Vec<(String, QmvMoneyTier, Vec<Candle>)> = Vec::new();
+        for idx in 0..20 {
+            let sym = format!("B{idx:02}");
+            let bars_85: Vec<Candle> = (0..60)
+                .map(|d| {
+                    let px = if idx < 17 {
+                        40_000.0 + (d as f64) * 260.0
+                    } else {
+                        32_000.0 - (d as f64) * 15.0
+                    };
+                    mk_candle(d, px)
+                })
+                .collect();
+            let bars_90: Vec<Candle> = (0..60)
+                .map(|d| {
+                    let px = if idx < 18 {
+                        40_000.0 + (d as f64) * 260.0
+                    } else {
+                        32_000.0 - (d as f64) * 15.0
+                    };
+                    mk_candle(d, px)
+                })
+                .collect();
+            bull_85.push((sym.clone(), QmvMoneyTier::Dt1, bars_85));
+            bull_90.push((sym, QmvMoneyTier::Dt1, bars_90));
+        }
+        let feeds_85: Vec<QmvUniverseSymbolFeed<'_>> = bull_85
+            .iter()
+            .map(|(sym, tier, bars)| QmvUniverseSymbolFeed {
+                symbol: sym.as_str(),
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                money_tier: *tier,
+                candles: bars.as_slice(),
+                raw_unadjusted_close: Some(45_000.0),
+            })
+            .collect();
+        let rep_85 = compute_qmv_market_breadth_bb_with_vnindex(
+            &feeds_85,
+            Some(&vni),
+            None,
+            Some(80.0),
+            false,
+            false,
+        );
+        assert!((rep_85.bbs20_pct - 85.0).abs() < 1e-6);
+        assert!(!rep_85.saturation_warning);
+        assert_eq!(
+            rep_85.exposure_ceiling,
+            MarketExposureCeiling::FullThreeThirds
+        );
+
+        let feeds_90: Vec<QmvUniverseSymbolFeed<'_>> = bull_90
+            .iter()
+            .map(|(sym, tier, bars)| QmvUniverseSymbolFeed {
+                symbol: sym.as_str(),
+                sector_group: QmvSectorGroup::Group2OperatingCycle,
+                money_tier: *tier,
+                candles: bars.as_slice(),
+                raw_unadjusted_close: Some(45_000.0),
+            })
+            .collect();
+        let rep_90 = compute_qmv_market_breadth_bb_with_vnindex(
+            &feeds_90,
+            Some(&vni),
+            None,
+            Some(85.0),
+            false,
+            false,
+        );
+        assert!((rep_90.bbs20_pct - 90.0).abs() < 1e-6);
+        assert!(rep_90.saturation_warning);
+        assert_eq!(rep_90.exposure_ceiling, MarketExposureCeiling::OneThird);
     }
 }

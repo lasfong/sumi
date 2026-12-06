@@ -25,6 +25,7 @@ import {
 } from './indicators/customIndicators'
 import { COMPARE_COLORS, setCompareSeriesCache } from './indicators/fundamentalIndicators'
 import { registerAllCustomIndicators } from './indicators/registerAll'
+import { buildAutonomousCampaignOverlayPlan } from './overlays/autonomousCampaignOverlayPlan'
 import { registerAllCustomOverlays } from './overlays/registerAll'
 import {
   FloatingDrawingToolbar,
@@ -263,7 +264,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const pendingScrollTsRef = useRef<number | null>(null)
 
   const [vnBand, setVnBand] = useState<VnBandLevels | null>(null)
-  const [corpEvents, setCorpEvents] = useState<CorporateEventMarker[]>([])
+  const [corpEventsState, setCorpEventsState] = useState<{
+    ticker: string
+    events: CorporateEventMarker[]
+  }>({ ticker: '', events: [] })
+  const corpEvents = corpEventsState.ticker === pane.ticker ? corpEventsState.events : []
   const [activeCorpEvent, setActiveCorpEvent] = useState<CorporateEventMarker | null>(null)
   const [dataSourceBadge, setDataSourceBadge] = useState<string>('')
   const [quickRuler, setQuickRuler] = useState<{
@@ -1466,17 +1471,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   // 10c. Fetch & Render Corporate Event Markers (`D` Cash Dividend / `S` Stock Split, v3.0 Wave 1)
   useEffect(() => {
     let cancelled = false
+    const reqTicker = pane.ticker
     if (!['1D', '1W', '1M'].includes(pane.interval)) {
-      setCorpEvents([])
+      setCorpEventsState({ ticker: reqTicker, events: [] })
       return
     }
     void api
-      .getCorporateEvents(pane.ticker)
+      .getCorporateEvents(reqTicker)
       .then((events) => {
-        if (!cancelled) setCorpEvents(events)
+        if (!cancelled) setCorpEventsState({ ticker: reqTicker, events })
       })
       .catch(() => {
-        if (!cancelled) setCorpEvents([])
+        if (!cancelled) setCorpEventsState({ ticker: reqTicker, events: [] })
       })
     return () => {
       cancelled = true
@@ -1868,75 +1874,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ? `${Math.round(v).toLocaleString('en-US')}đ`
         : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
 
-    const entryBar = snapBar(camp.entryTimestampMs)
-    const rawEndTs = camp.exitTimestampMs ?? dataList[dataList.length - 1].timestamp
-    const endBar = snapBar(Math.max(entryBar.timestamp, rawEndTs))
-
-    const entryScale =
-      camp.adjInitialEntry > 0 ? camp.rawInitialEntryVnd / camp.adjInitialEntry : 1
-    const initEntry = isAdj ? camp.adjInitialEntry : camp.rawInitialEntryVnd
-    const avgEntry = isAdj ? camp.adjAvgEntry : camp.rawAvgEntryVnd
-    const initSl = isAdj ? camp.adjInitialSl : camp.rawInitialSlVnd
-    const baseTp = isAdj ? camp.adjTargetPrice : camp.rawTargetPriceVnd
-    const wavePeak = isAdj
-      ? camp.highestAdjSinceEntry
-      : Math.max(camp.rawTargetPriceVnd, camp.highestAdjSinceEntry * entryScale)
-    const zoneTopPx = Math.max(baseTp, wavePeak, avgEntry * 1.02)
-    const exitOrMark = isAdj ? camp.adjExitOrMarkPrice : camp.rawExitOrMarkPriceVnd
-    const isProfit = camp.netPnlVnd >= 0
-    const rText = camp.rMultiple !== null ? ` (${camp.rMultiple >= 0 ? '+' : ''}${camp.rMultiple.toFixed(2)}R)` : ''
-    const modeTag = isAdj ? 'ADJ' : 'RAW'
-    const exceededTp = wavePeak > baseTp * 1.005
-
-    chart.createOverlay({
-      name: 'autonomousCampaignZone',
-      groupId: 'autonomous_inspector',
-      paneId: 'candle_pane',
-      lock: true,
-      points: [
-        { timestamp: entryBar.timestamp, value: avgEntry },
-        { timestamp: endBar.timestamp, value: zoneTopPx },
-        { timestamp: entryBar.timestamp, value: initSl },
-        { timestamp: endBar.timestamp, value: exitOrMark },
-        { timestamp: entryBar.timestamp, value: initEntry },
-      ],
-      extendData: {
-        headerText: `${camp.playbook} · ${camp.pitMoneyTier} · 9B ${camp.nineBallCeilingAtEntry} · ${camp.returnPct >= 0 ? '+' : ''}${camp.returnPct.toFixed(1)}%${rText} [${modeTag}]`,
-        tpLabel: exceededTp ? `Đỉnh sóng ${fmtPx(zoneTopPx)} · TP ${fmtPx(baseTp)}` : `TP ${fmtPx(baseTp)}`,
-        entryLabel: `Giá vốn TB ${fmtPx(avgEntry)}`,
-        slLabel: `SL đầu ${fmtPx(initSl)}`,
-        isProfit,
-        isOpen: camp.isOpen,
-      },
+    const overlayPlan = buildAutonomousCampaignOverlayPlan({
+      camp,
+      events,
+      dataList,
+      isAdj,
+      corpEvents,
     })
 
-    if (camp.slRatchetPoints.length > 0) {
-      const slPts: Array<{ timestamp: number; value: number }> = []
-      const stepLabels: string[] = []
-      for (const sp of camp.slRatchetPoints) {
-        const b = snapBar(sp.timestampMs)
-        const val = isAdj ? sp.adjStopLoss : sp.rawStopLossVnd
-        if (val <= 0) continue
-        slPts.push({ timestamp: b.timestamp, value: val })
-        stepLabels.push(sp.label)
-      }
-      if (slPts.length > 0) {
-        const lastPt = slPts[slPts.length - 1]
-        if (endBar.timestamp > lastPt.timestamp) {
-          slPts.push({ timestamp: endBar.timestamp, value: lastPt.value })
-          stepLabels.push('')
-        }
-        if (slPts.length >= 2) {
-          chart.createOverlay({
-            name: 'autonomousSlRatchetLine',
-            groupId: 'autonomous_inspector',
-            paneId: 'candle_pane',
-            lock: true,
-            points: slPts,
-            extendData: { stepLabels },
-          })
-        }
-      }
+    for (const z of overlayPlan.zones) {
+      chart.createOverlay({
+        name: 'autonomousCampaignZone',
+        groupId: 'autonomous_inspector',
+        paneId: 'candle_pane',
+        lock: true,
+        points: z.points,
+        extendData: z.extendData,
+      })
+    }
+
+    for (const rl of overlayPlan.ratchetLines) {
+      chart.createOverlay({
+        name: 'autonomousSlRatchetLine',
+        groupId: 'autonomous_inspector',
+        paneId: 'candle_pane',
+        lock: true,
+        points: rl.points,
+        extendData: rl.extendData,
+      })
     }
 
     const barStackCount = new Map<string, number>()
@@ -2004,6 +1969,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     pane.ticker,
     pane.interval,
     curAdj,
+    corpEvents,
     dataReadyNonce,
     isThisPaneReplaying,
     replay?.cutoffTimestampMs,

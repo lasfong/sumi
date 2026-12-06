@@ -168,11 +168,13 @@ pub fn discover_bundled_pit_bctc_csv() -> Option<PathBuf> {
 }
 
 /// Hydrates `symbol_pit_quarterly_fundamentals` from bundled `vn_pit_quarterly_bctc_2005_2026.csv`
-/// whenever the target `SqliteMarketStore` has zero PIT rows or lacks `IAS-33` `dilution_pct`.
+/// whenever the target `SqliteMarketStore` has zero PIT rows, lacks `IAS-33` `dilution_pct`, or
+/// lacks raw VAS lookback columns (`equity_vnd, charter_capital_vnd, npat_parent_vnd`).
 pub fn maybe_auto_hydrate_bundled_pit_bctc(store: &SqliteMarketStore) -> Result<usize> {
     let existing = store.count_pit_quarterly_fundamentals().unwrap_or(0);
     let with_dil = store.count_pit_fundamentals_with_dilution().unwrap_or(0);
-    if existing >= 1_000 && with_dil > 0 {
+    let with_raw_vas = store.count_pit_fundamentals_with_raw_vas().unwrap_or(0);
+    if existing >= 1_000 && with_dil > 0 && with_raw_vas > 0 {
         return Ok(0);
     }
     let Some(csv_path) = discover_bundled_pit_bctc_csv() else {
@@ -180,6 +182,50 @@ pub fn maybe_auto_hydrate_bundled_pit_bctc(store: &SqliteMarketStore) -> Result<
     };
     let summary = import_pit_bctc_csv_to_store(&csv_path, store)?;
     Ok(summary.db_rows_upserted)
+}
+
+/// Idempotently upgrades `store` (`SCHEMA_VERSION = 4`), merges any missing `1D` series (such as
+/// `HOSE:BSR splits` or delisted `PIT` equities) from `seed_db_path`, hydrates `76,674+` `PIT BCTC`
+/// quarters (with `IAS-33` + raw VAS lookback columns) from `pit_csv_path` / bundled CSV, and runs
+/// post-GDKHQ self-healing.
+pub fn upgrade_and_seed_market_store(
+    store: &SqliteMarketStore,
+    seed_db_path: Option<&Path>,
+    pit_csv_path: Option<&Path>,
+) -> Result<(usize, usize)> {
+    let mut merged_rows = 0_usize;
+    if let Some(seed_p) = seed_db_path
+        && seed_p.is_file()
+        && seed_p != store.path()
+    {
+        let should_merge = SqliteMarketStore::open_readonly(seed_p)
+            .ok()
+            .is_some_and(|seed_ro| {
+                store
+                    .has_missing_d1_series_from_seed(&seed_ro)
+                    .unwrap_or(false)
+                    || store
+                        .has_missing_pit_fundamentals_from_seed(&seed_ro)
+                        .unwrap_or(false)
+            });
+        if should_merge {
+            merged_rows = store.merge_from_sqlite_path(seed_p)?;
+        }
+    }
+    let pit_upserted = if let Some(csv_p) = pit_csv_path.filter(|p| p.is_file()) {
+        let existing = store.count_pit_quarterly_fundamentals().unwrap_or(0);
+        let with_dil = store.count_pit_fundamentals_with_dilution().unwrap_or(0);
+        let with_raw_vas = store.count_pit_fundamentals_with_raw_vas().unwrap_or(0);
+        if existing < 1_000 || with_dil == 0 || with_raw_vas == 0 {
+            import_pit_bctc_csv_to_store(csv_p, store)?.db_rows_upserted
+        } else {
+            0
+        }
+    } else {
+        maybe_auto_hydrate_bundled_pit_bctc(store)?
+    };
+    let _ = store.heal_post_dividend_spliced_series();
+    Ok((merged_rows, pit_upserted))
 }
 
 fn resolve_scope_equity_candidates(
@@ -638,8 +684,13 @@ where
                 max_gap_fill_symbols: 30,
                 concurrency: 6,
             };
-            if let Ok(sum) = sync_pit_bctc_online(&store, &bctc_cfg).await {
-                pit_bctc_rows_upserted += sum.db_rows_upserted;
+            match sync_pit_bctc_online(&store, &bctc_cfg).await {
+                Ok(sum) => {
+                    pit_bctc_rows_upserted += sum.db_rows_upserted;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "incremental online PIT BCTC sync failed during EOD pipeline");
+                }
             }
             let _ = std::fs::remove_dir_all(&stage_dir);
         }

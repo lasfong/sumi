@@ -569,6 +569,10 @@ fn maybe_auto_seed_pit_bctc_csv_from_roots(market_store: &SqliteMarketStore, roo
             .count_pit_fundamentals_with_dilution()
             .unwrap_or(0)
             > 0
+        && market_store
+            .count_pit_fundamentals_with_raw_vas()
+            .unwrap_or(0)
+            > 0
     {
         return;
     }

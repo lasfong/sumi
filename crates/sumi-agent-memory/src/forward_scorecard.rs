@@ -17,7 +17,7 @@ use sumi_core::backtest::{
     QmvRealDailyObs,
 };
 use sumi_core::fox_dna::{
-    apply_live_cand_k_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_for_symbol,
+    apply_live_cand_q_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_for_symbol,
 };
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
@@ -687,7 +687,7 @@ impl SumiAgentMemoryStore {
                         .collect()
                 })
                 .unwrap_or_default();
-            apply_live_cand_k_gates_to_diagnosis(
+            apply_live_cand_q_gates_to_diagnosis(
                 &mut diag,
                 &item.symbol,
                 &item.candles,
@@ -697,6 +697,8 @@ impl SumiAgentMemoryStore {
                 Some(breadth.exposure_ceiling),
                 breadth.vnindex_uptrend,
                 Some(breadth.bbs20_pct),
+                Some(breadth.index_breadth_divergence),
+                all_pit_funda.len() >= 50,
                 false,
             );
 
@@ -1045,12 +1047,13 @@ impl SumiAgentMemoryStore {
             );
         }
 
-        // Quick 9-Ball check at `seal_ymd` + single-brain U6/U3 gates
-        let (ceiling_code, guard_alert, exp_ceil, vni_up, bbs20) =
+        // Quick 9-Ball check at `seal_ymd` + single-brain U6/U3/U7 gates
+        let (ceiling_code, guard_alert, exp_ceil, vni_up, bbs20, idx_breadth_div) =
             self.compute_nine_ball_at_ymd(market_store, &seal_ymd);
         let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
         let is_deriv = sym.symbol.starts_with("VN30F");
         if !is_deriv && sym.exchange != "INDEX" {
+            let pit_populated = market_store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
             let pit_obs: Vec<PitFundamentalObs> = market_store
                 .query_pit_quarterly_fundamentals_at(&sym.symbol, sym_last.timestamp)
                 .unwrap_or_default()
@@ -1066,7 +1069,7 @@ impl SumiAgentMemoryStore {
                     dilution_pct: r.dilution_pct,
                 })
                 .collect();
-            apply_live_cand_k_gates_to_diagnosis(
+            apply_live_cand_q_gates_to_diagnosis(
                 &mut diag,
                 &sym.symbol,
                 &candles,
@@ -1076,6 +1079,8 @@ impl SumiAgentMemoryStore {
                 exp_ceil,
                 vni_up,
                 bbs20,
+                idx_breadth_div,
+                pit_populated,
                 false,
             );
         }
@@ -1256,9 +1261,10 @@ impl SumiAgentMemoryStore {
         Option<MarketExposureCeiling>,
         Option<bool>,
         Option<f64>,
+        Option<bool>,
     ) {
         let Some(cut_ms) = end_of_day_ms(ymd) else {
-            return ("2/3".to_owned(), false, None, None, None);
+            return ("2/3".to_owned(), false, None, None, None, None);
         };
         let qmode = BarQueryMode::Forward {
             before_ms: cut_ms.saturating_add(1),
@@ -1383,7 +1389,7 @@ impl SumiAgentMemoryStore {
             }
         }
         if owned.len() < 12 {
-            return ("2/3".to_owned(), false, None, None, None);
+            return ("2/3".to_owned(), false, None, None, None, None);
         }
         let feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned
             .iter()
@@ -1406,6 +1412,7 @@ impl SumiAgentMemoryStore {
             Some(b.exposure_ceiling),
             b.vnindex_uptrend,
             Some(b.bbs20_pct),
+            Some(b.index_breadth_divergence),
         )
     }
 

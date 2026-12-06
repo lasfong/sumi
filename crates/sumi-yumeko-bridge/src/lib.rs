@@ -24,8 +24,9 @@ pub use corporate_safety::{
 };
 pub use evidence::{
     ExportedVerdictListItem, ExportedVerdictReceipt, evaluate_kt01_gate,
-    evaluate_kt01_gate_with_pit_context, export_kt01_verdict_to_disk, list_exported_verdicts,
-    render_kt01_markdown, vn_as_of_end_of_day_ms,
+    evaluate_kt01_gate_with_macro_and_pit_context, evaluate_kt01_gate_with_pit_context,
+    export_kt01_verdict_to_disk, list_exported_verdicts, render_kt01_markdown,
+    vn_as_of_end_of_day_ms,
 };
 pub use reader::{
     Dm01HoldingDto, Dm01WatchlistEntryDto, DnseLoadedSeries, EpisodicThesisDto,

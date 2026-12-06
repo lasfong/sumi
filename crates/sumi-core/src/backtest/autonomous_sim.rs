@@ -532,6 +532,14 @@ pub struct AutonomousSimReport {
     pub latest_median_rs20_pct: f64,
     #[serde(default)]
     pub latest_index_breadth_divergence: bool,
+    #[serde(default)]
+    pub latest_guard_change_alert: bool,
+    #[serde(default)]
+    pub latest_dt3_overheat: bool,
+    #[serde(default)]
+    pub qmv_real_enabled: bool,
+    #[serde(default)]
+    pub qmv_real_symbol_count: usize,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
     pub max_drawdown_pct: f64,
@@ -770,6 +778,7 @@ struct PrecomputedSymbolTape {
     clean_awakening_eligible: Vec<bool>,
     promoted_dt2_at_bar: Vec<bool>,
     pit_has_bctc: Vec<bool>,
+    pit_bctc_stale_or_missing_veto: Vec<bool>,
     pit_eps_ttm: Vec<Option<f64>>,
     pit_eps_yoy_pct: Vec<Option<f64>>,
     pit_roe_pct: Vec<Option<f64>>,
@@ -781,7 +790,7 @@ struct PrecomputedSymbolTape {
 }
 
 impl PrecomputedSymbolTape {
-    fn build(inp: &AutonomousSymbolInput) -> Option<Self> {
+    fn build(inp: &AutonomousSymbolInput, universe_has_pit_bctc: bool) -> Option<Self> {
         let sym_up = inp.symbol.trim().to_ascii_uppercase();
         if sym_up.is_empty()
             || sym_up == "E1VFVN30"
@@ -1090,6 +1099,7 @@ impl PrecomputedSymbolTape {
         // Precompute strictly causal Point-in-Time quarterly fundamental arrays (`public_visible_ts <= bar_ts`,
         // ordered newest fiscal quarter `(fiscal_year, fiscal_quarter)` first, fresh within 280 days of period end).
         let mut pit_has_bctc = vec![false; n];
+        let mut pit_bctc_stale_or_missing_veto = vec![false; n];
         let mut pit_eps_ttm = vec![None; n];
         let mut pit_eps_yoy_pct = vec![None; n];
         let mut pit_roe_pct = vec![None; n];
@@ -1097,6 +1107,7 @@ impl PrecomputedSymbolTape {
         let mut pit_dilution_drag_pct = vec![0.0_f64; n];
         let mut pit_roe_yoy_delta = vec![None; n];
         let mut pit_quarter_fy_fq = vec![(0_i16, 0_u8); n];
+        let first_listed_ts = adj[0].timestamp;
 
         if !inp.pit_fundamentals.is_empty() {
             let mut sorted_funda = inp.pit_fundamentals.clone();
@@ -1117,6 +1128,12 @@ impl PrecomputedSymbolTape {
                     }
                 }
                 let Some(li) = latest_idx else {
+                    if universe_has_pit_bctc
+                        && bar_ts >= crate::fox_dna::FULL_PIT_BCTC_ERA_START_SEC
+                        && bar_ts.saturating_sub(first_listed_ts) > 280 * 86_400
+                    {
+                        pit_bctc_stale_or_missing_veto[i] = true;
+                    }
                     continue;
                 };
                 let cur_f = &sorted_funda[li];
@@ -1128,8 +1145,11 @@ impl PrecomputedSymbolTape {
                 };
                 let period_end_sec =
                     days_from_civil(cur_f.fiscal_year, q_end_m, q_end_d).saturating_mul(86_400);
-                // Guard against suspended shells that stopped filing BCTC > 280 days ago
+                // Hard veto suspended/evading shells that stopped filing BCTC > 280 days ago in the full-coverage modern era (`>= 2018-07-01`)
                 if bar_ts > period_end_sec.saturating_add(280 * 86_400) {
+                    if bar_ts >= crate::fox_dna::FULL_PIT_BCTC_ERA_START_SEC {
+                        pit_bctc_stale_or_missing_veto[i] = true;
+                    }
                     continue;
                 }
                 pit_has_bctc[i] = true;
@@ -1163,6 +1183,14 @@ impl PrecomputedSymbolTape {
                             break;
                         }
                     }
+                }
+            }
+        } else if universe_has_pit_bctc {
+            for (i, b) in adj.iter().enumerate() {
+                if b.timestamp >= crate::fox_dna::FULL_PIT_BCTC_ERA_START_SEC
+                    && b.timestamp.saturating_sub(first_listed_ts) > 280 * 86_400
+                {
+                    pit_bctc_stale_or_missing_veto[i] = true;
                 }
             }
         }
@@ -1212,6 +1240,7 @@ impl PrecomputedSymbolTape {
             clean_awakening_eligible,
             promoted_dt2_at_bar: vec![false; n],
             pit_has_bctc,
+            pit_bctc_stale_or_missing_veto,
             pit_eps_ttm,
             pit_eps_yoy_pct,
             pit_roe_pct,
@@ -1435,9 +1464,14 @@ impl AutonomousTraderSim {
             vni_ts_map.insert(b.timestamp, i);
         }
 
+        let universe_has_pit_bctc = symbols
+            .iter()
+            .filter(|s| !s.pit_fundamentals.is_empty())
+            .count()
+            >= 50;
         let raw_tapes: Vec<PrecomputedSymbolTape> = symbols
             .iter()
-            .filter_map(PrecomputedSymbolTape::build)
+            .filter_map(|inp| PrecomputedSymbolTape::build(inp, universe_has_pit_bctc))
             .collect();
         let mut best_idx_by_sym: HashMap<String, usize> = HashMap::with_capacity(raw_tapes.len());
         let mut tapes: Vec<PrecomputedSymbolTape> = Vec::with_capacity(raw_tapes.len());
@@ -2180,6 +2214,9 @@ impl AutonomousTraderSim {
         };
         let mut u6_rank_bonus = 0.0_f64;
         let mut u6_compounder_2_3 = false;
+        if u6_mode != PitFundamentalFilterMode::Off && tp.pit_bctc_stale_or_missing_veto[bi] {
+            return None;
+        }
         if u6_mode != PitFundamentalFilterMode::Off && tp.pit_has_bctc[bi] {
             let eps_ttm = tp.pit_eps_ttm[bi];
             let eps_yoy = tp.pit_eps_yoy_pct[bi];
@@ -2815,6 +2852,13 @@ impl AutonomousTraderSim {
             .map(|(i, _)| i)
             .collect();
 
+        let qmv_real_symbol_count = self
+            .tapes
+            .iter()
+            .filter(|tp| tp.has_qmv_real.iter().any(|&v| v))
+            .count();
+        let qmv_real_enabled = qmv_real_symbol_count > 0;
+
         if sim_vni_indices.is_empty() {
             return AutonomousSimReport {
                 config: cfg.clone(),
@@ -2832,6 +2876,10 @@ impl AutonomousTraderSim {
                 latest_bbs50_pct: 50.0,
                 latest_median_rs20_pct: 0.0,
                 latest_index_breadth_divergence: false,
+                latest_guard_change_alert: false,
+                latest_dt3_overheat: false,
+                qmv_real_enabled,
+                qmv_real_symbol_count,
                 total_return_pct: 0.0,
                 cagr_pct: 0.0,
                 max_drawdown_pct: 0.0,
@@ -4141,6 +4189,9 @@ impl AutonomousTraderSim {
                 if all_settled
                     && !pos.scaled_out_half_wave
                     && pos.tranches.len() < 3
+                    && (is_legacy
+                        || eff_cfg.u6_pit_fundamental_mode == PitFundamentalFilterMode::Off
+                        || !tp.pit_bctc_stale_or_missing_veto[bi])
                     && let Some(m20) = tp.sma20[bi]
                     && close > m20
                     && (is_legacy || mp.trend != MedioTrendState::Downtrend)
@@ -5290,6 +5341,10 @@ impl AutonomousTraderSim {
             latest_bbs50_pct: last_macro.bbs50_pct,
             latest_median_rs20_pct: last_macro.median_rs20_pct,
             latest_index_breadth_divergence: last_macro.index_breadth_divergence,
+            latest_guard_change_alert: last_macro.guard_change_alert,
+            latest_dt3_overheat: last_macro.dt3_overheat,
+            qmv_real_enabled,
+            qmv_real_symbol_count,
             total_return_pct: ts.total_return_pct,
             cagr_pct: cagr_val,
             max_drawdown_pct: max_dd_pct,
@@ -6690,6 +6745,57 @@ mod tests {
                     && matches!(o.action_kind.as_str(), "HOLD_SL_RATCHET" | "ADD_LO_2")),
             "Open campaign must emit HOLD_SL_RATCHET or ADD_LO_2 in armed_next_session_orders, got {:?}",
             rep_t1_open.armed_next_session_orders
+        );
+
+        // 5. `v3.3.1` Stale / Evading BCTC Veto (`> 280` calendar days past period end):
+        //    A company that filed Q1/2021 (`period_end = 2021-03-31`) and stopped filing BCTC must NOT
+        //    silently slip past U6 in 2023 when `pit_has_bctc == false`!
+        let stk_evade = sim_compounder.tapes[0].adj_candles.clone();
+        let quiet_evade = sim_compounder.tapes[1].adj_candles.clone();
+        let sim_evade = AutonomousTraderSim::new(
+            &vni,
+            &[
+                AutonomousSymbolInput {
+                    ticker: "HOSE:FPT".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: stk_evade.clone(),
+                    raw_unadjusted_candles: stk_evade,
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: vec![PitFundamentalObs {
+                        fiscal_year: 2021,
+                        fiscal_quarter: 1,
+                        public_visible_ts: days_from_civil(2021, 5, 1) * 86_400,
+                        eps_ttm: Some(5_100.0),
+                        eps_yoy_pct: Some(28.0),
+                        roe_pct: Some(26.5),
+                        net_profit_yoy_pct: Some(28.0),
+                        dilution_pct: Some(0.0),
+                    }],
+                },
+                AutonomousSymbolInput {
+                    ticker: "HOSE:GAS".to_owned(),
+                    symbol: "GAS".to_owned(),
+                    exchange: "HOSE".to_owned(),
+                    venue_limit_pct: 0.07,
+                    adjusted_candles: quiet_evade.clone(),
+                    raw_unadjusted_candles: quiet_evade,
+                    qmv_real_by_ts: HashMap::new(),
+                    pit_fundamentals: Vec::new(),
+                },
+            ],
+            PitQuarterConfig::default(),
+        );
+        let rep_evade = sim_evade.run(&AutonomousSimConfig {
+            start_ymd: (2023, 1, 2),
+            end_ymd: (2023, 10, 31),
+            u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusPureRankConviction,
+            ..AutonomousSimConfig::default()
+        });
+        assert!(
+            rep_evade.journal.is_empty(),
+            "Suspended/evading shell > 280d past last BCTC period end MUST be hard-vetoed by U6!"
         );
     }
 }

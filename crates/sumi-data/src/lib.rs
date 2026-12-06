@@ -32,7 +32,7 @@ pub use cafef_importer::{
 };
 pub use eod_sync::{
     EodSyncConfig, EodSyncProgress, EodSyncReport, discover_bundled_pit_bctc_csv,
-    maybe_auto_hydrate_bundled_pit_bctc, run_vn_eod_sync_pipeline,
+    maybe_auto_hydrate_bundled_pit_bctc, run_vn_eod_sync_pipeline, upgrade_and_seed_market_store,
 };
 pub use error::{DataError, Result};
 pub use expression::{
@@ -48,9 +48,10 @@ pub use paths::{
 };
 pub use pit_bctc_importer::{
     DEFAULT_PIT_BCTC_CSV_FILENAME, DEFAULT_PIT_BCTC_MANIFEST_FILENAME, EnrichedPitQuarterRow,
-    PitBctcManifestV1, PitBctcSyncConfig, PitBctcSyncSummary, compute_ias33_pit_metrics_for_symbol,
-    import_pit_bctc_csv_to_store, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
-    sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
+    MIN_SQLITE_LOOKBACK_QUARTERS, PitBctcManifestV1, PitBctcSyncConfig, PitBctcSyncSummary,
+    compute_ias33_pit_metrics_for_symbol, import_pit_bctc_csv_to_store,
+    merge_append_only_pit_csv_rows, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
+    splice_and_enrich_incremental_pit_bctc, sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
 };
 pub use prewarm::{
     DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, default_priority_prewarm_tickers,

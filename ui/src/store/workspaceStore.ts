@@ -78,6 +78,7 @@ export interface TradePlannerDraft {
   entryPrice?: number
   stopLoss?: number
   targetPrice?: number
+  accountEquity?: number
 }
 
 export interface PaperBrokerDraft {
@@ -88,6 +89,89 @@ export interface PaperBrokerDraft {
   price: number
   stopLoss: number | null
   takeProfit: number | null
+}
+
+export interface ScaledArmedOrderLot {
+  lotShares: number
+  settledSharesT1: number
+  estimatedGrossVnd: number
+  estimatedFeeTaxVnd: number
+  scaleRatio: number
+  belowMinBoardLot: boolean
+  isCustomCapital: boolean
+}
+
+const VN_BOARD_LOT_SHARES = 100
+
+/**
+ * Scales an armed `T+1` order from the simulator's reference NAV (`simNavVnd`, e.g. `8.25B VND`)
+ * to the user's real VND capital (`userActualCapitalVnd`), enforcing Vietnam's statutory `100 CP`
+ * board-lot floor and buy-side affordability cap (`0.15%` brokerage commission).
+ * When `userActualCapitalVnd` is `null` (or `<= 0`), preserves the original simulator lot quantity.
+ */
+export function scaleArmedOrderForUserCapital(
+  ord: AutonomousArmedOrderDto,
+  simNavVnd: number,
+  userActualCapitalVnd: number | null,
+): ScaledArmedOrderLot {
+  if (
+    userActualCapitalVnd === null ||
+    !Number.isFinite(userActualCapitalVnd) ||
+    userActualCapitalVnd <= 0 ||
+    !Number.isFinite(simNavVnd) ||
+    simNavVnd <= 0
+  ) {
+    const baseLots =
+      ord.nominalShares >= VN_BOARD_LOT_SHARES
+        ? Math.max(
+            VN_BOARD_LOT_SHARES,
+            Math.floor((Math.round(ord.nominalShares) + 1e-6) / VN_BOARD_LOT_SHARES) *
+              VN_BOARD_LOT_SHARES,
+          )
+        : Math.max(0, Math.round(ord.nominalShares))
+    return {
+      lotShares: baseLots,
+      settledSharesT1: Math.max(0, Math.round(ord.settledSharesT1)),
+      estimatedGrossVnd: ord.estimatedGrossVnd,
+      estimatedFeeTaxVnd: ord.estimatedFeeTaxVnd,
+      scaleRatio: 1,
+      belowMinBoardLot: baseLots < VN_BOARD_LOT_SHARES,
+      isCustomCapital: false,
+    }
+  }
+
+  const scaleRatio = userActualCapitalVnd / simNavVnd
+  const rawPx = Math.max(1, ord.rawOrderPriceVnd)
+  const execPx = Math.max(rawPx, snapPriceToVenueTick(ord.ticker, rawPx))
+  let lotShares =
+    Math.floor((ord.nominalShares * scaleRatio + 1e-6) / VN_BOARD_LOT_SHARES) *
+    VN_BOARD_LOT_SHARES
+  if (ord.side === 'BUY') {
+    const maxAffordableLots =
+      Math.floor(userActualCapitalVnd / (execPx * 1.0015) / VN_BOARD_LOT_SHARES) *
+      VN_BOARD_LOT_SHARES
+    lotShares = Math.min(lotShares, Math.max(0, maxAffordableLots))
+  }
+  const belowMinBoardLot = lotShares < VN_BOARD_LOT_SHARES
+  if (belowMinBoardLot) {
+    lotShares = 0
+  }
+  const settledSharesT1 =
+    Math.floor((ord.settledSharesT1 * scaleRatio + 1e-6) / VN_BOARD_LOT_SHARES) *
+    VN_BOARD_LOT_SHARES
+  const estimatedGrossVnd = lotShares * execPx
+  const feeRate = ord.side === 'SELL' ? 0.0025 : ord.side === 'BUY' ? 0.0015 : 0
+  const estimatedFeeTaxVnd = estimatedGrossVnd * feeRate
+
+  return {
+    lotShares,
+    settledSharesT1: Math.max(0, settledSharesT1),
+    estimatedGrossVnd,
+    estimatedFeeTaxVnd,
+    scaleRatio,
+    belowMinBoardLot,
+    isCustomCapital: true,
+  }
 }
 
 export const DEFAULT_SYNC: SyncOptions = {
@@ -275,6 +359,10 @@ export interface WorkspaceState {
   syncingEod: boolean
   eodSyncProgress: SyncProgressPayload | null
   eodSyncCompletedNonce: number
+  eodSyncIncludePitBctc: boolean
+  inspectorUseYumekoQmvReal: boolean
+  userActualCapitalVnd: number | null
+  lastInspectorSimNavVnd: number
 
   // Causal Bar Replay state
   replay: ReplaySnapshotResponse | null
@@ -346,7 +434,14 @@ export interface WorkspaceState {
     side: 'BUY' | 'SELL',
     price: number,
   ) => Promise<void>
-  handoffArmedOrderToPaperBroker: (ord: AutonomousArmedOrderDto) => Promise<void>
+  handoffArmedOrderToPaperBroker: (
+    ord: AutonomousArmedOrderDto,
+    simNavOverrideVnd?: number,
+  ) => Promise<void>
+  setEodSyncIncludePitBctc: (enabled: boolean) => void
+  setInspectorUseYumekoQmvReal: (enabled: boolean) => void
+  setUserActualCapitalVnd: (vnd: number | null) => void
+  setLastInspectorSimNavVnd: (navVnd: number) => void
   submitQuickBracket: (kind: 'sl' | 'tp', rawPrice: number) => Promise<void>
 
   setRightPanelOpen: (open: boolean) => void
@@ -525,6 +620,9 @@ function schedulePersistSettings(state: WorkspaceState): void {
       bottomDockTab: state.bottomDockTab,
       activeWatchlistId: state.activeWatchlistId,
       showVnSessionBreaks: state.showVnSessionBreaks,
+      userActualCapitalVnd: state.userActualCapitalVnd,
+      eodSyncIncludePitBctc: state.eodSyncIncludePitBctc,
+      inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
     }
     void api.saveWorkspaceSettings(payload)
   }, 350)
@@ -616,6 +714,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   syncingEod: false,
   eodSyncProgress: null,
   eodSyncCompletedNonce: 0,
+  eodSyncIncludePitBctc: false,
+  inspectorUseYumekoQmvReal: true,
+  userActualCapitalVnd: null,
+  lastInspectorSimNavVnd: 8_245_778_217,
 
   replay: null,
   preBlindDrillState: null,
@@ -734,6 +836,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ),
         showVnSessionBreaks:
           typeof saved.showVnSessionBreaks === 'boolean' ? saved.showVnSessionBreaks : true,
+        userActualCapitalVnd:
+          typeof saved.userActualCapitalVnd === 'number' &&
+          Number.isFinite(saved.userActualCapitalVnd) &&
+          saved.userActualCapitalVnd > 0
+            ? Math.round(saved.userActualCapitalVnd)
+            : null,
+        eodSyncIncludePitBctc:
+          typeof saved.eodSyncIncludePitBctc === 'boolean' ? saved.eodSyncIncludePitBctc : false,
+        inspectorUseYumekoQmvReal:
+          typeof saved.inspectorUseYumekoQmvReal === 'boolean'
+            ? saved.inspectorUseYumekoQmvReal
+            : true,
         dataStatus: status,
         syncStatus,
         replay: activeReplay?.active ? activeReplay : null,
@@ -1255,17 +1369,41 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  handoffArmedOrderToPaperBroker: async (ord) => {
+  setEodSyncIncludePitBctc: (enabled) => {
+    set({ eodSyncIncludePitBctc: Boolean(enabled) })
+    schedulePersistSettings(get())
+  },
+  setInspectorUseYumekoQmvReal: (enabled) => {
+    set({ inspectorUseYumekoQmvReal: Boolean(enabled) })
+    schedulePersistSettings(get())
+  },
+  setUserActualCapitalVnd: (vnd) => {
+    set({
+      userActualCapitalVnd:
+        vnd !== null && Number.isFinite(vnd) && vnd > 0 ? Math.round(vnd) : null,
+    })
+    schedulePersistSettings(get())
+  },
+  setLastInspectorSimNavVnd: (navVnd) => {
+    if (Number.isFinite(navVnd) && navVnd > 0) {
+      set({ lastInspectorSimNavVnd: navVnd })
+    }
+  },
+
+  handoffArmedOrderToPaperBroker: async (ord, simNavOverrideVnd) => {
     get().setActiveTicker(ord.ticker)
     get().setActiveInterval('1D')
     const snappedPrice = snapPriceToVenueTick(ord.ticker, ord.rawOrderPriceVnd)
     const snappedSl = ord.rawStopLossVnd > 0 ? snapPriceToVenueTick(ord.ticker, ord.rawStopLossVnd) : null
     const snappedTp =
       ord.rawTargetPriceVnd > 0 ? snapPriceToVenueTick(ord.ticker, ord.rawTargetPriceVnd) : null
+    const refSimNav =
+      simNavOverrideVnd && Number.isFinite(simNavOverrideVnd) && simNavOverrideVnd > 0
+        ? simNavOverrideVnd
+        : get().lastInspectorSimNavVnd
+    const scaled = scaleArmedOrderForUserCapital(ord, refSimNav, get().userActualCapitalVnd)
     const lotQty =
-      ord.nominalShares >= 100
-        ? Math.max(100, Math.floor(Math.round(ord.nominalShares) / 100) * 100)
-        : 100
+      scaled.lotShares >= VN_BOARD_LOT_SHARES ? scaled.lotShares : VN_BOARD_LOT_SHARES
     const draftSide: 'BUY' | 'SELL' = ord.side === 'SELL' ? 'SELL' : 'BUY'
     const draft: PaperBrokerDraft = {
       nonce: Date.now(),
@@ -1278,8 +1416,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     set({ paperBrokerDraft: draft, bottomDockOpen: true, bottomDockTab: 'paper' })
 
-    if ((ord.side === 'BUY' || ord.side === 'SELL') && ord.nominalShares >= 100) {
+    if (scaled.isCustomCapital && scaled.belowMinBoardLot && (ord.side === 'BUY' || ord.side === 'SELL')) {
+      get().pushToast(
+        'warning',
+        `Vốn thực tế hiện tại không đủ 1 lô chẵn ${VN_BOARD_LOT_SHARES} CP ${ord.ticker} @ ${snappedPrice.toLocaleString('en-US')}đ — đã nạp lệnh nháp tối thiểu ${VN_BOARD_LOT_SHARES} CP để bạn cân nhắc.`,
+      )
+      return
+    }
+
+    if ((ord.side === 'BUY' || ord.side === 'SELL') && scaled.lotShares >= VN_BOARD_LOT_SHARES) {
       try {
+        const userCap = get().userActualCapitalVnd
+        const curBroker = await api.brokerGetState(ord.ticker, '1D')
+        const isBlankBroker =
+          !curBroker.openPosition &&
+          curBroker.orders.length === 0 &&
+          curBroker.closedTrades.length === 0
+        if (isBlankBroker) {
+          const requiredOrderCash = lotQty * snappedPrice * 1.002
+          const targetCash =
+            userCap !== null && userCap > 0
+              ? userCap
+              : ord.side === 'BUY' && requiredOrderCash > curBroker.metrics.cash_balance
+                ? Math.round(Math.max(refSimNav, requiredOrderCash * 1.05))
+                : null
+          if (
+            targetCash !== null &&
+            Math.abs(curBroker.config.initial_cash - targetCash) > 1
+          ) {
+            const resetSnap = await api.brokerResetAccount(ord.ticker, '1D', targetCash)
+            set({ broker: resetSnap })
+          }
+        }
         const snap = await api.brokerSubmitOrder({
           ticker: ord.ticker,
           interval: '1D',
@@ -1291,9 +1459,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           takeProfit: ord.side === 'BUY' ? snappedTp : null,
         })
         set({ broker: snap, bottomDockOpen: true, bottomDockTab: 'paper' })
+        const capTag = scaled.isCustomCapital
+          ? ` (Quy đổi vốn thực tế ${(get().userActualCapitalVnd! / 1_000_000_000).toFixed(2)} tỷ)`
+          : ''
         get().pushToast(
           'success',
-          `Đã đẩy Tờ Lệnh T+1 sang Paper Broker: LO ${ord.side === 'BUY' ? 'MUA' : 'BÁN'} ${lotQty.toLocaleString('en-US')} CP ${ord.ticker} @ ${snappedPrice.toLocaleString('en-US')}đ${snappedSl ? ` (SL ${snappedSl.toLocaleString('en-US')}đ)` : ''}`,
+          `Đã đẩy Tờ Lệnh T+1 sang Paper Broker${capTag}: LO ${ord.side === 'BUY' ? 'MUA' : 'BÁN'} ${lotQty.toLocaleString('en-US')} CP ${ord.ticker} @ ${snappedPrice.toLocaleString('en-US')}đ${snappedSl ? ` (SL ${snappedSl.toLocaleString('en-US')}đ)` : ''}`,
         )
       } catch (err) {
         get().pushToast('error', String(err))
@@ -1874,8 +2045,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 500, syncPitBctc = false) => {
+  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 500, syncPitBctc) => {
     if (get().syncingEod) return
+    const effectiveSyncPitBctc =
+      syncPitBctc !== undefined ? Boolean(syncPitBctc) : get().eodSyncIncludePitBctc
     set({
       syncingEod: true,
       eodSyncProgress: {
@@ -1896,7 +2069,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           scope,
           tickers: scope === 'WATCHLIST' ? (wl?.tickers ?? []) : undefined,
           maxSymbols,
-          syncPitBctc,
+          syncPitBctc: effectiveSyncPitBctc,
         },
         (progress) => set({ eodSyncProgress: progress }),
       )

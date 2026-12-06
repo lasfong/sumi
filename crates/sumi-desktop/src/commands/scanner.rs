@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::Timeframe;
-use sumi_core::fox_dna::{evaluate_live_u3_technical_gate, evaluate_live_u6_pit_bctc_gate};
+use sumi_core::fox_dna::{
+    evaluate_live_u3_technical_gate_with_u7, evaluate_live_u6_pit_bctc_gate_with_context,
+};
 use sumi_core::indicators::{
     MedioTrendState, NukidaDirection, QmvCycleNode, compute_pa_medio_structure,
     compute_pa_nukida_123bo, compute_qmv_blackbox_v2_for_symbol, compute_qmv_smart_money_cycle,
@@ -653,6 +655,8 @@ fn build_universe_snapshot(
     let macro_ceiling = market_breadth_bb.exposure_ceiling;
     let vni_uptrend = market_breadth_bb.vnindex_uptrend;
     let bbs20_pct = market_breadth_bb.bbs20_pct;
+    let index_breadth_divergence = market_breadth_bb.index_breadth_divergence;
+    let pit_universe_populated = aux.is_some_and(|a| a.pit_bctc_map.len() >= 50);
     let total_universe_len = radar_feeds.len();
     drop(radar_feeds);
     let u4_promoted_ref = &u4_promoted_map;
@@ -864,11 +868,17 @@ fn build_universe_snapshot(
                             .and_then(|a| a.pit_bctc_map.get(&sym_up))
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        let u6 = evaluate_live_u6_pit_bctc_gate(
+                        let listed_span_sec = candles
+                            .first()
+                            .zip(candles.last())
+                            .map(|(f, l)| l.timestamp.saturating_sub(f.timestamp));
+                        let u6 = evaluate_live_u6_pit_bctc_gate_with_context(
                             pit_slice,
                             scan_row.last_timestamp,
                             *eff_mt,
                             *eff_sg,
+                            pit_universe_populated,
+                            listed_span_sec,
                         );
                         (
                             u6.quarter_label,
@@ -883,13 +893,14 @@ fn build_universe_snapshot(
                     let cyc_node = compute_qmv_smart_money_cycle(candles)
                         .last()
                         .map_or(QmvCycleNode::Node1BreakoutStageD, |c| c.node);
-                    let u3_ev = evaluate_live_u3_technical_gate(
+                    let u3_ev = evaluate_live_u3_technical_gate_with_u7(
                         candles,
                         vni_candles_opt,
                         *eff_mt,
                         (!blind_masked).then_some(macro_ceiling),
                         vni_uptrend,
                         (!blind_masked).then_some(bbs20_pct),
+                        (!blind_masked).then_some(index_breadth_divergence),
                         cyc_node,
                         star_rating,
                     );

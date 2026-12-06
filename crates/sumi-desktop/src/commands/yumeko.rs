@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
+use sumi_core::scanner::MarketExposureCeiling;
 use sumi_data::{Adjustment, BarQueryMode, Interval, SeriesKey, SymbolKey};
 use sumi_yumeko_bridge::{
     BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
     ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, QmvRealChartSeriesDto,
     ResearchExportVerificationDto, TopDownSymbolContextDto, YumekoBridgeStatus,
-    YumekoReadOnlyBridge, evaluate_kt01_gate_with_pit_context, export_kt01_verdict_to_disk,
-    list_exported_verdicts,
+    YumekoReadOnlyBridge, evaluate_kt01_gate_with_macro_and_pit_context,
+    export_kt01_verdict_to_disk, list_exported_verdicts,
 };
 use tauri::State;
 
@@ -284,16 +285,34 @@ pub async fn yumeko_export_kt01_verdict(
             .ok()
             .and_then(|r| r.bars.last().map(|b| b.close));
 
-        let verdict = evaluate_kt01_gate_with_pit_context(
+        let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+        let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
+            sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
+                Some(&store),
+                effective_as_of_for_topdown.as_deref(),
+            );
+        let macro_ceil = match nb_code.as_str() {
+            "0/3" => Some(MarketExposureCeiling::CashZero),
+            "1/3" => Some(MarketExposureCeiling::OneThird),
+            "2/3" => Some(MarketExposureCeiling::TwoThirds),
+            "3/3" => Some(MarketExposureCeiling::FullThreeThirds),
+            _ => None,
+        };
+
+        let verdict = evaluate_kt01_gate_with_macro_and_pit_context(
             &canonical_ticker,
             &daily_bars,
             hourly_bars.as_deref(),
             afc_summary,
             topdown.as_ref(),
             effective_as_of_for_topdown.as_deref(),
-            (!pit_records.is_empty()).then_some(pit_records.as_slice()),
+            (pit_populated || !pit_records.is_empty()).then_some(pit_records.as_slice()),
             vnindex_bars.as_deref(),
             unadj_close,
+            macro_ceil,
+            vni_up,
+            bbs20,
+            idx_breadth_div,
         )
         .map_err(|e| DesktopError::Validation(e.to_string()))?;
 

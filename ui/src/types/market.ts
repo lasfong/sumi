@@ -2981,6 +2981,10 @@ export interface AutonomousInspectorBundleDto {
   latestBbs50Pct?: number
   latestMedianRs20Pct?: number
   latestIndexBreadthDivergence?: boolean
+  latestGuardChangeAlert?: boolean
+  latestDt3Overheat?: boolean
+  qmvRealEnabled?: boolean
+  qmvRealSymbolCount?: number
   totalReturnPct: number
   cagrPct: number
   maxDrawdownPct: number

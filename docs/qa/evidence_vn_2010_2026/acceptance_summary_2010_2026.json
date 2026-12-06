@@ -530,6 +530,9 @@
     "finalNavVnd": 4551060690.733746,
     "initialCashVnd": 1000000000.0,
     "latestBbs20Pct": 15.0,
+    "latestDt3Overheat": false,
+    "latestGuardChangeAlert": false,
+    "latestIndexBreadthDivergence": false,
     "latestLeadingBall": "GROUP_3_DT2",
     "latestNineBallCeiling": "0/3",
     "maxConcurrentPositionsReached": 10,
@@ -545,6 +548,8 @@
       "S9": 52
     },
     "profitFactor": 1.6778540806323736,
+    "qmvRealEnabled": true,
+    "qmvRealSymbolCount": 56,
     "sampleJournalHighlights": [
       {
         "actionKind": "PARTIAL_TP_50",
@@ -1601,6 +1606,9 @@
     "finalNavVnd": 2011119503.7488503,
     "initialCashVnd": 1000000000.0,
     "latestBbs20Pct": 15.898617511520738,
+    "latestDt3Overheat": false,
+    "latestGuardChangeAlert": false,
+    "latestIndexBreadthDivergence": false,
     "latestLeadingBall": "GROUP_3_DT2",
     "latestNineBallCeiling": "0/3",
     "maxConcurrentPositionsReached": 8,
@@ -1616,6 +1624,8 @@
       "S9": 2
     },
     "profitFactor": 1.9648433676991062,
+    "qmvRealEnabled": true,
+    "qmvRealSymbolCount": 56,
     "sampleJournalHighlights": [
       {
         "actionKind": "FLOOR_LOCK_BLOCKED",
@@ -3216,6 +3226,9 @@
     "finalNavVnd": 8245778217.205757,
     "initialCashVnd": 1000000000.0,
     "latestBbs20Pct": 15.0,
+    "latestDt3Overheat": false,
+    "latestGuardChangeAlert": false,
+    "latestIndexBreadthDivergence": false,
     "latestLeadingBall": "GROUP_3_DT2",
     "latestNineBallCeiling": "0/3",
     "maxConcurrentPositionsReached": 8,
@@ -3231,6 +3244,8 @@
       "S9": 28
     },
     "profitFactor": 2.418804095573378,
+    "qmvRealEnabled": true,
+    "qmvRealSymbolCount": 56,
     "sampleJournalHighlights": [
       {
         "actionKind": "ADD_LO_3",

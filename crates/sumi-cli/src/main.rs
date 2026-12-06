@@ -1,4 +1,5 @@
-//! Headless Sumi Supercharts v3.3.0 CLI & MCP Server (`sumi`).
+//! Headless Sumi Supercharts v3.3.1 CLI & MCP Server (`sumi`).
+#![recursion_limit = "256"]
 //!
 //! Usage:
 //!   sumi mcp | --mcp-serve
@@ -17,8 +18,8 @@ use std::process::ExitCode;
 
 use sumi_cli::engine::{
     BacktestCliParams, ScreenCliParams, analyze_kt01_headless,
-    build_autonomous_trader_sim_from_store, compute_breadth_rrg_headless, export_kt01_headless,
-    run_backtest_headless, run_mtf_screen_headless,
+    build_autonomous_trader_sim_from_store_with_options, compute_breadth_rrg_headless,
+    export_kt01_headless, run_backtest_headless, run_mtf_screen_headless,
 };
 use sumi_cli::mcp::run_stdio_mcp_server;
 use sumi_cli::sync_cmd::{
@@ -585,9 +586,11 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
     };
     drop(store);
 
-    let live_sim_opt = build_autonomous_trader_sim_from_store(
+    let use_qmv_real = parse_use_yumeko_qmv_real_flag(args);
+    let live_sim_opt = build_autonomous_trader_sim_from_store_with_options(
         Some(&db_path),
         sumi_core::scanner::PitQuarterConfig::default(),
+        use_qmv_real,
     )
     .ok()
     .map(|sim| {
@@ -603,8 +606,13 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             "eodSync": sync_report,
             "liveAsOfDate": live_sim_opt.as_ref().map(|r| &r.end_date),
             "nineBallCeiling": live_sim_opt.as_ref().map(|r| &r.latest_nine_ball_ceiling),
+            "guardChangeAlert": live_sim_opt.as_ref().map(|r| r.latest_guard_change_alert),
+            "dt3Overheat": live_sim_opt.as_ref().map(|r| r.latest_dt3_overheat),
             "leadingBall": live_sim_opt.as_ref().map(|r| &r.latest_leading_ball),
             "bbs20Pct": live_sim_opt.as_ref().map(|r| r.latest_bbs20_pct),
+            "indexBreadthDivergence": live_sim_opt.as_ref().map(|r| r.latest_index_breadth_divergence),
+            "qmvRealEnabled": live_sim_opt.as_ref().map(|r| r.qmv_real_enabled),
+            "qmvRealSymbolCount": live_sim_opt.as_ref().map(|r| r.qmv_real_symbol_count),
             "availableCashT1Vnd": live_sim_opt.as_ref().map(|r| r.available_cash_t1_vnd),
             "armedNextSessionOrders": live_sim_opt.as_ref().map(|r| &r.armed_next_session_orders),
         });
@@ -673,19 +681,32 @@ fn print_armed_t1_order_sheet(rep: &sumi_core::backtest::AutonomousSimReport) {
     }
 }
 
+fn parse_use_yumeko_qmv_real_flag(args: &[String]) -> Option<bool> {
+    if has_flag(args, &["--no-yumeko-qmv-real", "--local-proxy-only"]) {
+        Some(false)
+    } else if has_flag(args, &["--use-yumeko-qmv-real"]) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
     if has_flag(args, &["--help", "-h"]) {
         println!(
-            "Usage: sumi sync-pit-bctc [--csv <path>] [--recompute-csv <path>] [--db <path>] [--out-csv <path>] [--from-year 2005] [--to-year 2026] [--no-gap-fill] [--json]"
+            "Usage: sumi sync-pit-bctc [--csv <path>] [--recompute-csv <path>] [--upgrade-db] [--seed-db <path>] [--db <path>] [--out-csv <path>] [--from-year 2005] [--to-year 2026] [--no-gap-fill] [--json]"
         );
         return ExitCode::SUCCESS;
     }
     let want_json = has_flag(args, &["--json"]);
     let csv_in = flag_val(args, &["--csv"]).map(PathBuf::from);
     let recompute_csv_in = flag_val(args, &["--recompute-csv"]).map(PathBuf::from);
+    let seed_db_in = flag_val(args, &["--seed-db"]).map(PathBuf::from);
+    let want_upgrade_db = has_flag(args, &["--upgrade-db"]) || seed_db_in.is_some();
     let db_path = flag_val(args, &["--db"])
         .map(PathBuf::from)
         .unwrap_or_else(default_cli_market_db_path);
+
     let out_csv = flag_val(args, &["--out-csv"])
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -706,6 +727,47 @@ fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if want_upgrade_db {
+        return match sumi_data::upgrade_and_seed_market_store(
+            &store,
+            seed_db_in.as_deref(),
+            csv_in.as_deref(),
+        ) {
+            Ok((merged_rows, pit_upserted)) => {
+                let pit_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
+                let pit_with_vas = store.count_pit_fundamentals_with_raw_vas().unwrap_or(0);
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "dbPath": db_path.display().to_string(),
+                            "schemaVersion": 4,
+                            "mergedRows": merged_rows,
+                            "pitUpserted": pit_upserted,
+                            "totalPitRows": pit_rows,
+                            "pitRowsWithRawVas": pit_with_vas,
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "=== Sumi Market DB Upgrade Complete ({}) ===\n  SCHEMA_VERSION = 4 | Merged = {} | PIT BCTC rows = {} (+{}, raw VAS = {})",
+                        db_path.display(),
+                        merged_rows,
+                        pit_rows,
+                        pit_upserted,
+                        pit_with_vas
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Market DB upgrade error ({}): {err}", db_path.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if let Some(recomp_path) = recompute_csv_in {
         return match sumi_data::recompute_pit_bctc_csv_and_hydrate(&recomp_path, &store) {
@@ -858,9 +920,10 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
         }
     }
 
-    let sim = match build_autonomous_trader_sim_from_store(
+    let sim = match build_autonomous_trader_sim_from_store_with_options(
         db_override.as_deref(),
         sumi_core::scanner::PitQuarterConfig::default(),
+        parse_use_yumeko_qmv_real_flag(args),
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -1168,8 +1231,13 @@ fn compact_sim_report_json(rep: &sumi_core::backtest::AutonomousSimReport) -> se
         "finalCashVnd": rep.final_cash_vnd,
         "availableCashT1Vnd": rep.available_cash_t1_vnd,
         "latestNineBallCeiling": rep.latest_nine_ball_ceiling,
+        "latestGuardChangeAlert": rep.latest_guard_change_alert,
+        "latestDt3Overheat": rep.latest_dt3_overheat,
         "latestLeadingBall": rep.latest_leading_ball,
         "latestBbs20Pct": rep.latest_bbs20_pct,
+        "latestIndexBreadthDivergence": rep.latest_index_breadth_divergence,
+        "qmvRealEnabled": rep.qmv_real_enabled,
+        "qmvRealSymbolCount": rep.qmv_real_symbol_count,
         "totalReturnPct": rep.total_return_pct,
         "cagrPct": rep.cagr_pct,
         "maxDrawdownPct": rep.max_drawdown_pct,
@@ -1242,7 +1310,7 @@ fn print_help() {
            sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\
                               [--out-csv <path>] [--json]        Vietcap IQ + CafeF), freeze CSV+SHA256 & hydrate SQLite\n\
            sumi autonomous-sim [--baseline | --wfo]              Run 1-account VND multi-cycle simulator (2010 -> 2026)\n\
-                               [--db <path>] [--out-dir <dir>] [--cash 1000000000] [--json]\n\
+                               [--no-yumeko-qmv-real] [--db <path>] [--out-dir <dir>] [--cash 1000000000] [--json]\n\
            sumi bridge status [--json]                           Inspect read-only Yumeko SQLite bridge & as_of dates\n\
            sumi sync [--status | --now [--folder <dir>]          Cross-device Workspace Sync (.sumi.json LWW + SHA-256)\n\
                      | --export <path> | --import <path>] [--json]\n\

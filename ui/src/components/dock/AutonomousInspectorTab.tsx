@@ -15,7 +15,10 @@ import {
   Zap,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
-import { useWorkspaceStore } from '../../store/workspaceStore'
+import {
+  scaleArmedOrderForUserCapital,
+  useWorkspaceStore,
+} from '../../store/workspaceStore'
 import type {
   AutonomousArmedOrderDto,
   AutonomousCampaignDto,
@@ -376,12 +379,26 @@ export const AutonomousInspectorTab: React.FC = () => {
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
+  const eodSyncIncludePitBctc = useWorkspaceStore((s) => s.eodSyncIncludePitBctc)
+  const setEodSyncIncludePitBctc = useWorkspaceStore((s) => s.setEodSyncIncludePitBctc)
+  const inspectorUseYumekoQmvReal = useWorkspaceStore((s) => s.inspectorUseYumekoQmvReal)
+  const setInspectorUseYumekoQmvReal = useWorkspaceStore((s) => s.setInspectorUseYumekoQmvReal)
+  const userActualCapitalVnd = useWorkspaceStore((s) => s.userActualCapitalVnd)
+  const setUserActualCapitalVnd = useWorkspaceStore((s) => s.setUserActualCapitalVnd)
+  const setLastInspectorSimNavVnd = useWorkspaceStore((s) => s.setLastInspectorSimNavVnd)
   const offlineMode = useWorkspaceStore((s) => Boolean(s.dataStatus?.offlineMode))
 
   const [bundle, setBundle] = useState<AutonomousInspectorBundleDto | null>(null)
   const [profileId, setProfileId] = useState<string>('winning_unified')
   const [loading, setLoading] = useState<boolean>(false)
   const [runningLive, setRunningLive] = useState<boolean>(false)
+  const [capitalInputText, setCapitalInputText] = useState<string>(() =>
+    userActualCapitalVnd ? userActualCapitalVnd.toLocaleString('en-US') : '',
+  )
+
+  useEffect(() => {
+    setCapitalInputText(userActualCapitalVnd ? userActualCapitalVnd.toLocaleString('en-US') : '')
+  }, [userActualCapitalVnd])
 
   // Filters & view modes
   const [ledgerView, setLedgerView] = useState<
@@ -401,19 +418,22 @@ export const AutonomousInspectorTab: React.FC = () => {
   const [viewportH, setViewportH] = useState<number>(240)
 
   const loadBundle = useCallback(
-    async (targetProfile: string) => {
+    async (targetProfile: string, useQmvRealOverride?: boolean) => {
       setLoading(true)
       try {
-        const res = await api.autonomousInspectorLoad(targetProfile)
+        const effQmv =
+          useQmvRealOverride !== undefined ? useQmvRealOverride : inspectorUseYumekoQmvReal
+        const res = await api.autonomousInspectorLoad(targetProfile, effQmv)
         setBundle(res)
         setProfileId(res.profileId)
+        setLastInspectorSimNavVnd(res.finalNavVnd)
       } catch (err) {
         pushToast('error', `Không tải được Đài Khảo Nghiệm 16 Năm: ${String(err)}`)
       } finally {
         setLoading(false)
       }
     },
-    [pushToast],
+    [inspectorUseYumekoQmvReal, pushToast, setLastInspectorSimNavVnd],
   )
 
   useEffect(() => {
@@ -455,9 +475,10 @@ export const AutonomousInspectorTab: React.FC = () => {
   const handleRunLive = async () => {
     setRunningLive(true)
     try {
-      const res = await api.autonomousInspectorRunLive(profileId)
+      const res = await api.autonomousInspectorRunLive(profileId, inspectorUseYumekoQmvReal)
       setBundle(res)
       setProfileId(res.profileId)
+      setLastInspectorSimNavVnd(res.finalNavVnd)
       resetScrollPosition()
       pushToast(
         'success',
@@ -618,11 +639,30 @@ export const AutonomousInspectorTab: React.FC = () => {
       entryPrice: ord.rawOrderPriceVnd,
       stopLoss: ord.rawStopLossVnd,
       targetPrice: ord.rawTargetPriceVnd,
+      accountEquity: userActualCapitalVnd ?? undefined,
     })
   }
 
   const handleSendOrderToPaperBroker = async (ord: AutonomousArmedOrderDto) => {
-    await handoffArmedOrderToPaperBroker(ord)
+    await handoffArmedOrderToPaperBroker(ord, bundle?.finalNavVnd)
+  }
+
+  const handleCapitalInputChange = (rawText: string) => {
+    const digitsOnly = rawText.replace(/[^\d]/g, '')
+    if (!digitsOnly) {
+      setCapitalInputText('')
+      setUserActualCapitalVnd(null)
+      return
+    }
+    const parsed = Number.parseInt(digitsOnly, 10)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setCapitalInputText('')
+      setUserActualCapitalVnd(null)
+      return
+    }
+    const clamped = Math.min(parsed, 1_000_000_000_000)
+    setCapitalInputText(clamped.toLocaleString('en-US'))
+    setUserActualCapitalVnd(clamped)
   }
 
   const resetFilters = () => {
@@ -977,16 +1017,60 @@ export const AutonomousInspectorTab: React.FC = () => {
             <span>Luyện Tập Mù Chiến Dịch Này (Dojo Replay)</span>
           </button>
 
+          <label
+            className="h-6 px-1.5 rounded text-[10px] font-medium border cursor-pointer flex items-center gap-1 select-none"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-secondary)',
+            }}
+            title="Bật cập nhật BCTC Quý mới an toàn khi chốt 15:05 (append-only, tự nối tối thiểu 8 quý lịch sử liền trước từ SQLite để tính chuẩn EPS YoY / ROE TTM / pha loãng, không ghi đè kỳ cũ)"
+          >
+            <input
+              type="checkbox"
+              name="eodSyncIncludePitBctc"
+              checked={eodSyncIncludePitBctc}
+              disabled={syncingEod || offlineMode}
+              onChange={(e) => setEodSyncIncludePitBctc(e.target.checked)}
+              className="w-3 h-3 accent-[#089981] cursor-pointer shrink-0"
+            />
+            <span>Kèm BCTC Quý mới</span>
+          </label>
+
           <button
             type="button"
             disabled={syncingEod || offlineMode}
-            onClick={() => void syncUniverseEod('ALL_VN', 500)}
+            onClick={() => void syncUniverseEod('ALL_VN', 500, eodSyncIncludePitBctc)}
             title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
             className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
             {syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}
           </button>
+
+          <label
+            className="h-6 px-1.5 rounded text-[10px] font-medium border cursor-pointer flex items-center gap-1 select-none"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'var(--tv-border)',
+              color: 'var(--tv-text-secondary)',
+            }}
+            title="Tường minh cờ sử dụng chuỗi Hộp đen thật qmv_real từ Yumeko SQLite (tắt cờ để tái lập 100% thuần local_proxy OHLCV độc lập giữa mọi máy)"
+          >
+            <input
+              type="checkbox"
+              name="inspectorUseYumekoQmvReal"
+              checked={inspectorUseYumekoQmvReal}
+              disabled={runningLive || loading}
+              onChange={(e) => {
+                const next = e.target.checked
+                setInspectorUseYumekoQmvReal(next)
+                void loadBundle(profileId, next)
+              }}
+              className="w-3 h-3 accent-[#3B82F6] cursor-pointer shrink-0"
+            />
+            <span>Yumeko qmv_real</span>
+          </label>
 
           <button
             type="button"
@@ -1025,7 +1109,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               style={{ borderBottom: '1px solid var(--tv-border)' }}
             >
               <div>
-                <div style={{ color: 'var(--tv-text-muted)' }}>NAV Cuối (1B →)</div>
+                <div style={{ color: 'var(--tv-text-muted)' }}>NAV Cuối (Vốn gốc 1.00 tỷ →)</div>
                 <div className="font-bold text-[11.5px]" style={{ color: '#10B981' }}>
                   {fmtBillions(bundle.finalNavVnd)} ({fmtSignedPct(bundle.totalReturnPct, 1)})
                 </div>
@@ -1165,6 +1249,15 @@ export const AutonomousInspectorTab: React.FC = () => {
                       </span>
                     )}
                   </span>
+                  {bundle?.latestGuardChangeAlert && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                      style={{ backgroundColor: 'rgba(239, 68, 68, 0.22)', color: '#FCA5A5' }}
+                      title="Báo động Đỏ 0/3 Đổi gác: Dòng tiền đầu cơ DT3 sụp đổ sau nhịp nóng trong khi trụ DT1 suy yếu dưới SMA20"
+                    >
+                      🚨 0/3 ĐỔI GÁC
+                    </span>
+                  )}
                   {bundle?.latestIndexBreadthDivergence && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
@@ -1174,16 +1267,127 @@ export const AutonomousInspectorTab: React.FC = () => {
                       ⚠️ U7 KÉO TRỤ PHÂN KỲ
                     </span>
                   )}
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                    style={{
+                      backgroundColor: bundle?.qmvRealEnabled
+                        ? 'rgba(16, 185, 129, 0.16)'
+                        : 'rgba(148, 163, 184, 0.14)',
+                      color: bundle?.qmvRealEnabled ? '#34D399' : 'var(--tv-text-secondary)',
+                    }}
+                    title="Nguồn tín hiệu Hộp đen QMV đang áp dụng trên hồ sơ này"
+                  >
+                    {bundle?.qmvRealEnabled
+                      ? `qmv_real (${bundle.qmvRealSymbolCount ?? 0} mã)`
+                      : 'local_proxy 100%'}
+                  </span>
                   <span>
                     Sức mua T+1:{' '}
                     <b style={{ color: '#10B981' }}>
-                      {fmtBillions(bundle?.availableCashT1Vnd ?? bundle?.finalCashVnd ?? 0)}
+                      {fmtBillions(
+                        userActualCapitalVnd && bundle && bundle.finalNavVnd > 0
+                          ? (bundle.availableCashT1Vnd ?? bundle.finalCashVnd) *
+                              (userActualCapitalVnd / bundle.finalNavVnd)
+                          : (bundle?.availableCashT1Vnd ?? bundle?.finalCashVnd ?? 0),
+                      )}
                     </b>
                   </span>
                 </div>
                 <span style={{ color: 'var(--tv-text-muted)' }}>
                   Quy tắc VN: Lô chẵn 100 CP · Khóa T+2 · Cấm đua gap ATO &gt; +1.5%
                 </span>
+              </div>
+
+              {/* v3.3.1 User Actual Capital Sizing Bar ("Vốn Thực Tế Của Tôi (VND)") */}
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 shrink-0 text-[10.5px] tabular-nums"
+                style={{
+                  backgroundColor: 'var(--tv-bg-toolbar)',
+                  borderBottom: '1px solid var(--tv-border)',
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <label
+                    htmlFor="sumi-user-actual-capital-vnd"
+                    className="font-semibold"
+                    style={{ color: 'var(--tv-text-primary)' }}
+                  >
+                    Vốn Thực Tế Của Tôi (VND):
+                  </label>
+                  <input
+                    id="sumi-user-actual-capital-vnd"
+                    name="userActualCapitalVnd"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={capitalInputText}
+                    onChange={(e) => handleCapitalInputChange(e.target.value)}
+                    placeholder={`Theo NAV mẫu (${Math.round(bundle?.finalNavVnd ?? 8_245_778_217).toLocaleString('en-US')})`}
+                    className="h-6 w-44 px-2 rounded text-[11px] font-semibold border focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#10B981] focus-visible:outline-offset-1 tabular-nums"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      borderColor: userActualCapitalVnd ? '#10B981' : 'var(--tv-border)',
+                      color: 'var(--tv-text-primary)',
+                    }}
+                  />
+                  {[
+                    { label: '200tr', vnd: 200_000_000 },
+                    { label: '500tr', vnd: 500_000_000 },
+                    { label: '1.00 tỷ', vnd: 1_000_000_000 },
+                    { label: '2.00 tỷ', vnd: 2_000_000_000 },
+                  ].map((preset) => {
+                    const active = userActualCapitalVnd === preset.vnd
+                    return (
+                      <button
+                        key={preset.vnd}
+                        type="button"
+                        onClick={() => setUserActualCapitalVnd(preset.vnd)}
+                        className="h-6 px-1.5 rounded text-[10px] font-semibold border cursor-pointer"
+                        style={{
+                          backgroundColor: active
+                            ? 'rgba(16, 185, 129, 0.18)'
+                            : 'var(--tv-bg-panel)',
+                          borderColor: active ? '#10B981' : 'var(--tv-border)',
+                          color: active ? '#34D399' : 'var(--tv-text-secondary)',
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    )
+                  })}
+                  {userActualCapitalVnd !== null && (
+                    <button
+                      type="button"
+                      onClick={() => setUserActualCapitalVnd(null)}
+                      className="h-6 px-1.5 rounded text-[10px] border cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-panel)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-muted)',
+                      }}
+                      title="Quay về khối lượng theo NAV mô phỏng 16 năm"
+                    >
+                      Mặc định NAV mẫu
+                    </button>
+                  )}
+                </div>
+                <div style={{ color: 'var(--tv-text-secondary)' }}>
+                  {userActualCapitalVnd && bundle && bundle.finalNavVnd > 0 ? (
+                    <span>
+                      Đang quy đổi chuẩn bội số <b>100 CP</b> theo vốn{' '}
+                      <b style={{ color: '#34D399' }}>{fmtBillions(userActualCapitalVnd)}</b> (
+                      {((userActualCapitalVnd / bundle.finalNavVnd) * 100).toFixed(2)}% NAV mẫu{' '}
+                      {fmtBillions(bundle.finalNavVnd)})
+                    </span>
+                  ) : (
+                    <span>
+                      Đang hiển thị theo NAV mô phỏng{' '}
+                      <b>{fmtBillions(bundle?.finalNavVnd ?? 8_245_778_217)}</b> (Vốn gốc 1.00 tỷ
+                      VND)
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div
@@ -1286,6 +1490,11 @@ export const AutonomousInspectorTab: React.FC = () => {
                     <tbody>
                       {filteredArmedOrders.map((ord) => {
                         const badge = actionBadgeStyle(ord.actionKind, ord.currentReturnPct)
+                        const scaled = scaleArmedOrderForUserCapital(
+                          ord,
+                          bundle?.finalNavVnd ?? 8_245_778_217,
+                          userActualCapitalVnd,
+                        )
                         return (
                           <tr
                             key={`${ord.priorityRank}_${ord.ticker}_${ord.actionKind}`}
@@ -1342,13 +1551,25 @@ export const AutonomousInspectorTab: React.FC = () => {
                               className="py-1.5 px-1.5 text-right whitespace-nowrap"
                               style={{ borderBottom: '1px solid var(--tv-border)' }}
                             >
-                              <div className="font-semibold">
-                                {Math.round(ord.nominalShares).toLocaleString('en-US')} CP
-                              </div>
+                              {scaled.isCustomCapital && scaled.belowMinBoardLot ? (
+                                <div className="font-semibold" style={{ color: '#FBBF24' }}>
+                                  &lt; 100 CP
+                                </div>
+                              ) : (
+                                <div className="font-semibold">
+                                  {scaled.lotShares.toLocaleString('en-US')} CP
+                                </div>
+                              )}
                               <div className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
-                                {ord.estimatedGrossVnd > 0
-                                  ? `${(ord.estimatedGrossVnd / 1_000_000).toFixed(1)}tr`
-                                  : `KD: ${Math.round(ord.settledSharesT1).toLocaleString('en-US')}`}
+                                {scaled.isCustomCapital
+                                  ? scaled.belowMinBoardLot
+                                    ? `Thiếu vốn 1 lô (Mẫu: ${Math.round(ord.nominalShares).toLocaleString('en-US')})`
+                                    : ord.side === 'HOLD'
+                                      ? `KD: ${scaled.settledSharesT1.toLocaleString('en-US')} · ${(scaled.estimatedGrossVnd / 1_000_000).toFixed(1)}tr`
+                                      : `${(scaled.estimatedGrossVnd / 1_000_000).toFixed(1)}tr · Mẫu ${Math.round(ord.nominalShares).toLocaleString('en-US')}`
+                                  : ord.estimatedGrossVnd > 0
+                                    ? `${(ord.estimatedGrossVnd / 1_000_000).toFixed(1)}tr`
+                                    : `KD: ${Math.round(ord.settledSharesT1).toLocaleString('en-US')}`}
                               </div>
                             </td>
                             <td

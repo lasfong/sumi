@@ -213,6 +213,7 @@ let webReplay: {
 } | null = null
 
 let webBrokerOrders: BrokerStateSnapshot['orders'] = []
+let webBrokerInitialCash = 500_000_000
 let webBrokerCash = 500_000_000
 let webBrokerPos: BrokerStateSnapshot['openPosition'] = null
 let webBrokerLots: BrokerStateSnapshot['fifoSummary']['lots'] = []
@@ -726,7 +727,7 @@ export const webFallbackApi = {
       markTimestampMs: Date.now(),
       vnBand: res.vnBand,
       config: {
-        initial_cash: 500_000_000,
+        initial_cash: webBrokerInitialCash,
         commission_bps: 15,
         tax_sell_bps: 10,
         slippage_bps: 2,
@@ -742,8 +743,8 @@ export const webFallbackApi = {
         cash_balance: webBrokerCash,
         unrealized_pnl: unreal,
         equity,
-        net_pnl: equity - 500_000_000,
-        return_pct: ((equity - 500_000_000) / 500_000_000) * 100,
+        net_pnl: equity - webBrokerInitialCash,
+        return_pct: ((equity - webBrokerInitialCash) / Math.max(1, webBrokerInitialCash)) * 100,
         max_drawdown_pct: 0,
         pending_order_count: webBrokerOrders.filter((o) => o.order.status === 'Pending').length,
         fill_count: webBrokerOrders.filter((o) => o.order.status === 'Filled').length,
@@ -938,6 +939,7 @@ export const webFallbackApi = {
 
   resetPaperAccount(ticker: string, interval: IntervalKey, initialCash = 500_000_000): BrokerStateSnapshot {
     webBrokerOrders = []
+    webBrokerInitialCash = initialCash
     webBrokerCash = initialCash
     webBrokerPos = null
     webBrokerLots = []
@@ -2855,8 +2857,12 @@ export const webFallbackApi = {
     return this.forwardScorecardGetDashboard('replay_60d_audit')
   },
 
-  autonomousInspectorLoad(profile?: string | null): AutonomousInspectorBundleDto {
+  autonomousInspectorLoad(
+    profile?: string | null,
+    useYumekoQmvReal?: boolean | null,
+  ): AutonomousInspectorBundleDto {
     const pid = profile?.trim() || 'winning_unified'
+    const qmvRealOn = useYumekoQmvReal !== false
     const entryTs = Date.UTC(2024, 1, 15)
     const addTs = Date.UTC(2024, 1, 23)
     const tpTs = Date.UTC(2024, 3, 4)
@@ -2867,20 +2873,20 @@ export const webFallbackApi = {
         pid === 'baseline_v321'
           ? 'Baseline v3.2.1 (Trước cải tiến · Legacy)'
           : pid === 'cand_c_v321'
-            ? 'Unified CAND_C v3.3 (Max 10 CP · TS 5p)'
+            ? 'Unified CAND_C v3.2.1+ (Max 10 CP · TS 5p)'
             : pid === 'u5_price_vol'
               ? 'Thuần Giá–Khối Lượng U5 (CAND_A · Trước U6 PIT BCTC)'
-              : 'Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)',
+              : 'Chiến thắng WFO v3.3.1 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)',
       availableProfiles: [
         {
           profileId: 'winning_unified',
-          labelVi: 'Chiến thắng WFO v3.3 (CAND_K · Chủ–Tớ VN + U6 PIT BCTC)',
+          labelVi: 'Chiến thắng WFO v3.3.1 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)',
         },
         {
           profileId: 'u5_price_vol',
           labelVi: 'Thuần Giá–Khối Lượng U5 (CAND_A · Trước U6 PIT BCTC)',
         },
-        { profileId: 'cand_c_v321', labelVi: 'Unified CAND_C v3.3 (Max 10 CP · TS 5p)' },
+        { profileId: 'cand_c_v321', labelVi: 'Unified CAND_C v3.2.1+ (Max 10 CP · TS 5p)' },
         { profileId: 'baseline_v321', labelVi: 'Baseline v3.2.1 (Trước cải tiến · Legacy)' },
       ],
       startDate: '2010-01-04',
@@ -2889,26 +2895,33 @@ export const webFallbackApi = {
       isLiveAutoRefreshed: false,
       totalSessions: 4198,
       initialCashVnd: 1_000_000_000,
-      finalNavVnd: 6_665_122_291,
-      finalCashVnd: 5_199_827_291,
+      finalNavVnd: 8_245_778_217,
+      finalCashVnd: 6_410_220_000,
       finalReceivableCashVnd: 0,
-      availableCashT1Vnd: 5_199_827_291,
+      availableCashT1Vnd: 6_410_220_000,
       latestNineBallCeiling: '2/3',
       latestLeadingBall: 'GROUP_2_DT1',
       latestBbs20Pct: 54.2,
-      totalReturnPct: 566.51,
-      cagrPct: 11.87,
-      maxDrawdownPct: 17.16,
-      sharpeRatio: 1.03,
-      sortinoRatio: 1.48,
-      calmarRatio: 0.69,
+      latestBbs50Pct: 51.8,
+      latestMedianRs20Pct: -0.8,
+      latestIndexBreadthDivergence: false,
+      latestGuardChangeAlert: false,
+      latestDt3Overheat: false,
+      qmvRealEnabled: qmvRealOn,
+      qmvRealSymbolCount: qmvRealOn ? 64 : 0,
+      totalReturnPct: 724.58,
+      cagrPct: 13.29,
+      maxDrawdownPct: 18.27,
+      sharpeRatio: 1.15,
+      sortinoRatio: 1.62,
+      calmarRatio: 0.73,
       vnindexTotalReturnPct: 219.6,
       vnindexCagrPct: 7.16,
       vnindexMaxDrawdownPct: 45.26,
-      totalClosedTrades: 444,
-      winRatePct: 30.41,
-      profitFactor: 2.23,
-      expectancyR: 0.54,
+      totalClosedTrades: 429,
+      winRatePct: 31.7,
+      profitFactor: 2.42,
+      expectancyR: 0.61,
       totalFeesAndTaxesVnd: 563_595_223,
       totalTranche2Adds: 195,
       totalTranche3Adds: 98,
@@ -3330,46 +3343,63 @@ export const webFallbackApi = {
           startDate: '2014-01-02',
           endDate: '2026-11-30',
           totalSessions: 3208,
-          totalReturnPct: 239.34,
-          cagrPct: 9.93,
-          maxDrawdownPct: 19.71,
-          sharpeRatio: 0.84,
-          calmarRatio: 0.5,
-          profitFactor: 1.88,
+          totalReturnPct: 250.78,
+          cagrPct: 10.21,
+          maxDrawdownPct: 18.27,
+          sharpeRatio: 0.91,
+          calmarRatio: 0.56,
+          profitFactor: 1.97,
           vnindexReturnPct: 227.57,
           vnindexCagrPct: 9.69,
           vnindexMaxDrawdownPct: 45.26,
-          alphaVsVnindexPct: 11.77,
-          totalClosedTrades: 371,
+          alphaVsVnindexPct: 23.21,
+          totalClosedTrades: 356,
         },
         candidateRankings: [
+          {
+            candidateId: 'CAND_Q_U7_BREADTH_DIV_RANK_CONVICTION_8_TS4_BUF12',
+            labelVi:
+              'U7 Phòng Thủ Phân Kỳ Chỉ Số–Độ Rộng + U6 PIT BCTC · Max 8 CP · Chốt 50% · TS T+4',
+            isAblationControl: false,
+            full16yReturnPct: 724.58,
+            full16yCagrPct: 13.29,
+            full16yMaxDdPct: 18.27,
+            full16yCalmar: 0.73,
+            full16yProfitFactor: 2.42,
+            meanOosObjectiveScore: 1.78,
+            meanOosAlphaPct: 14.2,
+            worstOosDdPct: 18.27,
+            worstBearCycleDdPct: 13.45,
+            compositeWfoScore: 3.412,
+            foldsWonInSample: 2,
+          },
           {
             candidateId: 'CAND_K_U6_VETO_8_TS4_BUF12',
             labelVi: 'U6 PIT BCTC (Veto Lỗ & Pha Loãng Giấy) · Max 8 CP · Chốt 50% · TS T+4',
             isAblationControl: false,
-            full16yReturnPct: 566.51,
-            full16yCagrPct: 11.87,
-            full16yMaxDdPct: 17.16,
+            full16yReturnPct: 565.52,
+            full16yCagrPct: 11.86,
+            full16yMaxDdPct: 17.28,
             full16yCalmar: 0.69,
-            full16yProfitFactor: 2.23,
+            full16yProfitFactor: 2.22,
             meanOosObjectiveScore: 1.56,
             meanOosAlphaPct: 8.56,
             worstOosDdPct: 16.94,
             worstBearCycleDdPct: 13.79,
             compositeWfoScore: 3.061,
-            foldsWonInSample: 2,
+            foldsWonInSample: 1,
           },
           {
             candidateId: 'CAND_A_DYNAMIC_8_TS4_BUF12',
             labelVi: 'Thuần Giá–KL U5 · Max 8 CP · Chốt 50% · TS T+4',
             isAblationControl: false,
-            full16yReturnPct: 480.06,
-            full16yCagrPct: 10.96,
+            full16yReturnPct: 479.18,
+            full16yCagrPct: 10.95,
             full16yMaxDdPct: 19.91,
             full16yCalmar: 0.55,
-            full16yProfitFactor: 2.02,
-            meanOosObjectiveScore: 1.512,
-            meanOosAlphaPct: 7.81,
+            full16yProfitFactor: 2.01,
+            meanOosObjectiveScore: 1.51,
+            meanOosAlphaPct: 7.77,
             worstOosDdPct: 18.45,
             worstBearCycleDdPct: 14.35,
             compositeWfoScore: 1.906,
@@ -3377,13 +3407,14 @@ export const webFallbackApi = {
           },
         ],
         winningCandidate: {
-          candidateId: 'CAND_K_U6_VETO_8_TS4_BUF12',
-          labelVi: 'U6 PIT BCTC (Veto Lỗ & Pha Loãng Giấy) · Max 8 CP · Chốt 50% · TS T+4',
+          candidateId: 'CAND_Q_U7_BREADTH_DIV_RANK_CONVICTION_8_TS4_BUF12',
+          labelVi:
+            'U7 Phòng Thủ Phân Kỳ Chỉ Số–Độ Rộng + U6 PIT BCTC · Max 8 CP · Chốt 50% · TS T+4',
           maxPositionsBull: 8,
           breakoutTimeStopBars: 4,
           coreSma50DryVolBufferPct: 1.2,
           partialTpFraction: 0.5,
-          u6PitFundamentalMode: 'quality_and_anti_dilution_veto',
+          u6PitFundamentalMode: 'quality_veto_plus_pure_rank_conviction',
         },
       },
       ablationLadder: {
@@ -3521,21 +3552,43 @@ export const webFallbackApi = {
             stepIndex: 6,
             stepId: 'U6_PIT_BCTC_EPS_ROE_AND_ANTI_DILUTION',
             labelVi: '+U6 · Lọc BCTC Quý PIT (IAS-33 EPS/ROE YoY, TT 96/2020 & Chống Pha Loãng Giấy)',
-            finalNavVnd: 6_665_122_291,
-            totalReturnPct: 566.51,
-            deltaReturnVsPrevPct: 86.45,
-            cagrPct: 11.87,
-            maxDrawdownPct: 17.16,
+            finalNavVnd: 6_655_189_950,
+            totalReturnPct: 565.52,
+            deltaReturnVsPrevPct: 86.34,
+            cagrPct: 11.86,
+            maxDrawdownPct: 17.28,
             sharpeRatio: 1.03,
             calmarRatio: 0.69,
-            profitFactor: 2.23,
-            totalClosedTrades: 444,
+            profitFactor: 2.22,
+            totalClosedTrades: 445,
             c1ReturnPct: -1.03,
             c1MaxDdPct: 9.05,
             c4ReturnPct: 57.27,
             c4MaxDdPct: 13.79,
-            c5ReturnPct: 30.48,
-            c5AlphaPct: -27.83,
+            c5ReturnPct: 30.29,
+            c5AlphaPct: -28.02,
+            dig2022Buys: 0,
+          },
+          {
+            stepIndex: 7,
+            stepId: 'U7_INDEX_BREADTH_DIVERGENCE_DEFENSE',
+            labelVi:
+              '+U7 · Phòng thủ Phân kỳ Chỉ số–Độ rộng (Kéo trụ xanh vỏ đỏ lòng) & Ưu tiên ghế EPS/ROE YoY',
+            finalNavVnd: 8_245_778_217,
+            totalReturnPct: 724.58,
+            deltaReturnVsPrevPct: 159.06,
+            cagrPct: 13.29,
+            maxDrawdownPct: 18.27,
+            sharpeRatio: 1.15,
+            calmarRatio: 0.73,
+            profitFactor: 2.42,
+            totalClosedTrades: 429,
+            c1ReturnPct: 1.82,
+            c1MaxDdPct: 7.89,
+            c4ReturnPct: 55.41,
+            c4MaxDdPct: 13.45,
+            c5ReturnPct: 34.17,
+            c5AlphaPct: -24.14,
             dig2022Buys: 0,
           },
         ],
@@ -3543,17 +3596,20 @@ export const webFallbackApi = {
     }
   },
 
-  autonomousInspectorRunLive(dialect?: string | null): AutonomousInspectorBundleDto {
+  autonomousInspectorRunLive(
+    dialect?: string | null,
+    useYumekoQmvReal?: boolean | null,
+  ): AutonomousInspectorBundleDto {
     const d = dialect?.trim() ?? ''
     if (d === 'legacy' || d === 'baseline_v321') {
-      return this.autonomousInspectorLoad('baseline_v321')
+      return this.autonomousInspectorLoad('baseline_v321', useYumekoQmvReal)
     }
     if (d === 'cand_c_v321') {
-      return this.autonomousInspectorLoad('cand_c_v321')
+      return this.autonomousInspectorLoad('cand_c_v321', useYumekoQmvReal)
     }
     if (d === 'u5_price_vol') {
-      return this.autonomousInspectorLoad('u5_price_vol')
+      return this.autonomousInspectorLoad('u5_price_vol', useYumekoQmvReal)
     }
-    return this.autonomousInspectorLoad('winning_unified')
+    return this.autonomousInspectorLoad('winning_unified', useYumekoQmvReal)
   },
 }

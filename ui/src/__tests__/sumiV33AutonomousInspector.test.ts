@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest'
 import type { KLineData } from 'klinecharts'
 import * as api from '../api/tauri'
 import { M2_UNIFIED_QMV_PA_INDICATORS } from '../chart/indicators/qmvPaUnifiedIndicators'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import { buildAutonomousCampaignOverlayPlan } from '../chart/overlays/autonomousCampaignOverlayPlan'
+import {
+  scaleArmedOrderForUserCapital,
+  useWorkspaceStore,
+} from '../store/workspaceStore'
 
 describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b Parity', () => {
   it('loads 16-year AutonomousInspectorBundleDto with dual ADJ/RAW prices and switches BottomDockTab', async () => {
@@ -225,23 +229,33 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     expect(last?.node).toBe(2)
   })
 
-  it('exposes Chặng 2B 7-step U6 PIT BCTC ablation ladder, WFO candidate rankings, and PIT journal provenance', async () => {
+  it('exposes Chặng 2B/5B 8-step U6+U7 ablation ladder (CAND_Q), WFO candidate rankings, and PIT journal provenance', async () => {
     const bundle = await api.autonomousInspectorLoad('winning_unified')
-    expect(bundle.ablationLadder?.steps.length).toBe(7)
+    expect(bundle.ablationLadder?.steps.length).toBe(8)
     const u6Step = bundle.ablationLadder?.steps[6]
     expect(u6Step?.stepId).toBe('U6_PIT_BCTC_EPS_ROE_AND_ANTI_DILUTION')
     expect(u6Step?.dig2022Buys).toBe(0)
     expect(u6Step?.maxDrawdownPct).toBeLessThan(18.0)
     expect(u6Step?.deltaReturnVsPrevPct).toBeGreaterThan(80.0)
 
-    expect(bundle.wfoReport?.winningCandidate.candidateId).toBe('CAND_K_U6_VETO_8_TS4_BUF12')
-    expect(bundle.wfoReport?.stitchedOosSummary.alphaVsVnindexPct).toBeGreaterThan(10.0)
+    const u7Step = bundle.ablationLadder?.steps[7]
+    expect(u7Step?.stepId).toBe('U7_INDEX_BREADTH_DIVERGENCE_DEFENSE')
+    expect(u7Step?.totalReturnPct).toBeGreaterThan(720.0)
+    expect(u7Step?.deltaReturnVsPrevPct).toBeGreaterThan(150.0)
+    expect(u7Step?.dig2022Buys).toBe(0)
+
+    expect(bundle.wfoReport?.winningCandidate.candidateId).toBe('CAND_Q_U7_BREADTH_DIV_RANK_CONVICTION_8_TS4_BUF12')
+    expect(bundle.wfoReport?.stitchedOosSummary.alphaVsVnindexPct).toBeGreaterThan(20.0)
     expect(bundle.wfoReport?.stitchedOosSummary.maxDrawdownPct).toBeLessThan(20.0)
-    expect(bundle.wfoReport?.candidateRankings.length).toBeGreaterThanOrEqual(2)
+    expect(bundle.wfoReport?.candidateRankings.length).toBeGreaterThanOrEqual(3)
     expect(bundle.journal[0].rationaleVi).toContain('PIT Q4/2023')
 
     const liveU5 = await api.autonomousInspectorRunLive('u5_price_vol')
     expect(liveU5.profileId).toBe('u5_price_vol')
+
+    const proxyOnly = await api.autonomousInspectorLoad('winning_unified', false)
+    expect(proxyOnly.qmvRealEnabled).toBe(false)
+    expect(proxyOnly.qmvRealSymbolCount).toBe(0)
   })
 
   it('exposes Chặng 3A/4A Tờ Lệnh Sáng T+1 (armedNextSessionOrders), TradePlanner handoff, and 15:05 EOD sync nonce', async () => {
@@ -342,5 +356,267 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     expect(dash.burnInTargetSessions).toBe(60)
     expect(dash.staleBarsCount).toBe(0)
     expect(dash.sha256AllVerified).toBe(true)
+  })
+
+  it('v3.3.1 scales T+1 orders to exact 100 CP board lots for Vốn Thực Tế Của Tôi (VND) & Paper Broker, and steps RAW split boxes cleanly', async () => {
+    const bundle = await api.autonomousInspectorLoad('winning_unified')
+    const buyOrd = (bundle.armedNextSessionOrders ?? []).find((o) => o.actionKind === 'BUY_LO_1')!
+
+    // 1) User enters 1.00 tỷ VND vs ~8.25 tỷ sim NAV -> exact 100-share board lot scaling
+    useWorkspaceStore.getState().setLastInspectorSimNavVnd(bundle.finalNavVnd)
+    useWorkspaceStore.getState().setUserActualCapitalVnd(1_000_000_000)
+    const scaled1B = scaleArmedOrderForUserCapital(buyOrd, bundle.finalNavVnd, 1_000_000_000)
+    expect(scaled1B.isCustomCapital).toBe(true)
+    expect(scaled1B.belowMinBoardLot).toBe(false)
+    expect(scaled1B.lotShares % 100).toBe(0)
+    expect(scaled1B.lotShares).toBeGreaterThanOrEqual(100)
+    expect(scaled1B.lotShares).toBeLessThan(buyOrd.nominalShares)
+
+    await useWorkspaceStore
+      .getState()
+      .handoffArmedOrderToPaperBroker(buyOrd, bundle.finalNavVnd)
+    expect(useWorkspaceStore.getState().paperBrokerDraft?.quantity).toBe(scaled1B.lotShares)
+
+    // 2) Tiny capital (< 1 board lot of 100 CP @ 45,600đ = 4,560,000đ) flags belowMinBoardLot without overspending
+    const tiny = scaleArmedOrderForUserCapital(buyOrd, bundle.finalNavVnd, 2_000_000)
+    expect(tiny.belowMinBoardLot).toBe(true)
+    expect(tiny.lotShares).toBe(0)
+
+    // Reset userActualCapitalVnd back to null (default simulator NAV)
+    useWorkspaceStore.getState().setUserActualCapitalVnd(null)
+    expect(useWorkspaceStore.getState().userActualCapitalVnd).toBeNull()
+
+    // 3) Safe incremental BCTC sync toggle in EOD sync pipeline
+    useWorkspaceStore.getState().setEodSyncIncludePitBctc(true)
+    expect(useWorkspaceStore.getState().eodSyncIncludePitBctc).toBe(true)
+    await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 500)
+    useWorkspaceStore.getState().setEodSyncIncludePitBctc(false)
+
+    // 4) Mid-campaign 2:1 split RAW overlay coordinates (`entryScale = 2.0`, `exitScale = 1.0`):
+    //    Pre-split RAW price = 96,000đ (adj = 48,000), ex-date at bar 5 drops RAW to 50,000đ, exits at 76,500đ (+59% win!)
+    const baseDay = Date.UTC(2024, 4, 2)
+    const rawBars: KLineData[] = Array.from({ length: 10 }, (_, idx) => {
+      const px = idx < 5 ? 96_000 + idx * 1_000 : 50_000 + (idx - 5) * 6_500
+      return {
+        timestamp: baseDay + idx * 86_400_000,
+        open: px - 300,
+        high: px + 800,
+        low: px - 700,
+        close: px,
+        volume: 1_500_000,
+      }
+    })
+    const splitCamp = {
+      ...bundle.campaigns[0],
+      entryTimestampMs: rawBars[0].timestamp,
+      exitTimestampMs: rawBars[9].timestamp,
+      isOpen: false,
+      netPnlVnd: 85_000_000,
+      returnPct: 59.3,
+      adjInitialEntry: 48_000,
+      rawInitialEntryVnd: 96_000,
+      adjAvgEntry: 48_000,
+      rawAvgEntryVnd: 96_000,
+      adjInitialSl: 45_000,
+      rawInitialSlVnd: 90_000,
+      adjTargetPrice: 58_000,
+      rawTargetPriceVnd: 116_000,
+      adjExitOrMarkPrice: 76_000,
+      rawExitOrMarkPriceVnd: 76_000,
+      highestAdjSinceEntry: 77_000,
+      slRatchetPoints: [
+        {
+          timestampMs: rawBars[0].timestamp,
+          date: '2024-05-02',
+          adjStopLoss: 45_000,
+          rawStopLossVnd: 90_000,
+          label: 'SL đầu',
+        },
+        {
+          timestampMs: rawBars[7].timestamp,
+          date: '2024-05-09',
+          adjStopLoss: 48_000,
+          rawStopLossVnd: 48_000,
+          label: 'SL Hòa vốn',
+        },
+      ],
+    }
+
+    const rawPlan = buildAutonomousCampaignOverlayPlan({
+      camp: splitCamp,
+      dataList: rawBars,
+      isAdj: false,
+      corpEvents: [
+        {
+          timestampMs: rawBars[5].timestamp,
+          date: '2024-05-07',
+          kind: 'split',
+          label: 'S 2:1',
+          detail: 'Chia tách 2:1',
+        },
+      ],
+    })
+    expect(rawPlan.hasMidCampaignCorporateAction).toBe(true)
+    expect(rawPlan.zones.length).toBe(2)
+    // Pre-GDKHQ zone in 96,000đ scale (entry > SL)
+    expect(rawPlan.zones[0].points[0].value).toBeCloseTo(96_000, 0)
+    expect(rawPlan.zones[0].points[2].value).toBeCloseTo(90_000, 0)
+    // Post-GDKHQ zone normalized to 1.0x post-split scale: exit (76,000) > avgEntry (48,000) > SL (45,000)!
+    expect(rawPlan.zones[1].points[0].value).toBeCloseTo(48_000, 0)
+    expect(rawPlan.zones[1].points[2].value).toBeCloseTo(45_000, 0)
+    expect(rawPlan.zones[1].points[3].value).toBeCloseTo(76_000, 0)
+    expect(rawPlan.zones[1].points[3].value).toBeGreaterThan(rawPlan.zones[1].points[0].value)
+
+    // ADJ mode still renders a single continuous adjusted zone
+    const adjPlan = buildAutonomousCampaignOverlayPlan({
+      camp: splitCamp,
+      dataList: rawBars,
+      isAdj: true,
+    })
+    expect(adjPlan.hasMidCampaignCorporateAction).toBe(false)
+    expect(adjPlan.zones.length).toBe(1)
+
+    // 5) Multi-event (`M = 2`: cash dividend `factor = 1.10` at bar 4 + bonus split `factor = 1.40` at bar 8,
+    //    mirroring real `HOSE:TPB` / `HOSE:SHB` campaigns): MUST emit `M + 1 = 3` stepped RAW zones & ratchet lines!
+    //    `entryScale = 1.54` (`adj = 20,000 -> raw = 30,800`), intermediate `scale_1 = 1.54 / 1.10 = 1.40` (`raw = 28,000`),
+    //    terminal `exitScale = 1.00` (`raw = 20,000` base, exits at `26,500`)!
+    const multiBars: KLineData[] = Array.from({ length: 12 }, (_, idx) => {
+      const px =
+        idx < 4
+          ? 30_800 + idx * 300
+          : idx < 8
+            ? 28_500 + (idx - 4) * 350
+            : 21_500 + (idx - 8) * 1_250
+      return {
+        timestamp: baseDay + idx * 86_400_000,
+        open: px - 150,
+        high: px + 400,
+        low: px - 300,
+        close: px,
+        volume: 2_000_000,
+      }
+    })
+    const multiCamp = {
+      ...bundle.campaigns[0],
+      entryTimestampMs: multiBars[0].timestamp,
+      exitTimestampMs: multiBars[11].timestamp,
+      isOpen: false,
+      netPnlVnd: 92_000_000,
+      returnPct: 32.5,
+      adjInitialEntry: 20_000,
+      rawInitialEntryVnd: 30_800,
+      adjAvgEntry: 20_000,
+      rawAvgEntryVnd: 30_800,
+      adjInitialSl: 18_500,
+      rawInitialSlVnd: 28_490,
+      adjTargetPrice: 24_000,
+      rawTargetPriceVnd: 36_960,
+      adjExitOrMarkPrice: 26_500,
+      rawExitOrMarkPriceVnd: 26_500,
+      highestAdjSinceEntry: 27_000,
+      slRatchetPoints: [
+        {
+          timestampMs: multiBars[0].timestamp,
+          date: '2024-05-02',
+          adjStopLoss: 18_500,
+          rawStopLossVnd: 28_490,
+          label: 'SL đầu',
+        },
+        {
+          timestampMs: multiBars[5].timestamp,
+          date: '2024-05-07',
+          adjStopLoss: 20_000,
+          rawStopLossVnd: 28_000,
+          label: 'SL Hòa vốn',
+        },
+      ],
+    }
+    const multiPlan = buildAutonomousCampaignOverlayPlan({
+      camp: multiCamp,
+      dataList: multiBars,
+      isAdj: false,
+      corpEvents: [
+        {
+          timestampMs: multiBars[4].timestamp,
+          date: '2024-05-06',
+          kind: 'D',
+          factor: 1.1,
+          label: 'Cổ tức tiền (+10.0%)',
+          detail: 'GDKHQ cổ tức tiền',
+        },
+        {
+          timestampMs: multiBars[8].timestamp,
+          date: '2024-05-10',
+          kind: 'S',
+          factor: 1.4,
+          label: 'Chia thưởng (1.40x)',
+          detail: 'GDKHQ cổ phiếu thưởng 40%',
+        },
+      ],
+    })
+    expect(multiPlan.hasMidCampaignCorporateAction).toBe(true)
+    expect(multiPlan.zones.length).toBe(3)
+    expect(multiPlan.ratchetLines.length).toBe(3)
+    // Segment 0 (`scale = 1.54`): avgEntry = 30,800
+    expect(multiPlan.zones[0].points[0].value).toBeCloseTo(30_800, 0)
+    // Segment 1 (`scale = 1.40`, NOT prematurely dropped to 1.00!): avgEntry = 28,000
+    expect(multiPlan.zones[1].points[0].value).toBeCloseTo(28_000, 0)
+    // Segment 2 (`scale = 1.00`): avgEntry = 20,000, exit = 26,500 > avgEntry
+    expect(multiPlan.zones[2].points[0].value).toBeCloseTo(20_000, 0)
+    expect(multiPlan.zones[2].points[3].value).toBeCloseTo(26_500, 0)
+
+    // 6) Cash-dividend ~5% ex-bar fallback when `corpEvents` is empty (`[]`):
+    const cashDivBars: KLineData[] = Array.from({ length: 8 }, (_, idx) => {
+      const px = idx < 4 ? 50_000 : 47_500 + (idx - 4) * 900
+      return {
+        timestamp: baseDay + idx * 86_400_000,
+        open: px,
+        high: px + 400,
+        low: px - 300,
+        close: px,
+        volume: 1_000_000,
+      }
+    })
+    const cashDivPlan = buildAutonomousCampaignOverlayPlan({
+      camp: {
+        ...splitCamp,
+        entryTimestampMs: cashDivBars[0].timestamp,
+        exitTimestampMs: cashDivBars[7].timestamp,
+        adjInitialEntry: 47_500,
+        rawInitialEntryVnd: 50_000,
+        adjAvgEntry: 47_500,
+        rawAvgEntryVnd: 50_000,
+        adjInitialSl: 45_000,
+        rawInitialSlVnd: 47_368,
+        adjTargetPrice: 52_000,
+        rawTargetPriceVnd: 54_737,
+        adjExitOrMarkPrice: 50_200,
+        rawExitOrMarkPriceVnd: 50_200,
+        highestAdjSinceEntry: 50_600,
+        slRatchetPoints: [],
+      },
+      dataList: cashDivBars,
+      isAdj: false,
+      corpEvents: [],
+    })
+    expect(cashDivPlan.zones.length).toBe(2)
+
+    // 7) Blank Paper Broker auto-syncs `initial_cash` when user enters `2.00 tỷ VND` (> default `500tr`)
+    const initBroker = await api.brokerResetAccount(buyOrd.ticker, '1D', 500_000_000)
+    const inBandBuyOrd = {
+      ...buyOrd,
+      rawOrderPriceVnd: initBroker.markPrice,
+      rawStopLossVnd: Math.round(initBroker.markPrice * 0.94),
+      rawTargetPriceVnd: Math.round(initBroker.markPrice * 1.15),
+    }
+    useWorkspaceStore.getState().setUserActualCapitalVnd(2_000_000_000)
+    await useWorkspaceStore
+      .getState()
+      .handoffArmedOrderToPaperBroker(inBandBuyOrd, bundle.finalNavVnd)
+    expect(useWorkspaceStore.getState().broker?.config.initial_cash).toBe(2_000_000_000)
+    expect(useWorkspaceStore.getState().broker?.metrics.net_pnl).toBe(0)
+    expect(useWorkspaceStore.getState().broker?.orders.length).toBeGreaterThanOrEqual(1)
+    useWorkspaceStore.getState().setUserActualCapitalVnd(null)
+    await api.brokerResetAccount(buyOrd.ticker, '1D', 500_000_000)
   })
 })

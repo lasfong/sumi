@@ -57,7 +57,7 @@
 
 Đã tích hợp trực tiếp Tab thứ 6 **`Đài Khảo Nghiệm 16 Năm (2010–2026)`** ngay trong `BottomTradingDock` của `Sumi.app`:
 1. **Đường Cong Vốn 16 Năm & 5 Chu Kỳ Tương Tác (`AutonomousEquityCanvas`):**
-   - Vẽ đồng thời `Sumi NAV` vs `VNINDEX` (chuẩn hóa gốc `1.000 tỷ VND`), vùng sụt giảm `Underwater Drawdown %`, tỷ trọng cổ phiếu nắm giữ `Invested %` và 5 dải chu kỳ `C1..C5` (hỗ trợ thang `Log` và `VND Tuyến tính`, click trực tiếp dải chu kỳ để lọc sổ lệnh).
+   - Vẽ đồng thời `Sumi NAV` vs `VNINDEX` (chuẩn hóa gốc `1.00 tỷ VND`), vùng sụt giảm `Underwater Drawdown %`, tỷ trọng cổ phiếu nắm giữ `Invested %` và 5 dải chu kỳ `C1..C5` (hỗ trợ thang `Log` và `VND Tuyến tính`, click trực tiếp dải chu kỳ để lọc sổ lệnh).
 2. **Sổ Cái Giải Trình Tốc Độ Cao (`Virtualized Ledger`) & Bộ Lọc Đa Chiều:**
    - Lọc tức thời theo 4 hồ sơ (`Chiến thắng WFO v3.3 CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ`, `Thuần Giá–KL U5 CAND_A`, `CAND_C v3.2.1+`, `Baseline v3.2.1`), `Chu kỳ (C1..C5)`, `Playbook (S2..S10)`, `Hành động`, `Tầng tiền (DT1/DT2)`, `Kết quả (Thắng/Thua/Đang mở)` và ô tìm nhanh `Mã CP`; hiển thị trực tiếp nhãn `[PIT Q.../20..: ROE ..., EPS YoY ...]` trên từng bút toán mua và đầy đủ 3 bảng `Ablation 8 Bước`, `WFO 4 Gấp` & `Xếp hạng 16 Ứng viên`.
 3. **Nhảy Thẳng Tới Đúng Cây Nến Lịch Sử (`2010 → 2026`), Đồng Bộ Kép `ADJ / RAW` & Nút 1-Click `"Luyện Tập Mù Chiến Dịch Này (Dojo Replay)"`:**

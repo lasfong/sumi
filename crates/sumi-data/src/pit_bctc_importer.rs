@@ -46,6 +46,11 @@ pub const DEFAULT_PIT_BCTC_CSV_FILENAME: &str = "vn_pit_quarterly_bctc_2005_2026
 /// Canonical SHA-256 manifest filename alongside [`DEFAULT_PIT_BCTC_CSV_FILENAME`].
 pub const DEFAULT_PIT_BCTC_MANIFEST_FILENAME: &str = "manifest.json";
 
+/// Minimum number of contiguous historical quarters (`2` full fiscal years = `8` quarters) spliced
+/// from SQLite prior to `cfg.from_year` before computing `IAS-33 / VAS-30` `EPS YoY`, `TTM ROE`,
+/// `ROE YoY delta`, and `External Dilution %` in [`sync_pit_bctc_online`].
+pub const MIN_SQLITE_LOOKBACK_QUARTERS: usize = 8;
+
 /// Configuration for [`sync_pit_bctc_online`].
 #[derive(Debug, Clone)]
 pub struct PitBctcSyncConfig {
@@ -153,6 +158,220 @@ impl EnrichedPitQuarterRow {
             updated_at_ms,
         }
     }
+
+    #[must_use]
+    pub fn is_sealed_quarter(&self) -> bool {
+        self.eps_ttm.is_some()
+            || self.roe_pct.is_some()
+            || self.eps_yoy_pct.is_some()
+            || self.net_profit_yoy_pct.is_some()
+            || self.equity_vnd.is_some()
+            || self.npat_parent_vnd.is_some()
+            || self.npat_total_vnd.is_some()
+    }
+}
+
+/// Splices at least `min_prior_quarters` (`>= 8`) historical quarters per symbol from SQLite onto
+/// newly fetched `[from_year..=to_year]` statement cells before computing `IAS-33 / VAS-30` PIT metrics,
+/// while strictly enforcing **append-only / first-reported** immutability on already-sealed quarters
+/// (never overwriting sealed metrics with `NULL` or post-audit restatements).
+#[must_use]
+pub fn splice_and_enrich_incremental_pit_bctc(
+    existing_by_sym: &HashMap<String, Vec<EnrichedPitQuarterRow>>,
+    mut incoming_by_sym: BTreeMap<String, Vec<EnrichedPitQuarterRow>>,
+    min_prior_quarters: usize,
+    from_year: i32,
+    to_year: i32,
+) -> Vec<EnrichedPitQuarterRow> {
+    let min_prior = min_prior_quarters.max(MIN_SQLITE_LOOKBACK_QUARTERS);
+    let mut all_symbols: BTreeMap<String, ()> = BTreeMap::new();
+    for sym in incoming_by_sym.keys() {
+        all_symbols.insert(sym.clone(), ());
+    }
+    for (sym, rows) in existing_by_sym {
+        if rows
+            .iter()
+            .any(|r| r.fiscal_year >= from_year && r.fiscal_year <= to_year)
+        {
+            all_symbols.insert(sym.clone(), ());
+        }
+    }
+
+    let mut out = Vec::new();
+    for (sym, _) in all_symbols {
+        let mut incoming_map: BTreeMap<(i32, u8), EnrichedPitQuarterRow> = BTreeMap::new();
+        if let Some(inc_rows) = incoming_by_sym.remove(&sym) {
+            for r in inc_rows {
+                incoming_map.insert((r.fiscal_year, r.fiscal_quarter), r);
+            }
+        }
+
+        let mut existing_prior: Vec<EnrichedPitQuarterRow> = Vec::new();
+        let mut sealed_in_window: BTreeMap<(i32, u8), EnrichedPitQuarterRow> = BTreeMap::new();
+        if let Some(ex_rows) = existing_by_sym.get(&sym) {
+            let mut sorted_ex = ex_rows.clone();
+            sorted_ex.sort_by_key(|r| (r.fiscal_year, r.fiscal_quarter));
+            sorted_ex.dedup_by_key(|r| (r.fiscal_year, r.fiscal_quarter));
+            for r in sorted_ex {
+                if r.fiscal_year < from_year {
+                    existing_prior.push(r);
+                } else if r.fiscal_year <= to_year && r.is_sealed_quarter() {
+                    sealed_in_window.insert((r.fiscal_year, r.fiscal_quarter), r);
+                }
+            }
+        }
+
+        // Retain at least `min_prior` (`>= 8`, up to `12` = 3 years) contiguous prior quarters from SQLite
+        // AND include any upstream read-only lookback rows `< from_year` if SQLite had gaps.
+        let keep_prior_cap = min_prior.max(12);
+        let skip_n = existing_prior.len().saturating_sub(keep_prior_cap);
+        let mut timeline_map: BTreeMap<(i32, u8), EnrichedPitQuarterRow> = BTreeMap::new();
+        for mut pr in existing_prior.into_iter().skip(skip_n) {
+            if let Some(inc) = incoming_map.get(&(pr.fiscal_year, pr.fiscal_quarter)) {
+                pr.equity_vnd = pr.equity_vnd.or(inc.equity_vnd);
+                pr.charter_capital_vnd = pr.charter_capital_vnd.or(inc.charter_capital_vnd);
+                pr.share_premium_vnd = pr.share_premium_vnd.or(inc.share_premium_vnd);
+                pr.npat_parent_vnd = pr.npat_parent_vnd.or(inc.npat_parent_vnd);
+                pr.npat_total_vnd = pr.npat_total_vnd.or(inc.npat_total_vnd);
+            }
+            timeline_map.insert((pr.fiscal_year, pr.fiscal_quarter), pr);
+        }
+
+        // Add any upstream lookback quarters (`from_year - 2 .. from_year - 1`) that were absent in SQLite
+        for (&(fy, fq), inc) in &incoming_map {
+            if fy < from_year && fy >= from_year - 3 {
+                timeline_map.entry((fy, fq)).or_insert_with(|| inc.clone());
+            }
+        }
+
+        // Populate `[from_year..=to_year]` strictly favoring sealed first-reported SQLite records
+        for (&(fy, fq), sealed) in &sealed_in_window {
+            let mut merged = sealed.clone();
+            if let Some(inc) = incoming_map.get(&(fy, fq)) {
+                merged.equity_vnd = merged.equity_vnd.or(inc.equity_vnd);
+                merged.charter_capital_vnd = merged.charter_capital_vnd.or(inc.charter_capital_vnd);
+                merged.share_premium_vnd = merged.share_premium_vnd.or(inc.share_premium_vnd);
+                merged.npat_parent_vnd = merged.npat_parent_vnd.or(inc.npat_parent_vnd);
+                merged.npat_total_vnd = merged.npat_total_vnd.or(inc.npat_total_vnd);
+                merged.published_at_ms = merged.published_at_ms.or(inc.published_at_ms);
+            }
+            timeline_map.insert((fy, fq), merged);
+        }
+        for (&(fy, fq), inc) in &incoming_map {
+            if fy >= from_year && fy <= to_year && !sealed_in_window.contains_key(&(fy, fq)) {
+                timeline_map.insert((fy, fq), inc.clone());
+            }
+        }
+
+        let recomputed = compute_ias33_pit_metrics_for_symbol(timeline_map.into_values().collect());
+        for mut row in recomputed {
+            if row.fiscal_year < from_year || row.fiscal_year > to_year {
+                continue;
+            }
+            if let Some(sealed) = sealed_in_window.get(&(row.fiscal_year, row.fiscal_quarter)) {
+                // First-reported / append-only lock: NEVER overwrite sealed non-NULL metrics or visibility lag!
+                // If `sealed` lacked `published_at_ms` and a late filing timestamp arrives, advance `public_visible_ts_ms`
+                // monotonically so `public_visible_ts_ms >= published_at_ms` always holds.
+                let had_sealed_pub_ms = sealed.published_at_ms.is_some();
+                row.exchange = sealed.exchange.clone();
+                row.fye_month = sealed.fye_month;
+                row.period_end_ms = sealed.period_end_ms;
+                row.published_at_ms = sealed.published_at_ms.or(row.published_at_ms);
+                row.public_visible_ts_ms = if had_sealed_pub_ms {
+                    sealed.public_visible_ts_ms
+                } else {
+                    sealed.public_visible_ts_ms.max(row.public_visible_ts_ms)
+                };
+                row.eps_ttm = sealed.eps_ttm.or(row.eps_ttm);
+                row.eps_yoy_pct = sealed.eps_yoy_pct.or(row.eps_yoy_pct);
+                row.roe_pct = sealed.roe_pct.or(row.roe_pct);
+                row.net_profit_yoy_pct = sealed.net_profit_yoy_pct.or(row.net_profit_yoy_pct);
+                row.dilution_pct = sealed.dilution_pct.or(row.dilution_pct);
+                row.source = sealed.source.clone();
+            }
+            out.push(row);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.exchange
+            .cmp(&b.exchange)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.fiscal_year.cmp(&b.fiscal_year))
+            .then_with(|| a.fiscal_quarter.cmp(&b.fiscal_quarter))
+    });
+    out
+}
+
+/// Merges incremental `window_rows` (`[from_year..=to_year]`) onto an existing frozen CSV's grouped rows
+/// strictly **append-only / first-reported** so running `sumi sync-pit-bctc --from-year 2025 --to-year 2026`
+/// against an existing `2005..2026` CSV NEVER truncates prior historical years (`2005..2024`) or clobbers
+/// already-sealed quarters.
+#[must_use]
+pub fn merge_append_only_pit_csv_rows(
+    existing_csv_by_sym: BTreeMap<String, Vec<EnrichedPitQuarterRow>>,
+    window_rows: &[EnrichedPitQuarterRow],
+    fallback_span: [i32; 2],
+) -> (Vec<EnrichedPitQuarterRow>, [i32; 2]) {
+    let mut merged_map: BTreeMap<(String, i32, u8), EnrichedPitQuarterRow> = BTreeMap::new();
+    for (sym, rows) in existing_csv_by_sym {
+        let sym_up = sym.trim().to_ascii_uppercase();
+        for r in rows {
+            merged_map.insert((sym_up.clone(), r.fiscal_year, r.fiscal_quarter), r);
+        }
+    }
+    for inc in window_rows {
+        let sym_up = inc.symbol.trim().to_ascii_uppercase();
+        let key = (sym_up, inc.fiscal_year, inc.fiscal_quarter);
+        match merged_map.get_mut(&key) {
+            Some(ex) if ex.is_sealed_quarter() => {
+                let had_pub_ms = ex.published_at_ms.is_some();
+                ex.published_at_ms = ex.published_at_ms.or(inc.published_at_ms);
+                if !had_pub_ms {
+                    ex.public_visible_ts_ms = ex.public_visible_ts_ms.max(inc.public_visible_ts_ms);
+                }
+                ex.equity_vnd = ex.equity_vnd.or(inc.equity_vnd);
+                ex.charter_capital_vnd = ex.charter_capital_vnd.or(inc.charter_capital_vnd);
+                ex.share_premium_vnd = ex.share_premium_vnd.or(inc.share_premium_vnd);
+                ex.npat_parent_vnd = ex.npat_parent_vnd.or(inc.npat_parent_vnd);
+                ex.npat_total_vnd = ex.npat_total_vnd.or(inc.npat_total_vnd);
+                ex.eps_ttm = ex.eps_ttm.or(inc.eps_ttm);
+                ex.eps_yoy_pct = ex.eps_yoy_pct.or(inc.eps_yoy_pct);
+                ex.roe_pct = ex.roe_pct.or(inc.roe_pct);
+                ex.net_profit_yoy_pct = ex.net_profit_yoy_pct.or(inc.net_profit_yoy_pct);
+                ex.dilution_pct = ex.dilution_pct.or(inc.dilution_pct);
+            }
+            _ => {
+                merged_map.insert(key, inc.clone());
+            }
+        }
+    }
+    let mut out: Vec<EnrichedPitQuarterRow> = merged_map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.exchange
+            .cmp(&b.exchange)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.fiscal_year.cmp(&b.fiscal_year))
+            .then_with(|| a.fiscal_quarter.cmp(&b.fiscal_quarter))
+    });
+    let span = if out.is_empty() {
+        fallback_span
+    } else {
+        let min_y = out
+            .iter()
+            .map(|r| r.fiscal_year)
+            .min()
+            .unwrap_or(fallback_span[0])
+            .min(fallback_span[0]);
+        let max_y = out
+            .iter()
+            .map(|r| r.fiscal_year)
+            .max()
+            .unwrap_or(fallback_span[1])
+            .max(fallback_span[1]);
+        [min_y, max_y]
+    };
+    (out, span)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -654,6 +873,59 @@ pub async fn sync_pit_bctc_online(
 ) -> Result<PitBctcSyncSummary> {
     let client = build_http_client()?;
 
+    // 0. Ensure any existing v3.3.0 PIT rows in `store` lacking raw VAS lookback columns are enriched
+    //    from bundled `vn_pit_quarterly_bctc_2005_2026.csv` before loading the `>= 8`-quarter SQLite anchor.
+    if store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 1_000
+        && store.count_pit_fundamentals_with_raw_vas().unwrap_or(0) == 0
+        && let Some(bundled_csv) = crate::eod_sync::discover_bundled_pit_bctc_csv()
+    {
+        let _ = import_pit_bctc_csv_to_store(&bundled_csv, store);
+    }
+    let existing_out_csv_by_sym = if cfg.out_csv_path.is_file() {
+        parse_pit_bctc_csv_grouped(&cfg.out_csv_path).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let mut existing_sqlite_by_sym = store
+        .load_all_enriched_pit_quarterly_fundamentals()
+        .unwrap_or_default();
+    if !existing_out_csv_by_sym.is_empty() {
+        for (sym, csv_rows) in &existing_out_csv_by_sym {
+            let entry = existing_sqlite_by_sym.entry(sym.clone()).or_default();
+            let known_q: HashSet<(i32, u8)> = entry
+                .iter()
+                .map(|r| (r.fiscal_year, r.fiscal_quarter))
+                .collect();
+            for cr in csv_rows {
+                if !known_q.contains(&(cr.fiscal_year, cr.fiscal_quarter)) {
+                    entry.push(cr.clone());
+                }
+            }
+            entry.sort_by_key(|r| (r.fiscal_year, r.fiscal_quarter));
+        }
+    }
+    let sqlite_lookback_ready_syms = existing_sqlite_by_sym
+        .values()
+        .filter(|rows| {
+            rows.iter()
+                .filter(|r| {
+                    r.fiscal_year < cfg.from_year
+                        && (r.equity_vnd.is_some()
+                            || r.npat_parent_vnd.is_some()
+                            || r.npat_total_vnd.is_some())
+                })
+                .count()
+                >= MIN_SQLITE_LOOKBACK_QUARTERS
+        })
+        .count();
+    let fetch_from_year = if sqlite_lookback_ready_syms >= 50 || cfg.from_year <= 2006 {
+        cfg.from_year
+    } else {
+        // Clean-slate fallback: also fetch 2 prior years (`8` quarters) as read-only lookback context
+        // so `EPS YoY / ROE TTM / dilution` in `cfg.from_year` can never degrade to `NULL`!
+        (cfg.from_year - 2).max(2005)
+    };
+
     // 1. Build `symbol -> exchange` map from local SqliteMarketStore + VNDirect `/v4/stocks`
     let mut sym_to_ex: HashMap<String, String> = HashMap::new();
     let mut local_equities: HashSet<String> = HashSet::new();
@@ -696,7 +968,7 @@ pub async fn sync_pit_bctc_online(
         &client,
         &format!(
             "https://api-finfo.vndirect.com.vn/v4/financial_statements?q=reportType:ANNUAL~itemCode:14000~fiscalDate:gte:{}-01-01&size=10000",
-            cfg.from_year
+            fetch_from_year
         ),
         None,
         3,
@@ -714,17 +986,19 @@ pub async fn sync_pit_bctc_online(
         }
     }
 
-    // 3. Bulk-fetch all quarterly slices (`from_year..=to_year`, 4 quarters/year) from VNDirect Finfo v4
+    // 3. Bulk-fetch all quarterly slices (`fetch_from_year..=to_year`, 4 quarters/year) from VNDirect Finfo v4
     let mut quarter_tasks = Vec::new();
-    for yr in cfg.from_year..=cfg.to_year {
+    for yr in fetch_from_year..=cfg.to_year {
         for q in 1..=4_u8 {
             quarter_tasks.push((yr, q));
         }
     }
 
     info!(
+        fetch_from_year,
         from_year = cfg.from_year,
         to_year = cfg.to_year,
+        sqlite_lookback_ready_syms,
         quarters = quarter_tasks.len(),
         "fetching VNDirect Finfo v4 bulk quarterly BCTC slices"
     );
@@ -778,10 +1052,9 @@ pub async fn sync_pit_bctc_online(
                 else {
                     continue;
                 };
-                if fy < cfg.from_year || fy > cfg.to_year {
+                if fy < fetch_from_year || fy > cfg.to_year {
                     continue;
                 }
-
                 let ex = sym_to_ex
                     .get(&sym)
                     .cloned()
@@ -881,6 +1154,7 @@ pub async fn sync_pit_bctc_online(
                 let cli = client.clone();
                 let s = sym.clone();
                 let need_cafef = q_cnt_by_sym.get(&s).copied().unwrap_or(0) == 0;
+                let end_yr = cfg.to_year.max(2026);
                 handles.push(tokio::spawn(async move {
                     let bs_url = format!(
                         "https://iq.vietcap.com.vn/api/iq-insight-service/v1/company/{s}/financial-statement?section=BALANCE_SHEET"
@@ -907,10 +1181,10 @@ pub async fn sync_pit_bctc_online(
 
                     let (cafef_is, cafef_bs) = if need_cafef {
                         let cf_is_url = format!(
-                            "https://cafef.vn/du-lieu/Ajax/PageNew/FinanceReport.ashx?Type=1&Symbol={s}&TotalRow=96&EndDate=4-2026&ReportType=QUY&Sort=DESC"
+                            "https://cafef.vn/du-lieu/Ajax/PageNew/FinanceReport.ashx?Type=1&Symbol={s}&TotalRow=96&EndDate=4-{end_yr}&ReportType=QUY&Sort=DESC"
                         );
                         let cf_bs_url = format!(
-                            "https://cafef.vn/du-lieu/Ajax/PageNew/FinanceReport.ashx?Type=2&Symbol={s}&TotalRow=96&EndDate=4-2026&ReportType=QUY&Sort=DESC"
+                            "https://cafef.vn/du-lieu/Ajax/PageNew/FinanceReport.ashx?Type=2&Symbol={s}&TotalRow=96&EndDate=4-{end_yr}&ReportType=QUY&Sort=DESC"
                         );
                         (
                             get_json_with_retry::<CafeFReportEnvelopeDto>(&cli, &cf_is_url, None, 2)
@@ -958,7 +1232,7 @@ pub async fn sync_pit_bctc_online(
                             else {
                                 continue;
                             };
-                            if fy < cfg.from_year || fy > cfg.to_year {
+                            if fy < fetch_from_year || fy > cfg.to_year {
                                 continue;
                             }
                             let (ey, em, ed) = quarter_end_ymd(fy, fq);
@@ -1038,7 +1312,7 @@ pub async fn sync_pit_bctc_online(
                         let (Some(fy), Some(fq_i)) = (qd.year, qd.quater) else {
                             continue;
                         };
-                        if !(1..=4).contains(&fq_i) || fy < cfg.from_year || fy > cfg.to_year {
+                        if !(1..=4).contains(&fq_i) || fy < fetch_from_year || fy > cfg.to_year {
                             continue;
                         }
                         let fq = fq_i as u8;
@@ -1086,7 +1360,7 @@ pub async fn sync_pit_bctc_online(
                         let (Some(fy), Some(fq_i)) = (qd.year, qd.quater) else {
                             continue;
                         };
-                        if !(1..=4).contains(&fq_i) || fy < cfg.from_year || fy > cfg.to_year {
+                        if !(1..=4).contains(&fq_i) || fy < fetch_from_year || fy > cfg.to_year {
                             continue;
                         }
                         let fq = fq_i as u8;
@@ -1167,30 +1441,32 @@ pub async fn sync_pit_bctc_online(
             });
     }
 
-    let mut all_enriched = Vec::new();
-    for (_, sym_rows) in grouped {
-        all_enriched.extend(compute_ias33_pit_metrics_for_symbol(sym_rows));
-    }
-    all_enriched.sort_by(|a, b| {
-        a.exchange
-            .cmp(&b.exchange)
-            .then_with(|| a.symbol.cmp(&b.symbol))
-            .then_with(|| a.fiscal_year.cmp(&b.fiscal_year))
-            .then_with(|| a.fiscal_quarter.cmp(&b.fiscal_quarter))
-    });
+    let all_enriched = splice_and_enrich_incremental_pit_bctc(
+        &existing_sqlite_by_sym,
+        grouped,
+        MIN_SQLITE_LOOKBACK_QUARTERS,
+        cfg.from_year,
+        cfg.to_year,
+    );
 
-    // 6. Freeze immutable CSV + `manifest.json` (`SHA-256`) and hydrate `store`
-    let manifest = write_pit_bctc_csv_and_manifest(
-        &cfg.out_csv_path,
-        &all_enriched,
-        [cfg.from_year, cfg.to_year],
-    )?;
+    // 6. Freeze immutable CSV + `manifest.json` (`SHA-256`) and hydrate `store` strictly append-only (`first-reported`),
+    //    preserving all prior historical years when `cfg.out_csv_path` already exists on disk!
+    let manifest = if existing_out_csv_by_sym.is_empty() {
+        write_pit_bctc_csv_and_manifest(
+            &cfg.out_csv_path,
+            &all_enriched,
+            [cfg.from_year, cfg.to_year],
+        )?
+    } else {
+        let (merged_csv_rows, merged_span) = merge_append_only_pit_csv_rows(
+            existing_out_csv_by_sym,
+            &all_enriched,
+            [cfg.from_year, cfg.to_year],
+        );
+        write_pit_bctc_csv_and_manifest(&cfg.out_csv_path, &merged_csv_rows, merged_span)?
+    };
     let now_ms = Utc::now().timestamp_millis();
-    let storage_rows: Vec<PitQuarterlyFundamentalRecord> = all_enriched
-        .iter()
-        .map(|r| r.to_storage_record(now_ms))
-        .collect();
-    let upserted = store.upsert_pit_quarterly_fundamentals(&storage_rows)?;
+    let upserted = store.upsert_enriched_pit_quarterly_fundamentals(&all_enriched, true, now_ms)?;
 
     let manifest_path = cfg
         .out_csv_path
@@ -1334,42 +1610,9 @@ pub fn write_pit_bctc_csv_and_manifest(
     Ok(manifest)
 }
 
-/// Imports an offline Point-in-Time BCTC CSV (`--csv <path>`) into `store`, verifying a co-located
-/// `manifest.json` (`SHA-256`) when present and recomputing missing `IAS-33 / VAS-30` metrics if
-/// raw VAS statement columns (`equity_vnd, charter_capital_vnd, npat_parent_vnd`) are supplied.
-pub fn import_pit_bctc_csv_to_store(
+fn parse_pit_bctc_csv_grouped(
     csv_path: &Path,
-    store: &SqliteMarketStore,
-) -> Result<PitBctcSyncSummary> {
-    if !csv_path.is_file() {
-        return Err(DataError::Storage(format!(
-            "PIT BCTC CSV file not found: {}",
-            csv_path.display()
-        )));
-    }
-    let csv_sha256 = sha256_file_hex(csv_path)?;
-
-    // Verify co-located `manifest.json` SHA-256 when matching `csv_file_name`
-    let mut verified_manifest_path: Option<String> = None;
-    if let Some(parent) = csv_path.parent() {
-        let m_path = parent.join(DEFAULT_PIT_BCTC_MANIFEST_FILENAME);
-        if m_path.is_file()
-            && let Ok(bytes) = std::fs::read(&m_path)
-            && let Ok(mf) = serde_json::from_slice::<PitBctcManifestV1>(&bytes)
-            && Some(mf.csv_file_name.as_str()) == csv_path.file_name().and_then(|s| s.to_str())
-        {
-            if !mf.csv_sha256.eq_ignore_ascii_case(&csv_sha256) {
-                return Err(DataError::Storage(format!(
-                    "PIT BCTC CSV SHA-256 mismatch against {}: expected {}, got {}",
-                    m_path.display(),
-                    mf.csv_sha256,
-                    csv_sha256
-                )));
-            }
-            verified_manifest_path = Some(redact_user_home_str(&m_path.display().to_string()));
-        }
-    }
-
+) -> Result<BTreeMap<String, Vec<EnrichedPitQuarterRow>>> {
     let file = std::fs::File::open(csv_path)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let mut lines = reader.lines();
@@ -1504,6 +1747,46 @@ pub fn import_pit_bctc_csv_to_store(
                 source: get_str(idx_src).unwrap_or("offline_pit_csv").to_owned(),
             });
     }
+    Ok(grouped)
+}
+
+/// Imports an offline Point-in-Time BCTC CSV (`--csv <path>`) into `store`, verifying a co-located
+/// `manifest.json` (`SHA-256`) when present and recomputing missing `IAS-33 / VAS-30` metrics if
+/// raw VAS statement columns (`equity_vnd, charter_capital_vnd, npat_parent_vnd`) are supplied.
+pub fn import_pit_bctc_csv_to_store(
+    csv_path: &Path,
+    store: &SqliteMarketStore,
+) -> Result<PitBctcSyncSummary> {
+    if !csv_path.is_file() {
+        return Err(DataError::Storage(format!(
+            "PIT BCTC CSV file not found: {}",
+            csv_path.display()
+        )));
+    }
+    let csv_sha256 = sha256_file_hex(csv_path)?;
+
+    // Verify co-located `manifest.json` SHA-256 when matching `csv_file_name`
+    let mut verified_manifest_path: Option<String> = None;
+    if let Some(parent) = csv_path.parent() {
+        let m_path = parent.join(DEFAULT_PIT_BCTC_MANIFEST_FILENAME);
+        if m_path.is_file()
+            && let Ok(bytes) = std::fs::read(&m_path)
+            && let Ok(mf) = serde_json::from_slice::<PitBctcManifestV1>(&bytes)
+            && Some(mf.csv_file_name.as_str()) == csv_path.file_name().and_then(|s| s.to_str())
+        {
+            if !mf.csv_sha256.eq_ignore_ascii_case(&csv_sha256) {
+                return Err(DataError::Storage(format!(
+                    "PIT BCTC CSV SHA-256 mismatch against {}: expected {}, got {}",
+                    m_path.display(),
+                    mf.csv_sha256,
+                    csv_sha256
+                )));
+            }
+            verified_manifest_path = Some(redact_user_home_str(&m_path.display().to_string()));
+        }
+    }
+
+    let grouped = parse_pit_bctc_csv_grouped(csv_path)?;
 
     let mut final_rows = Vec::new();
     for (_, sym_rows) in grouped {
@@ -1525,8 +1808,6 @@ pub fn import_pit_bctc_csv_to_store(
     let mut with_eps_yoy = 0_usize;
     let mut with_roe = 0_usize;
     let mut source_breakdown: BTreeMap<String, usize> = BTreeMap::new();
-    let mut storage_records = Vec::with_capacity(final_rows.len());
-
     for r in &final_rows {
         syms.insert(r.symbol.as_str());
         if r.eps_yoy_pct.is_some() {
@@ -1536,10 +1817,9 @@ pub fn import_pit_bctc_csv_to_store(
             with_roe += 1;
         }
         *source_breakdown.entry(r.source.clone()).or_default() += 1;
-        storage_records.push(r.to_storage_record(now_ms));
     }
 
-    let upserted = store.upsert_pit_quarterly_fundamentals(&storage_records)?;
+    let upserted = store.upsert_enriched_pit_quarterly_fundamentals(&final_rows, true, now_ms)?;
     if upserted > 0 {
         info!(
             csv = %csv_path.display(),
@@ -1728,11 +2008,8 @@ pub fn recompute_pit_bctc_csv_and_hydrate(
     };
     let manifest = write_pit_bctc_csv_and_manifest(csv_path, &all_enriched, year_span)?;
     let now_ms = Utc::now().timestamp_millis();
-    let storage_rows: Vec<PitQuarterlyFundamentalRecord> = all_enriched
-        .iter()
-        .map(|r| r.to_storage_record(now_ms))
-        .collect();
-    let upserted = store.upsert_pit_quarterly_fundamentals(&storage_rows)?;
+    let upserted =
+        store.upsert_enriched_pit_quarterly_fundamentals(&all_enriched, false, now_ms)?;
     let manifest_path = csv_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -1943,5 +2220,161 @@ mod tests {
             hsg[3].public_visible_ts_ms - hsg[3].period_end_ms,
             45 * DAY_MS
         ); // 12-31 regular Q1
+    }
+
+    #[test]
+    fn v331_incremental_pit_bctc_splices_8_prior_sqlite_quarters_and_enforces_append_only_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(dir.path().join("sumi_v331_bctc.db")).unwrap();
+
+        // 1. Seed 8 contiguous prior quarters (`2023 Q1 .. 2024 Q4`) + 2 sealed quarters (`2025 Q1..Q2`) into SQLite!
+        let seed_rows = compute_ias33_pit_metrics_for_symbol(vec![
+            mk_raw_row("FPT", 2023, 1, 22_000.0, 10_000.0, 50.0, 1_400.0),
+            mk_raw_row("FPT", 2023, 2, 23_200.0, 10_000.0, 50.0, 1_500.0),
+            mk_raw_row("FPT", 2023, 3, 24_500.0, 10_000.0, 50.0, 1_600.0),
+            mk_raw_row("FPT", 2023, 4, 26_000.0, 10_000.0, 50.0, 1_700.0),
+            mk_raw_row("FPT", 2024, 1, 27_400.0, 10_000.0, 50.0, 1_750.0),
+            mk_raw_row("FPT", 2024, 2, 28_900.0, 10_000.0, 50.0, 1_875.0),
+            mk_raw_row("FPT", 2024, 3, 30_500.0, 10_000.0, 50.0, 2_000.0),
+            mk_raw_row("FPT", 2024, 4, 32_200.0, 10_000.0, 50.0, 2_125.0),
+            // First-reported 2025 Q1 & Q2 (+20% YoY):
+            mk_raw_row("FPT", 2025, 1, 33_800.0, 10_000.0, 50.0, 2_100.0),
+            mk_raw_row("FPT", 2025, 2, 35_500.0, 10_000.0, 50.0, 2_250.0),
+        ]);
+        let sealed_q1_25_yoy = seed_rows[8].eps_yoy_pct.expect("2025 Q1 EPS YoY");
+        let sealed_q2_25_yoy = seed_rows[9].eps_yoy_pct.expect("2025 Q2 EPS YoY");
+        assert!((sealed_q1_25_yoy - 20.0).abs() < 1e-3);
+        assert!((sealed_q2_25_yoy - 20.0).abs() < 1e-3);
+
+        let inserted = store
+            .upsert_enriched_pit_quarterly_fundamentals(&seed_rows, true, 1_750_000_000_000)
+            .unwrap();
+        assert_eq!(inserted, 10);
+
+        // 2. Simulate incremental EOD sync for `[2025, 2026]` where upstream ONLY returns `2025..2026`
+        //    (NO `2023..2024` rows!), attempts a post-audit restatement on `2025 Q2` (`2_250B -> 900B`!),
+        //    and discloses new `2025 Q3`, `2025 Q4`, `2026 Q1`:
+        let existing_sqlite = store
+            .load_all_enriched_pit_quarterly_fundamentals()
+            .unwrap();
+        let mut incoming: BTreeMap<String, Vec<EnrichedPitQuarterRow>> = BTreeMap::new();
+        incoming.insert(
+            "FPT".to_owned(),
+            vec![
+                mk_raw_row("FPT", 2025, 1, 33_800.0, 10_000.0, 50.0, 2_100.0),
+                // Hostile post-audit restatement on sealed 2025 Q2:
+                mk_raw_row("FPT", 2025, 2, 34_150.0, 10_000.0, 50.0, 900.0),
+                // Brand-new quarters in 2025..2026 (+25% YoY vs 2024 Q3/Q4 in SQLite!):
+                mk_raw_row("FPT", 2025, 3, 37_400.0, 10_000.0, 50.0, 2_500.0),
+                mk_raw_row("FPT", 2025, 4, 39_500.0, 10_000.0, 50.0, 2_656.25),
+                mk_raw_row("FPT", 2026, 1, 41_800.0, 10_000.0, 50.0, 2_625.0),
+            ],
+        );
+
+        let window_out = splice_and_enrich_incremental_pit_bctc(
+            &existing_sqlite,
+            incoming,
+            MIN_SQLITE_LOOKBACK_QUARTERS,
+            2025,
+            2026,
+        );
+        assert_eq!(window_out.len(), 5);
+        // Only the 3 brand-new quarters (`2025 Q3`, `2025 Q4`, `2026 Q1`) are newly inserted in SQLite!
+        let newly_written = store
+            .upsert_enriched_pit_quarterly_fundamentals(&window_out, true, 1_760_000_000_000)
+            .unwrap();
+        assert_eq!(newly_written, 3);
+
+        let all_after = store
+            .query_pit_quarterly_fundamentals_at("FPT", i64::MAX / 4)
+            .unwrap();
+        let find_q = |fy: i32, fq: u8| {
+            all_after
+                .iter()
+                .find(|r| r.fiscal_year == fy && r.fiscal_quarter == fq)
+                .unwrap()
+        };
+        // Invariant A: `2025 Q1..Q4` NEVER become NULL!
+        for q in 1..=4 {
+            let rec = find_q(2025, q);
+            assert!(
+                rec.eps_yoy_pct.is_some() && rec.roe_pct.is_some() && rec.dilution_pct.is_some(),
+                "2025 Q{q} metrics must NEVER become NULL during incremental [2025, 2026] sync: {rec:?}"
+            );
+        }
+        // Invariant B: First-reported 2025 Q2 (+20.0%) is immune to post-audit restatement AND NULL clobber!
+        assert!((find_q(2025, 2).eps_yoy_pct.unwrap() - 20.0).abs() < 1e-3);
+        // Invariant C: Newly appended 2025 Q3 & Q4 compute exact +25.0% YoY from 2024 Q3/Q4 spliced from SQLite!
+        assert!((find_q(2025, 3).eps_yoy_pct.unwrap() - 25.0).abs() < 1e-3);
+        assert!((find_q(2025, 4).eps_yoy_pct.unwrap() - 25.0).abs() < 1e-3);
+        // Invariant D: Newly appended 2026 Q1 computes exact +25.0% YoY vs first-reported 2025 Q1 (2_100B -> 2_625B)!
+        assert!((find_q(2026, 1).eps_yoy_pct.unwrap() - 25.0).abs() < 1e-3);
+
+        // 3. Invariant E: Incremental CSV merge (`merge_append_only_pit_csv_rows`) NEVER wipes prior years (`2023..2024`)
+        //    when `out_csv_path` already exists on disk, AND late `published_at_ms` advances `public_visible_ts_ms` monotonically!
+        let csv_path = dir.path().join("vn_pit_quarterly_bctc_2005_2026.csv");
+        let init_mf = write_pit_bctc_csv_and_manifest(&csv_path, &seed_rows, [2023, 2025]).unwrap();
+        assert_eq!(init_mf.total_records, 10);
+        let parsed_existing_csv = parse_pit_bctc_csv_grouped(&csv_path).unwrap();
+        let (merged_csv, merged_span) =
+            merge_append_only_pit_csv_rows(parsed_existing_csv, &window_out, [2025, 2026]);
+        assert_eq!(merged_span, [2023, 2026]);
+        assert_eq!(
+            merged_csv.len(),
+            13,
+            "All 8 historical 2023..2024 quarters + 2 sealed 2025 Q1..Q2 + 3 new 2025 Q3..2026 Q1 must be preserved!"
+        );
+        let q2_25_csv = merged_csv
+            .iter()
+            .find(|r| r.fiscal_year == 2025 && r.fiscal_quarter == 2)
+            .unwrap();
+        assert!((q2_25_csv.eps_yoy_pct.unwrap() - 20.0).abs() < 1e-3);
+
+        // Late filing timestamp (`+65d` > `+45d` statutory floor) on a row initially sealed with `published_at_ms = None`:
+        let mut unpub_row = mk_raw_row("VCB", 2025, 1, 180_000.0, 55_000.0, 0.0, 8_500.0);
+        unpub_row.published_at_ms = None;
+        unpub_row.public_visible_ts_ms = unpub_row.period_end_ms + 45 * DAY_MS;
+        unpub_row.eps_ttm = Some(6_000.0);
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(
+                std::slice::from_ref(&unpub_row),
+                true,
+                1_750_000_000_000,
+            )
+            .unwrap();
+        let mut late_inc = unpub_row.clone();
+        late_inc.published_at_ms = Some(unpub_row.period_end_ms + 65 * DAY_MS);
+        late_inc.public_visible_ts_ms = unpub_row.period_end_ms + 65 * DAY_MS;
+        let ex_vcb = store
+            .load_all_enriched_pit_quarterly_fundamentals()
+            .unwrap();
+        let mut inc_vcb = BTreeMap::new();
+        inc_vcb.insert("VCB".to_owned(), vec![late_inc]);
+        let spliced_vcb = splice_and_enrich_incremental_pit_bctc(
+            &ex_vcb,
+            inc_vcb,
+            MIN_SQLITE_LOOKBACK_QUARTERS,
+            2025,
+            2025,
+        );
+        let vcb_spliced_row = spliced_vcb
+            .iter()
+            .find(|r| r.symbol == "VCB")
+            .expect("VCB row in spliced_vcb");
+        assert_eq!(
+            vcb_spliced_row.public_visible_ts_ms,
+            unpub_row.period_end_ms + 65 * DAY_MS
+        );
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(&spliced_vcb, true, 1_760_000_000_000)
+            .unwrap();
+        let vcb_after = store
+            .query_pit_quarterly_fundamentals_at("VCB", i64::MAX / 4)
+            .unwrap();
+        assert_eq!(
+            vcb_after[0].public_visible_ts_ms,
+            unpub_row.period_end_ms + 65 * DAY_MS,
+            "SQLite ON CONFLICT must advance public_visible_ts_ms when late published_at_ms fills NULL"
+        );
     }
 }
