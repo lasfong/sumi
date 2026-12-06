@@ -13,6 +13,7 @@ import {
   FolderSync,
   Globe,
   Grid2x2,
+  HelpCircle,
   History,
   Layers,
   LayoutGrid,
@@ -78,6 +79,9 @@ export const TopHeader: React.FC = () => {
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
   const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
+  const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
 
@@ -119,7 +123,8 @@ export const TopHeader: React.FC = () => {
   const clearCompareTickers = useWorkspaceStore((s) => s.clearCompareTickers)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const activePane =
+    (uiMode === 'companion' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
   const activeCompares = compareTickersBySlot[activePane.slotId] ?? []
   const [openMenu, setOpenMenu] = useState<
     'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | null
@@ -164,12 +169,16 @@ export const TopHeader: React.FC = () => {
     }
   }, [])
 
-  const shortSymbol = activePane.ticker.includes(':')
-    ? activePane.ticker.split(':')[1]
+  const effectiveHeaderTicker = isBlindMasked
+    ? (replay?.blindDrill?.aliasCode ?? 'MÃ ẨN')
     : activePane.ticker
-  const exchangeLabel = activePane.ticker.includes(':')
-    ? activePane.ticker.split(':')[0]
-    : ''
+  const shortSymbol = effectiveHeaderTicker.includes(':')
+    ? effectiveHeaderTicker.split(':')[1]
+    : effectiveHeaderTicker
+  const exchangeLabel =
+    !isBlindMasked && effectiveHeaderTicker.includes(':')
+      ? effectiveHeaderTicker.split(':')[0]
+      : ''
   const isVn = ['HOSE', 'HNX', 'UPCOM'].includes(exchangeLabel)
 
   return (
@@ -182,8 +191,46 @@ export const TopHeader: React.FC = () => {
         borderBottom: '1px solid var(--tv-border)',
       }}
     >
-      {/* Left Cluster: Brand + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
+      {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
       <div className="flex items-center gap-0.5 flex-1 min-w-0 pr-1">
+        {/* Sumi v3.4.0 Dual-Mode Segmented Switch (`🧭 Đồng Hành` ↔ `📈 Chuyên Sâu`) */}
+        <div
+          role="group"
+          aria-label="Chế độ giao diện Sumi"
+          className="inline-flex items-center rounded p-0.5 mr-1 shrink-0"
+          style={{
+            backgroundColor: 'var(--tv-bg-chart)',
+            border: '1px solid var(--tv-border)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setUiMode('companion')}
+            data-testid="mode-switch-companion"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer"
+            style={{
+              backgroundColor: uiMode === 'companion' ? '#089981' : 'transparent',
+              color: uiMode === 'companion' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+            }}
+            title="Chế độ Đồng Hành Hàng Ngày (15 phút/ngày: Sumi Agent + Danh mục thật + Gương sai lầm + 1 Biểu đồ sạch)"
+          >
+            🧭 Đồng Hành
+          </button>
+          <button
+            type="button"
+            onClick={() => setUiMode('pro')}
+            data-testid="mode-switch-pro"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer"
+            style={{
+              backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
+              color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+            }}
+            title="Chế độ Supercharts Chuyên Sâu (Đa biểu đồ, 39 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO)"
+          >
+            📈 Chuyên Sâu
+          </button>
+        </div>
+
         {/* Symbol Search Trigger */}
         <button
           type="button"
@@ -1618,6 +1665,22 @@ export const TopHeader: React.FC = () => {
           )}
         </div>
 
+        {/* `? Cẩm Nang (F1)` Button */}
+        <button
+          type="button"
+          onClick={() => setHelpGuideModalOpen(true)}
+          data-testid="open-help-guide-btn"
+          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90"
+          style={{
+            borderColor: 'var(--tv-border)',
+            color: 'var(--tv-text-primary)',
+          }}
+          title="Mở Cẩm nang hướng dẫn sử dụng Sumi 5 tập bằng tiếng Việt đời thường (Phím tắt F1)"
+        >
+          <HelpCircle className="w-3.5 h-3.5 text-[#089981]" />
+          <span>Cẩm Nang (F1)</span>
+        </button>
+
         {/* Dark / Light Theme Toggle */}
         <button
           type="button"
@@ -1630,40 +1693,44 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
-        {/* Dock & Right Panel Visibility Toggles */}
-        <button
-          type="button"
-          className="tv-icon-btn"
-          data-active={bottomDockOpen}
-          onClick={() => setBottomDockOpen(!bottomDockOpen)}
-          title="Ẩn/Hiện Thanh giao dịch dưới (Paper Broker / Backtest / Screener)"
-        >
-          <PanelBottom className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          className="tv-icon-btn"
-          data-active={rightPanelOpen}
-          onClick={() => setRightPanelOpen(!rightPanelOpen)}
-          title="Ẩn/Hiện Bảng Watchlist & Chi tiết mã bên phải"
-        >
-          <PanelRight className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
-          onClick={toggleSumiAgentDrawer}
-          data-active={sumiAgentOpen}
-          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
-          style={{
-            backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
-            borderColor: 'rgba(41, 98, 255, 0.45)',
-            color: sumiAgentOpen ? '#FFFFFF' : '#2962FF',
-          }}
-          title="Mở/Đóng Cộng sự AI Sumi Agent (⌘J / Ctrl+J)"
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>Sumi AI</span>
-        </button>
+        {/* Dock & Right Panel Visibility Toggles (Pro Mode) */}
+        {uiMode === 'pro' && (
+          <>
+            <button
+              type="button"
+              className="tv-icon-btn"
+              data-active={bottomDockOpen}
+              onClick={() => setBottomDockOpen(!bottomDockOpen)}
+              title="Ẩn/Hiện Thanh giao dịch dưới (Danh mục thật / Paper Broker / Backtest / Screener)"
+            >
+              <PanelBottom className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              className="tv-icon-btn"
+              data-active={rightPanelOpen}
+              onClick={() => setRightPanelOpen(!rightPanelOpen)}
+              title="Ẩn/Hiện Bảng Theo dõi & Chẩn đoán Nhanh bên phải"
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleSumiAgentDrawer}
+              data-active={sumiAgentOpen}
+              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
+              style={{
+                backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+                borderColor: 'rgba(41, 98, 255, 0.45)',
+                color: sumiAgentOpen ? '#FFFFFF' : '#2962FF',
+              }}
+              title="Mở/Đóng Cộng sự AI Sumi Agent (⌘J / Ctrl+J)"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Sumi AI</span>
+            </button>
+          </>
+        )}
       </div>
     </header>
   )

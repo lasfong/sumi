@@ -571,14 +571,14 @@ export const RightWidgetBar: React.FC = () => {
             type="button"
             role="tab"
             id="rw-tab-watchlist"
-            aria-label="Danh mục"
+            aria-label="Theo dõi"
             aria-selected={rightTab === 'watchlist'}
-            title="Danh mục theo dõi (Watchlist)"
+            title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục Thật)"
             className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => setRightTab('watchlist')}
           >
             <List className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Danh mục</span>
+            <span className="max-w-full truncate">Theo dõi</span>
           </button>
           <button
             type="button"
@@ -621,14 +621,14 @@ export const RightWidgetBar: React.FC = () => {
             type="button"
             role="tab"
             id="rw-tab-copilot"
-            aria-label="Co-Pilot"
+            aria-label="Chẩn đoán Nhanh"
             aria-selected={rightTab === 'copilot'}
             className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
             onClick={() => setRightTab('copilot')}
-            title="Chẩn đoán Tam Hợp QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
+            title="Chẩn đoán Nhanh 6 bước QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
           >
             <Compass className="w-[13px] h-[13px] shrink-0" style={{ color: 'var(--tv-cyan-text)' }} aria-hidden="true" />
-            <span className="max-w-full truncate">Co-Pilot</span>
+            <span className="max-w-full truncate">Chẩn đoán Nhanh</span>
           </button>
           <button
             type="button"

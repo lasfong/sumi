@@ -1,0 +1,1426 @@
+//! Persistent Cross-Symbol Companion Chat (`companion_chat_messages`, session `"copilot:daily_companion"`)
+//! & Smart `IntentRouter` for Online `agy acp` + Offline `DeterministicOfflineAdvisor` (`Sumi v3.4.0` Wave 3).
+
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use sumi_data::storage::SqliteMarketStore;
+use sumi_yumeko_bridge::YumekoReadOnlyBridge;
+
+use crate::routine_scheduler::{fold_vn_ascii, utc_ms_to_ict_datetime};
+use crate::{MemoryResult, SumiAgentMemoryStore};
+
+pub const COMPANION_DAILY_SESSION_KEY: &str = "copilot:daily_companion";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionIntentKind {
+    OnboardingAndGuide,
+    RealPortfolioShield,
+    MistakeForensics2021_2026,
+    RoutineAndReminder,
+    PreTradeSymbolCheck,
+}
+
+impl CompanionIntentKind {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OnboardingAndGuide => "onboarding_and_guide",
+            Self::RealPortfolioShield => "real_portfolio_shield",
+            Self::MistakeForensics2021_2026 => "mistake_forensics_2021_2026",
+            Self::RoutineAndReminder => "routine_and_reminder",
+            Self::PreTradeSymbolCheck => "pretrade_symbol_check",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionActionChipDto {
+    pub chip_id: String,
+    pub label: String,
+    /// `"open_guide_f1"` | `"focus_companion_card"` | `"open_campaign_on_chart"` |
+    /// `"start_dojo_replay"` | `"switch_ui_mode"` | `"open_trade_planner"` |
+    /// `"sync_real_portfolio"` | `"open_dock_tab"`
+    pub action_kind: String,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionChatMessageDto {
+    pub message_id: String,
+    pub session_key: String,
+    /// `"user"` | `"assistant"`
+    pub role: String,
+    pub symbol_context: Option<String>,
+    pub trading_date: String,
+    pub content_markdown: String,
+    pub engine_source: String,
+    pub intent_code: Option<String>,
+    pub action_chips: Vec<CompanionActionChipDto>,
+    #[serde(default)]
+    pub agent_action_chips: Vec<serde_json::Value>,
+    pub referenced_skills: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutedCompanionOutcome {
+    pub intent: CompanionIntentKind,
+    pub injected_context_xml: String,
+    pub offline_reply_markdown: String,
+    pub action_chips: Vec<CompanionActionChipDto>,
+    pub referenced_skills: Vec<String>,
+}
+
+pub(crate) const COMPANION_CHAT_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS companion_chat_messages (
+        message_id              TEXT PRIMARY KEY,
+        session_key             TEXT NOT NULL,
+        role                    TEXT NOT NULL,
+        symbol_context          TEXT,
+        trading_date            TEXT NOT NULL,
+        content_markdown        TEXT NOT NULL,
+        engine_source           TEXT NOT NULL,
+        intent_code             TEXT,
+        action_chips_json       TEXT NOT NULL DEFAULT '[]',
+        agent_action_chips_json TEXT NOT NULL DEFAULT '[]',
+        referenced_skills_json  TEXT NOT NULL DEFAULT '[]',
+        created_at_ms           INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_companion_chat_session_time
+        ON companion_chat_messages(session_key, created_at_ms ASC);
+";
+
+/// Classifies a Vietnamese or English user prompt into one of the 5 canonical Companion intents.
+#[must_use]
+pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
+    let f = fold_vn_ascii(user_prompt);
+
+    // 1. Natural-language reminder or daily routine / checklist / streak
+    if f.contains("nhac toi")
+        || f.contains("dat lich")
+        || f.contains("len lich")
+        || f.contains("checklist")
+        || f.contains("streak")
+        || f.contains("chuoi ngay")
+        || f.contains("hom nay toi can")
+        || f.contains("hom nay can chu y")
+        || f.contains("thoi quen")
+        || f.contains("phan tu")
+    {
+        return CompanionIntentKind::RoutineAndReminder;
+    }
+
+    // 2. Onboarding / app usage / glossary / UI confusion
+    if f.contains("bat dau tu dau")
+        || f.contains("cach dung")
+        || f.contains("huong dan")
+        || f.contains("cam nang")
+        || f.contains("roi mat")
+        || f.contains("kho hieu")
+        || f.contains("nut nay")
+        || f.contains("chuc nang")
+        || f.contains("che do")
+        || f.contains("la gi")
+        || f.contains("nghia la gi")
+        || f.contains("f1")
+    {
+        return CompanionIntentKind::OnboardingAndGuide;
+    }
+
+    // 3. Historical mistake forensics (`2021–2026`, `M01..M10`, `học phí`, `gương sai lầm`)
+    if f.contains("sai lam")
+        || f.contains("tat xau")
+        || f.contains("hoc phi")
+        || f.contains("guong sai lam")
+        || f.contains("loi hay mac")
+        || f.contains("2021")
+        || f.contains("giai phau")
+        || f.contains("lich su lenh")
+        || f.contains("cua chan ban")
+        || f.contains("gong lo")
+        || f.contains("chot non")
+        || f.contains("bat dao roi")
+        || f.contains("m01")
+        || f.contains("m02")
+        || f.contains("m03")
+        || f.contains("m04")
+        || f.contains("m05")
+        || f.contains("m06")
+        || f.contains("m07")
+        || f.contains("m08")
+        || f.contains("m09")
+        || f.contains("m10")
+    {
+        return CompanionIntentKind::MistakeForensics2021_2026;
+    }
+
+    // 4. Real portfolio / current holdings / NAV / cash check
+    if f.contains("danh muc that")
+        || f.contains("tai khoan that")
+        || f.contains("kham danh muc")
+        || f.contains("dang cam")
+        || f.contains("dang giu")
+        || f.contains("danh muc cua toi")
+    {
+        return CompanionIntentKind::RealPortfolioShield;
+    }
+
+    // 5. Default: Symbol / Pre-Trade evaluation (includes `Pre-Trade Deja-Vu Guard`)
+    CompanionIntentKind::PreTradeSymbolCheck
+}
+
+/// Extracts an explicit VN ticker token (`EXCHANGE:SYMBOL` if `keep_exchange_prefix`, else bare `SYMBOL`)
+/// from free-form Vietnamese or mixed-case user text without false-positiving on Vietnamese prose.
+#[must_use]
+pub fn extract_vn_ticker_token(user_prompt: &str, keep_exchange_prefix: bool) -> Option<String> {
+    const IGNORE_UPPER: &[&str] = &[
+        "TOI", "BAN", "MUA", "NAY", "HOM", "MAI", "GIA", "CHO", "XEM", "HOI", "CAN", "LAM", "SAO",
+        "THE", "NAO", "VND", "NAV", "SMA", "EMA", "RSI", "CCI", "ATR", "ATC", "ATO", "LOI", "TAT",
+        "QMV", "PA", "BCTC", "PIT", "ETF", "SUMI", "DOJO", "WFO", "MCP", "ACP", "USD", "THU",
+        "HAI", "NAM", "SAU", "BAY", "KHI", "NEU", "CAT", "LO", "LAI", "TOP", "MAX", "MIN",
+    ];
+    const EXPLICIT_MARKER_STOPWORDS: &[&str] = &[
+        "NAY", "DO", "NAO", "GI", "CU", "MOI", "THAT", "AN", "KHAC", "TOT", "XAU", "MANH", "YEU",
+    ];
+    const KNOWN_VOWEL_VN_TICKERS: &[&str] = &[
+        "ACB", "ACV", "AGR", "ANV", "BID", "BSI", "BVS", "BWE", "CII", "DIG", "EIB", "EVF", "GAS",
+        "GEG", "GEX", "HAG", "HAH", "HDC", "HDB", "HHS", "HSG", "IBC", "IDC", "IJC", "ITA", "ITC",
+        "KBC", "OCB", "OGC", "OIL", "ORS", "PAN", "PET", "POW", "PVC", "PVI", "PVT", "REE", "SAB",
+        "SBS", "SBT", "SCS", "SHS", "SIP", "SSB", "SSI", "TCI", "TPB", "VCI", "VDS", "VGC", "VIB",
+        "VIC", "VIP", "VIX", "VOS", "VPI", "VRE", "VSC",
+    ];
+
+    let is_rule_or_playbook_code = |up: &str| -> bool {
+        let bytes = up.as_bytes();
+        bytes.len() >= 2
+            && matches!(bytes[0], b'M' | b'S' | b'T' | b'Q' | b'F')
+            && bytes[1..].iter().all(u8::is_ascii_digit)
+    };
+
+    // Pass 1: Explicit `EXCHANGE:SYMBOL` (e.g. `HOSE:FPT`, `hnx:pc1`)
+    for raw_tok in user_prompt.split(|c: char| !c.is_ascii_alphanumeric() && c != ':') {
+        let t = raw_tok.trim();
+        if let Some((ex, right)) = t.split_once(':') {
+            let ex_up = ex.to_ascii_uppercase();
+            let sym_up = right.to_ascii_uppercase();
+            if matches!(ex_up.as_str(), "HOSE" | "HNX" | "UPCOM" | "INDEX")
+                && (3..=10).contains(&sym_up.len())
+                && sym_up.as_bytes()[0].is_ascii_uppercase()
+                && sym_up.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Some(if keep_exchange_prefix {
+                    format!("{ex_up}:{sym_up}")
+                } else {
+                    sym_up
+                });
+            }
+        }
+    }
+
+    // Pass 2: Explicit Vietnamese context `"mã <SYM>"` or `"cổ phiếu <SYM>"` (supports `"mã vnd"`, `"mã hpg"`)
+    let raw_words: Vec<&str> = user_prompt
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`'
+                )
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let folded_words: Vec<String> = raw_words.iter().map(|w| fold_vn_ascii(w)).collect();
+    for idx in 0..raw_words.len() {
+        let after_marker = (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
+            || (idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu");
+        if after_marker {
+            let cand_raw = raw_words[idx];
+            if cand_raw.is_ascii() {
+                let up = cand_raw.to_ascii_uppercase();
+                if (up.len() == 3
+                    && up.as_bytes()[0].is_ascii_uppercase()
+                    && up
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    && !EXPLICIT_MARKER_STOPWORDS.contains(&up.as_str())
+                    && !is_rule_or_playbook_code(&up))
+                    || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&up)
+                    || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&up)
+                {
+                    return Some(up);
+                }
+            }
+        }
+    }
+
+    // Pass 3: Standalone uppercase 3-char tickers (including alphanumeric `PC1`, `NT2`, `C4G`, `LPB`),
+    // ETFs (`E1VFVN30`, `FUEVFVND`), CWs (`CFPT2401`), or unambiguous lowercase tickers (`hpg`, `fpt`, `ssi`, `pc1`).
+    for raw_word in &raw_words {
+        if !raw_word.is_ascii() {
+            continue;
+        }
+        let up = raw_word.to_ascii_uppercase();
+        if sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&up)
+            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&up)
+        {
+            return Some(up);
+        }
+        if up.len() != 3
+            || !up.as_bytes()[0].is_ascii_uppercase()
+            || !up
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            || IGNORE_UPPER.contains(&up.as_str())
+            || is_rule_or_playbook_code(&up)
+        {
+            continue;
+        }
+        let was_all_upper = raw_word
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        let has_digit = up.bytes().any(|b| b.is_ascii_digit());
+        let has_ascii_vowel = up
+            .bytes()
+            .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'));
+        if was_all_upper
+            || has_digit
+            || !has_ascii_vowel
+            || KNOWN_VOWEL_VN_TICKERS.contains(&up.as_str())
+        {
+            return Some(up);
+        }
+    }
+    None
+}
+
+/// Extracts an explicit ticker mentioned inside `user_prompt` (falling back to `active_symbol`).
+#[must_use]
+pub fn extract_mentioned_vn_symbol(user_prompt: &str, active_symbol: &str) -> String {
+    extract_vn_ticker_token(user_prompt, true).unwrap_or_else(|| active_symbol.trim().to_owned())
+}
+
+impl SumiAgentMemoryStore {
+    pub fn append_companion_chat_message(&self, msg: &CompanionChatMessageDto) -> MemoryResult<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO companion_chat_messages (
+                message_id, session_key, role, symbol_context, trading_date,
+                content_markdown, engine_source, intent_code, action_chips_json,
+                agent_action_chips_json, referenced_skills_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                msg.message_id,
+                msg.session_key,
+                msg.role,
+                msg.symbol_context,
+                msg.trading_date,
+                msg.content_markdown,
+                msg.engine_source,
+                msg.intent_code,
+                serde_json::to_string(&msg.action_chips)?,
+                serde_json::to_string(&msg.agent_action_chips)?,
+                serde_json::to_string(&msg.referenced_skills)?,
+                msg.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_companion_chat_messages(
+        &self,
+        session_key: Option<&str>,
+        limit: usize,
+    ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(COMPANION_DAILY_SESSION_KEY);
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT message_id, session_key, role, symbol_context, trading_date,
+                    content_markdown, engine_source, intent_code, action_chips_json,
+                    agent_action_chips_json, referenced_skills_json, created_at_ms
+             FROM (
+                 SELECT * FROM companion_chat_messages
+                 WHERE session_key = ?1
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?2
+             )
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![sk, limit.clamp(1, 500) as i64], |r| {
+            let chips_raw: String = r.get(8)?;
+            let agent_chips_raw: String = r.get(9)?;
+            let skills_raw: String = r.get(10)?;
+            Ok(CompanionChatMessageDto {
+                message_id: r.get(0)?,
+                session_key: r.get(1)?,
+                role: r.get(2)?,
+                symbol_context: r.get(3)?,
+                trading_date: r.get(4)?,
+                content_markdown: r.get(5)?,
+                engine_source: r.get(6)?,
+                intent_code: r.get(7)?,
+                action_chips: serde_json::from_str(&chips_raw).unwrap_or_default(),
+                agent_action_chips: serde_json::from_str(&agent_chips_raw).unwrap_or_default(),
+                referenced_skills: serde_json::from_str(&skills_raw).unwrap_or_default(),
+                created_at_ms: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_companion_chat_session(&self, session_key: Option<&str>) -> MemoryResult<usize> {
+        let sk = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(COMPANION_DAILY_SESSION_KEY);
+        let conn = self.connect()?;
+        let deleted = conn.execute(
+            "DELETE FROM companion_chat_messages WHERE session_key = ?1",
+            params![sk],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Executes `IntentRouter` for a user turn:
+    /// - Under `blind_mode == true`, strictly blocks personal portfolio/forensics/reminder data.
+    /// - Otherwise gathers the exact guide chunks, real portfolio shield, `2021–2026` forensics,
+    ///   `< 10ms` `Pre-Trade Deja-Vu Guard`, or natural-language reminder action, returning both
+    ///   online `<personal_coach_context>` XML and a complete everyday-Vietnamese offline reply + `ActionChips`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_companion_turn(
+        &self,
+        user_prompt: &str,
+        active_symbol: &str,
+        nine_ball_ceiling: &str,
+        guard_change_alert: bool,
+        market_store: Option<&SqliteMarketStore>,
+        yumeko_bridge: Option<&YumekoReadOnlyBridge>,
+        as_of_override: Option<&str>,
+        now_utc_ms: i64,
+        blind_mode: bool,
+        readonly: bool,
+    ) -> MemoryResult<RoutedCompanionOutcome> {
+        if blind_mode {
+            return Ok(RoutedCompanionOutcome {
+                intent: CompanionIntentKind::PreTradeSymbolCheck,
+                injected_context_xml: String::new(),
+                offline_reply_markdown:
+                    "Chế độ Thi Mù Dojo (`SUMI_BLIND_LOCK=1`): Dữ liệu danh mục & lịch sử cá nhân được khóa kín để bảo vệ bài kiểm tra khách quan."
+                        .to_owned(),
+                action_chips: Vec::new(),
+                referenced_skills: vec!["unified-qmv-pa-synthesis".to_owned()],
+            });
+        }
+
+        let intent = classify_companion_intent(user_prompt);
+        let dt_ict = utc_ms_to_ict_datetime(now_utc_ms);
+        let today_str = dt_ict.date_naive().format("%Y-%m-%d").to_string();
+        let as_of = as_of_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| today_str.clone());
+        let is_historical_override = as_of != today_str;
+        let eff_routine_ms = if is_historical_override
+            && let Ok(custom_dt) = chrono::NaiveDate::parse_from_str(&as_of, "%Y-%m-%d")
+        {
+            let off = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+            let ndt = chrono::NaiveDateTime::new(custom_dt, dt_ict.time());
+            chrono::TimeZone::from_local_datetime(&off, &ndt)
+                .single()
+                .map_or(now_utc_ms, |d| d.timestamp_millis())
+        } else {
+            now_utc_ms
+        };
+
+        let raw_sym = extract_mentioned_vn_symbol(user_prompt, active_symbol);
+        let target_sym = if !raw_sym.contains(':') && !raw_sym.trim().is_empty() {
+            sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
+                &raw_sym,
+                market_store,
+            )
+            .to_string()
+        } else {
+            raw_sym
+        };
+
+        match intent {
+            CompanionIntentKind::OnboardingAndGuide => {
+                let hits = self
+                    .search_knowledge(user_prompt, Some("guide"), 3)
+                    .and_then(|h| {
+                        if h.is_empty() {
+                            self.search_knowledge(
+                                "Quy trình 15 phút mỗi ngày Đồng Hành",
+                                Some("guide"),
+                                2,
+                            )
+                        } else {
+                            Ok(h)
+                        }
+                    })
+                    .unwrap_or_default();
+
+                let mut md =
+                    String::from("### 🧭 Hướng Dẫn Nhanh Cùng Sumi (`10 – 15 Phút/Ngày`)\n\n");
+                if hits.is_empty() {
+                    md.push_str(
+                        "- **Buổi sáng (`08:40` — 3 phút):** Nhìn `9 Quả Bóng` biết trần vốn hôm nay -> Kiểm tra đường `Stop-Loss Keylevel` của các mã đang cầm trong `💼 Danh Mục Thật` -> Bấm cam kết tránh Top 1 tật cũ.\n\
+                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm tự bật, chỉ hỏi Sumi trước khi định mua mã mới.\n\
+                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Phản tư 1 chạm nếu có lệnh mới và luyện 1 ván `🥋 Dojo Replay` để giữ `Chuỗi Ngày Kỷ Luật 🔥`.\n",
+                    );
+                } else {
+                    for h in &hits {
+                        md.push_str(&format!("- **{}:** {}\n", h.heading, h.snippet));
+                    }
+                }
+                md.push_str(
+                    "\n💡 *Mẹo:* Bạn đang có thể chuyển đổi 1 chạm giữa **`🧭 Đồng Hành`** (tối giản 2 cột) và **`📈 Chuyên Sâu`** (đầy đủ 39 chỉ báo) ngay góc trên, hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
+                );
+
+                let chips = vec![
+                    CompanionActionChipDto {
+                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        label: "📖 Mở Cẩm Nang 5 Tập (F1)".to_owned(),
+                        action_kind: "open_guide_f1".to_owned(),
+                        target: Some("guide_01".to_owned()),
+                    },
+                    CompanionActionChipDto {
+                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        label: "🔥 Xem Checklist Hôm Nay".to_owned(),
+                        action_kind: "focus_companion_card".to_owned(),
+                        target: Some("checklist".to_owned()),
+                    },
+                    CompanionActionChipDto {
+                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        label: "💼 Mở Danh Mục Thật".to_owned(),
+                        action_kind: "focus_companion_card".to_owned(),
+                        target: Some("portfolio".to_owned()),
+                    },
+                ];
+
+                let xml = format!(
+                    "<personal_coach_context intent=\"onboarding_and_guide\">\n{md}\n</personal_coach_context>"
+                );
+                Ok(RoutedCompanionOutcome {
+                    intent,
+                    injected_context_xml: xml,
+                    offline_reply_markdown: md,
+                    action_chips: chips,
+                    referenced_skills: vec!["sumi-app-onboarding-mentor".to_owned()],
+                })
+            }
+
+            CompanionIntentKind::RealPortfolioShield => {
+                let shield = self.evaluate_personal_holding_shield(market_store, &as_of)?;
+                let mut md = format!(
+                    "### 💼 Khiên Bảo Vệ Danh Mục Thật (`as_of = {}`)\n\n",
+                    shield.as_of
+                );
+                if !shield.synced {
+                    md.push_str(&format!(
+                        "- {}\n- Hệ thống sử dụng quyền chỉ đọc an toàn `personal:read` (tự động mượn phiên `0-Login` của `Yumeko` nếu sẵn có).\n",
+                        shield.summary_vi
+                    ));
+                } else {
+                    md.push_str(&format!(
+                        "- **Tổng tài sản `NAV`:** `{:.1} triệu VND` · **Tiền mặt thật:** `{:.1} triệu VND` (`{:.1}% NAV` — chuẩn đệm tối thiểu `{:.0}%`).\n- **Tóm tắt:** {}\n\n",
+                        shield.nav_vnd / 1_000_000.0,
+                        shield.cash_vnd / 1_000_000.0,
+                        shield.cash_ratio_pct,
+                        shield.min_cash_buffer_pct,
+                        shield.summary_vi
+                    ));
+                    for item in shield.holdings.iter().take(8) {
+                        md.push_str(&format!(
+                            "- **`{}`** (`{:.0}` CP · Giá vốn `{:.0}đ` · Lãi/Lỗ `{:+.1}%`): {}\n",
+                            item.symbol,
+                            item.quantity,
+                            item.avg_cost_vnd,
+                            item.unrealized_pnl_pct,
+                            item.shield_note_vi
+                        ));
+                    }
+                }
+                md.push_str(&format!(
+                    "\n- **🦊 Phản biện Cáo:** Trần vĩ mô `9 Quả Bóng` hiện tại là **`{nine_ball_ceiling}`**{} — tuyệt đối không mua nhồi bình quân giá xuống vào mã đang dưới `Keylevel`.",
+                    if guard_change_alert { " (BÁO ĐỘNG ĐỎ ĐỔI GÁC)" } else { "" }
+                ));
+
+                let mut chips = vec![CompanionActionChipDto {
+                    chip_id: "chip_focus_pf".to_owned(),
+                    label: "💼 Xem Thẻ Danh Mục Thật".to_owned(),
+                    action_kind: "focus_companion_card".to_owned(),
+                    target: Some("portfolio".to_owned()),
+                }];
+                if !shield.synced {
+                    chips.push(CompanionActionChipDto {
+                        chip_id: "chip_sync_pf".to_owned(),
+                        label: "🔄 Đồng Bộ Danh Mục 2021–2026".to_owned(),
+                        action_kind: "sync_real_portfolio".to_owned(),
+                        target: None,
+                    });
+                }
+
+                let xml = format!(
+                    "<personal_coach_context intent=\"real_portfolio_shield\">\n{}\n</personal_coach_context>",
+                    serde_json::to_string(&shield).unwrap_or_default()
+                );
+                Ok(RoutedCompanionOutcome {
+                    intent,
+                    injected_context_xml: xml,
+                    offline_reply_markdown: md,
+                    action_chips: chips,
+                    referenced_skills: vec![
+                        "sumi-personal-habit-and-mistake-coach".to_owned(),
+                        "qmv-active-exit-rebalance-s8".to_owned(),
+                    ],
+                })
+            }
+
+            CompanionIntentKind::MistakeForensics2021_2026 => {
+                let rep = self.compute_personal_forensics(
+                    market_store,
+                    yumeko_bridge,
+                    &as_of,
+                    !readonly,
+                )?;
+                let fp = &rep.fingerprint;
+                let mut md = format!(
+                    "### 🪞 Giải Phẫu Lịch Sử Khớp Lệnh `2021–2026` (`PIT <= {}`)\n\n",
+                    fp.as_of
+                );
+                if fp.total_equity_campaigns == 0 {
+                    md.push_str(
+                        "- Chưa có chiến dịch cổ phiếu lịch sử nào trong bộ nhớ cục bộ. Hãy bấm **`🔄 Đồng Bộ Danh Mục 2021–2026`** để Sumi tự động dựng lại hiện trường 6 năm giao dịch mà bạn không tốn 1 phút nhập tay!\n",
+                    );
+                } else {
+                    md.push_str(&format!(
+                        "- **Tổng quan:** `{}` chiến dịch cổ phiếu/ETF (`{}` đã đóng, `{}` đang mở; tách riêng `{}` lệnh Chứng quyền `CW`).\n\
+                         - **Tỷ lệ tuân thủ quy tắc:** `{:.1}%` · **Tổng học phí rò rỉ kỷ luật (`Quarantine`):** **`-{:.1} triệu VND`** · **Tiền lỡ sóng chốt non (`M05`):** `{:.1} triệu VND`.\n\
+                         - **Xu hướng tiến bộ:** {}\n\n#### Top Căn Bệnh Chiếm Phần Lớn Học Phí Của Bạn:\n",
+                        fp.total_equity_campaigns,
+                        fp.closed_campaigns_count,
+                        fp.open_campaigns_count,
+                        fp.cw_campaigns_excluded,
+                        fp.overall_compliance_rate_pct,
+                        fp.total_discipline_leak_vnd / 1_000_000.0,
+                        fp.total_missed_upside_m05_vnd / 1_000_000.0,
+                        fp.improvement_trend_vi
+                    ));
+                    for b in fp.top_mistakes.iter().take(3) {
+                        md.push_str(&format!(
+                            "1. **`{}` — {}:** `{}` chiến dịch (thua `{}/{}` · thiệt hại **`-{:.1} triệu VND`**{}).\n   - *Thuốc đặc trị:* {}\n",
+                            b.short_code,
+                            b.title_vi,
+                            b.campaign_count,
+                            b.losing_count,
+                            b.campaign_count,
+                            b.financial_damage_vnd / 1_000_000.0,
+                            match (&b.most_recent_symbol, &b.most_recent_date) {
+                                (Some(s), Some(d)) => format!(", gần nhất `{s}` ngày `{d}`"),
+                                _ => String::new(),
+                            },
+                            b.coaching_remedy_vi
+                        ));
+                    }
+                }
+
+                let mut chips = vec![CompanionActionChipDto {
+                    chip_id: "chip_mirror".to_owned(),
+                    label: "🪞 Mở Gương Sai Lầm 2021–2026".to_owned(),
+                    action_kind: "focus_companion_card".to_owned(),
+                    target: Some("forensics".to_owned()),
+                }];
+                if let Some(bad_camp) = rep
+                    .campaigns
+                    .iter()
+                    .find(|c| !c.mistake_codes.is_empty() && !c.seeded_from_opening)
+                {
+                    chips.push(CompanionActionChipDto {
+                        chip_id: "chip_jump_camp".to_owned(),
+                        label: format!(
+                            "📍 Xem Lệnh {} ({}) Trên Biểu Đồ",
+                            bad_camp.symbol, bad_camp.entry_date
+                        ),
+                        action_kind: "open_campaign_on_chart".to_owned(),
+                        target: Some(bad_camp.campaign_id.clone()),
+                    });
+                    chips.push(CompanionActionChipDto {
+                        chip_id: "chip_dojo_camp".to_owned(),
+                        label: format!("🥋 Đánh Lại {} Trong Dojo", bad_camp.symbol),
+                        action_kind: "start_dojo_replay".to_owned(),
+                        target: Some(format!(
+                            "{}|{}",
+                            bad_camp.canonical_ticker, bad_camp.entry_date
+                        )),
+                    });
+                }
+
+                let xml = format!(
+                    "<personal_coach_context intent=\"mistake_forensics_2021_2026\">\n{}\n</personal_coach_context>",
+                    serde_json::to_string(fp).unwrap_or_default()
+                );
+                Ok(RoutedCompanionOutcome {
+                    intent,
+                    injected_context_xml: xml,
+                    offline_reply_markdown: md,
+                    action_chips: chips,
+                    referenced_skills: vec!["sumi-personal-habit-and-mistake-coach".to_owned()],
+                })
+            }
+
+            CompanionIntentKind::RoutineAndReminder => {
+                let f = fold_vn_ascii(user_prompt);
+                let is_schedule_request =
+                    f.contains("nhac toi") || f.contains("dat lich") || f.contains("len lich");
+
+                let mut scheduled_rem = None;
+                if is_schedule_request && !readonly {
+                    scheduled_rem = Some(self.parse_and_schedule_natural_reminder(
+                        user_prompt,
+                        None,
+                        None,
+                        eff_routine_ms,
+                    )?);
+                }
+
+                let rep_opt = self
+                    .compute_personal_forensics(market_store, yumeko_bridge, &as_of, !readonly)
+                    .ok();
+                let top_hint = rep_opt
+                    .as_ref()
+                    .and_then(|r| r.fingerprint.top_mistakes.first())
+                    .map(|b| (b.short_code.as_str(), b.title_vi.as_str()));
+                let campaigns_slice = rep_opt.as_ref().map_or(&[][..], |r| r.campaigns.as_slice());
+                let shield = self.evaluate_personal_holding_shield(market_store, &as_of)?;
+                let status = self.evaluate_companion_routine_status(
+                    eff_routine_ms,
+                    nine_ball_ceiling,
+                    guard_change_alert,
+                    shield.urgent_alert_count,
+                    top_hint,
+                    campaigns_slice,
+                    readonly || is_historical_override,
+                )?;
+
+                let mut md = String::new();
+                if let Some(rem) = &scheduled_rem {
+                    md.push_str(&format!(
+                        "### ⏰ Đã Đặt Lịch Nhắc Kỷ Luật Thành Công!\n\n\
+                         - **Nội dung:** {}\n\
+                         - **Thời điểm (`UTC+7`, chuẩn lịch sàn VN):** `{}`{}{}\n\
+                         - **Kênh thông báo:** `{}`\n\n---\n",
+                        rem.title,
+                        rem.scheduled_at_ict,
+                        rem.symbol
+                            .as_ref()
+                            .map_or_else(String::new, |s| format!(" · Mã: **`{s}`**")),
+                        rem.trigger_price_vnd
+                            .map_or_else(String::new, |p| format!(" · Mốc giá: **`{p:.0}đ`**")),
+                        rem.channels.join(" + ")
+                    ));
+                }
+
+                md.push_str(&format!(
+                    "### 🔥 Nhịp Đồng Hành Hôm Nay (`{}`)\n\n\
+                     - **Trạng thái phiên:** {}\n\
+                     - **Lời nhắn HLV:** {}\n\
+                     - **Tiến độ Checklist:** `{}/{}` mục hoàn thành · **Chuỗi Ngày Kỷ Luật:** **`🔥 {} ngày`** (Kỷ lục: `{}` ngày).\n",
+                    status.trading_date,
+                    status.phase_label_vi,
+                    status.coach_headline_vi,
+                    status.checklist.completed_steps_count,
+                    status.checklist.total_required_steps,
+                    status.prefs.current_streak_days,
+                    status.prefs.best_streak_days
+                ));
+                if let Some(dojo) = &status.checklist.suggested_dojo_replay {
+                    md.push_str(&format!(
+                        "- **Bài tập Dojo 5 phút hôm nay:** {}\n",
+                        dojo.prompt_vi
+                    ));
+                }
+
+                let mut chips = vec![CompanionActionChipDto {
+                    chip_id: "chip_chk".to_owned(),
+                    label: "🔥 Mở Checklist & Streak".to_owned(),
+                    action_kind: "focus_companion_card".to_owned(),
+                    target: Some("checklist".to_owned()),
+                }];
+                if let Some(dojo) = &status.checklist.suggested_dojo_replay {
+                    chips.push(CompanionActionChipDto {
+                        chip_id: "chip_dojo_today".to_owned(),
+                        label: "🥋 Luyện 1 Ván Dojo Hôm Nay".to_owned(),
+                        action_kind: "start_dojo_replay".to_owned(),
+                        target: Some(format!("{}|{}", dojo.canonical_ticker, dojo.entry_date)),
+                    });
+                }
+
+                let ctx_payload = serde_json::json!({
+                    "alreadyScheduledReminder": scheduled_rem,
+                    "alreadyScheduledNote": scheduled_rem.as_ref().map(|_| "Lịch nhắc này ĐÃ ĐƯỢC LƯU vào companion_reminders — không cần gọi lại add_reminder cho cùng nội dung."),
+                    "routineStatus": status,
+                });
+                let xml = format!(
+                    "<personal_coach_context intent=\"routine_and_reminder\">\n{}\n</personal_coach_context>",
+                    serde_json::to_string(&ctx_payload).unwrap_or_default()
+                );
+                Ok(RoutedCompanionOutcome {
+                    intent,
+                    injected_context_xml: xml,
+                    offline_reply_markdown: md,
+                    action_chips: chips,
+                    referenced_skills: vec![
+                        "sumi-personal-habit-and-mistake-coach".to_owned(),
+                        "sumi-app-onboarding-mentor".to_owned(),
+                    ],
+                })
+            }
+
+            CompanionIntentKind::PreTradeSymbolCheck => {
+                let guard = self.evaluate_pretrade_guard_for_symbol(
+                    market_store,
+                    yumeko_bridge,
+                    &target_sym,
+                    "BUY",
+                    None,
+                    None,
+                    None,
+                    None,
+                    nine_ball_ceiling,
+                    guard_change_alert,
+                    &as_of,
+                    !readonly,
+                )?;
+                let ws_opt = self.load_cached_personal_portfolio()?;
+                let nav_vnd = ws_opt.as_ref().map_or(500_000_000.0, |w| w.nav_vnd);
+                let cash_vnd = ws_opt.as_ref().map_or(nav_vnd, |w| w.cash_vnd);
+                let probe_budget_vnd =
+                    (nav_vnd * (guard.max_symbol_allocation_pct / 300.0)).min(cash_vnd * 0.95);
+
+                let mut md = format!(
+                    "### 🛡️ Còi Gác Cổng Ký Ức Cho Mã `{}` (`{}`)\n\n{}\n\n\
+                     - **Sức mua thật tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **Lô 1 thăm dò (`1/3`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
+                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Keylevel` ngay từ Lô 1; nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
+                    guard.symbol,
+                    guard.severity,
+                    guard.banner_markdown_vi,
+                    nav_vnd / 1_000_000.0,
+                    cash_vnd / 1_000_000.0,
+                    probe_budget_vnd / 1_000_000.0,
+                    guard.max_symbol_allocation_pct
+                );
+                if let Some(wait_px) = guard.recommended_wait_price_vnd {
+                    md.push_str(&format!(
+                        "\n- **Mốc nền/Keylevel canh chờ gợi ý:** **`{wait_px:.0}đ`**."
+                    ));
+                }
+
+                let chips = vec![
+                    CompanionActionChipDto {
+                        chip_id: "chip_planner".to_owned(),
+                        label: format!("🧮 Lập Kế Hoạch Lệnh {}", guard.symbol),
+                        action_kind: "open_trade_planner".to_owned(),
+                        target: Some(target_sym),
+                    },
+                    CompanionActionChipDto {
+                        chip_id: "chip_pro".to_owned(),
+                        label: "📈 Soi Chuyên Sâu 39 Chỉ Báo".to_owned(),
+                        action_kind: "switch_ui_mode".to_owned(),
+                        target: Some("pro".to_owned()),
+                    },
+                ];
+
+                let xml = format!(
+                    "<personal_coach_context intent=\"pretrade_symbol_check\">\n{}\n</personal_coach_context>",
+                    serde_json::to_string(&guard).unwrap_or_default()
+                );
+                Ok(RoutedCompanionOutcome {
+                    intent,
+                    injected_context_xml: xml,
+                    offline_reply_markdown: md,
+                    action_chips: chips,
+                    referenced_skills: vec![
+                        "sumi-personal-habit-and-mistake-coach".to_owned(),
+                        "unified-qmv-pa-synthesis".to_owned(),
+                    ],
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_companion_chat_survives_symbol_switches_and_store_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+            store
+                .append_companion_chat_message(&CompanionChatMessageDto {
+                    message_id: "m1".to_owned(),
+                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    role: "user".to_owned(),
+                    symbol_context: Some("HOSE:FPT".to_owned()),
+                    trading_date: "2026-12-04".to_owned(),
+                    content_markdown: "Hôm nay tôi nên bắt đầu từ đâu?".to_owned(),
+                    engine_source: "user".to_owned(),
+                    intent_code: Some("onboarding_and_guide".to_owned()),
+                    action_chips: Vec::new(),
+                    agent_action_chips: Vec::new(),
+                    referenced_skills: Vec::new(),
+                    created_at_ms: 1_000,
+                })
+                .unwrap();
+            store
+                .append_companion_chat_message(&CompanionChatMessageDto {
+                    message_id: "m2".to_owned(),
+                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    role: "assistant".to_owned(),
+                    symbol_context: Some("HOSE:SSI".to_owned()),
+                    trading_date: "2026-12-05".to_owned(),
+                    content_markdown: "Chào bạn! Quy trình 15 phút mỗi ngày gồm 3 bước sáng 08:40."
+                        .to_owned(),
+                    engine_source: "rust_deterministic_offline".to_owned(),
+                    intent_code: Some("onboarding_and_guide".to_owned()),
+                    action_chips: vec![CompanionActionChipDto {
+                        chip_id: "c1".to_owned(),
+                        label: "📖 Mở Cẩm Nang (F1)".to_owned(),
+                        action_kind: "open_guide_f1".to_owned(),
+                        target: Some("guide_01".to_owned()),
+                    }],
+                    agent_action_chips: Vec::new(),
+                    referenced_skills: vec!["sumi-app-onboarding-mentor".to_owned()],
+                    created_at_ms: 2_000,
+                })
+                .unwrap();
+        }
+
+        // Re-open store from disk (simulating full Sumi.app restart)
+        let reopened = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let history = reopened
+            .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 50)
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].symbol_context.as_deref(), Some("HOSE:FPT"));
+        assert_eq!(history[1].symbol_context.as_deref(), Some("HOSE:SSI"));
+        assert_eq!(history[1].action_chips.len(), 1);
+    }
+
+    #[test]
+    fn intent_router_handles_onboarding_reminder_and_pretrade_offline_with_action_chips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        // 1. Onboarding query
+        let guide_out = store
+            .route_companion_turn(
+                "App nhiều nút rối mắt quá, tôi nên bắt đầu từ đâu?",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                None,
+                1_765_000_000_000,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(guide_out.intent, CompanionIntentKind::OnboardingAndGuide);
+        assert!(!guide_out.action_chips.is_empty());
+        assert!(guide_out.offline_reply_markdown.contains("F1"));
+
+        // 2. Natural-language reminder query
+        let rem_out = store
+            .route_companion_turn(
+                "Nhắc tôi chiều thứ Năm 15:15 kiểm tra lại mã FPT sau khi hàng T+2 về",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                None,
+                1_765_000_000_000,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(rem_out.intent, CompanionIntentKind::RoutineAndReminder);
+        assert!(rem_out.offline_reply_markdown.contains("FPT"));
+        assert_eq!(
+            store
+                .list_companion_reminders(Some("pending"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn intent_classifier_and_ticker_extractor_handle_m06_m10_alphanumeric_and_lowercase_tickers() {
+        assert_eq!(
+            classify_companion_intent("Tại sao tôi hay dính lỗi M09 all-in một mã?"),
+            CompanionIntentKind::MistakeForensics2021_2026
+        );
+        assert_eq!(
+            classify_companion_intent("Thống kê tật cưa chân bàn M03 và M10 của tôi"),
+            CompanionIntentKind::MistakeForensics2021_2026
+        );
+
+        assert_eq!(
+            extract_mentioned_vn_symbol("Tôi định mua PC1 hôm nay được không?", "HOSE:FPT"),
+            "PC1"
+        );
+        assert_eq!(
+            extract_mentioned_vn_symbol("Xem giúp tôi NT2 chiều nay", "HOSE:FPT"),
+            "NT2"
+        );
+        assert_eq!(
+            extract_mentioned_vn_symbol("Tôi định mua hpg hôm nay ổn không?", "HOSE:FPT"),
+            "HPG"
+        );
+        assert_eq!(
+            extract_mentioned_vn_symbol("Xem mã vnd có giữ được không?", "HOSE:FPT"),
+            "VND"
+        );
+        assert_eq!(
+            extract_mentioned_vn_symbol("Quỹ e1vfvn30 đang tích lũy thế nào?", "HOSE:FPT"),
+            "E1VFVN30"
+        );
+        // Must NOT false-positive on mistake/playbook codes or Vietnamese prose!
+        assert_eq!(
+            extract_mentioned_vn_symbol("Hôm nay mua vào lúc nào để tránh M02 và S10?", "HOSE:FPT"),
+            "HOSE:FPT"
+        );
+    }
+
+    #[test]
+    fn pit_forensics_blocks_future_contributions_leak_and_dividend_503_preserves_cache() {
+        use sumi_data::personal_gateway::{
+            AdvisorProfileSyncDto, FullPersonalGatewayBundle, RealBrokerDividendRecord,
+            RealBrokerTransactionRecord, RealInstrumentKind, RealPortfolioWorkspaceSnapshotDto,
+            RealSymbolContributionRowDto,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        let mk_ws = |rev: &str| RealPortfolioWorkspaceSnapshotDto {
+            workspace_revision: rev.to_owned(),
+            as_of: "2026-12-06".to_owned(),
+            nav_vnd: 1_200_000_000.0,
+            cash_vnd: 500_000_000.0,
+            market_value_vnd: 700_000_000.0,
+            opening_date: Some("2021-01-01".to_owned()),
+            opening_cash_vnd: Some(500_000_000.0),
+            opening_positions: Vec::new(),
+            holdings: Vec::new(),
+            annual_table: Vec::new(),
+            // Cumulative 2021..2026 contribution on FPT is +70M (-10M in 2022 + +80M in 2025)
+            contributions: vec![RealSymbolContributionRowDto {
+                symbol: "FPT".to_owned(),
+                pnl_vnd: Some(70_000_000.0),
+                realized_pnl_vnd: Some(70_000_000.0),
+                unrealized_pnl_delta_vnd: Some(0.0),
+                cash_dividends_vnd: Some(0.0),
+                broker_costs_vnd: Some(0.0),
+                trade_fees_vnd: Some(0.0),
+                trade_pit_vnd: Some(0.0),
+                net_buy_vnd: None,
+                net_sell_vnd: None,
+            }],
+            advisor_profile: AdvisorProfileSyncDto::default(),
+            synced_at_ms: 1_765_000_000_000,
+            borrowed_from_yumeko: true,
+        };
+
+        let txs = vec![
+            RealBrokerTransactionRecord {
+                tx_uid: "fpt_2022_b".to_owned(),
+                upstream_id: Some(1),
+                trade_date: "2022-04-10".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 100_000.0,
+                gross_amount_vnd: 100_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_000,
+            },
+            RealBrokerTransactionRecord {
+                tx_uid: "fpt_2022_s".to_owned(),
+                upstream_id: Some(2),
+                trade_date: "2022-05-12".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "SELL".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 90_000.0, // -10M VND loss in 2022
+                gross_amount_vnd: 90_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_000,
+            },
+            RealBrokerTransactionRecord {
+                tx_uid: "fpt_2025_b".to_owned(),
+                upstream_id: Some(3),
+                trade_date: "2025-02-10".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 2_000.0,
+                price_vnd: 110_000.0,
+                gross_amount_vnd: 220_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_000,
+            },
+            RealBrokerTransactionRecord {
+                tx_uid: "fpt_2025_s".to_owned(),
+                upstream_id: Some(4),
+                trade_date: "2025-07-15".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "SELL".to_owned(),
+                quantity: 2_000.0,
+                price_vnd: 150_000.0, // +80M VND gain in 2025
+                gross_amount_vnd: 300_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_000,
+            },
+        ];
+
+        let bundle1 = FullPersonalGatewayBundle {
+            workspace: mk_ws("rev_1"),
+            transactions: txs.clone(),
+            dividends: vec![RealBrokerDividendRecord {
+                div_uid: "div_fpt_2023".to_owned(),
+                upstream_id: Some(10),
+                ex_or_pay_date: "2023-06-01".to_owned(),
+                symbol: "FPT".to_owned(),
+                stock_shares: 0,
+                cash_vnd: 2_000_000.0,
+                synced_at_ms: 1_000,
+            }],
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        };
+        let s1 = mem.persist_personal_gateway_bundle(&bundle1).unwrap();
+        assert_eq!(s1.total_dividends_stored, 1);
+
+        // PIT check at 2023-12-31: 2025's +80M gain MUST NOT leak into 2022's -10M campaign!
+        let pit_2023 = mem
+            .compute_personal_forensics(None, None, "2023-12-31", false)
+            .unwrap();
+        assert_eq!(pit_2023.campaigns.len(), 1);
+        assert!(
+            (pit_2023.campaigns[0].realized_net_pnl_vnd - (-10_000_000.0)).abs() < 1.0,
+            "PIT <= 2023-12-31 leaked future 2025 contribution! Got {}",
+            pit_2023.campaigns[0].realized_net_pnl_vnd
+        );
+
+        // Simulate full_resync where `/dividends` had a transient HTTP 503 (`dividends_fetched_ok = false`):
+        // cached dividends MUST be preserved!
+        let bundle_503 = FullPersonalGatewayBundle {
+            workspace: mk_ws("rev_2"),
+            transactions: txs,
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        };
+        let s2 = mem.persist_personal_gateway_bundle(&bundle_503).unwrap();
+        assert_eq!(
+            s2.total_dividends_stored, 1,
+            "Transient /dividends failure must NOT wipe cached dividends during full_resync!"
+        );
+
+        // Verify `route_companion_turn` honors `as_of_override: Some("2023-12-31")` (`PIT <= as_of`)
+        // instead of unconditionally using `now_utc_ms` (`2026-12-06`)!
+        let routed_pit_2023 = mem
+            .route_companion_turn(
+                "Chỉ tôi lỗi hay mắc nhất 2021–2026",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                Some("2023-12-31"),
+                1_765_000_000_000,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(
+            routed_pit_2023
+                .offline_reply_markdown
+                .contains("PIT <= 2023-12-31"),
+            "Expected PIT <= 2023-12-31 in reply: {}",
+            routed_pit_2023.offline_reply_markdown
+        );
+        assert!(
+            routed_pit_2023
+                .injected_context_xml
+                .contains("\"totalClosedCampaigns\":1")
+                || routed_pit_2023
+                    .injected_context_xml
+                    .contains("\"closedCampaignsCount\":1"),
+            "Expected only 1 closed campaign up to 2023-12-31: {}",
+            routed_pit_2023.injected_context_xml
+        );
+    }
+
+    #[test]
+    fn online_acp_reminder_turn_is_idempotent_against_duplicate_mcp_add_reminder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let now_ms = 1_765_000_000_000i64;
+
+        // Step 1: `agent_chat_turn_cmd` runs `route_companion_turn(..., readonly = false)`
+        let out = store
+            .route_companion_turn(
+                "Nhắc tôi chiều thứ Năm 15:15 kiểm tra lại mã FPT sau khi hàng T+2 về",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                None,
+                now_ms,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.intent, CompanionIntentKind::RoutineAndReminder);
+        let after_first = store.list_companion_reminders(Some("pending"), 10).unwrap();
+        assert_eq!(after_first.len(), 1);
+        let first_rem = &after_first[0];
+
+        // Step 2: Online `agy acp` also invokes MCP `sumi_routine_and_checklist(action = "add_reminder")`
+        // with a cleaned title and explicit `when_ict` + `symbol` 2 seconds later — MUST NOT insert a duplicate!
+        let second_rem = store
+            .parse_and_schedule_natural_reminder(
+                "Kiểm tra lại mã FPT sau khi hàng T+2 về",
+                Some("HOSE:FPT"),
+                Some(&first_rem.scheduled_at_ict),
+                now_ms + 2_000,
+            )
+            .unwrap();
+        assert_eq!(second_rem.reminder_id, first_rem.reminder_id);
+        let after_second = store.list_companion_reminders(Some("pending"), 10).unwrap();
+        assert_eq!(
+            after_second.len(),
+            1,
+            "Duplicate reminder row inserted on online ACP turn!"
+        );
+
+        // Step 3: Exact repeat call is also idempotent even minutes later
+        let third_rem = store
+            .parse_and_schedule_natural_reminder(
+                "Nhắc tôi chiều thứ Năm 15:15 kiểm tra lại mã FPT sau khi hàng T+2 về",
+                None,
+                None,
+                now_ms + 180_000,
+            )
+            .unwrap();
+        assert_eq!(third_rem.reminder_id, first_rem.reminder_id);
+        assert_eq!(
+            store
+                .list_companion_reminders(Some("pending"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Step 4: A genuinely different reminder (e.g. for `SSI`) at the same time IS preserved
+        let distinct_ssi = store
+            .parse_and_schedule_natural_reminder(
+                "Chiều thứ Năm 15:15 nhắc tôi hạ 1/2 mã SSI nếu thủng 26",
+                None,
+                None,
+                now_ms + 3_000,
+            )
+            .unwrap();
+        assert_ne!(distinct_ssi.reminder_id, first_rem.reminder_id);
+        assert_eq!(
+            store
+                .list_companion_reminders(Some("pending"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Step 5: Paraphrased LLM `add_reminder` (shortened wording + ISO `YYYY-MM-DDTHH:MM:SS` without tz)
+        // AND `as_of_override` scheduling relative to `2026-02-13` (skipping Tết to `2026-02-23T08:45:00`)!
+        let out_tet = store
+            .route_companion_turn(
+                "Nhắc tôi sáng mai 08:45 kiểm tra lại mã HPG sau khi hàng T+2 về",
+                "HOSE:HPG",
+                "2/3",
+                false,
+                None,
+                None,
+                Some("2026-02-13"),
+                now_ms,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(
+            out_tet
+                .offline_reply_markdown
+                .contains("2026-02-23T08:45:00"),
+            "Expected as_of_override 2026-02-13 to schedule next open morning 2026-02-23T08:45:00: {}",
+            out_tet.offline_reply_markdown
+        );
+        let hpg_paraphrased = store
+            .parse_and_schedule_natural_reminder(
+                "Kiểm tra HPG hàng T+2 về",
+                Some("HPG"),
+                Some("2026-02-23T08:45:00"),
+                now_ms + 1_000,
+            )
+            .unwrap();
+        assert!(
+            hpg_paraphrased
+                .scheduled_at_ict
+                .starts_with("2026-02-23T08:45:00")
+        );
+        assert_eq!(
+            store
+                .list_companion_reminders(Some("pending"), 10)
+                .unwrap()
+                .len(),
+            3,
+            "Paraphrased online LLM add_reminder with YYYY-MM-DDTHH:MM:SS must NOT create a 4th duplicate row!"
+        );
+    }
+
+    #[test]
+    fn pit_pretrade_guard_does_not_leak_2026_holdings_into_historical_as_of() {
+        use sumi_data::personal_gateway::{
+            AdvisorProfileSyncDto, FullPersonalGatewayBundle, RealHoldingItemDto,
+            RealInstrumentKind, RealPortfolioWorkspaceSnapshotDto,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        // Snapshot at `2026-12-06` holds a heavy `32% NAV` losing position (`-8.0%`) in `HPG`
+        let ws = RealPortfolioWorkspaceSnapshotDto {
+            workspace_revision: "rev_pit_guard".to_owned(),
+            as_of: "2026-12-06".to_owned(),
+            nav_vnd: 1_000_000_000.0,
+            cash_vnd: 680_000_000.0,
+            market_value_vnd: 320_000_000.0,
+            opening_date: Some("2021-01-01".to_owned()),
+            opening_cash_vnd: Some(500_000_000.0),
+            opening_positions: Vec::new(),
+            holdings: vec![RealHoldingItemDto {
+                symbol: "HPG".to_owned(),
+                canonical_ticker: "HOSE:HPG".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "open".to_owned(),
+                quantity: 12_800.0,
+                avg_cost_vnd: 27_174.0,
+                cost_basis_vnd: 347_826_000.0,
+                market_price_vnd: 25_000.0,
+                market_value_vnd: 320_000_000.0,
+                unrealized_pnl_vnd: Some(-27_826_000.0),
+                unrealized_pnl_pct: Some(-8.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(32.0),
+            }],
+            annual_table: Vec::new(),
+            contributions: Vec::new(),
+            advisor_profile: AdvisorProfileSyncDto::default(),
+            synced_at_ms: 1_765_000_000_000,
+            borrowed_from_yumeko: true,
+        };
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // 1. Historical `as_of = "2022-04-22"` (`< 2026-12-06`) MUST NOT see 2026's `HPG` holding!
+        let pit_2022 = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:HPG",
+                "BUY",
+                Some(25_000.0),
+                Some(23_500.0),
+                Some(29_000.0),
+                Some(1_000.0),
+                "2/3",
+                false,
+                "2022-04-22",
+                false,
+            )
+            .unwrap();
+        assert_eq!(pit_2022.open_holdings_count, 0);
+        assert!(pit_2022.current_symbol_weight_pct.abs() < 1e-6);
+        assert!(
+            pit_2022.passed_clean,
+            "2026 holdings leaked into 2022 PIT guard: {:?}",
+            pit_2022.triggered_warnings
+        );
+
+        // 2. Live `as_of = "2026-12-06"` (`>= ws.as_of`) sees the `32% NAV` losing `HPG` holding and flags M03/M09!
+        let live_2026 = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:HPG",
+                "BUY",
+                Some(25_000.0),
+                Some(23_500.0),
+                Some(29_000.0),
+                Some(1_000.0),
+                "2/3",
+                false,
+                "2026-12-06",
+                false,
+            )
+            .unwrap();
+        assert_eq!(live_2026.open_holdings_count, 1);
+        assert!(live_2026.current_symbol_weight_pct > 30.0);
+        assert!(!live_2026.passed_clean);
+    }
+}

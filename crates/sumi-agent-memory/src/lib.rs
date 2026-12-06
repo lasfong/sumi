@@ -18,11 +18,66 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod companion_chat;
 pub mod forward_scorecard;
+pub mod personal_store;
+pub mod routine_scheduler;
+
+pub use companion_chat::*;
 pub use forward_scorecard::*;
+pub use personal_store::*;
+pub use routine_scheduler::*;
 
 pub const EMBEDDED_CONSTITUTION_MD: &str = include_str!("../../../agent_pack/CONSTITUTION.md");
 pub const EMBEDDED_TRADER_PROFILE_MD: &str = include_str!("../../../agent_pack/TRADER_PROFILE.md");
+
+pub const EMBEDDED_GUIDE_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "guide_01",
+        "1. Quy Trình 15 Phút Mỗi Ngày",
+        include_str!("../../../agent_pack/guides/guide_01_daily_15min_routine.md"),
+    ),
+    (
+        "guide_02",
+        "2. Bản Đồ Đồng Hành vs. Chuyên Sâu",
+        include_str!("../../../agent_pack/guides/guide_02_companion_vs_pro_map.md"),
+    ),
+    (
+        "guide_03",
+        "3. Từ Điển Bình Dân Hóa Thuật Ngữ",
+        include_str!("../../../agent_pack/guides/guide_03_plain_vietnamese_glossary.md"),
+    ),
+    (
+        "guide_04",
+        "4. Danh Mục Thật & Gương Sai Lầm 2021–2026",
+        include_str!("../../../agent_pack/guides/guide_04_real_portfolio_and_mistake_mirror.md"),
+    ),
+    (
+        "guide_05",
+        "5. Phòng Tập Dojo & Chuỗi Kỷ Luật 🔥",
+        include_str!("../../../agent_pack/guides/guide_05_dojo_and_discipline_streak.md"),
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionGuideChapterDto {
+    pub guide_id: String,
+    pub title: String,
+    pub markdown: String,
+}
+
+#[must_use]
+pub fn list_embedded_guides() -> Vec<CompanionGuideChapterDto> {
+    EMBEDDED_GUIDE_DOCS
+        .iter()
+        .map(|(id, title, md)| CompanionGuideChapterDto {
+            guide_id: (*id).to_owned(),
+            title: (*title).to_owned(),
+            markdown: (*md).to_owned(),
+        })
+        .collect()
+}
 
 pub const EMBEDDED_STEERING_DOCS: &[(&str, &str)] = &[
     (
@@ -97,6 +152,16 @@ pub const EMBEDDED_CANONICAL_SKILLS: &[(&str, &str)] = &[
     (
         "unified-qmv-pa-synthesis",
         include_str!("../../../agent_pack/skills/canonical/unified-qmv-pa-synthesis/SKILL.md"),
+    ),
+    (
+        "sumi-app-onboarding-mentor",
+        include_str!("../../../agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md"),
+    ),
+    (
+        "sumi-personal-habit-and-mistake-coach",
+        include_str!(
+            "../../../agent_pack/skills/canonical/sumi-personal-habit-and-mistake-coach/SKILL.md"
+        ),
     ),
 ];
 
@@ -384,6 +449,7 @@ pub fn check_constitution_compliance(markdown: &str) -> MemoryResult<()> {
 pub struct SumiAgentMemoryStore {
     brain_dir: PathBuf,
     db_path: PathBuf,
+    readonly: bool,
 }
 
 impl SumiAgentMemoryStore {
@@ -398,10 +464,11 @@ impl SumiAgentMemoryStore {
 
         fs::create_dir_all(brain_dir)?;
         fs::create_dir_all(brain_dir.join("steering"))?;
+        fs::create_dir_all(brain_dir.join("guides"))?;
         fs::create_dir_all(brain_dir.join("skills").join("canonical"))?;
         fs::create_dir_all(brain_dir.join("skills").join("learned"))?;
 
-        // Materialize byte-stable CONSTITUTION.md & embedded canonical skills
+        // Materialize byte-stable CONSTITUTION.md, guides & embedded canonical skills
         fs::write(brain_dir.join("CONSTITUTION.md"), EMBEDDED_CONSTITUTION_MD)?;
         let profile_path = brain_dir.join("TRADER_PROFILE.md");
         if !profile_path.is_file() {
@@ -409,6 +476,9 @@ impl SumiAgentMemoryStore {
         }
         for (fname, body) in EMBEDDED_STEERING_DOCS {
             fs::write(brain_dir.join("steering").join(fname), body)?;
+        }
+        for (gid, _, body) in EMBEDDED_GUIDE_DOCS {
+            fs::write(brain_dir.join("guides").join(format!("{gid}.md")), body)?;
         }
         for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
             let dir = brain_dir.join("skills").join("canonical").join(slug);
@@ -424,10 +494,26 @@ impl SumiAgentMemoryStore {
         let store = Self {
             brain_dir: brain_dir.to_path_buf(),
             db_path,
+            readonly: false,
         };
         store.init_schema()?;
         store.ensure_knowledge_indexed(docs_root)?;
         Ok(store)
+    }
+
+    /// Opens an existing `<brain_dir>/sumi_agent_memory.sqlite` strictly Read-Only
+    /// (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`). Returns `Ok(None)` with 0-byte disk
+    /// side-effects if the SQLite file does not exist yet (used when `SUMI_MCP_READONLY=1`).
+    pub fn open_existing_readonly(brain_dir: &Path) -> MemoryResult<Option<Self>> {
+        let db_path = brain_dir.join("sumi_agent_memory.sqlite");
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            brain_dir: brain_dir.to_path_buf(),
+            db_path,
+            readonly: true,
+        }))
     }
 
     #[must_use]
@@ -445,7 +531,15 @@ impl SumiAgentMemoryStore {
         self.brain_dir.join("skills").join(".skill_ledger.jsonl")
     }
 
-    fn connect(&self) -> MemoryResult<Connection> {
+    pub(crate) fn connect(&self) -> MemoryResult<Connection> {
+        if self.readonly {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(&self.db_path, flags)?;
+            conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+            let _ = conn.pragma_update(None, "query_only", "ON");
+            return Ok(conn);
+        }
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_millis(15_000))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -586,6 +680,13 @@ impl SumiAgentMemoryStore {
                 ON forward_shadow_scorecard(seal_mode, seal_date DESC, ticker);
             ",
         )?;
+        conn.execute_batch(crate::personal_store::PERSONAL_STORE_DDL)?;
+        conn.execute_batch(crate::routine_scheduler::ROUTINE_SCHEDULER_DDL)?;
+        conn.execute_batch(crate::companion_chat::COMPANION_CHAT_DDL)?;
+        let _ = conn.execute(
+            "ALTER TABLE companion_chat_messages ADD COLUMN agent_action_chips_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         Ok(())
     }
 
@@ -595,15 +696,26 @@ impl SumiAgentMemoryStore {
             conn.query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))?;
         drop(conn);
 
-        // Always verify/refresh embedded Constitution + 12 Canonical Skills + 5 Steering docs
-        // (`upsert_markdown_documents` is O(1) no-op per chunk when SHA-256 matches, while seamlessly
-        // upgrading changed SKILL.md chunks across versions such as v3.2 -> v3.3).
+        // Always verify/refresh embedded Constitution + Trader Profile + 5 Guides + 14 Canonical Skills + 5 Steering docs
+        // (`upsert_markdown_documents` is O(1) no-op per chunk when SHA-256 matches).
         let mut docs: Vec<(String, String, String)> = Vec::new();
         docs.push((
             "agent_pack/CONSTITUTION.md".to_owned(),
             "constitution".to_owned(),
             EMBEDDED_CONSTITUTION_MD.to_owned(),
         ));
+        docs.push((
+            "agent_pack/TRADER_PROFILE.md".to_owned(),
+            "profile".to_owned(),
+            EMBEDDED_TRADER_PROFILE_MD.to_owned(),
+        ));
+        for (gid, _, body) in EMBEDDED_GUIDE_DOCS {
+            docs.push((
+                format!("agent_pack/guides/{gid}.md"),
+                "guide".to_owned(),
+                (*body).to_owned(),
+            ));
+        }
         for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
             let tag = classify_module_tag(slug);
             docs.push((
@@ -620,8 +732,8 @@ impl SumiAgentMemoryStore {
             ));
         }
 
-        // Only walk `docs/qmv_research/` on cold-start initialization (`existing_cnt <= 12`).
-        if existing_cnt <= 12 {
+        // Only walk `docs/qmv_research/` on cold-start initialization (`existing_cnt <= 14`).
+        if existing_cnt <= 14 {
             let resolved_root = docs_root
                 .map(Path::to_path_buf)
                 .filter(|p| p.is_dir())
@@ -1676,12 +1788,22 @@ mod tests {
         let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
 
         let skills = store.list_skills_compact().unwrap();
-        assert_eq!(skills.len(), 12);
+        assert_eq!(skills.len(), 14);
         for s in &skills {
             assert_eq!(s.tier, "canonical");
             let full = store.view_skill(&s.name).unwrap();
             assert!(!full.markdown.is_empty());
         }
+
+        // Verify 5 Vietnamese Guides & TRADER_PROFILE.md are indexed in FTS5 on startup
+        let hits_guide = store
+            .search_knowledge("Quy trình 15 phút mỗi ngày Đồng Hành", Some("guide"), 5)
+            .unwrap();
+        assert!(!hits_guide.is_empty());
+        let hits_profile = store
+            .search_knowledge("20% NAV mỗi mã DT1 DT2", Some("profile"), 5)
+            .unwrap();
+        assert!(!hits_profile.is_empty());
 
         // Verify byte-stable prompt determinism
         let p1 = store.build_byte_stable_system_prompt().unwrap();
@@ -1922,7 +2044,7 @@ mod tests {
             .propose_skill_evolution("learned-s4-bbs20-guard", &valid_wfo.wfo_run_id, v1_md, 300)
             .unwrap();
         assert_eq!(prop_v1.status, "pending_human");
-        assert_eq!(store.list_skills_compact().unwrap().len(), 12); // Not active before human approval!
+        assert_eq!(store.list_skills_compact().unwrap().len(), 14); // Not active before human approval!
 
         let ev_v1 = store
             .approve_skill_proposal(&prop_v1.proposal_id, 310)
@@ -1931,7 +2053,7 @@ mod tests {
             ev_v1.new_sha256.as_deref(),
             Some(sha256_str(v1_md).as_str())
         );
-        assert_eq!(store.list_skills_compact().unwrap().len(), 13);
+        assert_eq!(store.list_skills_compact().unwrap().len(), 15);
 
         // Upgrade to v2, then 1-click rollback to v1 and verify exact SHA-256 restoration!
         let v2_md = "---\ndescription: Khóa S4 khi BBS20 > 75%\n---\n# Quy tắc BBS20 v2\nHạ ngưỡng BBS20 xuống 75% và giữ nguyên SL cứng.";

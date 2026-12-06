@@ -14,9 +14,11 @@ use sumi_agent_acp::{
     synthesize_offline_advisor_reply,
 };
 use sumi_agent_memory::{
-    AgentLessonRecord, ForwardScorecardDashboardDto, ForwardShadowEntryDto, SealBatchReceiptDto,
-    SkillCompactEntry, SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto,
-    SumiAgentMemoryStore, WfoValidationInput, default_agent_brain_dir,
+    AgentLessonRecord, COMPANION_DAILY_SESSION_KEY, CompanionActionChipDto,
+    CompanionChatMessageDto, CompanionIntentKind, ForwardScorecardDashboardDto,
+    ForwardShadowEntryDto, SealBatchReceiptDto, SkillCompactEntry, SkillEvolutionProposal,
+    SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore, WfoValidationInput,
+    default_agent_brain_dir, utc_ms_to_ict_datetime,
 };
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
@@ -72,6 +74,18 @@ pub struct AgentChatTurnResponseDto {
     /// Transparent ACP failure / fallback reason (never silently swallowed — `FIX-05`).
     #[serde(default)]
     pub acp_error_note: Option<String>,
+    #[serde(default)]
+    pub companion_chips: Vec<CompanionActionChipDto>,
+    #[serde(default)]
+    pub session_key: String,
+    #[serde(default)]
+    pub intent_code: Option<String>,
+    #[serde(default)]
+    pub symbol_context: Option<String>,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+    #[serde(default)]
+    pub assistant_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,157 +177,306 @@ pub async fn agent_chat_turn_cmd(
     let ticker_in = input.ticker.clone();
     let iv_in = input.interval.clone();
     let as_of_in = input.as_of_date.clone();
+    let prompt_in = input.prompt.clone();
+    let now_ms = Utc::now().timestamp_millis();
 
-    let (diag_json, advisor_ctx, sys_prompt, steering_files, steering_body, blind_masked) =
-        tokio::task::spawn_blocking(move || -> DesktopResult<_> {
-            let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-                .map_err(|e| DesktopError::Internal(e.to_string()))?;
-            let sys_prompt = mem
-                .build_byte_stable_system_prompt()
-                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let (
+        diag_json,
+        advisor_ctx_opt,
+        sys_prompt,
+        steering_files,
+        steering_body,
+        blind_masked,
+        routed_companion,
+        effective_ticker,
+    ) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let sys_prompt = mem
+            .build_byte_stable_system_prompt()
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
-            if let Some((replay_candles, maybe_alias)) = replay_blind_ctx {
-                let blind = maybe_alias.is_some();
-                let upper_tk = ticker_in.trim().to_ascii_uppercase();
-                let is_t0 = !blind
-                    && (upper_tk.contains("VN30F")
-                        || upper_tk.contains("VN100F")
-                        || upper_tk.starts_with("BINANCE:")
-                        || upper_tk.starts_with("OKX:")
-                        || upper_tk.starts_with("BYBIT:"));
-                if let Some(diag) = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
-                    (!blind).then_some(ticker_in.as_str()),
-                    &replay_candles,
-                    None,
-                    None,
-                    if blind { 0.0 } else { 0.07 },
-                    None,
-                    is_t0,
-                ) {
-                    let disp = maybe_alias.unwrap_or_else(|| ticker_in.clone());
-                    let last_px = diag.last_close;
-                    let is_short = diag.action_stance.contains("SHORT");
-                    let sl = if is_short {
-                        diag.pa_medio
-                            .imp_keylevel
-                            .unwrap_or(last_px * 1.035)
-                            .max(last_px * 1.02)
-                            .min(last_px * 1.075)
-                    } else {
-                        diag.pa_medio
-                            .imp_keylevel
-                            .unwrap_or(last_px * 0.96)
-                            .min(last_px * 0.97)
-                            .max(last_px * 0.925)
-                    };
-                    let r = (last_px - sl).abs().max(last_px * 0.015);
-                    let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
-                    let (tp1, tp2) = if is_short {
-                        (
-                            (last_px - swing_r * r).max(1.0),
-                            (last_px - (swing_r + 1.0) * r).max(1.0),
+        if let Some((replay_candles, maybe_alias)) = replay_blind_ctx {
+            let blind = maybe_alias.is_some();
+            let upper_tk = ticker_in.trim().to_ascii_uppercase();
+            let is_t0 = !blind
+                && (upper_tk.contains("VN30F")
+                    || upper_tk.contains("VN100F")
+                    || upper_tk.starts_with("BINANCE:")
+                    || upper_tk.starts_with("OKX:")
+                    || upper_tk.starts_with("BYBIT:"));
+            if let Some(diag) = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+                (!blind).then_some(ticker_in.as_str()),
+                &replay_candles,
+                None,
+                None,
+                if blind { 0.0 } else { 0.07 },
+                None,
+                is_t0,
+            ) {
+                let disp = maybe_alias.unwrap_or_else(|| ticker_in.clone());
+                let last_px = diag.last_close;
+                let is_short = diag.action_stance.contains("SHORT");
+                let sl = if is_short {
+                    diag.pa_medio
+                        .imp_keylevel
+                        .unwrap_or(last_px * 1.035)
+                        .max(last_px * 1.02)
+                        .min(last_px * 1.075)
+                } else {
+                    diag.pa_medio
+                        .imp_keylevel
+                        .unwrap_or(last_px * 0.96)
+                        .min(last_px * 0.97)
+                        .max(last_px * 0.925)
+                };
+                let r = (last_px - sl).abs().max(last_px * 0.015);
+                let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
+                let (tp1, tp2) = if is_short {
+                    (
+                        (last_px - swing_r * r).max(1.0),
+                        (last_px - (swing_r + 1.0) * r).max(1.0),
+                    )
+                } else {
+                    (last_px + swing_r * r, last_px + (swing_r + 1.0) * r)
+                };
+                let (rec_pb, rec_side) = match diag.action_stance.as_str() {
+                    "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
+                        ("DEFENSE_S8", "STAND_ASIDE")
+                    }
+                    "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "S10" }, "WAIT_LIMIT"),
+                    "SHORT_TRIGGER_S11" | "WATCH_SHORT_S11" => ("S11", "SHORT"),
+                    "FINGER_REVERSAL_LONG_S11" => ("S11", "LONG"),
+                    "BOTTOM_PROBE_S2_1_3" => ("S2", "LONG"),
+                    "ACCUMULATE_1_3" => ("S9", "LONG"),
+                    _ => (if is_t0 { "S11" } else { "S10" }, "LONG"),
+                };
+                let ctx = OfflineAdvisorContext {
+                    display_symbol: disp.clone(),
+                    interval: iv_in.clone(),
+                    as_of_label: format!("Replay #{}", replay_candles.len()),
+                    blind_drill_unrevealed: blind,
+                    is_derivatives_t0: is_t0,
+                    exposure_ceiling_label: "Causal Replay Lock".to_owned(),
+                    guard_change_cash_alert: false,
+                    corporate_safe: true,
+                    beneish_label: "Masked".to_owned(),
+                    fox_tier_label: diag.fox_dna.behavioral_label_vi.clone(),
+                    optimal_fixed_r: diag.fox_dna.optimal_fixed_r,
+                    cycle_node_label: format!("{:?}", diag.qmv_cycle.node),
+                    blackbox_stars: diag.qmv_blackbox.stars,
+                    blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
+                    vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
+                    medio_trend_label: format!("{:?}", diag.pa_medio.trend),
+                    medio_keylevel: diag.pa_medio.imp_keylevel,
+                    medio_diamond: diag.pa_medio.diamond_confluence,
+                    medio_no_mans_land: diag.pa_medio.in_no_mans_land,
+                    medio_paradox_th4: diag.pa_medio.late_trend_paradox_warning,
+                    nukida_active_summary: diag.pa_nukida.active_123bo.map(|bo| {
+                        format!(
+                            "{:?} 123BO · Touch {:.2} · SL {:.2}",
+                            bo.direction, bo.touch_line, bo.stop_loss
                         )
-                    } else {
-                        (
-                            last_px + swing_r * r,
-                            last_px + (swing_r + 1.0) * r,
-                        )
-                    };
-                    let (rec_pb, rec_side) = match diag.action_stance.as_str() {
-                        "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
-                            ("DEFENSE_S8", "STAND_ASIDE")
-                        }
-                        "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "S10" }, "WAIT_LIMIT"),
-                        "SHORT_TRIGGER_S11" | "WATCH_SHORT_S11" => ("S11", "SHORT"),
-                        "FINGER_REVERSAL_LONG_S11" => ("S11", "LONG"),
-                        "BOTTOM_PROBE_S2_1_3" => ("S2", "LONG"),
-                        "ACCUMULATE_1_3" => ("S9", "LONG"),
-                        _ => (if is_t0 { "S11" } else { "S10" }, "LONG"),
-                    };
-                    let ctx = OfflineAdvisorContext {
-                        display_symbol: disp.clone(),
-                        interval: iv_in.clone(),
-                        as_of_label: format!("Replay #{}", replay_candles.len()),
-                        blind_drill_unrevealed: blind,
-                        is_derivatives_t0: is_t0,
-                        exposure_ceiling_label: "Causal Replay Lock".to_owned(),
-                        guard_change_cash_alert: false,
-                        corporate_safe: true,
-                        beneish_label: "Masked".to_owned(),
-                        fox_tier_label: diag.fox_dna.behavioral_label_vi.clone(),
-                        optimal_fixed_r: diag.fox_dna.optimal_fixed_r,
-                        cycle_node_label: format!("{:?}", diag.qmv_cycle.node),
-                        blackbox_stars: diag.qmv_blackbox.stars,
-                        blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
-                        vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
-                        medio_trend_label: format!("{:?}", diag.pa_medio.trend),
-                        medio_keylevel: diag.pa_medio.imp_keylevel,
-                        medio_diamond: diag.pa_medio.diamond_confluence,
-                        medio_no_mans_land: diag.pa_medio.in_no_mans_land,
-                        medio_paradox_th4: diag.pa_medio.late_trend_paradox_warning,
-                        nukida_active_summary: diag.pa_nukida.active_123bo.map(|bo| {
-                            format!(
-                                "{:?} 123BO · Touch {:.2} · SL {:.2}",
-                                bo.direction, bo.touch_line, bo.stop_loss
-                            )
-                        }),
-                        nukida_touch_line: diag.pa_nukida.active_123bo.map(|b| b.touch_line),
-                        nukida_score_pct: ((diag.pa_nukida.internal_factor_bits.count_ones()
-                            + diag.pa_nukida.external_factor_bits.count_ones())
-                            as f64
-                            / 13.0)
-                            * 100.0,
-                        recommended_playbook: rec_pb.to_owned(),
-                        recommended_side: rec_side.to_owned(),
-                        entry_price: last_px,
-                        stop_loss: sl,
-                        target_tp1: tp1,
-                        target_tp2: tp2,
-                        causal_rr: ((tp1 - last_px).abs() / r).max(0.1),
-                    };
-                    let steer = mem.select_context_steering(&disp, None, is_t0, blind);
-                    let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
-                    let steer_body = steer
-                        .iter()
-                        .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    let val = serde_json::to_value(&ctx)
-                        .map_err(|e| DesktopError::Internal(e.to_string()))?;
-                    return Ok((val, ctx, sys_prompt, steer_names, steer_body, blind));
-                }
+                    }),
+                    nukida_touch_line: diag.pa_nukida.active_123bo.map(|b| b.touch_line),
+                    nukida_score_pct: ((diag.pa_nukida.internal_factor_bits.count_ones()
+                        + diag.pa_nukida.external_factor_bits.count_ones())
+                        as f64
+                        / 13.0)
+                        * 100.0,
+                    recommended_playbook: rec_pb.to_owned(),
+                    recommended_side: rec_side.to_owned(),
+                    entry_price: last_px,
+                    stop_loss: sl,
+                    target_tp1: tp1,
+                    target_tp2: tp2,
+                    causal_rr: ((tp1 - last_px).abs() / r).max(0.1),
+                };
+                let steer = mem.select_context_steering(&disp, None, is_t0, blind);
+                let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
+                let steer_body = steer
+                    .iter()
+                    .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let val = serde_json::to_value(&ctx)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+                return Ok((
+                    val,
+                    Some(ctx),
+                    sys_prompt,
+                    steer_names,
+                    steer_body,
+                    blind,
+                    None,
+                    disp,
+                ));
             }
+        }
 
-            let (diag_val, ctx) = build_advisor_context_and_diagnosis(
-                &ticker_in,
-                &iv_in,
-                as_of_in.as_deref(),
-                None,
-                Some(&mkt_db_path),
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db_path).ok();
+        let extracted_sym = sumi_agent_memory::extract_mentioned_vn_symbol(&prompt_in, &ticker_in);
+        let target_ticker = if extracted_sym != ticker_in.trim() && !extracted_sym.contains(':') {
+            sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
+                &extracted_sym,
+                st_ro.as_ref(),
             )
-            .map_err(DesktopError::Validation)?;
-            let steer = mem.select_context_steering(
-                &ticker_in,
-                None,
-                ctx.fox_tier_label.contains("Trà Đá"),
-                false,
-            );
-            let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
-            let steer_body = steer
-                .iter()
-                .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            Ok((diag_val, ctx, sys_prompt, steer_names, steer_body, false))
-        })
-        .await
-        .map_err(|e| DesktopError::Internal(e.to_string()))??;
+            .to_string()
+        } else {
+            extracted_sym
+        };
 
-    let (offline_md, action_chips) = synthesize_offline_advisor_reply(&input.prompt, &advisor_ctx);
+        let diag_attempt = build_advisor_context_and_diagnosis(
+            &target_ticker,
+            &iv_in,
+            as_of_in.as_deref(),
+            None,
+            Some(&mkt_db_path),
+        );
+
+        let (ceiling_short, guard_alert, fox_is_penny) = match &diag_attempt {
+            Ok((_, ctx)) => {
+                let c_short = if ctx.exposure_ceiling_label.contains("0/3") {
+                    "0/3".to_owned()
+                } else if ctx.exposure_ceiling_label.contains("1/3") {
+                    "1/3".to_owned()
+                } else if ctx.exposure_ceiling_label.contains("3/3") {
+                    "3/3".to_owned()
+                } else {
+                    "2/3".to_owned()
+                };
+                (
+                    c_short,
+                    ctx.guard_change_cash_alert,
+                    ctx.fox_tier_label.contains("Trà Đá"),
+                )
+            }
+            Err(_) => {
+                let (live_c, live_g, _) = sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
+                    st_ro.as_ref(),
+                    as_of_in.as_deref(),
+                );
+                (live_c, live_g, false)
+            }
+        };
+
+        let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+        let routed = mem
+            .route_companion_turn(
+                &prompt_in,
+                &target_ticker,
+                &ceiling_short,
+                guard_alert,
+                st_ro.as_ref(),
+                Some(&bridge),
+                as_of_in.as_deref(),
+                now_ms,
+                false,
+                false,
+            )
+            .ok();
+
+        let (diag_val, ctx_opt) = match diag_attempt {
+            Ok((dv, ctx)) => (dv, Some(ctx)),
+            Err(diag_err) => {
+                if routed.is_none() {
+                    return Err(DesktopError::Validation(diag_err));
+                }
+                (
+                    serde_json::json!({
+                        "ticker": target_ticker,
+                        "interval": iv_in,
+                        "marketDataPendingNote": diag_err,
+                        "nineBallCeiling": ceiling_short,
+                        "guardChangeAlert": guard_alert,
+                    }),
+                    None,
+                )
+            }
+        };
+
+        let steer = mem.select_context_steering(&target_ticker, None, fox_is_penny, false);
+        let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
+        let steer_body = steer
+            .iter()
+            .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Ok((
+            diag_val,
+            ctx_opt,
+            sys_prompt,
+            steer_names,
+            steer_body,
+            false,
+            routed,
+            target_ticker,
+        ))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    let (base_offline_md, raw_action_chips) = if let Some(ref ctx) = advisor_ctx_opt {
+        synthesize_offline_advisor_reply(&input.prompt, ctx)
+    } else {
+        (
+            format!(
+                "*Lưu ý dữ liệu biểu đồ:* Kho nến cục bộ chưa có đủ chuỗi nến lịch sử cho `{effective_ticker}` để chấm điểm kỹ thuật 6 bước QMV × PA (hãy bấm **Đồng bộ EOD** hoặc mở mã trên biểu đồ để tải nến)."
+            ),
+            Vec::new(),
+        )
+    };
+    let companion_chips: Vec<CompanionActionChipDto> = routed_companion
+        .as_ref()
+        .map(|r| r.action_chips.clone())
+        .unwrap_or_default();
+    let intent_code: Option<String> = routed_companion
+        .as_ref()
+        .map(|r| r.intent.code().to_owned());
+    let mut action_chips = match routed_companion.as_ref().map(|r| r.intent) {
+        None | Some(CompanionIntentKind::PreTradeSymbolCheck) => raw_action_chips,
+        Some(_) => Vec::new(),
+    };
+    if !blind_masked {
+        for chip in &mut action_chips {
+            chip.ticker.clone_from(&effective_ticker);
+        }
+    }
+    let resolved_symbol_ctx = (!blind_masked).then(|| effective_ticker.clone());
+    let turn_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let short_nonce = turn_nonce[..8].to_owned();
+    let persisted_user_id = (!blind_masked).then(|| format!("msg_u_{now_ms}_{short_nonce}"));
+    let persisted_assistant_id =
+        (!blind_masked).then(|| format!("msg_a_{}_{short_nonce}", now_ms + 1));
+
+    let offline_md = if let Some(ref r) = routed_companion {
+        match r.intent {
+            CompanionIntentKind::OnboardingAndGuide
+            | CompanionIntentKind::RealPortfolioShield
+            | CompanionIntentKind::MistakeForensics2021_2026
+            | CompanionIntentKind::RoutineAndReminder => r.offline_reply_markdown.clone(),
+            CompanionIntentKind::PreTradeSymbolCheck => {
+                format!("{}\n\n---\n\n{}", r.offline_reply_markdown, base_offline_md)
+            }
+        }
+    } else {
+        base_offline_md
+    };
 
     // FIX-05: Default to live `agy acp` whenever online (including Blind Drill via zero-MCP blind sandbox!).
     let prefer_acp = input.prefer_live_acp.unwrap_or(true) && !state.is_offline();
     let mut acp_error_note: Option<String> = None;
+
+    let session_key = if blind_masked {
+        let disp_sym = advisor_ctx_opt
+            .as_ref()
+            .map_or(effective_ticker.as_str(), |c| c.display_symbol.as_str());
+        format!("blind:{disp_sym}")
+    } else {
+        COMPANION_DAILY_SESSION_KEY.to_owned()
+    };
+
+    let mut final_resp: Option<AgentChatTurnResponseDto> = None;
 
     if prefer_acp {
         let blind_guard_header = if blind_masked {
@@ -328,27 +491,24 @@ pub async fn agent_chat_turn_cmd(
         } else {
             format!("Hướng dẫn ngữ cảnh (Steering):\n{steering_body}\n\n")
         };
+        let personal_ctx_section = routed_companion
+            .as_ref()
+            .filter(|r| !r.injected_context_xml.is_empty())
+            .map(|r| format!("{}\n\n", r.injected_context_xml))
+            .unwrap_or_default();
         let user_turn = format!(
-            "{blind_guard_header}{steer_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{}\n```\n\nCâu hỏi của Chủ nhân: {}",
+            "{blind_guard_header}{steer_section}{personal_ctx_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{}\n```\n\nCâu hỏi của Chủ nhân: {}",
             serde_json::to_string(&diag_json).unwrap_or_default(),
             input.prompt
         );
-        let (worker, thread_key, mode_label) = if blind_masked {
-            (
-                &state.agent_blind_acp_worker,
-                format!("blind:{}", advisor_ctx.display_symbol),
-                "agy_acp_blind",
-            )
+        let (worker, mode_label) = if blind_masked {
+            (&state.agent_blind_acp_worker, "agy_acp_blind")
         } else {
-            (
-                &state.agent_acp_worker,
-                format!("copilot:{}", advisor_ctx.display_symbol),
-                "agy_acp",
-            )
+            (&state.agent_acp_worker, "agy_acp")
         };
         match worker
             .run_prompt_turn(
-                &thread_key,
+                &session_key,
                 &sys_prompt,
                 &user_turn,
                 input.model.as_deref(),
@@ -357,18 +517,25 @@ pub async fn agent_chat_turn_cmd(
             .await
         {
             Ok((live_text, tools, cat)) if !live_text.trim().is_empty() => {
-                return Ok(AgentChatTurnResponseDto {
+                final_resp = Some(AgentChatTurnResponseDto {
                     reply_markdown: live_text,
                     runtime_mode: mode_label.to_owned(),
                     model_used: input
                         .model
+                        .clone()
                         .or(cat.current_model)
                         .unwrap_or_else(|| "gemini-4-neon".to_owned()),
                     tool_calls: tools,
-                    steering_files,
-                    action_chips,
+                    steering_files: steering_files.clone(),
+                    action_chips: action_chips.clone(),
                     blind_masked,
                     acp_error_note: None,
+                    companion_chips: companion_chips.clone(),
+                    session_key: session_key.clone(),
+                    intent_code: intent_code.clone(),
+                    symbol_context: resolved_symbol_ctx.clone(),
+                    user_message_id: persisted_user_id.clone(),
+                    assistant_message_id: persisted_assistant_id.clone(),
                 });
             }
             Ok(_) => {
@@ -385,25 +552,133 @@ pub async fn agent_chat_turn_cmd(
         }
     }
 
-    let final_offline_md = if let Some(ref note) = acp_error_note {
-        format!("> **⚠️ Thông báo chuyển dự phòng ACP:** {note}\n\n{offline_md}")
-    } else {
-        offline_md
-    };
+    let resp = final_resp.unwrap_or_else(|| {
+        let final_offline_md = if let Some(ref note) = acp_error_note {
+            format!("> **⚠️ Thông báo chuyển dự phòng ACP:** {note}\n\n{offline_md}")
+        } else {
+            offline_md
+        };
+        AgentChatTurnResponseDto {
+            reply_markdown: final_offline_md,
+            runtime_mode: "deterministic_offline".to_owned(),
+            model_used: "sumi-rust-advisor-v3.4".to_owned(),
+            tool_calls: vec![
+                "sumi_symbol_6step_diagnosis".to_owned(),
+                "sumi_pretrade_mistake_guard".to_owned(),
+            ],
+            steering_files,
+            action_chips,
+            blind_masked,
+            acp_error_note,
+            companion_chips,
+            session_key: session_key.clone(),
+            intent_code: intent_code.clone(),
+            symbol_context: resolved_symbol_ctx,
+            user_message_id: persisted_user_id.clone(),
+            assistant_message_id: persisted_assistant_id.clone(),
+        }
+    });
 
-    Ok(AgentChatTurnResponseDto {
-        reply_markdown: final_offline_md,
-        runtime_mode: "deterministic_offline".to_owned(),
-        model_used: "sumi-rust-advisor-v3.3".to_owned(),
-        tool_calls: vec![
-            "sumi_symbol_6step_diagnosis".to_owned(),
-            "sumi_propose_trade_plan_overlay".to_owned(),
-        ],
-        steering_files,
-        action_chips,
-        blind_masked,
-        acp_error_note,
+    // Persist non-blind daily companion conversation turns into `companion_chat_messages`
+    if !blind_masked {
+        let data_dir_persist = state.data_dir.clone();
+        let user_txt = input.prompt.clone();
+        let tk_ctx = effective_ticker;
+        let reply_txt = resp.reply_markdown.clone();
+        let rt_mode = resp.runtime_mode.clone();
+        let chips_persist = resp.companion_chips.clone();
+        let agent_chips_persist: Vec<serde_json::Value> = resp
+            .action_chips
+            .iter()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+        let skills_persist = routed_companion
+            .as_ref()
+            .map(|r| r.referenced_skills.clone())
+            .unwrap_or_default();
+        let intent_persist = resp.intent_code.clone();
+        let as_of_persist = input.as_of_date.clone();
+        let u_id = persisted_user_id.unwrap_or_else(|| format!("msg_u_{now_ms}_{short_nonce}"));
+        let a_id =
+            persisted_assistant_id.unwrap_or_else(|| format!("msg_a_{}_{short_nonce}", now_ms + 1));
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mem) =
+                SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir_persist)), None)
+            {
+                let trading_date = as_of_persist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        utc_ms_to_ict_datetime(now_ms)
+                            .date_naive()
+                            .format("%Y-%m-%d")
+                            .to_string()
+                    });
+                let _ = mem.append_companion_chat_message(&CompanionChatMessageDto {
+                    message_id: u_id,
+                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    role: "user".to_owned(),
+                    symbol_context: Some(tk_ctx.clone()),
+                    trading_date: trading_date.clone(),
+                    content_markdown: user_txt,
+                    engine_source: "user".to_owned(),
+                    intent_code: intent_persist.clone(),
+                    action_chips: Vec::new(),
+                    agent_action_chips: Vec::new(),
+                    referenced_skills: Vec::new(),
+                    created_at_ms: now_ms,
+                });
+                let _ = mem.append_companion_chat_message(&CompanionChatMessageDto {
+                    message_id: a_id,
+                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    role: "assistant".to_owned(),
+                    symbol_context: Some(tk_ctx),
+                    trading_date,
+                    content_markdown: reply_txt,
+                    engine_source: rt_mode,
+                    intent_code: intent_persist,
+                    action_chips: chips_persist,
+                    agent_action_chips: agent_chips_persist,
+                    referenced_skills: skills_persist,
+                    created_at_ms: now_ms + 1,
+                });
+            }
+        })
+        .await;
+    }
+
+    Ok(resp)
+}
+
+#[tauri::command]
+pub async fn agent_list_companion_chat_cmd(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> DesktopResult<Vec<CompanionChatMessageDto>> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), limit.unwrap_or(120))
+            .map_err(|e| DesktopError::Internal(e.to_string()))
     })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn agent_clear_companion_chat_cmd(state: State<'_, AppState>) -> DesktopResult<usize> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.clear_companion_chat_session(Some(COMPANION_DAILY_SESSION_KEY))
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
 #[tauri::command]
@@ -430,11 +705,13 @@ pub async fn agent_run_dojo_sparring_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn agent_run_arena_duel_cmd(
     state: State<'_, AppState>,
     ticker: String,
     interval: String,
     use_journal_trades: bool,
+    use_real_history: Option<bool>,
     user_playbook: Option<String>,
     agent_playbook: Option<String>,
     as_of_date: Option<String>,
@@ -443,7 +720,7 @@ pub async fn agent_run_arena_duel_cmd(
         let rg = state.replay.lock().await;
         rg.as_ref().is_some_and(|rt| rt.controller.is_active())
     };
-    let closed_trades = if use_journal_trades {
+    let mut closed_trades = if use_journal_trades {
         if replay_active {
             state
                 .replay_broker
@@ -453,6 +730,8 @@ pub async fn agent_run_arena_duel_cmd(
                 .closed_trades()
                 .to_vec()
         } else {
+            let _ =
+                crate::commands::broker::ensure_broker_synced(&state, &ticker, &interval).await?;
             state.broker.lock().await.session.closed_trades().to_vec()
         }
     } else {
@@ -460,7 +739,7 @@ pub async fn agent_run_arena_duel_cmd(
     };
 
     let sym = parse_symbol_key_flexible(&ticker).map_err(DesktopError::Validation)?;
-    let quarantined_ids: HashSet<u64> = state
+    let mut quarantined_ids: HashSet<u64> = state
         .workspace
         .list_nukida_audits(&sym.ticker())
         .unwrap_or_default()
@@ -470,7 +749,40 @@ pub async fn agent_run_arena_duel_cmd(
         .collect();
 
     let mkt_db = state.market_store.path().to_path_buf();
+    let data_dir = state.data_dir.clone();
+    let want_real = use_real_history.unwrap_or(use_journal_trades && closed_trades.is_empty());
+
     tokio::task::spawn_blocking(move || {
+        if want_real
+            && let Ok(mem) =
+                SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+        {
+            let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+            let eff_as_of = as_of_date
+                .clone()
+                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+            if let Ok(rep) = mem.compute_personal_forensics(st_ro.as_ref(), None, &eff_as_of, true)
+            {
+                let (mut real_trs, mut real_q) =
+                    sumi_core::forensics::campaigns_to_arena_closed_trades(
+                        &rep.campaigns,
+                        Some(&sym.symbol),
+                    );
+                if real_trs.is_empty() && !rep.campaigns.is_empty() {
+                    let (all_trs, all_q) = sumi_core::forensics::campaigns_to_arena_closed_trades(
+                        &rep.campaigns,
+                        None,
+                    );
+                    real_trs = all_trs;
+                    real_q = all_q;
+                }
+                if !real_trs.is_empty() {
+                    closed_trades = real_trs;
+                    quarantined_ids = real_q.into_iter().collect();
+                }
+            }
+        }
+
         run_human_vs_agent_arena(
             &ticker,
             &interval,
@@ -491,6 +803,16 @@ pub async fn agent_run_arena_duel_cmd(
 pub async fn agent_list_skills_and_proposals_cmd(
     state: State<'_, AppState>,
 ) -> DesktopResult<AgentSkillLabSnapshotDto> {
+    let blind_locked = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().is_some_and(|rt| {
+            rt.controller.is_active()
+                && rt
+                    .blind_drill
+                    .as_ref()
+                    .is_some_and(|b| b.enabled && !b.revealed)
+        })
+    };
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
@@ -508,15 +830,125 @@ pub async fn agent_list_skills_and_proposals_cmd(
             .recall_pit_memory(None, "2099-12-31", 15)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
+        let recent_lessons = if blind_locked {
+            recall
+                .lessons
+                .into_iter()
+                .map(|mut les| {
+                    les.lesson_markdown = redact_blind_lesson_markdown_ipc(
+                        &les.lesson_markdown,
+                        les.symbol.as_deref(),
+                    );
+                    les.symbol = Some("MÃ ẨN".to_owned());
+                    les.created_date = "🔒 Ẩn ngày".to_owned();
+                    les.resolved_date = "🔒 Ẩn ngày".to_owned();
+                    les
+                })
+                .collect()
+        } else {
+            recall.lessons
+        };
+
         Ok(AgentSkillLabSnapshotDto {
             skills,
             proposals,
             ledger_events,
-            recent_lessons: recall.lessons,
+            recent_lessons,
         })
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+fn redact_blind_lesson_markdown_ipc(markdown: &str, symbol: Option<&str>) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let bytes = markdown.as_bytes();
+    let mut i = 0usize;
+
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bare_up = symbol
+        .and_then(|s| s.split(':').next_back())
+        .map(str::trim)
+        .filter(|b| b.len() >= 3 && !b.starts_with("MÃ"))
+        .map(str::to_ascii_uppercase);
+
+    while i < bytes.len() {
+        let prev_word = i > 0 && is_word_byte(bytes[i - 1]);
+
+        // 1. Scrub `HOSE:XYZ`, `HNX:XYZ`, `UPCOM:XYZ`
+        if !prev_word {
+            let mut matched_pref_len = None;
+            for pref in ["HOSE:", "HNX:", "UPCOM:"] {
+                if bytes[i..].len() > pref.len()
+                    && bytes[i..i + pref.len()].eq_ignore_ascii_case(pref.as_bytes())
+                {
+                    let mut j = i + pref.len();
+                    while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                        j += 1;
+                    }
+                    let tk_len = j - (i + pref.len());
+                    let next_word = j < bytes.len() && is_word_byte(bytes[j]);
+                    if (2..=12).contains(&tk_len) && !next_word {
+                        matched_pref_len = Some(j - i);
+                        break;
+                    }
+                }
+            }
+            if let Some(span) = matched_pref_len {
+                out.push_str("MÃ ẨN");
+                i += span;
+                continue;
+            }
+
+            // 2. Scrub `YYYY-MM-DD` (10 bytes) and `DD/MM/YYYY` (10 bytes)
+            if i + 10 <= bytes.len() && (i + 10 == bytes.len() || !is_word_byte(bytes[i + 10])) {
+                let s = &bytes[i..i + 10];
+                let iso_date = s[0].is_ascii_digit()
+                    && s[1].is_ascii_digit()
+                    && s[2].is_ascii_digit()
+                    && s[3].is_ascii_digit()
+                    && s[4] == b'-'
+                    && s[5].is_ascii_digit()
+                    && s[6].is_ascii_digit()
+                    && s[7] == b'-'
+                    && s[8].is_ascii_digit()
+                    && s[9].is_ascii_digit();
+                let dmy_date = s[0].is_ascii_digit()
+                    && s[1].is_ascii_digit()
+                    && s[2] == b'/'
+                    && s[3].is_ascii_digit()
+                    && s[4].is_ascii_digit()
+                    && s[5] == b'/'
+                    && s[6].is_ascii_digit()
+                    && s[7].is_ascii_digit()
+                    && s[8].is_ascii_digit()
+                    && s[9].is_ascii_digit();
+                if iso_date || dmy_date {
+                    out.push_str("🔒 Ẩn ngày");
+                    i += 10;
+                    continue;
+                }
+            }
+
+            // 3. Scrub word-bounded `bare_up` symbol case-insensitively
+            if let Some(ref bare) = bare_up {
+                let blen = bare.len();
+                if i + blen <= bytes.len()
+                    && bytes[i..i + blen].eq_ignore_ascii_case(bare.as_bytes())
+                    && (i + blen == bytes.len() || !is_word_byte(bytes[i + blen]))
+                {
+                    out.push_str("MÃ ẨN");
+                    i += blen;
+                    continue;
+                }
+            }
+        }
+
+        let ch = markdown[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[tauri::command]
@@ -768,4 +1200,23 @@ pub async fn forward_scorecard_run_60d_audit_cmd(
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_blind_lesson_markdown_ipc;
+
+    #[test]
+    fn blind_lesson_ipc_redactor_scrubs_prefixed_tickers_case_insensitive_symbols_and_dates() {
+        let raw = "Kiểm điểm HOSE:FPT và HNX:PVS ngày 2024-05-20 → 27/05/2024: mã fpt thủng Keylevel tại VIỆT NAM.";
+        let scrubbed = redact_blind_lesson_markdown_ipc(raw, Some("HOSE:FPT"));
+        assert!(!scrubbed.contains("HOSE:FPT"));
+        assert!(!scrubbed.contains("HNX:PVS"));
+        assert!(!scrubbed.contains(" fpt "));
+        assert!(!scrubbed.contains("2024-05-20"));
+        assert!(!scrubbed.contains("27/05/2024"));
+        assert!(scrubbed.contains("VIỆT NAM"));
+        assert!(scrubbed.contains("MÃ ẨN"));
+        assert!(scrubbed.contains("🔒 Ẩn ngày"));
+    }
 }

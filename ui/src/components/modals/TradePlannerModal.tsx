@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, Calculator, Send, X } from 'lucide-react'
+import { AlertTriangle, Calculator, Send, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
-import type { TradePlanResponseDto } from '../../types/market'
+import type { PreTradeDejaVuGuardVerdictDto, TradePlanResponseDto } from '../../types/market'
+import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
 
 function fmtMoney(v: number, isVnd: boolean): string {
   if (!Number.isFinite(v)) return '—'
@@ -19,6 +20,8 @@ export const TradePlannerModal: React.FC = () => {
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const broker = useWorkspaceStore((s) => s.broker)
   const userActualCapitalVnd = useWorkspaceStore((s) => s.userActualCapitalVnd)
+  const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
+  const routineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
   const replay = useWorkspaceStore((s) => s.replay)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
@@ -27,58 +30,133 @@ export const TradePlannerModal: React.FC = () => {
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
+  const hydratedDraftKeyRef = useRef<string | null>(null)
+  const awaitingBrokerPriceTickerRef = useRef<string | null>(null)
+  const isBlindUnrevealed = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
+  const realShield = !isBlindUnrevealed && realPortfolioOverview?.shield.synced ? realPortfolioOverview.shield : null
 
   const ticker = draft?.ticker || activePane.ticker
+  const brokerMatchesTicker = Boolean(
+    broker && broker.ticker.toUpperCase() === ticker.toUpperCase(),
+  )
   const [side, setSide] = useState<'LONG' | 'SHORT'>('LONG')
   const [equity, setEquity] = useState('500000000')
   const [availableCash, setAvailableCash] = useState('500000000')
   const [riskPct, setRiskPct] = useState('1.5')
-  const [maxPosPct, setMaxPosPct] = useState('35')
+  const [maxPosPct, setMaxPosPct] = useState('20')
   const [entryPrice, setEntryPrice] = useState('')
   const [stopLoss, setStopLoss] = useState('')
   const [targetPrice, setTargetPrice] = useState('')
   const [plan, setPlan] = useState<TradePlanResponseDto | null>(null)
+  const [dejaVuVerdict, setDejaVuVerdict] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
     const dlg = dialogRef.current
     if (!dlg) return
-    if (open) {
-      if (!dlg.open) dlg.showModal()
-      const customCap = draft?.accountEquity ?? userActualCapitalVnd
-      const baseEq =
-        customCap && customCap > 0
-          ? customCap
-          : broker?.metrics.equity && broker.metrics.equity > 0
-            ? broker.metrics.equity
-            : 500_000_000
-      const baseCash =
-        customCap && customCap > 0
-          ? customCap
-          : broker?.metrics.cash_balance && broker.metrics.cash_balance > 0
-            ? broker.metrics.cash_balance
-            : baseEq
-      const mark = broker?.markPrice && broker.markPrice > 0 ? broker.markPrice : 100_000
-      setSide(draft?.side ?? 'LONG')
-      setEquity(String(Math.round(baseEq)))
-      setAvailableCash(String(Math.round(baseCash)))
-      const ent = draft?.entryPrice ?? mark
-      const fmtDefaultLevel = (v: number) => (ent < 1_000 ? Number(v.toFixed(2)) : Math.round(v))
-      setEntryPrice(String(ent))
-      setStopLoss(String(draft?.stopLoss ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 1.05 : 0.94))))
-      setTargetPrice(String(draft?.targetPrice ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 0.90 : 1.15))))
-    } else if (dlg.open) {
-      dlg.close()
+    if (!open) {
+      hydratedDraftKeyRef.current = null
+      awaitingBrokerPriceTickerRef.current = null
+      if (dlg.open) dlg.close()
+      return
     }
+    if (!dlg.open) dlg.showModal()
+
+    const draftKey = JSON.stringify([
+      ticker.toUpperCase(),
+      draft?.side ?? null,
+      draft?.entryPrice ?? null,
+      draft?.stopLoss ?? null,
+      draft?.targetPrice ?? null,
+      draft?.accountEquity ?? null,
+    ])
+    if (hydratedDraftKeyRef.current === draftKey) return
+    hydratedDraftKeyRef.current = draftKey
+
+    const customCap =
+      draft?.accountEquity ??
+      (realShield && realShield.navVnd > 0 ? realShield.navVnd : userActualCapitalVnd)
+    const baseEq =
+      customCap && customCap > 0
+        ? customCap
+        : broker?.metrics.equity && broker.metrics.equity > 0
+          ? broker.metrics.equity
+          : 500_000_000
+    const baseCash =
+      draft?.accountEquity && draft.accountEquity > 0
+        ? draft.accountEquity
+        : realShield && realShield.cashVnd >= 0 && realShield.navVnd > 0
+          ? Math.max(realShield.cashVnd, 0)
+          : userActualCapitalVnd && userActualCapitalVnd > 0
+            ? userActualCapitalVnd
+            : broker?.metrics.cash_balance && broker.metrics.cash_balance > 0
+              ? broker.metrics.cash_balance
+              : baseEq
+
+    setSide(draft?.side ?? 'LONG')
+    setEquity(String(Math.round(baseEq)))
+    setAvailableCash(String(Math.round(baseCash > 0 ? baseCash : baseEq)))
+    if (realShield && realShield.maxSymbolAllocationPct > 0) {
+      setMaxPosPct(String(Math.round(realShield.maxSymbolAllocationPct)))
+    } else {
+      setMaxPosPct('20')
+    }
+
+    const matchedMark =
+      brokerMatchesTicker && broker?.markPrice && broker.markPrice > 0
+        ? broker.markPrice
+        : null
+    if (draft?.entryPrice == null && matchedMark === null) {
+      awaitingBrokerPriceTickerRef.current = ticker.toUpperCase()
+    } else {
+      awaitingBrokerPriceTickerRef.current = null
+    }
+    const ent = draft?.entryPrice ?? matchedMark ?? 100_000
+    const fmtDefaultLevel = (v: number) => (ent < 1_000 ? Number(v.toFixed(2)) : Math.round(v))
+    setEntryPrice(String(ent))
+    setStopLoss(
+      String(draft?.stopLoss ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 1.05 : 0.94))),
+    )
+    setTargetPrice(
+      String(draft?.targetPrice ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 0.90 : 1.15))),
+    )
   }, [
     open,
+    ticker,
     draft,
+    realShield,
     userActualCapitalVnd,
+    brokerMatchesTicker,
     broker?.metrics.equity,
     broker?.metrics.cash_balance,
     broker?.markPrice,
   ])
+
+  // When opened via cross-symbol chip without explicit `draft.entryPrice`, populate `markPrice` once `broker` switches to `ticker`
+  useEffect(() => {
+    if (
+      !open ||
+      awaitingBrokerPriceTickerRef.current !== ticker.toUpperCase() ||
+      !brokerMatchesTicker ||
+      !broker?.markPrice ||
+      broker.markPrice <= 0
+    ) {
+      return
+    }
+    awaitingBrokerPriceTickerRef.current = null
+    const ent = broker.markPrice
+    const fmtDefaultLevel = (v: number) => (ent < 1_000 ? Number(v.toFixed(2)) : Math.round(v))
+    setEntryPrice(String(ent))
+    setStopLoss(
+      String(draft?.stopLoss ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 1.05 : 0.94))),
+    )
+    setTargetPrice(
+      String(draft?.targetPrice ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 0.90 : 1.15))),
+    )
+  }, [open, ticker, brokerMatchesTicker, broker?.markPrice, draft?.side, draft?.stopLoss, draft?.targetPrice])
 
   useEffect(() => {
     const dlg = dialogRef.current
@@ -124,7 +202,7 @@ export const TradePlannerModal: React.FC = () => {
           entryPrice: ent,
           stopLoss: sl,
           targetPrice: tp,
-          referencePrice: broker?.vnBand?.reference ?? null,
+          referencePrice: brokerMatchesTicker ? (broker?.vnBand?.reference ?? null) : null,
           entryTimestampMs:
             effectiveEntryTimestampMs !== null && Number.isFinite(effectiveEntryTimestampMs)
               ? effectiveEntryTimestampMs
@@ -158,11 +236,63 @@ export const TradePlannerModal: React.FC = () => {
     entryPrice,
     stopLoss,
     targetPrice,
+    brokerMatchesTicker,
     broker?.vnBand?.reference,
     replay?.active,
     replay?.cutoffTimestampMs,
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
+    yumekoAsOf,
+  ])
+
+  // Evaluate Pre-Trade Deja-Vu Guard (< 10ms) against 2021–2026 real trade history + real portfolio
+  useEffect(() => {
+    if (!open || isBlindUnrevealed || replay?.active) {
+      setDejaVuVerdict(null)
+      return
+    }
+    const ent = Number(entryPrice)
+    const sl = Number(stopLoss)
+    const tp = Number(targetPrice)
+    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(routineStatus, yumekoAsOf)
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void api
+        .companionEvaluatePretradeGuard({
+          symbol: ticker,
+          side: side === 'SHORT' ? 'SELL' : 'BUY',
+          entryPrice: Number.isFinite(ent) && ent > 0 ? ent : null,
+          stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
+          targetPrice: Number.isFinite(tp) && tp > 0 ? tp : null,
+          quantity: plan?.plannedQuantity && plan.plannedQuantity > 0 ? plan.plannedQuantity : null,
+          nineBallCeiling: macroOverrides.nineBallCeiling,
+          guardChangeAlert: macroOverrides.guardChangeAlert,
+          asOf: yumekoAsOf ?? null,
+        })
+        .then((res) => {
+          if (!cancelled) setDejaVuVerdict(res)
+        })
+        .catch(() => {
+          if (!cancelled) setDejaVuVerdict(null)
+        })
+    }, 90)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    open,
+    isBlindUnrevealed,
+    replay?.active,
+    ticker,
+    side,
+    entryPrice,
+    stopLoss,
+    targetPrice,
+    plan?.plannedQuantity,
+    routineStatus?.tradingDate,
+    routineStatus?.nineBallCeilingCode,
+    routineStatus?.guardChangeAlert,
     yumekoAsOf,
   ])
 
@@ -223,8 +353,10 @@ export const TradePlannerModal: React.FC = () => {
         })
       }
       if (latestSnap) setBrokerSnapshot(latestSnap)
-      const isBlindUnrevealed = Boolean(replay?.blindDrill?.enabled && !replay.blindDrill.revealed)
-      if (!isBlindUnrevealed) {
+      const isBlindNow = Boolean(
+        replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+      )
+      if (!isBlindNow) {
         await createNewAlert(
           ticker,
           'cross_below',
@@ -273,6 +405,36 @@ export const TradePlannerModal: React.FC = () => {
       </div>
 
       <div className="p-4 space-y-3 overflow-y-auto tv-scroll max-h-[75vh]">
+        {realShield && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded text-[11px] tabular-nums"
+            style={{
+              backgroundColor: 'color-mix(in srgb, #2962FF 10%, var(--tv-bg-elevated))',
+              border: '1px solid color-mix(in srgb, #2962FF 35%, var(--tv-border))',
+            }}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Wallet className="w-3.5 h-3.5 text-[#2962FF]" />
+              <span>
+                Đã nạp Danh mục thật: <strong>NAV {fmtMoney(realShield.navVnd, true)}</strong> · Tiền mặt{' '}
+                <strong>{fmtMoney(realShield.cashVnd, true)}</strong> ({realShield.cashRatioPct.toFixed(1)}%) · Trần{' '}
+                <strong>{Math.round(realShield.maxSymbolAllocationPct)}%</strong>/mã
+              </span>
+            </span>
+            <button
+              type="button"
+              className="tv-btn h-5 px-2 text-[10.5px] text-[#2962FF]"
+              onClick={() => {
+                setEquity(String(Math.round(realShield.navVnd)))
+                setAvailableCash(String(Math.round(Math.max(realShield.cashVnd, 0))))
+                setMaxPosPct(String(Math.round(realShield.maxSymbolAllocationPct || 20)))
+              }}
+            >
+              Áp lại vốn thật
+            </button>
+          </div>
+        )}
+
         {/* Direction & Capital Inputs */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
           <label className="space-y-1">
@@ -474,6 +636,59 @@ export const TradePlannerModal: React.FC = () => {
               </div>
             )}
           </>
+        )}
+
+        {/* Pre-Trade Deja-Vu Guard (2021–2026 Personal Mistake & Allocation Gate) */}
+        {dejaVuVerdict && (
+          <div
+            data-testid="pretrade-deja-vu-banner"
+            className="p-2.5 rounded space-y-1.5 text-[11px]"
+            style={{
+              backgroundColor:
+                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                  ? 'rgba(242, 54, 69, 0.11)'
+                  : dejaVuVerdict.severity === 'CAUTION'
+                    ? 'rgba(251, 192, 45, 0.12)'
+                    : 'rgba(8, 153, 129, 0.10)',
+              border:
+                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                  ? '1px solid rgba(242, 54, 69, 0.45)'
+                  : dejaVuVerdict.severity === 'CAUTION'
+                    ? '1px solid rgba(251, 192, 45, 0.45)'
+                    : '1px solid rgba(8, 153, 129, 0.40)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {dejaVuVerdict.passedClean ? (
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
+                ) : (
+                  <ShieldAlert
+                    className="w-3.5 h-3.5"
+                    style={{
+                      color:
+                        dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                          ? '#F23645'
+                          : '#FBC02D',
+                    }}
+                  />
+                )}
+                <span>Còi Gác Cổng Vết Xe Đổ 2021–2026 ({dejaVuVerdict.severity})</span>
+              </span>
+              <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                Tỷ trọng mã: <strong>{dejaVuVerdict.currentSymbolWeightPct.toFixed(1)}%</strong> →{' '}
+                <strong>{dejaVuVerdict.projectedSymbolWeightPct.toFixed(1)}%</strong> / trần{' '}
+                {dejaVuVerdict.maxSymbolAllocationPct.toFixed(0)}% · Đang giữ{' '}
+                <strong>
+                  {dejaVuVerdict.openHoldingsCount}/{dejaVuVerdict.nineBallMaxHoldings}
+                </strong>{' '}
+                mã
+              </span>
+            </div>
+            <div style={{ color: 'var(--tv-text-primary)' }}>
+              <FormattedAgentMarkdown text={dejaVuVerdict.bannerMarkdownVi} />
+            </div>
+          </div>
         )}
       </div>
 

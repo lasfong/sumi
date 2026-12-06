@@ -28,6 +28,7 @@ use sumi_cli::sync_cmd::{
 use sumi_yumeko_bridge::{YumekoReadOnlyBridge, render_kt01_markdown};
 
 fn main() -> ExitCode {
+    sumi_data::ensure_rustls_crypto_provider();
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 {
         print_help();
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         "prewarm" => run_prewarm_cmd(&args[2..]),
         "sync-eod" => run_sync_eod_cmd(&args[2..]),
         "sync-pit-bctc" => run_sync_pit_bctc_cmd(&args[2..]),
+        "sync-portfolio" => run_sync_portfolio_cmd(&args[2..]),
         "autonomous-sim" => run_autonomous_sim_cmd(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {other}\n");
@@ -1305,12 +1307,181 @@ fn build_acceptance_summary_json(
     })
 }
 
+fn run_sync_portfolio_cmd(args: &[String]) -> ExitCode {
+    if has_flag(args, &["--help", "-h", "help"]) {
+        println!(
+            "Usage: sumi sync-portfolio [--full] [--no-backfill] [--offline] [--db <path>] [--data-dir <path>] [--json]\n\
+             \n\
+             Synchronizes Read-Only Doraemi /personal/v1/portfolio/* (NAV, cash, holdings, 2021..2026\n\
+             broker transactions, dividends, advisor profile) into sumi_agent_memory.sqlite, backfills\n\
+             missing 1D (Splits & Unadjusted) candles, and evaluates Dual-Plane mistake forensics."
+        );
+        return ExitCode::SUCCESS;
+    }
+    let force_full = has_flag(args, &["--full", "-f"]);
+    let no_backfill = has_flag(args, &["--no-backfill"]);
+    let offline = has_flag(args, &["--offline"]);
+    let want_json = has_flag(args, &["--json"]);
+    let db_override = flag_val(args, &["--db"]).map(PathBuf::from);
+    let data_dir_override = flag_val(args, &["--data-dir"]).map(PathBuf::from);
+
+    let market_db_path = db_override.unwrap_or_else(sumi_cli::engine::default_market_db_path);
+    let market_store = sumi_data::SqliteMarketStore::open(&market_db_path).ok();
+    let brain_dir = sumi_agent_memory::default_agent_brain_dir(data_dir_override.as_deref());
+    let mem = match sumi_agent_memory::SumiAgentMemoryStore::open(&brain_dir, None) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("sumi sync-portfolio memory open error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if offline {
+        let as_of = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let shield = match mem.evaluate_personal_holding_shield(market_store.as_ref(), &as_of) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("sumi sync-portfolio offline shield error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let forensics = match mem.compute_personal_forensics(
+            market_store.as_ref(),
+            Some(&YumekoReadOnlyBridge::discover_default()),
+            &as_of,
+            true,
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("sumi sync-portfolio offline forensics error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if want_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mode": "offline_cached",
+                    "shield": shield,
+                    "fingerprint": forensics.fingerprint,
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            println!("{}", shield.summary_vi);
+            println!(
+                "  2021–2026 Campaigns: {} (Discipline Leak: -{:.1}M VND)",
+                forensics.fingerprint.total_equity_campaigns,
+                forensics.fingerprint.total_discipline_leak_vnd / 1_000_000.0
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let (prev_rev, last_dt, _) = mem.last_synced_personal_meta().unwrap_or((None, None, 0));
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Tokio runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let sync_res = rt.block_on(async {
+        let feed_opt = if no_backfill {
+            None
+        } else {
+            Some(sumi_data::TradingViewFeed::new(Default::default()))
+        };
+        let prov_ref: Option<&dyn sumi_data::MarketDataProvider> = feed_opt
+            .as_ref()
+            .map(|f| f as &dyn sumi_data::MarketDataProvider);
+        sumi_data::personal_gateway::sync_personal_portfolio_from_doraemi(
+            None,
+            prev_rev.as_deref(),
+            last_dt.as_deref(),
+            force_full,
+            market_store.as_ref(),
+            prov_ref,
+        )
+        .await
+    });
+
+    let bundle = match sync_res {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("sumi sync-portfolio error [{}]: {}", err.code, err.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let summary = match mem.persist_personal_gateway_bundle(&bundle) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("sumi sync-portfolio persist error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let forensics = mem
+        .compute_personal_forensics(
+            market_store.as_ref(),
+            Some(&YumekoReadOnlyBridge::discover_default()),
+            &summary.as_of,
+            true,
+        )
+        .ok();
+
+    if want_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "syncSummary": summary,
+                "fingerprint": forensics.as_ref().map(|f| &f.fingerprint),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!(
+            "Synced Real Portfolio & 2021–2026 History (Read-Only, borrowed_yumeko={}):",
+            summary.borrowed_from_yumeko_vault
+        );
+        println!(
+            "  As of: {} | NAV: {:.1}M VND | Cash: {:.1}M VND | Open Holdings: {}",
+            summary.as_of,
+            summary.nav_vnd / 1_000_000.0,
+            summary.cash_vnd / 1_000_000.0,
+            summary.open_holdings_count
+        );
+        println!(
+            "  Stored Transactions: {} (pages_fetched={}, full_resync={}) | Backfilled 1D: {}",
+            summary.total_transactions_stored,
+            summary.pages_fetched,
+            summary.full_resync_performed,
+            summary.backfilled_symbols.len()
+        );
+        if let Some(f) = forensics {
+            println!(
+                "  Forensics 2021–2026: {} equity campaigns | Compliance: {:.1}% | Discipline Leak: -{:.1}M VND",
+                f.fingerprint.total_equity_campaigns,
+                f.fingerprint.overall_compliance_rate_pct,
+                f.fingerprint.total_discipline_leak_vnd / 1_000_000.0
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn print_help() {
     println!(
         "Sumi Supercharts v{} — Headless QMV KT01 CLI & MCP Server\n\
          \n\
          COMMANDS:\n\
-           sumi mcp | --mcp-serve                                Start JSON-RPC 2.0 stdio MCP server (20 tools)\n\
+           sumi mcp | --mcp-serve [--readonly]                   Start JSON-RPC 2.0 stdio MCP server (24 tools)\n\
+           sumi sync-portfolio [--full] [--no-backfill]          Sync Read-Only Doraemi real portfolio & 2021–2026\n\
+                               [--offline] [--db <path>] [--json] trade history + Dual-Plane mistake forensics\n\
            sumi sync-eod [--scope ALL_VN|QMV60] [--bars 120]     Sync 15:05 EOD close (VNINDEX Master Clock + Splits +\n\
                          [--max-symbols 500] [--sync-bctc]       Unadjusted + PIT BCTC check) & print T+1 Order Sheet\n\
            sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\

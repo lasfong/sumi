@@ -3,16 +3,18 @@ import * as api from '../api/tauri'
 import { useWorkspaceStore } from '../store/workspaceStore'
 
 describe('Sumi v3.2 Milestones M6 & M7 — Sumi Agent Co-Pilot, Blind Anti-Spoiler, Dojo & Arena', () => {
-  it('exposes 12 canonical QMV × Medio × Nukida skills and toggles ⌘J Sumi Agent drawer state', async () => {
+  it('exposes 14 canonical QMV × Medio × Nukida + Personal Coach skills and toggles ⌘J Sumi Agent drawer state', async () => {
     const st = await api.agentGetStatus()
-    expect(st.canonicalSkillCount).toBe(12)
+    expect(st.canonicalSkillCount).toBe(14)
     expect(st.catalog.models.length).toBeGreaterThanOrEqual(3)
 
     const lab = await api.agentListSkillsAndProposals()
-    expect(lab.skills.length).toBe(12)
+    expect(lab.skills.length).toBe(14)
     expect(lab.skills.some((s) => s.name === 'pa-medio-keylevel-structure')).toBe(true)
     expect(lab.skills.some((s) => s.name === 'pa-nukida-123bo-execution')).toBe(true)
     expect(lab.skills.some((s) => s.name === 'unified-qmv-pa-synthesis')).toBe(true)
+    expect(lab.skills.some((s) => s.name === 'sumi-app-onboarding-mentor')).toBe(true)
+    expect(lab.skills.some((s) => s.name === 'sumi-personal-habit-and-mistake-coach')).toBe(true)
 
     expect(useWorkspaceStore.getState().sumiAgentOpen).toBe(false)
     useWorkspaceStore.getState().toggleSumiAgentDrawer()

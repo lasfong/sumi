@@ -17,6 +17,12 @@ import type {
   BrokerStateSnapshot,
   CafeFImportSummary,
   ChecklistState,
+  CompanionChatMessageDto,
+  CompanionGuideChapterDto,
+  CompanionPortfolioOverviewDto,
+  CompanionReminderItemDto,
+  CompanionRoutinePrefsDto,
+  CompanionRoutineStatusDto,
   CompareSeriesResponse,
   CorporateEventMarker,
   CorporateSafetyAuditDto,
@@ -46,9 +52,13 @@ import type {
   MonteCarloResponse,
   NukidaFactorAuditRecordDto,
   ParameterSweepResponseDto,
+  PersonalForensicsFullReportDto,
+  PersonalPortfolioSyncSummaryDto,
   PortfolioBacktestInput,
   PortfolioBacktestResponse,
   PresetsBattleResponseDto,
+  PreTradeDejaVuGuardVerdictDto,
+  PreTradeGuardQueryDto,
   PrewarmReportDto,
   PriceAlertRecord,
   QmvPaCopilotResponseDto,
@@ -1370,6 +1380,7 @@ export async function agentRunArenaDuel(params: {
   ticker: string
   interval: IntervalKey | string
   useJournalTrades?: boolean
+  useRealHistory?: boolean | null
   userPlaybook?: string | null
   agentPlaybook?: string | null
   asOfDate?: string | null
@@ -1379,6 +1390,7 @@ export async function agentRunArenaDuel(params: {
     ticker: params.ticker,
     interval: String(params.interval),
     useJournalTrades: Boolean(params.useJournalTrades),
+    useRealHistory: params.useRealHistory ?? null,
     userPlaybook: params.userPlaybook ?? null,
     agentPlaybook: params.agentPlaybook ?? null,
     asOfDate: params.asOfDate ?? null,
@@ -1497,4 +1509,142 @@ export async function autonomousInspectorRunLive(
     dialect: dialect ?? null,
     useYumekoQmvReal: useYumekoQmvReal ?? null,
   })
+}
+
+// ─── Sumi v3.4.0: Personal Trading Coach & Daily Companion ───────────────────
+
+export async function agentListCompanionChat(limit = 120): Promise<CompanionChatMessageDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.agentListCompanionChat()
+  return invoke<CompanionChatMessageDto[]>('agent_list_companion_chat_cmd', { limit })
+}
+
+export async function agentClearCompanionChat(): Promise<number> {
+  if (!isTauriRuntime()) return webFallbackApi.agentClearCompanionChat()
+  return invoke<number>('agent_clear_companion_chat_cmd')
+}
+
+export async function companionSyncRealPortfolio(params?: {
+  forceFull?: boolean
+  backfillCandles?: boolean
+}): Promise<PersonalPortfolioSyncSummaryDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionSyncRealPortfolio()
+  return invoke<PersonalPortfolioSyncSummaryDto>('companion_sync_real_portfolio_cmd', {
+    forceFull: params?.forceFull ?? false,
+    backfillCandles: params?.backfillCandles ?? true,
+  })
+}
+
+export async function companionGetRealPortfolioShield(
+  asOf?: string | null,
+): Promise<CompanionPortfolioOverviewDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionGetRealPortfolioShield()
+  return invoke<CompanionPortfolioOverviewDto>('companion_get_real_portfolio_shield_cmd', {
+    asOf: asOf ?? null,
+  })
+}
+
+export async function companionGetForensicsReport(params?: {
+  asOf?: string | null
+  yearFilter?: number | null
+  mistakeCodeFilter?: string | null
+}): Promise<PersonalForensicsFullReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionGetForensicsReport()
+  return invoke<PersonalForensicsFullReportDto>('companion_get_forensics_report_cmd', {
+    asOf: params?.asOf ?? null,
+    yearFilter: params?.yearFilter ?? null,
+    mistakeCodeFilter: params?.mistakeCodeFilter ?? null,
+  })
+}
+
+export function resolvePretradeRoutineMacroOverrides(
+  routineStatus:
+    | Pick<CompanionRoutineStatusDto, 'tradingDate' | 'nineBallCeilingCode' | 'guardChangeAlert'>
+    | null
+    | undefined,
+  yumekoAsOf: string | null | undefined,
+): { nineBallCeiling?: string; guardChangeAlert?: boolean } {
+  const trimmedAsOf = yumekoAsOf?.trim() || null
+  if (!routineStatus) {
+    return { nineBallCeiling: undefined, guardChangeAlert: undefined }
+  }
+  if (trimmedAsOf && trimmedAsOf !== routineStatus.tradingDate) {
+    return { nineBallCeiling: undefined, guardChangeAlert: undefined }
+  }
+  return {
+    nineBallCeiling: routineStatus.nineBallCeilingCode || undefined,
+    guardChangeAlert: routineStatus.guardChangeAlert,
+  }
+}
+
+export async function companionEvaluatePretradeGuard(
+  query: PreTradeGuardQueryDto,
+): Promise<PreTradeDejaVuGuardVerdictDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionEvaluatePretradeGuard(query)
+  return invoke<PreTradeDejaVuGuardVerdictDto>('companion_evaluate_pretrade_guard_cmd', { query })
+}
+
+export async function companionGetRoutineStatus(params?: {
+  nineBallCeiling?: string | null
+  guardChangeAlert?: boolean
+  dispatchDueNotifications?: boolean
+}): Promise<CompanionRoutineStatusDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionGetRoutineStatus()
+  return invoke<CompanionRoutineStatusDto>('companion_get_routine_status_cmd', {
+    nineBallCeiling: params?.nineBallCeiling ?? null,
+    guardChangeAlert: params?.guardChangeAlert ?? null,
+    dispatchDueNotifications: params?.dispatchDueNotifications ?? false,
+  })
+}
+
+export async function companionRecordChecklistAction(params: {
+  actionStep: string
+  eod5sChoice?: string | null
+  topMistakeCode?: string | null
+  tradingDate?: string | null
+}): Promise<CompanionRoutinePrefsDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionRecordChecklistAction()
+  return invoke<CompanionRoutinePrefsDto>('companion_record_checklist_action_cmd', {
+    actionStep: params.actionStep,
+    eod5sChoice: params.eod5sChoice ?? null,
+    topMistakeCode: params.topMistakeCode ?? null,
+    tradingDate: params.tradingDate ?? null,
+  })
+}
+
+export async function companionScheduleNaturalReminder(params: {
+  prompt: string
+  symbol?: string | null
+  whenIct?: string | null
+}): Promise<CompanionReminderItemDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.companionScheduleNaturalReminder(params.prompt, params.symbol)
+  }
+  return invoke<CompanionReminderItemDto>('companion_schedule_natural_reminder_cmd', {
+    prompt: params.prompt,
+    symbol: params.symbol ?? null,
+    whenIct: params.whenIct ?? null,
+  })
+}
+
+export async function companionDismissReminder(reminderId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true
+  return invoke<boolean>('companion_dismiss_reminder_cmd', { reminderId })
+}
+
+export async function companionUpdateRoutinePrefs(params: {
+  calmModeIntraday?: boolean | null
+  macosNotificationsEnabled?: boolean | null
+  telegramNotificationsEnabled?: boolean | null
+}): Promise<CompanionRoutinePrefsDto> {
+  if (!isTauriRuntime()) return webFallbackApi.companionRecordChecklistAction()
+  return invoke<CompanionRoutinePrefsDto>('companion_update_routine_prefs_cmd', {
+    calmModeIntraday: params.calmModeIntraday ?? null,
+    macosNotificationsEnabled: params.macosNotificationsEnabled ?? null,
+    telegramNotificationsEnabled: params.telegramNotificationsEnabled ?? null,
+  })
+}
+
+export async function companionListGuides(): Promise<CompanionGuideChapterDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.companionListGuides()
+  return invoke<CompanionGuideChapterDto[]>('companion_list_guides_cmd')
 }

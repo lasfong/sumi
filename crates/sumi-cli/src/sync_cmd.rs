@@ -14,8 +14,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sumi_agent_memory::{
-    ForwardShadowEntryDto, SumiAgentMemoryStore, default_agent_brain_dir,
-    verify_forward_entry_integrity,
+    CompanionRoutineSyncPayloadV1, ForwardShadowEntryDto, SumiAgentMemoryStore,
+    default_agent_brain_dir, verify_forward_entry_integrity,
 };
 use sumi_data::{
     sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir, write_private_file_0600,
@@ -113,6 +113,8 @@ pub struct CliMergeReport {
     pub merged_symbol_flags: usize,
     #[serde(default)]
     pub merged_forward_scorecard: usize,
+    #[serde(default)]
+    pub merged_companion_routine: usize,
     pub applied_tombstones: usize,
 }
 
@@ -585,12 +587,23 @@ fn build_bundle_from_conn(conn: &Connection, device_id: &str) -> Result<BundleEn
         let brain_dir = default_agent_brain_dir(Some(data_dir));
         if brain_dir.join("sumi_agent_memory.sqlite").is_file()
             && let Ok(mem) = SumiAgentMemoryStore::open(&brain_dir, None)
-            && let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync()
-            && !entries.is_empty()
-            && let Ok(entries_val) = serde_json::to_value(&entries)
-            && let Some(obj) = payload.as_object_mut()
         {
-            obj.insert("forwardShadowScorecard".to_owned(), entries_val);
+            if let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync()
+                && !entries.is_empty()
+                && let Ok(entries_val) = serde_json::to_value(&entries)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("forwardShadowScorecard".to_owned(), entries_val);
+            }
+            if let Ok(rt) = mem.export_companion_routine_sync_payload()
+                && (!rt.recent_checklists.is_empty()
+                    || !rt.reminders.is_empty()
+                    || rt.prefs.as_ref().is_some_and(|p| p.updated_at_ms > 0))
+                && let Ok(rt_val) = serde_json::to_value(&rt)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("companionRoutineSync".to_owned(), rt_val);
+            }
         }
     }
     let payload_sha256 = canonical_sha256_value(&payload)?;
@@ -969,6 +982,18 @@ fn merge_bundle_into_conn(
             let mem = SumiAgentMemoryStore::open(&brain_dir, None).map_err(|e| e.to_string())?;
             report.merged_forward_scorecard = mem
                 .merge_forward_shadow_entries_immutable(&entries)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if let Some(rt_val) = bundle.payload.get("companionRoutineSync") {
+        let rt: CompanionRoutineSyncPayloadV1 =
+            serde_json::from_value(rt_val.clone()).map_err(|e| e.to_string())?;
+        if let Some(data_dir) = conn.path().and_then(|p| Path::new(p).parent()) {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            let mem = SumiAgentMemoryStore::open(&brain_dir, None).map_err(|e| e.to_string())?;
+            report.merged_companion_routine = mem
+                .merge_companion_routine_sync_payload(&rt)
                 .map_err(|e| e.to_string())?;
         }
     }

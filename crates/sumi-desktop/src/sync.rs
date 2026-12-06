@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sumi_agent_memory::{
-    ForwardShadowEntryDto, SumiAgentMemoryStore, default_agent_brain_dir,
-    verify_forward_entry_integrity,
+    CompanionRoutineSyncPayloadV1, ForwardShadowEntryDto, SumiAgentMemoryStore,
+    default_agent_brain_dir, verify_forward_entry_integrity,
 };
 use sumi_data::{
     open_url_in_system_browser, sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir,
@@ -157,6 +157,8 @@ pub struct SumiWorkspacePayloadV1 {
     pub symbol_flags: Vec<SymbolFlagRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_shadow_scorecard: Vec<ForwardShadowEntryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_routine_sync: Option<CompanionRoutineSyncPayloadV1>,
     pub tombstones: Vec<SyncTombstoneRecord>,
 }
 
@@ -191,13 +193,22 @@ impl SumiWorkspaceBundleV1 {
             .collect();
 
         let mut forward_shadow_scorecard = Vec::new();
+        let mut companion_routine_sync = None;
         if let Some(data_dir) = store.path().parent() {
             let brain_dir = default_agent_brain_dir(Some(data_dir));
             if brain_dir.join("sumi_agent_memory.sqlite").is_file()
                 && let Ok(mem) = SumiAgentMemoryStore::open(&brain_dir, None)
-                && let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync()
             {
-                forward_shadow_scorecard = entries;
+                if let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync() {
+                    forward_shadow_scorecard = entries;
+                }
+                if let Ok(rt) = mem.export_companion_routine_sync_payload()
+                    && (!rt.recent_checklists.is_empty()
+                        || !rt.reminders.is_empty()
+                        || rt.prefs.as_ref().is_some_and(|p| p.updated_at_ms > 0))
+                {
+                    companion_routine_sync = Some(rt);
+                }
             }
         }
 
@@ -214,6 +225,7 @@ impl SumiWorkspaceBundleV1 {
             saved_screens: store.list_saved_screens()?,
             symbol_flags: store.list_symbol_flags()?,
             forward_shadow_scorecard,
+            companion_routine_sync,
             tombstones: store.list_tombstones()?,
         };
         let payload_val = serde_json::to_value(&payload)?;
@@ -294,6 +306,8 @@ pub struct WorkspaceMergeReport {
     pub merged_symbol_flags: usize,
     #[serde(default)]
     pub merged_forward_scorecard: usize,
+    #[serde(default)]
+    pub merged_companion_routine: usize,
     pub applied_tombstones: usize,
 }
 
@@ -523,6 +537,16 @@ pub fn merge_bundle_into_store(
             .map_err(|e| DesktopError::Validation(e.to_string()))?;
     }
 
+    // 14. Merge Lightweight Companion Routine Sync (`Sumi v3.4.0` Wave 3 — 0 raw broker transactions)
+    if let Some(routine_sync) = &bundle.payload.companion_routine_sync {
+        let brain_dir = default_agent_brain_dir(Some(data_dir));
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        report.merged_companion_routine = mem
+            .merge_companion_routine_sync_payload(routine_sync)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    }
+
     if workspace.list_watchlists()?.is_empty() {
         let _ = workspace.create_watchlist("wl_default", "Danh mục mặc định");
     }
@@ -711,6 +735,8 @@ pub const DORAEMI_SUMI_OAUTH_SCOPES: &[&str] = &[
     "research:write",
     "reports:read",
     "reports:write",
+    "portfolio:read",
+    "personal:read",
     "sync:rw",
 ];
 
@@ -767,6 +793,47 @@ pub struct DoraemiSyncCredentials {
     pub granted_scopes: Vec<String>,
 }
 
+impl DoraemiSyncCredentials {
+    /// Returns deduplicated lowercase effective OAuth scopes combining `scope.split_whitespace()`
+    /// (Yumeko's space-delimited format) with `granted_scopes`.
+    #[must_use]
+    pub fn effective_scopes(&self) -> Vec<String> {
+        let mut out = std::collections::BTreeSet::new();
+        if let Some(ref raw_s) = self.scope {
+            for tok in raw_s.split(|c: char| c.is_whitespace() || c == ',') {
+                let norm = tok.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+        for g in &self.granted_scopes {
+            for tok in g.split(|c: char| c.is_whitespace() || c == ',') {
+                let norm = tok.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[must_use]
+    pub fn has_all_scopes(&self, required: &[&str]) -> bool {
+        if required.is_empty() {
+            return true;
+        }
+        let eff = self.effective_scopes();
+        if eff.iter().any(|s| s == "*") {
+            return true;
+        }
+        required.iter().all(|req| {
+            let target = req.trim().to_ascii_lowercase();
+            eff.iter().any(|g| g == &target)
+        })
+    }
+}
+
 impl std::fmt::Debug for DoraemiSyncCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DoraemiSyncCredentials")
@@ -803,6 +870,14 @@ pub struct DoraemiTransportStatusDto {
     pub auth_mode: Option<String>,
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
+    #[serde(default)]
+    pub has_portfolio_read: bool,
+    #[serde(default)]
+    pub has_personal_read: bool,
+    #[serde(default)]
+    pub personal_scope_upgrade_required: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -873,6 +948,19 @@ pub fn resolve_doraemi_session_with_paths(
     sumi_path: &Path,
     yumeko_path: &Path,
 ) -> Option<ResolvedDoraemiSession> {
+    resolve_doraemi_session_with_paths_requiring_scopes(sumi_path, yumeko_path, &[])
+}
+
+/// Scope-aware Doraemi session resolver (`Sumi v3.4.0` Wave 1):
+/// Prevents `Session Shadowing` by automatically borrowing Yumeko's `0-Login VaultEnvelopeV1`
+/// session when Sumi's standalone vault holds an older session lacking `required_scopes`
+/// (e.g. `&["personal:read"]`).
+#[must_use]
+pub fn resolve_doraemi_session_with_paths_requiring_scopes(
+    sumi_path: &Path,
+    yumeko_path: &Path,
+    required_scopes: &[&str],
+) -> Option<ResolvedDoraemiSession> {
     let sumi_session = if sumi_path.is_file() {
         read_vault_json_readonly::<DoraemiSyncCredentials>(sumi_path, DORAEMI_VAULT_AAD)
             .ok()
@@ -903,6 +991,17 @@ pub fn resolve_doraemi_session_with_paths(
 
     match (sumi_session, yumeko_session) {
         (Some(sumi_s), Some(yk_s)) => {
+            let sumi_scope_ok = sumi_s.creds.has_all_scopes(required_scopes);
+            let yk_scope_ok = yk_s.creds.has_all_scopes(required_scopes);
+            if !sumi_scope_ok && yk_scope_ok {
+                return Some(yk_s);
+            }
+            if sumi_scope_ok && !yk_scope_ok {
+                return Some(sumi_s);
+            }
+            if !sumi_scope_ok && !yk_scope_ok && !required_scopes.is_empty() {
+                return None;
+            }
             let sumi_needs = token_needs_refresh(&sumi_s.creds);
             let yk_needs = token_needs_refresh(&yk_s.creds);
             if sumi_needs && !yk_needs {
@@ -923,10 +1022,21 @@ pub fn resolve_doraemi_session_with_paths(
             }
             Some(sumi_s)
         }
-        (Some(sumi_s), None) => Some(sumi_s),
-        (None, Some(yk_s)) => Some(yk_s),
+        (Some(sumi_s), None) => sumi_s
+            .creds
+            .has_all_scopes(required_scopes)
+            .then_some(sumi_s),
+        (None, Some(yk_s)) => yk_s.creds.has_all_scopes(required_scopes).then_some(yk_s),
         (None, None) => None,
     }
+}
+
+#[must_use]
+pub fn resolve_doraemi_session_requiring_scopes(
+    required_scopes: &[&str],
+) -> Option<ResolvedDoraemiSession> {
+    let (sumi_p, yumeko_p) = default_credential_paths();
+    resolve_doraemi_session_with_paths_requiring_scopes(&sumi_p, &yumeko_p, required_scopes)
 }
 
 fn default_credential_paths() -> (PathBuf, PathBuf) {
@@ -951,27 +1061,47 @@ pub fn inspect_doraemi_transport_status_with_paths(
     yumeko_path: &Path,
 ) -> DoraemiTransportStatusDto {
     if let Some(session) = resolve_doraemi_session_with_paths(sumi_path, yumeko_path) {
-        let has_rt = session
+        let personal_scoped = resolve_doraemi_session_with_paths_requiring_scopes(
+            sumi_path,
+            yumeko_path,
+            &["personal:read"],
+        );
+        let eff_session = personal_scoped.unwrap_or(session);
+        let granted_scopes = eff_session.creds.effective_scopes();
+        let has_portfolio_read = eff_session.creds.has_all_scopes(&["portfolio:read"]);
+        let has_personal_read = eff_session.creds.has_all_scopes(&["personal:read"]);
+        let personal_scope_upgrade_required = !has_personal_read;
+        let has_rt = eff_session
             .creds
             .refresh_token
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let note = if session.borrowed_from_yumeko {
-            "Đã tự động mượn phiên Google SSO từ Kho Phiên Chung Yumeko (VaultEnvelopeV1 AES-256-GCM · 0-Login). Sẵn sàng đẩy/kéo sumi_workspace_bundle & sumi_kt01_verdict qua Doraemi /sync/v1.".to_owned()
+        let note = if eff_session.borrowed_from_yumeko {
+            if has_personal_read {
+                "Đã tự động mượn phiên Google SSO từ Kho Phiên Chung Yumeko (VaultEnvelopeV1 AES-256-GCM · 0-Login · có personal:read). Sẵn sàng đồng bộ Danh mục thật 2021–2026 & /sync/v1.".to_owned()
+            } else {
+                "Đã mượn phiên từ Kho Phiên Chung Yumeko nhưng chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm bên dưới để đồng bộ Danh mục thật 2021–2026.".to_owned()
+            }
+        } else if has_personal_read {
+            "Đã đăng nhập Doraemi OAuth 2.1 độc lập (vn.qmv.sumi.desktop · có personal:read). Sẵn sàng đồng bộ Danh mục thật 2021–2026 & /sync/v1.".to_owned()
         } else {
-            "Đã đăng nhập Doraemi OAuth 2.1 độc lập (vn.qmv.sumi.desktop). Sẵn sàng đồng bộ đám mây qua Doraemi /sync/v1 (Migration 0006).".to_owned()
+            "Phiên Sumi OAuth 2.1 hiện chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm để đồng bộ Danh mục thật 2021–2026.".to_owned()
         };
         return DoraemiTransportStatusDto {
             configured: true,
-            source_file: Some(session.source_path.display().to_string()),
-            base_url: Some(session.creds.base_url),
+            source_file: Some(eff_session.source_path.display().to_string()),
+            base_url: Some(eff_session.creds.base_url),
             migration_0006_required_note: note,
             ready_for_cloud_push: true,
-            borrowed_from_yumeko: session.borrowed_from_yumeko,
-            vault_encrypted: session.vault_encrypted,
+            borrowed_from_yumeko: eff_session.borrowed_from_yumeko,
+            vault_encrypted: eff_session.vault_encrypted,
             has_refresh_token: has_rt,
-            auth_mode: Some(session.creds.auth_mode),
-            expires_at: session.creds.expires_at,
+            auth_mode: Some(eff_session.creds.auth_mode),
+            expires_at: eff_session.creds.expires_at,
+            granted_scopes,
+            has_portfolio_read,
+            has_personal_read,
+            personal_scope_upgrade_required,
         };
     }
 
@@ -986,6 +1116,10 @@ pub fn inspect_doraemi_transport_status_with_paths(
         has_refresh_token: false,
         auth_mode: None,
         expires_at: None,
+        granted_scopes: Vec::new(),
+        has_portfolio_read: false,
+        has_personal_read: false,
+        personal_scope_upgrade_required: false,
     }
 }
 
@@ -1163,6 +1297,7 @@ async fn perform_oauth_refresh_locked(
         .append_pair("refresh_token", rt)
         .finish();
 
+    sumi_data::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none());
@@ -1348,18 +1483,61 @@ pub async fn ensure_fresh_doraemi_session(
     ensure_fresh_doraemi_session_with_failed_token(explicit_paths, force_refresh, None).await
 }
 
+pub async fn ensure_fresh_doraemi_session_requiring_scopes(
+    explicit_paths: Option<(&Path, &Path)>,
+    required_scopes: &[&str],
+    force_refresh: bool,
+) -> DesktopResult<ResolvedDoraemiSession> {
+    ensure_fresh_doraemi_session_requiring_scopes_with_failed_token(
+        explicit_paths,
+        required_scopes,
+        force_refresh,
+        None,
+    )
+    .await
+}
+
 pub async fn ensure_fresh_doraemi_session_with_failed_token(
     explicit_paths: Option<(&Path, &Path)>,
+    force_refresh: bool,
+    failed_access_token: Option<&str>,
+) -> DesktopResult<ResolvedDoraemiSession> {
+    ensure_fresh_doraemi_session_requiring_scopes_with_failed_token(
+        explicit_paths,
+        &[],
+        force_refresh,
+        failed_access_token,
+    )
+    .await
+}
+
+pub async fn ensure_fresh_doraemi_session_requiring_scopes_with_failed_token(
+    explicit_paths: Option<(&Path, &Path)>,
+    required_scopes: &[&str],
     force_refresh: bool,
     failed_access_token: Option<&str>,
 ) -> DesktopResult<ResolvedDoraemiSession> {
     let (def_sumi, def_yumeko) = default_credential_paths();
     let (sumi_p, yumeko_p) = explicit_paths.unwrap_or((&def_sumi, &def_yumeko));
 
-    let initial = resolve_doraemi_session_with_paths(sumi_p, yumeko_p).ok_or_else(|| {
-        DesktopError::Validation(
-            "Chưa có phiên đăng nhập Doraemi. Hãy đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc bấm Đăng nhập Google SSO ngay trong Sumi.".to_owned(),
-        )
+    let initial = resolve_doraemi_session_with_paths_requiring_scopes(
+        sumi_p,
+        yumeko_p,
+        required_scopes,
+    )
+    .ok_or_else(|| {
+        if !required_scopes.is_empty()
+            && resolve_doraemi_session_with_paths(sumi_p, yumeko_p).is_some()
+        {
+            DesktopError::Validation(format!(
+                "SCOPE_REQUIRED: Phiên Doraemi hiện tại thiếu quyền chỉ đọc ({}). Vui lòng bấm Nâng Cấp Quyền OAuth 1 chạm trong Sumi.",
+                required_scopes.join(", ")
+            ))
+        } else {
+            DesktopError::Validation(
+                "Chưa có phiên đăng nhập Doraemi. Hãy đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc bấm Đăng nhập Google SSO ngay trong Sumi.".to_owned(),
+            )
+        }
     })?;
 
     if !force_refresh && !token_needs_refresh(&initial.creds) {
@@ -1394,6 +1572,7 @@ pub async fn ensure_fresh_doraemi_session_with_failed_token(
                 && let Ok((yk_creds, yk_enc)) =
                     read_vault_json_readonly::<DoraemiSyncCredentials>(yumeko_p, DORAEMI_VAULT_AAD)
                 && credentials_have_active_auth(&yk_creds)
+                && yk_creds.has_all_scopes(required_scopes)
             {
                 let yk_initial = ResolvedDoraemiSession {
                     creds: yk_creds,
@@ -1434,6 +1613,7 @@ impl DoraemiSyncTransport {
                 "Thiếu Bearer token Doraemi OAuth 2.1".to_owned(),
             ));
         }
+        sumi_data::ensure_rustls_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
@@ -2095,8 +2275,17 @@ where
         .map(Path::to_path_buf)
         .unwrap_or_else(|| sumi_config_dir().join("doraemi_sync.json"));
 
-    let http = reqwest::Client::builder()
+    sumi_data::ensure_rustls_crypto_provider();
+    let mut http_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+    if base_url.starts_with("http://127.0.0.1")
+        || base_url.starts_with("http://localhost")
+        || base_url.starts_with("http://[::1]")
+    {
+        http_builder = http_builder.no_proxy();
+    }
+    let http = http_builder
         .build()
         .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
@@ -2258,6 +2447,13 @@ where
         .map(ToOwned::to_owned)
         .or(Some(scope_str));
 
+    let granted_scopes_vec: Vec<String> = granted_scope
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let saved = DoraemiSyncCredentials {
         base_url,
         access_token,
@@ -2268,7 +2464,7 @@ where
         auth_mode: "oauth_pkce".to_owned(),
         device_id: eff_device,
         updated_at: Some(Utc::now().to_rfc3339()),
-        granted_scopes: Vec::new(),
+        granted_scopes: granted_scopes_vec,
     };
     write_vault_json(&cred_path, DORAEMI_VAULT_AAD, &saved)?;
     let (_, yumeko_path) = default_credential_paths();
@@ -3428,5 +3624,121 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn v340_wave1_oauth_scopes_require_personal_read_never_write_and_prevent_session_shadowing() {
+        assert!(DORAEMI_SUMI_OAUTH_SCOPES.contains(&"portfolio:read"));
+        assert!(DORAEMI_SUMI_OAUTH_SCOPES.contains(&"personal:read"));
+        assert!(
+            !DORAEMI_SUMI_OAUTH_SCOPES.contains(&"personal:write"),
+            "Sumi MUST NEVER request personal:write"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sumi_cred = tmp.path().join("sumi_doraemi.json");
+        let yumeko_cred = tmp.path().join("yumeko_doraemi.json");
+
+        // Sumi standalone session lacks `personal:read`, while Yumeko 0-Login VaultEnvelopeV1 has `personal:read`!
+        let legacy_sumi = DoraemiSyncCredentials {
+            base_url: "http://127.0.0.1:19080".to_owned(),
+            access_token: "at_sumi_sync_only".to_owned(),
+            refresh_token: Some("rt_sumi".to_owned()),
+            client_id: Some("cli_sumi".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::hours(2)).to_rfc3339()),
+            scope: Some("sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "mac-sumi".to_owned(),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            granted_scopes: vec!["sync:rw".to_owned()],
+        };
+        let yumeko_full = DoraemiSyncCredentials {
+            base_url: "http://127.0.0.1:19080".to_owned(),
+            access_token: "at_yumeko_with_personal_read".to_owned(),
+            refresh_token: Some("rt_yumeko".to_owned()),
+            client_id: Some("cli_yumeko".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::hours(2)).to_rfc3339()),
+            scope: Some("sync:rw portfolio:read personal:read".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "mac-yumeko".to_owned(),
+            updated_at: Some((Utc::now() - TimeDelta::minutes(10)).to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&sumi_cred, DORAEMI_VAULT_AAD, &legacy_sumi).unwrap();
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &yumeko_full).unwrap();
+
+        // Scope-aware resolver MUST bypass `sumi_cred` (anti-shadowing) and borrow Yumeko's `VaultEnvelopeV1`!
+        let picked = resolve_doraemi_session_with_paths_requiring_scopes(
+            &sumi_cred,
+            &yumeko_cred,
+            &["personal:read"],
+        )
+        .expect("must borrow Yumeko session with personal:read");
+        assert!(picked.borrowed_from_yumeko);
+        assert_eq!(picked.creds.access_token, "at_yumeko_with_personal_read");
+        assert!(
+            picked
+                .creds
+                .has_all_scopes(&["portfolio:read", "personal:read"])
+        );
+    }
+
+    #[test]
+    fn v340_wave3_companion_routine_syncs_across_devices_without_leaking_broker_transactions() {
+        let mac_dir = tempfile::tempdir().unwrap();
+        let win_dir = tempfile::tempdir().unwrap();
+
+        let mac_ws = WorkspaceStore::open(mac_dir.path().join("sumi_workspace.db")).unwrap();
+        let mac_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(mac_dir.path())), None)
+                .unwrap();
+        mac_mem
+            .record_companion_checklist_action(
+                Some("2026-12-04"),
+                "all_morning",
+                None,
+                Some("M02"),
+                1_765_000_000_000,
+            )
+            .unwrap();
+        mac_mem
+            .parse_and_schedule_natural_reminder(
+                "Chiều thứ Năm 15:15 nhắc tôi kiểm tra FPT",
+                None,
+                None,
+                1_765_000_000_000,
+            )
+            .unwrap();
+
+        let bundle = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac-pro").unwrap();
+        bundle.verify_integrity().unwrap();
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        assert!(
+            !bundle_json.contains("real_broker_transactions"),
+            "Workspace bundle MUST NEVER include raw broker transactions!"
+        );
+        assert!(bundle.payload.companion_routine_sync.is_some());
+
+        let win_ws = WorkspaceStore::open(win_dir.path().join("sumi_workspace.db")).unwrap();
+        let rep = merge_bundle_into_store(&win_ws, &bundle, win_dir.path()).unwrap();
+        assert!(rep.merged_companion_routine >= 2);
+
+        let win_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(win_dir.path())), None)
+                .unwrap();
+        assert_eq!(
+            win_mem
+                .load_companion_routine_prefs()
+                .unwrap()
+                .current_streak_days,
+            1
+        );
+        assert_eq!(
+            win_mem
+                .list_companion_reminders(Some("pending"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

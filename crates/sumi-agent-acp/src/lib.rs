@@ -455,7 +455,7 @@ pub enum PermissionPolicy {
 }
 
 impl PermissionPolicy {
-    /// Complete 19-tool Sumi MCP allowlist (`5 v3.1.0 legacy + 14 v3.2.0 Sumi Agent tools`).
+    /// Complete 24-tool Sumi MCP allowlist (`5 v3.1.0 legacy + 15 v3.2/v3.3 quantitative + 4 v3.4.0 Personal Coach tools`).
     pub const SUMI_MCP_TOOLS: &'static [&'static str] = &[
         // 5 Legacy v3.1.0 tools
         "sumi_kt01_analyze_symbol",
@@ -463,7 +463,7 @@ impl PermissionPolicy {
         "sumi_run_backtest",
         "sumi_market_breadth_rrg",
         "sumi_export_kt01_verdict",
-        // 14 Sumi Agent v3.2.0 tools
+        // 15 Sumi Agent v3.2.0 / v3.3.0 tools
         "sumi_market_topdown_radar",
         "sumi_symbol_6step_diagnosis",
         "sumi_symbol_fox_dna",
@@ -478,6 +478,12 @@ impl PermissionPolicy {
         "sumi_skill_view",
         "sumi_memory_recall_and_record",
         "sumi_skill_propose_evolution",
+        "sumi_pit_bctc_and_armed_orders",
+        // 4 Sumi v3.4.0 Personal Coach & Companion tools
+        "sumi_user_real_portfolio",
+        "sumi_user_trade_history_forensics",
+        "sumi_pretrade_mistake_guard",
+        "sumi_routine_and_checklist",
     ];
 
     #[must_use]

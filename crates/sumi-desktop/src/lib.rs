@@ -18,6 +18,7 @@ use crate::state::{AppState, resolve_database_paths};
 /// Panics if the Tauri application fails to initialize or bind its native webview window.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    sumi_data::ensure_rustls_crypto_provider();
     let cli_args: Vec<String> = std::env::args().collect();
     let initial_deeplink = deeplink::extract_deeplink_from_args(&cli_args);
     if let Some(ref url) = initial_deeplink
@@ -200,6 +201,8 @@ pub fn run() {
             // Sumi Agent v3.2 Co-Pilot, Autonomous Dojo Sparring, Twin-Track Arena & WFO Skill Lab (M6–M7)
             commands::agent::agent_get_status_cmd,
             commands::agent::agent_chat_turn_cmd,
+            commands::agent::agent_list_companion_chat_cmd,
+            commands::agent::agent_clear_companion_chat_cmd,
             commands::agent::agent_run_dojo_sparring_cmd,
             commands::agent::agent_run_arena_duel_cmd,
             commands::agent::agent_list_skills_and_proposals_cmd,
@@ -212,6 +215,17 @@ pub fn run() {
             commands::agent::forward_scorecard_seal_single_cmd,
             commands::agent::forward_scorecard_settle_now_cmd,
             commands::agent::forward_scorecard_run_60d_audit_cmd,
+            // Sumi v3.4.0 Personal Trading Coach & Daily Companion
+            commands::companion::companion_sync_real_portfolio_cmd,
+            commands::companion::companion_get_real_portfolio_shield_cmd,
+            commands::companion::companion_get_forensics_report_cmd,
+            commands::companion::companion_evaluate_pretrade_guard_cmd,
+            commands::companion::companion_get_routine_status_cmd,
+            commands::companion::companion_record_checklist_action_cmd,
+            commands::companion::companion_schedule_natural_reminder_cmd,
+            commands::companion::companion_dismiss_reminder_cmd,
+            commands::companion::companion_update_routine_prefs_cmd,
+            commands::companion::companion_list_guides_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");

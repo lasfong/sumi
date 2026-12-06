@@ -6,15 +6,17 @@ import { timeRangeBus } from './chart/crosshairBus'
 import { drawingSyncBus, type DrawingSyncEvent } from './chart/drawingSyncBus'
 import type { DeepLinkPayload, ReplaySnapshotResponse } from './types/market'
 import { BottomTradingDock } from './components/BottomTradingDock'
+import { CompanionHomePanel } from './components/CompanionHomePanel'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
 import { ReplayControlBar } from './components/ReplayControlBar'
 import { RightWidgetBar } from './components/RightWidgetBar'
 import { SumiAgentDrawer } from './components/SumiAgentDrawer'
 import { TopDownContextStrip } from './components/TopDownContextStrip'
 import { TopHeader } from './components/TopHeader'
-import { IndicatorsModal } from './components/modals/IndicatorsModal'
-import { IndicatorSettingsModal } from './components/modals/IndicatorSettingsModal'
 import { CommandPaletteModal } from './components/modals/CommandPaletteModal'
+import { HelpAndGuideModal } from './components/modals/HelpAndGuideModal'
+import { IndicatorSettingsModal } from './components/modals/IndicatorSettingsModal'
+import { IndicatorsModal } from './components/modals/IndicatorsModal'
 import { SessionDebriefModal } from './components/modals/SessionDebriefModal'
 import { SymbolSearchModal } from './components/modals/SymbolSearchModal'
 import { TradePlannerModal } from './components/modals/TradePlannerModal'
@@ -36,6 +38,7 @@ export const App: React.FC = () => {
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const replay = useWorkspaceStore((s) => s.replay)
   const toasts = useWorkspaceStore((s) => s.toasts)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
@@ -148,7 +151,7 @@ export const App: React.FC = () => {
     }
   }, [activeWatchlistTickersKey, dataStatus?.offlineMode, applyLiveQuote])
 
-  // 2b. Background Watchlist Alerts scanner (every 60s when armed alerts exist, Wave 3)
+  // 2b. Background Watchlist Alerts & Routine Reminder Dispatcher (every 60s, Wave 3)
   useEffect(() => {
     if (!api.isTauriRuntime()) return
     const timer = window.setInterval(() => {
@@ -157,13 +160,22 @@ export const App: React.FC = () => {
       if (st.alerts.some((a) => a.status === 'armed')) {
         void st.scanAllWatchlistAlerts(true)
       }
+      void st.refreshCompanionData(true)
     }, 60_000)
     return () => window.clearInterval(timer)
   }, [])
 
-  // 3. Global TradingView Hotkeys (type any letter -> Symbol Search, Alt+T/H/V/F -> Draw, Space -> Replay)
+  // 3. Global TradingView Hotkeys (F1 -> Help Guide, ⌘J -> Agent, Alt+T/H/V/F -> Draw, Space -> Replay)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Sumi v3.4.0: Global `F1` opens the 5-chapter Vietnamese Help & Guide Modal anywhere!
+      if (e.key === 'F1') {
+        e.preventDefault()
+        const cur = useWorkspaceStore.getState()
+        cur.setHelpGuideModalOpen(!cur.helpGuideModalOpen)
+        return
+      }
+
       // Milestone M6: Global `⌘J` / `Ctrl+J` toggles Sumi Agent Co-Pilot Drawer anywhere!
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'j') {
         e.preventDefault()
@@ -183,6 +195,7 @@ export const App: React.FC = () => {
         inInput ||
         state.symbolSearchOpen ||
         state.commandPaletteOpen ||
+        state.helpGuideModalOpen ||
         state.indicatorsModalOpen ||
         state.editingIndicator ||
         state.tradePlannerOpen ||
@@ -311,92 +324,98 @@ export const App: React.FC = () => {
       {/* 38px Supercharts Top Header */}
       <TopHeader />
 
-      {/* Main Workstation Body: Left Drawing Rail | Center (Charts + Bottom Dock) | Right Widgetbar */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* 42px Left Drawing Rail (37+ tools) */}
-        <LeftDrawingRail />
+      {/* Main Workstation Body: Dual-Mode (`🧭 Đồng Hành Hàng Ngày` Default vs `📈 Supercharts Chuyên Sâu`) */}
+      {uiMode === 'companion' &&
+      !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
+        <CompanionHomePanel />
+      ) : (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          {/* 42px Left Drawing Rail (37+ tools) */}
+          <LeftDrawingRail />
 
-        {/* Center Workspace Column */}
-        <main className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
-          {/* Causal Bar Replay Floating Control Strip (when active) */}
-          <ReplayControlBar />
+          {/* Center Workspace Column */}
+          <main className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
+            {/* Causal Bar Replay Floating Control Strip (when active) */}
+            <ReplayControlBar />
 
-          {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
-          <TopDownContextStrip />
+            {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
+            <TopDownContextStrip />
 
-          {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
-          <div className={`relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`}>
-            {maximizedSlotId && gridLayout !== '1' && (
-              <button
-                type="button"
-                onClick={() => toggleMaximizeSlot(maximizedSlotId)}
-                className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
-                title="Thu gọn về lưới đa biểu đồ (Alt+Enter)"
-              >
-                Đang phóng to 1 ô · Nhấn để khôi phục lưới (Alt+Enter)
-              </button>
-            )}
-            {visiblePanes.map((pane, idx) => (
+            {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
+            <div className={`relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`}>
+              {maximizedSlotId && gridLayout !== '1' && (
+                <button
+                  type="button"
+                  onClick={() => toggleMaximizeSlot(maximizedSlotId)}
+                  className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
+                  title="Thu gọn về lưới đa biểu đồ (Alt+Enter)"
+                >
+                  Đang phóng to 1 ô · Nhấn để khôi phục lưới (Alt+Enter)
+                </button>
+              )}
+              {visiblePanes.map((pane, idx) => (
+                <div
+                  key={pane.slotId}
+                  className={`min-w-0 min-h-0 overflow-hidden ${
+                    !maximizedSlotId && gridLayout === '3' && idx === 0 ? 'row-span-2' : ''
+                  }`}
+                >
+                  <KLineViewport
+                    pane={pane}
+                    isActive={pane.slotId === activeSlotId}
+                    isMultiPane={gridLayout !== '1'}
+                    gridLayout={gridLayout}
+                    onActivate={() => setActiveSlotId(pane.slotId)}
+                  />
+                </div>
+              ))}
+            </div>
+
+            {/* Horizontal Resize Handle for Bottom Trading Dock */}
+            {bottomDockOpen && !bottomDockMaximized && (
               <div
-                key={pane.slotId}
-                className={`min-w-0 min-h-0 overflow-hidden ${
-                  !maximizedSlotId && gridLayout === '3' && idx === 0 ? 'row-span-2' : ''
-                }`}
-              >
-                <KLineViewport
-                  pane={pane}
-                  isActive={pane.slotId === activeSlotId}
-                  isMultiPane={gridLayout !== '1'}
-                  gridLayout={gridLayout}
-                  onActivate={() => setActiveSlotId(pane.slotId)}
-                />
-              </div>
-            ))}
-          </div>
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Kéo thay đổi chiều cao thanh giao dịch dưới"
+                className="split-handle-h"
+                data-dragging={draggingHandle === 'bottom'}
+                onPointerDown={(e) => {
+                  dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: bottomDockHeight }
+                  setDraggingHandle('bottom')
+                }}
+              />
+            )}
 
-          {/* Horizontal Resize Handle for Bottom Trading Dock */}
-          {bottomDockOpen && !bottomDockMaximized && (
+            {/* Bottom Trading Dock (Real Portfolio & Forensics / Paper Trading VN T+2 / Strategy Tester / Screener) */}
+            <BottomTradingDock />
+          </main>
+
+          {/* Vertical Resize Handle for Right Widgetbar */}
+          {rightPanelOpen && (
             <div
               role="separator"
-              aria-orientation="horizontal"
-              aria-label="Kéo thay đổi chiều cao thanh giao dịch dưới"
-              className="split-handle-h"
-              data-dragging={draggingHandle === 'bottom'}
+              aria-orientation="vertical"
+              aria-label="Kéo thay đổi độ rộng bảng Watchlist"
+              className="split-handle-v"
+              data-dragging={draggingHandle === 'right'}
               onPointerDown={(e) => {
-                dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: bottomDockHeight }
-                setDraggingHandle('bottom')
+                dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: rightPanelWidth }
+                setDraggingHandle('right')
               }}
             />
           )}
 
-          {/* Bottom Trading Dock (Paper Trading VN T+2 / Strategy Tester / Stock Screener 101) */}
-          <BottomTradingDock />
-        </main>
+          {/* Right Widgetbar (Theo dõi Realtime + Chẩn đoán Nhanh + Cảnh báo + Yumeko) */}
+          {rightPanelOpen && <RightWidgetBar />}
 
-        {/* Vertical Resize Handle for Right Widgetbar */}
-        {rightPanelOpen && (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Kéo thay đổi độ rộng bảng Watchlist"
-            className="split-handle-v"
-            data-dragging={draggingHandle === 'right'}
-            onPointerDown={(e) => {
-              dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: rightPanelWidth }
-              setDraggingHandle('right')
-            }}
-          />
-        )}
-
-        {/* Right Widgetbar (Watchlist Realtime + VN Symbol Detail + Price Alerts) */}
-        {rightPanelOpen && <RightWidgetBar />}
-
-        {/* Sumi Agent v3.2 Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
-        <SumiAgentDrawer />
-      </div>
+          {/* Sumi Agent v3.4 Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
+          <SumiAgentDrawer />
+        </div>
+      )}
 
       {/* Native <dialog> Modals */}
       <CommandPaletteModal />
+      <HelpAndGuideModal />
       <SymbolSearchModal />
       <IndicatorsModal />
       <IndicatorSettingsModal />

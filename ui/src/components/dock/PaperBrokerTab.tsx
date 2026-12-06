@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from 'react'
-import { Calculator, RefreshCw, RotateCcw, ShieldAlert, X } from 'lucide-react'
+import { Calculator, RefreshCw, RotateCcw, ShieldAlert, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
-import type { ChecklistState, DomLadderSnapshot, JournalAnalyticsResponseDto } from '../../types/market'
+import type {
+  ChecklistState,
+  DomLadderSnapshot,
+  JournalAnalyticsResponseDto,
+  PreTradeDejaVuGuardVerdictDto,
+} from '../../types/market'
+import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
 
 type BrokerSubTab = 'positions' | 'orders' | 'fifo' | 'dom' | 'journal'
 
@@ -89,9 +95,17 @@ export const PaperBrokerTab: React.FC = () => {
   const refreshBroker = useWorkspaceStore((s) => s.refreshBroker)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const paperBrokerDraft = useWorkspaceStore((s) => s.paperBrokerDraft)
+  const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
+  const routineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const replay = useWorkspaceStore((s) => s.replay)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const isBlindUnrevealed = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
+  const realShield = !isBlindUnrevealed && realPortfolioOverview?.shield.synced ? realPortfolioOverview.shield : null
 
   const [subTab, setSubTab] = useState<BrokerSubTab>('positions')
   const [side, setSide] = useState<'BUY' | 'SELL'>('BUY')
@@ -109,6 +123,7 @@ export const PaperBrokerTab: React.FC = () => {
   const [domSnap, setDomSnap] = useState<DomLadderSnapshot | null>(null)
   const [domLoading, setDomLoading] = useState(false)
   const [journalStats, setJournalStats] = useState<JournalAnalyticsResponseDto | null>(null)
+  const [dejaVuVerdict, setDejaVuVerdict] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [nukidaDrafts, setNukidaDrafts] = useState<
     Record<
       number,
@@ -198,6 +213,67 @@ export const PaperBrokerTab: React.FC = () => {
       .catch(() => setJournalStats(null))
   }, [subTab, activePane.ticker, activePane.interval, broker?.closedTrades.length])
 
+  // Pre-Trade Deja-Vu Guard (< 10ms) inside Paper Broker Order Ticket
+  useEffect(() => {
+    if (
+      side !== 'BUY' ||
+      isIndexTicker ||
+      isBlindUnrevealed ||
+      Boolean(broker?.replayLinked) ||
+      Boolean(replay?.active)
+    ) {
+      setDejaVuVerdict(null)
+      return
+    }
+    const qNum = Number(qty)
+    const pNum = vnOrderType === 'LO' || vnOrderType === 'STOP' ? Number(price) : (broker?.markPrice ?? 0)
+    const slNum = stopLoss.trim() ? Number(stopLoss) : null
+    const tpNum = takeProfit.trim() ? Number(takeProfit) : null
+    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(routineStatus, yumekoAsOf)
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void api
+        .companionEvaluatePretradeGuard({
+          symbol: activePane.ticker,
+          side: 'BUY',
+          entryPrice: Number.isFinite(pNum) && pNum > 0 ? pNum : null,
+          stopLoss: slNum !== null && Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+          targetPrice: tpNum !== null && Number.isFinite(tpNum) && tpNum > 0 ? tpNum : null,
+          quantity: Number.isFinite(qNum) && qNum > 0 ? qNum : null,
+          nineBallCeiling: macroOverrides.nineBallCeiling,
+          guardChangeAlert: macroOverrides.guardChangeAlert,
+          asOf: yumekoAsOf ?? null,
+        })
+        .then((res) => {
+          if (!cancelled) setDejaVuVerdict(res)
+        })
+        .catch(() => {
+          if (!cancelled) setDejaVuVerdict(null)
+        })
+    }, 100)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    side,
+    isIndexTicker,
+    isBlindUnrevealed,
+    broker?.replayLinked,
+    broker?.markPrice,
+    replay?.active,
+    activePane.ticker,
+    vnOrderType,
+    qty,
+    price,
+    stopLoss,
+    takeProfit,
+    routineStatus?.tradingDate,
+    routineStatus?.nineBallCeilingCode,
+    routineStatus?.guardChangeAlert,
+    yumekoAsOf,
+  ])
+
   const isVnd = ['HOSE', 'HNX', 'UPCOM', 'VN30F', 'Hose', 'Hnx', 'Upcom', 'Vn30Futures'].includes(
     broker?.venue ?? 'Hose',
   )
@@ -274,6 +350,22 @@ export const PaperBrokerTab: React.FC = () => {
       const updated = await api.brokerResetAccount(activePane.ticker, activePane.interval)
       setBrokerSnapshot(updated)
       pushToast('info', 'Đã khởi tạo lại tài khoản Paper Trading')
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleSyncRealCapital = async () => {
+    if (!realShield) return
+    const targetCash = Math.round(realShield.cashVnd > 0 ? realShield.cashVnd : realShield.navVnd)
+    if (!Number.isFinite(targetCash) || targetCash <= 0) return
+    try {
+      const updated = await api.brokerResetAccount(activePane.ticker, activePane.interval, targetCash)
+      setBrokerSnapshot(updated)
+      pushToast(
+        'success',
+        `Đã đồng bộ sức mua Paper Trading theo Tiền mặt thật (${targetCash.toLocaleString('en-US')} ₫)`,
+      )
     } catch (err) {
       pushToast('error', String(err))
     }
@@ -400,6 +492,7 @@ export const PaperBrokerTab: React.FC = () => {
                   entryPrice: Number(price) || broker?.markPrice,
                   stopLoss: stopLoss.trim() ? Number(stopLoss) : undefined,
                   targetPrice: takeProfit.trim() ? Number(takeProfit) : undefined,
+                  accountEquity: realShield && realShield.navVnd > 0 ? realShield.navVnd : undefined,
                 })
               }
               title="Mở máy tính Kế hoạch R:R & Khối lượng chuẩn (Trade Planner)"
@@ -407,6 +500,17 @@ export const PaperBrokerTab: React.FC = () => {
               <Calculator className="w-3 h-3" />
               <span>Kế hoạch R:R</span>
             </button>
+            {realShield && realShield.navVnd > 0 && !broker?.replayLinked && (
+              <button
+                type="button"
+                className="tv-btn h-5 px-1.5 text-[10.5px] text-[#089981]"
+                onClick={() => void handleSyncRealCapital()}
+                title={`Đồng bộ Tiền mặt thật từ Doraemi (${Math.round(realShield.cashVnd).toLocaleString('en-US')} ₫ / NAV ${Math.round(realShield.navVnd).toLocaleString('en-US')} ₫)`}
+              >
+                <Wallet className="w-3 h-3" />
+                <span>Vốn thật</span>
+              </button>
+            )}
             <button
               type="button"
               className="tv-btn h-5 px-1.5 text-[10.5px]"
@@ -594,6 +698,49 @@ export const PaperBrokerTab: React.FC = () => {
         {isIndexTicker && (
           <div className="text-[10px] leading-tight text-[#FBC02D]">
             Chỉ số thị trường không thể giao dịch trực tiếp — hãy chọn HNX:VN30F1! hoặc cổ phiếu cơ sở.
+          </div>
+        )}
+
+        {dejaVuVerdict && !dejaVuVerdict.passedClean && (
+          <div
+            data-testid="paper-broker-deja-vu-banner"
+            className="p-1.5 rounded text-[10px] leading-snug space-y-0.5"
+            style={{
+              backgroundColor:
+                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                  ? 'rgba(242, 54, 69, 0.12)'
+                  : 'rgba(251, 192, 45, 0.12)',
+              border:
+                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                  ? '1px solid rgba(242, 54, 69, 0.45)'
+                  : '1px solid rgba(251, 192, 45, 0.45)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-1 font-bold">
+              <span
+                className="inline-flex items-center gap-1"
+                style={{
+                  color:
+                    dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                      ? '#F23645'
+                      : '#FBC02D',
+                }}
+              >
+                <ShieldAlert className="w-3 h-3 shrink-0" />
+                <span>Cảnh báo Vết Xe Đổ ({dejaVuVerdict.severity})</span>
+              </span>
+              <span className="tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                {dejaVuVerdict.projectedSymbolWeightPct.toFixed(1)}% / {dejaVuVerdict.maxSymbolAllocationPct.toFixed(0)}%
+              </span>
+            </div>
+            <div style={{ color: 'var(--tv-text-primary)' }}>
+              <FormattedAgentMarkdown
+                text={
+                  dejaVuVerdict.triggeredWarnings[0]?.warningMessageVi ??
+                  dejaVuVerdict.bannerMarkdownVi
+                }
+              />
+            </div>
           </div>
         )}
 

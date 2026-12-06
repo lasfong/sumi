@@ -20,7 +20,12 @@ import type {
   AgentChatTurnResponseDto,
   AgentSkillLabSnapshotDto,
   AutonomousDojoSparringReportDto,
+  CompanionActionChipDto,
+  CompanionFocusCard,
+  CompanionRenderedChatItem,
+  BottomDockTab,
   HumanVsAgentArenaReportDto,
+  IntervalKey,
   SkillViewDto,
   StrategyPresetSlug,
   SumiAgentStatusDto,
@@ -28,17 +33,44 @@ import type {
 
 type AgentTabKey = 'copilot' | 'dojo' | 'arena' | 'skills'
 
-interface ChatMessageItem {
-  id: string
-  role: 'user' | 'agent'
-  text: string
-  meta?: {
-    runtimeMode: string
-    modelUsed: string
-    steeringFiles: string[]
-    actionChips: AgentActionChipDto[]
-    acpErrorNote?: string | null
+let companionChatHydrationEpoch = 0
+
+export function bumpCompanionChatHydrationEpoch(): number {
+  companionChatHydrationEpoch += 1
+  return companionChatHydrationEpoch
+}
+
+export function redactBlindLessonMarkdown(
+  markdown: string,
+  symbol?: string | null,
+): string {
+  let out = markdown.replace(/\b(?:HOSE|HNX|UPCOM):[A-Z0-9]{2,12}\b/g, 'MÃ ẨN')
+  if (symbol && symbol.trim().length > 0 && !symbol.startsWith('MÃ ẨN')) {
+    const escapedFull = symbol.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    out = out.replace(new RegExp(escapedFull, 'gi'), 'MÃ ẨN')
+    const bare = symbol.split(':').pop()?.trim()
+    if (bare && bare.length >= 3) {
+      const escapedBare = bare.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      out = out.replace(new RegExp(`\\b${escapedBare}\\b`, 'g'), 'MÃ ẨN')
+    }
   }
+  out = out.replace(/\b\d{4}-\d{2}-\d{2}\b/g, '🔒 Ẩn ngày')
+  out = out.replace(/\b\d{2}\/\d{2}\/\d{4}\b/g, '🔒 Ẩn ngày')
+  return out
+}
+
+export function resolveActionChipTargetTicker(
+  chip: Pick<AgentActionChipDto, 'ticker'>,
+  msgSymbolContext: string | null | undefined,
+  activeTicker: string,
+  isBlindMasked: boolean,
+): string {
+  if (isBlindMasked) return activeTicker
+  const ctxSym = msgSymbolContext?.trim()
+  if (ctxSym && !ctxSym.startsWith('MÃ ẨN')) return ctxSym
+  const chipSym = chip.ticker?.trim()
+  if (chipSym && !chipSym.startsWith('MÃ ẨN')) return chipSym
+  return activeTicker
 }
 
 /** XSS-safe, dependency-free Markdown renderer for Sumi Agent replies & SKILL.md previews (`BUG-V32-022`). */
@@ -175,16 +207,31 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
   return <div className="space-y-1 text-[11px] leading-relaxed">{elements}</div>
 }
 
-export const SumiAgentDrawer: React.FC = () => {
-  const open = useWorkspaceStore((s) => s.sumiAgentOpen)
+export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
+  embeddedInCompanion = false,
+}) => {
+  const drawerOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const open = embeddedInCompanion || drawerOpen
   const width = useWorkspaceStore((s) => s.sumiAgentWidth)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const replay = useWorkspaceStore((s) => s.replay)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
+  const personalForensics = useWorkspaceStore((s) => s.personalForensics)
+  const companionMessages = useWorkspaceStore((s) => s.companionChatMessages)
 
   const setSumiAgentOpen = useWorkspaceStore((s) => s.setSumiAgentOpen)
+  const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
+  const setCompanionMessages = useWorkspaceStore((s) => s.setCompanionChatMessages)
+  const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
+  const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
+  const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
+  const refreshCompanionData = useWorkspaceStore((s) => s.refreshCompanionData)
   const bumpDrawingsVersion = useWorkspaceStore((s) => s.bumpDrawingsVersion)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setBacktestOverlay = useWorkspaceStore((s) => s.setBacktestOverlay)
@@ -193,7 +240,8 @@ export const SumiAgentDrawer: React.FC = () => {
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const activePane =
+    (uiMode === 'companion' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
   const isBlindMasked = Boolean(
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
@@ -210,7 +258,8 @@ export const SumiAgentDrawer: React.FC = () => {
 
   const [promptInput, setPromptInput] = useState<string>('')
   const [chatBusy, setChatBusy] = useState<boolean>(false)
-  const [messages, setMessages] = useState<ChatMessageItem[]>([])
+  const [blindMessages, setBlindMessages] = useState<CompanionRenderedChatItem[]>([])
+  const messages = isBlindMasked ? blindMessages : companionMessages
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
 
   // Dojo Sparring state (M7)
@@ -219,8 +268,9 @@ export const SumiAgentDrawer: React.FC = () => {
   const [dojoBusy, setDojoBusy] = useState<boolean>(false)
   const [dojoReport, setDojoReport] = useState<AutonomousDojoSparringReportDto | null>(null)
 
-  // Arena Duel state (M7)
+  // Arena Duel state (M7 + v3.4.0 Real History 2021–2026)
   const [arenaUseJournal, setArenaUseJournal] = useState<boolean>(false)
+  const [arenaUseRealHistory, setArenaUseRealHistory] = useState<boolean>(true)
   const [userPlaybook, setUserPlaybook] = useState<string>('S4')
   const [agentPlaybook, setAgentPlaybook] = useState<string>('S10')
   const [arenaBusy, setArenaBusy] = useState<boolean>(false)
@@ -237,6 +287,66 @@ export const SumiAgentDrawer: React.FC = () => {
   const [skillBusy, setSkillBusy] = useState<boolean>(false)
 
   const isOfflineNow = Boolean(dataStatus?.offlineMode ?? status?.offlineMode)
+
+  const blindAliasKey = isBlindMasked ? (replay?.blindDrill?.aliasCode ?? 'BLIND') : null
+
+  useEffect(() => {
+    if (blindAliasKey) {
+      setBlindMessages([])
+    }
+  }, [blindAliasKey])
+
+  useEffect(() => {
+    if (!open || isBlindMasked) return
+    let cancelled = false
+    const reqEpoch = companionChatHydrationEpoch
+    void api
+      .agentListCompanionChat(120)
+      .then((rows) => {
+        if (cancelled || !rows || reqEpoch !== companionChatHydrationEpoch) return
+        setCompanionMessages((prev) => {
+          if (rows.length === 0) {
+            return prev.filter((m) => m.id.startsWith('pending_'))
+          }
+          const prevById = new Map(prev.map((m) => [m.id, m]))
+          const hydrated: CompanionRenderedChatItem[] = rows.map((r) => {
+            const existing = prevById.get(r.messageId)
+            return {
+              id: r.messageId,
+              role: r.role === 'user' ? 'user' : 'agent',
+              text: r.contentMarkdown,
+              symbolContext: r.symbolContext ?? existing?.symbolContext ?? null,
+              meta:
+                r.role === 'user'
+                  ? undefined
+                  : {
+                      runtimeMode: r.engineSource,
+                      modelUsed: existing?.meta?.modelUsed ?? 'sumi-companion-v3.4',
+                      steeringFiles: r.referencedSkills,
+                      actionChips:
+                        r.agentActionChips && r.agentActionChips.length > 0
+                          ? r.agentActionChips
+                          : (existing?.meta?.actionChips ?? []),
+                      companionChips:
+                        r.actionChips && r.actionChips.length > 0
+                          ? r.actionChips
+                          : (existing?.meta?.companionChips ?? []),
+                      acpErrorNote: existing?.meta?.acpErrorNote ?? null,
+                    },
+            }
+          })
+          const hydratedIds = new Set(hydrated.map((m) => m.id))
+          const pendingExtras = prev.filter(
+            (m) => !hydratedIds.has(m.id) && m.id.startsWith('pending_'),
+          )
+          return [...hydrated, ...pendingExtras]
+        })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open, isBlindMasked, uiMode, setCompanionMessages])
 
   useEffect(() => {
     if (!open) return
@@ -266,7 +376,7 @@ export const SumiAgentDrawer: React.FC = () => {
       .agentListSkillsAndProposals()
       .then(setSkillSnap)
       .catch(() => {})
-  }, [open, tab])
+  }, [open, tab, isBlindMasked])
 
   if (!open) return null
 
@@ -275,12 +385,16 @@ export const SumiAgentDrawer: React.FC = () => {
     if (!q || chatBusy) return
     if (!customText) setPromptInput('')
 
-    const userMsg: ChatMessageItem = {
-      id: `u_${Date.now()}`,
+    const sendInBlind = isBlindMasked
+    const appendMsg = sendInBlind ? setBlindMessages : setCompanionMessages
+    const tempUserId = `pending_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    const userMsg: CompanionRenderedChatItem = {
+      id: tempUserId,
       role: 'user',
       text: q,
+      symbolContext: sendInBlind ? null : activePane.ticker,
     }
-    setMessages((prev) => [...prev, userMsg])
+    appendMsg((prev) => [...prev, userMsg])
     setChatBusy(true)
 
     try {
@@ -288,26 +402,43 @@ export const SumiAgentDrawer: React.FC = () => {
         prompt: q,
         ticker: activePane.ticker,
         interval: activePane.interval,
-        asOfDate: isBlindMasked ? null : yumekoAsOf,
+        asOfDate: sendInBlind ? null : yumekoAsOf,
         model: selectedModel,
         thoughtLevel,
         preferLiveAcp,
       })
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a_${Date.now()}`,
-          role: 'agent',
-          text: res.replyMarkdown,
-          meta: {
-            runtimeMode: res.runtimeMode,
-            modelUsed: res.modelUsed,
-            steeringFiles: res.steeringFiles,
-            actionChips: res.actionChips,
-            acpErrorNote: res.acpErrorNote,
-          },
+      const resolvedSymbolCtx = sendInBlind
+        ? null
+        : (res.symbolContext?.trim() || activePane.ticker)
+      const finalUserId = res.userMessageId ?? tempUserId
+      const finalAssistantId = res.assistantMessageId ?? `a_${Date.now()}`
+      const assistantItem: CompanionRenderedChatItem = {
+        id: finalAssistantId,
+        role: 'agent',
+        text: res.replyMarkdown,
+        symbolContext: resolvedSymbolCtx,
+        meta: {
+          runtimeMode: res.runtimeMode,
+          modelUsed: res.modelUsed,
+          steeringFiles: res.steeringFiles,
+          actionChips: res.actionChips,
+          companionChips: res.companionChips ?? [],
+          acpErrorNote: res.acpErrorNote,
         },
-      ])
+      }
+      appendMsg((prev) => {
+        const updated = prev
+          .filter((m) => m.id !== finalAssistantId && (m.id === tempUserId || m.id !== finalUserId))
+          .map((m) =>
+            m.id === tempUserId
+              ? { ...m, id: finalUserId, symbolContext: resolvedSymbolCtx }
+              : m,
+          )
+        return [...updated, assistantItem]
+      })
+      if (res.intentCode === 'routine_and_reminder') {
+        void refreshCompanionData(false)
+      }
     } catch (err) {
       pushToast('error', `Lỗi Sumi Agent: ${String(err)}`)
     } finally {
@@ -315,13 +446,71 @@ export const SumiAgentDrawer: React.FC = () => {
     }
   }
 
-  const handleActionChip = async (chip: AgentActionChipDto) => {
-    const targetTicker = activePane.ticker
+  const handleCompanionChip = (chip: CompanionActionChipDto) => {
+    switch (chip.actionKind) {
+      case 'open_guide_f1':
+        setHelpGuideModalOpen(true, chip.target ?? 'guide_01')
+        break
+      case 'focus_companion_card':
+        setUiMode('companion')
+        if (chip.target === 'checklist' || chip.target === 'portfolio' || chip.target === 'forensics') {
+          setCompanionCard(chip.target as CompanionFocusCard)
+        }
+        break
+      case 'open_campaign_on_chart': {
+        if (isBlindMasked) return
+        const found = personalForensics?.campaigns.find((c) => c.campaignId === chip.target)
+        if (found) {
+          inspectRealCampaignOnChart(found)
+        }
+        break
+      }
+      case 'start_dojo_replay': {
+        if (chip.target && chip.target.includes('|')) {
+          const [tk, dt] = chip.target.split('|')
+          void startRealCampaignDojoReplay(tk, dt)
+        }
+        break
+      }
+      case 'switch_ui_mode':
+        setUiMode(chip.target === 'pro' ? 'pro' : 'companion')
+        break
+      case 'open_trade_planner': {
+        const targetTk = chip.target?.trim()
+        if (!isBlindMasked && targetTk && targetTk !== activePane.ticker) {
+          setActiveTicker(targetTk, uiMode === 'companion' ? 'pane-0' : activePane.slotId)
+        }
+        openTradePlanner(targetTk ? { ticker: targetTk } : undefined)
+        break
+      }
+      case 'sync_real_portfolio':
+        void syncRealPortfolioNow(false)
+        break
+      case 'open_dock_tab':
+        setUiMode('pro')
+        setBottomDockOpen(true)
+        if (chip.target) setBottomDockTab(chip.target as BottomDockTab)
+        break
+      default:
+        break
+    }
+  }
+
+  const handleActionChip = async (chip: AgentActionChipDto, msgSymbolContext?: string | null) => {
+    const targetTicker = resolveActionChipTargetTicker(
+      chip,
+      msgSymbolContext,
+      activePane.ticker,
+      isBlindMasked,
+    )
+    const targetSlotId = uiMode === 'companion' ? 'pane-0' : activePane.slotId
+    const targetInterval = (chip.interval || activePane.interval) as IntervalKey
     const nowTs = replay?.cutoffBar?.timestamp ?? Date.now()
 
     if (chip.kind === 'draw_setup_on_chart') {
       try {
         const isDefensiveVeto = chip.side === 'STAND_ASIDE' || chip.playbookId === 'DEFENSE_S8'
+        const savedRecords = []
         if (chip.medioKeylevel != null) {
           const recKl = {
             id: `agent_kl_${Date.now()}`,
@@ -338,11 +527,7 @@ export const SumiAgentDrawer: React.FC = () => {
             updatedAtMs: Date.now(),
           }
           await api.upsertDrawing(recKl)
-          drawingSyncBus.emit(
-            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recKl },
-            true,
-            true,
-          )
+          savedRecords.push(recKl)
         }
 
         if (chip.nukidaTouchLine != null) {
@@ -364,11 +549,7 @@ export const SumiAgentDrawer: React.FC = () => {
             updatedAtMs: Date.now(),
           }
           await api.upsertDrawing(recTouch)
-          drawingSyncBus.emit(
-            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recTouch },
-            true,
-            true,
-          )
+          savedRecords.push(recTouch)
         }
 
         if (isDefensiveVeto) {
@@ -387,13 +568,7 @@ export const SumiAgentDrawer: React.FC = () => {
             updatedAtMs: Date.now(),
           }
           await api.upsertDrawing(recDefStop)
-          drawingSyncBus.emit(
-            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recDefStop },
-            true,
-            true,
-          )
-          bumpDrawingsVersion()
-          pushToast('success', 'Đã vẽ Mốc Phòng Thủ Keylevel & Đáy Hỗ Trợ Cắt Lỗ lên biểu đồ!')
+          savedRecords.push(recDefStop)
         } else {
           const rrOverlayName = chip.side === 'SHORT' ? 'shortPosition' : 'longPosition'
           const recRr = {
@@ -415,14 +590,26 @@ export const SumiAgentDrawer: React.FC = () => {
             updatedAtMs: Date.now(),
           }
           await api.upsertDrawing(recRr)
+          savedRecords.push(recRr)
+        }
+
+        if (!isBlindMasked && targetTicker !== activePane.ticker) {
+          setActiveTicker(targetTicker, targetSlotId)
+        }
+        for (const rec of savedRecords) {
           drawingSyncBus.emit(
-            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: recRr },
+            { kind: 'upsert', sourceSlotId: '__sumi_agent__', ticker: targetTicker, record: rec },
             true,
             true,
           )
-          bumpDrawingsVersion()
-          pushToast('success', 'Đã vẽ Keylevel Medio + Đường chạm 123BO + Khung R:R lên biểu đồ!')
         }
+        bumpDrawingsVersion()
+        pushToast(
+          'success',
+          isDefensiveVeto
+            ? `Đã vẽ Mốc Phòng Thủ Keylevel & Đáy Hỗ Trợ Cắt Lỗ lên biểu đồ ${isBlindMasked ? displayTicker : targetTicker}!`
+            : `Đã vẽ Keylevel Medio + Đường chạm 123BO + Khung R:R lên biểu đồ ${isBlindMasked ? displayTicker : targetTicker}!`,
+        )
       } catch (err) {
         pushToast('error', `Không thể vẽ lên biểu đồ: ${String(err)}`)
       }
@@ -433,6 +620,9 @@ export const SumiAgentDrawer: React.FC = () => {
       if (chip.side === 'STAND_ASIDE') {
         pushToast('warning', '⛔ Mã đang bị Cổng Chặn Cứng (Hard Veto) — Cấm mở vị thế Mua mới!')
         return
+      }
+      if (!isBlindMasked && targetTicker !== activePane.ticker) {
+        setActiveTicker(targetTicker, targetSlotId)
       }
       openTradePlanner({
         ticker: targetTicker,
@@ -446,6 +636,9 @@ export const SumiAgentDrawer: React.FC = () => {
 
     if (chip.kind === 'run_playbook_backtest') {
       try {
+        if (!isBlindMasked && targetTicker !== activePane.ticker) {
+          setActiveTicker(targetTicker, targetSlotId)
+        }
         const presetMap: Record<string, StrategyPresetSlug> = {
           S1: 'qmv_s1',
           S2: 'qmv_s2',
@@ -463,7 +656,7 @@ export const SumiAgentDrawer: React.FC = () => {
         const preset: StrategyPresetSlug = presetMap[chip.playbookId] ?? 'pa_s10_tam_hop'
         const bt = await api.runStrategyBacktest({
           ticker: targetTicker,
-          interval: activePane.interval,
+          interval: targetInterval,
           preset,
           direction: chip.side === 'SHORT' ? 'both' : 'long',
           initialCash: 500_000_000,
@@ -476,16 +669,19 @@ export const SumiAgentDrawer: React.FC = () => {
         setBacktestOverlay({
           visible: true,
           ticker: bt.ticker,
-          interval: activePane.interval,
+          interval: targetInterval,
           presetLabel: bt.presetLabel,
           trades: bt.trades,
         })
         setAgentBacktestSync(preset, bt)
+        if (uiMode === 'companion') {
+          setUiMode('pro')
+        }
         setBottomDockOpen(true)
         setBottomDockTab('strategy')
         pushToast(
           'success',
-          `Backtest ${chip.playbookId}: Lãi ${bt.tearsheet.total_return_pct.toFixed(1)}% · Win ${bt.tearsheet.win_rate_pct.toFixed(1)}%`,
+          `Backtest ${chip.playbookId} (${bt.ticker}): Lãi ${bt.tearsheet.total_return_pct.toFixed(1)}% · Win ${bt.tearsheet.win_rate_pct.toFixed(1)}%`,
         )
       } catch (err) {
         pushToast('error', `Lỗi chạy Backtest: ${String(err)}`)
@@ -520,6 +716,7 @@ export const SumiAgentDrawer: React.FC = () => {
         ticker: activePane.ticker,
         interval: activePane.interval,
         useJournalTrades: arenaUseJournal,
+        useRealHistory: arenaUseJournal ? arenaUseRealHistory : false,
         userPlaybook,
         agentPlaybook,
         asOfDate: isBlindMasked ? null : yumekoAsOf,
@@ -582,9 +779,9 @@ export const SumiAgentDrawer: React.FC = () => {
       aria-label="Ngăn kéo Cộng sự AI Sumi Agent"
       className="flex flex-col h-full shrink-0 overflow-hidden select-text"
       style={{
-        width: `${width}px`,
+        width: embeddedInCompanion ? '100%' : `${width}px`,
         backgroundColor: 'var(--tv-bg-panel)',
-        borderLeft: '1px solid var(--tv-border)',
+        borderLeft: embeddedInCompanion ? 'none' : '1px solid var(--tv-border)',
       }}
     >
       {/* Top Bar */}
@@ -594,7 +791,7 @@ export const SumiAgentDrawer: React.FC = () => {
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <span className="text-[12px] font-bold truncate">Sumi Agent v3.2</span>
+          <span className="text-[12px] font-bold truncate">Sumi Agent v3.4</span>
           <span
             className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold truncate"
             style={{
@@ -605,14 +802,32 @@ export const SumiAgentDrawer: React.FC = () => {
             {isBlindMasked ? `🔒 ${displayTicker} · Blind` : `@${displayTicker} · ${activePane.interval}`}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setSumiAgentOpen(false)}
-          className="tv-icon-btn"
-          title="Đóng Sumi Agent (⌘J)"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {companionMessages.length > 0 && !isBlindMasked && (
+            <button
+              type="button"
+              onClick={() => {
+                bumpCompanionChatHydrationEpoch()
+                void api.agentClearCompanionChat().then(() => setCompanionMessages([]))
+              }}
+              className="text-[10px] px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
+              style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+              title="Làm mới lịch sử trò chuyện"
+            >
+              Xóa chat
+            </button>
+          )}
+          {!embeddedInCompanion && (
+            <button
+              type="button"
+              onClick={() => setSumiAgentOpen(false)}
+              className="tv-icon-btn"
+              title="Đóng Sumi Agent (⌘J)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 4 Mode Tabs */}
@@ -729,11 +944,20 @@ export const SumiAgentDrawer: React.FC = () => {
 
           {/* Quick Prompt Pills */}
           <div className="flex flex-wrap gap-1 px-2.5 py-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-            {[
-              'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
-              'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
-              'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
-            ].map((q) => (
+            {(isBlindMasked
+              ? [
+                  'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
+                  'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
+                  'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
+                ]
+              : [
+                  'Hôm nay tôi cần chú ý gì?',
+                  'Khám danh mục thật của tôi',
+                  'Chỉ tôi lỗi hay mắc nhất 2021–2026',
+                  `Tôi định mua ${displayTicker} hôm nay được không?`,
+                  'Bắt đầu từ đâu? (Cẩm nang 15p/ngày)',
+                ]
+            ).map((q) => (
               <button
                 key={q}
                 type="button"
@@ -755,11 +979,22 @@ export const SumiAgentDrawer: React.FC = () => {
                 style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
               >
                 <div className="font-semibold mb-1 text-[#2962FF]">
-                  Sẵn sàng phân tích hợp nhất QMV × Medio × Nukida ({status?.canonicalSkillCount ?? 12} Canonical Skills)
+                  {isBlindMasked
+                    ? `🔒 Phòng Tập Mù Dojo (${displayTicker} · 0% Lộ Đề)`
+                    : `Người Bạn Đồng Hành & HLV Kỷ Luật (${status?.canonicalSkillCount ?? 14} Canonical Skills · Lưu chat bền vững)`}
                 </div>
                 <p style={{ color: 'var(--tv-text-secondary)' }}>
-                  Bấm một câu hỏi nhanh phía trên hoặc nhập yêu cầu để Sumi Agent đo đạc định lượng trực tiếp từ{' '}
-                  <code>sumi-core</code> và tạo thẻ vẽ thẳng lên biểu đồ!
+                  {isBlindMasked ? (
+                    <>
+                      Lịch sử trò chuyện cá nhân đang được <strong>tách biệt hoàn toàn</strong> để chống lộ mã thật. Hãy phân tích cấu trúc{' '}
+                      <strong>Medio Keylevel</strong>, <strong>123BO Nukida</strong> và chọn <strong>Playbook</strong> thuần đồ thị!
+                    </>
+                  ) : (
+                    <>
+                      Hỏi bất kỳ điều gì bằng tiếng Việt tự nhiên: kiểm tra <strong>Danh mục thật</strong>, soi{' '}
+                      <strong>Gương sai lầm 2021–2026</strong>, gác cổng trước khi mua mã mới, hoặc đặt lịch nhắc việc theo sàn VN!
+                    </>
+                  )}
                 </p>
               </div>
             ) : (
@@ -809,13 +1044,27 @@ export const SumiAgentDrawer: React.FC = () => {
                     </div>
                   )}
                   <FormattedAgentMarkdown text={m.text} />
+                  {m.meta?.companionChips && m.meta.companionChips.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {m.meta.companionChips.map((cchip) => (
+                        <button
+                          key={cchip.chipId}
+                          type="button"
+                          onClick={() => handleCompanionChip(cchip)}
+                          className="px-2.5 py-1 rounded text-[10.5px] font-semibold bg-[#089981]/15 text-[#089981] hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
+                        >
+                          {cchip.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   {m.meta && m.meta.actionChips.length > 0 && (
                     <div className="flex flex-col gap-1 pt-1">
                       {m.meta.actionChips.map((chip) => (
                         <button
                           key={chip.chipId}
                           type="button"
-                          onClick={() => void handleActionChip(chip)}
+                          onClick={() => void handleActionChip(chip, m.symbolContext)}
                           className="w-full text-left px-2.5 py-1.5 rounded text-[10.5px] font-semibold bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
                         >
                           {chip.labelVi}
@@ -975,6 +1224,16 @@ export const SumiAgentDrawer: React.FC = () => {
               />
               <span>Dùng Nhật ký Lệnh thật/Paper của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
             </label>
+            {arenaUseJournal && (
+              <label className="flex items-center gap-1.5 pl-4 cursor-pointer select-none text-[10px]">
+                <input
+                  type="checkbox"
+                  checked={arenaUseRealHistory}
+                  onChange={(e) => setArenaUseRealHistory(e.target.checked)}
+                />
+                <span>Ưu tiên đối chiếu trực tiếp Lịch sử Lệnh thật 2021–2026</span>
+              </label>
+            )}
             {!arenaUseJournal && (
               <div className="grid grid-cols-2 gap-1.5">
                 <div>
@@ -1019,15 +1278,19 @@ export const SumiAgentDrawer: React.FC = () => {
             )}
             <button
               type="button"
-              disabled={arenaBusy}
+              disabled={arenaBusy || isBlindMasked}
               onClick={() => void runArena()}
               className="w-full py-1.5 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
             >
-              {arenaBusy ? 'Đang chấm điểm song song...' : `So Găng Trực Diện Trên ${displayTicker}`}
+              {isBlindMasked
+                ? '🔒 Khóa So Găng Lịch Sử Khi Đang Thi Mù Dojo'
+                : arenaBusy
+                  ? 'Đang chấm điểm song song...'
+                  : `So Găng Trực Diện Trên ${displayTicker}`}
             </button>
           </div>
 
-          {arenaReport && (
+          {!isBlindMasked && arenaReport && (
             <div
               className="p-2.5 rounded space-y-2 tabular-nums"
               style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
@@ -1121,7 +1384,7 @@ export const SumiAgentDrawer: React.FC = () => {
             />
             <button
               type="button"
-              disabled={skillBusy}
+              disabled={skillBusy || isBlindMasked}
               onClick={async () => {
                 setSkillBusy(true)
                 try {
@@ -1184,7 +1447,7 @@ export const SumiAgentDrawer: React.FC = () => {
           {/* Active Canonical & Learned Skills List */}
           <div className="space-y-1">
             <div className="font-bold text-[10.5px] uppercase opacity-75">
-              Kho Kỹ Năng Hiện Hành ({skillSnap?.skills.length ?? 12})
+              Kho Kỹ Năng Hiện Hành ({skillSnap?.skills.length ?? 14})
             </div>
             {(skillSnap?.skills ?? []).map((sk) => (
               <div
@@ -1241,10 +1504,80 @@ export const SumiAgentDrawer: React.FC = () => {
                 </button>
               </div>
               <div className="max-h-52 overflow-y-auto tv-scroll pr-1">
-                <FormattedAgentMarkdown text={viewingSkill.markdown} />
+                <FormattedAgentMarkdown
+                  text={
+                    isBlindMasked && viewingSkill.tier === 'learned'
+                      ? redactBlindLessonMarkdown(viewingSkill.markdown)
+                      : viewingSkill.markdown
+                  }
+                />
               </div>
             </div>
           )}
+
+          {/* Unlocked Wave 3: Recent Bi-Temporal Lessons (`recentLessons`) */}
+          <div className="space-y-1 pt-1">
+            <div className="font-bold text-[10.5px] uppercase opacity-75">
+              Bài Học Ký Ức Gần Đây ({skillSnap?.recentLessons.length ?? 0})
+            </div>
+            {(skillSnap?.recentLessons ?? []).length === 0 ? (
+              <div className="text-[10px] opacity-70">
+                Chưa có bài học tự rút ra từ Dojo/Thực chiến. Chạy Tự Dojo để tích lũy kinh nghiệm nhân quả!
+              </div>
+            ) : (
+              (skillSnap?.recentLessons ?? []).slice(0, 6).map((les) => (
+                <div
+                  key={les.lessonId}
+                  className="p-2 rounded space-y-0.5"
+                  style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+                >
+                  <div className="flex items-center justify-between text-[9.5px] opacity-80">
+                    <span className="font-semibold text-[#2962FF]">
+                      {isBlindMasked ? 'MÃ ẨN' : (les.symbol ?? 'ALL')} · {les.patternTag}
+                    </span>
+                    <span className="font-mono">{isBlindMasked ? '🔒 Ẩn ngày' : les.resolvedDate}</span>
+                  </div>
+                  <div className="text-[10px] leading-snug">
+                    {isBlindMasked
+                      ? redactBlindLessonMarkdown(les.lessonMarkdown, les.symbol)
+                      : les.lessonMarkdown}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Unlocked Wave 3: Immutable SHA-256 Skill Ledger Events (`ledgerEvents`) */}
+          <div className="space-y-1 pt-1">
+            <div className="font-bold text-[10.5px] uppercase opacity-75">
+              Sổ Cái Kiểm Toán Kỹ Năng SHA-256 ({skillSnap?.ledgerEvents.length ?? 0})
+            </div>
+            {(skillSnap?.ledgerEvents ?? []).length === 0 ? (
+              <div className="text-[10px] opacity-70">
+                Chưa có sự kiện phê duyệt / hoàn tác kỹ năng Learned nào trong `.skill_ledger.jsonl`.
+              </div>
+            ) : (
+              (skillSnap?.ledgerEvents ?? []).slice(-6).reverse().map((ev) => (
+                <div
+                  key={ev.eventId}
+                  className="p-2 rounded flex items-center justify-between gap-2 text-[10px]"
+                  style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">
+                      {ev.action.toUpperCase()} · {ev.skillName}
+                    </div>
+                    <div className="font-mono text-[9px] opacity-75 truncate">
+                      SHA: {(ev.newSha256 ?? ev.prevSha256 ?? '').slice(0, 16)}…
+                    </div>
+                  </div>
+                  <span className="text-[9px] opacity-75 shrink-0">
+                    {new Date(ev.timestampMs).toLocaleDateString('vi-VN')}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
     </aside>

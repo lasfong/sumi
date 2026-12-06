@@ -9,6 +9,10 @@ import type {
   BrokerStateSnapshot,
   ChartPaneConfig,
   ChartStyleKind,
+  CompanionFocusCard,
+  CompanionPortfolioOverviewDto,
+  CompanionRenderedChatItem,
+  CompanionRoutineStatusDto,
   DataStatusResponse,
   DeepLinkPayload,
   ExportedVerdictListItem,
@@ -18,9 +22,11 @@ import type {
   IntervalKey,
   MagnetMode,
   OhlcvBar,
+  PersonalForensicsFullReportDto,
   PriceAlertRecord,
   PriceScaleKind,
   QmvRealChartSeriesDto,
+  RealTradeCampaignDto,
   ReplaySnapshotResponse,
   SavedIndicatorSpec,
   SavedLayoutRecord,
@@ -33,6 +39,7 @@ import type {
   SyncStatusDto,
   ThemeMode,
   TopDownSymbolContextDto,
+  UiMode,
   WatchlistGroup,
   WatchlistQuoteSnapshot,
   YumekoBridgeStatus,
@@ -380,6 +387,18 @@ export interface WorkspaceState {
   // Toast notifications
   toasts: ToastNotice[]
 
+  // Sumi v3.4.0 Personal Trading Coach & Daily Companion state
+  uiMode: UiMode
+  companionCard: CompanionFocusCard
+  helpGuideModalOpen: boolean
+  activeGuideId: string
+  realPortfolioOverview: CompanionPortfolioOverviewDto | null
+  personalForensics: PersonalForensicsFullReportDto | null
+  companionRoutineStatus: CompanionRoutineStatusDto | null
+  inspectedRealCampaign: RealTradeCampaignDto | null
+  syncingRealPortfolio: boolean
+  companionChatMessages: CompanionRenderedChatItem[]
+
   // Actions
   bootstrap: () => Promise<void>
   setTheme: (theme: ThemeMode) => void
@@ -578,6 +597,20 @@ export interface WorkspaceState {
   // Toast helpers
   pushToast: (kind: ToastNotice['kind'], message: string) => void
   dismissToast: (id: string) => void
+
+  // Sumi v3.4.0 Personal Coach & Companion actions
+  setUiMode: (mode: UiMode) => void
+  setCompanionCard: (card: CompanionFocusCard) => void
+  setHelpGuideModalOpen: (open: boolean, guideId?: string) => void
+  setCompanionChatMessages: (
+    updater:
+      | CompanionRenderedChatItem[]
+      | ((prev: CompanionRenderedChatItem[]) => CompanionRenderedChatItem[]),
+  ) => void
+  refreshCompanionData: (dispatchDueNotifications?: boolean) => Promise<void>
+  syncRealPortfolioNow: (forceFull?: boolean) => Promise<void>
+  inspectRealCampaignOnChart: (campaign: RealTradeCampaignDto | null) => void
+  startRealCampaignDojoReplay: (canonicalTicker: string, entryDate: string) => Promise<void>
 }
 
 function applyThemeToDocument(theme: ThemeMode): void {
@@ -623,6 +656,7 @@ function schedulePersistSettings(state: WorkspaceState): void {
       userActualCapitalVnd: state.userActualCapitalVnd,
       eodSyncIncludePitBctc: state.eodSyncIncludePitBctc,
       inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
+      uiMode: state.uiMode,
     }
     void api.saveWorkspaceSettings(payload)
   }, 350)
@@ -730,6 +764,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   broker: null,
   toasts: [],
+
+  uiMode: 'companion',
+  companionCard: 'checklist',
+  helpGuideModalOpen: false,
+  activeGuideId: 'guide_01',
+  realPortfolioOverview: null,
+  personalForensics: null,
+  companionRoutineStatus: null,
+  inspectedRealCampaign: null,
+  syncingRealPortfolio: false,
+  companionChatMessages: [],
 
   bootstrap: async () => {
     try {
@@ -848,6 +893,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           typeof saved.inspectorUseYumekoQmvReal === 'boolean'
             ? saved.inspectorUseYumekoQmvReal
             : true,
+        uiMode: saved.uiMode === 'pro' ? 'pro' : 'companion',
         dataStatus: status,
         syncStatus,
         replay: activeReplay?.active ? activeReplay : null,
@@ -863,6 +909,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
+        get().refreshCompanionData(false),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
@@ -931,6 +978,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     set((s) => ({
       replaySelectingCut: false,
+      inspectedRealCampaign: null,
       panes: s.panes.map((p) =>
         syncSymbol || p.slotId === targetSlot
           ? { ...p, ticker, showVnBands: isVn }
@@ -1538,6 +1586,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const clean = asOf && asOf.trim().length === 10 ? asOf.trim() : null
     set({ yumekoAsOf: clean })
     void get().loadYumekoForActiveTicker()
+    void get().refreshCompanionData(false)
     if (clean) {
       get().pushToast('info', `Đã khóa mốc Point-in-Time as_of = ${clean}`)
     } else {
@@ -2004,6 +2053,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
+        get().refreshCompanionData(false),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
@@ -2086,6 +2136,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
+        get().refreshCompanionData(false),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
@@ -2698,4 +2749,151 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
     }),
   setSumiAgentWidth: (width) => set({ sumiAgentWidth: Math.max(320, Math.min(540, Math.round(width))) }),
+
+  // ─── Sumi v3.4.0 Personal Trading Coach & Daily Companion Actions ───────────
+  setUiMode: (mode) => {
+    set((s) => ({
+      uiMode: mode,
+      activeSlotId: mode === 'companion' ? 'pane-0' : s.activeSlotId,
+    }))
+    schedulePersistSettings(get())
+  },
+
+  setCompanionCard: (card) => set({ companionCard: card }),
+
+  setHelpGuideModalOpen: (open, guideId) =>
+    set((s) => ({
+      helpGuideModalOpen: open,
+      activeGuideId: guideId ?? s.activeGuideId,
+    })),
+
+  setCompanionChatMessages: (updater) =>
+    set((s) => ({
+      companionChatMessages:
+        typeof updater === 'function' ? updater(s.companionChatMessages) : updater,
+    })),
+
+  refreshCompanionData: async (dispatchDueNotifications = false) => {
+    try {
+      const asOf = get().yumekoAsOf
+      const [pf, forensics, routine] = await Promise.all([
+        api.companionGetRealPortfolioShield(asOf).catch(() => null),
+        api.companionGetForensicsReport({ asOf }).catch(() => null),
+        api
+          .companionGetRoutineStatus({
+            dispatchDueNotifications,
+          })
+          .catch(() => null),
+      ])
+      set((s) => ({
+        realPortfolioOverview: pf ?? s.realPortfolioOverview,
+        personalForensics: forensics ?? s.personalForensics,
+        companionRoutineStatus: routine ?? s.companionRoutineStatus,
+        userActualCapitalVnd:
+          s.userActualCapitalVnd !== null
+            ? s.userActualCapitalVnd
+            : pf?.shield.synced && pf.shield.navVnd > 0
+              ? Math.round(pf.shield.navVnd)
+              : null,
+      }))
+    } catch {
+      // ignore transient companion load errors
+    }
+  },
+
+  syncRealPortfolioNow: async (forceFull = false) => {
+    if (get().syncingRealPortfolio) return
+    set({ syncingRealPortfolio: true })
+    try {
+      const summary = await api.companionSyncRealPortfolio({
+        forceFull,
+        backfillCandles: true,
+      })
+      await get().refreshCompanionData(false)
+      get().pushToast(
+        'success',
+        `Đã đồng bộ Read-Only danh mục thật (${summary.openHoldingsCount} mã · ${summary.totalTransactionsStored} giao dịch 2021–2026)!`,
+      )
+    } catch (err) {
+      get().pushToast('error', `Đồng bộ Danh mục thật lỗi: ${String(err)}`)
+    } finally {
+      set({ syncingRealPortfolio: false })
+    }
+  },
+
+  inspectRealCampaignOnChart: (campaign) => {
+    if (!campaign) {
+      set({ inspectedRealCampaign: null })
+      return
+    }
+    const slot = get().activeSlotId
+    const tk = campaign.canonicalTicker || `HOSE:${campaign.symbol}`
+    const isVn = tk.startsWith('HOSE:') || tk.startsWith('HNX:') || tk.startsWith('UPCOM:')
+    set((s) => ({
+      yumekoAsOf: null,
+      inspectedAutonomousCampaign: null,
+      inspectedRealCampaign: campaign,
+      panes: s.panes.map((p) =>
+        p.slotId === slot || (s.uiMode === 'companion' && p.slotId === 'pane-0')
+          ? { ...p, ticker: tk, interval: '1D', showVnBands: isVn }
+          : p,
+      ),
+      scrollToTimestampCmd: {
+        slotId: s.uiMode === 'companion' ? 'pane-0' : slot,
+        timestampMs: campaign.entryTimestampMs,
+        ticker: tk,
+        requiredHistoryBars: 1800,
+        nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
+      },
+    }))
+    void get().refreshBroker()
+    void get().loadYumekoForActiveTicker()
+  },
+
+  startRealCampaignDojoReplay: async (canonicalTicker, entryDate) => {
+    try {
+      const slot = get().uiMode === 'companion' ? 'pane-0' : get().activeSlotId
+      const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
+      const savedOrigin =
+        curPane && !curPane.ticker.startsWith('MÃ ẨN')
+          ? {
+              slotId: curPane.slotId,
+              ticker: curPane.ticker,
+              interval: curPane.interval,
+              showVnBands: curPane.showVnBands,
+            }
+          : get().preBlindDrillState
+      const parsedMs = Date.parse(`${entryDate}T00:00:00Z`)
+      const anchorMs = Number.isFinite(parsedMs) ? parsedMs : Date.now() - 180 * 86_400_000
+      const snap = await api.replayStartCampaignBlindDrill(canonicalTicker, anchorMs, true, '1D')
+      set((s) => ({
+        activeSlotId: slot,
+        inspectedAutonomousCampaign: null,
+        inspectedRealCampaign: null,
+        bottomDockMaximized: false,
+        preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
+        panes: s.panes.map((p) =>
+          p.slotId === slot
+            ? { ...p, ticker: snap.ticker, interval: '1D', showVnBands: false }
+            : p,
+        ),
+        replay: snap,
+        replayBlindMode: true,
+        replaySelectingCut: false,
+        replayPlaying: false,
+        replaySteppedBar: null,
+        replayStepEvent: null,
+        replayResetNonce: s.replayResetNonce + 1,
+        broker: snap.broker ?? s.broker,
+      }))
+      void api.companionRecordChecklistAction({ actionStep: 'dojo_done' }).catch(() => {})
+      void get().refreshCompanionData(false)
+      get().pushToast(
+        'success',
+        `🥋 Đã mở Phòng Tập Mù Dojo (${snap.ticker} · Chuẩn hóa 100.00 — 0% lộ mã thật)!`,
+      )
+    } catch (err) {
+      get().pushToast('error', `Không thể mở Dojo Replay: ${String(err)}`)
+    }
+  },
 }))

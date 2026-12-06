@@ -670,7 +670,7 @@ fn golden_05_indicator_parity_skills_blind_lock_and_dojo_diagnostics() {
             "sumi_skill_view({slug}) clipped payload must remain valid JSON"
         );
     }
-    assert_eq!(skill_count, 12, "Must have all 12 canonical skills");
+    assert_eq!(skill_count, 14, "Must have all 14 canonical skills");
 
     // 3. Verify Dojo sparring records authentic indicator-backed post-mortems (zero canned boilerplate!)
     if let Some(real_db) = discover_real_market_db() {
@@ -1415,7 +1415,7 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
 /// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
 #[test]
 fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.4.0");
 
     // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

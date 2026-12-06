@@ -572,6 +572,7 @@ async fn dispatch_external_alert_channels(
     if cfg.os_notification_enabled {
         channels.push("os");
     }
+    sumi_data::ensure_rustls_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
         .build()

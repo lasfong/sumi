@@ -6,10 +6,12 @@ import { AutonomousInspectorTab } from './dock/AutonomousInspectorTab'
 import { ForwardScorecardTab } from './dock/ForwardScorecardTab'
 import { MarketBreadthRrgTab } from './dock/MarketBreadthRrgTab'
 import { PaperBrokerTab } from './dock/PaperBrokerTab'
+import { RealPortfolioAndForensicsTab } from './dock/RealPortfolioAndForensicsTab'
 import { StockScreenerTab } from './dock/StockScreenerTab'
 import { StrategyTesterTab } from './dock/StrategyTesterTab'
 
 const DOCK_TABS: Array<{ id: BottomDockTab; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'real_portfolio', label: 'Danh Mục Thật & Giải Phẫu 2021–2026', Icon: ShieldCheck },
   { id: 'paper', label: 'Giao dịch Giả lập (VN T+2)', Icon: Briefcase },
   { id: 'strategy', label: 'Kiểm định Chiến lược QMV (WFO / MC)', Icon: FlaskConical },
   { id: 'screener', label: 'Bộ lọc Kỹ thuật QMV (Screener)', Icon: Radar },
@@ -91,6 +93,7 @@ export const BottomTradingDock: React.FC = () => {
       {/* Active Tab Panel */}
       {bottomDockOpen && (
         <div role="tabpanel" aria-labelledby={`dock-tab-${bottomDockTab}`} className="flex-1 min-h-0 overflow-hidden">
+          {bottomDockTab === 'real_portfolio' && <RealPortfolioAndForensicsTab />}
           {bottomDockTab === 'paper' && <PaperBrokerTab />}
           {bottomDockTab === 'strategy' && <StrategyTesterTab />}
           {bottomDockTab === 'screener' && <StockScreenerTab />}

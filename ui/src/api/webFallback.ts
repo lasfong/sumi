@@ -35,8 +35,11 @@ import type {
   QmvRealChartSeriesDto,
   TopDownSymbolContextDto,
   YumekoBridgeStatus,
+  CompanionChatMessageDto,
 } from '../types/market'
 import { intervalToDurationMs } from '../chart/periods'
+
+const webCompanionChatStore: CompanionChatMessageDto[] = []
 
 const CURATED_SYMBOLS: Array<{
   ticker: string
@@ -2517,7 +2520,7 @@ export const webFallbackApi = {
         accountTier: null,
       },
       offlineMode: false,
-      canonicalSkillCount: 12,
+      canonicalSkillCount: 14,
       learnedSkillCount: 0,
       pendingProposalCount: 0,
       blindDojoLocked: Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN')),
@@ -2532,56 +2535,117 @@ export const webFallbackApi = {
     model?: string | null
   }) {
     const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
-    const displayTicker = blind ? (webReplay?.ticker ?? 'MÃ ẨN #01') : input.ticker
-    const basePx = blind ? 100 : 122_000
+    let effectiveTicker = input.ticker
+    if (!blind) {
+      const explicitMatch = /\b(HOSE|HNX|UPCOM):([A-Z0-9]{3,10})\b/i.exec(input.prompt)
+      if (explicitMatch) {
+        effectiveTicker = `${explicitMatch[1].toUpperCase()}:${explicitMatch[2].toUpperCase()}`
+      } else {
+        const foundCurated = CURATED_SYMBOLS.find(
+          (s) =>
+            s.marketType === 'stock' &&
+            new RegExp(`\\b${s.symbol}\\b`, 'i').test(input.prompt),
+        )
+        if (foundCurated) {
+          effectiveTicker = foundCurated.ticker
+        }
+      }
+    }
+    const displayTicker = blind ? (webReplay?.ticker ?? 'MÃ ẨN #01') : effectiveTicker
+    const curatedEntry = CURATED_SYMBOLS.find((s) => s.ticker === effectiveTicker)
+    const basePx = blind ? 100 : (curatedEntry?.basePrice ?? 122_000)
     const sl = Math.round(basePx * 0.955 * 100) / 100
     const tp1 = Math.round((basePx + 2.0 * (basePx - sl)) * 100) / 100
+    const actionChips = [
+      {
+        chipId: 'chip_draw_setup',
+        kind: 'draw_setup_on_chart',
+        labelVi: '📐 Vẽ Keylevel + 123BO + R:R (S10) Lên Chart',
+        ticker: displayTicker,
+        interval: input.interval,
+        playbookId: 'S10',
+        side: 'LONG',
+        medioKeylevel: sl,
+        nukidaTouchLine: basePx,
+        entryPrice: basePx,
+        stopLoss: sl,
+        targetTp1: tp1,
+        targetTp2: Math.round((basePx + 3.2 * (basePx - sl)) * 100) / 100,
+      },
+      {
+        chipId: 'chip_open_planner',
+        kind: 'open_trade_planner',
+        labelVi: '🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100',
+        ticker: displayTicker,
+        interval: input.interval,
+        playbookId: 'S10',
+        side: 'LONG',
+        medioKeylevel: sl,
+        nukidaTouchLine: basePx,
+        entryPrice: basePx,
+        stopLoss: sl,
+        targetTp1: tp1,
+        targetTp2: null,
+      },
+    ]
+    const replyMarkdown =
+      `### 📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)\n` +
+      `**Đối tượng:** \`${displayTicker}\` · Khung \`${input.interval}\` *(advisory_only = true)*\n\n` +
+      `- **Cấu trúc Medio:** \`Uptrend\` · Keylevel quan trọng: **\`${sl}\`** · Hợp lưu Kim cương.\n` +
+      `- **Mẫu hình Nukida 123BO:** Điểm 3 nén cạn Vol SMA5 · Room-to-Left \`2.4R\`.\n` +
+      `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
+      `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`
+
+    const nowMs = Date.now()
+    const nonce = Math.random().toString(36).slice(2, 8)
+    const userMessageId = blind ? null : `msg_u_${nowMs}_${nonce}`
+    const assistantMessageId = blind ? null : `msg_a_${nowMs + 1}_${nonce}`
+    if (!blind && userMessageId && assistantMessageId) {
+      const tradingDate = input.asOfDate?.trim() || '2026-12-06'
+      webCompanionChatStore.push(
+        {
+          messageId: userMessageId,
+          sessionKey: 'copilot:daily_companion',
+          role: 'user',
+          symbolContext: effectiveTicker,
+          tradingDate,
+          contentMarkdown: input.prompt,
+          engineSource: 'user',
+          intentCode: 'pretrade_symbol_check',
+          actionChips: [],
+          agentActionChips: [],
+          referencedSkills: [],
+          createdAtMs: nowMs,
+        },
+        {
+          messageId: assistantMessageId,
+          sessionKey: 'copilot:daily_companion',
+          role: 'assistant',
+          symbolContext: effectiveTicker,
+          tradingDate,
+          contentMarkdown: replyMarkdown,
+          engineSource: 'deterministic_offline',
+          intentCode: 'pretrade_symbol_check',
+          actionChips: [],
+          agentActionChips: actionChips,
+          referencedSkills: ['unified-qmv-pa-synthesis'],
+          createdAtMs: nowMs + 1,
+        },
+      )
+    }
+
     return {
-      replyMarkdown:
-        `### 📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)\n` +
-        `**Đối tượng:** \`${displayTicker}\` · Khung \`${input.interval}\` *(advisory_only = true)*\n\n` +
-        `- **Cấu trúc Medio:** \`Uptrend\` · Keylevel quan trọng: **\`${sl}\`** · Hợp lưu Kim cương.\n` +
-        `- **Mẫu hình Nukida 123BO:** Điểm 3 nén cạn Vol SMA5 · Room-to-Left \`2.4R\`.\n` +
-        `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
-        `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`,
+      replyMarkdown,
       runtimeMode: 'deterministic_offline',
-      modelUsed: input.model ?? 'sumi-rust-advisor-v3.3',
+      modelUsed: input.model ?? 'sumi-rust-advisor-v3.4',
       toolCalls: ['sumi_symbol_6step_diagnosis', 'sumi_propose_trade_plan_overlay'],
       steeringFiles: blind ? ['mode_blind_dojo.md'] : ['sector_bds_cyclical.md'],
       blindMasked: blind,
       acpErrorNote: null,
-      actionChips: [
-        {
-          chipId: 'chip_draw_setup',
-          kind: 'draw_setup_on_chart',
-          labelVi: '📐 Vẽ Keylevel + 123BO + R:R (S10) Lên Chart',
-          ticker: displayTicker,
-          interval: input.interval,
-          playbookId: 'S10',
-          side: 'LONG',
-          medioKeylevel: sl,
-          nukidaTouchLine: basePx,
-          entryPrice: basePx,
-          stopLoss: sl,
-          targetTp1: tp1,
-          targetTp2: Math.round((basePx + 3.2 * (basePx - sl)) * 100) / 100,
-        },
-        {
-          chipId: 'chip_open_planner',
-          kind: 'open_trade_planner',
-          labelVi: '🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100',
-          ticker: displayTicker,
-          interval: input.interval,
-          playbookId: 'S10',
-          side: 'LONG',
-          medioKeylevel: sl,
-          nukidaTouchLine: basePx,
-          entryPrice: basePx,
-          stopLoss: sl,
-          targetTp1: tp1,
-          targetTp2: null,
-        },
-      ],
+      symbolContext: blind ? null : effectiveTicker,
+      userMessageId,
+      assistantMessageId,
+      actionChips,
     }
   },
 
@@ -2658,6 +2722,8 @@ export const webFallbackApi = {
       'pa-medio-keylevel-structure',
       'pa-nukida-123bo-execution',
       'unified-qmv-pa-synthesis',
+      'sumi-app-onboarding-mentor',
+      'sumi-personal-habit-and-mistake-coach',
     ]
     return {
       skills: slugs.map((name) => ({
@@ -3611,5 +3677,506 @@ export const webFallbackApi = {
       return this.autonomousInspectorLoad('u5_price_vol', useYumekoQmvReal)
     }
     return this.autonomousInspectorLoad('winning_unified', useYumekoQmvReal)
+  },
+
+  // ─── Sumi v3.4.0 Personal Trading Coach & Companion Web Fallback ─────────────
+
+  agentListCompanionChat() {
+    return [...webCompanionChatStore]
+  },
+
+  agentClearCompanionChat() {
+    const cnt = webCompanionChatStore.length
+    webCompanionChatStore.length = 0
+    return cnt
+  },
+
+  companionSyncRealPortfolio() {
+    return {
+      workspaceRevision: 'rev_web_preview_v340',
+      asOf: '2026-12-06',
+      navVnd: 1_250_000_000,
+      cashVnd: 375_000_000,
+      openHoldingsCount: 2,
+      totalTransactionsStored: 84,
+      totalDividendsStored: 6,
+      fullResyncPerformed: false,
+      pagesFetched: 1,
+      borrowedFromYumekoVault: true,
+      backfilledSymbols: [],
+      syncedAtMs: Date.now(),
+    }
+  },
+
+  companionGetRealPortfolioShield() {
+    return {
+      doraemiConnected: true,
+      hasPersonalReadScope: true,
+      personalScopeUpgradeRequired: false,
+      borrowedFromYumekoVault: true,
+      workspace: {
+        workspaceRevision: 'rev_web_preview_v340',
+        asOf: '2026-12-06',
+        navVnd: 1_250_000_000,
+        cashVnd: 375_000_000,
+        marketValueVnd: 875_000_000,
+        openingDate: '2021-01-04',
+        openingCashVnd: 500_000_000,
+        annualTable: [
+          {
+            year: 2024,
+            state: 'closed',
+            navOpenVnd: 920_000_000,
+            navEndVnd: 1_080_000_000,
+            externalFlowVnd: 0,
+            pnlVnd: 160_000_000,
+            realizedPnlVnd: 145_000_000,
+            cashDividendsVnd: 15_000_000,
+          },
+          {
+            year: 2025,
+            state: 'closed',
+            navOpenVnd: 1_080_000_000,
+            navEndVnd: 1_190_000_000,
+            externalFlowVnd: 0,
+            pnlVnd: 110_000_000,
+            realizedPnlVnd: 98_000_000,
+            cashDividendsVnd: 12_000_000,
+          },
+          {
+            year: 2026,
+            state: 'ytd',
+            navOpenVnd: 1_190_000_000,
+            navEndVnd: 1_250_000_000,
+            externalFlowVnd: 0,
+            pnlVnd: 60_000_000,
+            realizedPnlVnd: 42_000_000,
+            cashDividendsVnd: 18_000_000,
+          },
+        ],
+        advisorProfile: {
+          state: 'configured',
+          riskProfile: 'balanced',
+          investmentGoal: 'balanced_growth',
+          timeHorizon: 'medium_term',
+          styleLock: 'trading',
+          navVnd: 1_250_000_000,
+          maxSymbolAllocationPct: 20,
+          minCashBufferPct: 10,
+          stagedOrderFraction: 1 / 3,
+          averagingDownPolicy: 'disabled',
+        },
+        syncedAtMs: Date.now(),
+        borrowedFromYumeko: true,
+      },
+      shield: {
+        synced: true,
+        workspaceRevision: 'rev_web_preview_v340',
+        asOf: '2026-12-06',
+        navVnd: 1_250_000_000,
+        cashVnd: 375_000_000,
+        cashRatioPct: 30,
+        minCashBufferPct: 10,
+        maxSymbolAllocationPct: 20,
+        cashBufferOk: true,
+        borrowedFromYumekoVault: true,
+        syncedAtMs: Date.now(),
+        totalTransactions20212026: 84,
+        urgentAlertCount: 0,
+        summaryVi:
+          'Khiên Danh Mục Thật an toàn: đang giữ 2 mã (Tiền mặt 30.0% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.',
+        holdings: [
+          {
+            symbol: 'FPT',
+            canonicalTicker: 'HOSE:FPT',
+            instrumentKind: 'equity',
+            quantity: 4_000,
+            avgCostVnd: 124_500,
+            marketPriceVnd: 136_000,
+            marketValueVnd: 544_000_000,
+            navWeightPct: 43.52,
+            exceedsMaxWeightCap: true,
+            unrealizedPnlVnd: 46_000_000,
+            unrealizedPnlPct: 9.24,
+            currentCloseSplits: 136_000,
+            splitFactorK: 1,
+            stopLossKeylevelVnd: 127_500,
+            sma20Vnd: 131_200,
+            sma50Vnd: 126_800,
+            distToStopLossPct: 6.67,
+            shieldStance: 'GIU_THEO_SONG',
+            shieldNoteVi: 'Cấu trúc ổn định trên Keylevel (127,500đ) · Lưu ý tỷ trọng 43.5% > trần 20% NAV.',
+          },
+          {
+            symbol: 'ACB',
+            canonicalTicker: 'HOSE:ACB',
+            instrumentKind: 'equity',
+            quantity: 12_500,
+            avgCostVnd: 25_200,
+            marketPriceVnd: 26_480,
+            marketValueVnd: 331_000_000,
+            navWeightPct: 26.48,
+            exceedsMaxWeightCap: true,
+            unrealizedPnlVnd: 16_000_000,
+            unrealizedPnlPct: 5.08,
+            currentCloseSplits: 26_480,
+            splitFactorK: 1,
+            stopLossKeylevelVnd: 24_600,
+            sma20Vnd: 25_800,
+            sma50Vnd: 25_100,
+            distToStopLossPct: 7.64,
+            shieldStance: 'GIU_THEO_SONG',
+            shieldNoteVi: 'Cấu trúc ổn định trên Keylevel (24,600đ) · Đệm an toàn +7.6%.',
+          },
+        ],
+      },
+    }
+  },
+
+  companionGetForensicsReport() {
+    return {
+      asOf: '2026-12-06',
+      fingerprint: {
+        asOf: '2026-12-06',
+        totalEquityCampaigns: 36,
+        closedCampaignsCount: 34,
+        openCampaignsCount: 2,
+        cwCampaignsExcluded: 2,
+        cwRealizedPnlVnd: -3_500_000,
+        totalRealizedNetPnlVnd: 285_000_000,
+        totalDisciplineLeakVnd: 142_500_000,
+        totalMissedUpsideM05Vnd: 48_000_000,
+        totalFeeAndTaxVnd: 21_400_000,
+        overallComplianceRatePct: 69.4,
+        improvementTrendVi: 'Tỷ lệ tuân thủ tăng mạnh từ 48% (2022) lên 84% (2026).',
+        topMistakes: [
+          {
+            mistakeCode: 'M02_FOMO_CHASE',
+            shortCode: 'M02',
+            titleVi: 'Đua Lệnh FOMO Giá Xanh/Trần · Lưng Chừng Xa Nền',
+            campaignCount: 11,
+            losingCount: 8,
+            lossRatePct: 72.7,
+            financialDamageVnd: 86_400_000,
+            mostRecentSymbol: 'SSI',
+            mostRecentDate: '2025-09-18',
+            coachingRemedyVi:
+              'Không bấm mua đuổi khi giá cách SMA20 / Keylevel > +5.5%; đặt lệnh LO canh nhịp retest.',
+          },
+          {
+            mistakeCode: 'M04_BAGHOLDING_NO_SL',
+            shortCode: 'M04',
+            titleVi: 'Gồng Lỗ Không Chịu Cắt (Thủng Keylevel & SMA50)',
+            campaignCount: 5,
+            losingCount: 5,
+            lossRatePct: 100,
+            financialDamageVnd: 56_100_000,
+            mostRecentSymbol: 'DIG',
+            mostRecentDate: '2022-04-22',
+            coachingRemedyVi:
+              'Cài mốc cắt lỗ cứng dưới Keylevel Medio ngay lúc mua; thủng Keylevel khi hàng khả dụng là Cắt 1/2.',
+          },
+        ],
+        annualBreakdown: [
+          {
+            year: 2022,
+            campaignCount: 9,
+            compliantCampaignCount: 4,
+            quarantinedCampaignCount: 5,
+            complianceRatePct: 44.4,
+            realizedNetPnlVnd: -42_000_000,
+            validMethodPnlVnd: 38_000_000,
+            disciplineLeakCostVnd: 80_000_000,
+            feeAndTaxDragVnd: 5_200_000,
+            topMistakeCode: 'M04_BAGHOLDING_NO_SL',
+          },
+          {
+            year: 2025,
+            campaignCount: 12,
+            compliantCampaignCount: 9,
+            quarantinedCampaignCount: 3,
+            complianceRatePct: 75.0,
+            realizedNetPnlVnd: 98_000_000,
+            validMethodPnlVnd: 132_000_000,
+            disciplineLeakCostVnd: 34_000_000,
+            feeAndTaxDragVnd: 6_100_000,
+            topMistakeCode: 'M02_FOMO_CHASE',
+          },
+          {
+            year: 2026,
+            campaignCount: 15,
+            compliantCampaignCount: 12,
+            quarantinedCampaignCount: 3,
+            complianceRatePct: 80.0,
+            realizedNetPnlVnd: 229_000_000,
+            validMethodPnlVnd: 257_500_000,
+            disciplineLeakCostVnd: 28_500_000,
+            feeAndTaxDragVnd: 10_100_000,
+            topMistakeCode: 'M02_FOMO_CHASE',
+          },
+        ],
+      },
+      campaigns: [
+        {
+          campaignId: 'camp_SSI_20250918_1',
+          symbol: 'SSI',
+          canonicalTicker: 'HOSE:SSI',
+          instrumentKind: 'equity',
+          status: 'closed',
+          seededFromOpening: false,
+          entryDate: '2025-09-18',
+          exitDate: '2025-09-26',
+          entryTimestampMs: 1_758_153_600_000,
+          exitTimestampMs: 1_758_844_800_000,
+          holdingBars: 6,
+          totalBuyQtyNominal: 5_000,
+          totalSellQtyNominal: 5_000,
+          remainingQtySplitsEquiv: 0,
+          avgEntryPriceVnd: 29_800,
+          avgEntryPriceSplits: 29_800,
+          avgExitPriceVnd: 27_400,
+          avgExitPriceSplits: 27_400,
+          totalBuyCostVnd: 149_000_000,
+          totalSellProceedsVnd: 137_000_000,
+          cashDividendsVnd: 0,
+          totalFeeTaxVnd: 560_000,
+          realizedNetPnlVnd: -12_560_000,
+          realizedReturnPct: -8.43,
+          maePct: -9.1,
+          mfePct: 1.2,
+          mfeR: 0.25,
+          realizedR: -1.68,
+          postExit20dMfePct: 3.1,
+          postExit40dMfePct: 4.5,
+          postExitResolvedDate: null,
+          entryMedioKeylevelSplits: 27_200,
+          entryNukidaTouchSplits: 27_900,
+          entrySma20Splits: 27_500,
+          entrySma50Splits: 26_400,
+          mistakeCodes: ['M02_FOMO_CHASE'],
+          isQuarantinedRuleViolation: true,
+          summaryNoteVi: 'Phạm 1 lỗi kỷ luật: M02: Đua Lệnh FOMO Giá Xanh/Trần (+8.4% trên SMA20)',
+          legs: [
+            {
+              txUid: 'tx_ssi_b1',
+              tradeDate: '2025-09-18',
+              timestampMs: 1_758_153_600_000,
+              orderSide: 'BUY',
+              quantity: 5_000,
+              priceVnd: 29_800,
+              priceSplits: 29_800,
+              splitFactorK: 1,
+              grossAmountVnd: 149_000_000,
+              feeVnd: 223_500,
+              taxPitVnd: 0,
+              distToSma20Pct: 8.36,
+              medioKeylevelSplits: 27_200,
+              mistakeCodes: ['M02_FOMO_CHASE'],
+            },
+            {
+              txUid: 'tx_ssi_s1',
+              tradeDate: '2025-09-26',
+              timestampMs: 1_758_844_800_000,
+              orderSide: 'SELL',
+              quantity: 5_000,
+              priceVnd: 27_400,
+              priceSplits: 27_400,
+              splitFactorK: 1,
+              grossAmountVnd: 137_000_000,
+              feeVnd: 205_500,
+              taxPitVnd: 137_000,
+              distToSma20Pct: -0.5,
+              medioKeylevelSplits: 27_200,
+              mistakeCodes: [],
+            },
+          ],
+        },
+      ],
+    }
+  },
+
+  companionEvaluatePretradeGuard(query: {
+    symbol: string
+    side?: string
+    entryPrice?: number | null
+    quantity?: number | null
+    nineBallCeiling?: string
+    guardChangeAlert?: boolean
+  }) {
+    const sym = (query.symbol.split(':').pop() ?? query.symbol).toUpperCase()
+    const nav = 1_250_000_000
+    const px = query.entryPrice ?? 30_000
+    const qty = query.quantity ?? 1_000
+    const projWeightPct = ((px * qty) / nav) * 100
+    const warnings = []
+    if (query.nineBallCeiling === '0/3' || query.guardChangeAlert) {
+      warnings.push({
+        mistakeCode: 'M01_COUNTER_REGIME_BUY',
+        shortCode: 'M01',
+        titleVi: 'Mua Ngược Bão Vĩ Mô (9 Bóng 0/3 · Đổi Gác)',
+        historicalOccurrences: 4,
+        historicalLosses: 4,
+        historicalDamageVnd: 38_000_000,
+        recentExampleSymbol: 'DIG',
+        recentExampleDate: '2022-04-22',
+        warningMessageVi: '9 Quả Bóng đang báo 0/3 — Cấm mở mua mới ngược bão vĩ mô!',
+      })
+    }
+    if (projWeightPct > 20.2) {
+      warnings.push({
+        mistakeCode: 'M09_OVERSIZED_SINGLE_BET',
+        shortCode: 'M09',
+        titleVi: 'Đi Vốn Quá Tay (Vượt Trần 20% NAV / All-in 1 Cục)',
+        historicalOccurrences: 6,
+        historicalLosses: 4,
+        historicalDamageVnd: 45_000_000,
+        recentExampleSymbol: sym,
+        recentExampleDate: '2025-09-18',
+        warningMessageVi: `Tỷ trọng dự kiến ${projWeightPct.toFixed(1)}% vượt trần 20% NAV/mã!`,
+      })
+    }
+    const passed = warnings.length === 0
+    return {
+      symbol: sym,
+      severity:
+        query.nineBallCeiling === '0/3' || Boolean(query.guardChangeAlert)
+          ? 'HARD_VETO'
+          : passed
+            ? 'CLEAR'
+            : 'HIGH_RISK_DEJA_VU',
+      passedClean: passed,
+      currentSymbolWeightPct: 0,
+      projectedSymbolWeightPct: projWeightPct,
+      maxSymbolAllocationPct: 20,
+      openHoldingsCount: 2,
+      nineBallMaxHoldings: 7,
+      recommendedWaitPriceVnd: Math.round(px * 0.96),
+      triggeredWarnings: warnings,
+      bannerMarkdownVi: passed
+        ? `✅ Cổng kỷ luật cho mã \`${sym}\` thông thoáng (Tỷ trọng dự kiến ${projWeightPct.toFixed(1)}% <= 20% NAV).`
+        : `⚠️ **CẢNH BÁO TỪ LỊCH SỬ 2021–2026:** ${warnings.map((w) => w.warningMessageVi).join(' ')}`,
+    }
+  },
+
+  companionGetRoutineStatus() {
+    return {
+      nowIctIso: '2026-12-06T08:45:00+07:00',
+      tradingDate: '2026-12-06',
+      isVnTradingDay: true,
+      isVnHoliday: false,
+      phase: 'morning_briefing0840',
+      phaseCode: 'morning_0840',
+      phaseLabelVi: '08:40 · Bản Tin Cà Phê Sáng & Khóa Kế Hoạch (3 phút)',
+      suppressNonUrgentAlerts: false,
+      urgentOverrideActive: false,
+      urgentOverrideReasonVi: null,
+      nineBallCeilingCode: '2/3',
+      guardChangeAlert: false,
+      checklist: {
+        tradingDate: '2026-12-06',
+        isVnTradingDay: true,
+        step1Macro9ballDone: true,
+        step2PortfolioSlDone: false,
+        step3TopMistakePledgeDone: false,
+        topMistakeCode: 'M02',
+        topMistakeTitleVi: 'Đua Lệnh FOMO Giá Xanh/Trần · Lưng Chừng Xa Nền',
+        todayNewFillsCount: 0,
+        eod5sChoice: null,
+        dojoReplayDone: false,
+        suggestedDojoReplay: {
+          campaignId: 'camp_SSI_20250918_1',
+          symbol: 'SSI',
+          canonicalTicker: 'HOSE:SSI',
+          entryDate: '2025-09-18',
+          mistakeShortCode: 'M02',
+          mistakeTitleVi: 'Đua Lệnh FOMO Giá Xanh/Trần · Lưng Chừng Xa Nền',
+          historicalPnlVnd: -12_560_000,
+          promptVi:
+            'Đánh lại mù (ẩn tên mã) tình huống ngày 2025-09-18 từng phạm `M02` (-12.6 triệu VND) để luyện phản xạ kỷ luật.',
+        },
+        completedStepsCount: 1,
+        totalRequiredSteps: 3,
+        dayCompleted: false,
+        updatedAtMs: Date.now(),
+      },
+      prefs: {
+        calmModeIntraday: true,
+        macosNotificationsEnabled: true,
+        telegramNotificationsEnabled: false,
+        currentStreakDays: 5,
+        bestStreakDays: 12,
+        lastCompletedTradingDate: '2026-12-04',
+        updatedAtMs: Date.now(),
+      },
+      pendingReminders: [],
+      dueReminders: [],
+      weeklyCompliancePct: 85.7,
+      coachHeadlineVi:
+        'Chào buổi sáng! 9 Quả Bóng hôm nay mở trần vốn `2/3` · Hoàn tất 1/3 bước Checklist để giữ chuỗi 🔥 5 ngày.',
+    }
+  },
+
+  companionRecordChecklistAction() {
+    return {
+      calmModeIntraday: true,
+      macosNotificationsEnabled: true,
+      telegramNotificationsEnabled: false,
+      currentStreakDays: 6,
+      bestStreakDays: 12,
+      lastCompletedTradingDate: '2026-12-06',
+      updatedAtMs: Date.now(),
+    }
+  },
+
+  companionScheduleNaturalReminder(prompt: string, symbol?: string | null) {
+    return {
+      reminderId: `rem_${Date.now()}`,
+      title: prompt,
+      symbol: symbol ?? 'FPT',
+      triggerPriceVnd: null,
+      scheduledAtIct: '2026-12-07T08:45:00+07:00',
+      scheduledEpochMs: Date.now() + 86_400_000,
+      recurrence: 'once',
+      channels: ['in_app', 'macos'],
+      status: 'pending',
+      sourcePrompt: prompt,
+      createdAtMs: Date.now(),
+      firedAtMs: null,
+    }
+  },
+
+  companionListGuides() {
+    return [
+      {
+        guideId: 'guide_01',
+        title: '1. Quy Trình 15 Phút Mỗi Ngày',
+        markdown:
+          '# Quy Trình 15 Phút Mỗi Ngày\n- **08:40 Sáng:** Xem 9 Quả Bóng, kiểm tra Khiên Danh Mục Thật và cam kết tránh Top 1 tật xấu.\n- **09:00–14:45:** Chế độ Tĩnh tâm chống nhiễu.\n- **15:10 Chiều:** Phản tư 5 giây & 1 ván Dojo.',
+      },
+      {
+        guideId: 'guide_02',
+        title: '2. Bản Đồ Đồng Hành vs. Chuyên Sâu',
+        markdown:
+          '# Bản Đồ Giao Diện 2 Chế Độ\n- **🧭 Đồng Hành Hàng Ngày:** 2 cột tối giản (Sumi Agent + 1 Biểu đồ sạch).\n- **📈 Supercharts Chuyên Sâu:** Đầy đủ 39 chỉ báo, 43 công cụ vẽ, Screener & Backtest.',
+      },
+      {
+        guideId: 'guide_03',
+        title: '3. Từ Điển Bình Dân Hóa Thuật Ngữ',
+        markdown:
+          '# Từ Điển Bình Dân\n- **9 Quả Bóng:** Đèn giao thông vĩ mô (0/3..3/3).\n- **Keylevel Medio:** Đáy cấu trúc bảo vệ xu hướng tăng.\n- **123BO:** Điểm bóp cò cạn cung SL ngắn.',
+      },
+      {
+        guideId: 'guide_04',
+        title: '4. Danh Mục Thật & Gương Sai Lầm 2021–2026',
+        markdown:
+          '# Gương Sai Lầm 2021–2026\n- Tự động bóc tách 10 căn bệnh M01..M10 bằng Ánh xạ 2 Mặt Phẳng Giá (Dual-Plane) mà không tốn 1 phút viết tay nhật ký.',
+      },
+      {
+        guideId: 'guide_05',
+        title: '5. Phòng Tập Dojo & Chuỗi Kỷ Luật 🔥',
+        markdown:
+          '# Phòng Tập Mù Dojo & Streak\n- Bấm `🥋 Đánh Lại Trong Dojo` trên chính chiến dịch sai lầm cũ của bạn để luyện phản xạ cắt lỗ & giữ Chuỗi Ngày Kỷ Luật.',
+      },
+    ]
   },
 }

@@ -4,6 +4,7 @@ pub mod analytics;
 pub mod autonomous_inspector;
 pub mod backtest;
 pub mod broker;
+pub mod companion;
 pub mod market;
 pub mod replay;
 pub mod scanner;

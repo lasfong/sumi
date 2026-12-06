@@ -58,6 +58,11 @@ export const CommandPaletteModal: React.FC = () => {
   const exportActiveKt01Verdict = useWorkspaceStore((s) => s.exportActiveKt01Verdict)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const undoIndicatorChange = useWorkspaceStore((s) => s.undoIndicatorChange)
+  const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
+  const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
+  const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
 
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -76,6 +81,76 @@ export const CommandPaletteModal: React.FC = () => {
       { id: '4', label: 'Bố cục 4 Biểu đồ đa khung giờ' },
     ]
     return [
+      {
+        id: 'cmd-mode-companion',
+        category: 'Đồng Hành v3.4',
+        title: 'Chuyển sang Chế Độ 🧭 Đồng Hành Hàng Ngày (15 phút/ngày)',
+        subtitle: 'Không gian 2 cột thoáng đãng: Sumi Agent + Checklist + Danh mục thật + 1 Biểu đồ sạch',
+        keywords: 'companion dong hanh hang ngay che do toi gian',
+        run: () => {
+          close()
+          setUiMode('companion')
+        },
+      },
+      {
+        id: 'cmd-mode-pro',
+        category: 'Đồng Hành v3.4',
+        title: 'Chuyển sang Chế Độ 📈 Supercharts Chuyên Sâu',
+        subtitle: 'Mở đầy đủ đa biểu đồ, 39 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO',
+        keywords: 'pro supercharts chuyen sau phan tich ky thuat',
+        run: () => {
+          close()
+          setUiMode('pro')
+        },
+      },
+      {
+        id: 'cmd-help-guide-f1',
+        category: 'Cẩm Nang',
+        title: 'Mở Cẩm Nang Hướng Dẫn Sử Dụng Sumi 5 Tập (Tiếng Việt Đời Thường)',
+        subtitle: 'Quy trình 15p/ngày, Từ điển bình dân, Danh mục thật & Gương sai lầm 2021–2026',
+        shortcut: 'F1',
+        keywords: 'f1 help guide cam nang huong dan tu dien bat dau',
+        run: () => {
+          close()
+          setHelpGuideModalOpen(true)
+        },
+      },
+      {
+        id: 'cmd-sync-real-portfolio',
+        category: 'Danh Mục Thật',
+        title: 'Đồng Bộ Danh Mục Thật & Lịch Sử Khớp Lệnh 2021–2026 (Read-Only)',
+        subtitle: 'Kéo danh mục Engine A + giao dịch 6 năm từ Doraemi/Yumeko (0 quyền ghi)',
+        keywords: 'sync portfolio danh muc that doraemi yumeko 2021',
+        run: () => {
+          close()
+          void syncRealPortfolioNow(false)
+        },
+      },
+      {
+        id: 'cmd-mistake-mirror',
+        category: 'Danh Mục Thật',
+        title: 'Mở 🪞 Gương Sai Lầm 2021–2026 (10 Bệnh M01–M10 Dual-Plane)',
+        subtitle: 'Xem Top tật xấu làm rò rỉ tiền & đánh lại lệnh sai trong Phòng Tập Dojo',
+        keywords: 'forensics guong sai lam hoc phi m01 m02 fomo bagholding',
+        run: () => {
+          close()
+          setUiMode('companion')
+          setCompanionCard('forensics')
+        },
+      },
+      {
+        id: 'cmd-dock-real-portfolio',
+        category: 'Danh Mục Thật',
+        title: 'Mở Bảng Danh Mục Thật & Giải Phẫu 2021–2026 (Chuyên Sâu)',
+        subtitle: 'Xem bảng tiến bộ từng năm 2021..2026 & lọc toàn bộ chiến dịch lịch sử',
+        keywords: 'real portfolio dock giai phau bang nam',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('real_portfolio')
+        },
+      },
       {
         id: 'cmd-blind-drill',
         category: 'Replay',

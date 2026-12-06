@@ -386,14 +386,15 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_compare_with_user",
-            "description": "Đấu trường Đối chiếu Bạn vs. Sumi Agent dưới cùng vốn/phí/thuế/T+2, tách riêng lỗi Vào sai quy tắc chuẩn Nukida (<6KB).",
+            "description": "Đấu trường Đối chiếu Bạn vs. Sumi Agent dưới cùng vốn/phí/thuế/T+2 (tự động ưu tiên lịch sử khớp lệnh thật 2021–2026 khi có sẵn), tách riêng lỗi Vào sai quy tắc chuẩn Nukida (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string" },
                     "user_playbook": { "type": "string", "default": "S4" },
                     "agent_playbook": { "type": "string", "default": "S10" },
-                    "as_of": { "type": "string" }
+                    "as_of": { "type": "string" },
+                    "use_real_history": { "type": "boolean", "default": true }
                 },
                 "required": ["symbol"]
             }
@@ -425,7 +426,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_skill_view",
-            "description": "Đọc danh mục hoặc nội dung chi tiết SKILL.md của 12 Kỹ năng Gốc (Canonical) và Kỹ năng Thực nghiệm (Learned) (<6KB).",
+            "description": "Đọc danh mục hoặc nội dung chi tiết SKILL.md của 14 Kỹ năng Gốc (Canonical) và Kỹ năng Thực nghiệm (Learned) (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -471,6 +472,74 @@ pub fn mcp_tool_definitions() -> Value {
                     "as_of": { "type": "string", "description": "Ngày neo nhân quả YYYY-MM-DD (tùy chọn)" },
                     "max_orders": { "type": "integer", "default": 6 },
                     "use_yumeko_qmv_real": { "type": "boolean", "description": "Bật/tắt nạp chuỗi Hộp đen thật qmv_real từ Yumeko (tùy chọn, mặc định theo cấu hình)" }
+                }
+            }
+        },
+        {
+            "name": "sumi_user_real_portfolio",
+            "description": "Đọc Khiên Bảo Vệ Danh Mục Thật Read-Only (NAV, tiền mặt thật, giá vốn Engine A, tỷ trọng % NAV, khoảng cách Stop-Loss Keylevel & bảng hiệu suất 2021..2026) — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_of": { "type": "string", "description": "Ngày neo nhân quả YYYY-MM-DD (tùy chọn)" }
+                }
+            }
+        },
+        {
+            "name": "sumi_user_trade_history_forensics",
+            "description": "Giải phẫu tự động lịch sử khớp lệnh thật 2021–2026 bằng Ánh xạ 2 Mặt Phẳng Giá (Dual-Plane), bóc tách 10 nhãn tật xấu M01..M10 (PIT <= as_of) & tổng học phí rò rỉ kỷ luật VND — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_of": { "type": "string", "description": "Ngày neo nhân quả PIT YYYY-MM-DD" },
+                    "year": { "type": "integer", "description": "Lọc theo năm (2021..2026)" },
+                    "symbol": { "type": "string", "description": "Lọc theo mã cổ phiếu (VD: HPG, FPT)" },
+                    "mistake_code": { "type": "string", "description": "Lọc theo mã bệnh M01..M10" },
+                    "limit": { "type": "integer", "default": 5 }
+                }
+            }
+        },
+        {
+            "name": "sumi_pretrade_mistake_guard",
+            "description": "Còi Gác Cổng Ký Ức (< 10ms): đối chiếu mã định mua + tỷ trọng danh mục thật (trần 20% NAV) với lịch sử lỗi 2021–2026 để cảnh báo vết xe đổ bằng số liệu tiền thật — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "side": { "type": "string", "default": "BUY" },
+                    "entry_price": { "type": "number" },
+                    "stop_loss": { "type": "number" },
+                    "target_price": { "type": "number" },
+                    "quantity": { "type": "number" },
+                    "nine_ball_ceiling": { "type": "string", "description": "Optional override; omit to auto-compute live causal QMV 9-Ball ceiling" },
+                    "guard_change_alert": { "type": "boolean", "description": "Optional override; omit to auto-compute live Đổi gác alert" },
+                    "as_of": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "sumi_routine_and_checklist",
+            "description": "Quản lý Lịch nhắc Sàn VN (VIETNAM_HOLIDAYS_V1, UTC+7: 08:40 / Tĩnh tâm 09:00–14:45 / 15:10 Phản tư 5s & Dojo / CN 20:00), Chuỗi Ngày Kỷ Luật 🔥 & đặt lịch ngôn ngữ tự nhiên — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "complete_step", "checkin_5s", "add_reminder", "dismiss_reminder", "update_prefs"],
+                        "default": "status"
+                    },
+                    "step": { "type": "string", "description": "step1 | step2 | step3 | all_morning | dojo_done" },
+                    "choice": { "type": "string", "description": "A_PLANNED | B_FOMO | C_IMPULSE" },
+                    "prompt": { "type": "string", "description": "Câu đặt lịch tự nhiên (VD: Sáng mai 08:45 nhắc tôi hạ 1/2 SSI nếu thủng 26)" },
+                    "symbol": { "type": "string" },
+                    "when_ict": { "type": "string" },
+                    "reminder_id": { "type": "string" },
+                    "nine_ball_ceiling": { "type": "string", "description": "Optional override; omit to auto-compute live causal QMV 9-Ball ceiling" },
+                    "guard_change_alert": { "type": "boolean", "description": "Optional override; omit to auto-compute live Đổi gác alert" },
+                    "calm_mode_intraday": { "type": "boolean" },
+                    "macos_notifications_enabled": { "type": "boolean" },
+                    "telegram_notifications_enabled": { "type": "boolean" }
                 }
             }
         }
@@ -784,7 +853,7 @@ mod tests {
         assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(init_resp["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
 
-        // 2. tools/list -> 5 legacy + 15 Sumi Agent = 20 tools!
+        // 2. tools/list -> 5 legacy + 15 quantitative + 4 Personal Coach = 24 tools!
         let list_resp: Value = serde_json::from_str(
             &handle_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
@@ -795,7 +864,19 @@ mod tests {
         )
         .unwrap();
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 20);
+        assert_eq!(tools_arr.len(), 24);
+        assert_eq!(
+            sumi_agent_acp::PermissionPolicy::SUMI_MCP_TOOLS.len(),
+            24,
+            "PermissionPolicy allowlist must match all 24 MCP tools 1-to-1"
+        );
+        for t in tools_arr {
+            let tname = t["name"].as_str().unwrap();
+            assert!(
+                sumi_agent_acp::PermissionPolicy::SUMI_MCP_TOOLS.contains(&tname),
+                "MCP tool `{tname}` missing from PermissionPolicy::SUMI_MCP_TOOLS!"
+            );
+        }
 
         // 3. Legacy v3.1.0 tool `sumi_kt01_analyze_symbol` works identically
         let call_resp: Value = serde_json::from_str(
@@ -1238,5 +1319,184 @@ mod tests {
                 .join("sumi_agent_memory.sqlite")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn v340_personal_coach_4_new_mcp_tools_stay_under_6kb_and_respect_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_v340_mcp.db");
+        let data_dir = tmp.path().join("v340_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let sym = SymbolKey::new("HOSE", "FPT").unwrap();
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let bars: Vec<OhlcvBar> = (0..120_i64)
+            .map(|i| {
+                let p = 120_000.0 + (i as f64) * 200.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 200.0,
+                    p + 500.0,
+                    p - 400.0,
+                    p,
+                    1_800_000.0,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        for (id, call) in [
+            (
+                401,
+                r#"{"jsonrpc":"2.0","id":401,"method":"tools/call","params":{"name":"sumi_user_real_portfolio","arguments":{}}}"#,
+            ),
+            (
+                402,
+                r#"{"jsonrpc":"2.0","id":402,"method":"tools/call","params":{"name":"sumi_user_trade_history_forensics","arguments":{"as_of":"2025-12-31"}}}"#,
+            ),
+            (
+                403,
+                r#"{"jsonrpc":"2.0","id":403,"method":"tools/call","params":{"name":"sumi_pretrade_mistake_guard","arguments":{"symbol":"HOSE:FPT","entry_price":145000,"quantity":2000}}}"#,
+            ),
+            (
+                404,
+                r#"{"jsonrpc":"2.0","id":404,"method":"tools/call","params":{"name":"sumi_routine_and_checklist","arguments":{"action":"add_reminder","prompt":"Chiều thứ Năm 15:15 nhắc tôi kiểm tra FPT"}}}"#,
+            ),
+        ] {
+            let raw = handle_jsonrpc_line(call, Some(&db_path), Some(&data_dir)).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["result"]["isError"], false, "Tool id={id} failed: {v}");
+            let txt = v["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                txt.len() <= MAX_AGENT_MCP_BYTES,
+                "Tool id={id} exceeded 6KB budget: {} bytes",
+                txt.len()
+            );
+            let parsed: Value = serde_json::from_str(txt).unwrap();
+            assert_eq!(parsed["advisoryOnly"], true);
+        }
+    }
+
+    #[test]
+    fn v340_mcp_pretrade_guard_and_routine_auto_compute_live_0_3_nine_ball_ceiling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_v340_crash_mcp.db");
+        let data_dir = tmp.path().join("v340_crash_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let base_ms = NaiveDate::from_ymd_opt(2025, 6, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        let vni_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let vni_bars: Vec<OhlcvBar> = (0..90_i64)
+            .map(|i| {
+                let idx_px = 1_320.0 - (i as f64) * 3.5;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    idx_px + 4.0,
+                    idx_px + 6.0,
+                    idx_px - 5.0,
+                    idx_px,
+                    650_000_000.0,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_sym, Interval::D1, Adjustment::Splits),
+                &vni_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        let crash_syms = [
+            "ACB", "BID", "CTG", "FPT", "GAS", "HDB", "HPG", "MBB", "MSN", "MWG", "PLX", "POW",
+            "SAB", "SHB", "SSI", "STB", "TCB", "VCB",
+        ];
+        for tk in crash_syms {
+            let sym = SymbolKey::new("HOSE", tk).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    "HOSE", tk, false,
+                ))
+                .unwrap();
+            let bars: Vec<OhlcvBar> = (0..90_i64)
+                .map(|i| {
+                    // Steep crash across entire market + VNINDEX downtrend -> `0/3` (`CashZero`)!
+                    let p = (60_000.0 - (i as f64) * 450.0).max(12_000.0);
+                    let vol = 2_000_000.0 + ((i % 9) as f64) * 350_000.0;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        p + 300.0,
+                        p + 450.0,
+                        p - 250.0,
+                        p,
+                        vol,
+                    )
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        // 1. Call `sumi_pretrade_mistake_guard` WITHOUT `nine_ball_ceiling` -> must auto-detect `0/3` (`M01` `HARD_VETO`)!
+        let guard_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":405,"method":"tools/call","params":{"name":"sumi_pretrade_mistake_guard","arguments":{"symbol":"HOSE:FPT","entry_price":20000,"quantity":500,"as_of":"2025-12-31"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let guard_resp: Value = serde_json::from_str(&guard_raw).unwrap();
+        let guard_json: Value =
+            serde_json::from_str(guard_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(guard_json["severity"], "HARD_VETO");
+        assert_eq!(guard_json["nineBallMaxHoldings"], 0);
+        assert!(
+            guard_json["triggeredWarnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["shortCode"] == "M01"),
+            "Expected M01 warning from live 0/3 ceiling, got: {guard_json}"
+        );
+
+        // 2. Call `sumi_routine_and_checklist` WITHOUT `nine_ball_ceiling` during intraday 10:30 ICT -> must wake Calm Mode (`suppressNonUrgentAlerts == false` or `nineBallCeilingCode == "0/3"`)!
+        let routine_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":406,"method":"tools/call","params":{"name":"sumi_routine_and_checklist","arguments":{"action":"status","now_utc_ms":1756265400000}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let routine_resp: Value = serde_json::from_str(&routine_raw).unwrap();
+        let routine_json: Value = serde_json::from_str(
+            routine_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routine_json["nineBallCeilingCode"], "0/3");
     }
 }

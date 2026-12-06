@@ -346,7 +346,11 @@ dialog.tv-dialog::backdrop {
 
 .tv-tab:focus-visible,
 .tv-btn:focus-visible,
-.tv-icon-btn:focus-visible {
+.tv-icon-btn:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
   outline: 2px solid var(--tv-accent);
   outline-offset: -2px;
 }

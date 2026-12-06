@@ -9,6 +9,7 @@ import type {
   CorporateEventMarker,
   GridLayoutKind,
   IntervalKey,
+  RealHoldingShieldItemDto,
   SavedDrawingRecord,
   VnBandLevels,
 } from '../types/market'
@@ -39,6 +40,75 @@ import {
   isVietnamTicker,
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
+
+export interface RealHoldingOverlaySpec {
+  name: 'brokerOrderLine'
+  groupId: 'personal_companion_overlay'
+  paneId: 'candle_pane'
+  lock: true
+  points: Array<{ value: number }>
+  extendData: {
+    label: string
+    color: string
+    dashed: boolean
+  }
+}
+
+export function buildRealHoldingOverlaySpecs(
+  openHolding: Pick<
+    RealHoldingShieldItemDto,
+    'avgCostVnd' | 'marketPriceVnd' | 'currentCloseSplits' | 'stopLossKeylevelVnd' | 'splitFactorK'
+  >,
+  isAdj: boolean,
+): RealHoldingOverlaySpec[] {
+  const fmtPx = (v: number) =>
+    v >= 1000
+      ? `${Math.round(v).toLocaleString('en-US')}đ`
+      : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
+
+  const kLatest = isAdj
+    ? openHolding.splitFactorK && openHolding.splitFactorK > 0
+      ? openHolding.splitFactorK
+      : openHolding.currentCloseSplits && openHolding.marketPriceVnd > 0
+        ? openHolding.currentCloseSplits / openHolding.marketPriceVnd
+        : 1
+    : 1
+
+  const out: RealHoldingOverlaySpec[] = []
+  const avgCostPlot = openHolding.avgCostVnd * kLatest
+  if (Number.isFinite(avgCostPlot) && avgCostPlot > 0) {
+    out.push({
+      name: 'brokerOrderLine',
+      groupId: 'personal_companion_overlay',
+      paneId: 'candle_pane',
+      lock: true,
+      points: [{ value: avgCostPlot }],
+      extendData: {
+        label: `💼 Giá vốn thật (${fmtPx(openHolding.avgCostVnd)})`,
+        color: '#2962FF',
+        dashed: false,
+      },
+    })
+  }
+  if (openHolding.stopLossKeylevelVnd && openHolding.stopLossKeylevelVnd > 0) {
+    const slPlot = openHolding.stopLossKeylevelVnd * kLatest
+    if (Number.isFinite(slPlot) && slPlot > 0) {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'personal_companion_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: slPlot }],
+        extendData: {
+          label: `🛡️ Stop-Loss Keylevel (${fmtPx(openHolding.stopLossKeylevelVnd)})`,
+          color: '#F23645',
+          dashed: true,
+        },
+      })
+    }
+  }
+  return out
+}
 
 interface KLineViewportProps {
   pane: ChartPaneConfig
@@ -297,6 +367,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const stepAutonomousCampaignEvent = useWorkspaceStore((s) => s.stepAutonomousCampaignEvent)
   const clearAutonomousCampaignOverlay = useWorkspaceStore((s) => s.clearAutonomousCampaignOverlay)
   const startCampaignDojoBlindDrill = useWorkspaceStore((s) => s.startCampaignDojoBlindDrill)
+  const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
+  const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
+  const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
+  const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
@@ -1975,6 +2049,135 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     replay?.cutoffTimestampMs,
   ])
 
+  // 13c. Sumi v3.4.0 Personal Companion Overlays (`personal_companion_overlay`):
+  // - Auto-draws `💼 Giá vốn thật` & `🛡️ Stop-Loss Keylevel` horizontal lines on held symbols!
+  // - Auto-draws `MUA THẬT / BÁN THẬT` + `M01..M10` pins when inspecting any `2021–2026` real campaign!
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    chart.removeOverlay({ groupId: 'personal_companion_overlay' })
+
+    const isBlindUnrevealed = Boolean(
+      replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+    )
+    if (isBlindUnrevealed) return
+
+    const dataList = chart.getDataList()
+    if (dataList.length === 0) return
+
+    const isAdj = curAdj === 'splits'
+    const paneSym = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+    const fmtPx = (v: number) =>
+      v >= 1000
+        ? `${Math.round(v).toLocaleString('en-US')}đ`
+        : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
+
+    // 1. Open Real Holding Lines (`Giá vốn thật` + `Stop-Loss Keylevel`) via labeled `brokerOrderLine`
+    const isHistoricalPitBeforeWorkspace = Boolean(
+      yumekoAsOf &&
+        realPortfolioOverview?.workspace?.asOf &&
+        yumekoAsOf < realPortfolioOverview.workspace.asOf,
+    )
+    const openHolding = realPortfolioOverview?.shield.holdings.find(
+      (h) => h.symbol.toUpperCase() === paneSym && h.quantity > 0,
+    )
+    if (
+      openHolding &&
+      !inspectedRealCampaign &&
+      !isThisPaneReplaying &&
+      !isHistoricalPitBeforeWorkspace
+    ) {
+      for (const spec of buildRealHoldingOverlaySpecs(openHolding, isAdj)) {
+        chart.createOverlay(spec)
+      }
+    }
+
+    // 2. Historical `2021–2026` Real Campaign Pins (`MUA THẬT / BÁN THẬT` + `M01..M10`)
+    if (
+      inspectedRealCampaign &&
+      inspectedRealCampaign.symbol.toUpperCase() === paneSym &&
+      pane.interval === '1D'
+    ) {
+      const snapBar = (tsMs: number): KLineData => {
+        let lo = 0
+        let hi = dataList.length - 1
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1
+          if (dataList[mid].timestamp < tsMs) lo = mid + 1
+          else hi = mid
+        }
+        const candA = dataList[lo]
+        const candB = lo > 0 ? dataList[lo - 1] : candA
+        return Math.abs(candB.timestamp - tsMs) <= Math.abs(candA.timestamp - tsMs) ? candB : candA
+      }
+
+      const stackMap = new Map<string, number>()
+      for (const leg of inspectedRealCampaign.legs) {
+        if (
+          isThisPaneReplaying &&
+          replay?.cutoffTimestampMs &&
+          leg.timestampMs > replay.cutoffTimestampMs
+        ) {
+          continue
+        }
+        if (yumekoAsOf && leg.tradeDate > yumekoAsOf) {
+          continue
+        }
+        const b = snapBar(leg.timestampMs)
+        const isBuy = leg.orderSide === 'BUY' || leg.orderSide === 'TRANSFER_IN'
+        const sKey = `${b.timestamp}_${isBuy ? 'B' : 'S'}`
+        const sIdx = stackMap.get(sKey) ?? 0
+        stackMap.set(sKey, sIdx + 1)
+
+        const plotPx = isAdj ? leg.priceSplits : leg.priceVnd
+        const anchorVal = isBuy
+          ? Math.min(b.low, plotPx > 0 ? plotPx : b.low)
+          : Math.max(b.high, plotPx > 0 ? plotPx : b.high)
+        const mistakeSuffix =
+          leg.mistakeCodes.length > 0
+            ? ` · ⚠️ ${leg.mistakeCodes.map((m) => m.slice(0, 3)).join('+')}`
+            : ''
+        const badgeText = `${isBuy ? 'MUA THẬT' : 'BÁN THẬT'} @ ${fmtPx(leg.priceVnd)}${mistakeSuffix}`
+        const color = isBuy
+          ? leg.mistakeCodes.length > 0
+            ? '#FF9800'
+            : '#089981'
+          : inspectedRealCampaign.realizedNetPnlVnd >= 0
+            ? '#2962FF'
+            : '#F23645'
+
+        chart.createOverlay({
+          name: 'autonomousEventPin',
+          groupId: 'personal_companion_overlay',
+          paneId: 'candle_pane',
+          lock: true,
+          points: [{ timestamp: b.timestamp, value: anchorVal }],
+          extendData: {
+            actionKind: isBuy ? 'BUY_LO_1' : 'EXIT_ALL',
+            badgeText,
+            color,
+            placeBelow: isBuy,
+            isFocused: true,
+            stackOffsetIndex: sIdx,
+          },
+        })
+      }
+    }
+  }, [
+    realPortfolioOverview,
+    inspectedRealCampaign,
+    pane.ticker,
+    pane.interval,
+    curAdj,
+    dataReadyNonce,
+    isThisPaneReplaying,
+    replay?.active,
+    replay?.cutoffTimestampMs,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    yumekoAsOf,
+  ])
+
   // 14. Export PNG snapshot
   useEffect(() => {
     if (exportPngNonce === 0 || !isActive || !chartRef.current) return
@@ -2587,6 +2790,70 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               </div>
             )
           })()}
+
+        {/* Sumi v3.4.0 Floating Real Historical Campaign Banner (`MUA THẬT / BÁN THẬT` + `🥋 Đánh Lại Trong Dojo`) */}
+        {inspectedRealCampaign &&
+          inspectedRealCampaign.symbol.toUpperCase() ===
+            (pane.ticker.split(':').pop() ?? pane.ticker).toUpperCase() && (
+            <div
+              className="absolute top-2 left-2 z-20 rounded-md px-3 py-2 shadow-xl max-w-xl text-[11px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+                color: 'var(--tv-text-primary)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold text-[12px]">
+                    🪞 Lệnh Thật {inspectedRealCampaign.symbol} ({inspectedRealCampaign.entryDate} →{' '}
+                    {inspectedRealCampaign.exitDate ?? 'Đang mở'})
+                  </span>
+                  {inspectedRealCampaign.mistakeCodes.map((mc) => (
+                    <span
+                      key={mc}
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-[#F23645]/20 text-[#F23645]"
+                    >
+                      {mc}
+                    </span>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void startRealCampaignDojoReplay(
+                        inspectedRealCampaign.canonicalTicker,
+                        inspectedRealCampaign.entryDate,
+                      )
+                    }
+                    className="px-2 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                  >
+                    🥋 Đánh Lại Trong Dojo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => inspectRealCampaignOnChart(null)}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] border bg-transparent cursor-pointer"
+                    style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div className="mt-1 text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                {inspectedRealCampaign.summaryNoteVi} · Lãi/Lỗ ròng:{' '}
+                <strong
+                  style={{
+                    color: inspectedRealCampaign.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645',
+                  }}
+                >
+                  {(inspectedRealCampaign.realizedNetPnlVnd / 1_000_000).toFixed(2)} triệu VND (
+                  {inspectedRealCampaign.realizedReturnPct.toFixed(1)}%)
+                </strong>
+              </div>
+            </div>
+          )}
 
         {/* Keyboard-accessible Indicator Legend Controls (visually hidden until focused, fixes `BUG-035`) */}
         {pane.indicators.length > 0 && (

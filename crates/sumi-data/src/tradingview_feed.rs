@@ -90,6 +90,7 @@ impl TradingViewFeed {
     /// Creates a new [`TradingViewFeed`] with default `ProData` -> `Data` fallback and rate limiting.
     #[must_use]
     pub fn new(config: TradingViewConfig) -> Self {
+        crate::ensure_rustls_crypto_provider();
         let rate_limiter = TokenBucketRateLimiter::new(config.rate_limit);
         Self {
             config: Arc::new(config),

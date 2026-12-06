@@ -17,6 +17,7 @@ pub mod error;
 pub mod expression;
 pub mod logging;
 pub mod paths;
+pub mod personal_gateway;
 pub mod pit_bctc_importer;
 pub mod prewarm;
 pub mod provider;
@@ -46,6 +47,20 @@ pub use paths::{
     sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
     user_home_dir, write_private_file_0600, yumeko_config_dir, yumeko_data_dir,
 };
+pub use personal_gateway::{
+    AdvisorProfileSyncDto, FullPersonalGatewayBundle, PERSONAL_IPC_ERROR_PREFIX,
+    PERSONAL_READ_SCOPE, PORTFOLIO_READ_SCOPE, PersonalGatewayError, PersonalScopeStatusDto,
+    RealAnnualPerformanceRowDto, RealBrokerDividendRecord, RealBrokerTransactionRecord,
+    RealHoldingItemDto, RealInstrumentKind, RealOpeningPositionDto,
+    RealPortfolioWorkspaceSnapshotDto, RealSymbolContributionRowDto, SharedDoraemiCredentials,
+    SharedResolvedSession, SumiPersonalGatewayClient, classify_vn_personal_instrument,
+    default_doraemi_credential_paths, ensure_fresh_personal_session, inspect_personal_scope_status,
+    inspect_personal_scope_status_with_paths, normalize_personal_price_to_vnd,
+    parse_advisor_profile_payload, parse_dividends_payload, parse_portfolio_workspace_payload,
+    parse_transactions_page, read_shared_vault_json_readonly,
+    resolve_and_stitch_migrated_vn_symbol, resolve_shared_doraemi_session_with_paths,
+    sync_personal_portfolio_from_doraemi, write_shared_vault_json,
+};
 pub use pit_bctc_importer::{
     DEFAULT_PIT_BCTC_CSV_FILENAME, DEFAULT_PIT_BCTC_MANIFEST_FILENAME, EnrichedPitQuarterRow,
     MIN_SQLITE_LOOKBACK_QUARTERS, PitBctcManifestV1, PitBctcSyncConfig, PitBctcSyncSummary,
@@ -74,3 +89,28 @@ pub use types::{
     VietnamPriceBand, canonicalize_bar_timestamp_ms, compute_price_precision,
     infer_vn_exchange_for_ticker, normalize_bars, normalize_exchange_alias,
 };
+
+/// Installs the deterministic process-level `ring` [`rustls::crypto::CryptoProvider`] once.
+///
+/// Required because `reqwest` (`0.12`) activates `rustls/ring` while `tradingview-rs` activates
+/// `rustls/aws-lc-rs`; without an explicit default provider, `rustls 0.23` panics at runtime
+/// whenever an HTTPS/WSS client initializes TLS.
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[cfg(test)]
+mod tls_provider_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_rustls_crypto_provider_prevents_dual_feature_https_client_panic() {
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        let client = reqwest::Client::builder().https_only(true).build();
+        assert!(client.is_ok());
+    }
+}

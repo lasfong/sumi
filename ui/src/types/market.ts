@@ -10,7 +10,17 @@ export type GridLayoutKind = '1' | '2v' | '2h' | '3' | '4'
 
 export type MagnetMode = 'normal' | 'weak_magnet' | 'strong_magnet'
 
-export type BottomDockTab = 'paper' | 'strategy' | 'screener' | 'breadth' | 'scorecard' | 'autonomous'
+export type BottomDockTab =
+  | 'real_portfolio'
+  | 'paper'
+  | 'strategy'
+  | 'screener'
+  | 'breadth'
+  | 'scorecard'
+  | 'autonomous'
+
+export type UiMode = 'companion' | 'pro'
+export type CompanionFocusCard = 'checklist' | 'portfolio' | 'forensics'
 
 export interface OhlcvBar {
   timestamp: number
@@ -227,6 +237,10 @@ export interface DoraemiTransportStatusDto {
   hasRefreshToken?: boolean
   authMode?: string | null
   expiresAt?: string | null
+  grantedScopes?: string[]
+  hasPortfolioRead?: boolean
+  hasPersonalRead?: boolean
+  personalScopeUpgradeRequired?: boolean
 }
 
 export interface DoraemiCloudPushResultDto {
@@ -2483,6 +2497,12 @@ export interface AgentChatTurnResponseDto {
   actionChips: AgentActionChipDto[]
   blindMasked: boolean
   acpErrorNote?: string | null
+  companionChips?: CompanionActionChipDto[]
+  sessionKey?: string
+  intentCode?: string | null
+  symbolContext?: string | null
+  userMessageId?: string | null
+  assistantMessageId?: string | null
 }
 
 export interface DojoSparringEpisodeDto {
@@ -3020,4 +3040,402 @@ export interface ActiveAutonomousCampaignOverlay {
   focusedSeq: number
   campaign: AutonomousCampaignDto
   events: AutonomousJournalRowDto[]
+}
+
+// ============================================================================
+// Sumi v3.4.0 — Personal Trading Coach & Agent-First Companion DTOs
+// ============================================================================
+
+export type PersonalMistakeCode =
+  | 'M01_COUNTER_REGIME_BUY'
+  | 'M02_FOMO_CHASE'
+  | 'M03_AVERAGING_DOWN_LOSER'
+  | 'M04_BAGHOLDING_NO_SL'
+  | 'M05_DISPOSITION_EARLY_EXIT'
+  | 'M06_PREMATURE_FALLING_KNIFE'
+  | 'M07_BULLTRAP_T25_BREAKOUT'
+  | 'M08_PENNY_BOCUNG_CORP_RISK'
+  | 'M09_OVERSIZED_SINGLE_BET'
+  | 'M10_OVERTRADING_CHURN'
+  | string
+
+export interface CompanionActionChipDto {
+  chipId: string
+  label: string
+  actionKind:
+    | 'open_guide_f1'
+    | 'focus_companion_card'
+    | 'open_campaign_on_chart'
+    | 'start_dojo_replay'
+    | 'switch_ui_mode'
+    | 'open_trade_planner'
+    | 'sync_real_portfolio'
+    | 'open_dock_tab'
+    | string
+  target: string | null
+}
+
+export interface CompanionChatMessageDto {
+  messageId: string
+  sessionKey: string
+  role: 'user' | 'assistant' | string
+  symbolContext: string | null
+  tradingDate: string
+  contentMarkdown: string
+  engineSource: string
+  intentCode: string | null
+  actionChips: CompanionActionChipDto[]
+  agentActionChips?: AgentActionChipDto[]
+  referencedSkills: string[]
+  createdAtMs: number
+}
+
+export interface CompanionRenderedChatItem {
+  id: string
+  role: 'user' | 'agent'
+  text: string
+  symbolContext?: string | null
+  meta?: {
+    runtimeMode: string
+    modelUsed: string
+    steeringFiles: string[]
+    actionChips: AgentActionChipDto[]
+    companionChips?: CompanionActionChipDto[]
+    acpErrorNote?: string | null
+  }
+}
+
+export interface PersonalPortfolioSyncSummaryDto {
+  workspaceRevision: string
+  asOf: string
+  navVnd: number
+  cashVnd: number
+  openHoldingsCount: number
+  totalTransactionsStored: number
+  totalDividendsStored: number
+  fullResyncPerformed: boolean
+  pagesFetched: number
+  borrowedFromYumekoVault: boolean
+  backfilledSymbols: string[]
+  syncedAtMs: number
+}
+
+export interface RealHoldingShieldItemDto {
+  symbol: string
+  canonicalTicker: string
+  instrumentKind: 'equity' | 'etf' | 'covered_warrant' | string
+  quantity: number
+  avgCostVnd: number
+  marketPriceVnd: number
+  marketValueVnd: number
+  navWeightPct: number
+  exceedsMaxWeightCap: boolean
+  unrealizedPnlVnd: number
+  unrealizedPnlPct: number
+  currentCloseSplits: number | null
+  splitFactorK?: number | null
+  stopLossKeylevelVnd: number | null
+  sma20Vnd: number | null
+  sma50Vnd: number | null
+  distToStopLossPct: number | null
+  shieldStance:
+    | 'GIU_THEO_SONG'
+    | 'CHOT_50_KHOA_LAI'
+    | 'DOI_SL_HOA_VON'
+    | 'CANH_BAO_SAT_SL'
+    | 'VI_PHAM_SL_CAT_1_2'
+    | string
+  shieldNoteVi: string
+}
+
+export interface RealPortfolioShieldReportDto {
+  synced: boolean
+  workspaceRevision: string | null
+  asOf: string
+  navVnd: number
+  cashVnd: number
+  cashRatioPct: number
+  minCashBufferPct: number
+  maxSymbolAllocationPct: number
+  cashBufferOk: boolean
+  borrowedFromYumekoVault: boolean
+  syncedAtMs: number | null
+  totalTransactions20212026: number
+  holdings: RealHoldingShieldItemDto[]
+  urgentAlertCount: number
+  summaryVi: string
+}
+
+export interface RealAnnualPerformanceRowDto {
+  year: number
+  state: string
+  navOpenVnd: number | null
+  navEndVnd: number | null
+  externalFlowVnd: number
+  pnlVnd: number | null
+  realizedPnlVnd: number | null
+  cashDividendsVnd: number | null
+}
+
+export interface AdvisorProfileSyncDto {
+  state: string
+  riskProfile: string
+  investmentGoal: string
+  timeHorizon: string
+  styleLock: string | null
+  navVnd: number | null
+  maxSymbolAllocationPct: number
+  minCashBufferPct: number
+  stagedOrderFraction: number
+  averagingDownPolicy: string
+}
+
+export interface RealPortfolioWorkspaceSnapshotDto {
+  workspaceRevision: string
+  asOf: string
+  navVnd: number
+  cashVnd: number
+  marketValueVnd: number
+  openingDate: string | null
+  openingCashVnd: number | null
+  annualTable: RealAnnualPerformanceRowDto[]
+  advisorProfile: AdvisorProfileSyncDto
+  syncedAtMs: number
+  borrowedFromYumeko: boolean
+}
+
+export interface CompanionPortfolioOverviewDto {
+  shield: RealPortfolioShieldReportDto
+  workspace: RealPortfolioWorkspaceSnapshotDto | null
+  doraemiConnected: boolean
+  hasPersonalReadScope: boolean
+  personalScopeUpgradeRequired: boolean
+  borrowedFromYumekoVault: boolean
+}
+
+export interface RealCampaignLegDto {
+  txUid: string
+  tradeDate: string
+  timestampMs: number
+  orderSide: 'BUY' | 'SELL' | 'TRANSFER_IN' | 'TRANSFER_OUT' | string
+  quantity: number
+  priceVnd: number
+  priceSplits: number
+  splitFactorK: number
+  grossAmountVnd: number
+  feeVnd: number
+  taxPitVnd: number
+  distToSma20Pct: number | null
+  medioKeylevelSplits: number | null
+  mistakeCodes: PersonalMistakeCode[]
+}
+
+export interface RealTradeCampaignDto {
+  campaignId: string
+  symbol: string
+  canonicalTicker: string
+  instrumentKind: string
+  status: 'closed' | 'open' | string
+  seededFromOpening: boolean
+  entryDate: string
+  exitDate: string | null
+  entryTimestampMs: number
+  exitTimestampMs: number | null
+  holdingBars: number
+  totalBuyQtyNominal: number
+  totalSellQtyNominal: number
+  remainingQtySplitsEquiv: number
+  avgEntryPriceVnd: number
+  avgEntryPriceSplits: number
+  avgExitPriceVnd: number | null
+  avgExitPriceSplits: number | null
+  totalBuyCostVnd: number
+  totalSellProceedsVnd: number
+  cashDividendsVnd: number
+  totalFeeTaxVnd: number
+  realizedNetPnlVnd: number
+  realizedReturnPct: number
+  maePct: number
+  mfePct: number
+  mfeR: number
+  realizedR: number
+  postExit20dMfePct: number | null
+  postExit40dMfePct: number | null
+  postExitResolvedDate: string | null
+  entryMedioKeylevelSplits: number | null
+  entryNukidaTouchSplits: number | null
+  entrySma20Splits: number | null
+  entrySma50Splits: number | null
+  mistakeCodes: PersonalMistakeCode[]
+  isQuarantinedRuleViolation: boolean
+  summaryNoteVi: string
+  legs: RealCampaignLegDto[]
+}
+
+export interface MistakeSummaryBucketDto {
+  mistakeCode: PersonalMistakeCode
+  shortCode: string
+  titleVi: string
+  campaignCount: number
+  losingCount: number
+  lossRatePct: number
+  financialDamageVnd: number
+  mostRecentSymbol: string | null
+  mostRecentDate: string | null
+  coachingRemedyVi: string
+}
+
+export interface AnnualDisciplineBreakdownDto {
+  year: number
+  campaignCount: number
+  compliantCampaignCount: number
+  quarantinedCampaignCount: number
+  complianceRatePct: number
+  realizedNetPnlVnd: number
+  validMethodPnlVnd: number
+  disciplineLeakCostVnd: number
+  feeAndTaxDragVnd: number
+  topMistakeCode: PersonalMistakeCode | null
+}
+
+export interface UserMistakeFingerprintDto {
+  asOf: string
+  totalEquityCampaigns: number
+  closedCampaignsCount: number
+  openCampaignsCount: number
+  cwCampaignsExcluded: number
+  cwRealizedPnlVnd: number
+  totalRealizedNetPnlVnd: number
+  totalDisciplineLeakVnd: number
+  totalMissedUpsideM05Vnd: number
+  totalFeeAndTaxVnd: number
+  overallComplianceRatePct: number
+  topMistakes: MistakeSummaryBucketDto[]
+  annualBreakdown: AnnualDisciplineBreakdownDto[]
+  improvementTrendVi: string
+}
+
+export interface PersonalForensicsFullReportDto {
+  asOf: string
+  fingerprint: UserMistakeFingerprintDto
+  campaigns: RealTradeCampaignDto[]
+}
+
+export interface DejaVuWarningItemDto {
+  mistakeCode: PersonalMistakeCode
+  shortCode: string
+  titleVi: string
+  historicalOccurrences: number
+  historicalLosses: number
+  historicalDamageVnd: number
+  recentExampleSymbol: string | null
+  recentExampleDate: string | null
+  warningMessageVi: string
+}
+
+export interface PreTradeDejaVuGuardVerdictDto {
+  symbol: string
+  severity: 'CLEAR' | 'CAUTION' | 'HIGH_RISK_DEJA_VU' | 'HARD_VETO' | string
+  passedClean: boolean
+  currentSymbolWeightPct: number
+  projectedSymbolWeightPct: number
+  maxSymbolAllocationPct: number
+  openHoldingsCount: number
+  nineBallMaxHoldings: number
+  recommendedWaitPriceVnd: number | null
+  triggeredWarnings: DejaVuWarningItemDto[]
+  bannerMarkdownVi: string
+}
+
+export interface PreTradeGuardQueryDto {
+  symbol: string
+  side?: string
+  entryPrice?: number | null
+  stopLoss?: number | null
+  targetPrice?: number | null
+  quantity?: number | null
+  nineBallCeiling?: string
+  guardChangeAlert?: boolean
+  asOf?: string | null
+}
+
+export interface SuggestedDojoReplayDto {
+  campaignId: string
+  symbol: string
+  canonicalTicker: string
+  entryDate: string
+  mistakeShortCode: string
+  mistakeTitleVi: string
+  historicalPnlVnd: number
+  promptVi: string
+}
+
+export interface CompanionDailyChecklistDto {
+  tradingDate: string
+  isVnTradingDay: boolean
+  step1Macro9ballDone: boolean
+  step2PortfolioSlDone: boolean
+  step3TopMistakePledgeDone: boolean
+  topMistakeCode: string | null
+  topMistakeTitleVi: string | null
+  todayNewFillsCount: number
+  eod5sChoice: 'A_PLANNED' | 'B_FOMO' | 'C_IMPULSE' | string | null
+  dojoReplayDone: boolean
+  suggestedDojoReplay: SuggestedDojoReplayDto | null
+  completedStepsCount: number
+  totalRequiredSteps: number
+  dayCompleted: boolean
+  updatedAtMs: number
+}
+
+export interface CompanionRoutinePrefsDto {
+  calmModeIntraday: boolean
+  macosNotificationsEnabled: boolean
+  telegramNotificationsEnabled: boolean
+  currentStreakDays: number
+  bestStreakDays: number
+  lastCompletedTradingDate: string | null
+  updatedAtMs: number
+}
+
+export interface CompanionReminderItemDto {
+  reminderId: string
+  title: string
+  symbol: string | null
+  triggerPriceVnd: number | null
+  scheduledAtIct: string
+  scheduledEpochMs: number
+  recurrence: string
+  channels: string[]
+  status: string
+  sourcePrompt: string
+  createdAtMs: number
+  firedAtMs: number | null
+}
+
+export interface CompanionRoutineStatusDto {
+  nowIctIso: string
+  tradingDate: string
+  isVnTradingDay: boolean
+  isVnHoliday: boolean
+  phase: string
+  phaseCode: string
+  phaseLabelVi: string
+  suppressNonUrgentAlerts: boolean
+  urgentOverrideActive: boolean
+  urgentOverrideReasonVi: string | null
+  nineBallCeilingCode: string
+  guardChangeAlert: boolean
+  checklist: CompanionDailyChecklistDto
+  prefs: CompanionRoutinePrefsDto
+  pendingReminders: CompanionReminderItemDto[]
+  dueReminders: CompanionReminderItemDto[]
+  weeklyCompliancePct: number | null
+  coachHeadlineVi: string
+}
+
+export interface CompanionGuideChapterDto {
+  guideId: string
+  title: string
+  markdown: string
 }

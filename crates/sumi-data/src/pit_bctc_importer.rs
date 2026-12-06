@@ -810,6 +810,7 @@ struct CafeFMetricDto {
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
+    crate::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) SumiPitBctcSync/3.3")
         .timeout(Duration::from_secs(25))

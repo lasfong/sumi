@@ -1,0 +1,500 @@
+//! Tauri v2 Commands for `Sumi v3.4.0` Personal Trading Coach & Agent-First Companion:
+//! - Read-Only Doraemi `/personal/v1/*` Portfolio & `2021–2026` History Sync (`0-Login` Yumeko Vault + 1-tap OAuth upgrade)
+//! - Real Portfolio Shield (`Engine A WAC` + `Stop-Loss Keylevel`)
+//! - Dual-Plane `2021–2026` Mistake Forensics (`M01..M10`) & `< 10ms` `Pre-Trade Deja-Vu Guard`
+//! - Vietnam-Calendar-Aware Routine Scheduler (`08:40 / 09:00–14:45 Calm / 15:10 5s & Dojo / Sun 20:00`),
+//!   Natural-Language Reminders, macOS Notification & Optional Telegram Delivery
+//! - 5 Embedded Everyday-Vietnamese Guides (`? Cẩm Nang (F1)`)
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use sumi_agent_memory::{
+    CompanionGuideChapterDto, CompanionReminderItemDto, CompanionRoutinePrefsDto,
+    CompanionRoutineStatusDto, PersonalPortfolioSyncSummaryDto, RealPortfolioShieldReportDto,
+    SumiAgentMemoryStore, default_agent_brain_dir, list_embedded_guides, utc_ms_to_ict_datetime,
+};
+use sumi_core::forensics::{PersonalForensicsFullReport, PreTradeDejaVuGuardVerdictDto};
+use sumi_data::personal_gateway::{
+    RealPortfolioWorkspaceSnapshotDto, sync_personal_portfolio_from_doraemi,
+};
+use sumi_yumeko_bridge::YumekoReadOnlyBridge;
+
+use crate::commands::workspace::load_alert_delivery_config_from;
+use crate::error::{DesktopError, DesktopResult};
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionPortfolioOverviewDto {
+    pub shield: RealPortfolioShieldReportDto,
+    pub workspace: Option<RealPortfolioWorkspaceSnapshotDto>,
+    pub doraemi_connected: bool,
+    pub has_personal_read_scope: bool,
+    pub personal_scope_upgrade_required: bool,
+    pub borrowed_from_yumeko_vault: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreTradeGuardQueryDto {
+    pub symbol: String,
+    #[serde(default = "default_buy_side")]
+    pub side: String,
+    pub entry_price: Option<f64>,
+    pub stop_loss: Option<f64>,
+    pub target_price: Option<f64>,
+    pub quantity: Option<f64>,
+    pub nine_ball_ceiling: Option<String>,
+    pub guard_change_alert: Option<bool>,
+    pub as_of: Option<String>,
+}
+
+fn default_buy_side() -> String {
+    "BUY".to_owned()
+}
+
+#[tauri::command]
+pub async fn companion_sync_real_portfolio_cmd(
+    state: State<'_, AppState>,
+    force_full: Option<bool>,
+    backfill_candles: Option<bool>,
+) -> DesktopResult<PersonalPortfolioSyncSummaryDto> {
+    if state.is_offline() {
+        return Err(DesktopError::Validation(
+            "Sumi đang ở chế độ Ngoại tuyến (Offline). Vui lòng bật kết nối mạng để đồng bộ danh mục thật từ Doraemi."
+                .to_owned(),
+        ));
+    }
+
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let (prev_rev, last_dt) = tokio::task::spawn_blocking({
+        let data_dir = data_dir.clone();
+        move || -> DesktopResult<_> {
+            let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            let (r, d, _) = mem
+                .last_synced_personal_meta()
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            Ok((r, d))
+        }
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    let do_backfill = backfill_candles.unwrap_or(true);
+    let mkt_store = sumi_data::SqliteMarketStore::open(&mkt_db).ok();
+    let feed_opt = do_backfill.then(|| sumi_data::TradingViewFeed::new(Default::default()));
+    let prov_ref: Option<&dyn sumi_data::MarketDataProvider> = feed_opt
+        .as_ref()
+        .map(|f| f as &dyn sumi_data::MarketDataProvider);
+
+    let bundle = sync_personal_portfolio_from_doraemi(
+        None,
+        prev_rev.as_deref(),
+        last_dt.as_deref(),
+        force_full.unwrap_or(false),
+        mkt_store.as_ref(),
+        prov_ref,
+    )
+    .await
+    .map_err(|e| DesktopError::Validation(format!("[{}] {}", e.code, e.message)))?;
+
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let summary = mem
+            .persist_personal_gateway_bundle(&bundle)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        let _ = mem.compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &summary.as_of, true);
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_get_real_portfolio_shield_cmd(
+    state: State<'_, AppState>,
+    as_of: Option<String>,
+) -> DesktopResult<CompanionPortfolioOverviewDto> {
+    let doraemi_st = crate::sync::inspect_doraemi_transport_status();
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let eff_as_of = as_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let shield = mem
+            .evaluate_personal_holding_shield(st_ro.as_ref(), &eff_as_of)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let workspace = mem
+            .load_cached_personal_portfolio()
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+        Ok(CompanionPortfolioOverviewDto {
+            borrowed_from_yumeko_vault: shield.borrowed_from_yumeko_vault
+                || doraemi_st.borrowed_from_yumeko,
+            shield,
+            workspace,
+            doraemi_connected: doraemi_st.configured,
+            has_personal_read_scope: doraemi_st.has_personal_read,
+            personal_scope_upgrade_required: doraemi_st.personal_scope_upgrade_required,
+        })
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_get_forensics_report_cmd(
+    state: State<'_, AppState>,
+    as_of: Option<String>,
+    year_filter: Option<i32>,
+    mistake_code_filter: Option<String>,
+) -> DesktopResult<PersonalForensicsFullReport> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let eff_as_of = as_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        let mut rep = mem
+            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &eff_as_of, true)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+        if year_filter.is_some() || mistake_code_filter.is_some() {
+            let mf_up = mistake_code_filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase);
+            rep.campaigns.retain(|c| {
+                let yr_ok = year_filter.is_none_or(|yr| {
+                    c.entry_date
+                        .get(..4)
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .is_some_and(|cy| cy == yr)
+                });
+                let mc_ok = mf_up.as_ref().is_none_or(|mf| {
+                    c.mistake_codes
+                        .iter()
+                        .any(|k| k.code() == mf || k.short_code() == mf)
+                });
+                yr_ok && mc_ok
+            });
+        }
+
+        Ok(rep)
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_evaluate_pretrade_guard_cmd(
+    state: State<'_, AppState>,
+    query: PreTradeGuardQueryDto,
+) -> DesktopResult<PreTradeDejaVuGuardVerdictDto> {
+    let data_dir = state.data_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let eff_as_of = query
+            .as_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let (live_ceiling, live_guard_alert, _) =
+            sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
+                st_ro.as_ref(),
+                Some(&eff_as_of),
+            );
+        let eff_ceiling = query
+            .nine_ball_ceiling
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(live_ceiling.as_str());
+        let eff_guard_alert = query.guard_change_alert.unwrap_or(live_guard_alert);
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        mem.evaluate_pretrade_guard_for_symbol(
+            st_ro.as_ref(),
+            Some(&bridge),
+            &query.symbol,
+            &query.side,
+            query.entry_price,
+            query.stop_loss,
+            query.target_price,
+            query.quantity,
+            eff_ceiling,
+            eff_guard_alert,
+            &eff_as_of,
+            true,
+        )
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_get_routine_status_cmd(
+    state: State<'_, AppState>,
+    nine_ball_ceiling: Option<String>,
+    guard_change_alert: Option<bool>,
+    dispatch_due_notifications: Option<bool>,
+) -> DesktopResult<CompanionRoutineStatusDto> {
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    let mkt_db = state.market_store.path().to_path_buf();
+    let now_ms = Utc::now().timestamp_millis();
+    let do_dispatch = dispatch_due_notifications.unwrap_or(false);
+
+    let (status, popped_due) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let as_of = utc_ms_to_ict_datetime(now_ms)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let (live_ceiling, live_guard_alert, _) =
+            sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(st_ro.as_ref(), Some(&as_of));
+        let eff_ceiling = nine_ball_ceiling
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(live_ceiling.as_str());
+        let eff_guard_alert = guard_change_alert.unwrap_or(live_guard_alert);
+        let shield_alerts = mem
+            .evaluate_personal_holding_shield(st_ro.as_ref(), &as_of)
+            .map_or(0, |s| s.urgent_alert_count);
+        let rep_opt = mem
+            .compute_personal_forensics(st_ro.as_ref(), None, &as_of, true)
+            .ok();
+        let top_hint = rep_opt
+            .as_ref()
+            .and_then(|r| r.fingerprint.top_mistakes.first())
+            .map(|b| (b.short_code.as_str(), b.title_vi.as_str()));
+        let camps = rep_opt.as_ref().map_or(&[][..], |r| r.campaigns.as_slice());
+
+        let due_fired = if do_dispatch {
+            mem.pop_and_advance_due_reminders(now_ms)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let st = mem
+            .evaluate_companion_routine_status(
+                now_ms,
+                eff_ceiling,
+                eff_guard_alert,
+                shield_alerts,
+                top_hint,
+                camps,
+                false,
+            )
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        Ok((st, due_fired))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    // Always deliver explicit user-scheduled reminders once popped (`pop_and_advance_due_reminders`
+    // already marked them `'fired'`, so Calm Mode must never swallow explicit user reminders!).
+    if !popped_due.is_empty() {
+        let prefs = status.prefs.clone();
+        let secrets_path = config_dir.join("alerts_secrets.json");
+        for rem in &popped_due {
+            if prefs.macos_notifications_enabled {
+                send_macos_notification_nonblocking("Sumi · Lịch Nhắc Kỷ Luật", &rem.title);
+            }
+            if prefs.telegram_notifications_enabled {
+                let alert_cfg = load_alert_delivery_config_from(&secrets_path);
+                let tok = alert_cfg.telegram_bot_token.trim().to_owned();
+                let cid = alert_cfg.telegram_chat_id.trim().to_owned();
+                if !tok.is_empty() && !cid.is_empty() {
+                    let msg = format!(
+                        "⏰ Sumi Nhắc Kỷ Luật ({})\n{}{}",
+                        rem.scheduled_at_ict,
+                        rem.title,
+                        rem.symbol
+                            .as_ref()
+                            .map_or_else(String::new, |s| format!("\nMã: {s}"))
+                    );
+                    sumi_data::ensure_rustls_crypto_provider();
+                    if let Ok(http) = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(5))
+                        .build()
+                    {
+                        let url = format!("https://api.telegram.org/bot{tok}/sendMessage");
+                        let _ = http
+                            .post(&url)
+                            .json(&serde_json::json!({ "chat_id": cid, "text": msg }))
+                            .send()
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn companion_record_checklist_action_cmd(
+    state: State<'_, AppState>,
+    action_step: String,
+    eod_5s_choice: Option<String>,
+    top_mistake_code: Option<String>,
+    trading_date: Option<String>,
+) -> DesktopResult<CompanionRoutinePrefsDto> {
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.record_companion_checklist_action(
+            trading_date.as_deref(),
+            &action_step,
+            eod_5s_choice.as_deref(),
+            top_mistake_code.as_deref(),
+            now_ms,
+        )
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_schedule_natural_reminder_cmd(
+    state: State<'_, AppState>,
+    prompt: String,
+    symbol: Option<String>,
+    when_ict: Option<String>,
+) -> DesktopResult<CompanionReminderItemDto> {
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.parse_and_schedule_natural_reminder(
+            &prompt,
+            symbol.as_deref(),
+            when_ict.as_deref(),
+            now_ms,
+        )
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_dismiss_reminder_cmd(
+    state: State<'_, AppState>,
+    reminder_id: String,
+) -> DesktopResult<bool> {
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.dismiss_companion_reminder(&reminder_id, now_ms)
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn companion_update_routine_prefs_cmd(
+    state: State<'_, AppState>,
+    calm_mode_intraday: Option<bool>,
+    macos_notifications_enabled: Option<bool>,
+    telegram_notifications_enabled: Option<bool>,
+) -> DesktopResult<CompanionRoutinePrefsDto> {
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.update_companion_routine_prefs(
+            calm_mode_intraday,
+            macos_notifications_enabled,
+            telegram_notifications_enabled,
+            now_ms,
+        )
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub fn companion_list_guides_cmd() -> Vec<CompanionGuideChapterDto> {
+    list_embedded_guides()
+}
+
+fn send_macos_notification_nonblocking(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let safe_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display notification \"{safe_body}\" with title \"{safe_title}\"");
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body);
+    }
+}
