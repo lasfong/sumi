@@ -2,8 +2,51 @@ import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Calculator, Send, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
-import type { PreTradeDejaVuGuardVerdictDto, TradePlanResponseDto } from '../../types/market'
+import type {
+  CompanionRoutineStatusDto,
+  PreTradeDejaVuGuardVerdictDto,
+  PreTradeGuardQueryDto,
+  TradePlanResponseDto,
+} from '../../types/market'
 import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
+
+export function buildTradePlannerPretradeGuardQuery(params: {
+  ticker: string
+  side: 'LONG' | 'SHORT'
+  entryPrice: string | number
+  stopLoss: string | number
+  targetPrice: string | number
+  plannedQuantity: number | null | undefined
+  equity: string | number
+  maxPosPct: string | number
+  paneAdjustment: string | null | undefined
+  routineStatus: CompanionRoutineStatusDto | null | undefined
+  yumekoAsOf: string | null | undefined
+}): PreTradeGuardQueryDto {
+  const ent = Number(params.entryPrice)
+  const sl = Number(params.stopLoss)
+  const tp = Number(params.targetPrice)
+  const eq = Number(params.equity)
+  const maxPos = Number(params.maxPosPct)
+  const macroOverrides = api.resolvePretradeRoutineMacroOverrides(
+    params.routineStatus ?? null,
+    params.yumekoAsOf,
+  )
+  return {
+    symbol: params.ticker,
+    side: params.side === 'SHORT' ? 'SELL' : 'BUY',
+    entryPrice: Number.isFinite(ent) && ent > 0 ? ent : null,
+    stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
+    targetPrice: Number.isFinite(tp) && tp > 0 ? tp : null,
+    quantity: params.plannedQuantity && params.plannedQuantity > 0 ? params.plannedQuantity : null,
+    accountEquityVnd: Number.isFinite(eq) && eq > 0 ? eq : null,
+    maxPositionPct: Number.isFinite(maxPos) && maxPos > 0 ? maxPos : null,
+    pricePlane: params.paneAdjustment === 'unadjusted' ? 'raw' : 'splits',
+    nineBallCeiling: macroOverrides.nineBallCeiling,
+    guardChangeAlert: macroOverrides.guardChangeAlert,
+    asOf: params.yumekoAsOf ?? null,
+  }
+}
 
 function fmtMoney(v: number, isVnd: boolean): string {
   if (!Number.isFinite(v)) return '—'
@@ -251,24 +294,36 @@ export const TradePlannerModal: React.FC = () => {
       setDejaVuVerdict(null)
       return
     }
-    const ent = Number(entryPrice)
-    const sl = Number(stopLoss)
-    const tp = Number(targetPrice)
-    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(routineStatus, yumekoAsOf)
+    const eqNum = Number(equity)
+    const entNum = Number(entryPrice)
+    const planMatchesCurrentSizing = Boolean(
+      plan &&
+        Number.isFinite(eqNum) &&
+        eqNum > 0 &&
+        Number.isFinite(entNum) &&
+        entNum > 0 &&
+        Math.abs(plan.snappedEntry - entNum) / Math.max(entNum, 1) < 0.12 &&
+        (plan.plannedRiskPctActual <= 0 ||
+          Math.abs(plan.plannedRiskAmount / (plan.plannedRiskPctActual / 100) - eqNum) / eqNum <
+            0.03),
+    )
+    const guardQuery = buildTradePlannerPretradeGuardQuery({
+      ticker,
+      side,
+      entryPrice,
+      stopLoss,
+      targetPrice,
+      plannedQuantity: planMatchesCurrentSizing ? (plan?.plannedQuantity ?? null) : null,
+      equity,
+      maxPosPct,
+      paneAdjustment: activePane?.adjustment,
+      routineStatus,
+      yumekoAsOf,
+    })
     let cancelled = false
     const timer = window.setTimeout(() => {
       void api
-        .companionEvaluatePretradeGuard({
-          symbol: ticker,
-          side: side === 'SHORT' ? 'SELL' : 'BUY',
-          entryPrice: Number.isFinite(ent) && ent > 0 ? ent : null,
-          stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
-          targetPrice: Number.isFinite(tp) && tp > 0 ? tp : null,
-          quantity: plan?.plannedQuantity && plan.plannedQuantity > 0 ? plan.plannedQuantity : null,
-          nineBallCeiling: macroOverrides.nineBallCeiling,
-          guardChangeAlert: macroOverrides.guardChangeAlert,
-          asOf: yumekoAsOf ?? null,
-        })
+        .companionEvaluatePretradeGuard(guardQuery)
         .then((res) => {
           if (!cancelled) setDejaVuVerdict(res)
         })
@@ -289,10 +344,11 @@ export const TradePlannerModal: React.FC = () => {
     entryPrice,
     stopLoss,
     targetPrice,
+    equity,
+    maxPosPct,
+    activePane?.adjustment,
     plan?.plannedQuantity,
-    routineStatus?.tradingDate,
-    routineStatus?.nineBallCeilingCode,
-    routineStatus?.guardChangeAlert,
+    routineStatus,
     yumekoAsOf,
   ])
 

@@ -12,8 +12,9 @@ use tauri::State;
 
 use sumi_agent_memory::{
     CompanionGuideChapterDto, CompanionReminderItemDto, CompanionRoutinePrefsDto,
-    CompanionRoutineStatusDto, PersonalPortfolioSyncSummaryDto, RealPortfolioShieldReportDto,
-    SumiAgentMemoryStore, default_agent_brain_dir, list_embedded_guides, utc_ms_to_ict_datetime,
+    CompanionRoutineStatusDto, PersonalPortfolioSyncSummaryDto, PreTradeGuardOverridesDto,
+    RealPortfolioShieldReportDto, SumiAgentMemoryStore, default_agent_brain_dir,
+    list_embedded_guides, utc_ms_to_ict_datetime,
 };
 use sumi_core::forensics::{PersonalForensicsFullReport, PreTradeDejaVuGuardVerdictDto};
 use sumi_data::personal_gateway::{
@@ -46,6 +47,12 @@ pub struct PreTradeGuardQueryDto {
     pub stop_loss: Option<f64>,
     pub target_price: Option<f64>,
     pub quantity: Option<f64>,
+    #[serde(default)]
+    pub account_equity_vnd: Option<f64>,
+    #[serde(default)]
+    pub max_position_pct: Option<f64>,
+    #[serde(default)]
+    pub price_plane: Option<String>,
     pub nine_ball_ceiling: Option<String>,
     pub guard_change_alert: Option<bool>,
     pub as_of: Option<String>,
@@ -257,7 +264,12 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             .unwrap_or(live_ceiling.as_str());
         let eff_guard_alert = query.guard_change_alert.unwrap_or(live_guard_alert);
         let bridge = YumekoReadOnlyBridge::discover_default();
-        mem.evaluate_pretrade_guard_for_symbol(
+        let overrides = PreTradeGuardOverridesDto {
+            account_equity_vnd: query.account_equity_vnd,
+            max_position_pct: query.max_position_pct,
+            price_plane: query.price_plane,
+        };
+        mem.evaluate_pretrade_guard_for_symbol_with_overrides(
             st_ro.as_ref(),
             Some(&bridge),
             &query.symbol,
@@ -270,6 +282,7 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             eff_guard_alert,
             &eff_as_of,
             true,
+            &overrides,
         )
         .map_err(|e| DesktopError::Internal(e.to_string()))
     })
@@ -325,7 +338,7 @@ pub async fn companion_get_routine_status_cmd(
             Vec::new()
         };
 
-        let st = mem
+        let mut st = mem
             .evaluate_companion_routine_status(
                 now_ms,
                 eff_ceiling,
@@ -336,6 +349,7 @@ pub async fn companion_get_routine_status_cmd(
                 false,
             )
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        merge_popped_due_reminders(&mut st, &due_fired);
         Ok((st, due_fired))
     })
     .await
@@ -496,5 +510,94 @@ fn send_macos_notification_nonblocking(title: &str, body: &str) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (title, body);
+    }
+}
+
+fn merge_popped_due_reminders(
+    status: &mut CompanionRoutineStatusDto,
+    popped_due: &[CompanionReminderItemDto],
+) {
+    for rem in popped_due {
+        if !status
+            .due_reminders
+            .iter()
+            .any(|existing| existing.reminder_id == rem.reminder_id)
+        {
+            status.due_reminders.push(rem.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b10_3_popped_due_reminders_are_preserved_in_routine_status_for_frontend_banner_and_toast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        // Schedule a reminder due 5 minutes ago
+        let now_ms = 1_756_260_000_000_i64;
+        let scheduled = mem
+            .parse_and_schedule_natural_reminder(
+                "Nhắc tôi kiểm tra Keylevel SSI",
+                Some("HOSE:SSI"),
+                Some("2025-08-27 08:35"),
+                now_ms - 600_000,
+            )
+            .unwrap();
+        let popped = mem.pop_and_advance_due_reminders(now_ms).unwrap();
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].reminder_id, scheduled.reminder_id);
+
+        let mut st = mem
+            .evaluate_companion_routine_status(now_ms, "2/3", false, 0, None, &[], false)
+            .unwrap();
+        // Recently fired (`<= 12h`) unacknowledged reminder is retained across status refreshes,
+        // and `merge_popped_due_reminders` deduplicates without creating duplicate banner entries.
+        assert_eq!(st.due_reminders.len(), 1);
+        merge_popped_due_reminders(&mut st, &popped);
+        assert_eq!(st.due_reminders.len(), 1);
+        assert_eq!(st.due_reminders[0].reminder_id, scheduled.reminder_id);
+        assert_eq!(st.due_reminders[0].symbol.as_deref(), Some("SSI"));
+
+        // Also test a freshly popped reminder not yet present in `st.due_reminders` merges cleanly:
+        let mut empty_st = st.clone();
+        empty_st.due_reminders.clear();
+        merge_popped_due_reminders(&mut empty_st, &popped);
+        assert_eq!(empty_st.due_reminders.len(), 1);
+        assert_eq!(empty_st.due_reminders[0].reminder_id, scheduled.reminder_id);
+
+        // Once the user clicks "Đã xem" (`dismiss_companion_reminder`), `due_reminders` clears:
+        assert!(
+            mem.dismiss_companion_reminder(&scheduled.reminder_id, now_ms + 1_000)
+                .unwrap()
+        );
+        let st_after_dismiss = mem
+            .evaluate_companion_routine_status(now_ms + 5_000, "2/3", false, 0, None, &[], false)
+            .unwrap();
+        assert!(st_after_dismiss.due_reminders.is_empty());
+    }
+
+    #[test]
+    fn b8_pretrade_guard_query_dto_deserializes_custom_equity_max_pos_and_price_plane() {
+        let dto: PreTradeGuardQueryDto = serde_json::from_str(
+            r#"{
+                "symbol": "HOSE:HPG",
+                "side": "BUY",
+                "entryPrice": 21360.0,
+                "stopLoss": 20400.0,
+                "targetPrice": 24500.0,
+                "quantity": 10000.0,
+                "accountEquityVnd": 2000000000.0,
+                "maxPositionPct": 25.0,
+                "pricePlane": "splits",
+                "asOf": "2025-01-15"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(dto.account_equity_vnd, Some(2_000_000_000.0));
+        assert_eq!(dto.max_position_pct, Some(25.0));
+        assert_eq!(dto.price_plane.as_deref(), Some("splits"));
     }
 }

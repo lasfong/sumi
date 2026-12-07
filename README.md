@@ -1,4 +1,4 @@
-# Sumi Supercharts v3.2.0 — Unified `QMV × Medio × Nukida` Trading Workstation, Dojo & `Sumi Agent` (Rust + Tauri v2 + KLineChart v10)
+# Sumi Supercharts v3.4.1 — Unified `QMV × Medio × Nukida` Trading Workstation, Dojo & `Sumi Agent` (Rust + Tauri v2 + KLineChart v10)
 
 Ứng dụng Desktop chuyên sâu phân tích kỹ thuật thực chiến, tầm soát dòng tiền Top-Down **`9 Quả Bóng`**, kiểm định hệ thống giao dịch **`S1..S11`**, lò luyện thực chiến mù **`Dojo`** và trợ lý định lượng **`Sumi Agent` (`⌘J`)**, hoạt động độc lập hoặc song hành tức thời (`< 10ms` Loopback IPC + `0-Login` dùng chung phiên Google SSO) cùng **Yumeko v3.2.0+** trên **macOS (`~/Applications/Sumi.app`)** và **Windows 10/11 (`%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe`)**.
 
@@ -9,8 +9,8 @@
 ```text
 sumi/
 ├── AGENTS.md                           # Quy tắc vận hành & ranh giới an toàn cho AI Agent
-├── Cargo.toml                          # Cargo Workspace v3.2.0 (Edition 2024, resolver = "3")
-├── agent_pack/                         # Hiến pháp, quy tắc điều hướng & 12 Canonical SKILL.md chuẩn QMV × PA
+├── Cargo.toml                          # Cargo Workspace v3.4.1 (Edition 2024, resolver = "3")
+├── agent_pack/                         # Hiến pháp, quy tắc điều hướng & 14 Canonical SKILL.md chuẩn QMV × PA
 ├── scripts/
 │   ├── build-macos-app.sh              # Đóng gói 1 bản duy nhất ~/Applications/Sumi.app + sumi CLI (sumi://)
 │   └── build-windows-app.ps1           # Đóng gói bản chuẩn Windows 10/11 (%LOCALAPPDATA%\Programs\Sumi) + sumi://
@@ -21,9 +21,9 @@ sumi/
 │   │                                   # CafeF importer, Pre-warm Intraday & chuẩn hóa đường dẫn đa nền tảng
 │   ├── sumi-yumeko-bridge/             # Đọc SQLite Yumeko (100% Read-Only): Top-Down VM01->DM01, Không được chết,
 │   │                                   # Beneish M-Score, division_current (1,799 mã) & xuất KT01 manifest SHA-256
-│   ├── sumi-agent-memory/              # Bộ nhớ Sumi Agent (agent_brain.sqlite), 12 Canonical Skills & WFO Skill Lab
+│   ├── sumi-agent-memory/              # Bộ nhớ Sumi Agent (agent_brain.sqlite), 14 Canonical Skills & WFO Skill Lab
 │   ├── sumi-agent-acp/                 # Pooled `agy acp` stdio worker, Blind-Drill sandbox & Offline Advisor nội bộ
-│   ├── sumi-cli/                       # CLI `sumi` kèm máy chủ `sumi mcp` (19 công cụ JSON-RPC <= 6 KB) & `sumi sync`
+│   ├── sumi-cli/                       # CLI `sumi` kèm máy chủ `sumi mcp` (24 công cụ JSON-RPC <= 6 KB) & `sumi sync`
 │   └── sumi-desktop/                   # Ứng dụng Tauri v2: VaultEnvelopeV1 AES-256-GCM (0-Login Mac + Windows DPAPI),
 │                                       # đồng bộ đám mây Doraemi /sync/v1 & cầu nối hai chiều Yumeko <-> Sumi
 └── ui/                                 # Giao diện Supercharts (React 19 + TypeScript + Tailwind CSS v4 + klinecharts v10)

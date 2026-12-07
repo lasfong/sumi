@@ -1,6 +1,6 @@
 ---
 name: unified-qmv-pa-synthesis
-description: Hệ Thống Tam Hợp QMV × Medio × Nukida v3.3 (S9..S11, U1..U7): Danh mục 0->8 CP, Time-Stop T+4, Node2 HTF, U6 BCTC PIT & Tờ Lệnh Sáng T+1.
+description: Hệ Thống Tam Hợp QMV × Medio × Nukida v3.4 (S9..S11, U1..U7): Danh mục 0->10 CP, Time-Stop T+4, Node2 HTF, U6 BCTC PIT & Tờ Lệnh Sáng T+1.
 triggers: ["tam hợp", "hợp nhất", "unified", "S9", "S10", "S11", "max R", "MFE", "vào sai quy tắc", "quarantine", "tổng hợp", "tờ lệnh sáng", "BCTC PIT", "U6"]
 ---
 
@@ -27,8 +27,8 @@ triggers: ["tam hợp", "hợp nhất", "unified", "S9", "S10", "S11", "max R", 
    - **Cổng `U6` (`IAS-33`, TT `96/2020` `+45d/+60d/+90d`):**
      Chặn lỗ TTM (`EPS_TTM <= 0` | `ROE <= 0%`) và in giấy pha loãng
      (`dilution >= 20%`, `ROE` yếu); ưu tiên ghế cho `EPS/ROE YoY` cao.
-   - Danh mục **0 -> 8 CP** theo trần `9 Quả Bóng`
-     (`0` ở `0/3`, `4` mã `DT1` ở `1/3`, `6` ở `2/3`, `8` ở `3/3`).
+   - Danh mục **0 -> 10 CP** theo trần `9 Quả Bóng`
+     (`0` ở `0/3`, `5` mã `DT1` ở `1/3`, `7` ở `2/3`, `10` ở `3/3`).
 2. **Tầng 2 — `Hard Structural Veto`, `Node2Reaccum HTF [16%, 32%)`:**
    - **Cơ sở `T+2`:** Ở `Node 6/7/8` (gãy `SMA50`) HOẶC
      `paMedio.trend == "downtrend"` -> **KHÓA MUA MỚI**, trừ đáy
@@ -44,7 +44,7 @@ triggers: ["tam hợp", "hợp nhất", "unified", "S9", "S10", "S11", "max R", 
      mở `ADD_LO_3` cho trụ dẫn sóng (`+12%`, `4★`, `RS_20 >= +5%`).
 
 ## 3. Vi Cấu Trúc Sàn VN (`Tờ Lệnh Sáng T+1` vs `T+0`)
-- **Cơ sở VN (`S1..S10`, `T+2` Long-Only, `0 -> 8` CP):**
+- **Cơ sở VN (`S1..S10`, `T+2` Long-Only, `0 -> 5/7/10` CP):**
   - Chia **3 Lô `1/3`**, lô `100` CP, trần đuổi **`ATO <= +1.5%`**
     (vượt `+1.5%` đặt `Limit` giá tín hiệu theo **`RAW VND`** trên
     **Tờ Lệnh Sáng `T+1`**).

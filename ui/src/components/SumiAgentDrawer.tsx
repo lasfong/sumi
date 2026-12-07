@@ -764,7 +764,14 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       )
     }
     bumpDrawingsVersion()
-    pushToast('success', 'Đã vẽ đè các lệnh của Bạn (Xanh) và Sumi Agent (Lam) lên biểu đồ!')
+    if (arenaReport.humanMarkers.length === 0) {
+      pushToast(
+        'info',
+        `Đã vẽ các lệnh mô phỏng của Sumi Agent (Lam) lên biểu đồ ${activePane.ticker} — bạn chưa có lệnh thật/Paper trên mã này.`,
+      )
+    } else {
+      pushToast('success', 'Đã vẽ đè các lệnh của Bạn (Xanh) và Sumi Agent (Lam) lên biểu đồ!')
+    }
   }
 
   const refreshSkillLab = async () => {
@@ -791,7 +798,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <span className="text-[12px] font-bold truncate">Sumi Agent v3.4</span>
+          <span className="text-[12px] font-bold truncate">Sumi Agent v3.4.1</span>
           <span
             className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold truncate"
             style={{
@@ -1296,6 +1303,18 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
             >
               <div className="font-semibold text-[#089981]">{arenaReport.verdictVi}</div>
+              {arenaReport.coachingInsight && (
+                <div
+                  className="text-[10px] p-1.5 rounded leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-panel)',
+                    border: '1px solid var(--tv-border)',
+                    color: 'var(--tv-text-secondary)',
+                  }}
+                >
+                  {arenaReport.coachingInsight}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2 text-[10.5px]">
                 <div className="p-2 rounded" style={{ border: '1px solid var(--tv-border)' }}>
                   <div className="font-bold mb-1">🧑 {arenaReport.human.label}</div>

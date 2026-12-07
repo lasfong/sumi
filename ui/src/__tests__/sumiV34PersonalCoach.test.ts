@@ -20,13 +20,14 @@ import { CompanionHomePanel } from '../components/CompanionHomePanel'
 import { RightWidgetBar } from '../components/RightWidgetBar'
 import { RealPortfolioAndForensicsTab } from '../components/dock/RealPortfolioAndForensicsTab'
 import { HelpAndGuideModal } from '../components/modals/HelpAndGuideModal'
+import { buildTradePlannerPretradeGuardQuery } from '../components/modals/TradePlannerModal'
 import {
   FormattedAgentMarkdown,
   bumpCompanionChatHydrationEpoch,
   redactBlindLessonMarkdown,
   resolveActionChipTargetTicker,
 } from '../components/SumiAgentDrawer'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import { parseIctMinutesSinceMidnight, useWorkspaceStore } from '../store/workspaceStore'
 
 describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Trade Guard & 2-Mode Companion UI', () => {
   it('defaults to Companion mode on startup and toggles cleanly between Companion and Supercharts Pro', () => {
@@ -427,5 +428,200 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     const ep1 = bumpCompanionChatHydrationEpoch()
     const ep2 = bumpCompanionChatHydrationEpoch()
     expect(ep2).toBe(ep1 + 1)
+  })
+
+  it('[v3.4.1 B8] passes custom TradePlanner equity, maxPositionPct, and Splits vs Raw pricePlane to Pre-Trade Guard', async () => {
+    const qSplits = buildTradePlannerPretradeGuardQuery({
+      ticker: 'HOSE:HPG',
+      side: 'LONG',
+      entryPrice: '21360',
+      stopLoss: '20400',
+      targetPrice: '24500',
+      plannedQuantity: 10_000,
+      equity: '2000000000',
+      maxPosPct: '25',
+      paneAdjustment: 'splits',
+      routineStatus: null,
+      yumekoAsOf: '2025-01-15',
+    })
+    expect(qSplits.accountEquityVnd).toBe(2_000_000_000)
+    expect(qSplits.maxPositionPct).toBe(25)
+    expect(qSplits.pricePlane).toBe('splits')
+
+    const qRaw = buildTradePlannerPretradeGuardQuery({
+      ticker: 'HOSE:HPG',
+      side: 'SHORT',
+      entryPrice: '42720',
+      stopLoss: '44000',
+      targetPrice: '39000',
+      plannedQuantity: 5_000,
+      equity: '800000000',
+      maxPosPct: '18',
+      paneAdjustment: 'unadjusted',
+      routineStatus: null,
+      yumekoAsOf: null,
+    })
+    expect(qRaw.side).toBe('SELL')
+    expect(qRaw.pricePlane).toBe('raw')
+    expect(qRaw.accountEquityVnd).toBe(800_000_000)
+    expect(qRaw.maxPositionPct).toBe(18)
+
+    // Custom 2B equity + 25% cap must NOT trigger false M09 on a 213.6M order (10.68% <= 25%)
+    const verdict = await api.companionEvaluatePretradeGuard(qSplits)
+    expect(verdict.passedClean).toBe(true)
+    expect(verdict.maxSymbolAllocationPct).toBe(25)
+    expect(verdict.projectedSymbolWeightPct).toBeCloseTo(10.68, 2)
+  })
+
+  it('[v3.4.1 B10.1, B10.3, B10.4] defers dojo_done until Dojo reveal/completion, renders due-reminder banner, and runs post-ATC 15:10 sync at most 1x/day', async () => {
+    const callOrder: string[] = []
+    const spyChecklist = vi
+      .spyOn(api, 'companionRecordChecklistAction')
+      .mockImplementation(async (args) => {
+        callOrder.push(`record:${args.actionStep}`)
+        return {
+          calmModeIntraday: true,
+          macosNotificationsEnabled: true,
+          telegramNotificationsEnabled: false,
+          currentStreakDays: 3,
+          bestStreakDays: 5,
+          lastCompletedTradingDate: '2026-12-06',
+          updatedAtMs: Date.now(),
+        }
+      })
+    const spyRoutine = vi.spyOn(api, 'companionGetRoutineStatus')
+
+    // 1. [B10.1]: Opening Dojo Replay MUST NOT mark `dojo_done` prematurely!
+    await useWorkspaceStore.getState().startRealCampaignDojoReplay('HOSE:HPG', '2024-10-01')
+    expect(spyChecklist).not.toHaveBeenCalledWith(
+      expect.objectContaining({ actionStep: 'dojo_done' }),
+    )
+
+    // Revealing / completing the Blind Dojo session MUST sequentially await `dojo_done` BEFORE refreshing routine status
+    spyRoutine.mockImplementationOnce(async () => {
+      callOrder.push('refresh:routine')
+      return {
+        nowIctIso: '2026-12-07T15:12:00+07:00',
+        tradingDate: '2026-12-07',
+        isVnTradingDay: true,
+        isVnHoliday: false,
+        phase: 'PostClose1510',
+        phaseCode: 'post_close_1510',
+        phaseLabelVi: 'Sau ATC 15:10 · Phản tư 5 giây & Luyện Dojo',
+        suppressNonUrgentAlerts: false,
+        urgentOverrideActive: false,
+        urgentOverrideReasonVi: null,
+        nineBallCeilingCode: '2/3',
+        guardChangeAlert: false,
+        checklist: {
+          tradingDate: '2026-12-07',
+          isVnTradingDay: true,
+          step1Macro9ballDone: true,
+          step2PortfolioSlDone: false,
+          step3TopMistakePledgeDone: false,
+          topMistakeCode: 'M02',
+          topMistakeTitleVi: 'FOMO',
+          todayNewFillsCount: 1,
+          eod5sChoice: null,
+          dojoReplayDone: true,
+          suggestedDojoReplay: null,
+          completedStepsCount: 1,
+          totalRequiredSteps: 3,
+          dayCompleted: false,
+          updatedAtMs: Date.now(),
+        },
+        prefs: {
+          calmModeIntraday: true,
+          macosNotificationsEnabled: true,
+          telegramNotificationsEnabled: false,
+          currentStreakDays: 3,
+          bestStreakDays: 5,
+          lastCompletedTradingDate: '2026-12-06',
+          updatedAtMs: Date.now(),
+        },
+        pendingReminders: [],
+        dueReminders: [
+          {
+            reminderId: 'rem_due_1510',
+            title: 'Kiểm tra đóng nến ATC mã SSI',
+            symbol: 'SSI',
+            triggerPriceVnd: 26_000,
+            scheduledAtIct: '2026-12-07T15:10:00+07:00',
+            scheduledEpochMs: 1_796_631_000_000,
+            recurrence: 'once',
+            channels: ['in_app', 'macos'],
+            status: 'fired',
+            sourcePrompt: 'Chiều 15:10 nhắc kiểm tra SSI',
+            createdAtMs: 1_796_600_000_000,
+            firedAtMs: 1_796_631_005_000,
+          },
+        ],
+        weeklyCompliancePct: 80,
+        coachHeadlineVi: 'Đã lật mở đề Dojo!',
+      }
+    })
+
+    await useWorkspaceStore.getState().revealBlindDrill()
+    expect(callOrder).toEqual(['record:dojo_done', 'refresh:routine'])
+
+    await api.replayStop()
+    useWorkspaceStore.setState({ replay: null, debriefModalOpen: false })
+
+    // 2. [B10.3]: Due reminder returned in `companionRoutineStatus.dueReminders` renders inline banner in CompanionHomePanel
+    const initRef = useWorkspaceStore.getInitialState() as unknown as Record<string, unknown>
+    const prevInitRoutine = initRef.companionRoutineStatus
+    initRef.companionRoutineStatus = useWorkspaceStore.getState().companionRoutineStatus
+    let bannerHtml = ''
+    try {
+      bannerHtml = renderToStaticMarkup(React.createElement(CompanionHomePanel))
+    } finally {
+      initRef.companionRoutineStatus = prevInitRoutine
+    }
+    expect(bannerHtml).toContain('companion-due-reminders-banner')
+    expect(bannerHtml).toContain('Kiểm tra đóng nến ATC mã SSI')
+
+    // 3. [B10.4]: Post-ATC >= 15:10 ICT auto-sync fires at most 1x per trading day when `personal:read` is active & not in Replay
+    expect(parseIctMinutesSinceMidnight('2026-12-07T15:12:00+07:00')).toBe(15 * 60 + 12)
+    const spySync = vi.spyOn(api, 'companionSyncRealPortfolio')
+    useWorkspaceStore.setState({
+      lastPostAtcPersonalSyncDate: null,
+      dataStatus: { offlineMode: false } as never,
+      realPortfolioOverview: {
+        ...useWorkspaceStore.getState().realPortfolioOverview!,
+        doraemiConnected: true,
+        hasPersonalReadScope: true,
+      },
+    })
+
+    const ranFirst = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
+    expect(ranFirst).toBe(true)
+    expect(spySync).toHaveBeenCalledTimes(1)
+    expect(spySync).toHaveBeenCalledWith({ forceFull: false, backfillCandles: false })
+    expect(useWorkspaceStore.getState().lastPostAtcPersonalSyncDate).toBe('2026-12-07')
+
+    // Second periodic tick on the same trading date MUST be a no-op (max 1x/trading-day)
+    const ranSecond = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
+    expect(ranSecond).toBe(false)
+    expect(spySync).toHaveBeenCalledTimes(1)
+
+    // 4. [B10.3 Persistence]: Even AFTER `maybeRunPostAtcPersonalFillSync` called `refreshCompanionData(false)`
+    // (whose fallback returned `dueReminders: []`), the unacknowledged due reminder MUST STILL stay visible
+    // until explicitly dismissed via `dismissDueCompanionReminder`!
+    expect(
+      useWorkspaceStore
+        .getState()
+        .companionRoutineStatus?.dueReminders.some((r) => r.reminderId === 'rem_due_1510'),
+    ).toBe(true)
+
+    await useWorkspaceStore.getState().dismissDueCompanionReminder('rem_due_1510')
+    expect(
+      useWorkspaceStore
+        .getState()
+        .companionRoutineStatus?.dueReminders.some((r) => r.reminderId === 'rem_due_1510'),
+    ).toBe(false)
+
+    spySync.mockRestore()
+    spyRoutine.mockRestore()
+    spyChecklist.mockRestore()
   })
 })

@@ -1,7 +1,7 @@
 //! `sumi-agent-memory` — SQLite `FTS5` (`unicode61`) Knowledge Index, Byte-Stable Constitution,
-//! Context-Matched Steering, 12 Canonical Progressive `SKILL.md`s, Bi-Temporal PIT Memory
+//! Context-Matched Steering, 14 Canonical Progressive `SKILL.md`s, Bi-Temporal PIT Memory
 //! (`resolved_date <= as_of`), and Dual-Gate `WFO` Skill Promotion with `.skill_ledger.jsonl`
-//! SHA-256 1-Click Rollback (`Milestones M6 & M7`).
+//! SHA-256 1-Click Rollback (`Milestones M6 & M7` + `v3.4.1` Personal Coach).
 //!
 //! Strictly adheres to `AGENTS.md`:
 //! - Never reads or touches `~/.config/sumi/*` or `~/.config/yumeko/*`.
@@ -531,6 +531,11 @@ impl SumiAgentMemoryStore {
         self.brain_dir.join("skills").join(".skill_ledger.jsonl")
     }
 
+    #[must_use]
+    pub const fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
     pub(crate) fn connect(&self) -> MemoryResult<Connection> {
         if self.readonly {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -803,19 +808,32 @@ impl SumiAgentMemoryStore {
         Ok(inserted)
     }
 
-    /// Searches the `FTS5` (`unicode61 remove_diacritics 2`) index across QMV, Medio, and Nukida doctrines.
+    /// Searches the `FTS5` (`unicode61 remove_diacritics 2`) index across QMV, Medio, Nukida, and Companion Guides.
+    /// Under `readonly == true` on an unmigrated `v3.3.1` DB (or missing `knowledge_chunks_fts`), seamlessly
+    /// supplements/falls back to in-memory embedded documents with **0-byte disk writes** (`[B6]`).
     pub fn search_knowledge(
         &self,
         query: &str,
         module_filter: Option<&str>,
         limit: usize,
     ) -> MemoryResult<Vec<KnowledgeSearchHit>> {
+        let capped_limit = limit.clamp(1, 15);
+        let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "knowledge_chunks")?
+            || !sqlite_table_exists(&conn, "knowledge_chunks_fts")?
+        {
+            return Ok(search_embedded_knowledge_in_memory(
+                query,
+                module_filter,
+                capped_limit,
+            ));
+        }
+
         let fts_expr = build_safe_fts5_query(query);
         if fts_expr.is_empty() {
             return Ok(Vec::new());
         }
-        let capped_limit = limit.clamp(1, 15) as i64;
-        let conn = self.connect()?;
+        let sql_limit = capped_limit as i64;
 
         let mut out = Vec::new();
         if let Some(mod_tag) = module_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -829,7 +847,7 @@ impl SumiAgentMemoryStore {
                  ORDER BY bm25(knowledge_chunks_fts, 0.0, 0.8, 2.5, 1.0) ASC
                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![fts_expr, mod_tag, capped_limit], |r| {
+            let rows = stmt.query_map(params![fts_expr, mod_tag, sql_limit], |r| {
                 Ok(KnowledgeSearchHit {
                     chunk_id: r.get(0)?,
                     doc_path: r.get(1)?,
@@ -853,7 +871,7 @@ impl SumiAgentMemoryStore {
                  ORDER BY bm25(knowledge_chunks_fts, 0.0, 0.8, 2.5, 1.0) ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fts_expr, capped_limit], |r| {
+            let rows = stmt.query_map(params![fts_expr, sql_limit], |r| {
                 Ok(KnowledgeSearchHit {
                     chunk_id: r.get(0)?,
                     doc_path: r.get(1)?,
@@ -868,76 +886,42 @@ impl SumiAgentMemoryStore {
             }
         }
 
+        if self.readonly {
+            let embedded_hits =
+                search_embedded_knowledge_in_memory(query, module_filter, capped_limit);
+            if out.is_empty() {
+                return Ok(embedded_hits);
+            }
+            for hit in embedded_hits {
+                let is_v34_new_doc = hit.doc_path.starts_with("agent_pack/guides/")
+                    || hit.doc_path.contains("sumi-app-onboarding-mentor")
+                    || hit
+                        .doc_path
+                        .contains("sumi-personal-habit-and-mistake-coach");
+                if !out.iter().any(|existing| existing.chunk_id == hit.chunk_id) {
+                    if is_v34_new_doc
+                        && module_filter.is_some_and(|m| m.eq_ignore_ascii_case("guide"))
+                    {
+                        out.insert(0, hit);
+                    } else if out.len() < capped_limit || is_v34_new_doc {
+                        out.push(hit);
+                    }
+                }
+            }
+            out.truncate(capped_limit);
+        }
+
         Ok(out)
     }
 
-    /// Lists all 12 Canonical Skills + all approved Learned Skills in compact index form (`<= 120` chars/desc).
+    /// Lists all 14 Canonical Skills + all approved Learned Skills in compact index form (`<= 120` chars/desc).
     pub fn list_skills_compact(&self) -> MemoryResult<Vec<SkillCompactEntry>> {
-        let mut out = Vec::new();
-        for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
-            out.push(SkillCompactEntry {
-                name: (*slug).to_owned(),
-                tier: "canonical".to_owned(),
-                description: extract_frontmatter_description(body),
-                sha256: sha256_str(body),
-            });
-        }
-
-        let learned_dir = self.brain_dir.join("skills").join("learned");
-        if let Ok(entries) = fs::read_dir(&learned_dir) {
-            let mut learned_slugs: Vec<String> = entries
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            learned_slugs.sort();
-            for slug in learned_slugs {
-                let md_path = learned_dir.join(&slug).join("SKILL.md");
-                if let Ok(body) = fs::read_to_string(&md_path) {
-                    out.push(SkillCompactEntry {
-                        name: slug,
-                        tier: "learned".to_owned(),
-                        description: extract_frontmatter_description(&body),
-                        sha256: sha256_str(&body),
-                    });
-                }
-            }
-        }
-
-        Ok(out)
+        Ok(list_embedded_skills_compact_readonly(Some(&self.brain_dir)))
     }
 
     /// Progressive Disclosure (`sumi_skill_view`): Loads full `SKILL.md` for a canonical or learned skill.
     pub fn view_skill(&self, skill_name: &str) -> MemoryResult<SkillViewDto> {
-        let clean = sanitize_skill_slug(skill_name)?;
-        if let Some((_, body)) = EMBEDDED_CANONICAL_SKILLS.iter().find(|(s, _)| *s == clean) {
-            return Ok(SkillViewDto {
-                name: clean,
-                tier: "canonical".to_owned(),
-                description: extract_frontmatter_description(body),
-                markdown: (*body).to_owned(),
-                sha256: sha256_str(body),
-            });
-        }
-        let learned_md = self
-            .brain_dir
-            .join("skills")
-            .join("learned")
-            .join(&clean)
-            .join("SKILL.md");
-        if learned_md.is_file() {
-            let body = fs::read_to_string(&learned_md)?;
-            return Ok(SkillViewDto {
-                name: clean,
-                tier: "learned".to_owned(),
-                description: extract_frontmatter_description(&body),
-                sha256: sha256_str(&body),
-                markdown: body,
-            });
-        }
-        Err(AgentMemoryError::NotFound(format!(
-            "Skill `{clean}` not found in canonical or learned registry"
-        )))
+        view_embedded_or_learned_skill_readonly(Some(&self.brain_dir), skill_name)
     }
 
     /// Builds the **Byte-Stable System Prompt** (`CONSTITUTION.md` + compact Skill Index + frozen `TRADER_PROFILE.md`).
@@ -1142,7 +1126,7 @@ impl SumiAgentMemoryStore {
         let conn = self.connect()?;
 
         let mut decisions = Vec::new();
-        {
+        if sqlite_table_exists(&conn, "agent_decisions")? {
             let mut stmt = conn.prepare(
                 "SELECT decision_id, actor, symbol, interval, decision_date, strategy_id, stance,
                         entry_price, stop_loss, target_price, thesis_summary, fox_advocate, created_at_ms
@@ -1174,6 +1158,8 @@ impl SumiAgentMemoryStore {
         }
 
         let mut settled_outcomes = Vec::new();
+        if sqlite_table_exists(&conn, "agent_settled_outcomes")?
+            && sqlite_table_exists(&conn, "agent_decisions")?
         {
             let mut stmt = conn.prepare(
                 "SELECT o.outcome_id, o.decision_id, o.horizon_tag, o.resolved_date,
@@ -1204,7 +1190,7 @@ impl SumiAgentMemoryStore {
         }
 
         let mut lessons = Vec::new();
-        {
+        if sqlite_table_exists(&conn, "agent_lessons")? {
             let mut stmt = conn.prepare(
                 "SELECT lesson_id, decision_id, symbol, pattern_tag, created_date, resolved_date, lesson_markdown, status
                  FROM agent_lessons
@@ -1638,6 +1624,210 @@ impl SumiAgentMemoryStore {
         f.flush()?;
         Ok(())
     }
+}
+
+// ============================================================================
+// Pure In-Memory Read-Only Helpers (`SUMI_MCP_READONLY=1`, 0-byte disk writes)
+// ============================================================================
+
+pub(crate) fn sqlite_table_exists(conn: &Connection, table_name: &str) -> MemoryResult<bool> {
+    let found: Option<i32> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 LIMIT 1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Lists all 14 embedded Canonical Skills (+ any existing on-disk Learned Skills when `brain_dir`
+/// exists) with **0-byte disk writes** (`SUMI_MCP_READONLY=1`).
+#[must_use]
+pub fn list_embedded_skills_compact_readonly(brain_dir: Option<&Path>) -> Vec<SkillCompactEntry> {
+    let mut out = Vec::with_capacity(EMBEDDED_CANONICAL_SKILLS.len() + 4);
+    for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
+        out.push(SkillCompactEntry {
+            name: (*slug).to_owned(),
+            tier: "canonical".to_owned(),
+            description: extract_frontmatter_description(body),
+            sha256: sha256_str(body),
+        });
+    }
+
+    if let Some(dir) = brain_dir {
+        let learned_dir = dir.join("skills").join("learned");
+        if let Ok(entries) = fs::read_dir(&learned_dir) {
+            let mut learned_slugs: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            learned_slugs.sort();
+            for slug in learned_slugs {
+                let md_path = learned_dir.join(&slug).join("SKILL.md");
+                if let Ok(body) = fs::read_to_string(&md_path) {
+                    out.push(SkillCompactEntry {
+                        name: slug,
+                        tier: "learned".to_owned(),
+                        description: extract_frontmatter_description(&body),
+                        sha256: sha256_str(&body),
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Views a Canonical or existing Learned `SKILL.md` directly from RAM / read-only disk with
+/// **0-byte disk writes** (`SUMI_MCP_READONLY=1`).
+pub fn view_embedded_or_learned_skill_readonly(
+    brain_dir: Option<&Path>,
+    skill_name: &str,
+) -> MemoryResult<SkillViewDto> {
+    let clean = sanitize_skill_slug(skill_name)?;
+    if let Some((_, body)) = EMBEDDED_CANONICAL_SKILLS.iter().find(|(s, _)| *s == clean) {
+        return Ok(SkillViewDto {
+            name: clean,
+            tier: "canonical".to_owned(),
+            description: extract_frontmatter_description(body),
+            markdown: (*body).to_owned(),
+            sha256: sha256_str(body),
+        });
+    }
+    if let Some(dir) = brain_dir {
+        let learned_md = dir
+            .join("skills")
+            .join("learned")
+            .join(&clean)
+            .join("SKILL.md");
+        if learned_md.is_file() {
+            let body = fs::read_to_string(&learned_md)?;
+            return Ok(SkillViewDto {
+                name: clean,
+                tier: "learned".to_owned(),
+                description: extract_frontmatter_description(&body),
+                sha256: sha256_str(&body),
+                markdown: body,
+            });
+        }
+    }
+    Err(AgentMemoryError::NotFound(format!(
+        "Skill `{clean}` not found in canonical or learned registry"
+    )))
+}
+
+/// Searches `EMBEDDED_CONSTITUTION_MD`, `EMBEDDED_TRADER_PROFILE_MD`, `EMBEDDED_GUIDE_DOCS`,
+/// `EMBEDDED_CANONICAL_SKILLS`, and `EMBEDDED_STEERING_DOCS` purely in RAM with **0-byte disk writes**.
+#[must_use]
+pub fn search_embedded_knowledge_in_memory(
+    query: &str,
+    module_filter: Option<&str>,
+    limit: usize,
+) -> Vec<KnowledgeSearchHit> {
+    let q_folded = crate::routine_scheduler::fold_vn_ascii(query);
+    let tokens: Vec<String> = q_folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|s| s.len() >= 2)
+        .take(10)
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mod_filter = module_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut docs: Vec<(String, String, &str)> = Vec::with_capacity(28);
+    docs.push((
+        "agent_pack/CONSTITUTION.md".to_owned(),
+        "constitution".to_owned(),
+        EMBEDDED_CONSTITUTION_MD,
+    ));
+    docs.push((
+        "agent_pack/TRADER_PROFILE.md".to_owned(),
+        "profile".to_owned(),
+        EMBEDDED_TRADER_PROFILE_MD,
+    ));
+    for (gid, _, body) in EMBEDDED_GUIDE_DOCS {
+        docs.push((
+            format!("agent_pack/guides/{gid}.md"),
+            "guide".to_owned(),
+            body,
+        ));
+    }
+    for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
+        docs.push((
+            format!("agent_pack/skills/canonical/{slug}/SKILL.md"),
+            classify_module_tag(slug),
+            body,
+        ));
+    }
+    for (fname, body) in EMBEDDED_STEERING_DOCS {
+        docs.push((
+            format!("agent_pack/steering/{fname}"),
+            "steering".to_owned(),
+            body,
+        ));
+    }
+
+    let mut hits = Vec::new();
+    for (doc_path, module_tag, body) in docs {
+        if let Some(ref mf) = mod_filter
+            && !module_tag.eq_ignore_ascii_case(mf)
+        {
+            continue;
+        }
+        let mod_folded = crate::routine_scheduler::fold_vn_ascii(&module_tag);
+        for (idx, (heading, content)) in split_markdown_sections(body).into_iter().enumerate() {
+            if content.trim().is_empty() {
+                continue;
+            }
+            let h_folded = crate::routine_scheduler::fold_vn_ascii(&heading);
+            let c_folded = crate::routine_scheduler::fold_vn_ascii(&content);
+            let mut score = 0.0_f64;
+            for tok in &tokens {
+                if h_folded.contains(tok) {
+                    score += 2.5;
+                }
+                if c_folded.contains(tok) {
+                    score += 1.0;
+                }
+                if mod_folded.contains(tok) {
+                    score += 0.8;
+                }
+            }
+            if score > 0.0 {
+                let compact_line = content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                hits.push(KnowledgeSearchHit {
+                    chunk_id: format!("{doc_path}#{idx:03}"),
+                    doc_path: doc_path.clone(),
+                    module_tag: module_tag.clone(),
+                    heading,
+                    snippet: truncate_chars(&compact_line, 220),
+                    bm25_score: score,
+                });
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.bm25_score
+            .total_cmp(&a.bm25_score)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    hits.truncate(limit.clamp(1, 15));
+    hits
 }
 
 // ============================================================================

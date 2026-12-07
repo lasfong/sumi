@@ -21,7 +21,7 @@ use sumi_core::journal::market_rules::{
     is_vn_exchange_holiday_ymd, is_vn_exchange_trading_day_days,
 };
 
-use crate::{MemoryResult, SumiAgentMemoryStore};
+use crate::{MemoryResult, SumiAgentMemoryStore, sqlite_table_exists};
 
 // ============================================================================
 // Public DTOs
@@ -259,7 +259,19 @@ pub fn prev_vn_trading_day_strictly_before(mut date: NaiveDate) -> NaiveDate {
 
 impl SumiAgentMemoryStore {
     pub fn load_companion_routine_prefs(&self) -> MemoryResult<CompanionRoutinePrefsDto> {
+        let default_prefs = CompanionRoutinePrefsDto {
+            calm_mode_intraday: true,
+            macos_notifications_enabled: true,
+            telegram_notifications_enabled: false,
+            current_streak_days: 0,
+            best_streak_days: 0,
+            last_completed_trading_date: None,
+            updated_at_ms: 0,
+        };
         let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_routine_prefs")? {
+            return Ok(default_prefs);
+        }
         let row = conn
             .query_row(
                 "SELECT calm_mode_intraday, macos_notifications_enabled, telegram_notifications_enabled,
@@ -279,15 +291,7 @@ impl SumiAgentMemoryStore {
                 },
             )
             .optional()?;
-        Ok(row.unwrap_or(CompanionRoutinePrefsDto {
-            calm_mode_intraday: true,
-            macos_notifications_enabled: true,
-            telegram_notifications_enabled: false,
-            current_streak_days: 0,
-            best_streak_days: 0,
-            last_completed_trading_date: None,
-            updated_at_ms: 0,
-        }))
+        Ok(row.unwrap_or(default_prefs))
     }
 
     pub fn update_companion_routine_prefs(
@@ -389,9 +393,10 @@ impl SumiAgentMemoryStore {
             })
             .unwrap_or(0);
 
+        let eff_readonly = readonly || self.is_readonly();
         let conn = self.connect()?;
-        let existing_row = conn
-            .query_row(
+        let existing_row = if sqlite_table_exists(&conn, "companion_daily_checklists")? {
+            conn.query_row(
                 "SELECT step1_macro_9ball_done, step2_portfolio_sl_done, step3_top_mistake_pledge_done,
                         top_mistake_code, eod_5s_choice, dojo_replay_done, day_completed, updated_at_ms
                  FROM companion_daily_checklists WHERE trading_date = ?1",
@@ -409,7 +414,10 @@ impl SumiAgentMemoryStore {
                     ))
                 },
             )
-            .optional()?;
+            .optional()?
+        } else {
+            None
+        };
         drop(conn);
 
         let (
@@ -438,7 +446,7 @@ impl SumiAgentMemoryStore {
         if is_trading_day && !nine_ball_ceiling.trim().is_empty() && !s1_done {
             s1_done = true;
             row_updated_ms = now_utc_ms;
-            if !readonly {
+            if !eff_readonly {
                 let _ = self.upsert_daily_checklist_row(&CompanionDailyChecklistRowSync {
                     trading_date: trading_date.clone(),
                     step1_macro_9ball_done: s1_done,
@@ -453,30 +461,35 @@ impl SumiAgentMemoryStore {
             }
         }
 
-        let total_required_steps = if today_fills_cnt > 0 { 4 } else { 3 };
-        let mut completed_steps_count = 0usize;
-        if s1_done {
-            completed_steps_count += 1;
-        }
-        if s2_done {
-            completed_steps_count += 1;
-        }
-        if s3_done {
-            completed_steps_count += 1;
-        }
-        if today_fills_cnt > 0 && eod_choice.is_some() {
-            completed_steps_count += 1;
-        }
+        // `[B10.1]`: Consistent checklist progress & `day_completed`:
+        // - On VN trading days: requires all 3 morning discipline steps (`s1 && s2 && s3`) plus 5s reflection if new fills exist.
+        // - On non-trading days / holidays: completing a Dojo replay (`dojo_done`) or all 3 steps completes the off-day cleanly (`1/1` or `3/3`).
+        let (completed_steps_count, total_required_steps, qualifies_complete) =
+            if !is_trading_day && dojo_done && !(s1_done && s2_done && s3_done) {
+                (1usize, 1usize, true)
+            } else {
+                let req = if today_fills_cnt > 0 { 4 } else { 3 };
+                let mut cnt = 0usize;
+                if s1_done {
+                    cnt += 1;
+                }
+                if s2_done {
+                    cnt += 1;
+                }
+                if s3_done {
+                    cnt += 1;
+                }
+                if today_fills_cnt > 0 && eod_choice.is_some() {
+                    cnt += 1;
+                }
+                let ok =
+                    s1_done && s2_done && s3_done && (today_fills_cnt == 0 || eod_choice.is_some());
+                (cnt, req, ok)
+            };
 
-        let newly_completed = is_trading_day
-            && s1_done
-            && s2_done
-            && s3_done
-            && (today_fills_cnt == 0 || eod_choice.is_some());
-
-        if newly_completed && !day_completed {
+        if qualifies_complete && !day_completed {
             day_completed = true;
-            if !readonly {
+            if !eff_readonly {
                 prefs = self.advance_streak_for_completed_day(&trading_date, now_utc_ms)?;
                 let _ = self.upsert_daily_checklist_row(&CompanionDailyChecklistRowSync {
                     trading_date: trading_date.clone(),
@@ -490,6 +503,8 @@ impl SumiAgentMemoryStore {
                     updated_at_ms: now_utc_ms,
                 });
             }
+        } else if !qualifies_complete && day_completed {
+            day_completed = false;
         }
 
         let suggested_dojo_replay = pick_targeted_dojo_campaign(
@@ -516,11 +531,29 @@ impl SumiAgentMemoryStore {
             && !urgent_override_active;
 
         let pending_reminders = self.list_companion_reminders(Some("pending"), 25)?;
-        let due_reminders: Vec<CompanionReminderItemDto> = pending_reminders
-            .iter()
-            .filter(|r| r.scheduled_epoch_ms <= now_utc_ms)
-            .cloned()
-            .collect();
+        let fired_reminders = self.list_companion_reminders(Some("fired"), 15)?;
+        let recent_fire_window_ms = 12 * 3_600_000_i64;
+        let mut due_reminders: Vec<CompanionReminderItemDto> = Vec::new();
+        for r in &pending_reminders {
+            let recently_fired_recurring = r.recurrence != "once"
+                && r.fired_at_ms
+                    .is_some_and(|f| f <= now_utc_ms && now_utc_ms - f <= recent_fire_window_ms);
+            if r.scheduled_epoch_ms <= now_utc_ms || recently_fired_recurring {
+                due_reminders.push(r.clone());
+            }
+        }
+        for r in &fired_reminders {
+            let recently_fired_once = r
+                .fired_at_ms
+                .is_some_and(|f| f <= now_utc_ms && now_utc_ms - f <= recent_fire_window_ms);
+            if recently_fired_once
+                && !due_reminders
+                    .iter()
+                    .any(|ex| ex.reminder_id == r.reminder_id)
+            {
+                due_reminders.push(r.clone());
+            }
+        }
 
         let weekly_compliance_pct = self.compute_recent_checklist_compliance_pct(7)?;
 
@@ -687,13 +720,21 @@ impl SumiAgentMemoryStore {
             })
             .unwrap_or(0);
 
-        let qualifies_complete = (s1 && s2 && s3 && (today_fills_cnt == 0 || saved_eod.is_some()))
-            || (s1 && dojo_done && (today_fills_cnt == 0 || saved_eod.is_some()));
+        let is_trading_day = NaiveDate::parse_from_str(&trading_date, "%Y-%m-%d").is_ok_and(|d| {
+            is_vn_exchange_trading_day_days(days_from_civil(d.year(), d.month(), d.day()))
+        });
+        let qualifies_complete = if is_trading_day {
+            s1 && s2 && s3 && (today_fills_cnt == 0 || saved_eod.is_some())
+        } else {
+            (s1 && s2 && s3) || dojo_done
+        };
 
         let mut prefs = self.load_companion_routine_prefs()?;
         if qualifies_complete && !day_done {
             day_done = true;
             prefs = self.advance_streak_for_completed_day(&trading_date, now_utc_ms)?;
+        } else if !qualifies_complete {
+            day_done = false;
         }
 
         self.upsert_daily_checklist_row(&CompanionDailyChecklistRowSync {
@@ -786,6 +827,9 @@ impl SumiAgentMemoryStore {
         limit_days: usize,
     ) -> MemoryResult<Option<f64>> {
         let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_daily_checklists")? {
+            return Ok(None);
+        }
         let mut stmt = conn.prepare(
             "SELECT day_completed, eod_5s_choice
              FROM companion_daily_checklists
@@ -963,6 +1007,9 @@ impl SumiAgentMemoryStore {
         limit: usize,
     ) -> MemoryResult<Vec<CompanionReminderItemDto>> {
         let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_reminders")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare(
             "SELECT reminder_id, title, symbol, trigger_price_vnd, scheduled_at_ict,
                     scheduled_epoch_ms, recurrence, channels_json, status, source_prompt,
@@ -1036,6 +1083,30 @@ impl SumiAgentMemoryStore {
                         now_utc_ms
                     ],
                 )?;
+            } else if r.recurrence == "sunday_2000" {
+                let mut d = utc_ms_to_ict_datetime(now_utc_ms).date_naive();
+                let t = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
+                let next_ict = loop {
+                    if d.weekday() == Weekday::Sun {
+                        let cand_ndt = NaiveDateTime::new(d, t);
+                        let cand_ict = off.from_local_datetime(&cand_ndt).unwrap();
+                        if cand_ict.timestamp_millis() > now_utc_ms {
+                            break cand_ict;
+                        }
+                    }
+                    d = d.succ_opt().unwrap_or(d);
+                };
+                conn.execute(
+                    "UPDATE companion_reminders
+                     SET scheduled_at_ict = ?2, scheduled_epoch_ms = ?3, fired_at_ms = ?4
+                     WHERE reminder_id = ?1",
+                    params![
+                        r.reminder_id,
+                        next_ict.to_rfc3339(),
+                        next_ict.timestamp_millis(),
+                        now_utc_ms
+                    ],
+                )?;
             } else {
                 conn.execute(
                     "UPDATE companion_reminders
@@ -1054,9 +1125,32 @@ impl SumiAgentMemoryStore {
         now_utc_ms: i64,
     ) -> MemoryResult<bool> {
         let conn = self.connect()?;
+        let trimmed = reminder_id.trim();
+        let existing: Option<(String, String, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT status, recurrence, scheduled_epoch_ms, fired_at_ms
+                 FROM companion_reminders WHERE reminder_id = ?1",
+                params![trimmed],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        // If a recurring reminder (`daily_0840` / `daily_1510` / `sunday_2000`) has ALREADY been popped
+        // and advanced to its next future occurrence (`scheduled_epoch_ms > now_utc_ms` with `fired_at_ms` set),
+        // clicking `"Đã xem"` acknowledges today's alert (`fired_at_ms = NULL`) while preserving `status = 'pending'`!
+        if let Some((status, recurrence, sched_ms, Some(_))) = existing
+            && status == "pending"
+            && recurrence != "once"
+            && sched_ms > now_utc_ms
+        {
+            let n = conn.execute(
+                "UPDATE companion_reminders SET fired_at_ms = NULL WHERE reminder_id = ?1",
+                params![trimmed],
+            )?;
+            return Ok(n > 0);
+        }
         let n = conn.execute(
             "UPDATE companion_reminders SET status = 'dismissed', fired_at_ms = ?2 WHERE reminder_id = ?1",
-            params![reminder_id.trim(), now_utc_ms],
+            params![trimmed, now_utc_ms],
         )?;
         Ok(n > 0)
     }
@@ -1431,6 +1525,12 @@ fn parse_vietnamese_natural_reminder(
         "daily_0840".to_owned()
     } else if lower.contains("moi chieu") || lower.contains("hang ngay") {
         "daily_1510".to_owned()
+    } else if lower.contains("moi chu nhat")
+        || lower.contains("moi toi chu nhat")
+        || lower.contains("chu nhat hang tuan")
+        || (lower.contains("hang tuan") && target_weekday == Some(Weekday::Sun))
+    {
+        "sunday_2000".to_owned()
     } else {
         "once".to_owned()
     };
@@ -1653,6 +1753,141 @@ mod tests {
             rem.scheduled_at_ict.starts_with("2026-02-23T08:45:00"),
             "Expected next open VN session 2026-02-23T08:45:00, got {}",
             rem.scheduled_at_ict
+        );
+    }
+
+    #[test]
+    fn b10_dojo_done_alone_on_trading_day_never_creates_1_of_3_streak_contradiction_and_sunday_2000_advances_weekly()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let off = ict_offset();
+
+        // 1. Open trading Monday `2026-12-07 15:30 ICT`: auto-tick Step 1 + `dojo_done` alone MUST NOT mark `day_completed` (`1/3`)!
+        let mon_ms = off
+            .with_ymd_and_hms(2026, 12, 7, 15, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        let _ = store
+            .evaluate_companion_routine_status(mon_ms, "2/3", false, 0, None, &[], false)
+            .unwrap();
+        let prefs_after_dojo = store
+            .record_companion_checklist_action(Some("2026-12-07"), "dojo_done", None, None, mon_ms)
+            .unwrap();
+        assert_eq!(
+            prefs_after_dojo.current_streak_days, 0,
+            "Dojo alone on a trading day with Checklist 1/3 must NOT prematurely advance streak!"
+        );
+        let st_partial = store
+            .evaluate_companion_routine_status(mon_ms, "2/3", false, 0, None, &[], false)
+            .unwrap();
+        assert_eq!(st_partial.checklist.completed_steps_count, 1);
+        assert_eq!(st_partial.checklist.total_required_steps, 3);
+        assert!(!st_partial.checklist.day_completed);
+
+        // Once Step 2 & Step 3 are also completed (`3/3`), `day_completed` becomes true and streak advances to 1!
+        let _ = store
+            .record_companion_checklist_action(Some("2026-12-07"), "step2", None, None, mon_ms + 1)
+            .unwrap();
+        let prefs_full = store
+            .record_companion_checklist_action(Some("2026-12-07"), "step3", None, None, mon_ms + 2)
+            .unwrap();
+        assert_eq!(prefs_full.current_streak_days, 1);
+        let st_full = store
+            .evaluate_companion_routine_status(mon_ms + 3, "2/3", false, 0, None, &[], false)
+            .unwrap();
+        assert_eq!(st_full.checklist.completed_steps_count, 3);
+        assert!(st_full.checklist.day_completed);
+
+        // 2. Recurring `sunday_2000` reminder popped at Sunday `2026-12-06 20:05 ICT` MUST advance to next Sunday `2026-12-13T20:00:00+07:00`!
+        let sun_before_ms = off
+            .with_ymd_and_hms(2026, 12, 6, 19, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let sun_rem = store
+            .parse_and_schedule_natural_reminder(
+                "Chủ nhật hàng tuần 20:00 nhắc tôi tổng kết tuần và chọn mã canh nền",
+                None,
+                None,
+                sun_before_ms,
+            )
+            .unwrap();
+        assert_eq!(sun_rem.recurrence, "sunday_2000");
+        assert!(sun_rem.scheduled_at_ict.starts_with("2026-12-06T20:00:00"));
+
+        let sun_fire_ms = off
+            .with_ymd_and_hms(2026, 12, 6, 20, 5, 0)
+            .unwrap()
+            .timestamp_millis();
+        let popped = store.pop_and_advance_due_reminders(sun_fire_ms).unwrap();
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].reminder_id, sun_rem.reminder_id);
+
+        let pending_after = store.list_companion_reminders(Some("pending"), 10).unwrap();
+        assert_eq!(pending_after.len(), 1);
+        assert_eq!(pending_after[0].status, "pending");
+        assert!(
+            pending_after[0]
+                .scheduled_at_ict
+                .starts_with("2026-12-13T20:00:00"),
+            "sunday_2000 reminder must advance to next Sunday 2026-12-13T20:00:00+07:00, got {}",
+            pending_after[0].scheduled_at_ict
+        );
+
+        // 3. `[B10.3]`: Immediately after pop, subsequent `evaluate_companion_routine_status` polls MUST still retain
+        //    the unacknowledged fired reminder in `due_reminders` (until user clicks `"Đã xem"`), AND clicking `"Đã xem"`
+        //    on an already-advanced recurring `sunday_2000` reminder MUST clear the due banner WITHOUT killing next Sunday's schedule!
+        let st_poll_2 = store
+            .evaluate_companion_routine_status(
+                sun_fire_ms + 30_000,
+                "2/3",
+                false,
+                0,
+                None,
+                &[],
+                false,
+            )
+            .unwrap();
+        assert!(
+            st_poll_2
+                .due_reminders
+                .iter()
+                .any(|r| r.reminder_id == sun_rem.reminder_id),
+            "Subsequent refreshCompanionData polls must keep unacknowledged fired due reminder visible in banner!"
+        );
+        assert!(
+            store
+                .dismiss_companion_reminder(&sun_rem.reminder_id, sun_fire_ms + 45_000)
+                .unwrap()
+        );
+        let st_after_ack = store
+            .evaluate_companion_routine_status(
+                sun_fire_ms + 60_000,
+                "2/3",
+                false,
+                0,
+                None,
+                &[],
+                false,
+            )
+            .unwrap();
+        assert!(
+            !st_after_ack
+                .due_reminders
+                .iter()
+                .any(|r| r.reminder_id == sun_rem.reminder_id),
+            "Acknowledged due reminder must disappear from due_reminders banner!"
+        );
+        let pending_still_alive = store.list_companion_reminders(Some("pending"), 10).unwrap();
+        assert_eq!(
+            pending_still_alive.len(),
+            1,
+            "Clicking 'Đã xem' on fired recurring sunday_2000 reminder MUST preserve pending schedule for next Sunday!"
+        );
+        assert!(
+            pending_still_alive[0]
+                .scheduled_at_ict
+                .starts_with("2026-12-13T20:00:00")
         );
     }
 }

@@ -151,7 +151,7 @@ export const App: React.FC = () => {
     }
   }, [activeWatchlistTickersKey, dataStatus?.offlineMode, applyLiveQuote])
 
-  // 2b. Background Watchlist Alerts & Routine Reminder Dispatcher (every 60s, Wave 3)
+  // 2b. Background Watchlist Alerts, Routine Reminder Dispatcher & Post-ATC 15:10 1x/day Fill Sync (every 60s)
   useEffect(() => {
     if (!api.isTauriRuntime()) return
     const timer = window.setInterval(() => {
@@ -160,7 +160,9 @@ export const App: React.FC = () => {
       if (st.alerts.some((a) => a.status === 'armed')) {
         void st.scanAllWatchlistAlerts(true)
       }
-      void st.refreshCompanionData(true)
+      void st.refreshCompanionData(true).then(() => {
+        void useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
+      })
     }, 60_000)
     return () => window.clearInterval(timer)
   }, [])
@@ -425,6 +427,8 @@ export const App: React.FC = () => {
       {/* Non-intrusive Toast Stack (top-right below header so bottom dock & order forms stay clear) */}
       {toasts.length > 0 && (
         <div
+          role="region"
+          aria-label="Thông báo hệ thống"
           aria-live="polite"
           className="fixed top-12 right-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none"
         >
@@ -449,6 +453,7 @@ export const App: React.FC = () => {
               <span>{t.message}</span>
               <button
                 type="button"
+                aria-label="Đóng thông báo"
                 className="border-0 bg-transparent cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-text-primary)]"
                 onClick={() => dismissToast(t.id)}
               >

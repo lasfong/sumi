@@ -6,7 +6,7 @@ Bạn không cần ngồi dán mắt vào bảng điện suốt 5 tiếng mỗi 
 Mở `Sumi.app` ở chế độ mặc định **`🧭 Đồng Hành Hàng Ngày`**, nhìn thẻ **`🔥 Checklist Hôm Nay`** bên cột trái và làm đúng 3 bước:
 1. **Xem Đèn Giao Thông Vĩ Mô (`9 Quả Bóng` — 30 giây):**
    - Nếu Sumi báo **`0/3` hoặc Đỏ `"Đổi gác"`**: Khóa tay không mua mới, ưu tiên giữ tiền mặt phòng thủ.
-   - Nếu Sumi báo **`1/3` (Thăm dò), `2/3` (Thân sóng) hoặc `3/3` (Đại sóng)**: Bạn được phép cầm tối đa tương ứng `4`, `6`, hoặc `8` mã cổ phiếu dẫn dắt.
+   - Nếu Sumi báo **`1/3` (Thăm dò), `2/3` (Thân sóng) hoặc `3/3` (Đại sóng)**: Bạn được phép cầm tối đa tương ứng `5`, `7`, hoặc `10` mã cổ phiếu dẫn dắt.
 2. **Soi Khiên Bảo Vệ Danh Mục Thật (`2 phút`):**
    - Bấm thẻ **`💼 Danh Mục Thật`** để xem các mã bạn đang thực sự nắm giữ (đồng bộ tự động từ tài khoản thật).
    - Kiểm tra xem có mã nào đang nằm sát hoặc thủng đường **Cắt lỗ `Keylevel`** (vạch đỏ đứt nét trên biểu đồ bên phải) hay chạm vùng chốt lời một nửa (`>= +28%`) không.

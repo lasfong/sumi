@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "SQLite FTS5 Knowledge Graph, 12 Canonical Skills, Bi-Temporal PIT Memory, and Dual-Gate WFO Skill Ledger for Sumi Agent v3.2"
+description = "SQLite FTS5 Knowledge Graph, 14 Canonical Skills, Bi-Temporal PIT Memory, and Dual-Gate WFO Skill Ledger for Sumi Agent"
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }

@@ -1,4 +1,5 @@
-//! 14 Bounded (`< 6 KB`) `Sumi Agent` Quantitative MCP Tools + Autonomous Dojo Sparring &
+//! 19 Bounded (`< 6 KB`) `Sumi Agent` Quantitative & Personal Coach MCP Tools (`24` total MCP tools
+//! with the `5` legacy `KT01` workstation tools) + Autonomous Dojo Sparring &
 //! `Human vs. Sumi Agent` Twin-Track Arena (`Milestones M6 & M7`).
 //!
 //! Shared deterministically between `sumi mcp` (`crates/sumi-cli/src/mcp.rs`) and Tauri Desktop
@@ -167,15 +168,37 @@ pub fn load_causal_candles(
         None => BarQueryMode::Init,
     };
 
+    let target_fetch = max_bars.max(200);
     let mut bars: Vec<OhlcvBar> = store
         .and_then(|st| {
-            st.query_bars(
-                &SeriesKey::new(sym, iv, Adjustment::Splits),
-                query_mode,
-                max_bars.max(200),
-            )
-            .ok()
-            .map(|p| p.bars)
+            let mut primary = st
+                .query_bars(
+                    &SeriesKey::new(sym, iv, Adjustment::Splits),
+                    query_mode,
+                    target_fetch,
+                )
+                .ok()
+                .map(|p| p.bars)
+                .unwrap_or_default();
+            if iv == Interval::D1
+                && primary.len() < target_fetch
+                && matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                && !sumi_data::ResolvedSymbol::is_vn_market_index_symbol(&sym.symbol)
+                && !sym.symbol.starts_with("VN30F")
+                && (primary.len() < 120
+                    || sumi_data::personal_gateway::KNOWN_HOSE_MIGRATED_TICKERS
+                        .contains(&sym.symbol.as_str()))
+            {
+                let mut stitched =
+                    sumi_data::query_stitched_d1_bars_readonly(st, sym, Adjustment::Splits, 5_000);
+                if let Some(cut) = cutoff_ms {
+                    stitched.retain(|b| b.timestamp <= cut);
+                }
+                if stitched.len() > primary.len() {
+                    primary = stitched;
+                }
+            }
+            (!primary.is_empty()).then_some(primary)
         })
         .unwrap_or_default();
 
@@ -1081,8 +1104,13 @@ pub fn run_autonomous_dojo_sparring(
         }
     };
 
+    let readonly_mode = is_mcp_readonly_mode();
     let mem_dir = default_agent_brain_dir(data_dir_override);
-    let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+    let mem_opt = if readonly_mode {
+        None
+    } else {
+        Some(SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?)
+    };
 
     let mut episodes = Vec::new();
     let mut lessons_recorded = 0usize;
@@ -1186,46 +1214,48 @@ pub fn run_autonomous_dojo_sparring(
             let now_ms = Utc::now().timestamp_millis();
 
             let dec_id = format!("dojo_dec_{}_{}", sym.symbol, cut_idx);
-            let _ = mem.record_decision(&AgentDecisionRecord {
-                decision_id: dec_id.clone(),
-                actor: "sumi_agent".to_owned(),
-                symbol: sym.ticker(),
-                interval: "1D".to_owned(),
-                decision_date: cut_date.clone(),
-                strategy_id: "S10".to_owned(),
-                stance: if dojo_trades.is_empty() {
-                    "WATCH".to_owned()
-                } else {
-                    "LONG".to_owned()
-                },
-                entry_price: dojo_trades.first().map(|t| t.entry_price),
-                stop_loss: dojo_trades.first().and_then(|t| t.initial_stop_loss),
-                target_price: dojo_trades.first().map(|t| t.exit_price),
-                thesis_summary: format!(
-                    "Autonomous Dojo episode ({}) trên {}",
-                    theme.slug(),
-                    sym.ticker()
-                ),
-                fox_advocate: "Kiểm soát chặt SL & Time-Stop T+4".to_owned(),
-                created_at_ms: now_ms,
-            });
-            let _ = mem.record_settled_outcome(&AgentSettledOutcomeRecord {
-                outcome_id: format!("dojo_out_{}_{}", sym.symbol, cut_idx),
-                decision_id: dec_id.clone(),
-                horizon_tag: "DOJO_END".to_owned(),
-                resolved_date: resolved_date.clone(),
-                realized_r: net_r,
-                max_favorable_r: net_r.max(0.0),
-                max_adverse_r: net_r.min(0.0),
-                discipline_score: f64::from(scorecard.total_score_100),
-                outcome_note: format!(
-                    "{} lệnh · {:.2}R · Kỷ luật {}/100 ({})",
-                    dojo_trades.len(),
-                    net_r,
-                    scorecard.total_score_100,
-                    scorecard.grade
-                ),
-            });
+            if let Some(ref mem) = mem_opt {
+                let _ = mem.record_decision(&AgentDecisionRecord {
+                    decision_id: dec_id.clone(),
+                    actor: "sumi_agent".to_owned(),
+                    symbol: sym.ticker(),
+                    interval: "1D".to_owned(),
+                    decision_date: cut_date.clone(),
+                    strategy_id: "S10".to_owned(),
+                    stance: if dojo_trades.is_empty() {
+                        "WATCH".to_owned()
+                    } else {
+                        "LONG".to_owned()
+                    },
+                    entry_price: dojo_trades.first().map(|t| t.entry_price),
+                    stop_loss: dojo_trades.first().and_then(|t| t.initial_stop_loss),
+                    target_price: dojo_trades.first().map(|t| t.exit_price),
+                    thesis_summary: format!(
+                        "Autonomous Dojo episode ({}) trên {}",
+                        theme.slug(),
+                        sym.ticker()
+                    ),
+                    fox_advocate: "Kiểm soát chặt SL & Time-Stop T+4".to_owned(),
+                    created_at_ms: now_ms,
+                });
+                let _ = mem.record_settled_outcome(&AgentSettledOutcomeRecord {
+                    outcome_id: format!("dojo_out_{}_{}", sym.symbol, cut_idx),
+                    decision_id: dec_id.clone(),
+                    horizon_tag: "DOJO_END".to_owned(),
+                    resolved_date: resolved_date.clone(),
+                    realized_r: net_r,
+                    max_favorable_r: net_r.max(0.0),
+                    max_adverse_r: net_r.min(0.0),
+                    discipline_score: f64::from(scorecard.total_score_100),
+                    outcome_note: format!(
+                        "{} lệnh · {:.2}R · Kỷ luật {}/100 ({})",
+                        dojo_trades.len(),
+                        net_r,
+                        scorecard.total_score_100,
+                        scorecard.grade
+                    ),
+                });
+            }
 
             let generated_lesson_id = if scorecard.total_score_100 < 80 || net_r < -1.0 {
                 let lid = format!("les_dojo_{}_{}", sym.symbol, cut_idx);
@@ -1368,18 +1398,22 @@ pub fn run_autonomous_dojo_sparring(
                     scorecard.lot_and_t2_sizing_score_20,
                     scorecard.exit_execution_score_20,
                 );
-                let _ = mem.record_lesson(&AgentLessonRecord {
-                    lesson_id: lid.clone(),
-                    decision_id: Some(dec_id),
-                    symbol: Some(sym.ticker()),
-                    pattern_tag: theme.slug().to_owned(),
-                    created_date: cut_date.clone(),
-                    resolved_date,
-                    lesson_markdown: lesson_md,
-                    status: "candidate".to_owned(),
-                });
-                lessons_recorded += 1;
-                Some(lid)
+                if let Some(ref mem) = mem_opt {
+                    let _ = mem.record_lesson(&AgentLessonRecord {
+                        lesson_id: lid.clone(),
+                        decision_id: Some(dec_id),
+                        symbol: Some(sym.ticker()),
+                        pattern_tag: theme.slug().to_owned(),
+                        created_date: cut_date.clone(),
+                        resolved_date,
+                        lesson_markdown: lesson_md,
+                        status: "candidate".to_owned(),
+                    });
+                    lessons_recorded += 1;
+                    Some(lid)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1474,6 +1508,240 @@ pub struct HumanVsAgentArenaReport {
     pub verdict_vi: String,
     pub human_markers: Vec<ArenaTradeMarkerDto>,
     pub agent_markers: Vec<ArenaTradeMarkerDto>,
+    #[serde(default)]
+    pub user_trades_count_for_symbol: usize,
+    #[serde(default)]
+    pub trade_markers: Vec<ArenaTradeMarkerDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_reference_human: Option<ArenaSideMetricsDto>,
+    #[serde(default)]
+    pub coaching_insight: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArenaPortfolioReferenceInput {
+    pub portfolio_closed_trades: Vec<ClosedTrade>,
+    pub portfolio_quarantined_ids: HashSet<u64>,
+    pub base_capital_vnd: f64,
+    pub trade_source_mode: Option<String>,
+}
+
+/// Computes peak-to-trough percentage drawdown along the cumulative closed-campaign capital curve.
+pub fn compute_closed_trades_max_drawdown_pct(
+    trades: &[ClosedTrade],
+    base_capital_vnd: f64,
+) -> f64 {
+    if trades.is_empty() {
+        return 0.0;
+    }
+    let mut ordered: Vec<&ClosedTrade> = trades.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.exit_timestamp
+            .cmp(&b.exit_timestamp)
+            .then_with(|| a.entry_timestamp.cmp(&b.entry_timestamp))
+            .then_with(|| a.trade_id.cmp(&b.trade_id))
+    });
+    let base = if base_capital_vnd.is_finite() && base_capital_vnd > 1.0 {
+        base_capital_vnd
+    } else {
+        500_000_000.0
+    };
+    let mut equity = base;
+    let mut peak = base;
+    let mut max_dd_pct = 0.0_f64;
+    for t in ordered {
+        if !t.net_pnl.is_finite() {
+            continue;
+        }
+        equity += t.net_pnl;
+        if equity > peak {
+            peak = equity;
+        }
+        if peak > 0.0 {
+            let dd = (((peak - equity) / peak) * 100.0).clamp(0.0, 100.0);
+            if dd > max_dd_pct {
+                max_dd_pct = dd;
+            }
+        }
+    }
+    (max_dd_pct * 100.0).round() / 100.0
+}
+
+fn build_arena_side_from_closed_trades(
+    label: String,
+    sym_ticker: &str,
+    trades: &[ClosedTrade],
+    quarantined_trade_ids: &HashSet<u64>,
+    base_capital_vnd: f64,
+    include_markers: bool,
+) -> (ArenaSideMetricsDto, Vec<ArenaTradeMarkerDto>) {
+    let records: Vec<NukidaFactorAuditRecord> = trades
+        .iter()
+        .map(|t| NukidaFactorAuditRecord {
+            trade_id: t.trade_id,
+            ticker: sym_ticker.to_owned(),
+            entry_trigger: NukidaEntryTriggerKind::MarketClose,
+            internal_factors_mask: 0b0001_1111,
+            external_factors_mask: 0b0000_0111,
+            mfe_max_r_before_sl: t.r_multiple.unwrap_or(1.0).clamp(0.0, 10.0),
+            realized_r: t.r_multiple.unwrap_or(0.0),
+            net_pnl: t.net_pnl,
+            is_rule_violation_quarantined: quarantined_trade_ids.contains(&t.trade_id)
+                || !t.had_initial_sl_at_open,
+            violation_reason: String::new(),
+            updated_at_ms: 0,
+        })
+        .collect();
+    let nukida_rep = compute_nukida_quarantined_journal_stats(&records);
+    let base = if base_capital_vnd.is_finite() && base_capital_vnd > 1.0 {
+        base_capital_vnd
+    } else {
+        500_000_000.0
+    };
+    let max_dd_pct = compute_closed_trades_max_drawdown_pct(trades, base);
+    let markers = if include_markers {
+        trades
+            .iter()
+            .rev()
+            .take(10)
+            .map(|t| ArenaTradeMarkerDto {
+                actor: "human".to_owned(),
+                side: format!("{:?}", t.side),
+                entry_timestamp: t.entry_timestamp,
+                entry_price: t.entry_price,
+                exit_timestamp: t.exit_timestamp,
+                exit_price: t.exit_price,
+                net_pnl: t.net_pnl,
+                r_multiple: t.r_multiple.unwrap_or(0.0),
+                quarantined: quarantined_trade_ids.contains(&t.trade_id)
+                    || !t.had_initial_sl_at_open,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (
+        ArenaSideMetricsDto {
+            label,
+            total_return_pct: (nukida_rep.valid_net_pnl / base) * 100.0,
+            max_drawdown_pct: max_dd_pct,
+            win_rate_pct: nukida_rep.valid_win_rate_pct,
+            profit_factor: nukida_rep.valid_profit_factor,
+            trade_count: nukida_rep.valid_trade_count,
+            quarantined_rule_violations: nukida_rep.quarantined_trade_count,
+            discipline_leak_vnd: nukida_rep.discipline_leak_cost_abs,
+        },
+        markers,
+    )
+}
+
+/// Reads persisted `paper_broker` closed trades for `sym` from `<data_dir>/sumi_workspace.db`
+/// strictly Read-Only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, `0-byte write`).
+pub fn load_readonly_paper_broker_closed_trades_for_symbol(
+    data_dir_override: Option<&Path>,
+    sym: &SymbolKey,
+    interval_str: &str,
+    candles: &[Candle],
+    as_of: Option<&str>,
+) -> (Vec<ClosedTrade>, HashSet<u64>) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReadonlyPersistedBrokerSnap {
+        #[serde(default)]
+        interval: String,
+        config: sumi_core::trading::AccountConfig,
+        session_start_base_index: usize,
+        commands: Vec<sumi_core::trading::RecordedCommand>,
+    }
+
+    if candles.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let data_dir = data_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(sumi_data::sumi_data_dir);
+    let ws_db = data_dir.join("sumi_workspace.db");
+    if !ws_db.is_file() {
+        return (Vec::new(), HashSet::new());
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &ws_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return (Vec::new(), HashSet::new());
+    };
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+
+    let norm_ticker = sym.ticker();
+    let scoped_key = format!("paper_broker:{norm_ticker}:{interval_str}");
+    let legacy_key = format!("paper_broker:{norm_ticker}");
+
+    let raw_json: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM kv_store WHERE key = ?1",
+            rusqlite::params![scoped_key],
+            |r| r.get(0),
+        )
+        .ok()
+        .or_else(|| {
+            conn.query_row(
+                "SELECT value_json FROM kv_store WHERE key = ?1",
+                rusqlite::params![legacy_key],
+                |r| r.get(0),
+            )
+            .ok()
+        });
+    let Some(json_str) = raw_json else {
+        return (Vec::new(), HashSet::new());
+    };
+    let Ok(snap) = serde_json::from_str::<ReadonlyPersistedBrokerSnap>(&json_str) else {
+        return (Vec::new(), HashSet::new());
+    };
+    if !snap.interval.is_empty() && !snap.interval.eq_ignore_ascii_case(interval_str) {
+        return (Vec::new(), HashSet::new());
+    }
+
+    let (venue, _, _) = venue_for_symbol(sym);
+    let iv = interval_str.parse::<Interval>().unwrap_or(Interval::D1);
+    let mut cfg = snap.config;
+    cfg.venue = venue;
+    cfg.base_timeframe_secs = (iv.duration_ms() / 1_000).max(1);
+    cfg.sanitize();
+
+    let mut session = sumi_core::trading::TradingSession::new(cfg);
+    let cursor_idx = candles.len().saturating_sub(1);
+    session.restore_session(
+        cfg,
+        snap.session_start_base_index.min(cursor_idx),
+        snap.commands,
+        candles,
+        cursor_idx,
+    );
+
+    let cutoff_sec = as_of
+        .and_then(vn_as_of_end_of_day_ms)
+        .map(|ms| ms.div_euclid(1_000));
+    let trades: Vec<ClosedTrade> = session
+        .closed_trades()
+        .iter()
+        .filter(|t| cutoff_sec.is_none_or(|cut| t.exit_timestamp <= cut))
+        .cloned()
+        .collect();
+
+    let mut quarantined = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT trade_id FROM nukida_journal_audits WHERE ticker = ?1 AND is_rule_violation_quarantined != 0",
+    ) && let Ok(rows) = stmt.query_map(rusqlite::params![norm_ticker.to_ascii_uppercase()], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        for tid in rows.flatten() {
+            if tid >= 0 {
+                quarantined.insert(tid as u64);
+            }
+        }
+    }
+
+    (trades, quarantined)
 }
 
 /// Runs the `Bạn vs. Sumi Agent` Co-Benchmark & Twin-Track Arena (`Milestone M7`):
@@ -1491,10 +1759,37 @@ pub fn run_human_vs_agent_arena(
     as_of: Option<&str>,
     market_db_override: Option<&Path>,
 ) -> Result<HumanVsAgentArenaReport, String> {
+    run_human_vs_agent_arena_with_portfolio_ref(
+        ticker_raw,
+        interval_str,
+        user_playbook_opt,
+        agent_playbook_opt,
+        user_closed_trades,
+        quarantined_trade_ids,
+        None,
+        as_of,
+        market_db_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_human_vs_agent_arena_with_portfolio_ref(
+    ticker_raw: &str,
+    interval_str: &str,
+    user_playbook_opt: Option<&str>,
+    agent_playbook_opt: Option<&str>,
+    user_closed_trades: &[ClosedTrade],
+    quarantined_trade_ids: &HashSet<u64>,
+    portfolio_ref: Option<&ArenaPortfolioReferenceInput>,
+    as_of: Option<&str>,
+    market_db_override: Option<&Path>,
+) -> Result<HumanVsAgentArenaReport, String> {
     let sym = parse_symbol_key_flexible(ticker_raw)?;
     let store = open_market_store(market_db_override)
         .ok_or_else(|| "Không mở được sumi_market.db cho Đấu trường Arena".to_owned())?;
-    let bar_depth = if user_closed_trades.is_empty() {
+    let bar_depth = if user_closed_trades.is_empty()
+        && portfolio_ref.is_none_or(|p| p.portfolio_closed_trades.is_empty())
+    {
         600
     } else {
         1_600
@@ -1528,7 +1823,7 @@ pub fn run_human_vs_agent_arena(
         .trades
         .iter()
         .rev()
-        .take(15)
+        .take(10)
         .map(|t| ArenaTradeMarkerDto {
             actor: "sumi_agent".to_owned(),
             side: format!("{:?}", t.side),
@@ -1553,56 +1848,92 @@ pub fn run_human_vs_agent_arena(
         discipline_leak_vnd: 0.0,
     };
 
-    let (comparison_mode, human_side, human_markers) = if !user_closed_trades.is_empty() {
-        let records: Vec<NukidaFactorAuditRecord> = user_closed_trades
-            .iter()
-            .map(|t| NukidaFactorAuditRecord {
-                trade_id: t.trade_id,
-                ticker: sym.ticker(),
-                entry_trigger: NukidaEntryTriggerKind::MarketClose,
-                internal_factors_mask: 0b0001_1111,
-                external_factors_mask: 0b0000_0111,
-                mfe_max_r_before_sl: t.r_multiple.unwrap_or(1.0).clamp(0.0, 10.0),
-                realized_r: t.r_multiple.unwrap_or(0.0),
-                net_pnl: t.net_pnl,
-                is_rule_violation_quarantined: quarantined_trade_ids.contains(&t.trade_id)
-                    || !t.had_initial_sl_at_open,
-                violation_reason: String::new(),
-                updated_at_ms: 0,
-            })
-            .collect();
-        let nukida_rep = compute_nukida_quarantined_journal_stats(&records);
-        let markers: Vec<ArenaTradeMarkerDto> = user_closed_trades
-            .iter()
-            .rev()
-            .take(15)
-            .map(|t| ArenaTradeMarkerDto {
-                actor: "human".to_owned(),
-                side: format!("{:?}", t.side),
-                entry_timestamp: t.entry_timestamp,
-                entry_price: t.entry_price,
-                exit_timestamp: t.exit_timestamp,
-                exit_price: t.exit_price,
-                net_pnl: t.net_pnl,
-                r_multiple: t.r_multiple.unwrap_or(0.0),
-                quarantined: quarantined_trade_ids.contains(&t.trade_id)
-                    || !t.had_initial_sl_at_open,
-            })
-            .collect();
+    let portfolio_reference_human = portfolio_ref
+        .filter(|p| !p.portfolio_closed_trades.is_empty())
+        .map(|p| {
+            build_arena_side_from_closed_trades(
+                "Tham chiếu Toàn danh mục thật (0 lệnh trên mã này)".to_owned(),
+                "PORTFOLIO",
+                &p.portfolio_closed_trades,
+                &p.portfolio_quarantined_ids,
+                p.base_capital_vnd,
+                false,
+            )
+            .0
+        });
 
+    let (
+        comparison_mode,
+        human_side,
+        human_markers,
+        trade_markers,
+        user_trades_count_for_symbol,
+        coaching_insight,
+    ) = if !user_closed_trades.is_empty() {
+        let user_cnt = user_closed_trades.len();
+        let src_mode = portfolio_ref
+            .and_then(|p| p.trade_source_mode.as_deref())
+            .unwrap_or("twin_dojo_journal");
+        let base_cap = portfolio_ref
+            .map(|p| p.base_capital_vnd)
+            .filter(|&v| v > 1.0)
+            .unwrap_or(500_000_000.0);
+        let label = if src_mode == "paper_broker_symbol_duel" {
+            format!("Chủ hệ thống (Paper Broker trên {})", sym.symbol)
+        } else {
+            "Chủ hệ thống (Lệnh hợp lệ đã tách Sai quy tắc)".to_owned()
+        };
+        let (h_side, markers) = build_arena_side_from_closed_trades(
+            label,
+            &sym.ticker(),
+            user_closed_trades,
+            quarantined_trade_ids,
+            base_cap,
+            true,
+        );
+        let insight = if src_mode == "paper_broker_symbol_duel" {
+            format!(
+                "Mã {} chưa có giao dịch thật đã đóng trong real_broker_transactions — Đấu trường đang so sánh trực tiếp trên {} lệnh Paper Broker của đúng mã {} (MaxDD {:.2}%).",
+                sym.ticker(),
+                user_cnt,
+                sym.ticker(),
+                h_side.max_drawdown_pct
+            )
+        } else {
+            format!(
+                "Đối chiếu trực tiếp {} lệnh/chiến dịch đã đóng trên mã {} (MaxDD {:.2}%, cách ly {} lệnh sai quy tắc, học phí rò rỉ {:.0} VND).",
+                user_cnt,
+                sym.ticker(),
+                h_side.max_drawdown_pct,
+                h_side.quarantined_rule_violations,
+                h_side.discipline_leak_vnd
+            )
+        };
         (
-            "twin_dojo_journal".to_owned(),
-            ArenaSideMetricsDto {
-                label: "Chủ hệ thống (Lệnh hợp lệ đã tách Sai quy tắc)".to_owned(),
-                total_return_pct: (nukida_rep.valid_net_pnl / 500_000_000.0) * 100.0,
-                max_drawdown_pct: 0.0,
-                win_rate_pct: nukida_rep.valid_win_rate_pct,
-                profit_factor: nukida_rep.valid_profit_factor,
-                trade_count: nukida_rep.valid_trade_count,
-                quarantined_rule_violations: nukida_rep.quarantined_trade_count,
-                discipline_leak_vnd: nukida_rep.discipline_leak_cost_abs,
-            },
+            src_mode.to_owned(),
+            h_side,
+            markers.clone(),
             markers,
+            user_cnt,
+            insight,
+        )
+    } else if let Some(ref pref) = portfolio_reference_human {
+        let insight = format!(
+            "Mã {} chưa từng có giao dịch thật đã đóng hay lệnh Paper Broker (user_trades_count_for_symbol = 0, trade_markers = []). Không lấy lệnh của mã khác gắn lên đồ thị {}; số liệu bên trái là thống kê tham chiếu toàn danh mục thật ({} lệnh hợp lệ, {} lệnh cách ly, MaxDD {:.2}%, học phí rò rỉ {:.0} VND).",
+            sym.ticker(),
+            sym.ticker(),
+            pref.trade_count,
+            pref.quarantined_rule_violations,
+            pref.max_drawdown_pct,
+            pref.discipline_leak_vnd
+        );
+        (
+            "portfolio_reference_no_symbol_trades".to_owned(),
+            pref.clone(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            insight,
         )
     } else {
         let user_preset = parse_preset_flexible(user_playbook_opt.unwrap_or("S4"));
@@ -1622,7 +1953,7 @@ pub fn run_human_vs_agent_arena(
             .trades
             .iter()
             .rev()
-            .take(15)
+            .take(10)
             .map(|t| ArenaTradeMarkerDto {
                 actor: "human".to_owned(),
                 side: format!("{:?}", t.side),
@@ -1635,26 +1966,49 @@ pub fn run_human_vs_agent_arena(
                 quarantined: false,
             })
             .collect();
+        let h_side = ArenaSideMetricsDto {
+            label: format!(
+                "Chiến lược Người dùng ({})",
+                playbook_short_code(user_preset)
+            ),
+            total_return_pct: user_run.tearsheet.total_return_pct,
+            max_drawdown_pct: user_run.tearsheet.max_drawdown_pct,
+            win_rate_pct: user_run.tearsheet.win_rate_pct,
+            profit_factor: user_run.tearsheet.profit_factor,
+            trade_count: user_run.tearsheet.num_trades,
+            quarantined_rule_violations: 0,
+            discipline_leak_vnd: 0.0,
+        };
+        let insight = format!(
+            "Chưa có lịch sử lệnh thật hoặc Paper trên {} — đang so găng mô phỏng chiến lược {} vs Sumi Agent ({}).",
+            sym.ticker(),
+            playbook_short_code(user_preset),
+            playbook_short_code(agent_preset)
+        );
         (
             "strategy_benchmark_duel".to_owned(),
-            ArenaSideMetricsDto {
-                label: format!(
-                    "Chiến lược Người dùng ({})",
-                    playbook_short_code(user_preset)
-                ),
-                total_return_pct: user_run.tearsheet.total_return_pct,
-                max_drawdown_pct: user_run.tearsheet.max_drawdown_pct,
-                win_rate_pct: user_run.tearsheet.win_rate_pct,
-                profit_factor: user_run.tearsheet.profit_factor,
-                trade_count: user_run.tearsheet.num_trades,
-                quarantined_rule_violations: 0,
-                discipline_leak_vnd: 0.0,
-            },
+            h_side,
             markers,
+            Vec::new(),
+            0,
+            insight,
         )
     };
 
-    let (winner, verdict_vi) = if human_side.total_return_pct > agent_side.total_return_pct + 0.25 {
+    let (winner, verdict_vi) = if comparison_mode == "portfolio_reference_no_symbol_trades" {
+        (
+            "portfolio_reference".to_owned(),
+            format!(
+                "📊 {} chưa có lệnh thật/Paper (0 lệnh trên mã này). Tham chiếu toàn danh mục thật: {:+.2}% (MaxDD {:.2}%) | Sumi Agent trên {}: {:+.2}% (MaxDD {:.1}%).",
+                sym.ticker(),
+                human_side.total_return_pct,
+                human_side.max_drawdown_pct,
+                sym.ticker(),
+                agent_side.total_return_pct,
+                agent_side.max_drawdown_pct
+            ),
+        )
+    } else if human_side.total_return_pct > agent_side.total_return_pct + 0.25 {
         (
             "human".to_owned(),
             format!(
@@ -1690,11 +2044,15 @@ pub fn run_human_vs_agent_arena(
         verdict_vi,
         human_markers,
         agent_markers,
+        user_trades_count_for_symbol,
+        trade_markers,
+        portfolio_reference_human,
+        coaching_insight,
     })
 }
 
 // ============================================================================
-// Dispatcher for All 14 `Sumi Agent` MCP Tools (`< 6 KB` Enforced)
+// Dispatcher for All 19 `Sumi Agent` MCP Tools (`< 6 KB` Enforced)
 // ============================================================================
 
 pub fn dispatch_agent_mcp_tool(
@@ -2537,9 +2895,7 @@ pub fn dispatch_agent_mcp_tool(
             );
             let ablation = run_qmv_pa_ablation_study(&sym.ticker(), Timeframe::D1, &candles, &cfg);
 
-            let readonly_mode = std::env::var("SUMI_MCP_READONLY")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let readonly_mode = is_mcp_readonly_mode();
             let persist_run = args
                 .get("persist_run")
                 .and_then(Value::as_bool)
@@ -2621,12 +2977,22 @@ pub fn dispatch_agent_mcp_tool(
                 .get("use_real_history")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let readonly_mode = std::env::var("SUMI_MCP_READONLY")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let readonly_mode = is_mcp_readonly_mode();
+            let target_sym = if sym_raw.trim().eq_ignore_ascii_case("ALL") {
+                "HOSE:FPT"
+            } else {
+                sym_raw
+            };
+            let parsed_target_sym = parse_symbol_key_flexible(target_sym)?;
 
-            let mut real_trades = Vec::new();
-            let mut real_quarantine = HashSet::new();
+            let mut symbol_trades = Vec::new();
+            let mut symbol_quarantine = HashSet::new();
+            let mut portfolio_ref = ArenaPortfolioReferenceInput {
+                base_capital_vnd: 500_000_000.0,
+                ..ArenaPortfolioReferenceInput::default()
+            };
+
+            let st = open_market_store(market_db_override);
             if use_real_history {
                 let mem_dir = default_agent_brain_dir(data_dir_override);
                 let mem_opt = if readonly_mode {
@@ -2639,52 +3005,68 @@ pub fn dispatch_agent_mcp_tool(
                     None
                 };
                 if let Some(mem) = mem_opt {
-                    let st = open_market_store(market_db_override);
                     let eff_as_of = as_of
                         .map(str::to_owned)
                         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+                    if let Ok(Some(ws)) = mem.load_cached_personal_portfolio()
+                        && ws.nav_vnd > 1.0
+                    {
+                        portfolio_ref.base_capital_vnd = ws.nav_vnd;
+                    }
                     if let Ok(rep) = mem.compute_personal_forensics(
                         st.as_ref(),
                         None,
                         &eff_as_of,
                         !readonly_mode,
                     ) {
-                        let bare = sym_raw.split(':').next_back().unwrap_or(sym_raw).trim();
-                        let sym_filter = (!bare.eq_ignore_ascii_case("ALL")).then_some(bare);
-                        let (mut trs, q_btree) =
+                        let (all_trs, all_q) =
                             sumi_core::forensics::campaigns_to_arena_closed_trades(
                                 &rep.campaigns,
-                                sym_filter,
+                                None,
                             );
-                        if trs.is_empty() && sym_filter.is_some() && !rep.campaigns.is_empty() {
-                            // Fall back to full 2021–2026 real portfolio closed campaigns when requested symbol has 0 closed campaigns
-                            let (all_trs, all_q) =
+                        portfolio_ref.portfolio_closed_trades = all_trs;
+                        portfolio_ref.portfolio_quarantined_ids = all_q.into_iter().collect();
+
+                        let bare = sym_raw.split(':').next_back().unwrap_or(sym_raw).trim();
+                        if !bare.eq_ignore_ascii_case("ALL") {
+                            let (trs, q_btree) =
                                 sumi_core::forensics::campaigns_to_arena_closed_trades(
                                     &rep.campaigns,
-                                    None,
+                                    Some(bare),
                                 );
-                            trs = all_trs;
-                            real_quarantine = all_q.into_iter().collect();
-                        } else {
-                            real_quarantine = q_btree.into_iter().collect();
+                            symbol_trades = trs;
+                            symbol_quarantine = q_btree.into_iter().collect();
                         }
-                        real_trades = trs;
                     }
                 }
             }
 
-            let target_sym = if sym_raw.trim().eq_ignore_ascii_case("ALL") {
-                "HOSE:FPT"
-            } else {
-                sym_raw
-            };
-            let arena = run_human_vs_agent_arena(
+            // [B9(a)]: If target symbol has 0 real closed campaigns, check read-only `paper_broker` closed trades for that exact symbol!
+            if symbol_trades.is_empty() && !sym_raw.trim().eq_ignore_ascii_case("ALL") {
+                let (candles, _) =
+                    load_causal_candles(st.as_ref(), &parsed_target_sym, "1D", as_of, 1_600);
+                let (paper_trs, paper_q) = load_readonly_paper_broker_closed_trades_for_symbol(
+                    data_dir_override,
+                    &parsed_target_sym,
+                    "1D",
+                    &candles,
+                    as_of,
+                );
+                if !paper_trs.is_empty() {
+                    symbol_trades = paper_trs;
+                    symbol_quarantine = paper_q;
+                    portfolio_ref.trade_source_mode = Some("paper_broker_symbol_duel".to_owned());
+                }
+            }
+
+            let arena = run_human_vs_agent_arena_with_portfolio_ref(
                 target_sym,
                 "1D",
                 user_pb,
                 agent_pb,
-                &real_trades,
-                &real_quarantine,
+                &symbol_trades,
+                &symbol_quarantine,
+                Some(&portfolio_ref),
                 as_of,
                 market_db_override,
             )?;
@@ -2713,16 +3095,28 @@ pub fn dispatch_agent_mcp_tool(
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Thiếu tham số `query`".to_owned())?;
-            let module = args.get("module").and_then(Value::as_str);
+            let module = args
+                .get("module")
+                .or_else(|| args.get("module_tag"))
+                .and_then(Value::as_str);
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map_or(5, |n| (n as usize).clamp(1, 8));
+            let readonly_mode = is_mcp_readonly_mode();
             let mem_dir = default_agent_brain_dir(data_dir_override);
-            let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
-            let hits = mem
-                .search_knowledge(query, module, limit)
-                .map_err(|e| e.to_string())?;
+            let hits = if readonly_mode {
+                if let Some(mem) = open_personal_memory_store(&mem_dir, true)? {
+                    mem.search_knowledge(query, module, limit)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    sumi_agent_memory::search_embedded_knowledge_in_memory(query, module, limit)
+                }
+            } else {
+                let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+                mem.search_knowledge(query, module, limit)
+                    .map_err(|e| e.to_string())?
+            };
             json!({
                 "query": query,
                 "hitCount": hits.len(),
@@ -2731,14 +3125,28 @@ pub fn dispatch_agent_mcp_tool(
         }
 
         "sumi_skill_view" => {
+            let readonly_mode = is_mcp_readonly_mode();
             let mem_dir = default_agent_brain_dir(data_dir_override);
-            let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+            let mem_opt = open_personal_memory_store(&mem_dir, readonly_mode)?;
             if let Some(sname) = args
                 .get("skill_name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                let mut view = mem.view_skill(sname).map_err(|e| e.to_string())?;
+                let mut view = if let Some(ref mem) = mem_opt {
+                    mem.view_skill(sname).or_else(|_| {
+                        sumi_agent_memory::view_embedded_or_learned_skill_readonly(
+                            Some(&mem_dir),
+                            sname,
+                        )
+                    })
+                } else {
+                    sumi_agent_memory::view_embedded_or_learned_skill_readonly(
+                        Some(&mem_dir),
+                        sname,
+                    )
+                }
+                .map_err(|e| e.to_string())?;
                 // Keep MCP JSON payload cleanly valid AND <= MAX_AGENT_MCP_BYTES while full SKILL.md stays on disk!
                 let mut serialized = serde_json::to_string(&view).unwrap_or_default();
                 if serialized.len() > MAX_AGENT_MCP_BYTES - 128 {
@@ -2762,12 +3170,19 @@ pub fn dispatch_agent_mcp_tool(
                 }
                 serde_json::to_value(view).map_err(|e| e.to_string())?
             } else {
-                let list = mem.list_skills_compact().map_err(|e| e.to_string())?;
+                let list = if let Some(ref mem) = mem_opt {
+                    mem.list_skills_compact().unwrap_or_else(|_| {
+                        sumi_agent_memory::list_embedded_skills_compact_readonly(Some(&mem_dir))
+                    })
+                } else {
+                    sumi_agent_memory::list_embedded_skills_compact_readonly(Some(&mem_dir))
+                };
                 json!({ "skills": list })
             }
         }
 
         "sumi_memory_recall_and_record" => {
+            let readonly_mode = is_mcp_readonly_mode();
             let action = args
                 .get("action")
                 .and_then(Value::as_str)
@@ -2778,10 +3193,21 @@ pub fn dispatch_agent_mcp_tool(
                 .unwrap_or("2099-12-31");
             let symbol = args.get("symbol").and_then(Value::as_str);
             let mem_dir = default_agent_brain_dir(data_dir_override);
-            let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
 
             match action {
                 "record_decision" => {
+                    if readonly_mode {
+                        return Ok(json!({
+                            "advisoryOnly": true,
+                            "persisted": false,
+                            "readonlyBlocked": true,
+                            "action": action,
+                            "asOf": as_of,
+                            "note": "SUMI_MCP_READONLY=1 đang bật: từ chối ghi quyết định giao dịch lên đĩa (0-byte write)."
+                        }));
+                    }
+                    let mem =
+                        SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
                     let sym = symbol.unwrap_or("HOSE:VNINDEX");
                     let dec = AgentDecisionRecord {
                         decision_id: format!("dec_{}", Uuid::new_v4().simple()),
@@ -2822,15 +3248,34 @@ pub fn dispatch_agent_mcp_tool(
                     json!({ "recordedDecisionId": dec.decision_id, "asOf": as_of })
                 }
                 _ => {
-                    let recall = mem
-                        .recall_pit_memory(symbol, as_of, 10)
-                        .map_err(|e| e.to_string())?;
-                    serde_json::to_value(recall).map_err(|e| e.to_string())?
+                    if let Some(mem) = open_personal_memory_store(&mem_dir, readonly_mode)? {
+                        let recall = mem
+                            .recall_pit_memory(symbol, as_of, 10)
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(recall).map_err(|e| e.to_string())?
+                    } else {
+                        json!({
+                            "asOf": as_of,
+                            "symbolFilter": symbol,
+                            "decisions": [],
+                            "settledOutcomes": [],
+                            "lessons": []
+                        })
+                    }
                 }
             }
         }
 
         "sumi_skill_propose_evolution" => {
+            if is_mcp_readonly_mode() {
+                return Ok(json!({
+                    "advisoryOnly": true,
+                    "persisted": false,
+                    "readonlyBlocked": true,
+                    "skillName": args.get("skill_name").and_then(Value::as_str),
+                    "note": "SUMI_MCP_READONLY=1 đang bật: từ chối ghi đề xuất kỹ năng mới lên đĩa (0-byte write)."
+                }));
+            }
             let skill_name = args
                 .get("skill_name")
                 .and_then(Value::as_str)
@@ -2868,7 +3313,9 @@ pub fn dispatch_agent_mcp_tool(
             }
             let store = open_market_store(market_db_override)
                 .ok_or_else(|| "Không mở được sumi_market.db".to_owned())?;
-            let _ = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store);
+            if !is_mcp_readonly_mode() {
+                let _ = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store);
+            }
             let as_of = args
                 .get("as_of")
                 .and_then(Value::as_str)
@@ -3509,53 +3956,40 @@ pub fn dispatch_agent_mcp_tool(
             let guard_alert = explicit_guard_alert.unwrap_or(live_guard_alert);
             let bridge = YumekoReadOnlyBridge::discover_default();
 
-            let verdict = if let Some(mem) = open_personal_memory_store(&mem_dir, readonly_mode)? {
-                mem.evaluate_pretrade_guard_for_symbol(
-                    st.as_ref(),
-                    Some(&bridge),
-                    sym_raw,
-                    side,
-                    entry_vnd,
-                    sl_vnd,
-                    tp_vnd,
-                    qty,
-                    ceiling,
-                    guard_alert,
-                    &as_of,
-                    !readonly_mode,
-                )
-                .map_err(|e| e.to_string())?
-            } else {
-                let sym_key = parse_symbol_key_flexible(sym_raw)?;
-                sumi_core::forensics::evaluate_pretrade_deja_vu_guard(
-                    &sumi_core::forensics::PreTradeCandidateInput {
-                        symbol: sym_key.symbol.clone(),
-                        canonical_ticker: sym_key.to_string(),
-                        side: side.to_owned(),
-                        intended_entry_price_vnd: entry_vnd.unwrap_or(25_000.0),
-                        intended_stop_loss_vnd: sl_vnd,
-                        intended_target_price_vnd: tp_vnd,
-                        intended_quantity: qty,
-                        current_nav_vnd: 500_000_000.0,
-                        current_cash_vnd: 500_000_000.0,
-                        existing_symbol_value_vnd: 0.0,
-                        existing_symbol_unrealized_pct: None,
-                        open_holdings_count: 0,
-                        nine_ball_ceiling_code: ceiling.to_owned(),
-                        guard_change_alert: guard_alert,
-                        corporate_safe: true,
-                        is_bo_cung: false,
-                        raw_unadjusted_price_vnd: entry_vnd,
-                        dist_to_sma20_pct: None,
-                        medio_keylevel_vnd: sl_vnd,
-                        in_no_mans_land: false,
-                        medio_downtrend: false,
-                        current_month_fill_count: 0,
-                    },
-                    &sumi_core::forensics::ForensicAdvisorPolicy::default(),
-                    None,
-                )
+            let overrides = sumi_agent_memory::PreTradeGuardOverridesDto {
+                account_equity_vnd: args
+                    .get("account_equity_vnd")
+                    .or_else(|| args.get("accountEquityVnd"))
+                    .or_else(|| args.get("account_equity"))
+                    .and_then(Value::as_f64),
+                max_position_pct: args
+                    .get("max_position_pct")
+                    .or_else(|| args.get("maxPositionPct"))
+                    .and_then(Value::as_f64),
+                price_plane: args
+                    .get("price_plane")
+                    .or_else(|| args.get("pricePlane"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             };
+            let mem_opt = open_personal_memory_store(&mem_dir, readonly_mode)?;
+            let verdict = sumi_agent_memory::evaluate_pretrade_guard_with_optional_store(
+                mem_opt.as_ref(),
+                st.as_ref(),
+                Some(&bridge),
+                sym_raw,
+                side,
+                entry_vnd,
+                sl_vnd,
+                tp_vnd,
+                qty,
+                ceiling,
+                guard_alert,
+                &as_of,
+                !readonly_mode,
+                &overrides,
+            )
+            .map_err(|e| e.to_string())?;
 
             let mut out = json!({
                 "advisoryOnly": true,
@@ -3738,7 +4172,33 @@ pub fn dispatch_agent_mcp_tool(
     Ok(enforce_6kb_budget(raw_out))
 }
 
-fn is_mcp_readonly_mode() -> bool {
+#[cfg(test)]
+thread_local! {
+    static TEST_MCP_READONLY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_mcp_readonly_mode<R>(readonly: bool, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<bool>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_MCP_READONLY_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_MCP_READONLY_OVERRIDE.with(|c| {
+        let p = c.get();
+        c.set(Some(readonly));
+        p
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+pub(crate) fn is_mcp_readonly_mode() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_MCP_READONLY_OVERRIDE.with(std::cell::Cell::get) {
+        return ov;
+    }
     std::env::var("SUMI_MCP_READONLY")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))

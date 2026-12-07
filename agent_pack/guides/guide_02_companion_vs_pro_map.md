@@ -1,6 +1,6 @@
 # Cẩm Nang 2: Bản Đồ Giao Diện Sumi — `🧭 Đồng Hành Hàng Ngày` vs. `📈 Supercharts Chuyên Sâu`
 
-Để bạn không bao giờ bị ngợp bởi hàng chục nút bấm kỹ thuật, `Sumi v3.4.0` chia ứng dụng thành **02 Chế Độ Rõ Ràng** chuyển đổi tức thì bằng nút gạt ngay trên thanh tiêu đề trên cùng (`TopHeader`).
+Để bạn không bao giờ bị ngợp bởi hàng chục nút bấm kỹ thuật, `Sumi v3.4.1` chia ứng dụng thành **02 Chế Độ Rõ Ràng** chuyển đổi tức thì bằng nút gạt ngay trên thanh tiêu đề trên cùng (`TopHeader`).
 
 ## 1. Chế Độ Mặc Định: `🧭 Đồng Hành Hàng Ngày` (Dành cho 90% thời gian sử dụng)
 Mỗi khi mở `Sumi.app`, bạn vào thẳng không gian tối giản gồm **2 cột thoáng đãng**:

@@ -1574,6 +1574,32 @@ fn parse_finite_json_f64(val: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// Normalizes `price_val` to VND while preventing `1,000x` inflation on `< 1,000 VND` instruments
+/// (such as HOSE Covered Warrants trading at `10..990 VND` where Doraemon already emits `price` in
+/// VND alongside `amount` or `market_value` in VND).
+fn resolve_personal_price_to_vnd_with_hint(
+    price_val: Option<&Value>,
+    qty: f64,
+    expected_total_vnd: Option<f64>,
+) -> Option<f64> {
+    let scaled = price_val.and_then(normalize_personal_price_to_vnd)?;
+    if let Some(raw_px) = parse_finite_json_f64(price_val)
+        && raw_px > 0.0
+        && raw_px < 1_000.0
+        && qty > 0.0
+        && let Some(exp_tot) = expected_total_vnd.filter(|&v| v > 0.0)
+    {
+        let raw_gross = raw_px * qty;
+        let scaled_gross = scaled * qty;
+        if (raw_gross - exp_tot).abs() <= exp_tot * 0.25
+            && (scaled_gross - exp_tot).abs() > exp_tot * 10.0
+        {
+            return Some(raw_px);
+        }
+    }
+    Some(scaled)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RealInstrumentKind {
@@ -1621,14 +1647,23 @@ pub fn classify_vn_personal_instrument(raw_symbol: &str) -> RealInstrumentKind {
 }
 
 /// Canonical Vietnam stock exchange migration table (`UPCOM/HNX -> HOSE`, `2020..2026`).
-const KNOWN_HOSE_MIGRATED_TICKERS: &[&str] = &[
+pub const KNOWN_HOSE_MIGRATED_TICKERS: &[&str] = &[
     "ACB", "BCM", "BSR", "BWE", "CTR", "DSC", "EVF", "HDB", "LPB", "MSB", "NAB", "NTC", "OCB",
     "ORS", "POW", "SAB", "SHB", "SIP", "SSB", "TCB", "TPB", "VCI", "VIB", "VPB", "VRE",
 ];
 
+#[inline]
+fn bar_ict_civil_day(ts_ms: i64) -> i64 {
+    (ts_ms + 7 * 3_600_000).div_euclid(86_400_000)
+}
+
 /// Resolves a bare or prefixed Vietnam symbol (including historical `UPCOM/HNX -> HOSE` migrated
-/// tickers) to its canonical `SymbolKey` in `SqliteMarketStore`, stitching any non-overlapping
-/// pre-migration bars from legacy exchanges if needed.
+/// tickers) to its canonical `SymbolKey` in `SqliteMarketStore` with **0-byte DB writes**.
+///
+/// Selection priority across exchanges with local `1D` history:
+/// 1. Newest latest bar timestamp (`bars.last().timestamp`)
+/// 2. Match against `KNOWN_HOSE_MIGRATED_TICKERS` / `fallback_ex`
+/// 3. Total bar count (`bars.len()`)
 pub fn resolve_and_stitch_migrated_vn_symbol(
     raw_symbol: &str,
     store: Option<&SqliteMarketStore>,
@@ -1652,66 +1687,220 @@ pub fn resolve_and_stitch_migrated_vn_symbol(
     };
 
     let mut best_ex = fallback_ex;
-    let mut best_len = 0usize;
-    let mut per_ex_bars: Vec<(&str, Vec<OhlcvBar>)> = Vec::new();
+    let mut best_rank: Option<(i64, u8, usize)> = None;
     for ex in ["HOSE", "HNX", "UPCOM"] {
-        if let Ok(sym_k) = SymbolKey::new(ex, &bare)
-            && let Ok(page) = st.query_bars(
+        let Ok(sym_k) = SymbolKey::new(ex, &bare) else {
+            continue;
+        };
+        let bars = st
+            .query_bars(
                 &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Splits),
                 BarQueryMode::Init,
                 5_000,
             )
-            && !page.bars.is_empty()
-        {
-            if page.bars.len() > best_len || (page.bars.len() == best_len && ex == fallback_ex) {
-                best_len = page.bars.len();
+            .ok()
+            .filter(|p| !p.bars.is_empty())
+            .or_else(|| {
+                st.query_bars(
+                    &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Unadjusted),
+                    BarQueryMode::Init,
+                    5_000,
+                )
+                .ok()
+                .filter(|p| !p.bars.is_empty())
+            })
+            .map(|p| p.bars)
+            .unwrap_or_default();
+        if let Some(last_bar) = bars.last() {
+            let rank = (last_bar.timestamp, u8::from(ex == fallback_ex), bars.len());
+            if best_rank.is_none_or(|cur| rank > cur) {
+                best_rank = Some(rank);
                 best_ex = ex;
             }
-            per_ex_bars.push((ex, page.bars));
         }
     }
 
-    let canonical = SymbolKey::new(best_ex, &bare)
-        .unwrap_or_else(|_| SymbolKey::new("HOSE", "FPT").expect("valid"));
+    SymbolKey::new(best_ex, &bare).unwrap_or_else(|_| SymbolKey::new("HOSE", "FPT").expect("valid"))
+}
 
-    // If a migrated stock has pre-migration bars on UPCOM/HNX that precede canonical HOSE's earliest bar,
-    // stitch non-overlapping historical bars into the canonical series (`Splits` & `Unadjusted`).
-    if per_ex_bars.len() >= 2 {
-        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
-            let canon_key = SeriesKey::new(&canonical, Interval::D1, adj);
-            let canon_bars = st
-                .query_bars(&canon_key, BarQueryMode::Init, 5_000)
-                .map(|p| p.bars)
-                .unwrap_or_default();
-            let earliest_canon_ts = canon_bars.first().map_or(i64::MAX, |b| b.timestamp);
-            let mut older_bars = Vec::new();
-            for ex in ["UPCOM", "HNX", "HOSE"] {
-                if ex == canonical.exchange {
-                    continue;
+/// Pure Read-Only (`0-byte` SQLite write) helper that queries `canonical`'s `1D` series and
+/// seamlessly prepends pre-migration historical bars from legacy exchanges (`UPCOM`/`HNX`/`HOSE`)
+/// in memory, chaining reverse-chronological boundary adjustments (`HOSE <- HNX <- UPCOM`) so
+/// corporate splits on intermediate or final exchanges never create a false price cliff.
+pub fn query_stitched_d1_bars_readonly(
+    store: &SqliteMarketStore,
+    canonical: &SymbolKey,
+    adj: Adjustment,
+    limit: usize,
+) -> Vec<OhlcvBar> {
+    let fetch_cap = limit.max(5_000);
+    let canon_key = SeriesKey::new(canonical, Interval::D1, adj);
+    let mut accumulated = store
+        .query_bars(&canon_key, BarQueryMode::Init, fetch_cap)
+        .map(|p| p.bars)
+        .unwrap_or_default();
+    if accumulated.is_empty() {
+        return Vec::new();
+    }
+
+    let mut unadj_by_day: BTreeMap<i64, f64> = if adj == Adjustment::Splits {
+        store
+            .query_bars(
+                &SeriesKey::new(canonical, Interval::D1, Adjustment::Unadjusted),
+                BarQueryMode::Init,
+                fetch_cap,
+            )
+            .ok()
+            .map(|p| {
+                p.bars
+                    .into_iter()
+                    .filter(|u| u.close > 1e-6)
+                    .map(|u| (bar_ict_civil_day(u.timestamp), u.close))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    // Gather non-empty legacy exchange segments and sort reverse-chronologically by latest bar timestamp
+    // so multi-hop migrations (e.g. `UPCOM -> HNX -> HOSE`) chain boundary factors right-to-left!
+    let mut legacy_segments: Vec<(SymbolKey, Vec<OhlcvBar>, i64)> = Vec::new();
+    for ex in ["HNX", "UPCOM", "HOSE"] {
+        if ex == canonical.exchange {
+            continue;
+        }
+        let Ok(other_sym) = SymbolKey::new(ex, &canonical.symbol) else {
+            continue;
+        };
+        let Ok(other_page) = store.query_bars(
+            &SeriesKey::new(&other_sym, Interval::D1, adj),
+            BarQueryMode::Init,
+            fetch_cap,
+        ) else {
+            continue;
+        };
+        if let Some(last_ts) = other_page.bars.last().map(|b| b.timestamp) {
+            legacy_segments.push((other_sym, other_page.bars, last_ts));
+        }
+    }
+    legacy_segments.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+    for (other_sym, other_bars, _) in legacy_segments {
+        let earliest_cur = &accumulated[0];
+        let earliest_cur_ts = earliest_cur.timestamp;
+        let earliest_cur_day = bar_ict_civil_day(earliest_cur_ts);
+
+        let cur_days_map: BTreeMap<i64, f64> = if adj == Adjustment::Splits {
+            accumulated
+                .iter()
+                .take(60)
+                .filter(|b| b.close > 1e-6)
+                .map(|b| (bar_ict_civil_day(b.timestamp), b.close))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let k_cur_boundary: Option<f64> = if adj == Adjustment::Splits && earliest_cur.close > 1e-6
+        {
+            unadj_by_day
+                .get(&earliest_cur_day)
+                .map(|&u_close| earliest_cur.close / u_close)
+                .filter(|k| k.is_finite() && (0.005..=50.0).contains(k))
+        } else {
+            None
+        };
+        let other_unadj_map: BTreeMap<i64, f64> = if adj == Adjustment::Splits {
+            store
+                .query_bars(
+                    &SeriesKey::new(&other_sym, Interval::D1, Adjustment::Unadjusted),
+                    BarQueryMode::Init,
+                    fetch_cap,
+                )
+                .ok()
+                .map(|p| {
+                    p.bars
+                        .into_iter()
+                        .filter(|u| u.close > 1e-6)
+                        .map(|u| (bar_ict_civil_day(u.timestamp), u.close))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut scale = 1.0_f64;
+        if adj == Adjustment::Splits {
+            // 1. Exact overlap day between legacy segment and current accumulated series
+            let overlap_scale = other_bars.iter().rev().find_map(|b| {
+                if b.close <= 1e-6 {
+                    return None;
                 }
-                if let Ok(other_sym) = SymbolKey::new(ex, &bare)
-                    && let Ok(other_page) = st.query_bars(
-                        &SeriesKey::new(&other_sym, Interval::D1, adj),
-                        BarQueryMode::Init,
-                        5_000,
-                    )
+                let d = bar_ict_civil_day(b.timestamp);
+                cur_days_map.get(&d).map(|&c_close| c_close / b.close)
+            });
+
+            if let Some(ov) = overlap_scale.filter(|s| s.is_finite() && (0.01..=100.0).contains(s))
+            {
+                scale = ov;
+            } else if let Some(last_pre) = other_bars
+                .iter()
+                .rfind(|b| bar_ict_civil_day(b.timestamp) < earliest_cur_day && b.close > 1e-6)
+            {
+                let last_pre_day = bar_ict_civil_day(last_pre.timestamp);
+                // 2. Chained Dual-Plane split-factor handoff (`k_cur_boundary / k_legacy`)
+                let dual_k_scale = k_cur_boundary.and_then(|k_cur| {
+                    other_unadj_map.get(&last_pre_day).map(|&u_close| {
+                        let k_leg = last_pre.close / u_close;
+                        if k_leg > 1e-6 { k_cur / k_leg } else { 1.0 }
+                    })
+                });
+
+                if let Some(dk) =
+                    dual_k_scale.filter(|s| s.is_finite() && (0.01..=100.0).contains(s))
                 {
-                    for b in other_page.bars {
-                        if b.timestamp < earliest_canon_ts {
-                            older_bars.push(b);
-                        }
+                    scale = dk;
+                } else if (earliest_cur_day - last_pre_day) <= 45 && earliest_cur.open > 1e-6 {
+                    // 3. Adjacent handoff fallback when Unadjusted is absent
+                    let r = earliest_cur.open / last_pre.close;
+                    if r.is_finite() && (0.02..=50.0).contains(&r) && !(0.78..=1.28).contains(&r) {
+                        scale = r;
                     }
                 }
             }
-            if !older_bars.is_empty() {
-                older_bars.sort_by_key(|b| b.timestamp);
-                older_bars.dedup_by_key(|b| b.timestamp);
-                let _ = st.upsert_bars(&canon_key, &older_bars, "migration_stitch", Some(true));
+        }
+
+        let apply_scale = (scale - 1.0).abs() > 1e-4 && scale > 0.0;
+        let mut prepended: Vec<OhlcvBar> = Vec::new();
+        for mut b in other_bars {
+            let b_day = bar_ict_civil_day(b.timestamp);
+            if b.timestamp < earliest_cur_ts && b_day < earliest_cur_day {
+                if apply_scale {
+                    b.open *= scale;
+                    b.high *= scale;
+                    b.low *= scale;
+                    b.close *= scale;
+                    b.volume /= scale;
+                }
+                if let Some(&u_c) = other_unadj_map.get(&b_day) {
+                    unadj_by_day.entry(b_day).or_insert(u_c);
+                }
+                prepended.push(b);
             }
+        }
+        if !prepended.is_empty() {
+            prepended.sort_by_key(|b| b.timestamp);
+            prepended.dedup_by_key(|b| bar_ict_civil_day(b.timestamp));
+            prepended.extend(accumulated);
+            accumulated = prepended;
         }
     }
 
-    canonical
+    if accumulated.len() > limit {
+        accumulated = accumulated.split_off(accumulated.len() - limit);
+    }
+    accumulated
 }
 
 // ============================================================================
@@ -1822,6 +2011,8 @@ pub struct RealPortfolioWorkspaceSnapshotDto {
     pub market_value_vnd: f64,
     pub opening_date: Option<String>,
     pub opening_cash_vnd: Option<f64>,
+    #[serde(default)]
+    pub period_start: Option<String>,
     pub opening_positions: Vec<RealOpeningPositionDto>,
     pub holdings: Vec<RealHoldingItemDto>,
     pub annual_table: Vec<RealAnnualPerformanceRowDto>,
@@ -1889,10 +2080,26 @@ fn unwrap_gateway_data(raw: &Value) -> &Value {
         if let Some(ws) = d.get("workspace").filter(|v| v.is_object()) {
             return ws;
         }
+        if let Some(pf) = d.get("portfolio").filter(|v| {
+            v.is_object()
+                && (v.get("overview").is_some()
+                    || v.get("policy").is_some()
+                    || v.get("contributions").is_some())
+        }) {
+            return pf;
+        }
         return d;
     }
     if let Some(ws) = raw.get("workspace").filter(|v| v.is_object()) {
         return ws;
+    }
+    if let Some(pf) = raw.get("portfolio").filter(|v| {
+        v.is_object()
+            && (v.get("overview").is_some()
+                || v.get("policy").is_some()
+                || v.get("contributions").is_some())
+    }) {
+        return pf;
     }
     raw
 }
@@ -1964,6 +2171,34 @@ pub fn parse_portfolio_workspace_payload(
                 .map(ToOwned::to_owned)
         });
     let opening_cash_vnd = policy.and_then(|p| parse_finite_json_f64(p.get("opening_cash")));
+    let period_start = obj
+        .get("period")
+        .and_then(|p| p.get("start").or_else(|| p.get("from")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("contributions")
+                .and_then(|c| c.get("period"))
+                .and_then(|p| p.get("start").or_else(|| p.get("from")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            raw.get("data")
+                .and_then(|d| d.get("period"))
+                .and_then(|p| p.get("start").or_else(|| p.get("from")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            raw.get("period")
+                .and_then(|p| p.get("start").or_else(|| p.get("from")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            raw.pointer("/data/resolved_period/from")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| raw.pointer("/resolved_period/from").and_then(Value::as_str))
+        .map(|s| s.trim().chars().take(10).collect::<String>())
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
 
     let mut opening_positions = Vec::new();
     if let Some(open_map) = policy
@@ -2009,19 +2244,17 @@ pub fn parse_portfolio_workspace_payload(
                 .and_then(Value::as_str)
                 .unwrap_or("complete")
                 .to_owned();
+            let mkt_val_opt = parse_finite_json_f64(h.get("market_value"));
             let basis = parse_finite_json_f64(h.get("basis")).unwrap_or(0.0);
             let avg_cost = if basis > 0.0 {
                 basis / qty
             } else {
-                h.get("avg_cost")
-                    .and_then(normalize_personal_price_to_vnd)
+                resolve_personal_price_to_vnd_with_hint(h.get("avg_cost"), qty, mkt_val_opt)
                     .unwrap_or(0.0)
             };
-            let mkt_px = h
-                .get("price")
-                .and_then(normalize_personal_price_to_vnd)
+            let mkt_px = resolve_personal_price_to_vnd_with_hint(h.get("price"), qty, mkt_val_opt)
                 .unwrap_or(avg_cost);
-            let mkt_val = parse_finite_json_f64(h.get("market_value")).unwrap_or(mkt_px * qty);
+            let mkt_val = mkt_val_opt.unwrap_or(mkt_px * qty);
             let unreal = parse_finite_json_f64(h.get("unrealized_pnl"))
                 .or_else(|| (basis > 0.0).then_some(mkt_val - basis));
             let unreal_pct = unreal
@@ -2125,6 +2358,7 @@ pub fn parse_portfolio_workspace_payload(
         market_value_vnd,
         opening_date,
         opening_cash_vnd,
+        period_start,
         opening_positions,
         holdings,
         annual_table,
@@ -2246,10 +2480,6 @@ pub fn parse_transactions_page(
         if qty <= 0.0 {
             continue;
         }
-        let price_vnd = r
-            .get("price")
-            .and_then(normalize_personal_price_to_vnd)
-            .unwrap_or(0.0);
         let side_raw = r
             .get("order_type")
             .or_else(|| r.get("order"))
@@ -2261,9 +2491,43 @@ pub fn parse_transactions_page(
         let tax_pit_vnd = parse_finite_json_f64(r.get("pit").or_else(|| r.get("tax")))
             .unwrap_or(0.0)
             .max(0.0);
-        let gross_amount_vnd = parse_finite_json_f64(r.get("amount"))
-            .filter(|&a| a >= price_vnd * qty * 0.5)
-            .unwrap_or(price_vnd * qty);
+        let raw_amount = parse_finite_json_f64(r.get("amount")).unwrap_or(0.0);
+        fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+            v.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }
+        let amount_semantics = non_empty_str(r.get("amount_semantics"))
+            .or_else(|| non_empty_str(r.get("amountSemantics")))
+            .or_else(|| non_empty_str(data.get("amount_semantics")))
+            .or_else(|| non_empty_str(raw.get("amount_semantics")))
+            .unwrap_or("included_in_trade_settlement");
+        let expected_gross_hint = (raw_amount > 0.0).then(|| {
+            if amount_semantics.eq_ignore_ascii_case("included_in_trade_settlement") {
+                match order_side.as_str() {
+                    "BUY" => (raw_amount - fee_vnd).max(0.0),
+                    "SELL" => raw_amount + fee_vnd + tax_pit_vnd,
+                    _ => raw_amount,
+                }
+            } else {
+                raw_amount
+            }
+        });
+        let price_vnd =
+            resolve_personal_price_to_vnd_with_hint(r.get("price"), qty, expected_gross_hint)
+                .unwrap_or(0.0);
+        let gross_amount_vnd = if price_vnd > 0.0 && qty > 0.0 {
+            price_vnd * qty
+        } else {
+            expected_gross_hint.unwrap_or(0.0)
+        };
+        let eff_price_vnd = if price_vnd > 0.0 {
+            price_vnd
+        } else if qty > 0.0 && gross_amount_vnd > 0.0 {
+            gross_amount_vnd / qty
+        } else {
+            0.0
+        };
         let external_value_vnd =
             parse_finite_json_f64(r.get("external_value").or_else(|| r.get("externalValue")));
         let upstream_id = r.get("id").and_then(Value::as_i64);
@@ -2274,7 +2538,7 @@ pub fn parse_transactions_page(
             let mut h = Sha256::new();
             h.update(
                 format!(
-                    "{date_raw}|{symbol}|{order_side}|{qty:.4}|{price_vnd:.2}|{fee_vnd:.2}|{tax_pit_vnd:.2}|{idx}"
+                    "{date_raw}|{symbol}|{order_side}|{qty:.4}|{eff_price_vnd:.2}|{fee_vnd:.2}|{tax_pit_vnd:.2}|{idx}"
                 )
                 .as_bytes(),
             );
@@ -2299,7 +2563,7 @@ pub fn parse_transactions_page(
             instrument_kind: inst_kind,
             order_side,
             quantity: qty,
-            price_vnd,
+            price_vnd: eff_price_vnd,
             gross_amount_vnd,
             fee_vnd,
             tax_pit_vnd,
@@ -2407,15 +2671,83 @@ pub async fn sync_personal_portfolio_from_doraemi(
         Err(_) => AdvisorProfileSyncDto::default(),
     };
 
-    // 2. Portfolio Workspace (`preset=all&granularity=yearly`)
-    let (ws_json, borrowed_from_yumeko) = get_personal_json_with_auto_refresh(
+    // 2. Portfolio View (`preset=all&granularity=yearly` via `/personal/v1/views/portfolio`, which
+    // forwards `preset=all` in Doraemi and clamps to `performance_start.min(effective_to)` in Doraemon).
+    // If an older server/mock returns 404 on `/personal/v1/views/portfolio`, fall back to
+    // `/personal/v1/portfolio/workspace?granularity=yearly`, inspect `policy.opening_date`, and
+    // re-fetch `?from=<opening_date>&granularity=yearly` ONLY when `period.start > opening_date`
+    // (NEVER passing a hardcoded pre-opening `1990-01-01` / `2020-01-01` date!).
+    let mut workspace = match get_personal_json_with_auto_refresh(
         explicit_cred_paths,
-        "/personal/v1/portfolio/workspace?preset=all&granularity=yearly",
+        "/personal/v1/views/portfolio?preset=all&granularity=yearly",
         timeout,
     )
-    .await?;
-    let workspace =
-        parse_portfolio_workspace_payload(&ws_json, advisor_profile, borrowed_from_yumeko, store)?;
+    .await
+    {
+        Ok((views_json, borrowed_from_yumeko)) => parse_portfolio_workspace_payload(
+            &views_json,
+            advisor_profile.clone(),
+            borrowed_from_yumeko,
+            store,
+        )?,
+        Err(err) if matches!(err.status, 404 | 405 | 501) => {
+            let (ws_json, borrowed_from_yumeko) = get_personal_json_with_auto_refresh(
+                explicit_cred_paths,
+                "/personal/v1/portfolio/workspace?granularity=yearly",
+                timeout,
+            )
+            .await?;
+            parse_portfolio_workspace_payload(
+                &ws_json,
+                advisor_profile.clone(),
+                borrowed_from_yumeko,
+                store,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Recover full `[opening_date ..= as_of]` `contributions` whenever `period_start > clamped_from`
+    // (covers both HTTP 404 fallback to `/portfolio/workspace` AND Doraemi's internal 404 fallback
+    // where `/views/portfolio` returns HTTP 200 with YTD-clamped `workspace.period.start`).
+    if let (Some(open_dt), Some(p_start)) = (
+        workspace.opening_date.clone(),
+        workspace.period_start.clone(),
+    ) && open_dt.len() == 10
+        && NaiveDate::parse_from_str(&open_dt, "%Y-%m-%d").is_ok()
+    {
+        let clamped_from = if workspace.as_of.len() == 10
+            && NaiveDate::parse_from_str(&workspace.as_of, "%Y-%m-%d").is_ok()
+            && workspace.as_of.as_str() < open_dt.as_str()
+        {
+            workspace.as_of.clone()
+        } else {
+            open_dt
+        };
+        if p_start.as_str() > clamped_from.as_str() {
+            let retry_path =
+                format!("/personal/v1/portfolio/workspace?from={clamped_from}&granularity=yearly");
+            if let Ok((ws2_json, borrowed2)) =
+                get_personal_json_with_auto_refresh(explicit_cred_paths, &retry_path, timeout).await
+            {
+                let contrib_unavail = unwrap_gateway_data(&ws2_json)
+                    .get("contributions")
+                    .and_then(|c| c.get("state"))
+                    .and_then(Value::as_str)
+                    == Some("unavailable");
+                if !contrib_unavail
+                    && let Ok(ws2) = parse_portfolio_workspace_payload(
+                        &ws2_json,
+                        advisor_profile,
+                        borrowed2,
+                        store,
+                    )
+                {
+                    workspace = ws2;
+                }
+            }
+        }
+    }
 
     // Determine whether we need a full re-sync from `2021-01-01` (`revision` changed or `force_full`)
     // vs. incremental sync from `last_synced_tx_date`!
@@ -2798,12 +3130,18 @@ mod tests {
                             "averaging_down_policy": "disabled"
                         }
                     })
-                } else if path.starts_with("/personal/v1/portfolio/workspace") {
+                } else if path.starts_with("/personal/v1/views/portfolio")
+                    || path.starts_with("/personal/v1/portfolio/workspace")
+                {
                     json!({
                         "ok": true,
                         "data": {
                             "schema_version": "portfolio_workspace_v1",
                             "revision": "sha256_rev_2026_12_06",
+                            "period": {
+                                "start": "2021-01-01",
+                                "end": "2026-12-06"
+                            },
                             "overview": {
                                 "as_of": "2026-12-06",
                                 "nav": 1_250_000_000.0,
@@ -2846,9 +3184,10 @@ mod tests {
                         "ok": true,
                         "meta": { "max_pages": 2 },
                         "data": {
+                            "amount_semantics": "included_in_trade_settlement",
                             "items": [
-                                { "id": 101, "date": "2021-05-20", "order_type": "BUY", "symbol": "HPG", "volume": 1000, "price": 66.6, "amount": 66_600_000.0, "fee": 99_900.0, "pit": 0.0 },
-                                { "id": 102, "date": "2022-03-10", "order_type": "BUY", "symbol": "CFPT2201", "volume": 5000, "price": 2.45, "amount": 12_250_000.0, "fee": 18_375.0, "pit": 0.0 }
+                                { "id": 101, "date": "2021-05-20", "order_type": "BUY", "symbol": "HPG", "volume": 1000, "price": 66.6, "amount": 66_699_900.0, "fee": 99_900.0, "pit": 0.0 },
+                                { "id": 102, "date": "2022-03-10", "order_type": "BUY", "symbol": "CFPT2201", "volume": 5000, "price": 2.45, "amount": 12_268_375.0, "fee": 18_375.0, "pit": 0.0 }
                             ]
                         }
                     })
@@ -2857,9 +3196,10 @@ mod tests {
                         "ok": true,
                         "meta": { "max_pages": 2 },
                         "data": {
+                            "amount_semantics": "included_in_trade_settlement",
                             "items": [
-                                { "id": 103, "date": "2023-08-15", "order_type": "BUY", "symbol": "E1VFVN30", "volume": 2000, "price": 21500, "amount": 43_000_000.0, "fee": 64_500.0, "pit": 0.0 },
-                                { "id": 104, "date": "2024-04-12", "order_type": "BUY", "symbol": "LPB", "volume": 3000, "price": 18500, "amount": 55_500_000.0, "fee": 83_250.0, "pit": 0.0 }
+                                { "id": 103, "date": "2023-08-15", "order_type": "BUY", "symbol": "E1VFVN30", "volume": 2000, "price": 21500, "amount": 43_064_500.0, "fee": 64_500.0, "pit": 0.0 },
+                                { "id": 104, "date": "2024-04-12", "order_type": "BUY", "symbol": "LPB", "volume": 3000, "price": 18500, "amount": 55_583_250.0, "fee": 83_250.0, "pit": 0.0 }
                             ]
                         }
                     })
@@ -2910,6 +3250,10 @@ mod tests {
             .find(|t| t.symbol == "HPG")
             .unwrap();
         assert_eq!(hpg_tx.price_vnd, 66_600.0);
+        assert_eq!(
+            hpg_tx.gross_amount_vnd, 66_600_000.0,
+            "gross_amount_vnd must equal price * qty without baking settlement fee a 2nd time!"
+        );
         assert_eq!(hpg_tx.instrument_kind, RealInstrumentKind::Equity);
 
         let cw_tx = bundle
@@ -2917,6 +3261,7 @@ mod tests {
             .iter()
             .find(|t| t.symbol == "CFPT2201")
             .unwrap();
+        assert_eq!(cw_tx.gross_amount_vnd, 12_250_000.0);
         assert_eq!(cw_tx.instrument_kind, RealInstrumentKind::CoveredWarrant);
 
         let etf_tx = bundle
@@ -2924,6 +3269,7 @@ mod tests {
             .iter()
             .find(|t| t.symbol == "E1VFVN30")
             .unwrap();
+        assert_eq!(etf_tx.gross_amount_vnd, 43_000_000.0);
         assert_eq!(etf_tx.instrument_kind, RealInstrumentKind::Etf);
 
         let lpb_tx = bundle
@@ -2932,7 +3278,9 @@ mod tests {
             .find(|t| t.symbol == "LPB")
             .unwrap();
         assert_eq!(lpb_tx.canonical_ticker, "HOSE:LPB");
-        let stitched = store
+        assert_eq!(lpb_tx.gross_amount_vnd, 55_500_000.0);
+        assert_eq!(bundle.workspace.period_start.as_deref(), Some("2021-01-01"));
+        let raw_hose_bars = store
             .query_bars(
                 &SeriesKey::new(&hose_lpb, Interval::D1, Adjustment::Splits),
                 BarQueryMode::Init,
@@ -2940,9 +3288,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            stitched.bars.len(),
+            raw_hose_bars.bars.len(),
+            2,
+            "resolve_and_stitch_migrated_vn_symbol must NOT mutate SQLite during read/parse!"
+        );
+        let stitched = query_stitched_d1_bars_readonly(&store, &hose_lpb, Adjustment::Splits, 100);
+        assert_eq!(
+            stitched.len(),
             3,
-            "Pre-migration UPCOM:LPB bar must be stitched into canonical HOSE:LPB!"
+            "Pre-migration UPCOM:LPB bar must be stitched in memory into canonical HOSE:LPB!"
         );
     }
 
@@ -2987,5 +3341,598 @@ mod tests {
         assert_eq!(row.mwr_pct, Some(-1.8));
         assert_eq!(row.benchmark_pct, Some(-2.1));
         assert_eq!(row.excess_pp, Some(5.6));
+    }
+
+    #[test]
+    fn b1_settlement_amount_semantics_never_double_deducts_fee_or_pit_across_equity_etf_and_cw() {
+        // Doraemon `included_in_trade_settlement` wire payload:
+        // BUY:  amount = gross + fee
+        // SELL: amount = gross - fee - pit
+        let raw = json!({
+            "ok": true,
+            "meta": { "max_pages": 1 },
+            "data": {
+                "amount_semantics": "included_in_trade_settlement",
+                "items": [
+                    // 1. Equity FPT (price > 0)
+                    { "id": 1, "date": "2024-03-01", "order_type": "BUY",  "symbol": "FPT",      "volume": 1000, "price": 100.0, "amount": 100_150_000.0, "fee": 150_000.0, "pit": 0.0 },
+                    { "id": 2, "date": "2024-04-01", "order_type": "SELL", "symbol": "FPT",      "volume": 1000, "price": 110.0, "amount": 109_725_000.0, "fee": 165_000.0, "pit": 110_000.0 },
+                    // 2. ETF E1VFVN30 (price == 0 fallback -> reverse-derived from settlement amount)
+                    { "id": 3, "date": "2024-05-01", "order_type": "BUY",  "symbol": "E1VFVN30", "volume": 2000, "price": 0,     "amount": 40_060_000.0,  "fee": 60_000.0,  "pit": 0.0 },
+                    { "id": 4, "date": "2024-06-01", "order_type": "SELL", "symbol": "E1VFVN30", "volume": 2000, "price": 0,     "amount": 43_890_000.0,  "fee": 66_000.0,  "pit": 44_000.0 },
+                    // 3. Covered Warrant CFPT2401
+                    { "id": 5, "date": "2024-07-01", "order_type": "BUY",  "symbol": "CFPT2401", "volume": 5000, "price": 2.0,   "amount": 10_015_000.0,  "fee": 15_000.0,  "pit": 0.0 },
+                    { "id": 6, "date": "2024-07-15", "order_type": "SELL", "symbol": "CFPT2401", "volume": 5000, "price": 2.6,   "amount": 12_967_500.0,  "fee": 19_500.0,  "pit": 13_000.0 }
+                ]
+            }
+        });
+        let (rows, _) = parse_transactions_page(&raw, None, 1_700_000_000_000);
+        assert_eq!(rows.len(), 6);
+
+        assert_eq!(rows[0].gross_amount_vnd, 100_000_000.0);
+        assert_eq!(rows[1].gross_amount_vnd, 110_000_000.0);
+        assert_eq!(rows[2].gross_amount_vnd, 40_000_000.0);
+        assert_eq!(rows[2].price_vnd, 20_000.0);
+        assert_eq!(rows[3].gross_amount_vnd, 44_000_000.0);
+        assert_eq!(rows[3].price_vnd, 22_000.0);
+        assert_eq!(rows[4].gross_amount_vnd, 10_000_000.0);
+        assert_eq!(rows[5].gross_amount_vnd, 13_000_000.0);
+
+        // Verify downstream Forensics P&L deducts fee + PIT strictly 1x (never 2x!)
+        let f_txs: Vec<sumi_core::forensics::ForensicTransactionInput> = rows
+            .iter()
+            .map(|t| sumi_core::forensics::ForensicTransactionInput {
+                tx_uid: t.tx_uid.clone(),
+                trade_date: t.trade_date.clone(),
+                symbol: t.symbol.clone(),
+                canonical_ticker: t.canonical_ticker.clone(),
+                instrument_kind: match t.instrument_kind {
+                    RealInstrumentKind::Equity => {
+                        sumi_core::forensics::ForensicInstrumentKind::Equity
+                    }
+                    RealInstrumentKind::Etf => sumi_core::forensics::ForensicInstrumentKind::Etf,
+                    RealInstrumentKind::CoveredWarrant => {
+                        sumi_core::forensics::ForensicInstrumentKind::CoveredWarrant
+                    }
+                },
+                order_side: t.order_side.clone(),
+                quantity: t.quantity,
+                price_vnd: t.price_vnd,
+                gross_amount_vnd: t.gross_amount_vnd,
+                fee_vnd: t.fee_vnd,
+                tax_pit_vnd: t.tax_pit_vnd,
+            })
+            .collect();
+
+        let rep = sumi_core::forensics::run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &f_txs,
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &sumi_core::forensics::ForensicAdvisorPolicy::default(),
+        );
+        let fpt_camp = rep.campaigns.iter().find(|c| c.symbol == "FPT").unwrap();
+        // Gross +10,000,000 - (150,000 + 165,000 + 110,000 = 425,000) = +9,575,000
+        assert!((fpt_camp.realized_net_pnl_vnd - 9_575_000.0).abs() < 1.0);
+
+        let etf_camp = rep
+            .campaigns
+            .iter()
+            .find(|c| c.symbol == "E1VFVN30")
+            .unwrap();
+        // Gross +4,000,000 - (60,000 + 66,000 + 44,000 = 170,000) = +3,830,000
+        assert!((etf_camp.realized_net_pnl_vnd - 3_830_000.0).abs() < 1.0);
+
+        // CW: Gross +3,000,000 - (15,000 + 19,500 + 13,000 = 47,500) = +2,952,500
+        assert!((rep.fingerprint.cw_realized_pnl_vnd - 2_952_500.0).abs() < 1.0);
+    }
+
+    #[tokio::test]
+    async fn b2_views_portfolio_404_fallback_re_queries_from_policy_opening_date_never_pre_opening()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sumi_vault = tmp.path().join("sumi_doraemi.json");
+        let yumeko_vault = tmp.path().join("yumeko_doraemi.json");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        write_shared_vault_json(
+            &yumeko_vault,
+            DORAEMI_VAULT_AAD,
+            &SharedDoraemiCredentials {
+                base_url,
+                access_token: "at_b2_test".to_owned(),
+                refresh_token: None,
+                client_id: Some("cid".to_owned()),
+                expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
+                scope: Some("personal:read".to_owned()),
+                auth_mode: "oauth_pkce".to_owned(),
+                device_id: "mac".to_owned(),
+                updated_at: None,
+                granted_scopes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                seen_paths.push(path.clone());
+
+                let (status_line, body_json) = if path.starts_with("/personal/v1/profile/advisor") {
+                    ("200 OK", json!({ "ok": true, "state": "missing" }))
+                } else if path.starts_with("/personal/v1/views/portfolio") {
+                    (
+                        "404 Not Found",
+                        json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "legacy mock" } }),
+                    )
+                } else if path.starts_with("/personal/v1/portfolio/workspace?from=2021-05-10") {
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "revision": "rev_full_2021",
+                                "period": { "start": "2021-05-10", "end": "2026-12-06" },
+                                "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                                "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                                "contributions": {
+                                    "state": "complete",
+                                    "rows": [
+                                        { "symbol": "VNM", "realized_pnl": 48_000_000.0, "cash_dividends": 3_000_000.0, "broker_costs": -250_000.0 }
+                                    ]
+                                }
+                            }
+                        }),
+                    )
+                } else if path.starts_with("/personal/v1/portfolio/workspace") {
+                    // Simulated Doraemi YTD clamping bug when `from` is omitted
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "revision": "rev_ytd_clamped",
+                                "period": { "start": "2026-01-01", "end": "2026-12-06" },
+                                "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                                "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                                "contributions": {
+                                    "state": "complete",
+                                    "rows": [
+                                        { "symbol": "VNM", "realized_pnl": 0.0, "cash_dividends": 3_000_000.0, "broker_costs": 0.0 }
+                                    ]
+                                }
+                            }
+                        }),
+                    )
+                } else if path.starts_with("/personal/v1/portfolio/transactions") {
+                    (
+                        "200 OK",
+                        json!({ "ok": true, "meta": { "max_pages": 1 }, "data": { "items": [] } }),
+                    )
+                } else {
+                    ("200 OK", json!({ "ok": true, "data": [] }))
+                };
+
+                let body_str = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            seen_paths
+        });
+
+        let bundle = sync_personal_portfolio_from_doraemi(
+            Some((&sumi_vault, &yumeko_vault)),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let seen_paths = server.await.unwrap();
+
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p == "/personal/v1/views/portfolio?preset=all&granularity=yearly"),
+            "Must try /personal/v1/views/portfolio?preset=all&granularity=yearly first!"
+        );
+        assert!(
+            !seen_paths
+                .iter()
+                .any(|p| p.contains("workspace?from=1990") || p.contains("workspace?from=2020")),
+            "FORBIDDEN TRAP: Must NEVER pass pre-opening dates (1990/2020) to /portfolio/workspace! Paths: {seen_paths:?}"
+        );
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p == "/personal/v1/portfolio/workspace?from=2021-05-10&granularity=yearly"),
+            "Must re-query workspace with exact policy.opening_date! Paths: {seen_paths:?}"
+        );
+        assert_eq!(bundle.workspace.period_start.as_deref(), Some("2021-05-10"));
+        assert_eq!(
+            bundle.workspace.contributions[0].realized_pnl_vnd,
+            Some(48_000_000.0)
+        );
+    }
+
+    #[test]
+    fn b5_migrated_bsr_prefers_newest_hose_timestamp_over_longer_upcom_and_scales_splits_readonly()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_db = tmp.path().join("sumi_market.db");
+        {
+            let store = SqliteMarketStore::open(&mkt_db).unwrap();
+            let upcom_bsr = SymbolKey::new("UPCOM", "BSR").unwrap();
+            let hose_bsr = SymbolKey::new("HOSE", "BSR").unwrap();
+
+            // UPCOM:BSR has MORE bars (120 older bars ending day 119) at pre-split 44,000 Splits / 44,000 Unadjusted
+            let base_ms = 1_700_000_000_000_i64;
+            let upcom_bars: Vec<OhlcvBar> = (0..120)
+                .map(|i| {
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        43_500.0,
+                        44_500.0,
+                        43_200.0,
+                        44_000.0,
+                        5_000_000.0,
+                    )
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&upcom_bsr, Interval::D1, Adjustment::Splits),
+                    &upcom_bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&upcom_bsr, Interval::D1, Adjustment::Unadjusted),
+                    &upcom_bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+
+            // HOSE:BSR has FEWER bars (40 newer bars starting day 125) and underwent a 2:1 post-migration split
+            // (`Close_splits = 22,000`, `Close_unadjusted = 44,000` -> `k_canon = 0.5` while `k_legacy = 1.0`)
+            let hose_splits: Vec<OhlcvBar> = (125..165)
+                .map(|i| {
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        21_800.0,
+                        22_400.0,
+                        21_600.0,
+                        22_000.0,
+                        8_000_000.0,
+                    )
+                })
+                .collect();
+            let hose_unadj: Vec<OhlcvBar> = (125..165)
+                .map(|i| {
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        43_600.0,
+                        44_800.0,
+                        43_200.0,
+                        44_000.0,
+                        4_000_000.0,
+                    )
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hose_bsr, Interval::D1, Adjustment::Splits),
+                    &hose_splits,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hose_bsr, Interval::D1, Adjustment::Unadjusted),
+                    &hose_unadj,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let sha_before = crate::paths::sha256_file_hex(&mkt_db).unwrap();
+        let ro_store = SqliteMarketStore::open_readonly(&mkt_db).unwrap();
+
+        let resolved = resolve_and_stitch_migrated_vn_symbol("BSR", Some(&ro_store));
+        assert_eq!(
+            resolved.ticker(),
+            "HOSE:BSR",
+            "BSR must resolve to HOSE:BSR (newest bar timestamp), NOT UPCOM:BSR (more legacy bars)!"
+        );
+
+        let stitched_splits =
+            query_stitched_d1_bars_readonly(&ro_store, &resolved, Adjustment::Splits, 500);
+        assert_eq!(stitched_splits.len(), 160);
+        // Legacy UPCOM Splits close (44,000) must be scaled by k_canon/k_legacy = 0.5 -> 22,000 (0 fake price jump!)
+        assert!(
+            (stitched_splits[119].close - 22_000.0).abs() < 1.0,
+            "Pre-migration UPCOM Splits bar must be boundary-scaled to 22,000, got {}",
+            stitched_splits[119].close
+        );
+        assert!((stitched_splits[120].close - 22_000.0).abs() < 1.0);
+
+        let sha_after = crate::paths::sha256_file_hex(&mkt_db).unwrap();
+        assert_eq!(
+            sha_before, sha_after,
+            "Read-only migration resolution & stitching must write 0 bytes to sumi_market.db!"
+        );
+    }
+
+    #[test]
+    fn b1_sub_1000_vnd_cw_never_inflates_1000x_and_transfer_or_null_semantics_follow_doraemon() {
+        let raw = json!({
+            "ok": true,
+            "meta": { "max_pages": 1 },
+            "data": {
+                "amount_semantics": "included_in_trade_settlement",
+                "items": [
+                    // 1. Sub-1,000 VND Covered Warrant (`450 VND` per CW, Doraemon sends price in VND!)
+                    {
+                        "id": 901,
+                        "date": "2025-02-10",
+                        "order_type": "BUY",
+                        "symbol": "CHPG2408",
+                        "volume": 10000,
+                        "price": 450,
+                        "amount": 4_506_750.0,
+                        "fee": 6_750.0,
+                        "pit": 0.0,
+                        "amount_semantics": null
+                    },
+                    {
+                        "id": 902,
+                        "date": "2025-02-20",
+                        "order_type": "SELL",
+                        "symbol": "CHPG2408",
+                        "volume": 10000,
+                        "price": 620,
+                        "amount": 6_184_500.0,
+                        "fee": 9_300.0,
+                        "pit": 6_200.0,
+                        "amount_semantics": ""
+                    },
+                    // 2. Price == 0 fallback on TRANSFER_IN (`khác -> amount` per Doraemon `transactions_dividends.rs:177`)
+                    {
+                        "id": 903,
+                        "date": "2025-03-01",
+                        "order_type": "TRANSFER_IN",
+                        "symbol": "FPT",
+                        "volume": 1000,
+                        "price": 0,
+                        "amount": 120_000_000.0,
+                        "fee": 50_000.0,
+                        "pit": 0.0,
+                        "amount_semantics": null
+                    },
+                    // 3. Price == 0 fallback on BUY with row-level `""` amount_semantics still defaults to settlement reversal
+                    {
+                        "id": 904,
+                        "date": "2025-03-05",
+                        "order_type": "BUY",
+                        "symbol": "SSI",
+                        "volume": 1000,
+                        "price": 0,
+                        "amount": 25_037_500.0,
+                        "fee": 37_500.0,
+                        "pit": 0.0,
+                        "amount_semantics": ""
+                    }
+                ]
+            }
+        });
+        let (rows, _) = parse_transactions_page(&raw, None, 1_750_000_000_000);
+        assert_eq!(rows.len(), 4);
+        // CW 450 VND * 10,000 = 4,500,000 VND (NOT 4,500,000,000!)
+        assert_eq!(rows[0].price_vnd, 450.0);
+        assert_eq!(rows[0].gross_amount_vnd, 4_500_000.0);
+        assert_eq!(rows[1].price_vnd, 620.0);
+        assert_eq!(rows[1].gross_amount_vnd, 6_200_000.0);
+        // TRANSFER_IN with price == 0 preserves `amount` (`120_000_000.0`)
+        assert_eq!(rows[2].gross_amount_vnd, 120_000_000.0);
+        // BUY with price == 0 and `""` amount_semantics reverses settlement fee cleanly
+        assert_eq!(rows[3].gross_amount_vnd, 25_000_000.0);
+    }
+
+    #[test]
+    fn b5_multi_hop_migration_upcom_to_hnx_to_hose_chains_intermediate_splits_without_cliff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_db = tmp.path().join("sumi_multi_hop.db");
+        {
+            let store = SqliteMarketStore::open(&mkt_db).unwrap();
+            let upcom = SymbolKey::new("UPCOM", "MHP").unwrap();
+            let hnx = SymbolKey::new("HNX", "MHP").unwrap();
+            let hose = SymbolKey::new("HOSE", "MHP").unwrap();
+            let base_ms = 1_650_000_000_000_i64;
+
+            // Hop 1 (`UPCOM`, days 0..40): pre-any-split 40,000 Splits / 40,000 Unadjusted
+            let upcom_bars: Vec<OhlcvBar> = (0..40)
+                .map(|i| {
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        40_000.0,
+                        40_500.0,
+                        39_500.0,
+                        40_000.0,
+                        500_000.0,
+                    )
+                })
+                .collect();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&upcom, Interval::D1, adj),
+                        &upcom_bars,
+                        "seed",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+
+            // Hop 2 (`HNX`, days 41..80): 2:1 split at day 60!
+            // Days 41..59: Unadjusted = 40,000, Splits = 20,000 (`k = 0.5`)
+            // Days 60..79: Unadjusted = 30,000, Splits = 30,000 (`k = 1.0`)
+            let mut hnx_splits = Vec::new();
+            let mut hnx_unadj = Vec::new();
+            for i in 41..80 {
+                let ts = base_ms + i * 86_400_000;
+                if i < 60 {
+                    hnx_splits.push(OhlcvBar::new(
+                        ts,
+                        20_000.0,
+                        20_200.0,
+                        19_800.0,
+                        20_000.0,
+                        1_000_000.0,
+                    ));
+                    hnx_unadj.push(OhlcvBar::new(
+                        ts, 40_000.0, 40_400.0, 39_600.0, 40_000.0, 500_000.0,
+                    ));
+                } else {
+                    hnx_splits.push(OhlcvBar::new(
+                        ts,
+                        30_000.0,
+                        30_300.0,
+                        29_700.0,
+                        30_000.0,
+                        1_000_000.0,
+                    ));
+                    hnx_unadj.push(OhlcvBar::new(
+                        ts,
+                        30_000.0,
+                        30_300.0,
+                        29_700.0,
+                        30_000.0,
+                        1_000_000.0,
+                    ));
+                }
+            }
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hnx, Interval::D1, Adjustment::Splits),
+                    &hnx_splits,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hnx, Interval::D1, Adjustment::Unadjusted),
+                    &hnx_unadj,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+
+            // Hop 3 (`HOSE`, days 81..120): ANOTHER 2:1 split at day 100!
+            // Days 81..99: Unadjusted = 30,000, Splits = 15,000 (`k = 0.5`)
+            // Days 100..119: Unadjusted = 20,000, Splits = 20,000 (`k = 1.0`)
+            let mut hose_splits = Vec::new();
+            let mut hose_unadj = Vec::new();
+            for i in 81..120 {
+                let ts = base_ms + i * 86_400_000;
+                if i < 100 {
+                    hose_splits.push(OhlcvBar::new(
+                        ts,
+                        15_000.0,
+                        15_200.0,
+                        14_800.0,
+                        15_000.0,
+                        2_000_000.0,
+                    ));
+                    hose_unadj.push(OhlcvBar::new(
+                        ts,
+                        30_000.0,
+                        30_400.0,
+                        29_600.0,
+                        30_000.0,
+                        1_000_000.0,
+                    ));
+                } else {
+                    hose_splits.push(OhlcvBar::new(
+                        ts,
+                        20_000.0,
+                        20_200.0,
+                        19_800.0,
+                        20_000.0,
+                        2_000_000.0,
+                    ));
+                    hose_unadj.push(OhlcvBar::new(
+                        ts,
+                        20_000.0,
+                        20_200.0,
+                        19_800.0,
+                        20_000.0,
+                        2_000_000.0,
+                    ));
+                }
+            }
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hose, Interval::D1, Adjustment::Splits),
+                    &hose_splits,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&hose, Interval::D1, Adjustment::Unadjusted),
+                    &hose_unadj,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let ro_store = SqliteMarketStore::open_readonly(&mkt_db).unwrap();
+        let resolved = resolve_and_stitch_migrated_vn_symbol("MHP", Some(&ro_store));
+        assert_eq!(resolved.ticker(), "HOSE:MHP");
+
+        let stitched =
+            query_stitched_d1_bars_readonly(&ro_store, &resolved, Adjustment::Splits, 500);
+        assert_eq!(stitched.len(), 118); // 40 + 39 + 39
+        // UPCOM last bar (idx 39, raw 40,000 across TWO 2:1 splits -> 40,000 * 0.25 = 10,000) MUST match HNX first bar (idx 40, 20,000 * 0.5 = 10,000)!
+        assert!(
+            (stitched[39].close - 10_000.0).abs() < 1.0,
+            "UPCOM pre-two-splits close must chain to 10,000 (0.25x), got {}",
+            stitched[39].close
+        );
+        assert!((stitched[40].close - 10_000.0).abs() < 1.0);
+        // HNX last bar (idx 78, 30,000 * 0.5 = 15,000) MUST match HOSE first bar (idx 79, 15,000)!
+        assert!((stitched[78].close - 15_000.0).abs() < 1.0);
+        assert!((stitched[79].close - 15_000.0).abs() < 1.0);
     }
 }

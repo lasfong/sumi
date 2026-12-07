@@ -10,6 +10,7 @@ export const SessionDebriefModal: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const replay = useWorkspaceStore((s) => s.replay)
+  const completeDojoPracticeSession = useWorkspaceStore((s) => s.completeDojoPracticeSession)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
@@ -33,12 +34,29 @@ export const SessionDebriefModal: React.FC = () => {
         .then(([rep, sc]) => {
           setReport(rep)
           setDojoCard(sc)
+          const nonBlindFinishedOrTraded =
+            Boolean(replay?.active) &&
+            !replay?.blindDrill?.enabled &&
+            (replay?.status === 'Completed' || (sc?.evaluatedTrades ?? rep?.closed_trades ?? 0) > 0)
+          if (sc && nonBlindFinishedOrTraded) {
+            void completeDojoPracticeSession()
+          }
         })
         .finally(() => setLoading(false))
     } else if (dlg.open) {
       dlg.close()
     }
-  }, [open, replay?.ticker, replay?.interval, activePane.ticker, activePane.interval])
+  }, [
+    open,
+    replay?.active,
+    replay?.status,
+    replay?.blindDrill?.enabled,
+    replay?.ticker,
+    replay?.interval,
+    activePane.ticker,
+    activePane.interval,
+    completeDojoPracticeSession,
+  ])
 
   useEffect(() => {
     const dlg = dialogRef.current

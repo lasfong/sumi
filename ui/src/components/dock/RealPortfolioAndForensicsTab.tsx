@@ -26,6 +26,7 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
+  const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
@@ -45,7 +46,9 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
   const handleUpgradePersonalScopeOauth = async () => {
     setOauthBusy(true)
     try {
-      await api.syncDoraemiLoginOauth(null)
+      const latestSync = syncStatus ?? (await api.syncGetStatus().catch(() => null))
+      const preferredBaseUrl = latestSync?.doraemiTransport?.baseUrl?.trim() || null
+      await api.syncDoraemiLoginOauth(preferredBaseUrl)
       await syncRealPortfolioNow(true)
     } catch (err) {
       pushToast('error', `Nâng cấp quyền personal:read lỗi: ${String(err)}`)

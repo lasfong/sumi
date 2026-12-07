@@ -1282,6 +1282,13 @@ impl PooledAgyAcpWorker {
             .map_or_else(AcpSessionCatalog::default, |w| w.catalog.clone())
     }
 
+    pub async fn invalidate_session(&self, thread_key: &str) {
+        let mut guard = self.inner.lock().await;
+        if let Some(worker) = guard.as_mut() {
+            worker.sessions_by_thread.remove(thread_key);
+        }
+    }
+
     pub async fn resume_persisted_session(
         &self,
         thread_key: &str,
@@ -1313,6 +1320,29 @@ impl PooledAgyAcpWorker {
         &self,
         thread_key: &str,
         system_preamble_once: &str,
+        user_prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+    ) -> Result<(String, Vec<String>, AcpSessionCatalog), AcpError> {
+        self.run_prompt_turn_with_new_session_context(
+            thread_key,
+            system_preamble_once,
+            None,
+            user_prompt,
+            model,
+            thought_level,
+        )
+        .await
+    }
+
+    /// Extended ACP prompt turn that attaches `new_session_dialogue_xml` (`<recent_companion_dialogue>`)
+    /// strictly when opening a new ACP session (`is_new_session == true`, e.g. after app restart or
+    /// worker respawn) while keeping `system_preamble_once` byte-stable (`[B7]`).
+    pub async fn run_prompt_turn_with_new_session_context(
+        &self,
+        thread_key: &str,
+        system_preamble_once: &str,
+        new_session_dialogue_xml: Option<&str>,
         user_prompt: &str,
         model: Option<&str>,
         thought_level: Option<&str>,
@@ -1388,12 +1418,21 @@ impl PooledAgyAcpWorker {
                 .await;
         }
 
+        let dialogue_prefix = if is_new_session {
+            new_session_dialogue_xml
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(String::new, |xml| format!("{xml}\n\n"))
+        } else {
+            String::new()
+        };
+
         let full_prompt = if is_new_session && !system_preamble_once.is_empty() {
             format!(
-                "{system_preamble_once}\n\n---\n\n# YÊU CẦU HIỆN TẠI TỪ CHỦ HỆ THỐNG\n{user_prompt}"
+                "{system_preamble_once}\n\n---\n\n# YÊU CẦU HIỆN TẠI TỪ CHỦ HỆ THỐNG\n{dialogue_prefix}{user_prompt}"
             )
         } else {
-            user_prompt.to_owned()
+            format!("{dialogue_prefix}{user_prompt}")
         };
 
         let (mut tx, mut rx) = mpsc::unbounded_channel();

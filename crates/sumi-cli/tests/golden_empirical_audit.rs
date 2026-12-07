@@ -619,7 +619,7 @@ fn golden_05_indicator_parity_skills_blind_lock_and_dojo_diagnostics() {
         "Rust indicator output must match shared TS == Rust golden parity vector 100%"
     );
 
-    // 2. Verify all 12 canonical SKILL.md files are enriched to `80..=150` lines AND stay `<= 6 KB` via MCP
+    // 2. Verify all 14 canonical SKILL.md files are enriched to `80..=150` lines AND stay `<= 6 KB` via MCP
     let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -935,7 +935,7 @@ console.log(`PARITY_OK:${totalBars}`);
         assert!(String::from_utf8_lossy(&out.stdout).contains("PARITY_OK:"));
     }
 
-    // 2. All 20/20 MCP Tools <= 6 KB Valid JSON (`BUG-V32-012` + `Chặng 5A`)
+    // 2. All 24 MCP Tools (incl. 20 core quantitative tools) <= 6 KB Valid JSON (`BUG-V32-012` + `Chặng 5A`)
     let all_20_calls = [
         ("sumi_kt01_analyze_symbol", json!({"ticker": "HOSE:FPT"})),
         ("sumi_mtf_screen", json!({"scope": "QMV30", "limit": 15})),
@@ -1415,7 +1415,7 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
 /// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
 #[test]
 fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.4.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.4.1");
 
     // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2010,4 +2010,166 @@ fn golden_10_v331_operational_hardening_8q_bctc_splice_280d_evasion_veto_and_sin
         Some(500 * 86_400),
     );
     assert!(ev_stale.stale_or_missing_bctc_veto && !ev_stale.u6_passed);
+}
+
+#[test]
+fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_db() {
+    use chrono::NaiveDate;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use sumi_data::{Adjustment, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey};
+
+    fn hash_tree(root: &std::path::Path) -> BTreeMap<String, (u64, String)> {
+        fn walk(
+            base: &std::path::Path,
+            cur: &std::path::Path,
+            out: &mut BTreeMap<String, (u64, String)>,
+        ) {
+            if let Ok(rd) = std::fs::read_dir(cur) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(base, &p, out);
+                    } else if p.is_file() {
+                        let bytes = std::fs::read(&p).unwrap_or_default();
+                        let mut h = Sha256::new();
+                        h.update(&bytes);
+                        let rel = p
+                            .strip_prefix(base)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.insert(rel, (bytes.len() as u64, hex::encode(h.finalize())));
+                    }
+                }
+            }
+        }
+        let mut m = BTreeMap::new();
+        walk(root, root, &mut m);
+        m
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("sumi-data");
+    let cfg_dir = tmp.path().join("sumi-config");
+    let brain_dir = data_dir.join("agent_brain");
+    std::fs::create_dir_all(&brain_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    let mkt_db = data_dir.join("sumi_market.db");
+    {
+        let store = SqliteMarketStore::open(&mkt_db).unwrap();
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        for (ex, tk, px0) in [("HOSE", "FPT", 120_000.0), ("HOSE", "VNINDEX", 1_260.0)] {
+            let sym = SymbolKey::new(ex, tk).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    ex,
+                    tk,
+                    tk == "VNINDEX",
+                ))
+                .unwrap();
+            let bars: Vec<OhlcvBar> = (0..180_i64)
+                .map(|i| {
+                    let p = px0 + (i as f64) * (px0 * 0.001);
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        p * 0.996,
+                        p * 1.008,
+                        p * 0.992,
+                        p,
+                        1_500_000.0 + ((i * 19) % 7) as f64 * 250_000.0,
+                    )
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+    }
+    {
+        let conn = rusqlite::Connection::open(&mkt_db).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .unwrap();
+    }
+
+    // Legacy `v3.3.1`-schema SQLite DB without any of the 8 `v3.4.0` tables!
+    let mem_db = brain_dir.join("sumi_agent_memory.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&mem_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE knowledge_chunks (chunk_id TEXT PRIMARY KEY, doc_path TEXT NOT NULL, module_tag TEXT NOT NULL, heading TEXT NOT NULL, content TEXT NOT NULL, content_sha256 TEXT NOT NULL);
+             CREATE VIRTUAL TABLE knowledge_chunks_fts USING fts5(chunk_id UNINDEXED, module_tag, heading, content, tokenize = 'unicode61 remove_diacritics 2');
+             CREATE TABLE agent_decisions (decision_id TEXT PRIMARY KEY, actor TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL, decision_date TEXT NOT NULL, strategy_id TEXT NOT NULL, stance TEXT NOT NULL, entry_price REAL, stop_loss REAL, target_price REAL, thesis_summary TEXT NOT NULL, fox_advocate TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+             CREATE TABLE agent_settled_outcomes (outcome_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, horizon_tag TEXT NOT NULL, resolved_date TEXT NOT NULL, realized_r REAL NOT NULL, max_favorable_r REAL NOT NULL, max_adverse_r REAL NOT NULL, discipline_score REAL NOT NULL, outcome_note TEXT NOT NULL);
+             CREATE TABLE agent_lessons (lesson_id TEXT PRIMARY KEY, decision_id TEXT, symbol TEXT, pattern_tag TEXT NOT NULL, created_date TEXT NOT NULL, resolved_date TEXT NOT NULL, lesson_markdown TEXT NOT NULL, status TEXT NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    let before_snap = hash_tree(tmp.path());
+
+    let sumi_bin = env!("CARGO_BIN_EXE_sumi");
+    let mut child = Command::new(sumi_bin)
+        .arg("mcp")
+        .env("SUMI_MCP_READONLY", "1")
+        .env("SUMI_DATA_DIR", &data_dir)
+        .env("SUMI_CONFIG_DIR", &cfg_dir)
+        .env("SUMI_MARKET_DB", &mkt_db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sumi mcp under SUMI_MCP_READONLY=1");
+
+    let calls = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sumi_user_real_portfolio","arguments":{"as_of":"2025-06-01"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sumi_user_trade_history_forensics","arguments":{"as_of":"2025-06-01"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sumi_pretrade_mistake_guard","arguments":{"symbol":"HOSE:FPT","entry_price":135000,"quantity":500}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sumi_routine_and_checklist","arguments":{"action":"status","now_utc_ms":1756265400000_i64}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sumi_knowledge_search","arguments":{"query":"Keylevel","module":"guide"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sumi_skill_view","arguments":{"skill_name":"sumi-app-onboarding-mentor"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sumi_memory_recall_and_record","arguments":{"action":"recall","symbol":"HOSE:FPT"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sumi_dojo_step_session","arguments":{"symbol":"HOSE:FPT","autonomous_scenarios":1}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sumi_export_kt01_verdict","arguments":{"ticker":"HOSE:FPT"}}}),
+    ];
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for c in &calls {
+            writeln!(stdin, "{c}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait sumi mcp");
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+        .collect();
+    assert_eq!(lines.len(), calls.len());
+    for resp in &lines {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "Subprocess SUMI_MCP_READONLY=1 call failed on v3.3.1 DB: {resp}"
+        );
+    }
+
+    let after_snap = hash_tree(tmp.path());
+    assert_eq!(
+        before_snap, after_snap,
+        "Subprocess `sumi mcp` with SUMI_MCP_READONLY=1 MUST cause 0-byte disk mutation!"
+    );
 }

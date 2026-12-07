@@ -2563,6 +2563,10 @@ export interface HumanVsAgentArenaReportDto {
   verdictVi: string
   humanMarkers: ArenaTradeMarkerDto[]
   agentMarkers: ArenaTradeMarkerDto[]
+  userTradesCountForSymbol?: number
+  tradeMarkers?: ArenaTradeMarkerDto[]
+  portfolioReferenceHuman?: ArenaSideMetricsDto | null
+  coachingInsight?: string
 }
 
 export interface SkillCompactEntryDto {
@@ -3198,6 +3202,7 @@ export interface RealPortfolioWorkspaceSnapshotDto {
   marketValueVnd: number
   openingDate: string | null
   openingCashVnd: number | null
+  periodStart?: string | null
   annualTable: RealAnnualPerformanceRowDto[]
   advisorProfile: AdvisorProfileSyncDto
   syncedAtMs: number
@@ -3354,6 +3359,9 @@ export interface PreTradeGuardQueryDto {
   stopLoss?: number | null
   targetPrice?: number | null
   quantity?: number | null
+  accountEquityVnd?: number | null
+  maxPositionPct?: number | null
+  pricePlane?: 'raw' | 'splits' | string | null
   nineBallCeiling?: string
   guardChangeAlert?: boolean
   asOf?: string | null

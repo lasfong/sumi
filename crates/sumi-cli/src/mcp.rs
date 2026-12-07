@@ -1,15 +1,15 @@
 //! JSON-RPC 2.0 stdio MCP Server (`sumi-mcp`, `protocolVersion = "2025-03-26"`).
 //!
-//! Exposes 20 quantitative tools (`5` `v3.1.0` `KT01` workstation tools preserved 100% intact +
-//! `15` `< 6 KB` `Sumi Agent` `v3.3.1` Unified QMV × Medio × Nukida × PIT-BCTC tools) to `agy acp`, Yumeko
-//! agents, Claude, and Codex.
+//! Exposes 24 quantitative & personal coaching tools (`5` `v3.1.0` `KT01` workstation tools preserved
+//! 100% intact + `15` `< 6 KB` `Sumi Agent` Unified QMV × Medio × Nukida × PIT-BCTC tools + `4` `< 6 KB`
+//! Personal Trading Coach tools) to `agy acp`, Yumeko agents, Claude, and Codex.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::agent_tools::{MAX_AGENT_MCP_BYTES, dispatch_agent_mcp_tool};
+use crate::agent_tools::{MAX_AGENT_MCP_BYTES, dispatch_agent_mcp_tool, is_mcp_readonly_mode};
 use crate::engine::{
     BacktestCliParams, ScreenCliParams, analyze_kt01_headless, compute_breadth_rrg_headless,
     export_kt01_headless, run_backtest_headless, run_mtf_screen_headless,
@@ -511,6 +511,9 @@ pub fn mcp_tool_definitions() -> Value {
                     "stop_loss": { "type": "number" },
                     "target_price": { "type": "number" },
                     "quantity": { "type": "number" },
+                    "account_equity_vnd": { "type": "number", "description": "Optional custom NAV equity denominator from Trade Planner (VND)" },
+                    "max_position_pct": { "type": "number", "description": "Optional custom max single-symbol allocation (% NAV, default 20%)" },
+                    "price_plane": { "type": "string", "enum": ["raw", "splits"], "description": "Price plane of supplied entry/sl/tp (`splits` chart vs `raw` VND)" },
                     "nine_ball_ceiling": { "type": "string", "description": "Optional override; omit to auto-compute live causal QMV 9-Ball ceiling" },
                     "guard_change_alert": { "type": "boolean", "description": "Optional override; omit to auto-compute live Đổi gác alert" },
                     "as_of": { "type": "string" }
@@ -546,7 +549,7 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
-/// Guarantees every MCP tool response (`20/20` tools) serializes to **100% valid JSON**
+/// Guarantees every MCP tool response (`24/24` tools) serializes to **100% valid JSON**
 /// strictly `<= max_bytes` (`BUG-V32-012`), never slicing mid-token.
 fn shrink_json_value_step(v: &mut Value, max_arr_len: usize, max_str_bytes: usize) {
     match v {
@@ -773,6 +776,19 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Thiếu tham số bắt buộc `ticker`".to_owned())?;
             let as_of = args.get("as_of").and_then(Value::as_str);
+            if is_mcp_readonly_mode() {
+                let out = analyze_kt01_headless(ticker, as_of, market_db_override, None)?;
+                let verdict_val = compact_kt01_verdict_value(
+                    serde_json::to_value(&out.verdict).map_err(|e| e.to_string())?,
+                );
+                return Ok(json!({
+                    "advisoryOnly": true,
+                    "persisted": false,
+                    "readonlyBlocked": true,
+                    "note": "SUMI_MCP_READONLY=1 đang bật: tính kết luận KT01 trong RAM và bỏ qua ghi tệp lên đĩa (0-byte write).",
+                    "verdict": verdict_val
+                }));
+            }
             let copy_drop = args
                 .get("copy_to_yumeko_dropzone")
                 .and_then(Value::as_bool)
@@ -1498,5 +1514,838 @@ mod tests {
         )
         .unwrap();
         assert_eq!(routine_json["nineBallCeilingCode"], "0/3");
+    }
+
+    fn snapshot_dir_files_sha256(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, (u64, String)> {
+        use sha2::{Digest, Sha256};
+
+        fn walk(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<String, (u64, String)>,
+        ) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if p.is_file() {
+                    let bytes = std::fs::read(&p).unwrap_or_default();
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    let digest = hex::encode(hasher.finalize());
+                    let rel = p
+                        .strip_prefix(base)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.insert(rel, (bytes.len() as u64, digest));
+                }
+            }
+        }
+
+        let mut map = std::collections::BTreeMap::new();
+        walk(root, root, &mut map);
+        map
+    }
+
+    #[test]
+    fn b6_readonly_mcp_enforces_zero_byte_disk_mutation_across_all_24_tools_on_v331_and_empty_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_b6_market.db");
+        {
+            let store = SqliteMarketStore::open(&db_path).unwrap();
+            let base_ms = NaiveDate::from_ymd_opt(2025, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis();
+            for (ex, tk, base_px) in [
+                ("HOSE", "FPT", 110_000.0),
+                ("HOSE", "VNINDEX", 1_250.0),
+                ("HNX", "VN30F1!", 1_310.0),
+            ] {
+                let sym = SymbolKey::new(ex, tk).unwrap();
+                store
+                    .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                        ex,
+                        tk,
+                        tk == "VNINDEX",
+                    ))
+                    .unwrap();
+                let bars: Vec<OhlcvBar> = (0..200_i64)
+                    .map(|i| {
+                        let wave = ((i as f64) * 0.23).sin() * (base_px * 0.015);
+                        let p = base_px + (i as f64) * (base_px * 0.0012) + wave;
+                        OhlcvBar::new(
+                            base_ms + i * 86_400_000,
+                            p * 0.996,
+                            p * 1.008,
+                            p * 0.992,
+                            p,
+                            1_600_000.0,
+                        )
+                    })
+                    .collect();
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                        &bars,
+                        "seed",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+        // Flush WAL into main single file so file inventory & SHA-256 are 100% deterministic
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+
+        // Create an authentic `v3.3.1`-schema `sumi_agent_memory.sqlite` WITHOUT any of the 8 `v3.4.0` tables!
+        let v331_data_dir = tmp.path().join("v331_data");
+        let v331_brain_dir = v331_data_dir.join("agent_brain");
+        std::fs::create_dir_all(&v331_brain_dir).unwrap();
+        let v331_mem_db = v331_brain_dir.join("sumi_agent_memory.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&v331_mem_db).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA journal_mode = DELETE;
+                CREATE TABLE knowledge_chunks (
+                    chunk_id       TEXT PRIMARY KEY,
+                    doc_path       TEXT NOT NULL,
+                    module_tag     TEXT NOT NULL,
+                    heading        TEXT NOT NULL,
+                    content        TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE knowledge_chunks_fts USING fts5(
+                    chunk_id UNINDEXED,
+                    module_tag,
+                    heading,
+                    content,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                INSERT INTO knowledge_chunks VALUES (
+                    'agent_pack/CONSTITUTION.md#000',
+                    'agent_pack/CONSTITUTION.md',
+                    'constitution',
+                    'Hiến Pháp',
+                    'Kỷ luật 9 Quả Bóng và Keylevel Medio',
+                    'sha_v331_seed'
+                );
+                INSERT INTO knowledge_chunks_fts VALUES (
+                    'agent_pack/CONSTITUTION.md#000',
+                    'constitution',
+                    'Hiến Pháp',
+                    'Kỷ luật 9 Quả Bóng và Keylevel Medio'
+                );
+                CREATE TABLE agent_decisions (
+                    decision_id    TEXT PRIMARY KEY,
+                    actor          TEXT NOT NULL,
+                    symbol         TEXT NOT NULL,
+                    interval       TEXT NOT NULL,
+                    decision_date  TEXT NOT NULL,
+                    strategy_id    TEXT NOT NULL,
+                    stance         TEXT NOT NULL,
+                    entry_price    REAL,
+                    stop_loss      REAL,
+                    target_price   REAL,
+                    thesis_summary TEXT NOT NULL,
+                    fox_advocate   TEXT NOT NULL,
+                    created_at_ms  INTEGER NOT NULL
+                );
+                INSERT INTO agent_decisions VALUES (
+                    'dec_v331_1', 'sumi_agent', 'HOSE:FPT', '1D', '2025-05-10', 'S10', 'BUY',
+                    120000.0, 114000.0, 136000.0, 'Tam Hợp 123BO', 'Giữ SL Keylevel', 1746835200000
+                );
+                CREATE TABLE agent_settled_outcomes (
+                    outcome_id       TEXT PRIMARY KEY,
+                    decision_id      TEXT NOT NULL,
+                    horizon_tag      TEXT NOT NULL,
+                    resolved_date    TEXT NOT NULL,
+                    realized_r       REAL NOT NULL,
+                    max_favorable_r  REAL NOT NULL,
+                    max_adverse_r    REAL NOT NULL,
+                    discipline_score REAL NOT NULL,
+                    outcome_note     TEXT NOT NULL
+                );
+                CREATE TABLE agent_lessons (
+                    lesson_id       TEXT PRIMARY KEY,
+                    decision_id     TEXT,
+                    symbol          TEXT,
+                    pattern_tag     TEXT NOT NULL,
+                    created_date    TEXT NOT NULL,
+                    resolved_date   TEXT NOT NULL,
+                    lesson_markdown TEXT NOT NULL,
+                    status          TEXT NOT NULL
+                );
+                CREATE TABLE wfo_validation_runs (
+                    wfo_run_id        TEXT PRIMARY KEY,
+                    hypothesis_title  TEXT NOT NULL,
+                    playbook_id       TEXT NOT NULL,
+                    sample_trades     INTEGER NOT NULL,
+                    folds             INTEGER NOT NULL,
+                    wfe_pct           REAL NOT NULL,
+                    oos_profit_factor REAL NOT NULL,
+                    oos_max_dd_pct    REAL NOT NULL,
+                    constitution_ok   INTEGER NOT NULL,
+                    passed_gate       INTEGER NOT NULL,
+                    evidence_json     TEXT NOT NULL,
+                    created_at_ms     INTEGER NOT NULL
+                );
+                CREATE TABLE skill_evolution_proposals (
+                    proposal_id     TEXT PRIMARY KEY,
+                    skill_name      TEXT NOT NULL,
+                    wfo_run_id      TEXT NOT NULL,
+                    patch_markdown  TEXT NOT NULL,
+                    patch_sha256    TEXT NOT NULL,
+                    prev_sha256     TEXT,
+                    status          TEXT NOT NULL,
+                    created_at_ms   INTEGER NOT NULL,
+                    reviewed_at_ms  INTEGER
+                );
+                CREATE TABLE forward_shadow_scorecard (
+                    entry_id              TEXT PRIMARY KEY,
+                    seal_mode             TEXT NOT NULL,
+                    seal_date             TEXT NOT NULL,
+                    sealed_at_ms          INTEGER NOT NULL,
+                    ticker                TEXT NOT NULL,
+                    money_tier            TEXT NOT NULL,
+                    source_actor          TEXT NOT NULL,
+                    strategy_id           TEXT NOT NULL,
+                    verdict_kind          TEXT NOT NULL,
+                    order_type            TEXT NOT NULL,
+                    nine_ball_ceiling     TEXT NOT NULL,
+                    guard_change_alert    INTEGER NOT NULL,
+                    vnindex_matched_date  INTEGER NOT NULL,
+                    blackbox_provenance   TEXT NOT NULL,
+                    blackbox_stars        INTEGER NOT NULL,
+                    signal_close_price    REAL NOT NULL,
+                    planned_entry_price   REAL,
+                    stop_loss_price       REAL,
+                    target_tp1_price      REAL,
+                    dojo_discipline_score REAL NOT NULL,
+                    payload_sha256        TEXT NOT NULL,
+                    fill_status           TEXT NOT NULL DEFAULT 'PENDING',
+                    filled_date           TEXT,
+                    filled_price          REAL,
+                    ret_t3_net_pct        REAL,
+                    ret_t10_net_pct       REAL,
+                    ret_t20_net_pct       REAL,
+                    realized_r_t20        REAL,
+                    mfe_20d_pct           REAL,
+                    mae_20d_pct           REAL,
+                    veto_saved_loss       INTEGER NOT NULL DEFAULT 0,
+                    status_stage          TEXT NOT NULL DEFAULT 'OPEN_PENDING',
+                    last_graded_bar_date  TEXT
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let all_24_calls: Vec<(&str, Value)> = vec![
+            ("sumi_kt01_analyze_symbol", json!({"ticker": "HOSE:FPT"})),
+            ("sumi_mtf_screen", json!({"scope": "HOSE", "limit": 5})),
+            (
+                "sumi_run_backtest",
+                json!({"ticker": "HOSE:FPT", "preset": "qmv_s1"}),
+            ),
+            ("sumi_market_breadth_rrg", json!({})),
+            (
+                "sumi_export_kt01_verdict",
+                json!({"ticker": "HOSE:FPT", "copy_to_yumeko_dropzone": true}),
+            ),
+            ("sumi_market_topdown_radar", json!({})),
+            (
+                "sumi_symbol_6step_diagnosis",
+                json!({"symbol": "HOSE:FPT", "interval": "1D"}),
+            ),
+            ("sumi_symbol_fox_dna", json!({"symbol": "HOSE:FPT"})),
+            ("sumi_screener_scan", json!({"limit": 5})),
+            (
+                "sumi_strategy_fit_ranker",
+                json!({"symbol": "HOSE:FPT", "lookback_bars": 300}),
+            ),
+            (
+                "sumi_propose_trade_plan_overlay",
+                json!({"symbol": "HOSE:FPT", "strategy_id": "S10"}),
+            ),
+            (
+                "sumi_backtest_run",
+                json!({"symbol": "HOSE:FPT", "playbook": "S10"}),
+            ),
+            (
+                "sumi_wfo_and_ablation",
+                json!({"symbol": "HOSE:FPT", "playbook": "S10", "folds": 5, "persist_run": true}),
+            ),
+            (
+                "sumi_compare_with_user",
+                json!({"symbol": "HOSE:FPT", "user_playbook": "S4", "agent_playbook": "S10"}),
+            ),
+            (
+                "sumi_dojo_step_session",
+                json!({"symbol": "HOSE:FPT", "autonomous_scenarios": 1}),
+            ),
+            (
+                "sumi_knowledge_search",
+                json!({"query": "9 Quả Bóng", "module": "guide"}),
+            ),
+            (
+                "sumi_skill_view",
+                json!({"skill_name": "sumi-app-onboarding-mentor"}),
+            ),
+            (
+                "sumi_memory_recall_and_record",
+                json!({"action": "recall", "symbol": "HOSE:FPT"}),
+            ),
+            (
+                "sumi_skill_propose_evolution",
+                json!({"skill_name": "test-ro", "wfo_run_id": "wfo_1", "patch_markdown": "# Test"}),
+            ),
+            (
+                "sumi_pit_bctc_and_armed_orders",
+                json!({"symbol": "HOSE:FPT", "max_orders": 3}),
+            ),
+            ("sumi_user_real_portfolio", json!({"as_of": "2025-12-31"})),
+            (
+                "sumi_user_trade_history_forensics",
+                json!({"as_of": "2025-12-31"}),
+            ),
+            (
+                "sumi_pretrade_mistake_guard",
+                json!({"symbol": "HOSE:FPT", "entry_price": 125000.0, "quantity": 500.0}),
+            ),
+            (
+                "sumi_routine_and_checklist",
+                json!({"action": "status", "now_utc_ms": 1756265400000_i64}),
+            ),
+        ];
+        assert_eq!(all_24_calls.len(), 24);
+
+        // Snapshot exact file count, byte sizes, and SHA-256 digests BEFORE calling all 24 tools
+        let snap_before_v331 = snapshot_dir_files_sha256(tmp.path());
+
+        crate::agent_tools::with_test_mcp_readonly_mode(true, || {
+            let list_raw = handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                Some(&db_path),
+                Some(&v331_data_dir),
+            )
+            .unwrap();
+            let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+            assert_eq!(
+                list_val["result"]["tools"].as_array().unwrap().len(),
+                24,
+                "MCP server must expose all 24 tools"
+            );
+
+            for (idx, (tool_name, args)) in all_24_calls.iter().enumerate() {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 500 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                });
+                let raw =
+                    handle_jsonrpc_line(&req.to_string(), Some(&db_path), Some(&v331_data_dir))
+                        .unwrap();
+                let resp: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    resp["result"]["isError"], false,
+                    "Read-only v3.3.1 DB MCP call `{tool_name}` failed: {resp}"
+                );
+                let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    txt.len() <= MAX_AGENT_MCP_BYTES,
+                    "Tool `{tool_name}` exceeded 6KB budget: {}",
+                    txt.len()
+                );
+                let payload: Value = serde_json::from_str(txt).unwrap();
+                if *tool_name == "sumi_knowledge_search" {
+                    assert!(
+                        payload["hitCount"].as_u64().unwrap_or(0) > 0,
+                        "sumi_knowledge_search on v3.3.1 DB must supplement missing v3.4 guide hits from embedded RAM: {payload}"
+                    );
+                }
+                if *tool_name == "sumi_memory_recall_and_record" {
+                    assert_eq!(
+                        payload["decisions"].as_array().map(Vec::len),
+                        Some(1),
+                        "sumi_memory_recall_and_record must read seeded v3.3.1 agent_decisions row cleanly: {payload}"
+                    );
+                }
+            }
+
+            // Also verify mutating actions on `sumi_memory_recall_and_record` and `sumi_routine_and_checklist` polite-block with 0-byte write
+            for (tool_name, args) in [
+                (
+                    "sumi_memory_recall_and_record",
+                    json!({"action": "record_decision", "symbol": "HOSE:FPT"}),
+                ),
+                (
+                    "sumi_routine_and_checklist",
+                    json!({"action": "complete_step", "step": "step1"}),
+                ),
+                ("sumi_skill_view", json!({})),
+            ] {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 599,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                });
+                let raw =
+                    handle_jsonrpc_line(&req.to_string(), Some(&db_path), Some(&v331_data_dir))
+                        .unwrap();
+                let resp: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(resp["result"]["isError"], false);
+            }
+        });
+
+        let snap_after_v331 = snapshot_dir_files_sha256(tmp.path());
+        assert_eq!(
+            snap_before_v331, snap_after_v331,
+            "SUMI_MCP_READONLY=1 on v3.3.1 DB violated 0-byte disk invariant!"
+        );
+
+        // Scenario B: Completely non-existent `empty_data` directory (no SQLite DB at all)
+        let empty_data_dir = tmp.path().join("empty_brand_new_data");
+        crate::agent_tools::with_test_mcp_readonly_mode(true, || {
+            for (idx, (tool_name, args)) in all_24_calls.iter().enumerate() {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 700 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                });
+                let raw =
+                    handle_jsonrpc_line(&req.to_string(), Some(&db_path), Some(&empty_data_dir))
+                        .unwrap();
+                let resp: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    resp["result"]["isError"], false,
+                    "Read-only empty-dir MCP call `{tool_name}` failed: {resp}"
+                );
+            }
+        });
+        assert!(
+            !empty_data_dir.exists(),
+            "SUMI_MCP_READONLY=1 must not create `empty_brand_new_data` directory"
+        );
+        assert_eq!(
+            snap_before_v331,
+            snapshot_dir_files_sha256(tmp.path()),
+            "SUMI_MCP_READONLY=1 on empty dir violated 0-byte disk invariant!"
+        );
+    }
+
+    #[test]
+    fn b8_and_b9_pretrade_custom_equity_split_plane_and_arena_symbol_vs_portfolio_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_b8_b9_market.db");
+        let data_dir = tmp.path().join("b8_b9_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let base_ms = NaiveDate::from_ymd_opt(2024, 9, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let split_ms = NaiveDate::from_ymd_opt(2025, 3, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        // Seed FPT, HPG (with 2:1 split at 2025-03-01: pre-split RAW=40,000, Splits=20,000), SSI, and VNINDEX
+        for (tk, raw_pre, split_factor_pre) in [
+            ("FPT", 120_000.0, 1.0),
+            ("HPG", 40_000.0, 0.5),
+            ("SSI", 30_000.0, 1.0),
+            ("VNINDEX", 1_260.0, 1.0),
+        ] {
+            let sym = SymbolKey::new("HOSE", tk).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    "HOSE",
+                    tk,
+                    tk == "VNINDEX",
+                ))
+                .unwrap();
+            let mut split_bars = Vec::new();
+            let mut raw_bars = Vec::new();
+            for i in 0..240_i64 {
+                let ts = base_ms + i * 86_400_000;
+                let k = if ts < split_ms { split_factor_pre } else { 1.0 };
+                let raw_px = if ts < split_ms {
+                    raw_pre + (i as f64) * 20.0
+                } else {
+                    raw_pre * split_factor_pre + (i as f64) * 10.0
+                };
+                let adj_px = raw_px * k;
+                let vol = 1_500_000.0 + ((i * 37) % 11) as f64 * 280_000.0;
+                raw_bars.push(OhlcvBar::new(
+                    ts,
+                    raw_px * 0.995,
+                    raw_px * 1.01,
+                    raw_px * 0.99,
+                    raw_px,
+                    vol,
+                ));
+                split_bars.push(OhlcvBar::new(
+                    ts,
+                    adj_px * 0.995,
+                    adj_px * 1.01,
+                    adj_px * 0.99,
+                    adj_px,
+                    vol / k,
+                ));
+            }
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                    &split_bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+                    &raw_bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        // [B8.1 & B8.2]: Historical `as_of = 2025-01-15` on HPG (`k = 0.5`, Splits = 21,360, RAW = 42,720)
+        // Passing `price_plane: "splits"`, `entry_price: 21360`, `stop_loss: 20400`, `quantity: 10000` (213.6M VND)
+        // with custom `account_equity_vnd: 2_000_000_000` & `max_position_pct: 25.0`:
+        // - Projected weight MUST be `213.6M / 2,000M = 10.68%` (NOT `42.72%` vs `500M` -> NO false `M09`!)
+        // - `Splits` price MUST normalize cleanly to `RAW = 42,720` without `k^2` distortion!
+        let b8_large_raw = handle_jsonrpc_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 801,
+                "method": "tools/call",
+                "params": {
+                    "name": "sumi_pretrade_mistake_guard",
+                    "arguments": {
+                        "symbol": "HOSE:HPG",
+                        "entry_price": 21_360.0,
+                        "stop_loss": 20_400.0,
+                        "target_price": 24_500.0,
+                        "quantity": 10_000.0,
+                        "account_equity_vnd": 2_000_000_000.0,
+                        "max_position_pct": 25.0,
+                        "price_plane": "splits",
+                        "nine_ball_ceiling": "2/3",
+                        "guard_change_alert": false,
+                        "as_of": "2025-01-15"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let b8_large_resp: Value = serde_json::from_str(&b8_large_raw).unwrap();
+        assert_eq!(b8_large_resp["result"]["isError"], false);
+        let b8_large: Value = serde_json::from_str(
+            b8_large_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let proj_pct = b8_large["projectedSymbolWeightPct"].as_f64().unwrap();
+        assert!(
+            (proj_pct - 10.68).abs() < 0.25,
+            "Expected projectedSymbolWeightPct ~10.68% on 2B NAV without k^2 distortion, got {b8_large}"
+        );
+        assert!(
+            !b8_large["triggeredWarnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["shortCode"] == "M09" || w["shortCode"] == "M02"),
+            "Must not trigger false M09 (vs 500M) or false M02 (k^2 split distortion): {b8_large}"
+        );
+
+        // Also test custom small `account_equity_vnd = 200_000_000` (must NOT be clamped up to 500M!)
+        let b8_small_raw = handle_jsonrpc_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 802,
+                "method": "tools/call",
+                "params": {
+                    "name": "sumi_pretrade_mistake_guard",
+                    "arguments": {
+                        "symbol": "HOSE:FPT",
+                        "entry_price": 122_000.0,
+                        "stop_loss": 116_000.0,
+                        "target_price": 135_000.0,
+                        "quantity": 500.0,
+                        "account_equity_vnd": 200_000_000.0,
+                        "max_position_pct": 20.0,
+                        "price_plane": "raw",
+                        "nine_ball_ceiling": "2/3",
+                        "guard_change_alert": false,
+                        "as_of": "2025-01-15"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let b8_small_resp: Value = serde_json::from_str(&b8_small_raw).unwrap();
+        let b8_small: Value = serde_json::from_str(
+            b8_small_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            b8_small["triggeredWarnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["shortCode"] == "M09"),
+            "61M order on custom 200M equity (30.5% > 20%) must trigger M09: {b8_small}"
+        );
+
+        // [B9]: Seed real portfolio transactions ONLY on HPG (+30M profit) and SSI (-45M loss), 0 trades on FPT!
+        use sumi_data::personal_gateway::{
+            AdvisorProfileSyncDto, FullPersonalGatewayBundle, RealBrokerTransactionRecord,
+            RealInstrumentKind, RealPortfolioWorkspaceSnapshotDto,
+        };
+        let mem_dir = sumi_agent_memory::default_agent_brain_dir(Some(&data_dir));
+        let mem = sumi_agent_memory::SumiAgentMemoryStore::open(&mem_dir, None).unwrap();
+        let sync_res = FullPersonalGatewayBundle {
+            workspace: RealPortfolioWorkspaceSnapshotDto {
+                workspace_revision: "rev_b9".to_owned(),
+                as_of: "2025-04-01".to_owned(),
+                nav_vnd: 500_000_000.0,
+                cash_vnd: 500_000_000.0,
+                market_value_vnd: 0.0,
+                opening_date: Some("2024-01-01".to_owned()),
+                opening_cash_vnd: Some(500_000_000.0),
+                period_start: Some("2024-01-01".to_owned()),
+                opening_positions: Vec::new(),
+                holdings: Vec::new(),
+                annual_table: Vec::new(),
+                contributions: Vec::new(),
+                advisor_profile: AdvisorProfileSyncDto::default(),
+                synced_at_ms: 1_750_000_000_000,
+                borrowed_from_yumeko: false,
+            },
+            transactions: vec![
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_hpg_b".to_owned(),
+                    upstream_id: Some(1),
+                    trade_date: "2024-10-01".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 5_000.0,
+                    price_vnd: 40_000.0,
+                    gross_amount_vnd: 200_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_hpg_s".to_owned(),
+                    upstream_id: Some(2),
+                    trade_date: "2024-10-20".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 5_000.0,
+                    price_vnd: 46_000.0,
+                    gross_amount_vnd: 230_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_ssi_b".to_owned(),
+                    upstream_id: Some(3),
+                    trade_date: "2024-11-01".to_owned(),
+                    symbol: "SSI".to_owned(),
+                    canonical_ticker: "HOSE:SSI".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 10_000.0,
+                    price_vnd: 30_000.0,
+                    gross_amount_vnd: 300_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_ssi_s".to_owned(),
+                    upstream_id: Some(4),
+                    trade_date: "2024-11-25".to_owned(),
+                    symbol: "SSI".to_owned(),
+                    canonical_ticker: "HOSE:SSI".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 10_000.0,
+                    price_vnd: 25_500.0,
+                    gross_amount_vnd: 255_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_000,
+                },
+            ],
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        };
+        mem.persist_personal_gateway_bundle(&sync_res).unwrap();
+
+        // 1. Call `sumi_compare_with_user` on `HOSE:FPT` (0 real trades, 0 paper trades):
+        //    MUST NOT plot HPG/SSI markers on FPT; MUST return real cumulative MaxDD ((530M - 485M)/530M = 8.49%)!
+        let b9_no_sym_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":803,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","as_of":"2025-04-01"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let b9_no_sym_resp: Value = serde_json::from_str(&b9_no_sym_raw).unwrap();
+        assert_eq!(b9_no_sym_resp["result"]["isError"], false);
+        let b9_no_sym: Value = serde_json::from_str(
+            b9_no_sym_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            b9_no_sym["comparisonMode"],
+            "portfolio_reference_no_symbol_trades"
+        );
+        assert_eq!(b9_no_sym["userTradesCountForSymbol"], 0);
+        assert!(b9_no_sym["tradeMarkers"].as_array().unwrap().is_empty());
+        assert!(b9_no_sym["humanMarkers"].as_array().unwrap().is_empty());
+        let port_dd = b9_no_sym["human"]["maxDrawdownPct"].as_f64().unwrap();
+        assert!(
+            (port_dd - 8.49).abs() < 0.15,
+            "Portfolio reference MaxDD must compute real cumulative drawdown ~8.49% (500M -> 530M -> 485M), got {b9_no_sym}"
+        );
+        assert!(
+            b9_no_sym["coachingInsight"]
+                .as_str()
+                .unwrap_or("")
+                .contains("HOSE:FPT")
+        );
+
+        // 2. Seed a `paper_broker:HOSE:FPT:1D` closed trade in `sumi_workspace.db` -> `B9(a)` must compare on FPT's paper trade!
+        let fpt_candles = crate::agent_tools::load_causal_candles(
+            Some(&store),
+            &SymbolKey::new("HOSE", "FPT").unwrap(),
+            "1D",
+            Some("2025-04-01"),
+            300,
+        )
+        .0;
+        let mut cfg = sumi_core::trading::AccountConfig {
+            initial_cash: 500_000_000.0,
+            commission_bps: 15.0,
+            tax_sell_bps: 10.0,
+            venue: sumi_core::journal::ExchangeVenue::Hose,
+            enforce_vn_t2_lot_lock: true,
+            ..sumi_core::trading::AccountConfig::default()
+        };
+        cfg.sanitize();
+        let mut sess = sumi_core::trading::TradingSession::new(cfg);
+        sess.reset_at(&fpt_candles, 10);
+        sess.submit_order(
+            sumi_core::trading::OrderRequest {
+                side: sumi_core::trading::OrderSide::Buy,
+                kind: sumi_core::trading::OrderKind::Market,
+                quantity: 500.0,
+                stop_loss: Some(110_000.0),
+                take_profit: None,
+            },
+            &fpt_candles,
+            10,
+        )
+        .unwrap();
+        sess.advance_through_bars(&fpt_candles, 11, 20);
+        sess.flatten_position(&fpt_candles, 20).unwrap();
+        sess.advance_through_bars(&fpt_candles, 21, 25);
+        assert_eq!(sess.closed_trades().len(), 1);
+
+        let ws_db_path = data_dir.join("sumi_workspace.db");
+        {
+            let ws_conn = rusqlite::Connection::open(&ws_db_path).unwrap();
+            ws_conn
+                .execute_batch(
+                    "CREATE TABLE kv_store (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);",
+                )
+                .unwrap();
+            let snap_json = json!({
+                "ticker": "HOSE:FPT",
+                "interval": "1D",
+                "config": cfg,
+                "sessionStartBaseIndex": sess.session_start_base_index,
+                "commands": sess.commands,
+                "orderTypesMeta": {}
+            })
+            .to_string();
+            ws_conn
+                .execute(
+                    "INSERT INTO kv_store (key, value_json) VALUES (?1, ?2)",
+                    rusqlite::params!["paper_broker:HOSE:FPT:1D", snap_json],
+                )
+                .unwrap();
+        }
+
+        let b9_paper_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":804,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","as_of":"2025-04-01"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let b9_paper_resp: Value = serde_json::from_str(&b9_paper_raw).unwrap();
+        assert_eq!(b9_paper_resp["result"]["isError"], false);
+        let b9_paper: Value = serde_json::from_str(
+            b9_paper_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b9_paper["comparisonMode"], "paper_broker_symbol_duel");
+        assert_eq!(b9_paper["userTradesCountForSymbol"], 1);
+        assert_eq!(b9_paper["tradeMarkers"].as_array().unwrap().len(), 1);
+        assert_eq!(b9_paper["humanMarkers"].as_array().unwrap().len(), 1);
+        assert!(
+            b9_paper["tradeMarkers"][0]["entryPrice"].as_f64().unwrap() > 100_000.0,
+            "Marker on HOSE:FPT must use FPT's true ~120k VND price coordinate, got {b9_paper}"
+        );
     }
 }

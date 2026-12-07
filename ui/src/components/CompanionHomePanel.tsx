@@ -43,12 +43,14 @@ export const CompanionHomePanel: React.FC = () => {
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
   const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
 
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const refreshCompanionData = useWorkspaceStore((s) => s.refreshCompanionData)
+  const dismissDueCompanionReminder = useWorkspaceStore((s) => s.dismissDueCompanionReminder)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
@@ -102,7 +104,9 @@ export const CompanionHomePanel: React.FC = () => {
   const handleUpgradePersonalScopeOauth = async () => {
     setOauthBusy(true)
     try {
-      await api.syncDoraemiLoginOauth(null)
+      const latestSync = syncStatus ?? (await api.syncGetStatus().catch(() => null))
+      const preferredBaseUrl = latestSync?.doraemiTransport?.baseUrl?.trim() || null
+      await api.syncDoraemiLoginOauth(preferredBaseUrl)
       await syncRealPortfolioNow(true)
     } catch (err) {
       pushToast('error', `Nâng cấp quyền personal:read lỗi: ${String(err)}`)
@@ -231,6 +235,40 @@ export const CompanionHomePanel: React.FC = () => {
               </button>
             )
           })}
+        </div>
+
+        {/* Pre-mounted ARIA live region + In-App Due Reminders Banner ([B10.3]) */}
+        <div role="status" aria-live="polite" className="shrink-0">
+          {!isBlindMasked && (routine?.dueReminders?.length ?? 0) > 0 && (
+            <div
+              data-testid="companion-due-reminders-banner"
+              className="mx-2 mt-2 p-2 rounded space-y-1 text-[10.5px]"
+              style={{
+                backgroundColor: 'rgba(255, 152, 0, 0.14)',
+                border: '1px solid rgba(255, 152, 0, 0.5)',
+                color: 'var(--tv-text-primary)',
+              }}
+            >
+              {routine!.dueReminders.slice(0, 3).map((rem) => (
+                <div key={rem.reminderId} className="flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    🔔{' '}
+                    <strong className="text-[#FF9800]">
+                      Đến giờ nhắc ({rem.scheduledAtIct.slice(0, 16).replace('T', ' ')}):
+                    </strong>{' '}
+                    {rem.title}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void dismissDueCompanionReminder(rem.reminderId)}
+                    className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer shrink-0"
+                  >
+                    Đã xem
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Active Card Expandable Drawer */}

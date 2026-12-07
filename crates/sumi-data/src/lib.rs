@@ -57,7 +57,7 @@ pub use personal_gateway::{
     default_doraemi_credential_paths, ensure_fresh_personal_session, inspect_personal_scope_status,
     inspect_personal_scope_status_with_paths, normalize_personal_price_to_vnd,
     parse_advisor_profile_payload, parse_dividends_payload, parse_portfolio_workspace_payload,
-    parse_transactions_page, read_shared_vault_json_readonly,
+    parse_transactions_page, query_stitched_d1_bars_readonly, read_shared_vault_json_readonly,
     resolve_and_stitch_migrated_vn_symbol, resolve_shared_doraemi_session_with_paths,
     sync_personal_portfolio_from_doraemi, write_shared_vault_json,
 };

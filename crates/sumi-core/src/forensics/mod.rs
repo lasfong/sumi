@@ -211,6 +211,8 @@ pub struct ForensicSymbolContributionInput {
     pub realized_pnl_vnd: Option<f64>,
     pub cash_dividends_vnd: Option<f64>,
     pub broker_costs_vnd: Option<f64>,
+    #[serde(default)]
+    pub period_start: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +243,8 @@ pub struct ForensicAdvisorPolicy {
     pub min_cash_buffer_pct: f64,
     pub staged_order_fraction: f64,
     pub averaging_down_policy: String,
+    #[serde(default)]
+    pub current_holding_quantities: BTreeMap<String, f64>,
 }
 
 impl Default for ForensicAdvisorPolicy {
@@ -251,6 +255,7 @@ impl Default for ForensicAdvisorPolicy {
             min_cash_buffer_pct: 10.0,
             staged_order_fraction: 1.0 / 3.0,
             averaging_down_policy: "disabled".to_owned(),
+            current_holding_quantities: BTreeMap::new(),
         }
     }
 }
@@ -754,7 +759,7 @@ pub fn run_personal_trade_forensics(
     }
 
     let mut campaigns: Vec<RealTradeCampaign> = Vec::new();
-    let mut last_big_loss_day_global: Option<i64> = None;
+    let mut vsd_lag_protected_campaigns: BTreeSet<String> = BTreeSet::new();
     let ref_nav = policy.reference_nav_vnd.max(100_000_000.0);
     let max_alloc_vnd = ref_nav * (policy.max_symbol_allocation_pct / 100.0);
 
@@ -767,6 +772,17 @@ pub fn run_personal_trade_forensics(
                     && t.symbol.eq_ignore_ascii_case(&sym)
             })
             .collect();
+        let mut sym_divs: Vec<&ForensicDividendInput> = pit_divs
+            .iter()
+            .copied()
+            .filter(|d| d.symbol.eq_ignore_ascii_case(&sym))
+            .collect();
+        sym_divs.sort_by(|a, b| a.ex_or_pay_date.cmp(&b.ex_or_pay_date));
+        let current_live_holding_qty = policy
+            .current_holding_quantities
+            .get(&sym)
+            .copied()
+            .unwrap_or(0.0);
         let open_seed = opening_positions.iter().find(|op| {
             op.symbol.eq_ignore_ascii_case(&sym)
                 && op.quantity > 0.0
@@ -785,12 +801,15 @@ pub fn run_personal_trade_forensics(
             .first()
             .map_or(ForensicInstrumentKind::Equity, |t| t.instrument_kind);
 
-        // Active campaign accumulator
+        // Active campaign accumulator (`nominal_shares_held` tracks true nominal shares + `stock_shares`)
         struct ActiveCamp {
             seeded_from_opening: bool,
             entry_date: String,
             entry_ts_ms: i64,
             entry_bar_idx: Option<usize>,
+            nominal_shares_held: f64,
+            total_received_nominal_shares: f64,
+            bonus_shares_applied: f64,
             qty_splits_equiv: f64,
             buy_qty_nominal: f64,
             sell_qty_nominal: f64,
@@ -805,6 +824,27 @@ pub fn run_personal_trade_forensics(
             mistakes: BTreeSet<PersonalMistakeCode>,
             legs: Vec<RealCampaignLegDto>,
         }
+
+        // Per-symbol consumed dividend sets so a `ForensicDividendInput` claimed by Campaign #1
+        // (including via VSD bonus-share lag) is never double-counted into a subsequent Campaign #2!
+        let mut sym_consumed_stock_divs: BTreeSet<usize> = BTreeSet::new();
+        let mut sym_consumed_cash_divs: BTreeSet<usize> = BTreeSet::new();
+
+        let apply_pending_stock_dividends =
+            |cur: &mut ActiveCamp, up_to_date: &str, consumed: &mut BTreeSet<usize>| {
+                for (di, d) in sym_divs.iter().enumerate() {
+                    if d.stock_shares > 0
+                        && d.ex_or_pay_date.as_str() >= cur.entry_date.as_str()
+                        && d.ex_or_pay_date.as_str() <= up_to_date
+                        && consumed.insert(di)
+                    {
+                        let bonus = d.stock_shares as f64;
+                        cur.nominal_shares_held += bonus;
+                        cur.total_received_nominal_shares += bonus;
+                        cur.bonus_shares_applied += bonus;
+                    }
+                }
+            };
 
         let mut active: Option<ActiveCamp> = None;
         let mut sym_camp_seq = 0usize;
@@ -842,11 +882,14 @@ pub fn run_personal_trade_forensics(
             let ts_ms = parse_iso_ymd_days(&seed.opening_date)
                 .map_or(1_609_459_200_000, |(_, _, _, d)| d * 86_400_000);
             let cost = seed.basis_vnd.unwrap_or(avg_vnd * seed.quantity);
-            active = Some(ActiveCamp {
+            let mut seeded = ActiveCamp {
                 seeded_from_opening: true,
                 entry_date: seed.opening_date.clone(),
                 entry_ts_ms: ts_ms,
                 entry_bar_idx: dp.bar_index_splits,
+                nominal_shares_held: seed.quantity,
+                total_received_nominal_shares: seed.quantity,
+                bonus_shares_applied: 0.0,
                 qty_splits_equiv: eq_qty,
                 buy_qty_nominal: seed.quantity,
                 sell_qty_nominal: 0.0,
@@ -860,15 +903,23 @@ pub fn run_personal_trade_forensics(
                 entry_dp: dp,
                 mistakes: BTreeSet::new(),
                 legs: Vec::new(),
-            });
+            };
+            apply_pending_stock_dividends(
+                &mut seeded,
+                &seed.opening_date,
+                &mut sym_consumed_stock_divs,
+            );
+            active = Some(seeded);
         }
 
         let finalize_campaign = |camp: ActiveCamp,
                                  seq: usize,
                                  exit_date_opt: Option<String>,
                                  exit_ts_opt: Option<i64>,
-                                 exit_bar_opt: Option<usize>|
-         -> RealTradeCampaign {
+                                 exit_bar_opt: Option<usize>,
+                                 consumed_stock_divs: &mut BTreeSet<usize>,
+                                 consumed_cash_divs: &mut BTreeSet<usize>|
+         -> (RealTradeCampaign, bool) {
             let status = if exit_date_opt.is_some() {
                 "closed".to_owned()
             } else {
@@ -889,17 +940,18 @@ pub fn run_personal_trade_forensics(
             let avg_exit_splits = (camp.sell_splits_equiv_total > 0.0)
                 .then_some(camp.sell_splits_weighted_sum / camp.sell_splits_equiv_total);
 
-            // Cash dividends received during `[entry_date ..= exit_or_as_of]`
+            // Cash dividends received during `[entry_date ..= exit_or_as_of]` (claimed at most once per symbol)
             let end_dt_ref = exit_date_opt.as_deref().unwrap_or(as_of);
-            let cash_divs: f64 = pit_divs
-                .iter()
-                .filter(|d| {
-                    d.symbol.eq_ignore_ascii_case(&sym)
-                        && d.ex_or_pay_date.as_str() >= camp.entry_date.as_str()
-                        && d.ex_or_pay_date.as_str() <= end_dt_ref
-                })
-                .map(|d| d.cash_vnd)
-                .sum();
+            let mut cash_divs = 0.0_f64;
+            for (di, d) in sym_divs.iter().enumerate() {
+                if d.cash_vnd > 0.0
+                    && d.ex_or_pay_date.as_str() >= camp.entry_date.as_str()
+                    && d.ex_or_pay_date.as_str() <= end_dt_ref
+                    && consumed_cash_divs.insert(di)
+                {
+                    cash_divs += d.cash_vnd;
+                }
+            }
 
             // Compute MAE / MFE / Holding Bars / M04 / M05 / M07 on causal `Splits` plane (`<= as_of`)
             let mut mae_pct = 0.0_f64;
@@ -1027,8 +1079,12 @@ pub fn run_personal_trade_forensics(
                 }
             }
 
-            // Realized Net P&L & Return % (using split-plane return when partial bonus shares haven't settled yet,
-            // or exact VND net cashflow when closed cleanly)
+            // Realized Net P&L & Return %:
+            // - Exact VND net cashflow when all nominal + stock-bonus shares were liquidated (including
+            //   cash-only dividends where CafeF `split_factor_k` jumps without `stock_shares`!).
+            // - VSD bonus-share lag economic guard ONLY when original shares were sold while bonus
+            //   `stock_shares` remain unliquidated / unsettled by VSD (`[B3]`).
+            let mut vsd_lag_protected = false;
             let (realized_net_pnl_vnd, realized_return_pct) = if status == "closed" {
                 let raw_cash_pnl =
                     camp.sell_proceeds_vnd + cash_divs - camp.buy_cost_vnd - camp.fees_tax_vnd;
@@ -1042,20 +1098,60 @@ pub fn run_personal_trade_forensics(
                         }
                     }
                 };
-                // Guard against VSD bonus-share lag where bonus shares haven't been sold yet (`sell_qty == buy_qty` pre-bonus):
-                // if split factor stepped up by >= 15% during the campaign while nominal sell qty <= buy qty,
-                // derive economic P&L from split-adjusted return on deployed capital unless full bonus shares were sold.
+                let exit_days_opt = exit_date_opt
+                    .as_deref()
+                    .and_then(parse_iso_ymd_days)
+                    .map(|(_, _, _, d)| d);
+                let mut late_vsd_bonus_shares = 0.0_f64;
+                for (di, d) in sym_divs.iter().enumerate() {
+                    if d.stock_shares > 0
+                        && !consumed_stock_divs.contains(&di)
+                        && d.ex_or_pay_date.as_str() >= camp.entry_date.as_str()
+                        && exit_days_opt.is_none_or(|ex_d| {
+                            parse_iso_ymd_days(&d.ex_or_pay_date)
+                                .is_some_and(|(_, _, _, div_d)| div_d <= ex_d + 90)
+                        })
+                    {
+                        consumed_stock_divs.insert(di);
+                        late_vsd_bonus_shares += d.stock_shares as f64;
+                    }
+                }
+                let known_stock_bonus_shares = camp.bonus_shares_applied + late_vsd_bonus_shares;
+                let unliquidated_known_bonus = (camp.buy_qty_nominal + known_stock_bonus_shares
+                    - camp.sell_qty_nominal)
+                    .max(0.0);
+
                 let k_exit_est = match (avg_exit_splits, avg_exit_vnd) {
                     (Some(exs), Some(exv)) if exv > 1e-6 => exs / exv,
                     _ => camp.entry_dp.split_factor_k,
                 };
                 let split_jump = k_exit_est / camp.entry_dp.split_factor_k.max(1e-6);
-                let pnl_vnd =
-                    if split_jump > 1.12 && camp.sell_qty_nominal <= camp.buy_qty_nominal * 1.02 {
-                        camp.buy_cost_vnd * (splits_ret_pct / 100.0) + cash_divs - camp.fees_tax_vnd
+                let expected_cash_div_factor = if camp.buy_cost_vnd > 1.0 {
+                    1.0 + (cash_divs / camp.buy_cost_vnd).max(0.0)
+                } else {
+                    1.0
+                };
+
+                let pnl_vnd = if unliquidated_known_bonus > 1e-3
+                    && camp.sell_qty_nominal + 1e-3 >= camp.buy_qty_nominal
+                {
+                    vsd_lag_protected = true;
+                    raw_cash_pnl + unliquidated_known_bonus * avg_exit_vnd.unwrap_or(0.0)
+                } else if known_stock_bonus_shares <= 1e-3
+                    && split_jump > expected_cash_div_factor * 1.10
+                    && camp.sell_qty_nominal <= camp.buy_qty_nominal * 1.02
+                {
+                    vsd_lag_protected = true;
+                    let extra_unadjusted_cash = if expected_cash_div_factor > 1.001 {
+                        0.0
                     } else {
-                        raw_cash_pnl
+                        cash_divs
                     };
+                    camp.buy_cost_vnd * (splits_ret_pct / 100.0) + extra_unadjusted_cash
+                        - camp.fees_tax_vnd
+                } else {
+                    raw_cash_pnl
+                };
                 let ret_pct = if camp.buy_cost_vnd > 0.0 {
                     (pnl_vnd / camp.buy_cost_vnd) * 100.0
                 } else {
@@ -1105,50 +1201,61 @@ pub fn run_personal_trade_forensics(
                 )
             };
 
-            RealTradeCampaign {
-                campaign_id: format!("camp_{sym}_{}_{seq}", camp.entry_date.replace('-', "")),
-                symbol: sym.clone(),
-                canonical_ticker: canon_ticker.clone(),
-                instrument_kind: inst_kind,
-                status,
-                seeded_from_opening: camp.seeded_from_opening,
-                entry_date: camp.entry_date,
-                exit_date: exit_date_opt,
-                entry_timestamp_ms: camp.entry_ts_ms,
-                exit_timestamp_ms: exit_ts_opt,
-                holding_bars,
-                total_buy_qty_nominal: camp.buy_qty_nominal,
-                total_sell_qty_nominal: camp.sell_qty_nominal,
-                remaining_qty_splits_equiv: camp.qty_splits_equiv.max(0.0),
-                avg_entry_price_vnd: avg_entry_vnd,
-                avg_entry_price_splits: avg_entry_splits,
-                avg_exit_price_vnd: avg_exit_vnd,
-                avg_exit_price_splits: avg_exit_splits,
-                total_buy_cost_vnd: camp.buy_cost_vnd,
-                total_sell_proceeds_vnd: camp.sell_proceeds_vnd,
-                cash_dividends_vnd: cash_divs,
-                total_fee_tax_vnd: camp.fees_tax_vnd,
-                realized_net_pnl_vnd,
-                realized_return_pct,
-                mae_pct,
-                mfe_pct,
-                mfe_r,
-                realized_r,
-                post_exit_20d_mfe_pct: post_20d_mfe,
-                post_exit_40d_mfe_pct: post_40d_mfe,
-                post_exit_resolved_date: post_resolved_dt,
-                entry_medio_keylevel_splits: camp.entry_dp.medio_keylevel_splits,
-                entry_nukida_touch_splits: camp.entry_dp.nukida_touch_line_splits,
-                entry_sma20_splits: camp.entry_dp.sma20_splits,
-                entry_sma50_splits: camp.entry_dp.sma50_splits,
-                mistake_codes: mistake_vec,
-                is_quarantined_rule_violation: is_quarantined,
-                summary_note_vi,
-                legs: camp.legs,
-            }
+            let is_closed = status == "closed";
+            (
+                RealTradeCampaign {
+                    campaign_id: format!("camp_{sym}_{}_{seq}", camp.entry_date.replace('-', "")),
+                    symbol: sym.clone(),
+                    canonical_ticker: canon_ticker.clone(),
+                    instrument_kind: inst_kind,
+                    status,
+                    seeded_from_opening: camp.seeded_from_opening,
+                    entry_date: camp.entry_date,
+                    exit_date: exit_date_opt,
+                    entry_timestamp_ms: camp.entry_ts_ms,
+                    exit_timestamp_ms: exit_ts_opt,
+                    holding_bars,
+                    total_buy_qty_nominal: camp.buy_qty_nominal,
+                    total_sell_qty_nominal: camp.sell_qty_nominal,
+                    remaining_qty_splits_equiv: if is_closed {
+                        0.0
+                    } else {
+                        camp.qty_splits_equiv.max(0.0)
+                    },
+                    avg_entry_price_vnd: avg_entry_vnd,
+                    avg_entry_price_splits: avg_entry_splits,
+                    avg_exit_price_vnd: avg_exit_vnd,
+                    avg_exit_price_splits: avg_exit_splits,
+                    total_buy_cost_vnd: camp.buy_cost_vnd,
+                    total_sell_proceeds_vnd: camp.sell_proceeds_vnd,
+                    cash_dividends_vnd: cash_divs,
+                    total_fee_tax_vnd: camp.fees_tax_vnd,
+                    realized_net_pnl_vnd,
+                    realized_return_pct,
+                    mae_pct,
+                    mfe_pct,
+                    mfe_r,
+                    realized_r,
+                    post_exit_20d_mfe_pct: post_20d_mfe,
+                    post_exit_40d_mfe_pct: post_40d_mfe,
+                    post_exit_resolved_date: post_resolved_dt,
+                    entry_medio_keylevel_splits: camp.entry_dp.medio_keylevel_splits,
+                    entry_nukida_touch_splits: camp.entry_dp.nukida_touch_line_splits,
+                    entry_sma20_splits: camp.entry_dp.sma20_splits,
+                    entry_sma50_splits: camp.entry_dp.sma50_splits,
+                    mistake_codes: mistake_vec,
+                    is_quarantined_rule_violation: is_quarantined,
+                    summary_note_vi,
+                    legs: camp.legs,
+                },
+                vsd_lag_protected,
+            )
         };
 
-        for tx in sym_txs {
+        for (tx_idx, tx) in sym_txs.iter().enumerate() {
+            if let Some(ref mut cur) = active {
+                apply_pending_stock_dividends(cur, &tx.trade_date, &mut sym_consumed_stock_divs);
+            }
             let dp = match pre_opt {
                 Some(pre) => pre.dual_plane_at(&tx.trade_date, tx.price_vnd),
                 None => DualPlanePricePoint {
@@ -1260,15 +1367,13 @@ pub fn run_personal_trade_forensics(
                         leg_mistakes.insert(PersonalMistakeCode::M09OversizedSingleBet);
                     }
 
-                    // `M10_OVERTRADING_CHURN`: `> 15` fills in the calendar month OR revenge buy `<= 1` day after `< -5%` realized loss
+                    // `M10_OVERTRADING_CHURN` (monthly churn `> 15` fills; cross-symbol causal revenge buy is evaluated in Pass 2 `[B4]`)
                     let month_cnt = tx
                         .trade_date
                         .get(..7)
                         .and_then(|ym| monthly_fill_counts.get(ym).copied())
                         .unwrap_or(0);
-                    let revenge_after_loss = last_big_loss_day_global
-                        .is_some_and(|loss_d| tx_days >= loss_d && (tx_days - loss_d) <= 1);
-                    if month_cnt > 15 || revenge_after_loss {
+                    if month_cnt > 15 {
                         leg_mistakes.insert(PersonalMistakeCode::M10OvertradingChurn);
                     }
                 }
@@ -1292,6 +1397,8 @@ pub fn run_personal_trade_forensics(
                 };
 
                 if let Some(ref mut cur) = active {
+                    cur.nominal_shares_held += tx.quantity;
+                    cur.total_received_nominal_shares += tx.quantity;
                     cur.qty_splits_equiv += eq_qty;
                     cur.buy_qty_nominal += tx.quantity;
                     cur.buy_cost_vnd += tx.gross_amount_vnd;
@@ -1303,11 +1410,14 @@ pub fn run_personal_trade_forensics(
                 } else {
                     let mut mset = BTreeSet::new();
                     mset.extend(leg_mistakes);
-                    active = Some(ActiveCamp {
+                    let mut new_camp = ActiveCamp {
                         seeded_from_opening: false,
                         entry_date: tx.trade_date.clone(),
                         entry_ts_ms: tx_ts_ms,
                         entry_bar_idx: dp.bar_index_splits,
+                        nominal_shares_held: tx.quantity,
+                        total_received_nominal_shares: tx.quantity,
+                        bonus_shares_applied: 0.0,
                         qty_splits_equiv: eq_qty,
                         buy_qty_nominal: tx.quantity,
                         sell_qty_nominal: 0.0,
@@ -1321,10 +1431,17 @@ pub fn run_personal_trade_forensics(
                         entry_dp: dp,
                         mistakes: mset,
                         legs: vec![leg_dto],
-                    });
+                    };
+                    apply_pending_stock_dividends(
+                        &mut new_camp,
+                        &tx.trade_date,
+                        &mut sym_consumed_stock_divs,
+                    );
+                    active = Some(new_camp);
                 }
             } else if let Some(mut cur) = active.take() {
                 // `SELL` or `TRANSFER_OUT`
+                cur.nominal_shares_held = (cur.nominal_shares_held - tx.quantity).max(0.0);
                 cur.qty_splits_equiv -= eq_qty;
                 cur.sell_qty_nominal += tx.quantity;
                 cur.sell_proceeds_vnd += tx.gross_amount_vnd;
@@ -1348,20 +1465,59 @@ pub fn run_personal_trade_forensics(
                     mistake_codes: Vec::new(),
                 });
 
-                let remaining_ratio = cur.qty_splits_equiv / cur.buy_splits_equiv_total.max(1e-6);
-                let nominal_flat = cur.sell_qty_nominal + 1e-3 >= cur.buy_qty_nominal
-                    && (dp.split_factor_k / cur.entry_dp.split_factor_k.max(1e-6)) < 1.05;
-                if remaining_ratio <= 0.04 || nominal_flat {
+                // Check across the entire remaining causal suffix `sym_txs[(tx_idx + 1)..]` whether
+                // future sells liquidate shares carried over from `cur` (either `cur.nominal_shares_held`
+                // or a pending stock dividend belonging to `cur`, even if an add-on `BUY` occurs in between!).
+                let future_txs_consume_carried_shares = {
+                    let mut standalone_fut_bal = 0.0_f64;
+                    let mut sim_consumed_divs = sym_consumed_stock_divs.clone();
+                    let mut consumes_carried = false;
+                    for ftx in &sym_txs[(tx_idx + 1)..] {
+                        if standalone_fut_bal > 1e-3 {
+                            for (di, d) in sym_divs.iter().enumerate() {
+                                if d.stock_shares > 0
+                                    && !sim_consumed_divs.contains(&di)
+                                    && d.ex_or_pay_date.as_str() > tx.trade_date.as_str()
+                                    && d.ex_or_pay_date.as_str() <= ftx.trade_date.as_str()
+                                {
+                                    sim_consumed_divs.insert(di);
+                                    standalone_fut_bal += d.stock_shares as f64;
+                                }
+                            }
+                        }
+                        if matches!(ftx.order_side.as_str(), "BUY" | "TRANSFER_IN") {
+                            standalone_fut_bal += ftx.quantity;
+                        } else {
+                            standalone_fut_bal -= ftx.quantity;
+                            if standalone_fut_bal < -1e-3 {
+                                consumes_carried = true;
+                                break;
+                            }
+                        }
+                    }
+                    consumes_carried
+                };
+
+                let nominal_rem_ratio =
+                    cur.nominal_shares_held / cur.total_received_nominal_shares.max(1.0);
+                let closed_by_nominal =
+                    cur.nominal_shares_held <= 1e-3 || nominal_rem_ratio <= 0.01;
+                let closed_by_vsd_lag = cur.sell_qty_nominal + 1e-3 >= cur.buy_qty_nominal
+                    && current_live_holding_qty + 1e-3 < cur.nominal_shares_held.max(1.0) * 0.5;
+
+                if !future_txs_consume_carried_shares && (closed_by_nominal || closed_by_vsd_lag) {
                     sym_camp_seq += 1;
-                    let closed = finalize_campaign(
+                    let (closed, vsd_protected) = finalize_campaign(
                         cur,
                         sym_camp_seq,
                         Some(tx.trade_date.clone()),
                         Some(tx_ts_ms),
                         dp.bar_index_splits,
+                        &mut sym_consumed_stock_divs,
+                        &mut sym_consumed_cash_divs,
                     );
-                    if closed.realized_return_pct <= -5.0 {
-                        last_big_loss_day_global = Some(tx_days);
+                    if vsd_protected {
+                        vsd_lag_protected_campaigns.insert(closed.campaign_id.clone());
                     }
                     campaigns.push(closed);
                 } else {
@@ -1370,16 +1526,27 @@ pub fn run_personal_trade_forensics(
             }
         }
 
-        if let Some(open_cur) = active.take() {
+        if let Some(mut open_cur) = active.take() {
+            apply_pending_stock_dividends(&mut open_cur, as_of, &mut sym_consumed_stock_divs);
             sym_camp_seq += 1;
-            let open_camp = finalize_campaign(open_cur, sym_camp_seq, None, None, None);
+            let (open_camp, _) = finalize_campaign(
+                open_cur,
+                sym_camp_seq,
+                None,
+                None,
+                None,
+                &mut sym_consumed_stock_divs,
+                &mut sym_consumed_cash_divs,
+            );
             campaigns.push(open_camp);
         }
     }
 
     // Reconcile per-symbol closed realized P&L against Doraemon Engine A `contributions.rows`
-    // ONLY when `contributions` are causal for `as_of` AND the symbol has exactly 1 closed campaign
-    // and 0 open campaigns (preventing partial-exit open campaign P&L from corrupting a prior closed campaign).
+    // ONLY when `period_start` is valid (`camp.entry_date >= period_start`), the symbol has
+    // exactly 1 closed campaign and 0 open campaigns, AND the campaign did NOT close under
+    // VSD bonus-share settlement lag (where Engine A lacks unsettled VSD shares and would
+    // re-introduce a fake -30% phantom loss!) (`[B2]` × `[B3]`).
     let mut closed_count_by_sym: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_count_by_sym: BTreeMap<String, usize> = BTreeMap::new();
     for c in &campaigns {
@@ -1391,18 +1558,106 @@ pub fn run_personal_trade_forensics(
     }
     for camp in &mut campaigns {
         if camp.status == "closed"
+            && !vsd_lag_protected_campaigns.contains(&camp.campaign_id)
             && let Some(c_row) = contrib_map.get(&camp.symbol)
+            && let Some(ref p_start) = c_row.period_start
+            && parse_iso_ymd_days(p_start).is_some()
+            && camp.entry_date.as_str() >= p_start.as_str()
             && let Some(engine_a_rz) = c_row.realized_pnl_vnd
             && closed_count_by_sym.get(&camp.symbol).copied() == Some(1)
             && open_count_by_sym.get(&camp.symbol).copied().unwrap_or(0) == 0
         {
-            let net_engine_a = engine_a_rz + c_row.cash_dividends_vnd.unwrap_or(0.0)
-                - c_row.broker_costs_vnd.unwrap_or(0.0).abs();
+            // Doraemon `broker_costs` (`engine_a.rs:2391-2400, 2464`) is a signed `pnl_delta`
+            // (costs are negative, fee rebates are positive).
+            let net_engine_a = engine_a_rz
+                + c_row.cash_dividends_vnd.unwrap_or(0.0)
+                + c_row.broker_costs_vnd.unwrap_or(0.0);
             if net_engine_a.is_finite() {
                 camp.realized_net_pnl_vnd = net_engine_a;
                 if camp.total_buy_cost_vnd > 0.0 {
                     camp.realized_return_pct = (net_engine_a / camp.total_buy_cost_vnd) * 100.0;
+                    let one_r_pct = camp
+                        .entry_medio_keylevel_splits
+                        .filter(|&kl| kl > 0.0 && kl < camp.avg_entry_price_splits)
+                        .map(|kl| {
+                            (((camp.avg_entry_price_splits - kl) / camp.avg_entry_price_splits)
+                                * 100.0)
+                                .clamp(3.0, 10.0)
+                        })
+                        .unwrap_or(7.0);
+                    camp.realized_r = (camp.realized_return_pct / one_r_pct).clamp(-5.0, 10.0);
                 }
+            }
+        }
+    }
+
+    // Pass 2 (`[B4]`): Portfolio-wide causal `M10_OVERTRADING_CHURN` revenge-buy post-pass.
+    // Because Pass 1 iterates symbols alphabetically (`A -> Z`), a big stop-loss cut on `VNM` or `SSI`
+    // at day `d` must causally flag revenge `BUY` legs on `ACB` or `FPT` on `[d, d + 1]`.
+    let mut global_big_loss_days: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
+    for c in &campaigns {
+        if c.status == "closed"
+            && c.realized_return_pct <= -5.0
+            && let Some(ref ex_dt) = c.exit_date
+            && let Some((_, _, _, ex_days)) = parse_iso_ymd_days(ex_dt)
+        {
+            global_big_loss_days
+                .entry(ex_days)
+                .or_default()
+                .push((c.symbol.clone(), c.campaign_id.clone()));
+        }
+    }
+    if !global_big_loss_days.is_empty() {
+        for camp in &mut campaigns {
+            let mut added_revenge_m10 = false;
+            for leg in &mut camp.legs {
+                if leg.order_side != "BUY" {
+                    continue;
+                }
+                let Some((_, _, _, tx_days)) = parse_iso_ymd_days(&leg.trade_date) else {
+                    continue;
+                };
+                let next_day_revenge = global_big_loss_days
+                    .get(&(tx_days - 1))
+                    .is_some_and(|losses| losses.iter().any(|(_, cid)| cid != &camp.campaign_id));
+                let same_day_cross_revenge =
+                    global_big_loss_days.get(&tx_days).is_some_and(|losses| {
+                        losses.iter().any(|(lsym, cid)| {
+                            cid != &camp.campaign_id && !lsym.eq_ignore_ascii_case(&camp.symbol)
+                        })
+                    });
+                if next_day_revenge || same_day_cross_revenge {
+                    if !leg
+                        .mistake_codes
+                        .contains(&PersonalMistakeCode::M10OvertradingChurn)
+                    {
+                        leg.mistake_codes
+                            .push(PersonalMistakeCode::M10OvertradingChurn);
+                        leg.mistake_codes.sort();
+                    }
+                    added_revenge_m10 = true;
+                }
+            }
+            if added_revenge_m10
+                && !camp
+                    .mistake_codes
+                    .contains(&PersonalMistakeCode::M10OvertradingChurn)
+            {
+                camp.mistake_codes
+                    .push(PersonalMistakeCode::M10OvertradingChurn);
+                camp.mistake_codes.sort();
+                camp.is_quarantined_rule_violation = camp
+                    .mistake_codes
+                    .iter()
+                    .any(|m| m.is_nukida_entry_or_risk_quarantine());
+                let labels: Vec<&str> = camp.mistake_codes.iter().map(|m| m.title_vi()).collect();
+                camp.summary_note_vi = format!(
+                    "Chiến dịch {} ({}) phát hiện {} lỗi: {}.",
+                    camp.symbol,
+                    camp.entry_date,
+                    camp.mistake_codes.len(),
+                    labels.join(" · ")
+                );
             }
         }
     }
@@ -1803,7 +2058,11 @@ pub fn evaluate_pretrade_deja_vu_guard(
     policy: &ForensicAdvisorPolicy,
     fingerprint: Option<&UserMistakeFingerprintDto>,
 ) -> PreTradeDejaVuGuardVerdictDto {
-    let nav = cand.current_nav_vnd.max(policy.reference_nav_vnd).max(1.0);
+    let nav = if cand.current_nav_vnd > 0.0 {
+        cand.current_nav_vnd
+    } else {
+        policy.reference_nav_vnd.max(1.0)
+    };
     let max_pos_pct = policy.max_symbol_allocation_pct.clamp(5.0, 100.0);
     let cur_weight_pct = (cand.existing_symbol_value_vnd / nav) * 100.0;
     let order_val_vnd = cand
@@ -2521,6 +2780,7 @@ mod tests {
             realized_pnl_vnd: Some(50_000_000.0),
             cash_dividends_vnd: Some(5_000_000.0),
             broker_costs_vnd: Some(0.0),
+            period_start: Some("2021-01-01".to_owned()),
         }];
 
         let rep = run_personal_trade_forensics(
@@ -2557,5 +2817,608 @@ mod tests {
                 "Arena ClosedTrade.initial_stop_loss must be converted from Splits ({kl_splits}) to VND ({expected_vnd}), got {sl_vnd}"
             );
         }
+    }
+
+    #[test]
+    fn b2_ytd_truncated_contributions_do_not_wipe_2024_pnl_and_signed_broker_costs_reconcile_cleanly()
+     {
+        let txs = vec![
+            ForensicTransactionInput {
+                tx_uid: "vnm_b".to_owned(),
+                trade_date: "2024-06-10".to_owned(),
+                symbol: "VNM".to_owned(),
+                canonical_ticker: "HOSE:VNM".to_owned(),
+                instrument_kind: ForensicInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 65_000.0,
+                gross_amount_vnd: 65_000_000.0,
+                fee_vnd: 97_500.0,
+                tax_pit_vnd: 0.0,
+            },
+            ForensicTransactionInput {
+                tx_uid: "vnm_s".to_owned(),
+                trade_date: "2024-09-10".to_owned(),
+                symbol: "VNM".to_owned(),
+                canonical_ticker: "HOSE:VNM".to_owned(),
+                instrument_kind: ForensicInstrumentKind::Equity,
+                order_side: "SELL".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 75_000.0,
+                gross_amount_vnd: 75_000_000.0,
+                fee_vnd: 112_500.0,
+                tax_pit_vnd: 75_000.0,
+            },
+        ];
+
+        // 1. YTD 2026 truncated contribution (`period_start = "2026-01-01"`, `realized_pnl = 0`) MUST NOT overwrite 2024 campaign!
+        let ytd_contribs = vec![ForensicSymbolContributionInput {
+            symbol: "VNM".to_owned(),
+            realized_pnl_vnd: Some(0.0),
+            cash_dividends_vnd: Some(1_500_000.0),
+            broker_costs_vnd: Some(0.0),
+            period_start: Some("2026-01-01".to_owned()),
+        }];
+        let rep_ytd = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &txs,
+            &[],
+            &ytd_contribs,
+            &[],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        let expected_2024_pnl = 10_000_000.0 - (97_500.0 + 112_500.0 + 75_000.0);
+        assert!(
+            (rep_ytd.campaigns[0].realized_net_pnl_vnd - expected_2024_pnl).abs() < 1.0,
+            "YTD 2026 contribution must NOT wipe 2024 closed P&L! Got {}",
+            rep_ytd.campaigns[0].realized_net_pnl_vnd
+        );
+
+        // 2. Full `preset=all` contribution (`period_start = "2021-01-01"`) with signed negative `broker_costs` & positive rebate
+        let full_contribs_neg = vec![ForensicSymbolContributionInput {
+            symbol: "VNM".to_owned(),
+            realized_pnl_vnd: Some(10_000_000.0),
+            cash_dividends_vnd: Some(2_000_000.0),
+            broker_costs_vnd: Some(-285_000.0),
+            period_start: Some("2021-01-01".to_owned()),
+        }];
+        let rep_full = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &txs,
+            &[],
+            &full_contribs_neg,
+            &[],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert!(
+            (rep_full.campaigns[0].realized_net_pnl_vnd - 11_715_000.0).abs() < 1.0,
+            "Signed negative broker_costs must reconcile to 10M + 2M - 285k = 11,715,000, got {}",
+            rep_full.campaigns[0].realized_net_pnl_vnd
+        );
+
+        let full_contribs_rebate = vec![ForensicSymbolContributionInput {
+            symbol: "VNM".to_owned(),
+            realized_pnl_vnd: Some(10_000_000.0),
+            cash_dividends_vnd: Some(0.0),
+            broker_costs_vnd: Some(50_000.0),
+            period_start: Some("2021-01-01".to_owned()),
+        }];
+        let rep_rebate = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &txs,
+            &[],
+            &full_contribs_rebate,
+            &[],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert!(
+            (rep_rebate.campaigns[0].realized_net_pnl_vnd - 10_050_000.0).abs() < 1.0,
+            "Positive broker_costs fee rebate must add +50k (not subtract -50k!), got {}",
+            rep_rebate.campaigns[0].realized_net_pnl_vnd
+        );
+    }
+
+    #[test]
+    fn b3_nominal_shares_close_cash_dividend_stock_bonus_and_vsd_lag_cleanly() {
+        // (a) Buy 1,000 shares before 8% CASH dividend (`stock_shares = 0`, CafeF `split_factor_k` jumps 1.08),
+        // sell 1,000 shares after GDKHQ -> MUST close 100% with exact real cash P&L!
+        let start_days = days_from_civil(2024, 5, 1);
+        let mut splits_a = Vec::new();
+        let mut unadj_a = Vec::new();
+        for i in 0..40_i64 {
+            let ts = (start_days + i) * 86_400;
+            // Pre-GDKHQ (`i < 15`): Raw = 27,000, Splits = 25,000 (`k = 1 / 1.08 = 0.925926`).
+            // Post-GDKHQ (`i >= 15`): Raw = 25,800, Splits = 25,800 (`k = 1.0`, `split_jump = 1.08`).
+            let (s_c, u_c) = if i < 15 {
+                (25_000.0, 27_000.0)
+            } else {
+                (25_800.0, 25_800.0)
+            };
+            splits_a.push(Candle {
+                timestamp: ts,
+                date_label: candle_ymd_string(ts),
+                open: s_c,
+                high: s_c + 200.0,
+                low: s_c - 200.0,
+                close: s_c,
+                volume: 2_000_000.0,
+            });
+            unadj_a.push(Candle {
+                timestamp: ts,
+                date_label: candle_ymd_string(ts),
+                open: u_c,
+                high: u_c + 200.0,
+                low: u_c - 200.0,
+                close: u_c,
+                volume: 2_000_000.0,
+            });
+        }
+        let series_a = vec![ForensicSymbolMarketSeries {
+            symbol: "REE".to_owned(),
+            canonical_ticker: "HOSE:REE".to_owned(),
+            exchange: "HOSE".to_owned(),
+            splits_candles: splits_a.clone(),
+            unadjusted_candles: unadj_a,
+            corporate_safe: true,
+        }];
+        let dt_buy_a = candle_ymd_string(splits_a[10].timestamp);
+        let dt_div_a = candle_ymd_string(splits_a[15].timestamp);
+        let dt_sell_a = candle_ymd_string(splits_a[22].timestamp);
+
+        let rep_a = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "a1".to_owned(),
+                    trade_date: dt_buy_a,
+                    symbol: "REE".to_owned(),
+                    canonical_ticker: "HOSE:REE".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 27_000.0,
+                    gross_amount_vnd: 27_000_000.0,
+                    fee_vnd: 40_500.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "a2".to_owned(),
+                    trade_date: dt_sell_a,
+                    symbol: "REE".to_owned(),
+                    canonical_ticker: "HOSE:REE".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 25_800.0,
+                    gross_amount_vnd: 25_800_000.0,
+                    fee_vnd: 38_700.0,
+                    tax_pit_vnd: 25_800.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "REE".to_owned(),
+                ex_or_pay_date: dt_div_a,
+                stock_shares: 0,
+                cash_vnd: 2_160_000.0,
+            }],
+            &[],
+            &series_a,
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(rep_a.fingerprint.closed_campaigns_count, 1);
+        assert_eq!(rep_a.fingerprint.open_campaigns_count, 0);
+        assert_eq!(rep_a.campaigns[0].status, "closed");
+        // Exact cash P&L: 25,800,000 + 2,160,000 - 27,000,000 - (40,500 + 38,700 + 25,800 = 105,000) = +855,000
+        assert!(
+            (rep_a.campaigns[0].realized_net_pnl_vnd - 855_000.0).abs() < 1.0,
+            "Case (a) 8% cash dividend must close cleanly with exact +855,000 VND, got {}",
+            rep_a.campaigns[0].realized_net_pnl_vnd
+        );
+
+        // (b) Buy 1,000 shares, receive 350 `stock_shares`, sell full 1,350 shares -> closed 100% cleanly!
+        let hpg_series = build_hpg_2021_dual_plane_fixture();
+        let rep_b = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "b1".to_owned(),
+                    trade_date: "2021-05-05".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 66_000.0,
+                    gross_amount_vnd: 66_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "b2".to_owned(),
+                    trade_date: "2021-06-15".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 52_600.0,
+                    gross_amount_vnd: 52_600_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "b3".to_owned(),
+                    trade_date: "2021-06-25".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 350.0,
+                    price_vnd: 53_000.0,
+                    gross_amount_vnd: 18_550_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "HPG".to_owned(),
+                ex_or_pay_date: "2021-06-01".to_owned(),
+                stock_shares: 350,
+                cash_vnd: 500_000.0,
+            }],
+            &[],
+            std::slice::from_ref(&hpg_series),
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(rep_b.fingerprint.closed_campaigns_count, 1);
+        assert_eq!(rep_b.fingerprint.open_campaigns_count, 0);
+        assert_eq!(rep_b.campaigns[0].total_sell_qty_nominal, 1_350.0);
+        // 52,600,000 + 18,550,000 + 500,000 - 66,000,000 = +5,650,000
+        assert!((rep_b.campaigns[0].realized_net_pnl_vnd - 5_650_000.0).abs() < 1.0);
+
+        // (c) Buy 1,000 shares across 35% stock bonus GDKHQ, sell 1,000 original shares when 350 bonus shares
+        // have NOT settled yet -> MUST close (`closed_campaigns_count == 1`) with positive economic P&L (NO fake -20% loss)!
+        let rep_c = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "c1".to_owned(),
+                    trade_date: "2021-05-05".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 66_000.0,
+                    gross_amount_vnd: 66_000_000.0,
+                    fee_vnd: 99_000.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "c2".to_owned(),
+                    trade_date: "2021-06-15".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 52_600.0,
+                    gross_amount_vnd: 52_600_000.0,
+                    fee_vnd: 78_900.0,
+                    tax_pit_vnd: 52_600.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "HPG".to_owned(),
+                ex_or_pay_date: "2021-06-01".to_owned(),
+                stock_shares: 350,
+                cash_vnd: 0.0,
+            }],
+            &[],
+            &[hpg_series],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(rep_c.fingerprint.closed_campaigns_count, 1);
+        assert_eq!(rep_c.fingerprint.open_campaigns_count, 0);
+        assert_eq!(rep_c.campaigns[0].status, "closed");
+        assert!(
+            rep_c.campaigns[0].realized_net_pnl_vnd > 4_000_000.0,
+            "Case (c) VSD bonus-share lag must close and avoid fake loss! Got {}",
+            rep_c.campaigns[0].realized_net_pnl_vnd
+        );
+    }
+
+    #[test]
+    fn b4_cross_symbol_revenge_buy_flags_m10_on_acb_day_after_vnm_7pct_stop_loss() {
+        // Alphabetically "ACB" < "VNM", which broke single-pass symbol iteration in v3.4.0!
+        // Cut VNM at -7% on 2025-04-10 (day T), revenge buy ACB on 2025-04-11 (day T+1) -> ACB MUST carry M10!
+        let txs = vec![
+            ForensicTransactionInput {
+                tx_uid: "vnm_1".to_owned(),
+                trade_date: "2025-04-01".to_owned(),
+                symbol: "VNM".to_owned(),
+                canonical_ticker: "HOSE:VNM".to_owned(),
+                instrument_kind: ForensicInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 60_000.0,
+                gross_amount_vnd: 60_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+            },
+            ForensicTransactionInput {
+                tx_uid: "vnm_2".to_owned(),
+                trade_date: "2025-04-10".to_owned(),
+                symbol: "VNM".to_owned(),
+                canonical_ticker: "HOSE:VNM".to_owned(),
+                instrument_kind: ForensicInstrumentKind::Equity,
+                order_side: "SELL".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 55_800.0, // -7.0% realized loss on day T
+                gross_amount_vnd: 55_800_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+            },
+            ForensicTransactionInput {
+                tx_uid: "acb_1".to_owned(),
+                trade_date: "2025-04-11".to_owned(), // Revenge buy on day T+1
+                symbol: "ACB".to_owned(),
+                canonical_ticker: "HOSE:ACB".to_owned(),
+                instrument_kind: ForensicInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 2_000.0,
+                price_vnd: 25_000.0,
+                gross_amount_vnd: 50_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+            },
+        ];
+
+        let rep = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &txs,
+            &[],
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        let acb = rep.campaigns.iter().find(|c| c.symbol == "ACB").unwrap();
+        assert!(
+            acb.mistake_codes
+                .contains(&PersonalMistakeCode::M10OvertradingChurn),
+            "ACB bought on T+1 after VNM -7% loss on T MUST be flagged with M10OvertradingChurn! Got: {:?}",
+            acb.mistake_codes
+        );
+        assert!(acb.is_quarantined_rule_violation);
+        assert!(
+            acb.legs[0]
+                .mistake_codes
+                .contains(&PersonalMistakeCode::M10OvertradingChurn)
+        );
+        assert!(
+            rep.fingerprint
+                .top_mistakes
+                .iter()
+                .any(|b| b.mistake_code == PersonalMistakeCode::M10OvertradingChurn)
+        );
+    }
+
+    #[test]
+    fn b2_and_b3_partial_bonus_sales_multi_leg_add_ons_and_engine_a_vsd_lag_protection_stay_exact()
+    {
+        let hpg_series = build_hpg_2021_dual_plane_fixture();
+
+        // 1. Partial pre-settlement sale + add-on BUY before full liquidation:
+        //    Buy 1,000 -> Bonus 350 -> Sell 1,000 (holding 350!) -> Buy 500 (holding 850!) -> Sell 850 -> 1 unified closed campaign!
+        let rep_multi = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "m1".to_owned(),
+                    trade_date: "2021-05-05".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 66_000.0,
+                    gross_amount_vnd: 66_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "m2".to_owned(),
+                    trade_date: "2021-06-10".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 52_600.0,
+                    gross_amount_vnd: 52_600_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "m3".to_owned(),
+                    trade_date: "2021-06-15".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 500.0,
+                    price_vnd: 52_000.0,
+                    gross_amount_vnd: 26_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "m4".to_owned(),
+                    trade_date: "2021-06-25".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 850.0,
+                    price_vnd: 54_000.0,
+                    gross_amount_vnd: 45_900_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "HPG".to_owned(),
+                ex_or_pay_date: "2021-06-01".to_owned(),
+                stock_shares: 350,
+                cash_vnd: 0.0,
+            }],
+            &[],
+            std::slice::from_ref(&hpg_series),
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(
+            rep_multi.campaigns.len(),
+            1,
+            "Selling 1,000 of 1,350 followed by BUY 500 -> SELL 850 MUST NOT premature-close into 2 campaigns!"
+        );
+        assert_eq!(rep_multi.campaigns[0].status, "closed");
+        assert_eq!(rep_multi.campaigns[0].total_buy_qty_nominal, 1_500.0);
+        assert_eq!(rep_multi.campaigns[0].total_sell_qty_nominal, 1_850.0);
+        // Exact cash P&L: (52.6M + 45.9M) - (66.0M + 26.0M) = +6.5M
+        assert!((rep_multi.campaigns[0].realized_net_pnl_vnd - 6_500_000.0).abs() < 1.0);
+
+        // 2. Partial pre-settlement sale (600 of 1,000), then 350 bonus shares arrive, then sell 750 -> 1 closed campaign!
+        let rep_partial = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "p1".to_owned(),
+                    trade_date: "2021-05-05".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 66_000.0,
+                    gross_amount_vnd: 66_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "p2".to_owned(),
+                    trade_date: "2021-05-15".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 600.0,
+                    price_vnd: 67_000.0,
+                    gross_amount_vnd: 40_200_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "p3".to_owned(),
+                    trade_date: "2021-06-20".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 750.0,
+                    price_vnd: 52_000.0,
+                    gross_amount_vnd: 39_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "HPG".to_owned(),
+                ex_or_pay_date: "2021-06-01".to_owned(),
+                stock_shares: 350,
+                cash_vnd: 0.0,
+            }],
+            &[],
+            std::slice::from_ref(&hpg_series),
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(rep_partial.campaigns.len(), 1);
+        assert_eq!(rep_partial.campaigns[0].status, "closed");
+        assert!((rep_partial.campaigns[0].realized_net_pnl_vnd - 13_200_000.0).abs() < 1.0);
+
+        // 3. [B2 × B3]: VSD bonus-lag campaign WITH non-empty Engine A `contributions` (which reports unadjusted -13.4M loss
+        //    because unsettled VSD shares aren't in Engine A yet) MUST NOT be overwritten to -13.4M phantom loss!
+        let rep_vsd_with_contrib = run_personal_trade_forensics(
+            "2026-12-06",
+            &[],
+            &[
+                ForensicTransactionInput {
+                    tx_uid: "v1".to_owned(),
+                    trade_date: "2021-05-05".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 66_000.0,
+                    gross_amount_vnd: 66_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+                ForensicTransactionInput {
+                    tx_uid: "v2".to_owned(),
+                    trade_date: "2021-06-15".to_owned(),
+                    symbol: "HPG".to_owned(),
+                    canonical_ticker: "HOSE:HPG".to_owned(),
+                    instrument_kind: ForensicInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 52_600.0,
+                    gross_amount_vnd: 52_600_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                },
+            ],
+            &[ForensicDividendInput {
+                symbol: "HPG".to_owned(),
+                ex_or_pay_date: "2021-07-05".to_owned(), // VSD late settlement record after June 15 sell
+                stock_shares: 350,
+                cash_vnd: 0.0,
+            }],
+            &[ForensicSymbolContributionInput {
+                symbol: "HPG".to_owned(),
+                realized_pnl_vnd: Some(-13_400_000.0),
+                cash_dividends_vnd: Some(0.0),
+                broker_costs_vnd: Some(0.0),
+                period_start: Some("2021-01-01".to_owned()),
+            }],
+            &[hpg_series],
+            &BTreeMap::new(),
+            &ForensicAdvisorPolicy::default(),
+        );
+        assert_eq!(rep_vsd_with_contrib.campaigns.len(), 1);
+        assert_eq!(rep_vsd_with_contrib.campaigns[0].status, "closed");
+        assert!(
+            rep_vsd_with_contrib.campaigns[0].realized_net_pnl_vnd > 4_000_000.0,
+            "Engine A contributions must NOT overwrite VSD-lag-protected P&L back to -13.4M phantom loss! Got {}",
+            rep_vsd_with_contrib.campaigns[0].realized_net_pnl_vnd
+        );
     }
 }

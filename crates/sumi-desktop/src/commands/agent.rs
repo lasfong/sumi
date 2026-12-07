@@ -23,7 +23,7 @@ use sumi_agent_memory::{
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
     parse_preset_flexible, parse_symbol_key_flexible, playbook_short_code,
-    run_autonomous_dojo_sparring, run_human_vs_agent_arena,
+    run_autonomous_dojo_sparring,
 };
 use sumi_core::backtest::{
     BacktestConfig, BacktestRunOptions, WalkForwardConfig, run_walk_forward_validation,
@@ -189,6 +189,7 @@ pub async fn agent_chat_turn_cmd(
         blind_masked,
         routed_companion,
         effective_ticker,
+        recent_dialogue_xml,
     ) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
@@ -299,6 +300,9 @@ pub async fn agent_chat_turn_cmd(
                     .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
                     .collect::<Vec<_>>()
                     .join("\n\n");
+                let dialogue_xml = mem
+                    .build_recent_companion_dialogue_xml(blind, 6, 2_400)
+                    .unwrap_or_default();
                 let val = serde_json::to_value(&ctx)
                     .map_err(|e| DesktopError::Internal(e.to_string()))?;
                 return Ok((
@@ -310,12 +314,13 @@ pub async fn agent_chat_turn_cmd(
                     blind,
                     None,
                     disp,
+                    dialogue_xml,
                 ));
             }
         }
 
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db_path).ok();
-        let extracted_sym = sumi_agent_memory::extract_mentioned_vn_symbol(&prompt_in, &ticker_in);
+        let extracted_sym = mem.resolve_followup_companion_symbol(&prompt_in, &ticker_in, false);
         let target_ticker = if extracted_sym != ticker_in.trim() && !extracted_sym.contains(':') {
             sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
                 &extracted_sym,
@@ -402,6 +407,9 @@ pub async fn agent_chat_turn_cmd(
             .map(|s| format!("<!-- {} -->\n{}", s.file_name, s.markdown))
             .collect::<Vec<_>>()
             .join("\n\n");
+        let dialogue_xml = mem
+            .build_recent_companion_dialogue_xml(false, 6, 2_400)
+            .unwrap_or_default();
         Ok((
             diag_val,
             ctx_opt,
@@ -411,6 +419,7 @@ pub async fn agent_chat_turn_cmd(
             false,
             routed,
             target_ticker,
+            dialogue_xml,
         ))
     })
     .await
@@ -506,10 +515,13 @@ pub async fn agent_chat_turn_cmd(
         } else {
             (&state.agent_acp_worker, "agy_acp")
         };
+        let new_session_dialogue = (!blind_masked && !recent_dialogue_xml.is_empty())
+            .then_some(recent_dialogue_xml.as_str());
         match worker
-            .run_prompt_turn(
+            .run_prompt_turn_with_new_session_context(
                 &session_key,
                 &sys_prompt,
+                new_session_dialogue,
                 &user_turn,
                 input.model.as_deref(),
                 input.thought_level.as_deref(),
@@ -671,14 +683,19 @@ pub async fn agent_list_companion_chat_cmd(
 #[tauri::command]
 pub async fn agent_clear_companion_chat_cmd(state: State<'_, AppState>) -> DesktopResult<usize> {
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let cleared = tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.clear_companion_chat_session(Some(COMPANION_DAILY_SESSION_KEY))
             .map_err(|e| DesktopError::Internal(e.to_string()))
     })
     .await
-    .map_err(|e| DesktopError::Internal(e.to_string()))?
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    state
+        .agent_acp_worker
+        .invalidate_session(COMPANION_DAILY_SESSION_KEY)
+        .await;
+    Ok(cleared)
 }
 
 #[tauri::command]
@@ -720,7 +737,7 @@ pub async fn agent_run_arena_duel_cmd(
         let rg = state.replay.lock().await;
         rg.as_ref().is_some_and(|rt| rt.controller.is_active())
     };
-    let mut closed_trades = if use_journal_trades {
+    let closed_trades = if use_journal_trades {
         if replay_active {
             state
                 .replay_broker
@@ -739,7 +756,7 @@ pub async fn agent_run_arena_duel_cmd(
     };
 
     let sym = parse_symbol_key_flexible(&ticker).map_err(DesktopError::Validation)?;
-    let mut quarantined_ids: HashSet<u64> = state
+    let quarantined_ids: HashSet<u64> = state
         .workspace
         .list_nukida_audits(&sym.ticker())
         .unwrap_or_default()
@@ -750,46 +767,59 @@ pub async fn agent_run_arena_duel_cmd(
 
     let mkt_db = state.market_store.path().to_path_buf();
     let data_dir = state.data_dir.clone();
-    let want_real = use_real_history.unwrap_or(use_journal_trades && closed_trades.is_empty());
+    let want_real = use_real_history.unwrap_or(use_journal_trades);
 
     tokio::task::spawn_blocking(move || {
+        let mut symbol_trades = closed_trades;
+        let mut symbol_quarantine = quarantined_ids;
+        let mut portfolio_ref = sumi_cli::agent_tools::ArenaPortfolioReferenceInput {
+            base_capital_vnd: 500_000_000.0,
+            trade_source_mode: (!symbol_trades.is_empty())
+                .then(|| "paper_broker_symbol_duel".to_owned()),
+            ..sumi_cli::agent_tools::ArenaPortfolioReferenceInput::default()
+        };
+
         if want_real
             && let Ok(mem) =
                 SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
         {
+            if let Ok(Some(ws)) = mem.load_cached_personal_portfolio()
+                && ws.nav_vnd > 1.0
+            {
+                portfolio_ref.base_capital_vnd = ws.nav_vnd;
+            }
             let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
             let eff_as_of = as_of_date
                 .clone()
                 .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
             if let Ok(rep) = mem.compute_personal_forensics(st_ro.as_ref(), None, &eff_as_of, true)
             {
-                let (mut real_trs, mut real_q) =
+                let (all_trs, all_q) =
+                    sumi_core::forensics::campaigns_to_arena_closed_trades(&rep.campaigns, None);
+                portfolio_ref.portfolio_closed_trades = all_trs;
+                portfolio_ref.portfolio_quarantined_ids = all_q.into_iter().collect();
+
+                let (sym_real_trs, sym_real_q) =
                     sumi_core::forensics::campaigns_to_arena_closed_trades(
                         &rep.campaigns,
                         Some(&sym.symbol),
                     );
-                if real_trs.is_empty() && !rep.campaigns.is_empty() {
-                    let (all_trs, all_q) = sumi_core::forensics::campaigns_to_arena_closed_trades(
-                        &rep.campaigns,
-                        None,
-                    );
-                    real_trs = all_trs;
-                    real_q = all_q;
-                }
-                if !real_trs.is_empty() {
-                    closed_trades = real_trs;
-                    quarantined_ids = real_q.into_iter().collect();
+                if !sym_real_trs.is_empty() {
+                    symbol_trades = sym_real_trs;
+                    symbol_quarantine = sym_real_q.into_iter().collect();
+                    portfolio_ref.trade_source_mode = Some("twin_dojo_journal".to_owned());
                 }
             }
         }
 
-        run_human_vs_agent_arena(
+        sumi_cli::agent_tools::run_human_vs_agent_arena_with_portfolio_ref(
             &ticker,
             &interval,
             user_playbook.as_deref(),
             agent_playbook.as_deref(),
-            &closed_trades,
-            &quarantined_ids,
+            &symbol_trades,
+            &symbol_quarantine,
+            (use_journal_trades || want_real).then_some(&portfolio_ref),
             as_of_date.as_deref(),
             Some(&mkt_db),
         )

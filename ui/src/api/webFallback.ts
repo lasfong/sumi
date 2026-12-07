@@ -2705,6 +2705,10 @@ export const webFallbackApi = {
       verdictVi: '🤖 Sumi Agent dẫn trước (+26.8% vs +18.4%, MaxDD 7.4%) nhờ lọc cổng R:R > 1.0 & Keylevel Medio.',
       humanMarkers: [],
       agentMarkers: [],
+      userTradesCountForSymbol: 0,
+      tradeMarkers: [],
+      portfolioReferenceHuman: null,
+      coachingInsight: `Chưa có lịch sử lệnh thật hoặc Paper trên ${ticker} — đang so găng mô phỏng chiến lược S4 vs Sumi Agent (S10).`,
     }
   },
 
@@ -4000,11 +4004,21 @@ export const webFallbackApi = {
     side?: string
     entryPrice?: number | null
     quantity?: number | null
+    accountEquityVnd?: number | null
+    maxPositionPct?: number | null
+    pricePlane?: string | null
     nineBallCeiling?: string
     guardChangeAlert?: boolean
   }) {
     const sym = (query.symbol.split(':').pop() ?? query.symbol).toUpperCase()
-    const nav = 1_250_000_000
+    const nav =
+      query.accountEquityVnd && Number.isFinite(query.accountEquityVnd) && query.accountEquityVnd > 0
+        ? query.accountEquityVnd
+        : 1_250_000_000
+    const maxCapPct =
+      query.maxPositionPct && Number.isFinite(query.maxPositionPct) && query.maxPositionPct > 0
+        ? Math.min(100, Math.max(2, query.maxPositionPct))
+        : 20
     const px = query.entryPrice ?? 30_000
     const qty = query.quantity ?? 1_000
     const projWeightPct = ((px * qty) / nav) * 100
@@ -4022,7 +4036,7 @@ export const webFallbackApi = {
         warningMessageVi: '9 Quả Bóng đang báo 0/3 — Cấm mở mua mới ngược bão vĩ mô!',
       })
     }
-    if (projWeightPct > 20.2) {
+    if (projWeightPct > maxCapPct + 0.2) {
       warnings.push({
         mistakeCode: 'M09_OVERSIZED_SINGLE_BET',
         shortCode: 'M09',
@@ -4032,7 +4046,7 @@ export const webFallbackApi = {
         historicalDamageVnd: 45_000_000,
         recentExampleSymbol: sym,
         recentExampleDate: '2025-09-18',
-        warningMessageVi: `Tỷ trọng dự kiến ${projWeightPct.toFixed(1)}% vượt trần 20% NAV/mã!`,
+        warningMessageVi: `Tỷ trọng dự kiến ${projWeightPct.toFixed(1)}% vượt trần ${maxCapPct.toFixed(0)}% NAV/mã!`,
       })
     }
     const passed = warnings.length === 0
@@ -4047,7 +4061,7 @@ export const webFallbackApi = {
       passedClean: passed,
       currentSymbolWeightPct: 0,
       projectedSymbolWeightPct: projWeightPct,
-      maxSymbolAllocationPct: 20,
+      maxSymbolAllocationPct: maxCapPct,
       openHoldingsCount: 2,
       nineBallMaxHoldings: 7,
       recommendedWaitPriceVnd: Math.round(px * 0.96),

@@ -397,6 +397,7 @@ export interface WorkspaceState {
   companionRoutineStatus: CompanionRoutineStatusDto | null
   inspectedRealCampaign: RealTradeCampaignDto | null
   syncingRealPortfolio: boolean
+  lastPostAtcPersonalSyncDate: string | null
   companionChatMessages: CompanionRenderedChatItem[]
 
   // Actions
@@ -608,7 +609,10 @@ export interface WorkspaceState {
       | ((prev: CompanionRenderedChatItem[]) => CompanionRenderedChatItem[]),
   ) => void
   refreshCompanionData: (dispatchDueNotifications?: boolean) => Promise<void>
+  dismissDueCompanionReminder: (reminderId: string) => Promise<void>
   syncRealPortfolioNow: (forceFull?: boolean) => Promise<void>
+  maybeRunPostAtcPersonalFillSync: () => Promise<boolean>
+  completeDojoPracticeSession: () => Promise<void>
   inspectRealCampaignOnChart: (campaign: RealTradeCampaignDto | null) => void
   startRealCampaignDojoReplay: (canonicalTicker: string, entryDate: string) => Promise<void>
 }
@@ -629,6 +633,18 @@ function applyThemeToDocument(theme: ThemeMode): void {
 
 let persistTimer: number | null = null
 const lastFlashTsByTicker = new Map<string, number>()
+const announcedDueReminderKeys = new Set<string>()
+const dismissedDueReminderIds = new Set<string>()
+
+export function parseIctMinutesSinceMidnight(nowIctIso: string | null | undefined): number | null {
+  if (!nowIctIso) return null
+  const m = /(\d{2}):(\d{2})/.exec(nowIctIso)
+  if (!m) return null
+  const hh = Number(m[1])
+  const mm = Number(m[2])
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null
+  return hh * 60 + mm
+}
 
 function schedulePersistSettings(state: WorkspaceState): void {
   if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
@@ -774,6 +790,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   companionRoutineStatus: null,
   inspectedRealCampaign: null,
   syncingRealPortfolio: false,
+  lastPostAtcPersonalSyncDate: null,
   companionChatMessages: [],
 
   bootstrap: async () => {
@@ -2323,6 +2340,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           `👁 Đã lật mở mã thật: ${bd.realTicker} (Mốc cắt lịch sử: ${bd.cutDate})`,
         )
       }
+      await get().completeDojoPracticeSession()
     } catch (err) {
       get().pushToast('error', String(err))
     }
@@ -2368,6 +2386,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         get().pushToast('warning', `🔔 Cảnh báo Replay ${f.ticker}: ${f.message || `Chạm mốc ${f.targetPrice}`}`)
       }
       void api.broadcastSyncEvent('sumi:sync_replay', { action: 'step', snapshot: snap })
+      if (snap.status === 'Completed' && prevStatus !== 'Completed') {
+        await get().completeDojoPracticeSession()
+      }
     } catch (err) {
       set({ replayPlaying: false })
       get().pushToast('error', String(err))
@@ -2785,19 +2806,133 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           })
           .catch(() => null),
       ])
-      set((s) => ({
-        realPortfolioOverview: pf ?? s.realPortfolioOverview,
-        personalForensics: forensics ?? s.personalForensics,
-        companionRoutineStatus: routine ?? s.companionRoutineStatus,
-        userActualCapitalVnd:
-          s.userActualCapitalVnd !== null
-            ? s.userActualCapitalVnd
-            : pf?.shield.synced && pf.shield.navVnd > 0
-              ? Math.round(pf.shield.navVnd)
-              : null,
-      }))
+      set((s) => {
+        let mergedRoutine = routine ?? s.companionRoutineStatus
+        if (routine) {
+          for (const rem of routine.dueReminders ?? []) {
+            dismissedDueReminderIds.delete(rem.reminderId)
+          }
+          const prevUnacknowledged = (s.companionRoutineStatus?.dueReminders ?? []).filter(
+            (prev) =>
+              !dismissedDueReminderIds.has(prev.reminderId) &&
+              !(routine.dueReminders ?? []).some((cur) => cur.reminderId === prev.reminderId),
+          )
+          if (prevUnacknowledged.length > 0) {
+            mergedRoutine = {
+              ...routine,
+              dueReminders: [...(routine.dueReminders ?? []), ...prevUnacknowledged],
+            }
+          }
+        }
+        return {
+          realPortfolioOverview: pf ?? s.realPortfolioOverview,
+          personalForensics: forensics ?? s.personalForensics,
+          companionRoutineStatus: mergedRoutine,
+          userActualCapitalVnd:
+            s.userActualCapitalVnd !== null
+              ? s.userActualCapitalVnd
+              : pf?.shield.synced && pf.shield.navVnd > 0
+                ? Math.round(pf.shield.navVnd)
+                : null,
+        }
+      })
+      const cur = get()
+      const blindUnrevealed = Boolean(
+        cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
+      )
+      const hasBlockingModal = Boolean(
+        cur.symbolSearchOpen ||
+          cur.commandPaletteOpen ||
+          cur.helpGuideModalOpen ||
+          cur.indicatorsModalOpen ||
+          cur.editingIndicator ||
+          cur.tradePlannerOpen ||
+          cur.debriefModalOpen,
+      )
+      const activeDueList = cur.companionRoutineStatus?.dueReminders ?? []
+      if (!blindUnrevealed && activeDueList.length > 0) {
+        for (const rem of activeDueList) {
+          const dedupeKey = `${rem.reminderId}:${rem.scheduledEpochMs}`
+          if (!announcedDueReminderKeys.has(dedupeKey) && !hasBlockingModal) {
+            announcedDueReminderKeys.add(dedupeKey)
+            const timeShort = rem.scheduledAtIct.slice(11, 16) || rem.scheduledAtIct
+            cur.pushToast('warning', `⏰ Lịch nhắc đến hạn (${timeShort}): ${rem.title}`)
+          }
+        }
+      }
     } catch {
       // ignore transient companion load errors
+    }
+  },
+
+  dismissDueCompanionReminder: async (reminderId) => {
+    const cleanId = reminderId.trim()
+    if (!cleanId) return
+    dismissedDueReminderIds.add(cleanId)
+    set((s) => ({
+      companionRoutineStatus: s.companionRoutineStatus
+        ? {
+            ...s.companionRoutineStatus,
+            dueReminders: s.companionRoutineStatus.dueReminders.filter(
+              (r) => r.reminderId !== cleanId,
+            ),
+          }
+        : null,
+    }))
+    try {
+      await api.companionDismissReminder(cleanId)
+      await get().refreshCompanionData(false)
+    } catch {
+      // ignore transient IPC error
+    }
+  },
+
+  maybeRunPostAtcPersonalFillSync: async () => {
+    const st = get()
+    if (st.dataStatus?.offlineMode || st.syncingRealPortfolio) return false
+    if (st.replay?.active) return false
+    const hasPersonalRead = Boolean(
+      st.realPortfolioOverview?.doraemiConnected && st.realPortfolioOverview?.hasPersonalReadScope,
+    )
+    if (!hasPersonalRead) return false
+    const routine = st.companionRoutineStatus
+    if (!routine || !routine.isVnTradingDay || routine.isVnHoliday) return false
+    const ictMins = parseIctMinutesSinceMidnight(routine.nowIctIso)
+    if (ictMins === null || ictMins < 15 * 60 + 10) return false
+    if (st.lastPostAtcPersonalSyncDate === routine.tradingDate) return false
+
+    set({
+      lastPostAtcPersonalSyncDate: routine.tradingDate,
+      syncingRealPortfolio: true,
+    })
+    try {
+      await api.companionSyncRealPortfolio({
+        forceFull: false,
+        backfillCandles: false,
+      })
+      await get().refreshCompanionData(false)
+      const afterChk = get().companionRoutineStatus?.checklist
+      if (afterChk && afterChk.todayNewFillsCount > 0 && !afterChk.eod5sChoice) {
+        set({ companionCard: 'checklist' })
+        get().pushToast(
+          'info',
+          `⚡ Phát hiện ${afterChk.todayNewFillsCount} lệnh khớp mới hôm nay — mời bạn chọn thẻ Phản tư 5 giây (A/B/C)!`,
+        )
+      }
+      return true
+    } catch {
+      return false
+    } finally {
+      set({ syncingRealPortfolio: false })
+    }
+  },
+
+  completeDojoPracticeSession: async () => {
+    try {
+      await api.companionRecordChecklistAction({ actionStep: 'dojo_done' })
+      await get().refreshCompanionData(false)
+    } catch {
+      // ignore transient IPC error
     }
   },
 
@@ -2886,11 +3021,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         replayResetNonce: s.replayResetNonce + 1,
         broker: snap.broker ?? s.broker,
       }))
-      void api.companionRecordChecklistAction({ actionStep: 'dojo_done' }).catch(() => {})
-      void get().refreshCompanionData(false)
       get().pushToast(
         'success',
-        `🥋 Đã mở Phòng Tập Mù Dojo (${snap.ticker} · Chuẩn hóa 100.00 — 0% lộ mã thật)!`,
+        `🥋 Đã mở Phòng Tập Mù Dojo (${snap.ticker} · Chuẩn hóa 100.00 — 0% lộ mã thật)! Hoàn tất & Lật mở đề để ghi nhận tiến độ Dojo.`,
       )
     } catch (err) {
       get().pushToast('error', `Không thể mở Dojo Replay: ${String(err)}`)

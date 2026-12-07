@@ -9,9 +9,11 @@ use sumi_data::storage::SqliteMarketStore;
 use sumi_yumeko_bridge::YumekoReadOnlyBridge;
 
 use crate::routine_scheduler::{fold_vn_ascii, utc_ms_to_ict_datetime};
-use crate::{MemoryResult, SumiAgentMemoryStore};
+use crate::{MemoryResult, SumiAgentMemoryStore, sqlite_table_exists};
 
 pub const COMPANION_DAILY_SESSION_KEY: &str = "copilot:daily_companion";
+pub const MAX_RECENT_COMPANION_DIALOGUE_MESSAGES: usize = 6;
+pub const MAX_RECENT_COMPANION_DIALOGUE_BYTES: usize = 2_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,7 +117,7 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
         return CompanionIntentKind::RoutineAndReminder;
     }
 
-    // 2. Onboarding / app usage / glossary / UI confusion
+    // 2. Onboarding / app usage / glossary / UI confusion / step recall follow-ups
     if f.contains("bat dau tu dau")
         || f.contains("cach dung")
         || f.contains("huong dan")
@@ -128,6 +130,13 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
         || f.contains("la gi")
         || f.contains("nghia la gi")
         || f.contains("f1")
+        || ((f.contains("nhac lai") || f.contains("giai thich lai") || f.contains("noi ro hon"))
+            && (f.contains("buoc 1")
+                || f.contains("buoc 2")
+                || f.contains("buoc 3")
+                || f.contains("buoc 4")
+                || f.contains("buoc 5")
+                || f.contains("buoc 6")))
     {
         return CompanionIntentKind::OnboardingAndGuide;
     }
@@ -340,6 +349,9 @@ impl SumiAgentMemoryStore {
             .filter(|s| !s.is_empty())
             .unwrap_or(COMPANION_DAILY_SESSION_KEY);
         let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_messages")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare(
             "SELECT message_id, session_key, role, symbol_context, trading_date,
                     content_markdown, engine_source, intent_code, action_chips_json,
@@ -384,11 +396,219 @@ impl SumiAgentMemoryStore {
             .filter(|s| !s.is_empty())
             .unwrap_or(COMPANION_DAILY_SESSION_KEY);
         let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_messages")? {
+            return Ok(0);
+        }
         let deleted = conn.execute(
             "DELETE FROM companion_chat_messages WHERE session_key = ?1",
             params![sk],
         )?;
         Ok(deleted)
+    }
+
+    /// Formats up to `max_messages` (`<= 6`) recent turns from `companion_chat_messages`
+    /// (`session_key = "copilot:daily_companion"`) into a strictly UTF-8 char-boundary-safe
+    /// `<recent_companion_dialogue>...</recent_companion_dialogue>` block bounded to `<= max_bytes`
+    /// (`2,400` bytes) for restoring conversational continuity on new `agy acp` sessions and
+    /// Offline Advisor fallbacks (`[B7]`).
+    ///
+    /// When `blind_masked == true`, strictly returns an empty string (`0%` spoiler leakage).
+    pub fn build_recent_companion_dialogue_xml(
+        &self,
+        blind_masked: bool,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> MemoryResult<String> {
+        if blind_masked {
+            return Ok(String::new());
+        }
+        let cap_msgs = max_messages.clamp(1, MAX_RECENT_COMPANION_DIALOGUE_MESSAGES);
+        let cap_bytes = max_bytes.clamp(256, MAX_RECENT_COMPANION_DIALOGUE_BYTES);
+        let msgs =
+            self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), cap_msgs)?;
+        if msgs.is_empty() {
+            return Ok(String::new());
+        }
+
+        const OPEN_TAG: &str = "<recent_companion_dialogue>\n";
+        const CLOSE_TAG: &str = "</recent_companion_dialogue>";
+        let inner_budget = cap_bytes.saturating_sub(OPEN_TAG.len() + CLOSE_TAG.len());
+        let per_msg_budget = (inner_budget / msgs.len().max(1)).clamp(140, 460);
+
+        let mut formatted_entries: Vec<String> = Vec::with_capacity(msgs.len());
+        let escape_xml_bounded = |s: &str, max_b: usize| -> String {
+            let mut out = String::with_capacity(s.len().min(max_b));
+            for ch in s.chars() {
+                let rep = match ch {
+                    '&' => "&amp;",
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    '"' => "&quot;",
+                    _ => "",
+                };
+                if rep.is_empty() {
+                    if out.len() + ch.len_utf8() > max_b {
+                        break;
+                    }
+                    out.push(ch);
+                } else {
+                    if out.len() + rep.len() > max_b {
+                        break;
+                    }
+                    out.push_str(rep);
+                }
+            }
+            out
+        };
+
+        for m in &msgs {
+            let role_label = if m.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            let sym_attr = m
+                .symbol_context
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(String::new, |s| {
+                    format!(" symbol=\"{}\"", escape_xml_bounded(s.trim(), 32))
+                });
+            let collapsed = m
+                .content_markdown
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let open_turn = format!("<turn role=\"{role_label}\"{sym_attr}>");
+            let close_turn = "</turn>\n";
+            let body_max = per_msg_budget.saturating_sub(open_turn.len() + close_turn.len());
+            let body = escape_xml_bounded(&collapsed, body_max);
+            formatted_entries.push(format!("{open_turn}{body}{close_turn}"));
+        }
+
+        // Drop oldest turns if total inner length still exceeds `inner_budget`
+        let mut total_inner_len: usize = formatted_entries.iter().map(String::len).sum();
+        while total_inner_len > inner_budget && formatted_entries.len() > 1 {
+            let removed = formatted_entries.remove(0);
+            total_inner_len = total_inner_len.saturating_sub(removed.len());
+        }
+        if total_inner_len > inner_budget
+            && !formatted_entries.is_empty()
+            && let Some(last_m) = msgs.last()
+        {
+            let role_label = if last_m.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            let open_turn = format!("<turn role=\"{role_label}\">");
+            let close_turn = "</turn>\n";
+            let body_max = inner_budget.saturating_sub(open_turn.len() + close_turn.len());
+            let collapsed = last_m
+                .content_markdown
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = escape_xml_bounded(&collapsed, body_max);
+            formatted_entries[0] = format!("{open_turn}{body}{close_turn}");
+            total_inner_len = formatted_entries[0].len();
+        }
+
+        let mut out = String::with_capacity(OPEN_TAG.len() + total_inner_len + CLOSE_TAG.len());
+        out.push_str(OPEN_TAG);
+        for entry in formatted_entries {
+            out.push_str(&entry);
+        }
+        out.push_str(CLOSE_TAG);
+        Ok(out)
+    }
+
+    /// Resolves conversational follow-up ticker references (such as *"còn mã thứ hai thì sao?"* or
+    /// *"điểm cắt lỗ mã đó ở đâu?"*) from the user's real holdings or recent `companion_chat_messages`
+    /// when `user_prompt` contains no explicit ticker token (`[B7]`).
+    pub fn resolve_followup_companion_symbol(
+        &self,
+        user_prompt: &str,
+        active_symbol: &str,
+        blind_masked: bool,
+    ) -> String {
+        if blind_masked {
+            return active_symbol.trim().to_owned();
+        }
+        if let Some(explicit) = extract_vn_ticker_token(user_prompt, true) {
+            return explicit;
+        }
+        let f = fold_vn_ascii(user_prompt);
+        let asks_second_symbol = f.contains("ma thu hai")
+            || f.contains("ma thu 2")
+            || f.contains("co phieu thu hai")
+            || f.contains("co phieu thu 2");
+        if asks_second_symbol {
+            // 1. Check recent dialogue turns first if >= 2 distinct VN tickers were discussed (e.g. "So sánh FPT và MWG")
+            if let Ok(msgs) =
+                self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
+            {
+                for m in msgs.iter().rev() {
+                    if m.intent_code.as_deref() == Some("real_portfolio_shield") {
+                        break;
+                    }
+                    let mut found_tickers: Vec<String> = Vec::new();
+                    for tok in m.content_markdown.split(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`' | '*'
+                            )
+                    }) {
+                        if let Some(tk) = extract_vn_ticker_token(tok, true) {
+                            let bare = tk.split(':').next_back().unwrap_or(&tk).to_owned();
+                            if !found_tickers
+                                .iter()
+                                .any(|ex| ex.split(':').next_back().unwrap_or(ex) == bare)
+                            {
+                                found_tickers.push(tk);
+                            }
+                        }
+                    }
+                    if found_tickers.len() >= 2 {
+                        return found_tickers.remove(1);
+                    }
+                }
+            }
+            // 2. Otherwise resolve the 2nd largest real portfolio holding
+            if let Ok(Some(mut ws)) = self.load_cached_personal_portfolio() {
+                ws.holdings.retain(|h| h.quantity > 0.0);
+                ws.holdings.sort_by(|a, b| {
+                    b.market_value_vnd
+                        .partial_cmp(&a.market_value_vnd)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if let Some(second) = ws.holdings.get(1) {
+                    return second.canonical_ticker.clone();
+                }
+            }
+        }
+        let is_pronoun_followup = f.contains("con ma do")
+            || f.contains("ma vua hoi")
+            || f.contains("the con no")
+            || f.contains("diem cat lo o dau")
+            || f.contains("mua them duoc khong");
+        if is_pronoun_followup
+            && let Ok(msgs) =
+                self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
+            && let Some(prev_sym) = msgs
+                .iter()
+                .rev()
+                .filter_map(|m| m.symbol_context.as_deref())
+                .find(|s| !s.trim().is_empty() && !s.starts_with("MÃ ẨN"))
+        {
+            return prev_sym.to_owned();
+        }
+        active_symbol.trim().to_owned()
     }
 
     /// Executes `IntentRouter` for a user turn:
@@ -443,7 +663,7 @@ impl SumiAgentMemoryStore {
             now_utc_ms
         };
 
-        let raw_sym = extract_mentioned_vn_symbol(user_prompt, active_symbol);
+        let raw_sym = self.resolve_followup_companion_symbol(user_prompt, active_symbol, false);
         let target_sym = if !raw_sym.contains(':') && !raw_sym.trim().is_empty() {
             sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
                 &raw_sym,
@@ -456,15 +676,49 @@ impl SumiAgentMemoryStore {
 
         match intent {
             CompanionIntentKind::OnboardingAndGuide => {
+                let f_prompt = fold_vn_ascii(user_prompt);
+                let requested_step: Option<usize> =
+                    (1..=6).find(|n| f_prompt.contains(&format!("buoc {n}")));
+                let recent_step_excerpt: Option<String> = requested_step.and_then(|step_n| {
+                    let prefix_num = format!("{step_n}.");
+                    let prefix_buoc = format!("buoc {step_n}");
+                    let msgs = self
+                        .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
+                        .ok()?;
+                    msgs.iter()
+                        .rev()
+                        .filter(|m| m.role == "assistant")
+                        .find_map(|m| {
+                            m.content_markdown.lines().map(str::trim).find_map(|l| {
+                                let cleaned = l.trim_start_matches('-').trim();
+                                let lf = fold_vn_ascii(cleaned);
+                                if cleaned.starts_with(&prefix_num) || lf.contains(&prefix_buoc) {
+                                    Some(cleaned.to_owned())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                });
+
                 let hits = self
                     .search_knowledge(user_prompt, Some("guide"), 3)
                     .and_then(|h| {
-                        if h.is_empty() {
+                        if h.is_empty() || requested_step.is_some() {
                             self.search_knowledge(
                                 "Quy trình 15 phút mỗi ngày Đồng Hành",
                                 Some("guide"),
                                 2,
                             )
+                            .map(|mut fallback| {
+                                for existing in h {
+                                    if !fallback.iter().any(|x| x.chunk_id == existing.chunk_id) {
+                                        fallback.push(existing);
+                                    }
+                                }
+                                fallback.truncate(3);
+                                fallback
+                            })
                         } else {
                             Ok(h)
                         }
@@ -473,6 +727,15 @@ impl SumiAgentMemoryStore {
 
                 let mut md =
                     String::from("### 🧭 Hướng Dẫn Nhanh Cùng Sumi (`10 – 15 Phút/Ngày`)\n\n");
+                if let (Some(step_n), Some(excerpt)) = (requested_step, recent_step_excerpt) {
+                    md.push_str(&format!(
+                        "- **Nhắc lại Bước {step_n} (từ mạch hội thoại gần nhất):** {excerpt}\n"
+                    ));
+                } else if requested_step == Some(2) {
+                    md.push_str(
+                        "- **Bước 2 (`08:40` Sáng — Soi Khiên Bảo Vệ Danh Mục Thật, 2 phút):** Mở thẻ `💼 Danh Mục Thật` kiểm tra các mã đang nắm giữ còn nằm trên đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) hay chạm mốc chốt lãi một nửa (`>= +28%`) không.\n",
+                    );
+                }
                 if hits.is_empty() {
                     md.push_str(
                         "- **Buổi sáng (`08:40` — 3 phút):** Nhìn `9 Quả Bóng` biết trần vốn hôm nay -> Kiểm tra đường `Stop-Loss Keylevel` của các mã đang cầm trong `💼 Danh Mục Thật` -> Bấm cam kết tránh Top 1 tật cũ.\n\
@@ -1028,6 +1291,7 @@ mod tests {
             market_value_vnd: 700_000_000.0,
             opening_date: Some("2021-01-01".to_owned()),
             opening_cash_vnd: Some(500_000_000.0),
+            period_start: Some("2021-01-01".to_owned()),
             opening_positions: Vec::new(),
             holdings: Vec::new(),
             annual_table: Vec::new(),
@@ -1344,6 +1608,7 @@ mod tests {
             market_value_vnd: 320_000_000.0,
             opening_date: Some("2021-01-01".to_owned()),
             opening_cash_vnd: Some(500_000_000.0),
+            period_start: Some("2021-01-01".to_owned()),
             opening_positions: Vec::new(),
             holdings: vec![RealHoldingItemDto {
                 symbol: "HPG".to_owned(),
@@ -1422,5 +1687,427 @@ mod tests {
         assert_eq!(live_2026.open_holdings_count, 1);
         assert!(live_2026.current_symbol_weight_pct > 30.0);
         assert!(!live_2026.passed_clean);
+    }
+
+    #[test]
+    fn b7_sliding_window_companion_dialogue_caps_at_6_messages_2400_bytes_and_blocks_blind_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        // Append 8 long messages (4 turns) -> sliding window must keep at most 6 messages and <= 2,400 bytes!
+        for i in 0..8 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let sym = if i < 4 { "HOSE:FPT" } else { "HOSE:SSI" };
+            let long_body = format!(
+                "Lượt #{i} ({sym}): {}",
+                "Phân tích cấu trúc Keylevel Medio kết hợp dòng tiền Hộp đen QMV và kỷ luật T+2. "
+                    .repeat(10)
+            );
+            mem.append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: format!("m_{i}"),
+                session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                role: role.to_owned(),
+                symbol_context: Some(sym.to_owned()),
+                trading_date: "2026-12-07".to_owned(),
+                content_markdown: long_body,
+                engine_source: "test".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_765_000_000_000 + i * 1_000,
+            })
+            .unwrap();
+        }
+
+        let xml = mem
+            .build_recent_companion_dialogue_xml(
+                false,
+                MAX_RECENT_COMPANION_DIALOGUE_MESSAGES,
+                MAX_RECENT_COMPANION_DIALOGUE_BYTES,
+            )
+            .unwrap();
+        assert!(xml.starts_with("<recent_companion_dialogue>\n"));
+        assert!(xml.ends_with("</recent_companion_dialogue>"));
+        assert!(
+            xml.len() <= MAX_RECENT_COMPANION_DIALOGUE_BYTES,
+            "Dialogue XML must never exceed 2,400 bytes, got {}",
+            xml.len()
+        );
+        let turn_count = xml.matches("<turn ").count();
+        assert!(
+            (1..=6).contains(&turn_count),
+            "Sliding window must contain 1..=6 turns, got {turn_count}"
+        );
+        assert!(
+            !xml.contains("Lượt #0"),
+            "Oldest turns beyond 6-message window must be trimmed!"
+        );
+        assert!(xml.contains("Lượt #7"));
+
+        // Strictly 0% leakage in Blind Dojo mode!
+        let blind_xml = mem
+            .build_recent_companion_dialogue_xml(
+                true,
+                MAX_RECENT_COMPANION_DIALOGUE_MESSAGES,
+                MAX_RECENT_COMPANION_DIALOGUE_BYTES,
+            )
+            .unwrap();
+        assert!(
+            blind_xml.is_empty(),
+            "Blind Dojo mode MUST NOT inject copilot:daily_companion history!"
+        );
+
+        // Verify follow-up intent & pronoun resolution ("nhắc lại giúp tôi bước 2", "Giải thích lại bước 2", "còn mã thứ hai thì sao?")
+        assert_eq!(
+            classify_companion_intent("Nhắc lại giúp tôi bước 2 trong quy trình sáng"),
+            CompanionIntentKind::OnboardingAndGuide
+        );
+        assert_eq!(
+            classify_companion_intent("Giải thích lại bước 2"),
+            CompanionIntentKind::OnboardingAndGuide
+        );
+        assert_eq!(
+            mem.resolve_followup_companion_symbol(
+                "Còn mã đó điểm cắt lỗ ở đâu?",
+                "HOSE:VCB",
+                false
+            ),
+            "HOSE:SSI"
+        );
+
+        // Verify XML escaping on `<` / `>` / `&` AND multi-ticker "còn mã thứ hai thì sao?" resolution
+        mem.append_companion_chat_message(&CompanionChatMessageDto {
+            message_id: "m_xml_multi".to_owned(),
+            session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+            role: "user".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-07".to_owned(),
+            content_markdown: "So sánh FPT và MWG khi R:R <= 1.0 & Close < SMA20".to_owned(),
+            engine_source: "user".to_owned(),
+            intent_code: Some("pretrade_symbol_check".to_owned()),
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_765_000_010_000,
+        })
+        .unwrap();
+        let escaped_xml = mem
+            .build_recent_companion_dialogue_xml(false, 6, 2_400)
+            .unwrap();
+        assert!(escaped_xml.len() <= 2_400);
+        assert!(
+            escaped_xml.contains("R:R &lt;= 1.0 &amp; Close &lt; SMA20"),
+            "XML special characters `<` and `&` must be escaped inside <turn> tags! Got: {escaped_xml}"
+        );
+        assert_eq!(
+            mem.resolve_followup_companion_symbol("Còn mã thứ hai thì sao?", "HOSE:FPT", false),
+            "MWG"
+        );
+        let step2_routed = mem
+            .route_companion_turn(
+                "Nhắc lại giúp tôi bước 2",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                Some("2026-12-07"),
+                1_765_000_020_000,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(
+            step2_routed.offline_reply_markdown.contains("Bước 2")
+                && step2_routed.offline_reply_markdown.contains("Keylevel"),
+            "Offline follow-up 'Nhắc lại giúp tôi bước 2' must directly surface Step 2!"
+        );
+    }
+
+    #[test]
+    fn b8_and_b11_pretrade_guard_syncs_custom_nav_and_splits_plane_without_k_squared_and_macro_breadth_detects_doi_gac()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_path = tmp.path().join("sumi_market.db");
+        let st = SqliteMarketStore::open(&mkt_path).unwrap();
+
+        // Seed HPG at historical 2021-05-05 (`Close_splits = 25,000`, `Close_unadjusted = 65,000` -> `k ≈ 0.3846`)
+        let hpg = sumi_data::types::SymbolKey::new("HOSE", "HPG").unwrap();
+        let start_days = sumi_core::data::days_from_civil(2021, 3, 15);
+        let mut hpg_s = Vec::new();
+        let mut hpg_u = Vec::new();
+        for i in 0..55_i64 {
+            let ts_ms = (start_days + i) * 86_400_000;
+            hpg_s.push(sumi_data::types::OhlcvBar::new(
+                ts_ms,
+                24_800.0,
+                25_200.0,
+                24_700.0,
+                25_000.0,
+                10_000_000.0,
+            ));
+            hpg_u.push(sumi_data::types::OhlcvBar::new(
+                ts_ms,
+                64_500.0,
+                65_500.0,
+                64_200.0,
+                65_000.0,
+                10_000_000.0,
+            ));
+        }
+        st.upsert_bars(
+            &sumi_data::types::SeriesKey::new(
+                &hpg,
+                sumi_data::types::Interval::D1,
+                sumi_data::types::Adjustment::Splits,
+            ),
+            &hpg_s,
+            "seed",
+            Some(true),
+        )
+        .unwrap();
+        st.upsert_bars(
+            &sumi_data::types::SeriesKey::new(
+                &hpg,
+                sumi_data::types::Interval::D1,
+                sumi_data::types::Adjustment::Unadjusted,
+            ),
+            &hpg_u,
+            "seed",
+            Some(true),
+        )
+        .unwrap();
+
+        // Planner passes custom `account_equity_vnd = 2_000_000_000` (2B), `max_position_pct = 20`,
+        // `price_plane = "splits"`, `entry = 25_000` (Splits plane!), `qty = 12_000` (`300M` = `15%` of 2B, which would be `60%` of hardcoded 500M!).
+        let verdict = crate::personal_store::evaluate_pretrade_guard_with_optional_store(
+            None,
+            Some(&st),
+            None,
+            "HOSE:HPG",
+            "BUY",
+            Some(25_000.0),
+            Some(23_800.0),
+            Some(28_500.0),
+            Some(12_000.0),
+            "2/3",
+            false,
+            "2021-05-05",
+            false,
+            &crate::personal_store::PreTradeGuardOverridesDto {
+                account_equity_vnd: Some(2_000_000_000.0),
+                max_position_pct: Some(20.0),
+                price_plane: Some("splits".to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(
+            (verdict.projected_symbol_weight_pct - 15.0).abs() < 0.2,
+            "300M order on custom 2B NAV must project to 15.0% NAV (not 60% on 500M!), got {}",
+            verdict.projected_symbol_weight_pct
+        );
+        assert!(
+            !verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M09"),
+            "15% NAV order MUST NOT trigger false M09!"
+        );
+
+        // Also verify `[B8]` auto-detects `Splits` plane (`price_plane = None`) on a `25%` stock dividend (`k = 0.80`) without k^2!
+        let ssi = sumi_data::types::SymbolKey::new("HOSE", "SSI").unwrap();
+        let mut ssi_s = Vec::new();
+        let mut ssi_u = Vec::new();
+        for i in 0..55_i64 {
+            let ts_ms = (start_days + i) * 86_400_000;
+            ssi_s.push(sumi_data::types::OhlcvBar::new(
+                ts_ms,
+                23_900.0,
+                24_200.0,
+                23_800.0,
+                24_000.0,
+                8_000_000.0,
+            ));
+            ssi_u.push(sumi_data::types::OhlcvBar::new(
+                ts_ms,
+                29_900.0,
+                30_250.0,
+                29_750.0,
+                30_000.0,
+                6_400_000.0,
+            ));
+        }
+        st.upsert_bars(
+            &sumi_data::types::SeriesKey::new(
+                &ssi,
+                sumi_data::types::Interval::D1,
+                sumi_data::types::Adjustment::Splits,
+            ),
+            &ssi_s,
+            "seed",
+            Some(true),
+        )
+        .unwrap();
+        st.upsert_bars(
+            &sumi_data::types::SeriesKey::new(
+                &ssi,
+                sumi_data::types::Interval::D1,
+                sumi_data::types::Adjustment::Unadjusted,
+            ),
+            &ssi_u,
+            "seed",
+            Some(true),
+        )
+        .unwrap();
+        let verdict_25pct = crate::personal_store::evaluate_pretrade_guard_with_optional_store(
+            None,
+            Some(&st),
+            None,
+            "HOSE:SSI",
+            "BUY",
+            Some(24_200.0), // Splits-plane price (+0.83% above 24,000 SMA20) with `price_plane = None`
+            None,
+            None,
+            Some(4_000.0),
+            "2/3",
+            false,
+            "2021-05-05",
+            false,
+            &crate::personal_store::PreTradeGuardOverridesDto {
+                account_equity_vnd: Some(1_000_000_000.0),
+                max_position_pct: Some(20.0),
+                price_plane: None,
+            },
+        )
+        .unwrap();
+        // Notional preserved: (4,000 * 0.80) * (24,200 / 0.80) = 96.8M -> 9.68% of 1B (NOT 12.1% k-distorted!)
+        assert!(
+            (verdict_25pct.projected_symbol_weight_pct - 9.68).abs() < 0.2,
+            "Auto-detected Splits plane on 25% split (k=0.80) must preserve 9.68% weight without k^2 distortion, got {}",
+            verdict_25pct.projected_symbol_weight_pct
+        );
+
+        // `[B11]`: Seed VNINDEX + 12 cash equities where 10/12 stocks roll over below SMA20 (`pct20` drops from 100% -> 16.7%)
+        // while VNINDEX dips -1.2% slightly below SMA20 (`< -3.2%` single-bar threshold) -> breadth divergence MUST fire `guard_change_alert` (`0/3`)!
+        let vni = sumi_data::types::SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let b_start = sumi_core::data::days_from_civil(2025, 6, 1);
+        let vni_bars: Vec<_> = (0..65_i64)
+            .map(|i| {
+                let c = if i < 64 {
+                    1_200.0 + (i as f64) * 2.0
+                } else {
+                    1_312.0 // ~-1.1% mild index dip just below SMA20 (~1,316), NOT a -3.2% crash bar!
+                };
+                sumi_data::types::OhlcvBar::new(
+                    (b_start + i) * 86_400_000,
+                    c,
+                    c + 3.0,
+                    c - 3.0,
+                    c,
+                    500_000_000.0,
+                )
+            })
+            .collect();
+        st.upsert_bars(
+            &sumi_data::types::SeriesKey::new(
+                &vni,
+                sumi_data::types::Interval::D1,
+                sumi_data::types::Adjustment::Splits,
+            ),
+            &vni_bars,
+            "seed",
+            Some(true),
+        )
+        .unwrap();
+
+        let tickers = [
+            "ACB", "BID", "CTG", "FPT", "GAS", "MBB", "MWG", "SSI", "STB", "TCB", "VCB", "VPB",
+        ];
+        for (s_idx, tk) in tickers.iter().enumerate() {
+            let sk = sumi_data::types::SymbolKey::new("HOSE", tk).unwrap();
+            let bars: Vec<_> = (0..65_i64)
+                .map(|i| {
+                    let c = if i < 61 || s_idx < 2 {
+                        30_000.0 + (i as f64) * 100.0
+                    } else {
+                        31_000.0 // 10 of 12 stocks break below their ~35,100 SMA20 (`pct20 = 16.7% < 32%`)!
+                    };
+                    sumi_data::types::OhlcvBar::new(
+                        (b_start + i) * 86_400_000,
+                        c,
+                        c + 100.0,
+                        c - 100.0,
+                        c,
+                        2_000_000.0,
+                    )
+                })
+                .collect();
+            st.upsert_bars(
+                &sumi_data::types::SeriesKey::new(
+                    &sk,
+                    sumi_data::types::Interval::D1,
+                    sumi_data::types::Adjustment::Splits,
+                ),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        let last_dt = sumi_core::forensics::candle_ymd_string((b_start + 64) * 86_400);
+        let mem = SumiAgentMemoryStore::open(tmp.path().join("brain").as_path(), None).unwrap();
+        let bundle = sumi_data::personal_gateway::FullPersonalGatewayBundle {
+            workspace: sumi_data::personal_gateway::RealPortfolioWorkspaceSnapshotDto {
+                workspace_revision: "rev_b11".to_owned(),
+                as_of: last_dt.clone(),
+                nav_vnd: 1_000_000_000.0,
+                cash_vnd: 1_000_000_000.0,
+                market_value_vnd: 0.0,
+                opening_date: Some("2025-01-01".to_owned()),
+                opening_cash_vnd: Some(1_000_000_000.0),
+                period_start: Some("2025-01-01".to_owned()),
+                opening_positions: Vec::new(),
+                holdings: Vec::new(),
+                annual_table: Vec::new(),
+                contributions: Vec::new(),
+                advisor_profile: Default::default(),
+                synced_at_ms: 1_765_000_000_000,
+                borrowed_from_yumeko: false,
+            },
+            transactions: vec![sumi_data::personal_gateway::RealBrokerTransactionRecord {
+                tx_uid: "tx_b11".to_owned(),
+                upstream_id: Some(1),
+                trade_date: last_dt.clone(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: sumi_data::personal_gateway::RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 31_000.0,
+                gross_amount_vnd: 31_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_765_000_000_000,
+            }],
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        };
+        mem.persist_personal_gateway_bundle(&bundle).unwrap();
+        let rep = mem
+            .compute_personal_forensics(Some(&st), None, &last_dt, false)
+            .unwrap();
+        assert!(
+            rep.campaigns[0]
+                .mistake_codes
+                .contains(&sumi_core::forensics::PersonalMistakeCode::M01CounterRegimeBuy),
+            "Breadth collapse Đổi gác (`16.7% > SMA20` while VNINDEX near 20D high) MUST flag M01_COUNTER_REGIME_BUY! Got {:?}",
+            rep.campaigns[0].mistake_codes
+        );
     }
 }
