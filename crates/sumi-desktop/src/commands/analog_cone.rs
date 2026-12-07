@@ -735,11 +735,7 @@ mod tests {
         };
 
         // Strictly read-only immutable connection — NEVER mutates `data/cache/sumi_market.db`!
-        let conn = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .unwrap();
+        let conn = sumi_data::open_sqlite_readonly_zero_mutation(&db_path, 3_000).unwrap();
 
         let mut stmt = conn
             .prepare(

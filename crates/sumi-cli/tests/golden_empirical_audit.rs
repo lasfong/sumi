@@ -1415,7 +1415,7 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
 /// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
 #[test]
 fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.4.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.4.2");
 
     // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2054,9 +2054,13 @@ fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = tmp.path().join("sumi-data");
     let cfg_dir = tmp.path().join("sumi-config");
+    let yumeko_data_dir = tmp.path().join("yumeko-data");
+    let yumeko_cfg_dir = tmp.path().join("yumeko-config");
     let brain_dir = data_dir.join("agent_brain");
     std::fs::create_dir_all(&brain_dir).unwrap();
     std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&yumeko_data_dir).unwrap();
+    std::fs::create_dir_all(&yumeko_cfg_dir).unwrap();
 
     let mkt_db = data_dir.join("sumi_market.db");
     {
@@ -2101,21 +2105,41 @@ fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_
     }
     {
         let conn = rusqlite::Connection::open(&mkt_db).unwrap();
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
     }
+    assert!(
+        !std::path::PathBuf::from(format!("{}-wal", mkt_db.display())).exists(),
+        "Cleanly closed WAL market DB must not retain -wal sidecar"
+    );
 
-    // Legacy `v3.3.1`-schema SQLite DB without any of the 8 `v3.4.0` tables!
+    // Legacy `v3.3.1`-schema SQLite DB in real `WAL` mode without any of the 8 `v3.4.0` tables!
     let mem_db = brain_dir.join("sumi_agent_memory.sqlite");
     {
         let conn = rusqlite::Connection::open(&mem_db).unwrap();
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
+            "PRAGMA journal_mode = WAL;
              CREATE TABLE knowledge_chunks (chunk_id TEXT PRIMARY KEY, doc_path TEXT NOT NULL, module_tag TEXT NOT NULL, heading TEXT NOT NULL, content TEXT NOT NULL, content_sha256 TEXT NOT NULL);
              CREATE VIRTUAL TABLE knowledge_chunks_fts USING fts5(chunk_id UNINDEXED, module_tag, heading, content, tokenize = 'unicode61 remove_diacritics 2');
              CREATE TABLE agent_decisions (decision_id TEXT PRIMARY KEY, actor TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL, decision_date TEXT NOT NULL, strategy_id TEXT NOT NULL, stance TEXT NOT NULL, entry_price REAL, stop_loss REAL, target_price REAL, thesis_summary TEXT NOT NULL, fox_advocate TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
              CREATE TABLE agent_settled_outcomes (outcome_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, horizon_tag TEXT NOT NULL, resolved_date TEXT NOT NULL, realized_r REAL NOT NULL, max_favorable_r REAL NOT NULL, max_adverse_r REAL NOT NULL, discipline_score REAL NOT NULL, outcome_note TEXT NOT NULL);
-             CREATE TABLE agent_lessons (lesson_id TEXT PRIMARY KEY, decision_id TEXT, symbol TEXT, pattern_tag TEXT NOT NULL, created_date TEXT NOT NULL, resolved_date TEXT NOT NULL, lesson_markdown TEXT NOT NULL, status TEXT NOT NULL);",
+             CREATE TABLE agent_lessons (lesson_id TEXT PRIMARY KEY, decision_id TEXT, symbol TEXT, pattern_tag TEXT NOT NULL, created_date TEXT NOT NULL, resolved_date TEXT NOT NULL, lesson_markdown TEXT NOT NULL, status TEXT NOT NULL);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    assert!(
+        !std::path::PathBuf::from(format!("{}-wal", mem_db.display())).exists(),
+        "Cleanly closed WAL memory DB must not retain -wal sidecar"
+    );
+
+    let ws_db = data_dir.join("sumi_workspace.db");
+    {
+        let conn = rusqlite::Connection::open(&ws_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE kv_store (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+             PRAGMA wal_checkpoint(TRUNCATE);",
         )
         .unwrap();
     }
@@ -2123,18 +2147,6 @@ fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_
     let before_snap = hash_tree(tmp.path());
 
     let sumi_bin = env!("CARGO_BIN_EXE_sumi");
-    let mut child = Command::new(sumi_bin)
-        .arg("mcp")
-        .env("SUMI_MCP_READONLY", "1")
-        .env("SUMI_DATA_DIR", &data_dir)
-        .env("SUMI_CONFIG_DIR", &cfg_dir)
-        .env("SUMI_MARKET_DB", &mkt_db)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sumi mcp under SUMI_MCP_READONLY=1");
-
     let calls = [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sumi_user_real_portfolio","arguments":{"as_of":"2025-06-01"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sumi_user_trade_history_forensics","arguments":{"as_of":"2025-06-01"}}}),
@@ -2145,26 +2157,78 @@ fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_
         json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sumi_memory_recall_and_record","arguments":{"action":"recall","symbol":"HOSE:FPT"}}}),
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sumi_dojo_step_session","arguments":{"symbol":"HOSE:FPT","autonomous_scenarios":1}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sumi_export_kt01_verdict","arguments":{"ticker":"HOSE:FPT"}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sumi_compare_with_user","arguments":{"symbol":"HOSE:FPT","as_of":"2025-06-01"}}}),
     ];
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        for c in &calls {
-            writeln!(stdin, "{c}").unwrap();
+
+    let run_subprocess_batch = |label: &str| {
+        let mut child = Command::new(sumi_bin)
+            .arg("mcp")
+            .env("SUMI_MCP_READONLY", "1")
+            .env("SUMI_DATA_DIR", &data_dir)
+            .env("SUMI_CONFIG_DIR", &cfg_dir)
+            .env("SUMI_MARKET_DB", &mkt_db)
+            .env("YUMEKO_DATA_DIR", &yumeko_data_dir)
+            .env("YUMEKO_CONFIG_DIR", &yumeko_cfg_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sumi mcp under SUMI_MCP_READONLY=1");
+        {
+            let stdin = child.stdin.as_mut().expect("stdin");
+            for c in &calls {
+                writeln!(stdin, "{c}").unwrap();
+            }
         }
-    }
-    let out = child.wait_with_output().expect("wait sumi mcp");
-    assert!(out.status.success());
-    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
-        .collect();
-    assert_eq!(lines.len(), calls.len());
-    for resp in &lines {
-        assert_eq!(
-            resp["result"]["isError"], false,
-            "Subprocess SUMI_MCP_READONLY=1 call failed on v3.3.1 DB: {resp}"
-        );
+        let out = child.wait_with_output().expect("wait sumi mcp");
+        assert!(out.status.success(), "{label}: sumi mcp exited non-zero");
+        let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+            .collect();
+        assert_eq!(lines.len(), calls.len());
+        for resp in &lines {
+            assert_eq!(
+                resp["result"]["isError"], false,
+                "{label}: Subprocess SUMI_MCP_READONLY=1 call failed on WAL v3.3.1 DB: {resp}"
+            );
+        }
+    };
+
+    // 1. Writable `0755` directory: must NOT create `-shm` (32,768B) or `-wal` (0B)!
+    run_subprocess_batch("0755-writable-dir");
+    let after_0755_snap = hash_tree(tmp.path());
+    assert_eq!(
+        before_snap, after_0755_snap,
+        "Subprocess `sumi mcp` with SUMI_MCP_READONLY=1 on 0755 WAL DB MUST cause 0-byte disk mutation!"
+    );
+
+    // 2. Read-only `chmod 0555` directory on Unix: must succeed (`isError == false`) with 0-byte mutation!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct ChmodRestoreGuard(Vec<std::path::PathBuf>);
+        impl Drop for ChmodRestoreGuard {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let dirs_to_lock = vec![
+            tmp.path().to_path_buf(),
+            cfg_dir.clone(),
+            yumeko_data_dir.clone(),
+            yumeko_cfg_dir.clone(),
+            data_dir.clone(),
+            brain_dir.clone(),
+        ];
+        let _restore = ChmodRestoreGuard(dirs_to_lock.clone());
+        for dir in dirs_to_lock.iter().rev() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        run_subprocess_batch("0555-readonly-dir");
     }
 
     let after_snap = hash_tree(tmp.path());

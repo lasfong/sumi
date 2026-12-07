@@ -1575,8 +1575,10 @@ fn parse_finite_json_f64(val: Option<&Value>) -> Option<f64> {
 }
 
 /// Normalizes `price_val` to VND while preventing `1,000x` inflation on `< 1,000 VND` instruments
-/// (such as HOSE Covered Warrants trading at `10..990 VND` where Doraemon already emits `price` in
-/// VND alongside `amount` or `market_value` in VND).
+/// (such as HOSE Covered Warrants trading at `10..990 VND`), handling both:
+/// - Doraemon direct VND (`raw_px < 1,000`, e.g. `price = 450` with `amount ≈ 450 * qty`), and
+/// - Doraemi `drawer_stats.rs` pre-scaled `1,000x` CW (`raw_px >= 1,000`, e.g. `price = 450000`
+///   while `amount` remains `450 * qty`, `[L1]`).
 fn resolve_personal_price_to_vnd_with_hint(
     price_val: Option<&Value>,
     qty: f64,
@@ -1585,16 +1587,25 @@ fn resolve_personal_price_to_vnd_with_hint(
     let scaled = price_val.and_then(normalize_personal_price_to_vnd)?;
     if let Some(raw_px) = parse_finite_json_f64(price_val)
         && raw_px > 0.0
-        && raw_px < 1_000.0
         && qty > 0.0
         && let Some(exp_tot) = expected_total_vnd.filter(|&v| v > 0.0)
     {
-        let raw_gross = raw_px * qty;
-        let scaled_gross = scaled * qty;
-        if (raw_gross - exp_tot).abs() <= exp_tot * 0.25
-            && (scaled_gross - exp_tot).abs() > exp_tot * 10.0
-        {
-            return Some(raw_px);
+        if raw_px < 1_000.0 {
+            let raw_gross = raw_px * qty;
+            let scaled_gross = scaled * qty;
+            if (raw_gross - exp_tot).abs() <= exp_tot * 0.25
+                && (scaled_gross - exp_tot).abs() > exp_tot * 10.0
+            {
+                return Some(raw_px);
+            }
+        } else {
+            let unscaled = raw_px / 1_000.0;
+            if unscaled < 1_000.0
+                && (unscaled * qty - exp_tot).abs() <= exp_tot * 0.25
+                && (raw_px * qty - exp_tot).abs() > exp_tot * 10.0
+            {
+                return Some(unscaled);
+            }
         }
     }
     Some(scaled)
@@ -2012,6 +2023,8 @@ pub struct RealPortfolioWorkspaceSnapshotDto {
     pub opening_date: Option<String>,
     pub opening_cash_vnd: Option<f64>,
     #[serde(default)]
+    pub performance_start: Option<String>,
+    #[serde(default)]
     pub period_start: Option<String>,
     pub opening_positions: Vec<RealOpeningPositionDto>,
     pub holdings: Vec<RealHoldingItemDto>,
@@ -2171,6 +2184,26 @@ pub fn parse_portfolio_workspace_payload(
                 .map(ToOwned::to_owned)
         });
     let opening_cash_vnd = policy.and_then(|p| parse_finite_json_f64(p.get("opening_cash")));
+    let performance_start = ws
+        .pointer("/coverage/performance_start")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            raw.pointer("/data/coverage/performance_start")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            raw.pointer("/coverage/performance_start")
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().chars().take(10).collect::<String>())
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
+        .or_else(|| {
+            opening_date
+                .as_deref()
+                .map(|s| s.trim().chars().take(10).collect::<String>())
+                .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+                .map(|d| (d + TimeDelta::days(1)).format("%Y-%m-%d").to_string())
+        });
     let period_start = obj
         .get("period")
         .and_then(|p| p.get("start").or_else(|| p.get("from")))
@@ -2245,18 +2278,27 @@ pub fn parse_portfolio_workspace_payload(
                 .unwrap_or("complete")
                 .to_owned();
             let mkt_val_opt = parse_finite_json_f64(h.get("market_value"));
+            let unreal_raw = parse_finite_json_f64(h.get("unrealized_pnl"));
             let basis = parse_finite_json_f64(h.get("basis")).unwrap_or(0.0);
+            let avg_cost_total_hint = if basis > 0.0 {
+                Some(basis)
+            } else if let (Some(mv), Some(upnl)) = (mkt_val_opt, unreal_raw) {
+                (mv - upnl > 0.0).then_some(mv - upnl)
+            } else if parse_finite_json_f64(h.get("avg_cost")).is_some_and(|px| px < 1_000.0) {
+                mkt_val_opt
+            } else {
+                None
+            };
             let avg_cost = if basis > 0.0 {
                 basis / qty
             } else {
-                resolve_personal_price_to_vnd_with_hint(h.get("avg_cost"), qty, mkt_val_opt)
+                resolve_personal_price_to_vnd_with_hint(h.get("avg_cost"), qty, avg_cost_total_hint)
                     .unwrap_or(0.0)
             };
             let mkt_px = resolve_personal_price_to_vnd_with_hint(h.get("price"), qty, mkt_val_opt)
                 .unwrap_or(avg_cost);
             let mkt_val = mkt_val_opt.unwrap_or(mkt_px * qty);
-            let unreal = parse_finite_json_f64(h.get("unrealized_pnl"))
-                .or_else(|| (basis > 0.0).then_some(mkt_val - basis));
+            let unreal = unreal_raw.or_else(|| (basis > 0.0).then_some(mkt_val - basis));
             let unreal_pct = unreal
                 .zip((basis > 0.0).then_some(basis))
                 .map(|(u, b)| (u / b) * 100.0);
@@ -2358,6 +2400,7 @@ pub fn parse_portfolio_workspace_payload(
         market_value_vnd,
         opening_date,
         opening_cash_vnd,
+        performance_start,
         period_start,
         opening_positions,
         holdings,
@@ -2502,8 +2545,12 @@ pub fn parse_transactions_page(
             .or_else(|| non_empty_str(data.get("amount_semantics")))
             .or_else(|| non_empty_str(raw.get("amount_semantics")))
             .unwrap_or("included_in_trade_settlement");
+        let is_settlement_semantics = matches!(
+            amount_semantics.to_ascii_lowercase().as_str(),
+            "included_in_trade_settlement" | "legacy_settlement" | "net_settlement"
+        );
         let expected_gross_hint = (raw_amount > 0.0).then(|| {
-            if amount_semantics.eq_ignore_ascii_case("included_in_trade_settlement") {
+            if is_settlement_semantics {
                 match order_side.as_str() {
                     "BUY" => (raw_amount - fee_vnd).max(0.0),
                     "SELL" => raw_amount + fee_vnd + tax_pit_vnd,
@@ -2674,22 +2721,33 @@ pub async fn sync_personal_portfolio_from_doraemi(
     // 2. Portfolio View (`preset=all&granularity=yearly` via `/personal/v1/views/portfolio`, which
     // forwards `preset=all` in Doraemi and clamps to `performance_start.min(effective_to)` in Doraemon).
     // If an older server/mock returns 404 on `/personal/v1/views/portfolio`, fall back to
-    // `/personal/v1/portfolio/workspace?granularity=yearly`, inspect `policy.opening_date`, and
-    // re-fetch `?from=<opening_date>&granularity=yearly` ONLY when `period.start > opening_date`
-    // (NEVER passing a hardcoded pre-opening `1990-01-01` / `2020-01-01` date!).
-    let mut workspace = match get_personal_json_with_auto_refresh(
+    // `/personal/v1/portfolio/workspace?granularity=yearly`, inspect `coverage.performance_start`
+    // (or `policy.opening_date + 1 day`), and re-fetch `?from=<performance_start>&granularity=yearly`
+    // ONLY when `period.start > performance_start` (NEVER passing a pre-opening `1990`/`2020` date
+    // or `opening_date` itself, where `opening_date - 1 day == None` in Doraemon!).
+    let (mut workspace, initial_contrib_unavail) = match get_personal_json_with_auto_refresh(
         explicit_cred_paths,
         "/personal/v1/views/portfolio?preset=all&granularity=yearly",
         timeout,
     )
     .await
     {
-        Ok((views_json, borrowed_from_yumeko)) => parse_portfolio_workspace_payload(
-            &views_json,
-            advisor_profile.clone(),
-            borrowed_from_yumeko,
-            store,
-        )?,
+        Ok((views_json, borrowed_from_yumeko)) => {
+            let unavail = unwrap_gateway_data(&views_json)
+                .get("contributions")
+                .and_then(|c| c.get("state"))
+                .and_then(Value::as_str)
+                == Some("unavailable");
+            (
+                parse_portfolio_workspace_payload(
+                    &views_json,
+                    advisor_profile.clone(),
+                    borrowed_from_yumeko,
+                    store,
+                )?,
+                unavail,
+            )
+        }
         Err(err) if matches!(err.status, 404 | 405 | 501) => {
             let (ws_json, borrowed_from_yumeko) = get_personal_json_with_auto_refresh(
                 explicit_cred_paths,
@@ -2697,34 +2755,47 @@ pub async fn sync_personal_portfolio_from_doraemi(
                 timeout,
             )
             .await?;
-            parse_portfolio_workspace_payload(
-                &ws_json,
-                advisor_profile.clone(),
-                borrowed_from_yumeko,
-                store,
-            )?
+            let unavail = unwrap_gateway_data(&ws_json)
+                .get("contributions")
+                .and_then(|c| c.get("state"))
+                .and_then(Value::as_str)
+                == Some("unavailable");
+            (
+                parse_portfolio_workspace_payload(
+                    &ws_json,
+                    advisor_profile.clone(),
+                    borrowed_from_yumeko,
+                    store,
+                )?,
+                unavail,
+            )
         }
         Err(err) => return Err(err),
     };
 
-    // Recover full `[opening_date ..= as_of]` `contributions` whenever `period_start > clamped_from`
-    // (covers both HTTP 404 fallback to `/portfolio/workspace` AND Doraemi's internal 404 fallback
-    // where `/views/portfolio` returns HTTP 200 with YTD-clamped `workspace.period.start`).
-    if let (Some(open_dt), Some(p_start)) = (
-        workspace.opening_date.clone(),
+    // Recover full `[performance_start ..= as_of]` `contributions` whenever `period_start > clamped_from`
+    // (or if an older upstream forwarded `from = opening_date < performance_start` producing
+    // `contributions.state == "unavailable"`). In Doraemon `portfolio_workspace.rs` & `engine_a.rs`,
+    // `anchor = policy.opening_date` so the earliest valid `from` is `coverage.performance_start =
+    // opening_date + 1 day`; when `/views/portfolio?preset=all&granularity=yearly` already returns
+    // `period.start == performance_start`, 0 redundant HTTP requests are sent (`[N2]`).
+    if let (Some(perf_start), Some(p_start)) = (
+        workspace.performance_start.clone(),
         workspace.period_start.clone(),
-    ) && open_dt.len() == 10
-        && NaiveDate::parse_from_str(&open_dt, "%Y-%m-%d").is_ok()
+    ) && perf_start.len() == 10
+        && NaiveDate::parse_from_str(&perf_start, "%Y-%m-%d").is_ok()
     {
         let clamped_from = if workspace.as_of.len() == 10
             && NaiveDate::parse_from_str(&workspace.as_of, "%Y-%m-%d").is_ok()
-            && workspace.as_of.as_str() < open_dt.as_str()
+            && workspace.as_of.as_str() < perf_start.as_str()
         {
             workspace.as_of.clone()
         } else {
-            open_dt
+            perf_start
         };
-        if p_start.as_str() > clamped_from.as_str() {
+        if p_start.as_str() > clamped_from.as_str()
+            || (initial_contrib_unavail && p_start.as_str() < clamped_from.as_str())
+        {
             let retry_path =
                 format!("/personal/v1/portfolio/workspace?from={clamped_from}&granularity=yearly");
             if let Ok((ws2_json, borrowed2)) =
@@ -3484,13 +3555,34 @@ mod tests {
                         json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "legacy mock" } }),
                     )
                 } else if path.starts_with("/personal/v1/portfolio/workspace?from=2021-05-10") {
+                    // Authentic Doraemon `engine_a.rs:2268`: `anchor = policy.opening_date`, so `from <= opening_date`
+                    // looks up `2021-05-09 == None` and returns `contributions.state = "unavailable"`!
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "revision": "rev_unavail_2021_05_10",
+                                "coverage": { "performance_start": "2021-05-11", "today": "2026-12-06" },
+                                "period": { "start": "2021-05-10", "end": "2026-12-06" },
+                                "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                                "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                                "contributions": {
+                                    "state": "unavailable",
+                                    "rows": []
+                                }
+                            }
+                        }),
+                    )
+                } else if path.starts_with("/personal/v1/portfolio/workspace?from=2021-05-11") {
                     (
                         "200 OK",
                         json!({
                             "ok": true,
                             "data": {
                                 "revision": "rev_full_2021",
-                                "period": { "start": "2021-05-10", "end": "2026-12-06" },
+                                "coverage": { "performance_start": "2021-05-11", "today": "2026-12-06" },
+                                "period": { "start": "2021-05-11", "end": "2026-12-06" },
                                 "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
                                 "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
                                 "contributions": {
@@ -3510,6 +3602,7 @@ mod tests {
                             "ok": true,
                             "data": {
                                 "revision": "rev_ytd_clamped",
+                                "coverage": { "performance_start": "2021-05-11", "today": "2026-12-06" },
                                 "period": { "start": "2026-01-01", "end": "2026-12-06" },
                                 "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
                                 "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
@@ -3560,21 +3653,258 @@ mod tests {
             "Must try /personal/v1/views/portfolio?preset=all&granularity=yearly first!"
         );
         assert!(
-            !seen_paths
-                .iter()
-                .any(|p| p.contains("workspace?from=1990") || p.contains("workspace?from=2020")),
-            "FORBIDDEN TRAP: Must NEVER pass pre-opening dates (1990/2020) to /portfolio/workspace! Paths: {seen_paths:?}"
+            !seen_paths.iter().any(|p| p.contains("workspace?from=1990")
+                || p.contains("workspace?from=2020")
+                || p.contains("workspace?from=2021-05-10")),
+            "FORBIDDEN TRAP: Must NEVER pass pre-opening dates (1990/2020) OR anchor opening_date (2021-05-10) to /portfolio/workspace! Paths: {seen_paths:?}"
         );
         assert!(
             seen_paths
                 .iter()
-                .any(|p| p == "/personal/v1/portfolio/workspace?from=2021-05-10&granularity=yearly"),
-            "Must re-query workspace with exact policy.opening_date! Paths: {seen_paths:?}"
+                .any(|p| p == "/personal/v1/portfolio/workspace?from=2021-05-11&granularity=yearly"),
+            "Must re-query workspace with exact coverage.performance_start (2021-05-11)! Paths: {seen_paths:?}"
         );
-        assert_eq!(bundle.workspace.period_start.as_deref(), Some("2021-05-10"));
+        assert_eq!(
+            bundle.workspace.performance_start.as_deref(),
+            Some("2021-05-11")
+        );
+        assert_eq!(bundle.workspace.period_start.as_deref(), Some("2021-05-11"));
         assert_eq!(
             bundle.workspace.contributions[0].realized_pnl_vnd,
             Some(48_000_000.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn n2_views_portfolio_200_at_performance_start_fires_zero_extra_workspace_http_requests()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sumi_vault = tmp.path().join("sumi_doraemi.json");
+        let yumeko_vault = tmp.path().join("yumeko_doraemi.json");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        write_shared_vault_json(
+            &yumeko_vault,
+            DORAEMI_VAULT_AAD,
+            &SharedDoraemiCredentials {
+                base_url,
+                access_token: "at_n2_zero_extra".to_owned(),
+                refresh_token: None,
+                client_id: Some("cid".to_owned()),
+                expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
+                scope: Some("personal:read".to_owned()),
+                auth_mode: "oauth_pkce".to_owned(),
+                device_id: "mac".to_owned(),
+                updated_at: None,
+                granted_scopes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            // Exactly 4 requests expected: advisor + views/portfolio + transactions + dividends (`0` extra workspace call!)
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                seen_paths.push(path.clone());
+
+                let body_json = if path.starts_with("/personal/v1/profile/advisor") {
+                    json!({ "ok": true, "state": "missing" })
+                } else if path.starts_with("/personal/v1/views/portfolio") {
+                    // `opening_date = 2021-05-10`, `period.start = 2021-05-11` (`opening_date + 1 day`),
+                    // intentionally omitting `coverage.performance_start` to also prove fallback derivation!
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "workspace": {
+                                "revision": "rev_views_all_ok",
+                                "period": { "start": "2021-05-11", "end": "2026-12-06" },
+                                "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                                "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                                "contributions": {
+                                    "state": "complete",
+                                    "rows": [
+                                        { "symbol": "FPT", "realized_pnl": 65_000_000.0 }
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                } else if path.starts_with("/personal/v1/portfolio/transactions") {
+                    json!({ "ok": true, "meta": { "max_pages": 1 }, "data": { "items": [] } })
+                } else {
+                    json!({ "ok": true, "data": [] })
+                };
+                let body_str = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            seen_paths
+        });
+
+        let bundle = sync_personal_portfolio_from_doraemi(
+            Some((&sumi_vault, &yumeko_vault)),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let seen_paths = server.await.unwrap();
+        assert!(
+            !seen_paths
+                .iter()
+                .any(|p| p.contains("/personal/v1/portfolio/workspace")),
+            "Must NOT fire redundant /portfolio/workspace HTTP request when /views/portfolio returns period.start == performance_start! Seen: {seen_paths:?}"
+        );
+        assert_eq!(
+            bundle.workspace.performance_start.as_deref(),
+            Some("2021-05-11")
+        );
+        assert_eq!(
+            bundle.workspace.contributions[0].realized_pnl_vnd,
+            Some(65_000_000.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn n2_views_portfolio_at_opening_date_with_unavailable_contributions_recovers_via_performance_start()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let sumi_vault = tmp.path().join("sumi_doraemi.json");
+        let yumeko_vault = tmp.path().join("yumeko_doraemi.json");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        write_shared_vault_json(
+            &yumeko_vault,
+            DORAEMI_VAULT_AAD,
+            &SharedDoraemiCredentials {
+                base_url,
+                access_token: "at_n2_opening_unavail".to_owned(),
+                refresh_token: None,
+                client_id: Some("cid".to_owned()),
+                expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
+                scope: Some("personal:read".to_owned()),
+                auth_mode: "oauth_pkce".to_owned(),
+                device_id: "mac".to_owned(),
+                updated_at: None,
+                granted_scopes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_owned();
+                seen_paths.push(path.clone());
+
+                let body_json = if path.starts_with("/personal/v1/profile/advisor") {
+                    json!({ "ok": true, "state": "missing" })
+                } else if path.starts_with("/personal/v1/views/portfolio") {
+                    // Older Doraemi forwarding `from = opening_date` (`2021-05-10 < performance_start 2021-05-11`)
+                    // causing Doraemon `engine_a.rs:2268` to return `contributions.state = "unavailable"`!
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "workspace": {
+                                "revision": "rev_opening_unavail",
+                                "coverage": { "performance_start": "2021-05-11", "today": "2026-12-06" },
+                                "period": { "start": "2021-05-10", "end": "2026-12-06" },
+                                "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                                "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                                "contributions": { "state": "unavailable", "rows": [] }
+                            }
+                        }
+                    })
+                } else if path.starts_with("/personal/v1/portfolio/workspace?from=2021-05-11") {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "revision": "rev_perf_start_ok",
+                            "coverage": { "performance_start": "2021-05-11", "today": "2026-12-06" },
+                            "period": { "start": "2021-05-11", "end": "2026-12-06" },
+                            "overview": { "as_of": "2026-12-06", "nav": 800_000_000.0, "cash": 800_000_000.0, "market_value": 0.0, "holdings": [] },
+                            "policy": { "opening_date": "2021-05-10", "opening_cash": "500000000", "opening_positions": {} },
+                            "contributions": {
+                                "state": "complete",
+                                "rows": [{ "symbol": "HPG", "realized_pnl": 33_000_000.0 }]
+                            }
+                        }
+                    })
+                } else if path.starts_with("/personal/v1/portfolio/transactions") {
+                    json!({ "ok": true, "meta": { "max_pages": 1 }, "data": { "items": [] } })
+                } else {
+                    json!({ "ok": true, "data": [] })
+                };
+                let body_str = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            seen_paths
+        });
+
+        let bundle = sync_personal_portfolio_from_doraemi(
+            Some((&sumi_vault, &yumeko_vault)),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let seen_paths = server.await.unwrap();
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p == "/personal/v1/portfolio/workspace?from=2021-05-11&granularity=yearly"),
+            "Must recover unavailable opening_date contributions via ?from=2021-05-11! Seen: {seen_paths:?}"
+        );
+        assert_eq!(bundle.workspace.period_start.as_deref(), Some("2021-05-11"));
+        assert_eq!(
+            bundle.workspace.contributions[0].realized_pnl_vnd,
+            Some(33_000_000.0)
         );
     }
 
@@ -3764,6 +4094,131 @@ mod tests {
         assert_eq!(rows[2].gross_amount_vnd, 120_000_000.0);
         // BUY with price == 0 and `""` amount_semantics reverses settlement fee cleanly
         assert_eq!(rows[3].gross_amount_vnd, 25_000_000.0);
+    }
+
+    #[test]
+    fn l1_doraemi_prescaled_1000x_cw_450_vnd_and_doraemon_legacy_or_net_settlement_semantics() {
+        let raw = json!({
+            "ok": true,
+            "meta": { "max_pages": 1 },
+            "data": {
+                "amount_semantics": "legacy_settlement",
+                "items": [
+                    // 1. Doraemi `drawer_stats.rs:68-74` pre-scaled CW `450đ` (`price = 450000`, `amount = 450 * 10000 + fee`)
+                    {
+                        "id": 1901,
+                        "date": "2025-04-10",
+                        "order_type": "BUY",
+                        "symbol": "CFPT2502",
+                        "volume": 10000,
+                        "price": 450000,
+                        "amount": 4_506_750.0,
+                        "fee": 6_750.0,
+                        "pit": 0.0,
+                        "amount_semantics": "net_settlement"
+                    },
+                    // 2. Doraemi pre-scaled CW `620đ` SELL under `legacy_settlement`
+                    {
+                        "id": 1902,
+                        "date": "2025-04-18",
+                        "order_type": "SELL",
+                        "symbol": "CFPT2502",
+                        "volume": 10000,
+                        "price": 620000,
+                        "amount": 6_184_500.0,
+                        "fee": 9_300.0,
+                        "pit": 6_200.0,
+                        "amount_semantics": "legacy_settlement"
+                    },
+                    // 3. Price == 0 BUY under `legacy_settlement` reverses settlement fee (`25,037,500 - 37,500 = 25,000,000`)
+                    {
+                        "id": 1903,
+                        "date": "2025-04-20",
+                        "order_type": "BUY",
+                        "symbol": "SSI",
+                        "volume": 1000,
+                        "price": 0,
+                        "amount": 25_037_500.0,
+                        "fee": 37_500.0,
+                        "pit": 0.0
+                    },
+                    // 4. `transfer_basis` semantics does NOT treat `amount` as net settlement
+                    {
+                        "id": 1904,
+                        "date": "2025-04-22",
+                        "order_type": "BUY",
+                        "symbol": "HPG",
+                        "volume": 1000,
+                        "price": 0,
+                        "amount": 27_000_000.0,
+                        "fee": 40_500.0,
+                        "pit": 0.0,
+                        "amount_semantics": "transfer_basis"
+                    },
+                    // 5. Normal high-priced stock (`FPT = 145,000 VND`) stays `145,000 VND`
+                    {
+                        "id": 1905,
+                        "date": "2025-04-25",
+                        "order_type": "BUY",
+                        "symbol": "FPT",
+                        "volume": 1000,
+                        "price": 145000,
+                        "amount": 145_217_500.0,
+                        "fee": 217_500.0,
+                        "pit": 0.0,
+                        "amount_semantics": "net_settlement"
+                    }
+                ]
+            }
+        });
+
+        let (rows, _) = parse_transactions_page(&raw, None, 1_750_000_000_000);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].price_vnd, 450.0);
+        assert_eq!(rows[0].gross_amount_vnd, 4_500_000.0);
+        assert_eq!(rows[1].price_vnd, 620.0);
+        assert_eq!(rows[1].gross_amount_vnd, 6_200_000.0);
+        assert_eq!(rows[2].price_vnd, 25_000.0);
+        assert_eq!(rows[2].gross_amount_vnd, 25_000_000.0);
+        assert_eq!(rows[3].price_vnd, 27_000.0);
+        assert_eq!(rows[3].gross_amount_vnd, 27_000_000.0);
+        assert_eq!(rows[4].price_vnd, 145_000.0);
+        assert_eq!(rows[4].gross_amount_vnd, 145_000_000.0);
+
+        // Verify crashed CW holding (`avg_cost = 10,000 VND`, `price = 10 VND`, `basis = 0`, `market_value = 100,000 VND`)
+        // NEVER gets `avg_cost_vnd` falsely divided by `1,000` (`10,000 -> 10`) due to `market_value` hint!
+        let ws_raw = json!({
+            "ok": true,
+            "data": {
+                "revision": "rev_crashed_cw_holding",
+                "overview": {
+                    "as_of": "2026-12-06",
+                    "nav": 100_100_000.0,
+                    "cash": 100_000_000.0,
+                    "market_value": 100_000.0,
+                    "holdings": [
+                        {
+                            "symbol": "CFPT2502",
+                            "quantity": 10000,
+                            "avg_cost": 10000,
+                            "price": 10,
+                            "basis": 0,
+                            "market_value": 100_000.0
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed_ws = parse_portfolio_workspace_payload(
+            &ws_raw,
+            AdvisorProfileSyncDto::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed_ws.holdings.len(), 1);
+        assert_eq!(parsed_ws.holdings[0].avg_cost_vnd, 10_000.0);
+        assert_eq!(parsed_ws.holdings[0].market_price_vnd, 10.0);
     }
 
     #[test]

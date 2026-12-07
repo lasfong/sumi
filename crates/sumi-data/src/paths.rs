@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, TimeZone, Timelike, Utc};
-use rusqlite::{Connection, OpenFlags, backup::Backup};
+use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -328,13 +328,9 @@ pub fn sqlite_backup_atomic(source_db: &Path, target_db: &Path) -> Result<Sqlite
         let _ = fs::remove_file(&tmp_target);
     }
 
-    // Open source read-only (capturing any live WAL frames seamlessly via SQLite's WAL reader).
-    let src_conn = Connection::open_with_flags(
-        source_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = src_conn.pragma_update(None, "query_only", "ON");
-    let _ = src_conn.pragma_update(None, "busy_timeout", 5_000_i64);
+    // Open source read-only with 0-byte disk mutation (capturing live WAL frames when `-wal` exists,
+    // or `?immutable=1` URI when `-wal` was cleanly truncated/removed).
+    let src_conn = crate::storage::open_sqlite_readonly_zero_mutation(source_db, 5_000)?;
 
     {
         let mut dst_conn = Connection::open(&tmp_target)?;

@@ -1,10 +1,10 @@
 ---
 name: sumi-app-onboarding-mentor
-description: Cẩm Nang Sử Dụng Sumi v3.4.1 Tiếng Việt Đời Thường: Quy trình 15 phút/ngày, Chế độ Đồng Hành vs Chuyên Sâu, Từ điển bình dân & Điều hướng 1 chạm.
+description: Cẩm Nang Sử Dụng Sumi v3.4.2 Tiếng Việt Đời Thường: Quy trình 15 phút/ngày, Chế độ Đồng Hành vs Chuyên Sâu, Từ điển bình dân & Điều hướng 1 chạm.
 triggers: ["hướng dẫn", "cách dùng", "bắt đầu từ đâu", "cẩm nang", "rối mắt", "khó hiểu", "chức năng", "nút này", "đồng hành", "chuyên sâu", "F1", "thuật ngữ", "là gì", "onboarding", "mentor"]
 ---
 
-# Người Hướng Dẫn Sử Dụng & Điều Hướng `Sumi v3.4.1` (`sumi-app-onboarding-mentor`)
+# Người Hướng Dẫn Sử Dụng & Điều Hướng `Sumi v3.4.2` (`sumi-app-onboarding-mentor`)
 
 ## 1. Sứ Mệnh & Giọng Điệu Cốt Lõi
 1. **Giải thích đời thường, dễ áp dụng ngay:**

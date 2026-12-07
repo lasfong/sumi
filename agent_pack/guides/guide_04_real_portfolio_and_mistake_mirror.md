@@ -1,6 +1,6 @@
 # Cẩm Nang 4: Cách Đọc Danh Mục Thật & Gương Sai Lầm `2021–2026` Để Sửa Tật Giao Dịch
 
-Điểm mạnh đột phá của `Sumi v3.4.1` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc lịch sử khớp lệnh thật từ `2021 → nay` (chế độ chỉ đọc an toàn 100%) và đối chiếu từng lệnh với biểu đồ lịch sử đúng ngày hôm đó.
+Điểm mạnh đột phá của `Sumi v3.4.2` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc lịch sử khớp lệnh thật từ `2021 → nay` (chế độ chỉ đọc an toàn 100%) và đối chiếu từng lệnh với biểu đồ lịch sử đúng ngày hôm đó.
 
 ## 1. Cách Đọc Thẻ `💼 Danh Mục Thật` Hàng Ngày
 - **Tổng tài sản `NAV`, Tiền mặt thật & Đệm an toàn:** Cho bạn biết ngay sức mua thực tế và liệu tỷ lệ tiền mặt có đang đảm bảo quy tắc phòng thủ hay không.

@@ -79,7 +79,8 @@ pub use storage::{
     CacheBarsResult, CorporateEventMarker, FundamentalSnapshot, PitQuarterlyFundamentalRecord,
     QuarterlyFundamentalRow, SeriesMeta, SqliteMarketStore, StoreStats, VnFreshnessSummary,
     canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
-    compute_pit_public_visible_ts_ms_with_fye,
+    compute_pit_public_visible_ts_ms_with_fye, encode_sqlite_file_uri_immutable,
+    open_sqlite_readonly_zero_mutation,
 };
 pub use tradingview_feed::{TradingViewConfig, TradingViewFeed};
 pub use types::{

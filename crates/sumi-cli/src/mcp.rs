@@ -1602,14 +1602,19 @@ mod tests {
                     .unwrap();
             }
         }
-        // Flush WAL into main single file so file inventory & SHA-256 are 100% deterministic
+        // Keep authentic `PRAGMA journal_mode = WAL;` header and cleanly checkpoint + close so
+        // `-wal`/`-shm` disappear on close (exact post-`Sumi.app` shutdown state for `[N1]`).
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
                 .unwrap();
         }
+        assert!(
+            !std::path::PathBuf::from(format!("{}-wal", db_path.display())).exists(),
+            "Cleanly closed WAL market DB must have no -wal sidecar before RO test"
+        );
 
-        // Create an authentic `v3.3.1`-schema `sumi_agent_memory.sqlite` WITHOUT any of the 8 `v3.4.0` tables!
+        // Create an authentic `v3.3.1`-schema `sumi_agent_memory.sqlite` in `WAL` mode WITHOUT any of the 8 `v3.4.0` tables!
         let v331_data_dir = tmp.path().join("v331_data");
         let v331_brain_dir = v331_data_dir.join("agent_brain");
         std::fs::create_dir_all(&v331_brain_dir).unwrap();
@@ -1618,7 +1623,7 @@ mod tests {
             let conn = rusqlite::Connection::open(&v331_mem_db).unwrap();
             conn.execute_batch(
                 r#"
-                PRAGMA journal_mode = DELETE;
+                PRAGMA journal_mode = WAL;
                 CREATE TABLE knowledge_chunks (
                     chunk_id       TEXT PRIMARY KEY,
                     doc_path       TEXT NOT NULL,
@@ -1748,10 +1753,38 @@ mod tests {
                     status_stage          TEXT NOT NULL DEFAULT 'OPEN_PENDING',
                     last_graded_bar_date  TEXT
                 );
+                PRAGMA wal_checkpoint(TRUNCATE);
                 "#,
             )
             .unwrap();
         }
+        assert!(
+            !std::path::PathBuf::from(format!("{}-wal", v331_mem_db.display())).exists(),
+            "Cleanly closed WAL memory DB must have no -wal sidecar before RO test"
+        );
+
+        // Also seed a cleanly closed `WAL`-mode `sumi_workspace.db` to exercise `agent_tools.rs` RO reader (`[N1]`).
+        let v331_ws_db = v331_data_dir.join("sumi_workspace.db");
+        {
+            let ws_conn = rusqlite::Connection::open(&v331_ws_db).unwrap();
+            ws_conn
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE kv_store (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+                     CREATE TABLE nukida_journal_audits (
+                         trade_id INTEGER NOT NULL,
+                         ticker TEXT NOT NULL,
+                         is_rule_violation_quarantined INTEGER NOT NULL DEFAULT 0,
+                         PRIMARY KEY (ticker, trade_id)
+                     );
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )
+                .unwrap();
+        }
+        assert!(
+            !std::path::PathBuf::from(format!("{}-wal", v331_ws_db.display())).exists(),
+            "Cleanly closed WAL workspace DB must have no -wal sidecar before RO test"
+        );
 
         let all_24_calls: Vec<(&str, Value)> = vec![
             ("sumi_kt01_analyze_symbol", json!({"ticker": "HOSE:FPT"})),
@@ -1915,7 +1948,7 @@ mod tests {
         let snap_after_v331 = snapshot_dir_files_sha256(tmp.path());
         assert_eq!(
             snap_before_v331, snap_after_v331,
-            "SUMI_MCP_READONLY=1 on v3.3.1 DB violated 0-byte disk invariant!"
+            "SUMI_MCP_READONLY=1 on WAL v3.3.1 DB (0755 dir) violated 0-byte disk invariant!"
         );
 
         // Scenario B: Completely non-existent `empty_data` directory (no SQLite DB at all)
@@ -1946,6 +1979,56 @@ mod tests {
             snap_before_v331,
             snapshot_dir_files_sha256(tmp.path()),
             "SUMI_MCP_READONLY=1 on empty dir violated 0-byte disk invariant!"
+        );
+
+        // Scenario C (`[N1]`): Lock all directories `chmod 0555` on Unix and invoke all 24 MCP tools
+        // against the real `WAL`-mode SQLite files — must succeed (`isError == false`) with 0-byte mutation!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct ChmodRestoreGuard(Vec<std::path::PathBuf>);
+            impl Drop for ChmodRestoreGuard {
+                fn drop(&mut self) {
+                    for dir in &self.0 {
+                        let _ =
+                            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                    }
+                }
+            }
+            let dirs_to_lock = vec![
+                tmp.path().to_path_buf(),
+                v331_data_dir.clone(),
+                v331_brain_dir.clone(),
+            ];
+            let _restore = ChmodRestoreGuard(dirs_to_lock.clone());
+            // Lock inner directories first, outer directory last
+            for dir in dirs_to_lock.iter().rev() {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+
+            crate::agent_tools::with_test_mcp_readonly_mode(true, || {
+                for (idx, (tool_name, args)) in all_24_calls.iter().enumerate() {
+                    let req = json!({
+                        "jsonrpc": "2.0",
+                        "id": 900 + idx,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": args }
+                    });
+                    let raw =
+                        handle_jsonrpc_line(&req.to_string(), Some(&db_path), Some(&v331_data_dir))
+                            .unwrap();
+                    let resp: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(
+                        resp["result"]["isError"], false,
+                        "Read-only chmod 0555 WAL DB MCP call `{tool_name}` failed: {resp}"
+                    );
+                }
+            });
+        }
+        assert_eq!(
+            snap_before_v331,
+            snapshot_dir_files_sha256(tmp.path()),
+            "SUMI_MCP_READONLY=1 on chmod 0555 WAL DB violated 0-byte disk invariant!"
         );
     }
 
@@ -2145,6 +2228,7 @@ mod tests {
                 market_value_vnd: 0.0,
                 opening_date: Some("2024-01-01".to_owned()),
                 opening_cash_vnd: Some(500_000_000.0),
+                performance_start: Some("2024-01-02".to_owned()),
                 period_start: Some("2024-01-01".to_owned()),
                 opening_positions: Vec::new(),
                 holdings: Vec::new(),

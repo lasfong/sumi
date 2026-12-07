@@ -789,10 +789,15 @@ pub async fn agent_run_arena_duel_cmd(
                 portfolio_ref.base_capital_vnd = ws.nav_vnd;
             }
             let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
-            let eff_as_of = as_of_date
-                .clone()
-                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
-            if let Ok(rep) = mem.compute_personal_forensics(st_ro.as_ref(), None, &eff_as_of, true)
+            let eff_as_of = as_of_date.clone().unwrap_or_else(|| {
+                sumi_agent_memory::utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+            if let Ok(rep) =
+                mem.compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &eff_as_of, true)
             {
                 let (all_trs, all_q) =
                     sumi_core::forensics::campaigns_to_arena_closed_trades(&rep.campaigns, None);

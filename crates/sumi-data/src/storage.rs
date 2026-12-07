@@ -231,6 +231,149 @@ pub struct SqliteMarketStore {
     db_path: PathBuf,
 }
 
+/// Encodes a filesystem [`Path`] into an RFC 3986 / SQLite `file:///...?immutable=1` URI,
+/// percent-encoding spaces (`%20`), `#` (`%23`), `?` (`%3F`), `%` (`%25`), and non-ASCII bytes
+/// while normalizing Windows drive/UNC paths so SQLite's URI parser resolves the exact file.
+#[must_use]
+pub fn encode_sqlite_file_uri_immutable(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+
+    #[cfg(unix)]
+    let (prefix, raw_bytes): (&str, Vec<u8>) = {
+        use std::os::unix::ffi::OsStrExt;
+        let b = abs.as_os_str().as_bytes();
+        if b.starts_with(b"/") {
+            ("file://", b.to_vec())
+        } else {
+            let mut v = Vec::with_capacity(b.len() + 1);
+            v.push(b'/');
+            v.extend_from_slice(b);
+            ("file://", v)
+        }
+    };
+
+    #[cfg(not(unix))]
+    let (prefix, raw_bytes): (&str, Vec<u8>) = {
+        let s = abs.to_string_lossy();
+        if let Some(unc) = s
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| s.strip_prefix(r"\\"))
+        {
+            ("file://", unc.replace('\\', "/").into_bytes())
+        } else {
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let slash_norm = stripped.replace('\\', "/");
+            let with_leading = if slash_norm.starts_with('/') {
+                slash_norm
+            } else {
+                format!("/{slash_norm}")
+            };
+            ("file://", with_leading.into_bytes())
+        }
+    };
+
+    let mut out = String::with_capacity(prefix.len() + raw_bytes.len() + 20);
+    out.push_str(prefix);
+    for &byte in &raw_bytes {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/')
+            || (cfg!(not(unix)) && byte == b':');
+        if keep {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out.push_str("?immutable=1");
+    out
+}
+
+fn sqlite_wal_sidecar_exists(db_path: &Path) -> bool {
+    let has_wal = |p: &Path| -> bool {
+        let mut os = p.as_os_str().to_os_string();
+        os.push("-wal");
+        PathBuf::from(os).exists()
+    };
+    if has_wal(db_path) {
+        return true;
+    }
+    std::fs::canonicalize(db_path).is_ok_and(|canon| canon != db_path && has_wal(&canon))
+}
+
+fn is_readonly_dir_or_shm_permission_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::SystemIoFailure
+        )
+    )
+}
+
+/// Opens an existing on-disk SQLite database strictly Read-Only with guaranteed `0-byte`
+/// disk mutation (`[N1]`):
+/// - Checks `wal_exists` (`<db_path>-wal` and canonical target `-wal` for symlinks) **before**
+///   executing any SQLite query:
+///   - If `!wal_exists`: opens directly via `file:///...<percent-encoded>...?immutable=1`
+///     (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_URI`) + `PRAGMA query_only = ON`
+///     so SQLite never creates `-shm` (`32,768 bytes`) or `-wal` (`0 bytes`) files on `0755` dirs
+///     and never fails with `attempt to write a readonly database` on `0555` read-only dirs.
+///   - If `wal_exists` (`Sumi.app` open concurrently): opens with
+///     `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON` to observe live
+///     WAL frames, falling back to `?immutable=1` **only** if opening or the initial read probe
+///     fails due to read-only parent directory / `-shm` permission errors (`0555`).
+pub fn open_sqlite_readonly_zero_mutation(
+    db_path: &Path,
+    busy_timeout_ms: u64,
+) -> std::result::Result<Connection, rusqlite::Error> {
+    let base_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !db_path.is_file() {
+        return Connection::open_with_flags(db_path, base_flags);
+    }
+
+    let wal_exists = sqlite_wal_sidecar_exists(db_path);
+    if !wal_exists {
+        let uri = encode_sqlite_file_uri_immutable(db_path);
+        let conn =
+            Connection::open_with_flags(uri, base_flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+        conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        return Ok(conn);
+    }
+
+    match Connection::open_with_flags(db_path, base_flags) {
+        Ok(conn) => {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms));
+            let _ = conn.pragma_update(None, "query_only", "ON");
+            match conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(())) {
+                Ok(()) => return Ok(conn),
+                Err(err) if !is_readonly_dir_or_shm_permission_error(&err) => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(err) if !is_readonly_dir_or_shm_permission_error(&err) => {
+            return Err(err);
+        }
+        Err(_) => {}
+    }
+
+    let uri = encode_sqlite_file_uri_immutable(db_path);
+    let conn = Connection::open_with_flags(uri, base_flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+    conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
+}
+
 impl SqliteMarketStore {
     /// Opens (or creates) a SQLite cache database at `path`, configuring WAL mode and schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -271,22 +414,7 @@ impl SqliteMarketStore {
     /// `sumi_market.db` during CLI/MCP read-only tools and cross-workstation queries.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conn = Connection::open_with_flags(&path_buf, flags)?;
-        // SQLite returns SQLITE_CANTOPEN (14) on first read of a WAL-header DB whose `-shm/-wal`
-        // files were cleanly removed on close; fallback to `immutable=1` URI when no `-wal` exists.
-        let wal_exists = PathBuf::from(format!("{}-wal", path_buf.display())).exists();
-        if !wal_exists
-            && conn
-                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
-                .is_err()
-        {
-            let uri = format!("file:{}?immutable=1", path_buf.display());
-            conn = Connection::open_with_flags(uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
-        }
-        conn.pragma_update(None, "query_only", "ON")?;
-        let _ = conn.pragma_update(None, "busy_timeout", 3_000_i64);
+        let conn = open_sqlite_readonly_zero_mutation(&path_buf, 3_000)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path_buf,
@@ -4367,5 +4495,127 @@ mod tests {
             page.bars[1].close
         );
         assert!((page.bars[2].close - 48_750.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn n1_readonly_wal_zero_mutation_handles_special_uri_chars_0755_0555_and_live_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tricky_dir = tmp.path().join("sumi dir #1 %25 (việt)");
+        std::fs::create_dir_all(&tricky_dir).unwrap();
+        let db_path = tricky_dir.join("wal #mem %db.sqlite");
+
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                 INSERT INTO items (id, label) VALUES (1, 'checkpointed');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        assert!(!wal_path.exists() && !shm_path.exists());
+
+        // 1. `!wal_exists` on writable `0755` dir -> MUST NOT spawn `-shm` or `-wal`!
+        {
+            let ro = open_sqlite_readonly_zero_mutation(&db_path, 3_000).unwrap();
+            let lbl: String = ro
+                .query_row("SELECT label FROM items WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(lbl, "checkpointed");
+            assert!(
+                !wal_path.exists() && !shm_path.exists(),
+                "Read-only open on closed WAL DB MUST NOT create -wal or -shm on 0755 dir!"
+            );
+        }
+
+        // 2. `!wal_exists` on locked `0555` read-only dir on Unix -> MUST succeed cleanly!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tricky_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let res = (|| {
+                let ro = open_sqlite_readonly_zero_mutation(&db_path, 3_000)?;
+                ro.query_row("SELECT label FROM items WHERE id = 1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })();
+            std::fs::set_permissions(&tricky_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(res.unwrap(), "checkpointed");
+            assert!(!wal_path.exists() && !shm_path.exists());
+        }
+
+        // 3. `wal_exists == true` (`Sumi.app` open in parallel with uncheckpointed WAL frame) -> sees live WAL!
+        {
+            let rw_live = Connection::open(&db_path).unwrap();
+            let _ = rw_live.pragma_update(None, "journal_mode", "WAL");
+            rw_live
+                .execute(
+                    "INSERT INTO items (id, label) VALUES (2, 'live_wal_frame')",
+                    [],
+                )
+                .unwrap();
+            assert!(wal_path.exists(), "Live writer must hold active -wal file");
+
+            let ro_live = open_sqlite_readonly_zero_mutation(&db_path, 3_000).unwrap();
+            let cnt: i64 = ro_live
+                .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                cnt, 2,
+                "Read-only reader must observe live WAL frames when -wal exists!"
+            );
+
+            // 3b. Symlinked DB path where `<symlink>-wal` does NOT exist while `<target>-wal` DOES exist!
+            #[cfg(unix)]
+            {
+                let link_dir = tmp.path().join("symlink_reader_dir");
+                std::fs::create_dir_all(&link_dir).unwrap();
+                let symlink_db = link_dir.join("linked_mem.sqlite");
+                std::os::unix::fs::symlink(&db_path, &symlink_db).unwrap();
+                let symlink_wal = PathBuf::from(format!("{}-wal", symlink_db.display()));
+                assert!(!symlink_wal.exists() && wal_path.exists());
+
+                let ro_via_symlink =
+                    open_sqlite_readonly_zero_mutation(&symlink_db, 3_000).unwrap();
+                let sym_cnt: i64 = ro_via_symlink
+                    .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    sym_cnt, 2,
+                    "Symlinked DB reader must detect canonical target -wal and observe live WAL frames!"
+                );
+            }
+        }
+
+        // 4. `wal_exists == true` (stale `-wal` without `-shm`) on locked `0555` read-only dir -> falls back to `?immutable=1`!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&wal_path, b"").unwrap();
+            let _ = std::fs::remove_file(&shm_path);
+            assert!(wal_path.exists() && !shm_path.exists());
+            std::fs::set_permissions(&tricky_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let res = (|| {
+                let ro = open_sqlite_readonly_zero_mutation(&db_path, 3_000)?;
+                ro.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))
+            })();
+            std::fs::set_permissions(&tricky_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(res.unwrap(), 2);
+            assert!(!shm_path.exists());
+        }
+
+        // 5. Corrupt non-SQLite file with a `-wal` sidecar must return `NotADatabase` directly (never masked).
+        let bad_db = tmp.path().join("not_sqlite.db");
+        let bad_wal = tmp.path().join("not_sqlite.db-wal");
+        std::fs::write(&bad_db, b"not a valid sqlite header at all!!").unwrap();
+        std::fs::write(&bad_wal, b"garbage").unwrap();
+        let bad_err = open_sqlite_readonly_zero_mutation(&bad_db, 500).unwrap_err();
+        assert_eq!(
+            bad_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase)
+        );
     }
 }

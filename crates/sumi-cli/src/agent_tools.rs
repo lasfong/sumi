@@ -1664,13 +1664,9 @@ pub fn load_readonly_paper_broker_closed_trades_for_symbol(
     if !ws_db.is_file() {
         return (Vec::new(), HashSet::new());
     }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &ws_db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Ok(conn) = sumi_data::open_sqlite_readonly_zero_mutation(&ws_db, 3_000) else {
         return (Vec::new(), HashSet::new());
     };
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
 
     let norm_ticker = sym.ticker();
     let scoped_key = format!("paper_broker:{norm_ticker}:{interval_str}");
@@ -3005,17 +3001,21 @@ pub fn dispatch_agent_mcp_tool(
                     None
                 };
                 if let Some(mem) = mem_opt {
-                    let eff_as_of = as_of
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+                    let eff_as_of = as_of.map(str::to_owned).unwrap_or_else(|| {
+                        sumi_agent_memory::utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                            .date_naive()
+                            .format("%Y-%m-%d")
+                            .to_string()
+                    });
                     if let Ok(Some(ws)) = mem.load_cached_personal_portfolio()
                         && ws.nav_vnd > 1.0
                     {
                         portfolio_ref.base_capital_vnd = ws.nav_vnd;
                     }
+                    let bridge = YumekoReadOnlyBridge::discover_default();
                     if let Ok(rep) = mem.compute_personal_forensics(
                         st.as_ref(),
-                        None,
+                        Some(&bridge),
                         &eff_as_of,
                         !readonly_mode,
                     ) {
@@ -3356,7 +3356,12 @@ pub fn dispatch_agent_mcp_tool(
                 .last()
                 .map(|b| format_ts_sec_ymd(b.timestamp.div_euclid(1_000)))
                 .or_else(|| as_of.map(str::to_owned))
-                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+                .unwrap_or_else(|| {
+                    sumi_agent_memory::utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                        .date_naive()
+                        .format("%Y-%m-%d")
+                        .to_string()
+                });
             let vni_day_opt = vni_bars.last().map(|b| b.timestamp.div_euclid(86_400_000));
             let vni_candles: Vec<Candle> = vni_bars
                 .iter()
@@ -4137,8 +4142,14 @@ pub fn dispatch_agent_mcp_tool(
                     let shield_alerts = mem
                         .evaluate_personal_holding_shield(st.as_ref(), &as_of)
                         .map_or(0, |s| s.urgent_alert_count);
+                    let bridge = YumekoReadOnlyBridge::discover_default();
                     let rep_opt = mem
-                        .compute_personal_forensics(st.as_ref(), None, &as_of, !readonly_mode)
+                        .compute_personal_forensics(
+                            st.as_ref(),
+                            Some(&bridge),
+                            &as_of,
+                            !readonly_mode,
+                        )
                         .ok();
                     let top_hint = rep_opt
                         .as_ref()

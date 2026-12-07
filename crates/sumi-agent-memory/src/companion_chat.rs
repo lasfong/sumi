@@ -1291,6 +1291,7 @@ mod tests {
             market_value_vnd: 700_000_000.0,
             opening_date: Some("2021-01-01".to_owned()),
             opening_cash_vnd: Some(500_000_000.0),
+            performance_start: Some("2021-01-02".to_owned()),
             period_start: Some("2021-01-01".to_owned()),
             opening_positions: Vec::new(),
             holdings: Vec::new(),
@@ -1608,6 +1609,7 @@ mod tests {
             market_value_vnd: 320_000_000.0,
             opening_date: Some("2021-01-01".to_owned()),
             opening_cash_vnd: Some(500_000_000.0),
+            performance_start: Some("2021-01-02".to_owned()),
             period_start: Some("2021-01-01".to_owned()),
             opening_positions: Vec::new(),
             holdings: vec![RealHoldingItemDto {
@@ -2067,6 +2069,7 @@ mod tests {
                 market_value_vnd: 0.0,
                 opening_date: Some("2025-01-01".to_owned()),
                 opening_cash_vnd: Some(1_000_000_000.0),
+                performance_start: Some("2025-01-02".to_owned()),
                 period_start: Some("2025-01-01".to_owned()),
                 opening_positions: Vec::new(),
                 holdings: Vec::new(),

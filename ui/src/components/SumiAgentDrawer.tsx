@@ -798,7 +798,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <span className="text-[12px] font-bold truncate">Sumi Agent v3.4.1</span>
+          <span className="text-[12px] font-bold truncate">Sumi Agent v3.4.2</span>
           <span
             className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold truncate"
             style={{

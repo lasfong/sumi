@@ -1,7 +1,7 @@
 //! `sumi-agent-memory` — SQLite `FTS5` (`unicode61`) Knowledge Index, Byte-Stable Constitution,
 //! Context-Matched Steering, 14 Canonical Progressive `SKILL.md`s, Bi-Temporal PIT Memory
 //! (`resolved_date <= as_of`), and Dual-Gate `WFO` Skill Promotion with `.skill_ledger.jsonl`
-//! SHA-256 1-Click Rollback (`Milestones M6 & M7` + `v3.4.1` Personal Coach).
+//! SHA-256 1-Click Rollback (`Milestones M6 & M7` + `v3.4.2` Personal Coach).
 //!
 //! Strictly adheres to `AGENTS.md`:
 //! - Never reads or touches `~/.config/sumi/*` or `~/.config/yumeko/*`.
@@ -538,12 +538,10 @@ impl SumiAgentMemoryStore {
 
     pub(crate) fn connect(&self) -> MemoryResult<Connection> {
         if self.readonly {
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(&self.db_path, flags)?;
-            conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
-            let _ = conn.pragma_update(None, "query_only", "ON");
-            return Ok(conn);
+            return Ok(sumi_data::open_sqlite_readonly_zero_mutation(
+                &self.db_path,
+                5_000,
+            )?);
         }
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_millis(15_000))?;

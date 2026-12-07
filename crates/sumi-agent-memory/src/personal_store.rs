@@ -177,6 +177,54 @@ pub(crate) const PERSONAL_STORE_DDL: &str = "
     );
 ";
 
+/// Schema/engine cache version tag embedded into `personal_forensics_cache` revision keys (`[N3]`).
+pub const PERSONAL_FORENSICS_CACHE_ENGINE_VERSION: &str = "forensics_v3.4.2";
+
+#[must_use]
+fn build_forensics_cache_key(workspace_revision: &str, has_yumeko_corp_safety: bool) -> String {
+    format!(
+        "{workspace_revision}|{PERSONAL_FORENSICS_CACHE_ENGINE_VERSION}|has_yumeko_corp_safety={}",
+        u8::from(has_yumeko_corp_safety)
+    )
+}
+
+fn yumeko_bridge_has_corporate_safety_rows(bridge: &YumekoReadOnlyBridge) -> bool {
+    if !bridge.is_available() {
+        return false;
+    }
+    let has_bctc_row = |conn: &rusqlite::Connection| -> bool {
+        for tbl in [
+            "symbol_valuation_snapshots",
+            "qmv_symbol_ratios",
+            "qmv_symbol_financials",
+        ] {
+            if sqlite_table_exists(conn, tbl).unwrap_or(false)
+                && conn
+                    .query_row(&format!("SELECT 1 FROM {tbl} LIMIT 1"), [], |_| Ok(true))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    == Some(true)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if bridge.sqlite_path().is_file()
+        && let Ok(conn) = sumi_data::open_sqlite_readonly_zero_mutation(bridge.sqlite_path(), 2_000)
+        && has_bctc_row(&conn)
+    {
+        return true;
+    }
+    if let Ok(Some(shared_conn)) = bridge.open_readonly_qmv_shared_conn()
+        && has_bctc_row(&shared_conn)
+    {
+        return true;
+    }
+    false
+}
+
 fn map_instrument_kind(k: RealInstrumentKind) -> ForensicInstrumentKind {
     match k {
         RealInstrumentKind::Equity => ForensicInstrumentKind::Equity,
@@ -297,6 +345,12 @@ impl SumiAgentMemoryStore {
             }
         }
 
+        let prev_div: i64 = tx
+            .query_row("SELECT COUNT(*) FROM real_broker_dividends", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+
         if bundle.dividends_fetched_ok {
             tx.execute("DELETE FROM real_broker_dividends", [])?;
             let mut dstmt = tx.prepare(
@@ -317,12 +371,6 @@ impl SumiAgentMemoryStore {
             }
         }
 
-        // Invalidate forensics cache if workspace revision changed
-        tx.execute(
-            "DELETE FROM personal_forensics_cache WHERE workspace_revision != ?1",
-            params![ws.workspace_revision],
-        )?;
-
         let total_tx: i64 =
             tx.query_row("SELECT COUNT(*) FROM real_broker_transactions", [], |r| {
                 r.get(0)
@@ -331,6 +379,28 @@ impl SumiAgentMemoryStore {
             tx.query_row("SELECT COUNT(*) FROM real_broker_dividends", [], |r| {
                 r.get(0)
             })?;
+
+        // `[N3]` Always purge `personal_forensics_cache` whenever full resync ran, any transactions/dividends
+        // or market backfills arrived (even if upstream `workspace_revision` stayed constant), or when
+        // `workspace_revision` / engine version (`forensics_v3.4.2`) no longer matches.
+        let dividends_mutated =
+            bundle.dividends_fetched_ok && (!bundle.dividends.is_empty() || prev_div != total_div);
+        if bundle.full_resync_performed
+            || !bundle.transactions.is_empty()
+            || !bundle.dividends.is_empty()
+            || dividends_mutated
+            || !bundle.backfilled_symbols.is_empty()
+        {
+            tx.execute("DELETE FROM personal_forensics_cache", [])?;
+        } else {
+            let key_with_yumeko = build_forensics_cache_key(&ws.workspace_revision, true);
+            let key_without_yumeko = build_forensics_cache_key(&ws.workspace_revision, false);
+            tx.execute(
+                "DELETE FROM personal_forensics_cache
+                 WHERE workspace_revision != ?1 AND workspace_revision != ?2",
+                params![key_with_yumeko, key_without_yumeko],
+            )?;
+        }
         tx.commit()?;
 
         Ok(PersonalPortfolioSyncSummaryDto {
@@ -566,8 +636,9 @@ impl SumiAgentMemoryStore {
         })
     }
 
-    /// Runs (or serves from fresh SQLite cache when `workspace_revision`, `tx_count`, and `as_of` match)
-    /// the full `2021–2026` Dual-Plane Personal Trade Forensics Engine strictly `PIT <= as_of`.
+    /// Runs (or serves from fresh SQLite cache when `workspace_revision`, `PERSONAL_FORENSICS_CACHE_ENGINE_VERSION`,
+    /// `has_yumeko_corp_safety`, `tx_count`, and `as_of` match) the full `2021–2026` Dual-Plane Personal
+    /// Trade Forensics Engine strictly `PIT <= as_of`.
     pub fn compute_personal_forensics(
         &self,
         market_store: Option<&SqliteMarketStore>,
@@ -577,23 +648,44 @@ impl SumiAgentMemoryStore {
     ) -> MemoryResult<PersonalForensicsFullReport> {
         let (rev_opt, _, tx_cnt) = self.last_synced_personal_meta()?;
         let cur_rev = rev_opt.clone().unwrap_or_else(|| "empty".to_owned());
+        let key_with_yumeko = build_forensics_cache_key(&cur_rev, true);
 
-        // Fast-path cache check (`< 2ms` when `workspace_revision`, `as_of`, and `tx_count` match!)
+        // Fast-path cache check (`< 2ms` when `workspace_revision|forensics_v3.4.2|has_yumeko_corp_safety`, `as_of`, and `tx_count` match!):
+        // 1. Always prefer an already-cached `has_yumeko_corp_safety=1` report first (so even unbridged callers keep `M08` consistency).
+        // 2. Accept a `has_yumeko_corp_safety=0` cache row ONLY when Yumeko corporate safety BCTC rows are genuinely unavailable.
         {
             let conn = self.connect()?;
-            if sqlite_table_exists(&conn, "personal_forensics_cache")?
-                && let Some(cached_json) = conn
+            if sqlite_table_exists(&conn, "personal_forensics_cache")? {
+                if let Some(cached_json) = conn
                     .query_row(
                         "SELECT report_json FROM personal_forensics_cache
                          WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
-                        params![cur_rev, as_of, tx_cnt as i64],
+                        params![key_with_yumeko, as_of, tx_cnt as i64],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?
-                && let Ok(parsed) =
-                    serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
-            {
-                return Ok(parsed);
+                    && let Ok(parsed) =
+                        serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
+                {
+                    return Ok(parsed);
+                }
+
+                if !yumeko_bridge.is_some_and(yumeko_bridge_has_corporate_safety_rows) {
+                    let key_without_yumeko = build_forensics_cache_key(&cur_rev, false);
+                    if let Some(cached_json) = conn
+                        .query_row(
+                            "SELECT report_json FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![key_without_yumeko, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        && let Ok(parsed) =
+                            serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
+                    {
+                        return Ok(parsed);
+                    }
+                }
             }
         }
 
@@ -696,10 +788,14 @@ impl SumiAgentMemoryStore {
             }
         }
 
-        let corp_safety_map = yumeko_bridge
-            .filter(|b| b.is_available())
-            .and_then(|b| b.read_corporate_safety_map(Some(as_of)).ok())
-            .unwrap_or_default();
+        let (has_yumeko_corp_safety, corp_safety_map) =
+            match yumeko_bridge.filter(|b| b.is_available()) {
+                Some(b) => match b.read_corporate_safety_map(Some(as_of)) {
+                    Ok(map) => (!map.is_empty(), map),
+                    Err(_) => (false, Default::default()),
+                },
+                None => (false, Default::default()),
+            };
 
         let mut market_series = Vec::new();
         if let Some(st) = market_store {
@@ -773,23 +869,39 @@ impl SumiAgentMemoryStore {
             &policy,
         );
 
-        if allow_cache_write
+        // `[N3]` Never persist a cache entry when caller omitted `yumeko_bridge` (`yumeko_bridge.is_none()`),
+        // and even when `yumeko_bridge` is provided without an available Yumeko DB (`has_yumeko_corp_safety == false`),
+        // NEVER overwrite an existing `has_yumeko_corp_safety=1` entry for the current `workspace_revision`!
+        let effective_cache_write = allow_cache_write && yumeko_bridge.is_some();
+        if effective_cache_write
             && !self.is_readonly()
             && market_store.is_some()
             && let Ok(json_str) = serde_json::to_string(&report)
             && let Ok(conn) = self.connect()
             && sqlite_table_exists(&conn, "personal_forensics_cache").unwrap_or(false)
         {
+            let write_cache_key = build_forensics_cache_key(&cur_rev, has_yumeko_corp_safety);
+            let protected_yumeko_key = build_forensics_cache_key(&cur_rev, true);
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO personal_forensics_cache (
+                "INSERT INTO personal_forensics_cache (
                     id, workspace_revision, as_of, tx_count, computed_at_ms, report_json
-                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    workspace_revision = excluded.workspace_revision,
+                    as_of              = excluded.as_of,
+                    tx_count           = excluded.tx_count,
+                    computed_at_ms     = excluded.computed_at_ms,
+                    report_json        = excluded.report_json
+                 WHERE ?6 != 0
+                    OR personal_forensics_cache.workspace_revision != ?7",
                 params![
-                    cur_rev,
+                    write_cache_key,
                     as_of,
                     tx_cnt as i64,
                     Utc::now().timestamp_millis(),
-                    json_str
+                    json_str,
+                    i32::from(has_yumeko_corp_safety),
+                    protected_yumeko_key,
                 ],
             );
         }
@@ -1646,4 +1758,379 @@ fn build_causal_vnindex_macro_map(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumi_data::personal_gateway::AdvisorProfileSyncDto;
+    use sumi_data::types::OhlcvBar;
+
+    fn sample_workspace(rev: &str) -> RealPortfolioWorkspaceSnapshotDto {
+        RealPortfolioWorkspaceSnapshotDto {
+            workspace_revision: rev.to_owned(),
+            as_of: "2026-06-01".to_owned(),
+            nav_vnd: 500_000_000.0,
+            cash_vnd: 500_000_000.0,
+            market_value_vnd: 0.0,
+            opening_date: Some("2025-01-01".to_owned()),
+            opening_cash_vnd: Some(500_000_000.0),
+            performance_start: Some("2025-01-02".to_owned()),
+            period_start: Some("2025-01-02".to_owned()),
+            opening_positions: Vec::new(),
+            holdings: Vec::new(),
+            annual_table: Vec::new(),
+            contributions: Vec::new(),
+            advisor_profile: AdvisorProfileSyncDto::default(),
+            synced_at_ms: 1_765_000_000_000,
+            borrowed_from_yumeko: false,
+        }
+    }
+
+    #[test]
+    fn n3_forensics_cache_never_blocks_or_overwrites_yumeko_m08_corporate_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain"), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+
+        // Seed 65 daily bars for `HOSE:COOK` ending before `2026-06-01`
+        let cook_key = SymbolKey::new("HOSE", "COOK").unwrap();
+        let start_day = days_from_civil(2026, 2, 1);
+        let bars: Vec<OhlcvBar> = (0..65)
+            .map(|i| {
+                let ts_ms = (start_day + i) * 86_400_000;
+                let px = 20_000.0 - (i as f64) * 50.0 + ((i % 5) as f64) * 180.0;
+                let vol = 400_000.0 + ((i * 137) % 13) as f64 * 140_000.0;
+                OhlcvBar::new(ts_ms, px + 100.0, px + 450.0, px - 350.0, px, vol)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&cook_key, Interval::D1, adj),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+        let buy_dt = candle_ymd_string((start_day + 30) * 86_400);
+        let sell_dt = candle_ymd_string((start_day + 45) * 86_400);
+
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_n3_m08"),
+            transactions: vec![
+                RealBrokerTransactionRecord {
+                    tx_uid: "cook_buy".to_owned(),
+                    upstream_id: Some(1),
+                    trade_date: buy_dt,
+                    symbol: "COOK".to_owned(),
+                    canonical_ticker: "HOSE:COOK".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 5_000.0,
+                    price_vnd: 18_500.0,
+                    gross_amount_vnd: 92_500_000.0,
+                    fee_vnd: 138_750.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "cook_sell".to_owned(),
+                    upstream_id: Some(2),
+                    trade_date: sell_dt,
+                    symbol: "COOK".to_owned(),
+                    canonical_ticker: "HOSE:COOK".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 5_000.0,
+                    price_vnd: 17_750.0,
+                    gross_amount_vnd: 88_750_000.0,
+                    fee_vnd: 133_125.0,
+                    tax_pit_vnd: 88_750.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+            ],
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // Build an absent Yumeko bridge, an initially empty Yumeko SQLite (0 BCTC rows), and then populate `COOK` unsafe BCTC rows!
+        let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+        let yumeko_db = tmp.path().join("yumeko-app.sqlite");
+        {
+            let rw = rusqlite::Connection::open(&yumeko_db).unwrap();
+            rw.execute_batch(
+                "CREATE TABLE symbol_valuation_snapshots (
+                    symbol TEXT NOT NULL,
+                    period TEXT NOT NULL,
+                    content_date TEXT,
+                    source_family TEXT NOT NULL,
+                    pe REAL, pb REAL, ps REAL, ev_ebitda REAL,
+                    eps REAL, bvps REAL, roe REAL, roa REAL, debt_to_equity REAL,
+                    metrics_json TEXT
+                );",
+            )
+            .unwrap();
+        }
+        let live_bridge = YumekoReadOnlyBridge::new(yumeko_db.clone(), None);
+
+        // 1a. Compute WITHOUT Yumeko DB (`absent_bridge`): caches `has_yumeko_corp_safety=0` (no `M08`)
+        let rep_no_yumeko = mem
+            .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2026-06-01", true)
+            .unwrap();
+        assert!(
+            !rep_no_yumeko.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08")
+        );
+
+        // 1b. Compute WITH an existing but 0-row `yumeko-app.sqlite`: MUST NOT mark `has_yumeko_corp_safety=1`!
+        let rep_empty_yumeko = mem
+            .compute_personal_forensics(Some(&mkt), Some(&live_bridge), "2026-06-01", true)
+            .unwrap();
+        assert!(
+            !rep_empty_yumeko.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08")
+        );
+
+        // Populate `COOK` unsafe BCTC rows into `yumeko-app.sqlite`
+        {
+            let rw = rusqlite::Connection::open(&yumeko_db).unwrap();
+            rw.execute(
+                "INSERT INTO symbol_valuation_snapshots VALUES ('COOK','2025','2026-02-01','dn01',-5.0,-0.5,0.8,99.0,-1800,-1200,-22.0,-8.0,4.5,?1)",
+                params![r#"{"revenue":1200,"receivables":1100,"gross_profit":120,"total_assets":5000,"current_assets":900,"ppe":300,"net_income":-450,"ocf":-1800,"equity":-600}"#],
+            )
+            .unwrap();
+            rw.execute(
+                "INSERT INTO symbol_valuation_snapshots VALUES ('COOK','2024','2025-02-01','dn01',-6.0,0.2,0.9,50.0,-900,800,-15.0,-5.0,3.2,?1)",
+                params![r#"{"revenue":1000,"receivables":350,"gross_profit":200,"total_assets":4800,"current_assets":1500,"ppe":600,"net_income":-200,"ocf":-150,"equity":400}"#],
+            )
+            .unwrap();
+        }
+
+        // 2. Compute WITH populated `live_bridge`: `has_yumeko_corp_safety=0` MUST NOT block `has_yumeko_corp_safety=1`!
+        let rep_with_yumeko = mem
+            .compute_personal_forensics(Some(&mkt), Some(&live_bridge), "2026-06-01", true)
+            .unwrap();
+        assert!(
+            rep_with_yumeko.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08"),
+            "Yumeko BCTC unsafe COOK campaign MUST be tagged M08 even after prior no-Yumeko / empty-Yumeko runs!"
+        );
+
+        let expected_yumeko_key = format!(
+            "rev_n3_m08|{PERSONAL_FORENSICS_CACHE_ENGINE_VERSION}|has_yumeko_corp_safety=1"
+        );
+        let cached_rev_after_yumeko: String = mem
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT workspace_revision FROM personal_forensics_cache WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached_rev_after_yumeko, expected_yumeko_key);
+
+        // 3. Subsequent calls with `None` or `absent_bridge` (`allow_cache_write = true`) MUST BOTH preserve
+        // `has_yumeko_corp_safety=1` in SQLite AND serve the cached `M08`-enriched report consistently!
+        let rep_via_none = mem
+            .compute_personal_forensics(Some(&mkt), None, "2026-06-01", true)
+            .unwrap();
+        assert!(
+            rep_via_none.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08"),
+            "Unbridged call must serve already-cached has_yumeko_corp_safety=1 report preserving M08!"
+        );
+        let rep_via_absent = mem
+            .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2026-06-01", true)
+            .unwrap();
+        assert!(
+            rep_via_absent.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08"),
+            "Unavailable-bridge call must serve already-cached has_yumeko_corp_safety=1 report preserving M08!"
+        );
+
+        let cached_rev_preserved: String = mem
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT workspace_revision FROM personal_forensics_cache WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_rev_preserved, expected_yumeko_key,
+            "Unbridged / unavailable-bridge calls MUST NEVER overwrite a Yumeko-backed forensics cache row!"
+        );
+
+        // 4. Subsequent `live_bridge` read (`allow_cache_write = false`) hits protected `has_yumeko_corp_safety=1` cache with `M08` intact!
+        let rep_cached = mem
+            .compute_personal_forensics(Some(&mkt), Some(&live_bridge), "2026-06-01", false)
+            .unwrap();
+        assert!(
+            rep_cached.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08")
+        );
+    }
+
+    #[test]
+    fn n3_persist_personal_gateway_bundle_purges_forensics_cache_on_resync_tx_div_or_backfill_even_same_revision()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain"), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+        let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+
+        let cache_count = || -> i64 {
+            mem.connect()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM personal_forensics_cache", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let warm_cache = || {
+            let _ = mem
+                .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2026-06-01", true)
+                .unwrap();
+            assert_eq!(cache_count(), 1);
+        };
+
+        // Initial persist + warm cache
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        warm_cache();
+
+        // 0. True no-op incremental sync on same `rev_const` -> preserves cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: false,
+            pages_fetched: 0,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 1);
+
+        // 1. `backfilled_symbols` non-empty on same `rev_const` -> MUST delete cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: false,
+            pages_fetched: 0,
+            backfilled_symbols: vec!["HOSE:BSR".to_owned()],
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 0);
+        warm_cache();
+
+        // 2. `transactions` non-empty on same `rev_const` -> MUST delete cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: vec![RealBrokerTransactionRecord {
+                tx_uid: "tx1".to_owned(),
+                upstream_id: Some(10),
+                trade_date: "2026-05-10".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 100.0,
+                price_vnd: 130_000.0,
+                gross_amount_vnd: 13_000_000.0,
+                fee_vnd: 19_500.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_765_000_000_000,
+            }],
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: false,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 0);
+        warm_cache();
+
+        // 3. `dividends` non-empty on same `rev_const` -> MUST delete cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: Vec::new(),
+            dividends: vec![RealBrokerDividendRecord {
+                div_uid: "div1".to_owned(),
+                upstream_id: Some(20),
+                ex_or_pay_date: "2026-05-15".to_owned(),
+                symbol: "FPT".to_owned(),
+                stock_shares: 0,
+                cash_vnd: 100_000.0,
+                synced_at_ms: 1_765_000_000_000,
+            }],
+            dividends_fetched_ok: true,
+            full_resync_performed: false,
+            pages_fetched: 0,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 0);
+        warm_cache();
+
+        // 4. `full_resync_performed == true` on same `rev_const` -> MUST delete cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_const"),
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 0);
+        warm_cache();
+
+        // 5. `workspace_revision` changed (`rev_next != rev_const`) -> MUST delete cache!
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: sample_workspace("rev_next"),
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: false,
+            full_resync_performed: false,
+            pages_fetched: 0,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(cache_count(), 0);
+    }
 }

@@ -1,4 +1,4 @@
-//! Headless Sumi Supercharts v3.4.1 CLI & 24-Tool MCP Server (`sumi`).
+//! Headless Sumi Supercharts v3.4.2 CLI & 24-Tool MCP Server (`sumi`).
 #![recursion_limit = "256"]
 //!
 //! Usage:
@@ -1337,7 +1337,11 @@ fn run_sync_portfolio_cmd(args: &[String]) -> ExitCode {
     };
 
     if offline {
-        let as_of = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let as_of =
+            sumi_agent_memory::utc_ms_to_ict_datetime(chrono::Utc::now().timestamp_millis())
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string();
         let shield = match mem.evaluate_personal_holding_shield(market_store.as_ref(), &as_of) {
             Ok(s) => s,
             Err(err) => {

@@ -322,8 +322,9 @@ pub async fn companion_get_routine_status_cmd(
         let shield_alerts = mem
             .evaluate_personal_holding_shield(st_ro.as_ref(), &as_of)
             .map_or(0, |s| s.urgent_alert_count);
+        let bridge = YumekoReadOnlyBridge::discover_default();
         let rep_opt = mem
-            .compute_personal_forensics(st_ro.as_ref(), None, &as_of, true)
+            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &as_of, true)
             .ok();
         let top_hint = rep_opt
             .as_ref()
