@@ -415,10 +415,11 @@ export const CompanionHomePanel: React.FC = () => {
                     <form onSubmit={(e) => void handleAddReminder(e)} className="flex items-center gap-1">
                       <input
                         type="text"
+                        aria-label="Đặt lịch nhắc tự nhiên"
                         value={reminderInput}
                         onChange={(e) => setReminderInput(e.target.value)}
                         placeholder="Đặt lịch tự nhiên: Sáng mai 08:45 nhắc kiểm tra FPT..."
-                        className="flex-1 px-2 py-1 rounded text-[10.5px] outline-none"
+                        className="flex-1 px-2 py-1 rounded text-[10.5px]"
                         style={{
                           backgroundColor: 'var(--tv-bg-input)',
                           color: 'var(--tv-text-primary)',

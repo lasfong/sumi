@@ -455,25 +455,59 @@ table.tv-table tbody tr:hover {
 
 /* Resizable Split Pane Drag Handles */
 .split-handle-v {
+  position: relative;
   width: 4px;
   cursor: col-resize;
   background: var(--tv-border);
   transition: background-color 120ms ease;
   flex: none;
 }
+.split-handle-v::before {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+  z-index: 10;
+}
 .split-handle-v:hover,
+.split-handle-v:focus-visible,
 .split-handle-v[data-dragging="true"] {
   background: var(--tv-accent);
 }
+.split-handle-v:focus-visible {
+  outline: 1px solid var(--tv-accent);
+  outline-offset: 0;
+}
 
 .split-handle-h {
+  position: relative;
   height: 4px;
   cursor: row-resize;
   background: var(--tv-border);
   transition: background-color 120ms ease;
   flex: none;
 }
+.split-handle-h::before {
+  content: "";
+  position: absolute;
+  inset: -3px 0;
+  z-index: 10;
+}
 .split-handle-h:hover,
+.split-handle-h:focus-visible,
 .split-handle-h[data-dragging="true"] {
   background: var(--tv-accent);
+}
+.split-handle-h:focus-visible {
+  outline: 1px solid var(--tv-accent);
+  outline-offset: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flash-up,
+  .flash-down,
+  .animate-spin,
+  .animate-pulse {
+    animation: none !important;
+    transition: none !important;
+  }
 }

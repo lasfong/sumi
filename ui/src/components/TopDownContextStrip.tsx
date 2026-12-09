@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react'
-import { Briefcase, CalendarClock, CheckCircle2, FileCheck2, Sparkles, Star } from 'lucide-react'
+import { Briefcase, CalendarClock, CheckCircle2, Database, FileCheck2, Star } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
 
 export const TopDownContextStrip: React.FC = () => {
@@ -68,7 +68,7 @@ export const TopDownContextStrip: React.FC = () => {
               : 'Chưa phát hiện Yumeko SQLite — Sumi chạy chế độ độc lập (OHLCV Proxy)'
           }
         >
-          <Sparkles className="w-3 h-3 shrink-0" />
+          <Database className="w-3 h-3 shrink-0" />
           <span>{yumekoStatus?.available ? 'Yumeko RO' : 'Standalone'}</span>
         </button>
 
@@ -182,7 +182,7 @@ export const TopDownContextStrip: React.FC = () => {
             aria-label="Khóa ngày chốt as_of Point-in-Time"
             value={yumekoAsOf ?? ''}
             onChange={(e) => setYumekoAsOf(e.target.value || null)}
-            className="px-1.5 py-0 rounded text-[10.5px] outline-none cursor-pointer"
+            className="px-1.5 py-0 rounded text-[10.5px] cursor-pointer"
             style={{
               height: 19,
               backgroundColor: yumekoAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
@@ -210,7 +210,7 @@ export const TopDownContextStrip: React.FC = () => {
           style={{ height: 19 }}
           title="Đánh giá & xuất gói bằng chứng kỹ thuật KT01 (JSON + Markdown có SHA-256) trả về Yumeko / agy acp"
         >
-          {exportingKt01 ? <CheckCircle2 className="w-3 h-3 animate-pulse" /> : <FileCheck2 className="w-3 h-3" />}
+          {exportingKt01 ? <CheckCircle2 className="w-3 h-3 animate-pulse motion-reduce:animate-none" /> : <FileCheck2 className="w-3 h-3" />}
           <span>{exportingKt01 ? 'Đang xuất...' : 'Lưu KT01'}</span>
         </button>
       </div>

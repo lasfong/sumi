@@ -294,7 +294,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
               aria-label="Màu bản đồ nhiệt ngành"
               value={heatMetric}
               onChange={(e) => setHeatMetric(e.target.value as 'change' | 'flow')}
-              className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+              className="px-1.5 py-0.5 rounded text-[10.5px]"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
@@ -381,7 +381,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
       <div className="flex-1 min-h-0 overflow-auto tv-scroll p-2.5">
         {loading && !data ? (
           <div className="flex items-center justify-center h-full gap-2 text-[12px]" style={{ color: 'var(--tv-text-secondary)' }}>
-            <Activity className="w-4 h-4 animate-pulse" />
+            <Activity className="w-4 h-4 animate-pulse motion-reduce:animate-none" />
             <span>Đang tổng hợp độ rộng thị trường & RRG nhân quả so với HOSE:VNINDEX...</span>
           </div>
         ) : !snap ? (
@@ -443,12 +443,24 @@ export const MarketBreadthRrgTab: React.FC = () => {
                       .filter((r) => selectedQuad === 'ALL' || r.quadrant === selectedQuad)
                       .slice(0, 80)
                       .map((r) => (
+                        /* unslop-anything-ignore clickable-div */
                         <tr
                           key={r.instrument_id}
                           className="cursor-pointer"
                           onClick={() => setActiveTicker(r.instrument_id)}
                         >
-                          <td className="font-bold text-[#2962FF]">{r.symbol}</td>
+                          <td className="font-bold text-[#2962FF]">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setActiveTicker(r.instrument_id)
+                              }}
+                              className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                            >
+                              {r.symbol}
+                            </button>
+                          </td>
                           <td>
                             <span
                               className="px-1.5 py-0 rounded text-[9.5px] font-bold"

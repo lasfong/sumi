@@ -722,7 +722,7 @@ export const AutonomousInspectorTab: React.FC = () => {
             aria-label="Chọn hồ sơ kiểm định 16 năm"
             value={profileId}
             onChange={(e) => handleSwitchProfile(e.target.value)}
-            className="h-6 px-1.5 rounded text-[11px] font-semibold border outline-none cursor-pointer"
+            className="h-6 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -804,7 +804,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               }}
               placeholder="Mã CP (FPT, BSR...)"
               aria-label="Tìm mã cổ phiếu trong nhật ký 16 năm"
-              className="h-6 w-28 pl-5 pr-1.5 rounded text-[11px] border outline-none"
+              className="h-6 w-28 pl-5 pr-1.5 rounded text-[11px] border"
               style={{
                 backgroundColor: 'var(--tv-bg-panel)',
                 borderColor: 'var(--tv-border)',
@@ -820,7 +820,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               setPlaybookFilter(e.target.value)
               resetScrollPosition()
             }}
-            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            className="h-6 px-1 rounded text-[10.5px] border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -842,7 +842,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               setActionFilter(e.target.value)
               resetScrollPosition()
             }}
-            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            className="h-6 px-1 rounded text-[10.5px] border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -868,7 +868,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               setTierFilter(e.target.value)
               resetScrollPosition()
             }}
-            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            className="h-6 px-1 rounded text-[10.5px] border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -887,7 +887,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               setOutcomeFilter(e.target.value as 'ALL' | 'WIN' | 'LOSS' | 'OPEN')
               resetScrollPosition()
             }}
-            className="h-6 px-1 rounded text-[10.5px] border outline-none cursor-pointer"
+            className="h-6 px-1 rounded text-[10.5px] border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -1966,7 +1966,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               aria-label="Sổ nhật ký giải trình giao dịch tự hành 16 năm"
               tabIndex={0}
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-              className="flex-1 min-h-0 overflow-auto outline-none"
+              className="flex-1 min-h-0 overflow-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-[#2962FF]/70"
             >
               {ledgerView === 'journal' ? (
                 <table className="w-full border-collapse text-[11px] tabular-nums">
@@ -2000,6 +2000,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                       const badge = actionBadgeStyle(row.actionKind, row.realizedPnlVnd)
                       const isSelected = inspectedCampaign?.focusedSeq === row.seq
                       return (
+                        /* unslop-anything-ignore clickable-div */
                         <tr
                           key={row.seq}
                           onClick={() => handleInspectJournalRow(row)}
@@ -2014,10 +2015,17 @@ export const AutonomousInspectorTab: React.FC = () => {
                           }}
                         >
                           <td className="px-2 font-mono text-[10px]" style={{ color: 'var(--tv-text-muted)' }}>
-                            <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleInspectJournalRow(row)
+                              }}
+                              className="inline-flex items-center gap-1 bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                            >
                               {isSelected && <Crosshair className="w-3 h-3 text-amber-400" />}
                               {row.seq}
-                            </span>
+                            </button>
                           </td>
                           <td className="px-1.5 font-medium">{row.date}</td>
                           <td className="px-1.5 font-bold">{row.ticker.replace('HOSE:', '')}</td>
@@ -2103,6 +2111,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                       const isSelected = inspectedCampaign?.campaign.campaignId === camp.campaignId
                       const isWin = camp.netPnlVnd >= 0
                       return (
+                        /* unslop-anything-ignore clickable-div */
                         <tr
                           key={camp.campaignId}
                           onClick={() => handleInspectCampaignRow(camp)}
@@ -2117,7 +2126,16 @@ export const AutonomousInspectorTab: React.FC = () => {
                           }}
                         >
                           <td className="px-2 font-mono text-[10px]" style={{ color: 'var(--tv-text-muted)' }}>
-                            #{camp.campaignId}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleInspectCampaignRow(camp)
+                              }}
+                              className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                            >
+                              #{camp.campaignId}
+                            </button>
                           </td>
                           <td className="px-1.5 font-bold">{camp.ticker.replace('HOSE:', '')}</td>
                           <td className="px-1.5">{camp.entryDate}</td>

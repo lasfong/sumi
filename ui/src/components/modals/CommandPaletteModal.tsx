@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  Bot,
   Calculator,
   Command,
   Dice5,
@@ -11,7 +12,6 @@ import {
   Moon,
   RefreshCw,
   Search,
-  Sparkles,
   Sun,
   TrendingUp,
 } from 'lucide-react'
@@ -426,7 +426,7 @@ export const CommandPaletteModal: React.FC = () => {
       case 'Thị trường':
         return <Activity className="w-3.5 h-3.5 text-[#FF9800]" />
       default:
-        return <Sparkles className="w-3.5 h-3.5 text-[#2962FF]" />
+        return <Bot className="w-3.5 h-3.5 text-[#2962FF]" />
     }
   }
 
@@ -457,6 +457,7 @@ export const CommandPaletteModal: React.FC = () => {
           <input
             ref={inputRef}
             type="text"
+            aria-label="Tìm lệnh nhanh hoặc mã chứng khoán"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -472,7 +473,7 @@ export const CommandPaletteModal: React.FC = () => {
               }
             }}
             placeholder="Gõ lệnh (VD: > blind, > kt01, > 1h), mã CK (FPT) hoặc công thức (HOSE:SSI / HOSE:VNINDEX)..."
-            className="flex-1 bg-transparent border-0 outline-none text-[13px]"
+            className="flex-1 bg-transparent border-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#2962FF] rounded text-[13px]"
             style={{ color: 'var(--tv-text-primary)' }}
           />
           <kbd

@@ -796,7 +796,7 @@ export const StrategyTesterTab: React.FC = () => {
           aria-label="Playbook Chiến lược QMV"
           value={preset}
           onChange={(e) => setPreset(e.target.value as StrategyPresetSlug)}
-          className="h-[24px] px-1.5 rounded text-[11px] font-semibold outline-none max-w-[235px] shrink-0"
+          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[235px] shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-input)',
             color: 'var(--tv-text-primary)',
@@ -824,7 +824,7 @@ export const StrategyTesterTab: React.FC = () => {
             aria-label="Chiều chiến lược"
             value={direction}
             onChange={(e) => setDirection(e.target.value as 'long' | 'short' | 'both')}
-            className="h-[24px] px-1.5 rounded text-[10.5px] outline-none shrink-0"
+            className="h-[24px] px-1.5 rounded text-[10.5px] shrink-0"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -1013,7 +1013,7 @@ export const StrategyTesterTab: React.FC = () => {
                 value={fromDate}
                 onChange={(e) => setFromDate(e.target.value)}
                 title="Từ ngày (để trống = toàn bộ lịch sử)"
-                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
+                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
               <span>→</span>
@@ -1023,7 +1023,7 @@ export const StrategyTesterTab: React.FC = () => {
                 value={toDate}
                 onChange={(e) => setToDate(e.target.value)}
                 title="Đến ngày (để trống = hiện tại)"
-                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums outline-none"
+                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
               {replay?.active && (
@@ -1207,7 +1207,7 @@ export const StrategyTesterTab: React.FC = () => {
                 aria-label="Số đợt Pyramiding"
                 value={maxPyramiding}
                 onChange={(e) => setMaxPyramiding(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                className="px-1.5 py-0.5 rounded text-[10.5px]"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               >
                 <option value="1">1 lệnh (Tắt)</option>
@@ -1261,7 +1261,7 @@ export const StrategyTesterTab: React.FC = () => {
                 aria-label="Chế độ Trailing Stop"
                 value={trailingStopMode}
                 onChange={(e) => setTrailingStopMode(e.target.value as 'none' | 'atr' | 'ma20' | 'kijun18')}
-                className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                className="px-1.5 py-0.5 rounded text-[10.5px]"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               >
                 <option value="none">Tắt</option>
@@ -1346,7 +1346,7 @@ export const StrategyTesterTab: React.FC = () => {
                   <select
                     value={qmvSupportWindow}
                     onChange={(e) => setQmvSupportWindow(e.target.value)}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    className="px-1.5 py-0.5 rounded text-[10.5px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="10">10 phiên</option>
@@ -1377,7 +1377,7 @@ export const StrategyTesterTab: React.FC = () => {
                     <select
                       value={qmvDivOsc}
                       onChange={(e) => setQmvDivOsc(e.target.value)}
-                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      className="px-1.5 py-0.5 rounded text-[10.5px]"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     >
                       <option value="3">Hợp lưu RSI / MACD / CCI</option>
@@ -1391,7 +1391,7 @@ export const StrategyTesterTab: React.FC = () => {
                     <select
                       value={qmvConfirmMode}
                       onChange={(e) => setQmvConfirmMode(e.target.value)}
-                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      className="px-1.5 py-0.5 rounded text-[10.5px]"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     >
                       <option value="0">Vượt High nến đảo chiều</option>
@@ -1407,7 +1407,7 @@ export const StrategyTesterTab: React.FC = () => {
                   <select
                     value={qmvIchiVariant}
                     onChange={(e) => setQmvIchiVariant(e.target.value)}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    className="px-1.5 py-0.5 rounded text-[10.5px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="0">Chuẩn QMV V7 (6-18-36)</option>
@@ -1424,7 +1424,7 @@ export const StrategyTesterTab: React.FC = () => {
                     <select
                       value={qmvFlowHorizonPair}
                       onChange={(e) => setQmvFlowHorizonPair(e.target.value)}
-                      className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                      className="px-1.5 py-0.5 rounded text-[10.5px]"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     >
                       <option value="0">T+2 (5p) &amp; Sóng (20p)</option>
@@ -1458,7 +1458,7 @@ export const StrategyTesterTab: React.FC = () => {
                   <select
                     value={qmvMinPillars}
                     onChange={(e) => setQmvMinPillars(e.target.value)}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    className="px-1.5 py-0.5 rounded text-[10.5px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="3">≥ 3 / 4 trụ cột QMV</option>
@@ -1472,7 +1472,7 @@ export const StrategyTesterTab: React.FC = () => {
                 <select
                   value={qmvTrailMode}
                   onChange={(e) => setQmvTrailMode(e.target.value)}
-                  className="px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                  className="px-1.5 py-0.5 rounded text-[10.5px]"
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 >
                   <option value="0">Gãy MA20 + Áp lực bán</option>
@@ -1555,7 +1555,7 @@ export const StrategyTesterTab: React.FC = () => {
                     type="text"
                     value={customRuleName}
                     onChange={(e) => setCustomRuleName(e.target.value)}
-                    className="w-40 px-1.5 py-0.5 rounded text-[10.5px] outline-none"
+                    className="w-40 px-1.5 py-0.5 rounded text-[10.5px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   />
                   {(
@@ -1591,7 +1591,7 @@ export const StrategyTesterTab: React.FC = () => {
                       <select
                         value={legState.interOp}
                         onChange={(e) => updateLeg({ ...legState, interOp: e.target.value as 'and' | 'or' })}
-                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold outline-none"
+                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                         style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                       >
                         <option value="and">AND (Tất cả nhóm)</option>
@@ -1627,7 +1627,7 @@ export const StrategyTesterTab: React.FC = () => {
                       placeholder="Tắt"
                       value={minHealthScore}
                       onChange={(e) => setMinHealthScore(e.target.value)}
-                      className="w-12 px-1 py-0.5 rounded text-[10px] text-center tabular-nums no-spinner outline-none"
+                      className="w-12 px-1 py-0.5 rounded text-[10px] text-center tabular-nums no-spinner"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     />
                   </label>
@@ -1657,7 +1657,7 @@ export const StrategyTesterTab: React.FC = () => {
                               ),
                             })
                           }
-                          className="px-1 py-0.5 rounded text-[10px] font-semibold outline-none"
+                          className="px-1 py-0.5 rounded text-[10px] font-semibold"
                           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                         >
                           <option value="and">AND</option>
@@ -1690,7 +1690,7 @@ export const StrategyTesterTab: React.FC = () => {
                                     ),
                                   })
                                 }}
-                                className="max-w-[185px] bg-transparent text-[10px] outline-none"
+                                className="max-w-[185px] bg-transparent text-[10px]"
                                 style={{ color: 'var(--tv-text-primary)' }}
                               >
                                 {catalogList.length === 0 ? (
@@ -1722,7 +1722,7 @@ export const StrategyTesterTab: React.FC = () => {
                                         ),
                                       })
                                     }
-                                    className="px-1 py-0.2 rounded text-[10px] outline-none"
+                                    className="px-1 py-0.2 rounded text-[10px]"
                                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                                   >
                                     <option value=">">&gt;</option>
@@ -1751,7 +1751,7 @@ export const StrategyTesterTab: React.FC = () => {
                                         ),
                                       })
                                     }
-                                    className="w-11 px-1 py-0.2 rounded text-[10px] text-center tabular-nums no-spinner outline-none"
+                                    className="w-11 px-1 py-0.2 rounded text-[10px] text-center tabular-nums no-spinner"
                                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                                   />
                                 </>
@@ -2098,7 +2098,7 @@ export const StrategyTesterTab: React.FC = () => {
                 <select
                   value={sixPartCore}
                   onChange={(e) => setSixPartCore(e.target.value as '4' | '5')}
-                  className="px-2 py-0.5 rounded outline-none"
+                  className="px-2 py-0.5 rounded"
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 >
                   <option value="4">4/6 Kho Lõi + 2/6 Đảo kho</option>
@@ -2188,7 +2188,7 @@ export const StrategyTesterTab: React.FC = () => {
                     aria-label="Chọn cặp khung LTF / HTF cho S11"
                     value={s11Pair}
                     onChange={(e) => setS11Pair(e.target.value as typeof s11Pair)}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold outline-none"
+                    className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="15m_1H">15m + 1H (Intraday)</option>
@@ -2270,13 +2270,25 @@ export const StrategyTesterTab: React.FC = () => {
                 </tr>
               ) : (
                 btResult!.trades.map((tr) => (
+                  /* unslop-anything-ignore clickable-div */
                   <tr
                     key={tr.tradeId}
                     className="cursor-pointer"
                     onClick={() => scrollActiveChartToTimestamp(tr.entryTimestampMs)}
                     title="Nhấp để cuộn biểu đồ chính tới đúng cây nến vào lệnh"
                   >
-                    <td>#{tr.tradeId}</td>
+                    <td>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          scrollActiveChartToTimestamp(tr.entryTimestampMs)
+                        }}
+                        className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                      >
+                        #{tr.tradeId}
+                      </button>
+                    </td>
                     <td style={{ color: tr.side === 'LONG' ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
                       {tr.side}
                     </td>
@@ -2317,7 +2329,7 @@ export const StrategyTesterTab: React.FC = () => {
                   aria-label="Chọn Rổ / Nhóm Dòng tiền / Ngành QMV"
                   value={portfolioTarget}
                   onChange={(e) => setPortfolioTarget(e.target.value)}
-                  className="px-2 py-0.5 rounded text-[11px] font-semibold outline-none"
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold"
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 >
                   <optgroup label="Phân nhóm Chuẩn QMV (Rổ · Dòng tiền · Ngành)">
@@ -2345,7 +2357,7 @@ export const StrategyTesterTab: React.FC = () => {
                   onChange={(e) =>
                     setPortfolioWeighting(e.target.value as 'equal' | 'inverse_vol' | 'active_leaders')
                   }
-                  className="px-2 py-0.5 rounded text-[11px] outline-none"
+                  className="px-2 py-0.5 rounded text-[11px]"
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 >
                   <option value="active_leaders">Tập trung Vị thế Đang Mở (Max 6 mã dẫn dắt)</option>
@@ -2441,13 +2453,25 @@ export const StrategyTesterTab: React.FC = () => {
                     </thead>
                     <tbody>
                       {portfolioResult.constituents.map((c) => (
+                        /* unslop-anything-ignore clickable-div */
                         <tr
                           key={c.instrument_id}
                           className="cursor-pointer"
                           onClick={() => setActiveTicker(c.instrument_id || c.symbol)}
                           title={`Nhấp để mở biểu đồ ${c.instrument_id}`}
                         >
-                          <td className="font-bold text-[#2962FF]">{c.symbol}</td>
+                          <td className="font-bold text-[#2962FF]">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setActiveTicker(c.instrument_id || c.symbol)
+                              }}
+                              className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                            >
+                              {c.symbol}
+                            </button>
+                          </td>
                           <td className="text-right">{c.final_weight_pct.toFixed(1)}%</td>
                           <td
                             className="text-right font-semibold"
@@ -2671,7 +2695,7 @@ export const StrategyTesterTab: React.FC = () => {
               <select
                 value={rankMetric}
                 onChange={(e) => setRankMetric(e.target.value as typeof rankMetric)}
-                className="px-2 py-0.5 rounded outline-none"
+                className="px-2 py-0.5 rounded"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               >
                 <option value="sharpe">Sharpe Ratio</option>
@@ -2741,7 +2765,7 @@ export const StrategyTesterTab: React.FC = () => {
               <select
                 value={rankMetric}
                 onChange={(e) => setRankMetric(e.target.value as typeof rankMetric)}
-                className="px-2 py-0.5 rounded outline-none"
+                className="px-2 py-0.5 rounded"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               >
                 <option value="sharpe">Sharpe Ratio</option>

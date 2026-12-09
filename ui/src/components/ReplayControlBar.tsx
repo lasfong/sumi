@@ -135,10 +135,11 @@ export const ReplayControlBar: React.FC = () => {
             <div className="flex gap-1">
               <input
                 type="text"
+                aria-label="Tên phiên luyện tập Bar Replay"
                 value={sessionNameDraft}
                 onChange={(e) => setSessionNameDraft(e.target.value)}
                 placeholder={`${replay?.ticker ?? 'FPT'} (${(replay?.trackedIntervals ?? [replay?.interval ?? '1D']).join('+')})...`}
-                className="flex-1 px-2 py-1 rounded text-[11.5px] outline-none"
+                className="flex-1 px-2 py-1 rounded text-[11.5px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   border: '1px solid var(--tv-border)',
@@ -233,7 +234,7 @@ export const ReplayControlBar: React.FC = () => {
             aria-label="Chủ đề đề thi Dojo lịch sử mù"
             value={dojoTheme}
             onChange={(e) => setDojoTheme(e.target.value)}
-            className="h-6 px-1.5 rounded text-[10.5px] outline-none shrink-0"
+            className="h-6 px-1.5 rounded text-[10.5px] shrink-0"
             style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
           >
             {DOJO_THEME_OPTIONS.map((opt) => (
@@ -381,7 +382,7 @@ export const ReplayControlBar: React.FC = () => {
                     void jumpReplay(ms)
                   }
                 }}
-                className="bg-transparent border-0 outline-none text-[10.5px] tabular-nums w-[104px]"
+                className="bg-transparent border-0 text-[10.5px] tabular-nums w-[104px]"
                 style={{ color: 'var(--tv-text-primary)' }}
               />
             </label>
@@ -450,7 +451,7 @@ export const ReplayControlBar: React.FC = () => {
             aria-label="Tốc độ Bar Replay"
             value={replay.speedMultiplier}
             onChange={(e) => void setReplaySpeed(Number(e.target.value))}
-            className="h-6 rounded px-1 text-[11px] tabular-nums outline-none cursor-pointer"
+            className="h-6 rounded px-1 text-[11px] tabular-nums cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',

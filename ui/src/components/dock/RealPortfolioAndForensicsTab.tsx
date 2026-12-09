@@ -202,6 +202,7 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                 </thead>
                 <tbody>
                   {shield.holdings.map((h) => (
+                    /* unslop-anything-ignore clickable-div */
                     <tr
                       key={h.symbol}
                       onClick={() => {
@@ -211,7 +212,19 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                       className="cursor-pointer hover:opacity-90"
                       style={{ borderBottom: '1px solid var(--tv-border)' }}
                     >
-                      <td className="py-1.5 px-2 font-bold">{h.symbol}</td>
+                      <td className="py-1.5 px-2 font-bold">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            inspectRealCampaignOnChart(null)
+                            setActiveTicker(h.canonicalTicker)
+                          }}
+                          className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                        >
+                          {h.symbol}
+                        </button>
+                      </td>
                       <td className="py-1.5 px-2 text-right">{h.quantity.toLocaleString('en-US')}</td>
                       <td className="py-1.5 px-2 text-right">{fmtVnd(h.avgCostVnd)}</td>
                       <td className="py-1.5 px-2 text-right">{fmtVnd(h.marketPriceVnd)}</td>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { BookOpen, Compass, HelpCircle, Search, Sparkles, X } from 'lucide-react'
+import { BookOpen, Compass, HelpCircle, Search, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { CompanionGuideChapterDto } from '../../types/market'
@@ -236,7 +236,7 @@ export const HelpAndGuideModal: React.FC = () => {
               }}
               className="flex items-center gap-1 px-3 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <Compass className="w-3.5 h-3.5" />
               <span>Mở Supercharts Chuyên Sâu</span>
             </button>
           </div>

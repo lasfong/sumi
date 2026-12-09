@@ -377,13 +377,26 @@ export const App: React.FC = () => {
             {bottomDockOpen && !bottomDockMaximized && (
               <div
                 role="separator"
+                tabIndex={0}
                 aria-orientation="horizontal"
                 aria-label="Kéo thay đổi chiều cao thanh giao dịch dưới"
+                aria-valuemin={150}
+                aria-valuemax={540}
+                aria-valuenow={bottomDockHeight}
                 className="split-handle-h"
                 data-dragging={draggingHandle === 'bottom'}
                 onPointerDown={(e) => {
                   dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: bottomDockHeight }
                   setDraggingHandle('bottom')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    setBottomDockHeight(bottomDockHeight + 24)
+                  } else if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    setBottomDockHeight(bottomDockHeight - 24)
+                  }
                 }}
               />
             )}
@@ -396,13 +409,26 @@ export const App: React.FC = () => {
           {rightPanelOpen && (
             <div
               role="separator"
+              tabIndex={0}
               aria-orientation="vertical"
               aria-label="Kéo thay đổi độ rộng bảng Watchlist"
+              aria-valuemin={220}
+              aria-valuemax={460}
+              aria-valuenow={rightPanelWidth}
               className="split-handle-v"
               data-dragging={draggingHandle === 'right'}
               onPointerDown={(e) => {
                 dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: rightPanelWidth }
                 setDraggingHandle('right')
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault()
+                  setRightPanelWidth(rightPanelWidth + 24)
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  setRightPanelWidth(rightPanelWidth - 24)
+                }
               }}
             />
           )}

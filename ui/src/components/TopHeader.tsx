@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  Bot,
   Camera,
   CandlestickChart,
   ChevronDown,
@@ -29,7 +30,6 @@ import {
   Save,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -184,7 +184,7 @@ export const TopHeader: React.FC = () => {
   return (
     <header
       ref={headerRef}
-      className="relative z-30 flex items-center justify-between px-2 shrink-0"
+      className={`relative z-30 flex items-center justify-between px-2 shrink-0 ${openMenu === null ? 'overflow-x-auto no-scrollbar' : ''}`}
       style={{
         height: 38,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -192,7 +192,7 @@ export const TopHeader: React.FC = () => {
       }}
     >
       {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
-      <div className="flex items-center gap-0.5 flex-1 min-w-0 pr-1">
+      <div className="flex items-center gap-0.5 shrink-0 pr-1">
         {/* Sumi v3.4.0 Dual-Mode Segmented Switch (`🧭 Đồng Hành` ↔ `📈 Chuyên Sâu`) */}
         <div
           role="group"
@@ -306,10 +306,11 @@ export const TopHeader: React.FC = () => {
               >
                 <input
                   type="text"
+                  aria-label="Nhập mã so sánh tương quan"
                   value={compareInput}
                   onChange={(e) => setCompareInput(e.target.value)}
                   placeholder="Nhập mã (VD: VNINDEX, SSI, HPG)..."
-                  className="flex-1 px-2 py-1 rounded text-[11.5px] outline-none"
+                  className="flex-1 px-2 py-1 rounded text-[11.5px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-input)',
                     border: '1px solid var(--tv-border)',
@@ -516,12 +517,13 @@ export const TopHeader: React.FC = () => {
         {/* Indicators Modal Trigger */}
         <button
           type="button"
+          aria-label="Chỉ báo kỹ thuật"
           className="tv-btn"
           onClick={() => setIndicatorsModalOpen(true)}
           title="Chỉ báo kỹ thuật (26+ chỉ báo gốc + Ichimoku, SuperTrend, VWAP, ATR, StochRSI)"
         >
           <Activity className="w-4 h-4" />
-          <span>Chỉ báo</span>
+          <span className="hidden lg:inline">Chỉ báo</span>
           {activePane.indicators.length > 0 && (
             <span
               className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
@@ -625,10 +627,11 @@ export const TopHeader: React.FC = () => {
               <div className="flex gap-1">
                 <input
                   type="text"
+                  aria-label="Tên mẫu bộ chỉ báo muốn lưu"
                   value={tplNameInput}
                   onChange={(e) => setTplNameInput(e.target.value)}
                   placeholder="Lưu bộ hiện tại (VD: Swing FPT)..."
-                  className="flex-1 px-2 py-1 rounded text-[11.5px] outline-none"
+                  className="flex-1 px-2 py-1 rounded text-[11.5px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-input)',
                     border: '1px solid var(--tv-border)',
@@ -686,6 +689,7 @@ export const TopHeader: React.FC = () => {
         {/* Causal Bar Replay Button — opens Interactive Scissor Curtain immediately like TradingView */}
         <button
           type="button"
+          aria-label="Phát lại nến nhân quả"
           className="tv-btn"
           data-active={Boolean(replay?.active) || replaySelectingCut}
           onClick={() => {
@@ -698,7 +702,7 @@ export const TopHeader: React.FC = () => {
           title="Phát lại nến nhân quả (Bar Replay — kéo rèm cắt chọn điểm bất kỳ trên biểu đồ)"
         >
           <History className="w-4 h-4" />
-          <span>Phát lại</span>
+          <span className="hidden 2xl:inline">Phát lại</span>
         </button>
 
         <div className="tv-divider-v" />
@@ -714,7 +718,7 @@ export const TopHeader: React.FC = () => {
             aria-label="Cài đặt Trục giá và Phiên giao dịch"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Trục &amp; Phiên</span>
+            <span className="hidden 2xl:inline">Trục &amp; Phiên</span>
             <ChevronDown className="w-3 h-3" style={{ color: 'var(--tv-text-secondary)' }} />
           </button>
           {openMenu === 'axis' && (
@@ -811,7 +815,7 @@ export const TopHeader: React.FC = () => {
                             : 'Múi giờ biểu đồ: Tự động theo sàn',
                       )
                     }}
-                    className="px-1.5 py-0.5 rounded text-[11px] outline-none"
+                    className="px-1.5 py-0.5 rounded text-[11px]"
                     style={{
                       backgroundColor: 'var(--tv-bg-input)',
                       color: 'var(--tv-text-primary)',
@@ -862,8 +866,8 @@ export const TopHeader: React.FC = () => {
               : 'Xuất bằng chứng KT01 và mở thẳng khung Chat AI trên Yumeko.app'
           }
         >
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden md:inline">
+          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden 2xl:inline">
             {isBlindMasked ? 'Đã khóa (Luyện Mù)' : askingYumeko ? 'Đang gửi...' : 'Hỏi Yumeko AI'}
           </span>
         </button>
@@ -980,7 +984,7 @@ export const TopHeader: React.FC = () => {
             title="Lưu & Khôi phục Bố cục (SQLite)"
           >
             <Save className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Lưu</span>
+            <span className="hidden 2xl:inline">Lưu</span>
           </button>
           {openMenu === 'saved' && (
             <div
@@ -996,10 +1000,11 @@ export const TopHeader: React.FC = () => {
               <div className="flex gap-1.5">
                 <input
                   type="text"
+                  aria-label="Tên bố cục không gian làm việc mới"
                   value={layoutNameInput}
                   onChange={(e) => setLayoutNameInput(e.target.value)}
                   placeholder="Tên bố cục mới..."
-                  className="flex-1 px-2 py-1 rounded text-[12px] outline-none"
+                  className="flex-1 px-2 py-1 rounded text-[12px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-input)',
                     border: '1px solid var(--tv-border)',
@@ -1253,9 +1258,9 @@ export const TopHeader: React.FC = () => {
                       </div>
                       <div className="w-full h-1.5 rounded overflow-hidden" style={{ backgroundColor: 'var(--tv-border)' }}>
                         <div
-                          className="h-full bg-[#089981] transition-all duration-150"
+                          className="w-full h-full bg-[#089981] origin-left transition-transform duration-150"
                           style={{
-                            width: `${eodSyncProgress.total > 0 ? Math.min(100, (eodSyncProgress.completed / eodSyncProgress.total) * 100) : 15}%`,
+                            transform: `scaleX(${eodSyncProgress.total > 0 ? Math.min(1, eodSyncProgress.completed / eodSyncProgress.total) : 0.15})`,
                           }}
                         />
                       </div>
@@ -1307,7 +1312,7 @@ export const TopHeader: React.FC = () => {
                       value={cafefDirInput}
                       onChange={(e) => setCafefDirInput(e.target.value)}
                       placeholder="VD: D:\CafeFData hoặc data/raw/cafef"
-                      className="w-full px-2 py-1.5 rounded text-[11.5px] outline-none"
+                      className="w-full px-2 py-1.5 rounded text-[11.5px]"
                       style={{
                         backgroundColor: 'var(--tv-bg-input)',
                         border: '1px solid var(--tv-border)',
@@ -1359,10 +1364,11 @@ export const TopHeader: React.FC = () => {
                     <div className="flex gap-1">
                       <input
                         type="text"
+                        aria-label="Đường dẫn thư mục đồng bộ SumiSync"
                         value={syncFolderInput}
                         onChange={(e) => setSyncFolderInput(e.target.value)}
                         placeholder="VD: ~/Library/Mobile Documents/.../SumiSync"
-                        className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                        className="flex-1 px-2 py-1 rounded text-[11px]"
                         style={{
                           backgroundColor: 'var(--tv-bg-input)',
                           border: '1px solid var(--tv-border)',
@@ -1470,10 +1476,11 @@ export const TopHeader: React.FC = () => {
                     <div className="flex gap-1">
                       <input
                         type="text"
+                        aria-label="Đường dẫn tệp gói dữ liệu .sumi.json cần gộp"
                         value={importBundlePath}
                         onChange={(e) => setImportBundlePath(e.target.value)}
                         placeholder="Đường dẫn tệp .sumi.json để gộp..."
-                        className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                        className="flex-1 px-2 py-1 rounded text-[11px]"
                         style={{
                           backgroundColor: 'var(--tv-bg-input)',
                           border: '1px solid var(--tv-border)',
@@ -1628,10 +1635,11 @@ export const TopHeader: React.FC = () => {
                         <div className="space-y-1.5 pt-1">
                           <input
                             type="text"
+                            aria-label="Địa chỉ máy chủ đồng bộ Doraemi"
                             value={doraemiUrlInput}
                             onChange={(e) => setDoraemiUrlInput(e.target.value)}
                             placeholder="https://ai.hieupb.io.vn"
-                            className="w-full px-2 py-1 rounded text-[10.5px] outline-none"
+                            className="w-full px-2 py-1 rounded text-[10.5px]"
                             style={{
                               backgroundColor: 'var(--tv-bg-input)',
                               border: '1px solid var(--tv-border)',
@@ -1668,9 +1676,10 @@ export const TopHeader: React.FC = () => {
         {/* `? Cẩm Nang (F1)` Button */}
         <button
           type="button"
+          aria-label="Cẩm Nang (F1)"
           onClick={() => setHelpGuideModalOpen(true)}
           data-testid="open-help-guide-btn"
-          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90"
+          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
           style={{
             borderColor: 'var(--tv-border)',
             color: 'var(--tv-text-primary)',
@@ -1678,7 +1687,7 @@ export const TopHeader: React.FC = () => {
           title="Mở Cẩm nang hướng dẫn sử dụng Sumi 5 tập bằng tiếng Việt đời thường (Phím tắt F1)"
         >
           <HelpCircle className="w-3.5 h-3.5 text-[#089981]" />
-          <span>Cẩm Nang (F1)</span>
+          <span className="hidden lg:inline">Cẩm Nang (F1)</span>
         </button>
 
         {/* Dark / Light Theme Toggle */}
@@ -1726,7 +1735,7 @@ export const TopHeader: React.FC = () => {
               }}
               title="Mở/Đóng Cộng sự AI Sumi Agent (⌘J / Ctrl+J)"
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <Bot className="w-3.5 h-3.5" />
               <span>Sumi AI</span>
             </button>
           </>

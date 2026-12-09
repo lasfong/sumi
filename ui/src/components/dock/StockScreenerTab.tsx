@@ -12,7 +12,6 @@ import {
   Radar,
   RefreshCw,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
@@ -554,7 +553,7 @@ export const StockScreenerTab: React.FC = () => {
           aria-label="Rổ cổ phiếu & Sàn VN"
           value={exchangeFilter}
           onChange={(e) => setExchangeFilter(e.target.value as ScreenerExchangeFilter)}
-          className="px-1.5 py-0.5 rounded text-[11px] font-semibold outline-none shrink-0"
+          className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="ALL_VN">Toàn TT VN (475 mã)</option>
@@ -578,7 +577,7 @@ export const StockScreenerTab: React.FC = () => {
             setSectorGroupFilter(e.target.value)
             setSectorFilter('')
           }}
-          className="px-1.5 py-0.5 rounded text-[10.5px] outline-none shrink-0"
+          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="">Nhóm 1–3</option>
@@ -591,7 +590,7 @@ export const StockScreenerTab: React.FC = () => {
           aria-label="Ngành QMV chi tiết"
           value={sectorFilter}
           onChange={(e) => setSectorFilter(e.target.value)}
-          className="px-1.5 py-0.5 rounded text-[10.5px] outline-none shrink-0"
+          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="">11 Ngành QMV</option>
@@ -612,7 +611,7 @@ export const StockScreenerTab: React.FC = () => {
           aria-label="Phân tầng thị giá QMV"
           value={priceTierFilter}
           onChange={(e) => setPriceTierFilter(e.target.value)}
-          className="px-1.5 py-0.5 rounded text-[10.5px] outline-none shrink-0"
+          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="">Mọi thị giá</option>
@@ -748,13 +747,14 @@ export const StockScreenerTab: React.FC = () => {
         <div className="flex items-center gap-1 ml-auto shrink-0">
           <input
             type="text"
+            aria-label="Tìm nhanh theo mã hoặc ngành trong bảng lọc"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void runScan()
             }}
             placeholder="Tìm mã..."
-            className="w-18 px-1.5 py-0.5 rounded text-[10.5px] outline-none shrink-0"
+            className="w-18 px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
             style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
           />
           <button
@@ -827,7 +827,7 @@ export const StockScreenerTab: React.FC = () => {
               aria-label="Nhóm trụ cột tín hiệu QMV"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
-              className="px-1.5 py-0.5 rounded outline-none"
+              className="px-1.5 py-0.5 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               {CATEGORY_TABS.map((c) => (
@@ -841,7 +841,7 @@ export const StockScreenerTab: React.FC = () => {
               aria-label="Lọc trạng thái xu hướng"
               value={regimeFilter}
               onChange={(e) => setRegimeFilter(e.target.value)}
-              className="px-1.5 py-0.5 rounded outline-none"
+              className="px-1.5 py-0.5 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               <option value="">Mọi xu hướng</option>
@@ -861,7 +861,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minRsi}
                 onChange={(e) => setMinRsi(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
               <span>–</span>
@@ -872,7 +872,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={maxRsi}
                 onChange={(e) => setMaxRsi(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -887,7 +887,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minRvol}
                 onChange={(e) => setMinRvol(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-12 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-12 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -896,7 +896,7 @@ export const StockScreenerTab: React.FC = () => {
               aria-label="Xu hướng khung Tuần (1W)"
               value={weeklyRegimeFilter}
               onChange={(e) => setWeeklyRegimeFilter(e.target.value)}
-              className="px-1.5 py-0.5 rounded outline-none"
+              className="px-1.5 py-0.5 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               <option value="">Khung Tuần 1W: Mọi</option>
@@ -923,7 +923,7 @@ export const StockScreenerTab: React.FC = () => {
               aria-label="Tự động quét lại định kỳ"
               value={autoRefreshSec}
               onChange={(e) => setAutoRefreshSec(Number(e.target.value) as 0 | 30 | 60)}
-              className="px-1.5 py-0.5 rounded outline-none"
+              className="px-1.5 py-0.5 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               <option value={0}>Auto: Tắt</option>
@@ -942,7 +942,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minChangePct}
                 onChange={(e) => setMinChangePct(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -951,7 +951,7 @@ export const StockScreenerTab: React.FC = () => {
               aria-label="Lọc MACD Histogram"
               value={macdFilter}
               onChange={(e) => setMacdFilter(e.target.value as 'all' | 'positive' | 'negative')}
-              className="px-1.5 py-0.5 rounded outline-none"
+              className="px-1.5 py-0.5 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               <option value="all">MACD: Mọi</option>
@@ -967,7 +967,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minHealthScore}
                 onChange={(e) => setMinHealthScore(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -981,7 +981,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={maxPe}
                 onChange={(e) => setMaxPe(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -995,7 +995,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={maxPb}
                 onChange={(e) => setMaxPb(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -1009,7 +1009,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minRoe}
                 onChange={(e) => setMinRoe(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -1040,7 +1040,7 @@ export const StockScreenerTab: React.FC = () => {
                 value={minQmvTmc}
                 onChange={(e) => setMinQmvTmc(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner outline-none"
+                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
             </label>
@@ -1079,7 +1079,7 @@ export const StockScreenerTab: React.FC = () => {
                   const found = savedScreens.find((s) => s.id === id)
                   if (found) applySavedScreen(found.filterJson)
                 }}
-                className="max-w-[130px] px-1.5 py-0.5 rounded outline-none"
+                className="max-w-[130px] px-1.5 py-0.5 rounded"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               >
                 <option value="">Bộ lọc đã lưu ({savedScreens.length})</option>
@@ -1105,10 +1105,11 @@ export const StockScreenerTab: React.FC = () => {
               )}
               <input
                 type="text"
+                aria-label="Tên bộ lọc cổ phiếu muốn lưu"
                 value={saveScreenName}
                 onChange={(e) => setSaveScreenName(e.target.value)}
                 placeholder="Tên bộ lọc..."
-                className="w-24 px-1.5 py-0.5 rounded outline-none"
+                className="w-24 px-1.5 py-0.5 rounded"
                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
               />
               <button
@@ -1282,7 +1283,7 @@ export const StockScreenerTab: React.FC = () => {
           aria-label="Thêm tín hiệu QMV kết hợp (AND)"
           value={pendingSignalId}
           onChange={(e) => addSignalChip(e.target.value)}
-          className="max-w-[185px] px-1.5 py-0.5 rounded text-[10px] outline-none shrink-0"
+          className="max-w-[185px] px-1.5 py-0.5 rounded text-[10px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
           <option value="">+ Tín hiệu QMV (AND)...</option>
@@ -1334,7 +1335,7 @@ export const StockScreenerTab: React.FC = () => {
         })}
 
         <span className="inline-flex items-center gap-0.5 font-semibold text-[#2962FF] shrink-0 whitespace-nowrap">
-          <Sparkles className="w-2.5 h-2.5" />
+          <Radar className="w-2.5 h-2.5" />
           <span>Lọc nhanh:</span>
         </span>
         {QMV_QUICK_PRESETS.map((preset) => {
@@ -1444,6 +1445,7 @@ export const StockScreenerTab: React.FC = () => {
                 const z5 = row.qmvFlowZ50T05
                 const z20 = row.qmvFlowZ50T20
                 return (
+                  /* unslop-anything-ignore clickable-div */
                   <tr
                     key={row.ticker}
                     className="cursor-pointer"
@@ -1452,7 +1454,16 @@ export const StockScreenerTab: React.FC = () => {
                   >
                     <td>
                       <div className="flex items-center gap-1">
-                        <span className="font-bold text-[#2962FF]">{row.symbol}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setActiveTicker(row.ticker)
+                          }}
+                          className="bg-transparent border-0 p-0 font-bold text-[#2962FF] cursor-pointer text-left hover:underline"
+                        >
+                          {row.symbol}
+                        </button>
                         <span className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
                           {row.exchange}
                         </span>
@@ -1643,6 +1654,8 @@ export const StockScreenerTab: React.FC = () => {
                         <span className="inline-flex items-center gap-1">
                           {row.qmvRealMoneyInToday && (
                             <span
+                              role="img"
+                              aria-label="Tiền vào hôm nay"
                               className="w-1.5 h-1.5 rounded-full"
                               style={{ backgroundColor: '#089981' }}
                               title="TIENVAO_TODAY (Yumeko QMV Thật)"

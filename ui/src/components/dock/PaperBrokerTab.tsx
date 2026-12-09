@@ -594,7 +594,7 @@ export const PaperBrokerTab: React.FC = () => {
               min={lotStep}
               value={qty}
               onChange={(e) => setQty(e.target.value)}
-              className="w-full px-1.5 py-1 rounded text-[11.5px] tabular-nums outline-none no-spinner"
+              className="w-full px-1.5 py-1 rounded text-[11.5px] tabular-nums no-spinner"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
@@ -641,7 +641,7 @@ export const PaperBrokerTab: React.FC = () => {
                 step="any"
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
-                className="w-full px-1.5 py-1 rounded text-[11.5px] tabular-nums outline-none no-spinner"
+                className="w-full px-1.5 py-1 rounded text-[11.5px] tabular-nums no-spinner"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -664,11 +664,12 @@ export const PaperBrokerTab: React.FC = () => {
         <div className="grid grid-cols-2 gap-1.5">
           <input
             type="number"
+            aria-label="Giá cắt lỗ Stop-Loss"
             step="any"
             value={stopLoss}
             onChange={(e) => setStopLoss(e.target.value)}
             placeholder="Cắt lỗ (SL)"
-            className="px-1.5 py-0.5 rounded text-[11px] tabular-nums outline-none no-spinner"
+            className="px-1.5 py-0.5 rounded text-[11px] tabular-nums no-spinner"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -677,11 +678,12 @@ export const PaperBrokerTab: React.FC = () => {
           />
           <input
             type="number"
+            aria-label="Giá chốt lời Take-Profit"
             step="any"
             value={takeProfit}
             onChange={(e) => setTakeProfit(e.target.value)}
             placeholder="Chốt lời (TP)"
-            className="px-1.5 py-0.5 rounded text-[11px] tabular-nums outline-none no-spinner"
+            className="px-1.5 py-0.5 rounded text-[11px] tabular-nums no-spinner"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -877,7 +879,7 @@ export const PaperBrokerTab: React.FC = () => {
                               placeholder="SL"
                               value={bracketDraft.sl}
                               onChange={(e) => setBracketDraft((b) => ({ ...b, sl: e.target.value }))}
-                              className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums outline-none no-spinner"
+                              className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums no-spinner"
                               style={{
                                 backgroundColor: 'var(--tv-bg-input)',
                                 color: 'var(--tv-text-primary)',
@@ -891,7 +893,7 @@ export const PaperBrokerTab: React.FC = () => {
                               placeholder="TP"
                               value={bracketDraft.tp}
                               onChange={(e) => setBracketDraft((b) => ({ ...b, tp: e.target.value }))}
-                              className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums outline-none no-spinner"
+                              className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums no-spinner"
                               style={{
                                 backgroundColor: 'var(--tv-bg-input)',
                                 color: 'var(--tv-text-primary)',
@@ -977,7 +979,7 @@ export const PaperBrokerTab: React.FC = () => {
                                 onChange={(e) =>
                                   setOrderPriceDrafts((m) => ({ ...m, [o.id]: e.target.value }))
                                 }
-                                className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums outline-none no-spinner"
+                                className="w-20 px-1 py-0.5 rounded text-[11px] tabular-nums no-spinner"
                                 style={{
                                   backgroundColor: 'var(--tv-bg-input)',
                                   color: 'var(--tv-text-primary)',
@@ -1380,7 +1382,7 @@ export const PaperBrokerTab: React.FC = () => {
                                         [t.trade_id]: { ...draft, setup: e.target.value },
                                       }))
                                     }
-                                    className="px-1 py-0.5 rounded text-[10.5px] outline-none"
+                                    className="px-1 py-0.5 rounded text-[10.5px]"
                                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                                   >
                                     {SETUP_TAGS.map((s) => (
@@ -1396,7 +1398,7 @@ export const PaperBrokerTab: React.FC = () => {
                                         [t.trade_id]: { ...draft, mistake: e.target.value },
                                       }))
                                     }
-                                    className="px-1 py-0.5 rounded text-[10.5px] outline-none"
+                                    className="px-1 py-0.5 rounded text-[10.5px]"
                                     style={{
                                       backgroundColor: 'var(--tv-bg-input)',
                                       color: draft.mistake !== 'None' ? '#F23645' : 'var(--tv-text-primary)',
@@ -1457,7 +1459,7 @@ export const PaperBrokerTab: React.FC = () => {
                                             [t.trade_id]: { ...nd, entryTrigger: e.target.value },
                                           }))
                                         }
-                                        className="px-1 py-0.5 rounded text-[9.5px] outline-none"
+                                        className="px-1 py-0.5 rounded text-[9.5px]"
                                         style={{
                                           backgroundColor: 'var(--tv-bg-input)',
                                           color: 'var(--tv-text-primary)',
@@ -1481,7 +1483,7 @@ export const PaperBrokerTab: React.FC = () => {
                                             [t.trade_id]: { ...nd, mfeMaxR: e.target.value },
                                           }))
                                         }
-                                        className="w-11 px-1 py-0.5 rounded text-[9.5px] tabular-nums outline-none no-spinner"
+                                        className="w-11 px-1 py-0.5 rounded text-[9.5px] tabular-nums no-spinner"
                                         style={{
                                           backgroundColor: 'var(--tv-bg-input)',
                                           color: 'var(--tv-text-primary)',
@@ -1521,7 +1523,7 @@ export const PaperBrokerTab: React.FC = () => {
                                         [t.trade_id]: { ...draft, note: e.target.value },
                                       }))
                                     }
-                                    className="px-1.5 py-0.5 rounded text-[11px] w-28 outline-none"
+                                    className="px-1.5 py-0.5 rounded text-[11px] w-28"
                                     style={{
                                       backgroundColor: 'var(--tv-bg-input)',
                                       color: 'var(--tv-text-primary)',
@@ -1579,7 +1581,7 @@ export const PaperBrokerTab: React.FC = () => {
                                           [pseudoId]: { ...draft, note: e.target.value },
                                         }))
                                       }
-                                      className="px-1.5 py-0.5 rounded text-[11px] w-28 outline-none"
+                                      className="px-1.5 py-0.5 rounded text-[11px] w-28"
                                       style={{
                                         backgroundColor: 'var(--tv-bg-input)',
                                         color: 'var(--tv-text-primary)',

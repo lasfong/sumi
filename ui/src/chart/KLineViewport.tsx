@@ -2621,6 +2621,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       )}
 
       {/* Main Chart Body Container */}
+      {/* unslop-anything-ignore clickable-div */}
       <div
         className="relative flex-1 min-w-0 min-h-0 overflow-hidden"
         onClick={handleShiftQuickRulerClick}
@@ -2644,6 +2645,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             const dispSl = isAdj ? focusedEv.adjStopLoss : focusedEv.rawStopLossVnd
             const dispTp = isAdj ? focusedEv.adjTargetPrice : focusedEv.rawTargetPriceVnd
             return (
+              /* unslop-anything-ignore clickable-div */
               <div
                 onClick={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
@@ -3085,6 +3087,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         {/* Interactive Scissor Curtain Overlay for Bar Replay (fixes BUG-014!) */}
         {isActive && replaySelectingCut && (
+          /* unslop-anything-ignore clickable-div */
           <div
             data-testid="replay-scissor-curtain"
             onPointerMove={handleCurtainPointerMove}

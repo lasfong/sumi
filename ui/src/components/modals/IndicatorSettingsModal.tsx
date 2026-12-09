@@ -215,7 +215,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                           next[idx] = e.target.value
                           setDraftParams(next)
                         }}
-                        className="px-2.5 py-1.5 rounded text-[12.5px] tabular-nums outline-none"
+                        className="px-2.5 py-1.5 rounded text-[12.5px] tabular-nums"
                         style={{
                           backgroundColor: 'var(--tv-bg-input)',
                           color: 'var(--tv-text-primary)',
@@ -283,7 +283,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                           next[idx] = { ...next[idx], size: Number(e.target.value) }
                           setDraftLines(next)
                         }}
-                        className="px-1.5 py-0.5 rounded text-[11px] outline-none"
+                        className="px-1.5 py-0.5 rounded text-[11px]"
                         style={{
                           backgroundColor: 'var(--tv-bg-input)',
                           color: 'var(--tv-text-primary)',

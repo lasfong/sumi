@@ -498,7 +498,7 @@ export const TradePlannerModal: React.FC = () => {
             <select
               value={side}
               onChange={(e) => setSide(e.target.value as 'LONG' | 'SHORT')}
-              className="w-full px-2 py-1 rounded outline-none"
+              className="w-full px-2 py-1 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               <option value="LONG">LONG (Mua)</option>
@@ -511,7 +511,7 @@ export const TradePlannerModal: React.FC = () => {
               type="number"
               value={equity}
               onChange={(e) => setEquity(e.target.value)}
-              className="w-full px-2 py-1 rounded tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1 rounded tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             />
           </label>
@@ -522,7 +522,7 @@ export const TradePlannerModal: React.FC = () => {
               step="0.25"
               value={riskPct}
               onChange={(e) => setRiskPct(e.target.value)}
-              className="w-full px-2 py-1 rounded tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1 rounded tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             />
           </label>
@@ -533,7 +533,7 @@ export const TradePlannerModal: React.FC = () => {
               step="5"
               value={maxPosPct}
               onChange={(e) => setMaxPosPct(e.target.value)}
-              className="w-full px-2 py-1 rounded tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1 rounded tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             />
           </label>
@@ -548,7 +548,7 @@ export const TradePlannerModal: React.FC = () => {
               step="any"
               value={entryPrice}
               onChange={(e) => setEntryPrice(e.target.value)}
-              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #2962FF' }}
             />
           </label>
@@ -559,7 +559,7 @@ export const TradePlannerModal: React.FC = () => {
               step="any"
               value={stopLoss}
               onChange={(e) => setStopLoss(e.target.value)}
-              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #F23645' }}
             />
           </label>
@@ -570,7 +570,7 @@ export const TradePlannerModal: React.FC = () => {
               step="any"
               value={targetPrice}
               onChange={(e) => setTargetPrice(e.target.value)}
-              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums outline-none no-spinner"
+              className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #089981' }}
             />
           </label>

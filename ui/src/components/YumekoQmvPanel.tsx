@@ -4,12 +4,12 @@ import {
   Briefcase,
   CheckCircle2,
   ClipboardCopy,
+  Database,
   FileCheck2,
   FolderCheck,
   Plus,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   Star,
 } from 'lucide-react'
 import * as api from '../api/tauri'
@@ -314,7 +314,7 @@ export const YumekoQmvPanel: React.FC = () => {
             className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-60"
             title="Tự xuất bằng chứng KT01 ra thư mục chung và bật thẳng cửa sổ Chat AI của Yumeko.app"
           >
-            <Sparkles className="w-3.5 h-3.5" />
+            <Database className="w-3.5 h-3.5" />
             <span>{askingYumeko ? 'Đang gửi sang Yumeko AI...' : 'Hỏi Yumeko AI (Gửi KT01)'}</span>
           </button>
         </div>
@@ -647,10 +647,11 @@ export const YumekoQmvPanel: React.FC = () => {
         <div className="flex gap-1">
           <input
             type="text"
+            aria-label="Đường dẫn thư mục kiểm tra gói bằng chứng KT01"
             value={exportCheckDir}
             onChange={(e) => setExportCheckDir(e.target.value)}
             placeholder="Đường dẫn thư mục manifest.json..."
-            className="flex-1 min-w-0 px-1.5 py-1 rounded text-[10.5px] outline-none"
+            className="flex-1 min-w-0 px-1.5 py-1 rounded text-[10.5px]"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',

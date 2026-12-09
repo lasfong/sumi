@@ -51,13 +51,35 @@ export const BottomTradingDock: React.FC = () => {
         className="flex items-center justify-between px-2 shrink-0"
         style={{ height: 32, borderBottom: bottomDockOpen ? '1px solid var(--tv-border)' : 'none' }}
       >
-        <div role="tablist" aria-label="Các công cụ giao dịch" className="flex items-center h-full gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
+        <div
+          role="tablist"
+          aria-label="Các công cụ giao dịch"
+          className="flex items-center h-full gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar"
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
+            e.preventDefault()
+            const idx = DOCK_TABS.findIndex((t) => t.id === bottomDockTab)
+            const nextIdx =
+              e.key === 'Home'
+                ? 0
+                : e.key === 'End'
+                  ? DOCK_TABS.length - 1
+                  : (idx + (e.key === 'ArrowRight' ? 1 : -1) + DOCK_TABS.length) % DOCK_TABS.length
+            const nextTab = DOCK_TABS[nextIdx]
+            if (!nextTab) return
+            setBottomDockTab(nextTab.id)
+            if (typeof document !== 'undefined') {
+              document.getElementById(`dock-tab-${nextTab.id}`)?.focus()
+            }
+          }}
+        >
           {DOCK_TABS.map(({ id, label, Icon }) => (
             <button
               key={id}
               type="button"
               role="tab"
               id={`dock-tab-${id}`}
+              tabIndex={bottomDockTab === id ? 0 : -1}
               aria-selected={bottomDockOpen && bottomDockTab === id}
               className="tv-tab text-[12px]"
               onClick={() => setBottomDockTab(id)}
@@ -72,6 +94,7 @@ export const BottomTradingDock: React.FC = () => {
           {bottomDockOpen && (
             <button
               type="button"
+              aria-label={bottomDockMaximized ? 'Thu về kích thước thường' : 'Phóng to bảng dưới'}
               className="tv-icon-btn w-6 h-6"
               onClick={() => setBottomDockMaximized(!bottomDockMaximized)}
               title={bottomDockMaximized ? 'Thu về kích thước thường' : 'Phóng to bảng dưới'}
@@ -81,6 +104,7 @@ export const BottomTradingDock: React.FC = () => {
           )}
           <button
             type="button"
+            aria-label={bottomDockOpen ? 'Thu gọn bảng dưới' : 'Mở rộng bảng dưới'}
             className="tv-icon-btn w-6 h-6"
             onClick={() => setBottomDockOpen(!bottomDockOpen)}
             title={bottomDockOpen ? 'Thu gọn bảng dưới' : 'Mở rộng bảng dưới'}

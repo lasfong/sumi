@@ -7,7 +7,6 @@ import {
   RotateCcw,
   Send,
   ShieldAlert,
-  Sparkles,
   Swords,
   X,
   XCircle,
@@ -844,7 +843,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       >
         {(
           [
-            { key: 'copilot', label: 'Co-Pilot', icon: Sparkles },
+            { key: 'copilot', label: 'Co-Pilot', icon: Bot },
             { key: 'dojo', label: 'Tự Dojo', icon: Brain },
             { key: 'arena', label: 'So Găng', icon: Swords },
             { key: 'skills', label: 'Skills WFO', icon: BookOpen },
@@ -883,7 +882,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Chọn mô hình AI"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10px] outline-none"
+                className="px-1.5 py-0.5 rounded text-[10px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -900,7 +899,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Mức suy nghĩ"
                 value={thoughtLevel}
                 onChange={(e) => setThoughtLevel(e.target.value)}
-                className="px-1 py-0.5 rounded text-[10px] outline-none"
+                className="px-1 py-0.5 rounded text-[10px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1096,10 +1095,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           >
             <input
               type="text"
+              aria-label="Nhập câu hỏi cho Sumi Agent"
               value={promptInput}
               onChange={(e) => setPromptInput(e.target.value)}
               placeholder={`Hỏi về ${displayTicker} (QMV + Medio + 123BO)...`}
-              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px] outline-none"
+              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px]"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
@@ -1133,7 +1133,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <select
                 value={dojoTheme}
                 onChange={(e) => setDojoTheme(e.target.value)}
-                className="col-span-2 px-2 py-1 rounded text-[10.5px] outline-none"
+                className="col-span-2 px-2 py-1 rounded text-[10.5px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1151,7 +1151,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 max={12}
                 value={dojoCount}
                 onChange={(e) => setDojoCount(Number(e.target.value) || 3)}
-                className="px-2 py-1 rounded text-[10.5px] tabular-nums outline-none"
+                className="px-2 py-1 rounded text-[10.5px] tabular-nums"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1363,6 +1363,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             <div className="grid grid-cols-3 gap-1">
               <input
                 type="text"
+                aria-label="Định danh slug của kỹ năng mới"
                 value={newSkillSlug}
                 onChange={(e) => setNewSkillSlug(e.target.value)}
                 placeholder="learned-slug"
@@ -1394,7 +1395,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               rows={3}
               value={newSkillMd}
               onChange={(e) => setNewSkillMd(e.target.value)}
-              className="w-full p-1.5 rounded text-[10px] font-mono outline-none"
+              className="w-full p-1.5 rounded text-[10px] font-mono"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',

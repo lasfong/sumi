@@ -353,11 +353,12 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
             >
               <input
                 type="text"
+                aria-label="Nội dung ghi chú trên biểu đồ"
                 autoFocus
                 value={textDraft}
                 onChange={(e) => setTextDraft(e.target.value)}
                 placeholder="Nhập nội dung ghi chú..."
-                className="flex-1 px-2 py-1 rounded text-[11px] outline-none"
+                className="flex-1 px-2 py-1 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   border: '1px solid var(--tv-border)',

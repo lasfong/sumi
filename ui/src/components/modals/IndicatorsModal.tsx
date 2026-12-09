@@ -221,10 +221,11 @@ export const IndicatorsModal: React.FC = () => {
         <input
           ref={searchRef}
           type="text"
+          aria-label="Tìm kiếm chỉ báo kỹ thuật"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Tìm chỉ báo QMV (VD: AFC, MA 20/50/200, Ichimoku 6-18-36, QMV_FLOW, RS_VNINDEX, CCI, RSI, MACD)..."
-          className="flex-1 bg-transparent border-0 outline-none text-[13px]"
+          className="flex-1 bg-transparent border-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#2962FF] rounded text-[13px]"
           style={{ color: 'var(--tv-text-primary)' }}
           autoFocus
         />
@@ -399,7 +400,7 @@ export const IndicatorsModal: React.FC = () => {
                                 next[idx] = e.target.value
                                 setDraftParams(next)
                               }}
-                              className="px-1.5 py-0.5 rounded text-[11.5px] tabular-nums outline-none"
+                              className="px-1.5 py-0.5 rounded text-[11.5px] tabular-nums"
                               style={{
                                 backgroundColor: 'var(--tv-bg-input)',
                                 color: 'var(--tv-text-primary)',

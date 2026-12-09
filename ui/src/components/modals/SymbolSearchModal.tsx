@@ -190,6 +190,7 @@ export const SymbolSearchModal: React.FC = () => {
         <input
           ref={inputRef}
           type="text"
+          aria-label="Tìm mã chứng khoán hoặc nhập công thức tỷ số"
           value={query}
           onChange={(e) => {
             setResolvedQuery('\0__pending__')
@@ -197,7 +198,7 @@ export const SymbolSearchModal: React.FC = () => {
           }}
           onKeyDown={handleKeyDown}
           placeholder="Nhập mã hoặc công thức (VD: FPT, SSI / VNINDEX, VN30F1! - VN30)..."
-          className="flex-1 bg-transparent border-0 outline-none text-[14px]"
+          className="flex-1 bg-transparent border-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#2962FF] rounded text-[14px]"
           style={{ color: 'var(--tv-text-primary)' }}
           autoFocus
         />
@@ -219,12 +220,31 @@ export const SymbolSearchModal: React.FC = () => {
         aria-label="Lọc theo sàn giao dịch"
         className="flex items-center gap-1 px-3 overflow-x-auto shrink-0"
         style={{ height: 36, borderBottom: '1px solid var(--tv-border)' }}
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
+          e.preventDefault()
+          const idx = SEARCH_TABS.findIndex((t) => t.id === category)
+          const nextIdx =
+            e.key === 'Home'
+              ? 0
+              : e.key === 'End'
+                ? SEARCH_TABS.length - 1
+                : (idx + (e.key === 'ArrowRight' ? 1 : -1) + SEARCH_TABS.length) % SEARCH_TABS.length
+          const nextTab = SEARCH_TABS[nextIdx]
+          if (!nextTab) return
+          setCategory(nextTab.id)
+          if (typeof document !== 'undefined') {
+            document.getElementById(`symbol-search-tab-${nextTab.id}`)?.focus()
+          }
+        }}
       >
         {SEARCH_TABS.map((t) => (
           <button
             key={t.id}
             type="button"
             role="tab"
+            id={`symbol-search-tab-${t.id}`}
+            tabIndex={category === t.id ? 0 : -1}
             aria-selected={category === t.id}
             className="tv-tab text-[12px]"
             onClick={() => setCategory(t.id)}

@@ -7,7 +7,6 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
@@ -207,7 +206,7 @@ export const ForwardScorecardTab: React.FC = () => {
             className="tv-tab text-[11px] px-2 h-full whitespace-nowrap"
             onClick={() => setSealMode('replay_60d_audit')}
           >
-            <Sparkles className="w-3 h-3" />
+            <ShieldCheck className="w-3 h-3" />
             <span>Đối Soát Thử Lửa 60 Phiên Qua (Walk-Forward)</span>
           </button>
         </div>
@@ -263,7 +262,7 @@ export const ForwardScorecardTab: React.FC = () => {
             className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             title="Chạy kiểm toán nhân quả 60 phiên lịch sử gần nhất (tách biệt hoàn toàn khỏi sổ Live EOD) để kiểm chứng ngay lập tức T+3/T+10/T+20"
           >
-            <Sparkles className="w-3 h-3 shrink-0" />
+            <ShieldCheck className="w-3 h-3 shrink-0" />
             <span>{busyAction === 'audit60' ? 'Đang chạy 60 phiên...' : 'Chạy Thử Lửa 60 Phiên'}</span>
           </button>
         </div>
@@ -510,6 +509,7 @@ export const ForwardScorecardTab: React.FC = () => {
                     </tr>
                   ) : (
                     visibleEntries.map((row) => (
+                      /* unslop-anything-ignore clickable-div */
                       <tr
                         key={row.entryId}
                         onClick={() => setActiveTicker(row.ticker)}
@@ -527,7 +527,16 @@ export const ForwardScorecardTab: React.FC = () => {
                             color: '#2962FF',
                           }}
                         >
-                          {row.ticker}{' '}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setActiveTicker(row.ticker)
+                            }}
+                            className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                          >
+                            {row.ticker}
+                          </button>{' '}
                           <span className="text-[9.5px] font-normal" style={{ color: 'var(--tv-text-secondary)' }}>
                             ({row.moneyTier})
                           </span>
