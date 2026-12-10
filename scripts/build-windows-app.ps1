@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Sumi Supercharts v3.4.2 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
+    Sumi Supercharts v3.5.0 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
 .DESCRIPTION
     Mirrors Yumeko's `scripts/build-windows-app.ps1` architecture:
     - Clean-slate compatible (requires Rust MSVC toolchain + Node.js >= 20 + Edge WebView2; zero hardcoded paths)
@@ -41,7 +41,7 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.4.2" }
+$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.5.0" }
 
 Write-Host "==> Building Sumi Supercharts v$Version for Windows x64" -ForegroundColor Cyan
 

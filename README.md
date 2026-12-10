@@ -1,4 +1,4 @@
-# Sumi Supercharts v3.4.2 — Unified `QMV × Medio × Nukida` Trading Workstation, Dojo & `Sumi Agent` (Rust + Tauri v2 + KLineChart v10)
+# Sumi Supercharts v3.5.0 — Unified `QMV × Medio × Nukida` Trading Workstation, Dojo & `Sumi Agent` (Rust + Tauri v2 + KLineChart v10)
 
 Ứng dụng Desktop chuyên sâu phân tích kỹ thuật thực chiến, tầm soát dòng tiền Top-Down **`9 Quả Bóng`**, kiểm định hệ thống giao dịch **`S1..S11`**, lò luyện thực chiến mù **`Dojo`** và trợ lý định lượng **`Sumi Agent` (`⌘J`)**, hoạt động độc lập hoặc song hành tức thời (`< 10ms` Loopback IPC + `0-Login` dùng chung phiên Google SSO) cùng **Yumeko v3.6.1+** trên **macOS (`~/Applications/Sumi.app`)** và **Windows 10/11 (`%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe`)**.
 
@@ -9,7 +9,7 @@
 ```text
 sumi/
 ├── AGENTS.md                           # Quy tắc vận hành & ranh giới an toàn cho AI Agent
-├── Cargo.toml                          # Cargo Workspace v3.4.2 (Edition 2024, resolver = "3")
+├── Cargo.toml                          # Cargo Workspace v3.5.0 (Edition 2024, resolver = "3")
 ├── agent_pack/                         # Hiến pháp, quy tắc điều hướng & 14 Canonical SKILL.md chuẩn QMV × PA
 ├── scripts/
 │   ├── build-macos-app.sh              # Đóng gói 1 bản duy nhất ~/Applications/Sumi.app + sumi CLI (sumi://)
