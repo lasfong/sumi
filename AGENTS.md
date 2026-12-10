@@ -1,6 +1,11 @@
 # Sumi Supercharts — Agent Instructions (`v3.4.2` Pure Rust + Tauri v2 + Sumi Agent)
 
-`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Quantitative Confirmation (`KT01`), Immutable `SHA-256` Forward Shadow Scorecard & Dojo Companion IDE** paired with `Yumeko` (`v3.2.0+`).
+`Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Quantitative Confirmation (`KT01`), Immutable `SHA-256` Forward Shadow Scorecard & Dojo Companion IDE** paired with `Yumeko` (`v3.6.1+`).
+
+## Start Here
+
+1. Read `docs/SUMI_CURRENT_PRODUCT_TRUTH.md` and `docs/README.md` (`<= 200` lines; never load `docs/archive/` unless tracing historical provenance, and never place `*_PROMPT.md` / `*_PLAN.md` / `*_HANDOFF.md` inside `docs/qmv_research/`, which is indexed live into `Sumi Agent` `FTS5`).
+2. Inspect `git status --short`.
 
 ## Owner Security & Operational Boundaries (Non-Negotiable)
 
@@ -8,10 +13,14 @@
 - **Never add `.github/workflows` GitHub Actions** to `sumi`. `Sumi` is a local desktop workstation packaged locally (`scripts/build-macos-app.sh` and `scripts/build-windows-app.ps1`) and must never consume private GitHub Actions runner minutes.
 - **Never read, print, log, or commit `.env`, `secrets/`, `alerts_secrets.json`, or real files inside `~/.config/sumi/*` / `~/.config/yumeko/*`.** All vault/sync tests must run inside isolated `tempfile::TempDir` paths.
 - **Strict Read-Only Access to Yumeko SQLite:** Every connection to `~/.local/share/yumeko/yumeko-app.sqlite` or `/Users/mizuhara/workspace/yumeko/data/qmv-shared.sqlite` in `sumi-yumeko-bridge` MUST open with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`. Sumi never writes to Yumeko's SQLite databases; KT01 evidence handoffs write immutable JSON/Markdown files into `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/`.
+- **Google Antigravity ToS & Account Safety Guardrails (`https://antigravity.google/terms` clauses 5 & 6, `https://antigravity.google/docs/ide/extensions/acp`):**
+  - Run ONLY the **unmodified official `agy` binary** over `stdio` ACP (`oauth-personal`) with honest `clientInfo` (`"sumi-agent"`, never spoof IDE names and never pass `--dangerously-skip-permissions` or `mode: "yolo"`), local `stdio` MCP (`sumi mcp`), and `--disable-telemetry` + `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+  - Never extract, copy, decode, or rotate raw Antigravity OAuth tokens from OS Keychain/DPAPI, and never override `GEMINI_HOME` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` / `AGY_ACP_FORCE_FILE_STORAGE`.
+  - Never repurpose `agy acp` as a raw model proxy for an external `<tool_call>` text loop or unattended background sparring/cron loop; autonomous `Dojo` / `Arena` simulations MUST use the deterministic Rust quantitative engine (`sumi-core` / `DeterministicOfflineAdvisor`), reserving live `agy acp` strictly for human-initiated interactive `⌘J` coaching turns with quota-group cooldown backoff.
 
 ## Crate Architecture & Twin-Workstation Contracts
 
-- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, 37+ QMV/Medio/Nukida indicators, 135 scanner signals, `9-Ball` Top-Down Radar, `Fox DNA`, Analog Forecast Cone, `S1..S11` WFO + Ablation + `Six-Part Inventory` + Monte Carlo backtest, `T+2` paper broker, Nukida Quarantine Journal & Dojo).
+- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, 37+ QMV/Medio/Nukida indicators, 136 scanner signals, `9-Ball` Top-Down Radar, `Fox DNA`, Analog Forecast Cone, `S1..S11` WFO + Ablation + `Six-Part Inventory` + Monte Carlo backtest, `T+2` paper broker, Nukida Quarantine Journal & Dojo).
 - `crates/sumi-data`: SQLite WAL `WITHOUT ROWID` market store (`sumi_market.db`), `tradingview-rs` (`rustls-tls`), CafeF importer, intraday pre-warm, and cross-platform path resolution (`SUMI_CONFIG_DIR`, `SUMI_DATA_DIR`, `YUMEKO_CONFIG_DIR`, `YUMEKO_DATA_DIR`).
 - `crates/sumi-yumeko-bridge`: Read-only Top-Down context, Corporate Safety (`Không được chết` 5 criteria + `Beneish M-Score`), `division_current` (`1,799` symbols), QMV Blackbox series reader (`sourceProvenance: "qmv_real" | "local_proxy"`), `KT01GateVerdictV1` evaluator, and SHA-256 `manifest.json` evidence exporter.
 - `crates/sumi-agent-memory` & `crates/sumi-agent-acp` (`+ agent_pack/`): `Sumi Agent` brain (`agent_brain.sqlite`, 14 Canonical `SKILL.md` skills, `WFO 5-Fold` dual-gate learned skills with SHA-256 rollback) and pooled `agy acp` / Blind-Drill sandbox / deterministic offline advisor runtime.

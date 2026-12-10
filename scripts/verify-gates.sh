@@ -22,13 +22,64 @@ cd "$ROOT_DIR"
 echo "==> [1/8] Tracked secret & SQLite hygiene scan"
 bash scripts/check_tracked_secrets.sh
 
-echo "==> [2/8] Cross-platform LF/CRLF index verification"
+echo "==> [2/8] Cross-platform LF/CRLF & Anti-Doc-Bloat / FTS5 Hygiene verification"
 BAD_CRLF="$(git ls-files --eol | awk '/i\/crlf/ && !/\.(ps1|cmd|bat)$/ {print $NF}' || true)"
 if [ -n "$BAD_CRLF" ]; then
   echo "FAIL: non-Windows script files stored with CRLF in Git index:" >&2
   echo "$BAD_CRLF" >&2
   exit 1
 fi
+python3 - <<'PY'
+import pathlib, sys
+
+root = pathlib.Path(".")
+truth = root / "docs/SUMI_CURRENT_PRODUCT_TRUTH.md"
+if not truth.is_file():
+    print("FAIL: missing canonical docs/SUMI_CURRENT_PRODUCT_TRUTH.md", file=sys.stderr)
+    sys.exit(1)
+lines = len(truth.read_text(encoding="utf-8").splitlines())
+if not (20 <= lines <= 200):
+    print(f"FAIL: docs/SUMI_CURRENT_PRODUCT_TRUTH.md must stay 20..=200 lines, got {lines}", file=sys.stderr)
+    sys.exit(1)
+
+for retired in [
+    "research_repos",
+    "docs/ARCHITECTURE.md",
+    "docs/EXECUTION_STATE.md",
+    "docs/DECISION_LOG.md",
+    "docs/QA_BUG_REPORT_V2.md",
+    "docs/qmv_research/04_SUMI_GAP_ANALYSIS_AND_IMPLEMENTATION_ROADMAP.md",
+    "docs/qmv_research/05_SUMI_QMV_WORKSTATION_BRD.md",
+    "docs/qmv_research/06_NEXT_SESSION_IMPLEMENTATION_PROMPT.md",
+    "docs/qmv_research/07_SUMI_AGENT_ARCHITECTURE_AND_SPEC.md",
+    "docs/qmv_research/08_PA_MEDIO_NUKIDA_RESEARCH_PROMPT.md",
+    "docs/qmv_research/QMV_DEEP_RESEARCH_SESSION_PROMPT.md",
+]:
+    if (root / retired).exists():
+        print(f"FAIL: retired legacy/prompt doc or reference repo reappeared in active path: {retired}", file=sys.stderr)
+        sys.exit(1)
+
+master_idx = (root / "docs/qmv_research/00_QMV_KNOWLEDGE_MASTER_INDEX.md").read_text(encoding="utf-8")
+for stale_ref in [
+    "04_SUMI_GAP_ANALYSIS_AND_IMPLEMENTATION_ROADMAP.md",
+    "05_SUMI_QMV_WORKSTATION_BRD.md",
+    "06_NEXT_SESSION_IMPLEMENTATION_PROMPT.md",
+    "07_SUMI_AGENT_ARCHITECTURE_AND_SPEC.md",
+]:
+    if stale_ref in master_idx:
+        print(f"FAIL: dead/stale milestone reference in 00_QMV_KNOWLEDGE_MASTER_INDEX.md: {stale_ref}", file=sys.stderr)
+        sys.exit(1)
+
+leaked_prompts = [
+    str(p)
+    for p in sorted((root / "docs").rglob("*.md"))
+    if "archive" not in p.parts and (p.name.endswith("_PROMPT.md") or p.name.endswith("_HANDOFF.md"))
+]
+if leaked_prompts:
+    print(f"FAIL: session PROMPT/HANDOFF files found in active docs/ outside docs/archive/: {leaked_prompts}", file=sys.stderr)
+    sys.exit(1)
+print(f"Sumi canonical doc truth ({lines} lines) & active FTS5 hygiene: PASS")
+PY
 
 echo "==> [3/8] npm --prefix ui run typecheck"
 npm --prefix ui run typecheck

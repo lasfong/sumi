@@ -1,6 +1,6 @@
 # Sumi Supercharts v3.4.2 — Unified `QMV × Medio × Nukida` Trading Workstation, Dojo & `Sumi Agent` (Rust + Tauri v2 + KLineChart v10)
 
-Ứng dụng Desktop chuyên sâu phân tích kỹ thuật thực chiến, tầm soát dòng tiền Top-Down **`9 Quả Bóng`**, kiểm định hệ thống giao dịch **`S1..S11`**, lò luyện thực chiến mù **`Dojo`** và trợ lý định lượng **`Sumi Agent` (`⌘J`)**, hoạt động độc lập hoặc song hành tức thời (`< 10ms` Loopback IPC + `0-Login` dùng chung phiên Google SSO) cùng **Yumeko v3.2.0+** trên **macOS (`~/Applications/Sumi.app`)** và **Windows 10/11 (`%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe`)**.
+Ứng dụng Desktop chuyên sâu phân tích kỹ thuật thực chiến, tầm soát dòng tiền Top-Down **`9 Quả Bóng`**, kiểm định hệ thống giao dịch **`S1..S11`**, lò luyện thực chiến mù **`Dojo`** và trợ lý định lượng **`Sumi Agent` (`⌘J`)**, hoạt động độc lập hoặc song hành tức thời (`< 10ms` Loopback IPC + `0-Login` dùng chung phiên Google SSO) cùng **Yumeko v3.6.1+** trên **macOS (`~/Applications/Sumi.app`)** và **Windows 10/11 (`%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe`)**.
 
 ---
 
@@ -60,18 +60,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-app.ps1 `
 - **`0-Login` Kho Phiên Chung (`VaultEnvelopeV1` `AES-256-GCM`):** Khi máy đã đăng nhập Google SSO trên `Yumeko v3.1+`, Sumi tự động giải mã kho phiên chung (`~/.config/yumeko/doraemi_sync.json` trên Mac hoặc `%APPDATA%\yumeko\doraemi_sync.json` bảo vệ bởi Windows DPAPI) để đẩy/kéo `sumi_workspace_bundle` & `sumi_kt01_verdict` qua `Doraemi /sync/v1` mà không cần đăng nhập lần thứ hai (vẫn có nút đăng nhập Google SSO độc lập khi máy chỉ cài riêng Sumi).
 - **Mở chéo `< 10ms`:** Từ Yumeko bấm **`Mở Sumi IDE`** (`⌥S`) để nhảy thẳng tới đồ thị mã & ngày `as_of`; từ Sumi bấm **`Hỏi Yumeko AI`** trên thanh Header để xuất bằng chứng `KT01` sang thẳng khung hội thoại của Yumeko; hoặc nhấn **`⌘J` (`Ctrl+J` trên Windows)** để mở trực tiếp **`Sumi Agent`** ngay trong Sumi.
 
-Xem chi tiết tại [docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md](docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md) và [docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md](docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md).
+Xem chi tiết tại [docs/SUMI_CURRENT_PRODUCT_TRUTH.md](docs/SUMI_CURRENT_PRODUCT_TRUTH.md), [docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md](docs/CROSS_PLATFORM_INSTALL_AND_SYNC.md) và [docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md](docs/architecture/YUMEKO_DEEPLINK_INTEGRATION_GUIDE.md).
 
 ---
 
 ## 4. Cổng Kiểm Định Chất Lượng Cục Bộ
 
 ```bash
-npm --prefix ui run typecheck
-npm --prefix ui run test
-npm --prefix ui run build
-
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./scripts/verify-gates.sh
 ```

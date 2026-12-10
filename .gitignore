@@ -25,6 +25,7 @@ tmp/
 scratch/
 test-results/
 .agents/
+.unslop-anything/
 artifacts/local/
 
 # OS metadata (macOS & Windows)
