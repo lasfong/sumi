@@ -3105,6 +3105,76 @@ pub fn dispatch_agent_mcp_tool(
                 .map_or(5, |n| (n as usize).clamp(1, 8));
             let readonly_mode = is_mcp_readonly_mode();
             let mem_dir = default_agent_brain_dir(data_dir_override);
+
+            if module.is_some_and(|m| m.trim().eq_ignore_ascii_case("session")) {
+                let blind_lock_active = std::env::var("SUMI_BLIND_LOCK")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+                if blind_lock_active {
+                    return Err(
+                        "BLIND_DRILL_LOCK: `sumi_knowledge_search(module='session')` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã thật từ lịch sử chat/luận điểm."
+                            .to_owned(),
+                    );
+                }
+                let default_as_of = (Utc::now() + chrono::Duration::hours(7))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let as_of = match args
+                    .get("as_of")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(explicit) => {
+                        if explicit.len() != 10
+                            || chrono::NaiveDate::parse_from_str(explicit, "%Y-%m-%d").is_err()
+                        {
+                            return Err(format!(
+                                "VALIDATION_ERROR: Tham số `as_of` của `sumi_knowledge_search(module='session')` bắt buộc định dạng chuẩn YYYY-MM-DD (nhận `{explicit}`)."
+                            ));
+                        }
+                        explicit
+                    }
+                    None => default_as_of.as_str(),
+                };
+                let mut hits = if readonly_mode {
+                    if let Some(mem) = open_personal_memory_store(&mem_dir, true)? {
+                        mem.search_pit_session_history(query, as_of, limit)
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mem =
+                        SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
+                    mem.search_pit_session_history(query, as_of, limit)
+                        .map_err(|e| e.to_string())?
+                };
+                while hits.len() > 1 {
+                    let candidate = json!({
+                        "query": query,
+                        "module": "session",
+                        "asOf": as_of,
+                        "hitCount": hits.len(),
+                        "hits": hits,
+                    });
+                    if serde_json::to_string(&candidate)
+                        .map(|s| s.len() <= 4_096)
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
+                    hits.pop();
+                }
+                return Ok(json!({
+                    "query": query,
+                    "module": "session",
+                    "asOf": as_of,
+                    "hitCount": hits.len(),
+                    "hits": hits,
+                }));
+            }
+
             let hits = if readonly_mode {
                 if let Some(mem) = open_personal_memory_store(&mem_dir, true)? {
                     mem.search_knowledge(query, module, limit)

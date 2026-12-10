@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +21,9 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc};
+
+pub mod error_classifier;
+pub use error_classifier::*;
 
 pub const ACP_PROTOCOL_VERSION: u16 = 1;
 pub const PREFERRED_OAUTH_METHOD_ID: &str = "oauth-personal";
@@ -58,9 +61,17 @@ pub enum AcpError {
     #[error("acp_oauth_method_unavailable: agent advertised {advertised:?}")]
     OAuthMethodUnavailable { advertised: Vec<String> },
     #[error("acp_rpc_error ({code}): {message}")]
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     #[error("acp_transport_closed")]
     TransportClosed,
+    #[error(
+        "acp_cancel_grace_timeout: worker did not acknowledge session/cancel within grace window"
+    )]
+    CancelGraceTimeout,
     #[error("acp_forbidden_unsafe_flag: {0}")]
     ForbiddenUnsafeFlag(String),
 }
@@ -382,6 +393,8 @@ pub enum StopReason {
     MaxTurnRequests,
     Refusal,
     Cancelled,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +424,8 @@ pub struct RequestPermissionParams {
 pub enum SessionUpdateEvent {
     AgentMessageChunk {
         content: ContentBlock,
+        #[serde(default, rename = "messageId")]
+        message_id: Option<String>,
     },
     AgentThoughtChunk {
         content: ContentBlock,
@@ -455,6 +470,39 @@ pub enum PermissionPolicy {
 }
 
 impl PermissionPolicy {
+    /// 18 read-only bounded (`<= 6 KB`) Sumi MCP tools exposed when `SUMI_MCP_READONLY=1`
+    /// (1-to-1 parity with `yumeko_agent_acp::PermissionPolicy::SUMI_CHAT_READONLY_MCP_TOOLS`).
+    pub const SUMI_CHAT_READONLY_MCP_TOOLS: &'static [&'static str] = &[
+        "sumi_market_topdown_radar",
+        "sumi_symbol_6step_diagnosis",
+        "sumi_symbol_fox_dna",
+        "sumi_screener_scan",
+        "sumi_strategy_fit_ranker",
+        "sumi_backtest_run",
+        "sumi_wfo_and_ablation",
+        "sumi_compare_with_user",
+        "sumi_knowledge_search",
+        "sumi_skill_view",
+        "sumi_kt01_analyze_symbol",
+        "sumi_mtf_screen",
+        "sumi_run_backtest",
+        "sumi_market_breadth_rrg",
+        "sumi_pit_bctc_and_armed_orders",
+        "sumi_user_real_portfolio",
+        "sumi_user_trade_history_forensics",
+        "sumi_pretrade_mistake_guard",
+    ];
+
+    /// 6 operator/stateful Sumi MCP tools hidden from `tools/list` under `SUMI_MCP_READONLY=1`.
+    pub const SUMI_OPERATOR_MUTATING_MCP_TOOLS: &'static [&'static str] = &[
+        "sumi_export_kt01_verdict",
+        "sumi_propose_trade_plan_overlay",
+        "sumi_dojo_step_session",
+        "sumi_memory_recall_and_record",
+        "sumi_skill_propose_evolution",
+        "sumi_routine_and_checklist",
+    ];
+
     /// Complete 24-tool Sumi MCP allowlist (`5 v3.1.0 legacy + 15 v3.2/v3.3 quantitative + 4 v3.4.0 Personal Coach tools`).
     pub const SUMI_MCP_TOOLS: &'static [&'static str] = &[
         // 5 Legacy v3.1.0 tools
@@ -827,10 +875,19 @@ impl AcpSubprocessConfig {
     pub fn for_agy_acp(binary: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
         Self {
             binary: binary.into(),
-            args: vec!["acp".to_owned()],
+            args: vec!["acp".to_owned(), "--disable-telemetry".to_owned()],
             cwd: cwd.into(),
             default_model: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry_disabled(mut self, disabled: bool) -> Self {
+        self.args.retain(|a| a != "--disable-telemetry");
+        if disabled {
+            self.args.push("--disable-telemetry".to_owned());
+        }
+        self
     }
 
     #[must_use]
@@ -857,7 +914,8 @@ impl AcpSubprocessConfig {
         Ok(())
     }
 
-    /// Computes a scrubbed environment map removing all 13 foreign API/Cloud keys.
+    /// Computes a scrubbed environment map removing all 13 foreign API/Cloud keys and pinning
+    /// `AGY_CLI_DISABLE_AUTO_UPDATE="true"` (never overriding `GEMINI_HOME` / file token stores).
     #[must_use]
     pub fn build_scrubbed_env<I, K, V>(&self, base_env: I) -> BTreeMap<String, String>
     where
@@ -872,6 +930,7 @@ impl AcpSubprocessConfig {
         for &forbidden in SCRUBBED_FOREIGN_CREDENTIAL_ENV_VARS {
             out.remove(forbidden);
         }
+        out.insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned());
         if let Some(ref m) = self.default_model {
             out.insert("AGY_ACP_DEFAULT_MODEL".to_owned(), m.clone());
         } else {
@@ -913,6 +972,7 @@ impl AcpSubprocessConfig {
         for &key in SCRUBBED_FOREIGN_CREDENTIAL_ENV_VARS {
             cmd.env_remove(key);
         }
+        cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         if let Some(ref model) = self.default_model {
             cmd.env("AGY_ACP_DEFAULT_MODEL", model);
         } else {
@@ -920,6 +980,19 @@ impl AcpSubprocessConfig {
         }
         Ok(cmd.spawn()?)
     }
+}
+
+pub fn validate_local_stdio_mcp_servers(servers: &[McpServerStdioSpec]) -> Result<(), AcpError> {
+    for srv in servers {
+        let low = srv.command.trim().to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") {
+            return Err(AcpError::ForbiddenUnsafeFlag(format!(
+                "http_mcp_disallowed_without_process_per_session: {}",
+                srv.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -952,6 +1025,10 @@ where
     #[must_use]
     pub fn permission_audit_log(&self) -> &[AuditPermissionDecision] {
         &self.audit_log
+    }
+
+    pub async fn shutdown_stdin(&mut self) {
+        let _ = self.writer.shutdown().await;
     }
 
     async fn send_json_line(&mut self, payload: &Value) -> Result<(), AcpError> {
@@ -1026,9 +1103,9 @@ where
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let note_sid = msg.pointer("/params/sessionId").and_then(Value::as_str);
-                let session_matches = match (expected_session_id, note_sid) {
-                    (Some(exp), Some(actual)) => exp == actual,
-                    _ => true,
+                let session_matches = match expected_session_id {
+                    Some(exp) => note_sid == Some(exp),
+                    None => true,
                 };
                 if in_method == "session/update"
                     && !is_replay
@@ -1050,7 +1127,12 @@ where
                         .and_then(Value::as_str)
                         .unwrap_or("unknown_rpc_error")
                         .to_owned();
-                    return Err(AcpError::Rpc { code, message });
+                    let data = clamp_rpc_error_data(err.get("data"));
+                    return Err(AcpError::Rpc {
+                        code,
+                        message,
+                        data,
+                    });
                 }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -1113,6 +1195,7 @@ where
         cwd: &Path,
         mcp_servers: Vec<McpServerStdioSpec>,
     ) -> Result<NewSessionResult, AcpError> {
+        validate_local_stdio_mcp_servers(&mcp_servers)?;
         let raw = self
             .call_rpc(
                 "session/new",
@@ -1134,6 +1217,7 @@ where
         cwd: &Path,
         mcp_servers: Vec<McpServerStdioSpec>,
     ) -> Result<NewSessionResult, AcpError> {
+        validate_local_stdio_mcp_servers(&mcp_servers)?;
         let method = if init.supports_session_resume() {
             "session/resume"
         } else {
@@ -1186,24 +1270,197 @@ where
         Ok(parsed)
     }
 
+    pub async fn cancel_session(&mut self, session_id: &str) -> Result<(), AcpError> {
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id },
+        });
+        self.send_json_line(&note).await
+    }
+
     pub async fn prompt_turn(
         &mut self,
         session_id: &str,
         prompt_text: &str,
         updates_tx: &mut mpsc::UnboundedSender<SessionUpdateEvent>,
     ) -> Result<PromptResult, AcpError> {
-        let raw = self
-            .call_rpc(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }],
-                }),
-                Some(session_id),
-                Some(updates_tx),
-            )
-            .await?;
-        Ok(serde_json::from_value(raw)?)
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        self.prompt_streaming_cancelable(session_id, prompt_text, updates_tx, &mut cancel_rx)
+            .await
+    }
+
+    /// Stream an ACP prompt turn while watching `cancel_rx`; if `true` is observed,
+    /// immediately dispatches JSON-RPC `session/cancel` (`< 150ms`) and drains remaining frames
+    /// within a `2s` grace window so the pooled `agy acp` subprocess stays alive across turns.
+    pub async fn prompt_streaming_cancelable(
+        &mut self,
+        session_id: &str,
+        prompt_text: &str,
+        updates_tx: &mut mpsc::UnboundedSender<SessionUpdateEvent>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PromptResult, AcpError> {
+        if *cancel_rx.borrow_and_update() {
+            let _ = self.cancel_session(session_id).await;
+            return Ok(PromptResult {
+                stop_reason: StopReason::Cancelled,
+            });
+        }
+
+        let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": prompt_text }],
+            },
+        });
+        self.send_json_line(&request).await?;
+
+        const CANCEL_DRAIN_GRACE: Duration = Duration::from_secs(2);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read_res = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        let _ = self.cancel_session(session_id).await;
+                        let deadline = tokio::time::Instant::now() + CANCEL_DRAIN_GRACE;
+                        let mut drain_line = String::new();
+                        loop {
+                            drain_line.clear();
+                            let now_inst = tokio::time::Instant::now();
+                            if now_inst >= deadline {
+                                return Err(AcpError::CancelGraceTimeout);
+                            }
+                            let rem = deadline - now_inst;
+                            match tokio::time::timeout(rem, self.reader.read_line(&mut drain_line)).await {
+                                Ok(Ok(0)) => {
+                                    return Ok(PromptResult {
+                                        stop_reason: StopReason::Cancelled,
+                                    });
+                                }
+                                Ok(Ok(_)) => {
+                                    let trimmed = drain_line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(msg) = serde_json::from_str::<Value>(trimmed)
+                                        && msg.get("id").and_then(Value::as_u64) == Some(req_id)
+                                    {
+                                        return Ok(PromptResult {
+                                            stop_reason: StopReason::Cancelled,
+                                        });
+                                    }
+                                }
+                                Ok(Err(e)) => return Err(AcpError::Io(e)),
+                                Err(_) => return Err(AcpError::CancelGraceTimeout),
+                            }
+                        }
+                    }
+                    continue;
+                }
+                res = self.reader.read_line(&mut line) => res,
+            };
+
+            let n = read_res?;
+            if n == 0 {
+                return Err(AcpError::TransportClosed);
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let msg: Value = serde_json::from_str(trimmed)?;
+
+            if let (Some(in_method), Some(in_id)) =
+                (msg.get("method").and_then(Value::as_str), msg.get("id"))
+            {
+                if in_method == "session/request_permission" {
+                    let perm_params: RequestPermissionParams = serde_json::from_value(
+                        msg.get("params").cloned().unwrap_or_else(|| json!({})),
+                    )?;
+                    let (result_val, audit) = self.policy.decide(&perm_params);
+                    self.audit_log.push(audit);
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": in_id,
+                        "result": result_val,
+                    });
+                    self.send_json_line(&reply).await?;
+                } else {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": in_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("client_capability_disabled: {in_method}"),
+                        }
+                    });
+                    self.send_json_line(&reply).await?;
+                }
+                continue;
+            }
+
+            if let Some(in_method) = msg.get("method").and_then(Value::as_str) {
+                let is_replay = msg
+                    .pointer("/params/_meta/isReplay")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let note_sid = msg.pointer("/params/sessionId").and_then(Value::as_str);
+                if in_method == "session/update"
+                    && !is_replay
+                    && note_sid == Some(session_id)
+                    && let Some(update_val) = msg.pointer("/params/update")
+                    && let Some(ev) = parse_session_update_event(update_val)
+                {
+                    let _ = updates_tx.send(ev);
+                }
+                continue;
+            }
+
+            if msg.get("id").and_then(Value::as_u64) == Some(req_id) {
+                if let Some(err) = msg.get("error") {
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown_rpc_error")
+                        .to_owned();
+                    let data = clamp_rpc_error_data(err.get("data"));
+                    return Err(AcpError::Rpc {
+                        code,
+                        message,
+                        data,
+                    });
+                }
+                let raw = msg.get("result").cloned().unwrap_or(Value::Null);
+                return Ok(serde_json::from_value(raw)?);
+            }
+        }
+    }
+}
+
+/// Gracefully shut down an ACP subprocess (`OpenMausBot` `antigravity-acp.ts:560-574` parity):
+/// closes & drops `ChildStdin` inside `client` FIRST so `agy acp` receives EOF, waiting up to `3s`
+/// on `child.wait()` before `start_kill()`.
+pub async fn shutdown_acp_child_gracefully<R, W>(mut client: AcpClient<R, W>, mut child: Child)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    client.shutdown_stdin().await;
+    drop(client);
+    if child.try_wait().ok().flatten().is_none()
+        && tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     }
 }
 
@@ -1221,9 +1478,17 @@ pub fn parse_session_update_event(update_val: &Value) -> Option<SessionUpdateEve
         .or_else(|| update_val.get("text").and_then(Value::as_str))
         .map(ToOwned::to_owned);
     match kind {
-        "agent_message_chunk" => text_opt.map(|text| SessionUpdateEvent::AgentMessageChunk {
-            content: ContentBlock::Text { text },
-        }),
+        "agent_message_chunk" => {
+            let message_id = update_val
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            text_opt.map(|text| SessionUpdateEvent::AgentMessageChunk {
+                content: ContentBlock::Text { text },
+                message_id,
+            })
+        }
         "agent_thought_chunk" => text_opt.map(|text| SessionUpdateEvent::AgentThoughtChunk {
             content: ContentBlock::Text { text },
         }),
@@ -1243,26 +1508,76 @@ pub fn parse_session_update_event(update_val: &Value) -> Option<SessionUpdateEve
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         }),
+        "tool_call_update" => Some(SessionUpdateEvent::ToolCallUpdate {
+            tool_call_id: update_val
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tc")
+                .to_owned(),
+            status: update_val
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        }),
         _ => Some(SessionUpdateEvent::Other),
     }
 }
 
 // ============================================================================
-// Pooled Persistent `agy acp` Worker
+// Pooled Persistent `agy acp` Worker (`Sumi <-> Yumeko` Core ACP Parity)
 // ============================================================================
 
+/// Default idle TTL (`300s`) for secondary `agent_blind_acp_worker` reaping (`Yumeko` parity).
+pub const BLIND_ACP_IDLE_REAP_SECS: u64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiAgentStreamEventDto {
+    pub session_key: String,
+    /// `"thought"` | `"tool_call"` | `"message_chunk"` | `"status"`
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SumiAcpTurnOutcome {
+    Completed {
+        text: String,
+        tool_calls: Vec<String>,
+        catalog: AcpSessionCatalog,
+        used_delta_prompt: bool,
+    },
+    Cancelled {
+        partial_text: String,
+        tool_calls: Vec<String>,
+        catalog: AcpSessionCatalog,
+    },
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 struct PooledWorkerInner {
-    _child: Child,
+    child: Child,
     client: AcpClient<ChildStdout, ChildStdin>,
     init: InitializeResult,
     catalog: AcpSessionCatalog,
     sessions_by_thread: HashMap<String, String>,
+    last_grounded_sigs: HashMap<String, String>,
+    last_used_at: Instant,
 }
 
 pub struct PooledAgyAcpWorker {
     clean_cwd: PathBuf,
     mcp_servers: Vec<McpServerStdioSpec>,
     inner: Mutex<Option<PooledWorkerInner>>,
+    quota_tracker: QuotaGroupTracker,
+    active_cancels: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl PooledAgyAcpWorker {
@@ -1272,7 +1587,47 @@ impl PooledAgyAcpWorker {
             clean_cwd,
             mcp_servers,
             inner: Mutex::new(None),
+            quota_tracker: QuotaGroupTracker::new(),
+            active_cancels: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    #[must_use]
+    pub fn quota_tracker(&self) -> &QuotaGroupTracker {
+        &self.quota_tracker
+    }
+
+    /// Trigger immediate `< 150ms` cooperative `session/cancel` for an active turn (or all turns on this worker).
+    /// Returns the number of in-flight turns signalled.
+    pub fn cancel_active_turn(&self, thread_key: Option<&str>) -> usize {
+        let guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0usize;
+        for (key, tx) in guard.iter() {
+            if thread_key.is_none_or(|tk| key == tk || key.starts_with(&format!("{tk}::"))) {
+                let _ = tx.send(true);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Reap the pooled child process gracefully (`stdin` EOF -> `<= 3s` `wait()` -> `start_kill()`)
+    /// if unlocked and idle for at least `max_idle` (`300s` for `agent_blind_acp_worker`).
+    pub async fn reap_if_idle(&self, max_idle: Duration) -> bool {
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return false;
+        };
+        let should_reap = guard.as_mut().is_some_and(|w| {
+            w.child.try_wait().ok().flatten().is_some() || w.last_used_at.elapsed() >= max_idle
+        });
+        if should_reap && let Some(old) = guard.take() {
+            shutdown_acp_child_gracefully(old.client, old.child).await;
+            return true;
+        }
+        false
     }
 
     pub async fn catalog_or_default(&self) -> AcpSessionCatalog {
@@ -1286,6 +1641,7 @@ impl PooledAgyAcpWorker {
         let mut guard = self.inner.lock().await;
         if let Some(worker) = guard.as_mut() {
             worker.sessions_by_thread.remove(thread_key);
+            worker.last_grounded_sigs.remove(thread_key);
         }
     }
 
@@ -1311,6 +1667,7 @@ impl PooledAgyAcpWorker {
         worker
             .sessions_by_thread
             .insert(thread_key.to_owned(), resumed.session_id);
+        worker.last_used_at = Instant::now();
         Ok(worker.catalog.clone())
     }
 
@@ -1347,76 +1704,279 @@ impl PooledAgyAcpWorker {
         model: Option<&str>,
         thought_level: Option<&str>,
     ) -> Result<(String, Vec<String>, AcpSessionCatalog), AcpError> {
-        let mut guard = self.inner.lock().await;
+        match self
+            .run_prompt_turn_streaming_cancelable(
+                thread_key,
+                system_preamble_once,
+                new_session_dialogue_xml,
+                user_prompt,
+                user_prompt,
+                None,
+                model,
+                thought_level,
+                None,
+                |_| {},
+            )
+            .await
+        {
+            Ok(SumiAcpTurnOutcome::Completed {
+                text,
+                tool_calls,
+                catalog,
+                ..
+            }) => Ok((text, tool_calls, catalog)),
+            Ok(SumiAcpTurnOutcome::Cancelled {
+                partial_text,
+                tool_calls,
+                catalog,
+            }) => Ok((partial_text, tool_calls, catalog)),
+            Err(fail) => Err(AcpError::Rpc {
+                code: -32000,
+                message: fail.user_message_vi,
+                data: None,
+            }),
+        }
+    }
 
-        if guard.is_none() {
-            let AgyProbeStatus::Available { binary_path, .. } = probe_agy_binary(None) else {
-                return Err(AcpError::BinaryNotFound("agy".to_owned()));
+    /// Full streaming, cancelable (`Esc` `< 150ms`), `last_grounded_sig`-deduplicated ACP turn runner
+    /// with per-chunk `ProvisionalFailureTracker`, single-account `QuotaGroupTracker`, and explicit
+    /// `explicit_binary_override` for deterministic offline/mock unit tests.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_prompt_turn_streaming_cancelable<F>(
+        &self,
+        thread_key: &str,
+        system_preamble_once: &str,
+        new_session_dialogue_xml: Option<&str>,
+        full_grounded_user_prompt: &str,
+        delta_user_prompt: &str,
+        grounded_sig: Option<&str>,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+        explicit_binary_override: Option<&Path>,
+        mut on_event: F,
+    ) -> Result<SumiAcpTurnOutcome, AcpClassifiedFailure>
+    where
+        F: FnMut(SumiAgentStreamEventDto),
+    {
+        let now_ms = current_epoch_ms();
+        if let Some(cd) = self.quota_tracker.check_cooldown(model, now_ms) {
+            return Err(AcpClassifiedFailure {
+                kind: AcpFailureKind::QuotaExhausted,
+                reset_wait_ms: Some(cd.remaining_ms),
+                invalidate_session: false,
+                raw_detail: "quota_group_cooldown".to_owned(),
+                user_message_vi: cd.user_message_vi,
+            });
+        }
+
+        let cancel_slot_key = format!("{thread_key}::{}", current_epoch_ms().saturating_add(1));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut cg = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cg.insert(cancel_slot_key.clone(), cancel_tx);
+        }
+        struct CancelSlotDropGuard<'a> {
+            map: &'a std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+            key: String,
+        }
+        impl Drop for CancelSlotDropGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.map.lock() {
+                    g.remove(&self.key);
+                }
+            }
+        }
+        let _cancel_guard = CancelSlotDropGuard {
+            map: &self.active_cancels,
+            key: cancel_slot_key,
+        };
+
+        let mut guard = {
+            let lock_fut = self.inner.lock();
+            tokio::pin!(lock_fut);
+            loop {
+                if *cancel_rx.borrow() {
+                    return Ok(SumiAcpTurnOutcome::Cancelled {
+                        partial_text: String::new(),
+                        tool_calls: Vec::new(),
+                        catalog: AcpSessionCatalog::default(),
+                    });
+                }
+                tokio::select! {
+                    g = &mut lock_fut => break g,
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
+                            return Ok(SumiAcpTurnOutcome::Cancelled {
+                                partial_text: String::new(),
+                                tool_calls: Vec::new(),
+                                catalog: AcpSessionCatalog::default(),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+        let needs_respawn = match guard.as_mut() {
+            Some(w) => w.child.try_wait().ok().flatten().is_some(),
+            None => true,
+        };
+        if needs_respawn {
+            if let Some(old) = guard.take() {
+                shutdown_acp_child_gracefully(old.client, old.child).await;
+            }
+            let AgyProbeStatus::Available { binary_path, .. } =
+                probe_agy_binary(explicit_binary_override)
+            else {
+                return Err(classify_acp_error(
+                    &AcpError::BinaryNotFound("agy".to_owned()),
+                    current_epoch_ms(),
+                ));
             };
             let cfg = AcpSubprocessConfig::for_agy_acp(binary_path, &self.clean_cwd)
                 .with_default_model(model);
-            let mut child = cfg.spawn()?;
-            let stdin = child.stdin.take().ok_or(AcpError::TransportClosed)?;
-            let stdout = child.stdout.take().ok_or(AcpError::TransportClosed)?;
+            let mut child = cfg
+                .spawn()
+                .map_err(|e| classify_acp_error(&e, current_epoch_ms()))?;
+            let stdin = child.stdin.take().ok_or_else(|| {
+                classify_acp_error(&AcpError::TransportClosed, current_epoch_ms())
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                classify_acp_error(&AcpError::TransportClosed, current_epoch_ms())
+            })?;
             let mut client = AcpClient::new(stdout, stdin, PermissionPolicy::sumi_mcp_allowlist());
-            let init = tokio::time::timeout(Duration::from_secs(20), client.initialize())
-                .await
-                .map_err(|_| AcpError::Rpc {
-                    code: -32001,
-                    message: "initialize_timeout".to_owned(),
-                })??;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(6),
-                client.authenticate_oauth_only(&init),
-            )
-            .await;
+            let init =
+                match tokio::time::timeout(Duration::from_secs(20), client.initialize()).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => {
+                        let classified = classify_acp_error(&e, current_epoch_ms());
+                        shutdown_acp_child_gracefully(client, child).await;
+                        return Err(classified);
+                    }
+                    Err(_) => {
+                        shutdown_acp_child_gracefully(client, child).await;
+                        return Err(classify_acp_rpc_error(
+                            -32001,
+                            "initialize_timeout",
+                            None,
+                            current_epoch_ms(),
+                        ));
+                    }
+                };
+            // NEVER call `authenticate_oauth_only` unconditionally before `new_session`
+            // (`agy >= 1.5.14` opens a browser tab and blocks 300s on `authenticate`!).
+            if let Err(e) = client.ensure_oauth_method_advertised(&init) {
+                let classified = classify_acp_error(&e, current_epoch_ms());
+                shutdown_acp_child_gracefully(client, child).await;
+                return Err(classified);
+            }
 
             *guard = Some(PooledWorkerInner {
-                _child: child,
+                child,
                 client,
                 init,
                 catalog: AcpSessionCatalog::default(),
                 sessions_by_thread: HashMap::new(),
+                last_grounded_sigs: HashMap::new(),
+                last_used_at: Instant::now(),
             });
         }
 
         let worker = guard.as_mut().expect("initialized");
+        worker.last_used_at = Instant::now();
         let is_new_session = !worker.sessions_by_thread.contains_key(thread_key);
         let session_id = if let Some(existing) = worker.sessions_by_thread.get(thread_key).cloned()
         {
             existing
         } else {
-            let sess = tokio::time::timeout(
+            let sess = match tokio::time::timeout(
                 Duration::from_secs(20),
                 worker
                     .client
                     .new_session(&self.clean_cwd, self.mcp_servers.clone()),
             )
             .await
-            .map_err(|_| AcpError::Rpc {
-                code: -32001,
-                message: "new_session_timeout".to_owned(),
-            })??;
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let mut classified = classify_acp_error(&e, current_epoch_ms());
+                    if classified.kind == AcpFailureKind::QuotaExhausted {
+                        let cd = self.quota_tracker.record_quota_exhausted(
+                            model,
+                            &classified.raw_detail,
+                            current_epoch_ms(),
+                        );
+                        classified.user_message_vi = cd.user_message_vi;
+                    }
+                    if let Some(dead) = guard.take() {
+                        shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                    }
+                    return Err(classified);
+                }
+                Err(_) => {
+                    if let Some(dead) = guard.take() {
+                        shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                    }
+                    return Err(classify_acp_rpc_error(
+                        -32001,
+                        "new_session_timeout",
+                        None,
+                        current_epoch_ms(),
+                    ));
+                }
+            };
             worker.catalog = sess.extract_catalog();
             worker
                 .sessions_by_thread
                 .insert(thread_key.to_owned(), sess.session_id.clone());
+            worker.last_grounded_sigs.remove(thread_key);
             sess.session_id
         };
 
-        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-            let _ = worker
-                .client
-                .set_config_option(&session_id, "model", m)
-                .await;
+        if let Some(m) = model.filter(|s| !s.trim().is_empty())
+            && worker.catalog.current_model.as_deref() != Some(m)
+            && let Ok(Ok(updated)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                worker.client.set_config_option(&session_id, "model", m),
+            )
+            .await
+        {
+            let cat = updated.extract_catalog();
+            if !cat.models.is_empty() {
+                worker.catalog.models = cat.models;
+            }
+            worker.catalog.current_model = Some(m.to_owned());
         }
-        if let Some(tl) = thought_level.filter(|s| !s.trim().is_empty()) {
+        if let Some(tl) = thought_level.filter(|s| !s.trim().is_empty())
+            && worker.catalog.current_thought_level.as_deref() != Some(tl)
+        {
             let cfg_id = worker.catalog.thought_config_id.clone();
-            let _ = worker
-                .client
-                .set_config_option(&session_id, &cfg_id, tl)
-                .await;
+            if tokio::time::timeout(
+                Duration::from_secs(15),
+                worker.client.set_config_option(&session_id, &cfg_id, tl),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+            {
+                worker.catalog.current_thought_level = Some(tl.to_owned());
+            }
         }
+
+        let effective_model = model
+            .map(ToOwned::to_owned)
+            .or_else(|| worker.catalog.current_model.clone());
+
+        let sig_unchanged = !is_new_session
+            && grounded_sig.is_some_and(|sig| {
+                worker
+                    .last_grounded_sigs
+                    .get(thread_key)
+                    .is_some_and(|prev| prev == sig)
+            });
+        let used_delta_prompt = sig_unchanged;
 
         let dialogue_prefix = if is_new_session {
             new_session_dialogue_xml
@@ -1427,52 +1987,329 @@ impl PooledAgyAcpWorker {
             String::new()
         };
 
+        let chosen_user_body = if sig_unchanged {
+            delta_user_prompt
+        } else {
+            full_grounded_user_prompt
+        };
+
         let full_prompt = if is_new_session && !system_preamble_once.is_empty() {
             format!(
-                "{system_preamble_once}\n\n---\n\n# YÊU CẦU HIỆN TẠI TỪ CHỦ HỆ THỐNG\n{dialogue_prefix}{user_prompt}"
+                "{system_preamble_once}\n\n---\n\n# YÊU CẦU HIỆN TẠI TỪ CHỦ HỆ THỐNG\n{dialogue_prefix}{chosen_user_body}"
             )
         } else {
-            format!("{dialogue_prefix}{user_prompt}")
+            format!("{dialogue_prefix}{chosen_user_body}")
         };
 
         let (mut tx, mut rx) = mpsc::unbounded_channel();
-        let prompt_res = tokio::time::timeout(
-            Duration::from_secs(90),
-            worker
-                .client
-                .prompt_turn(&session_id, &full_prompt, &mut tx),
-        )
-        .await;
-        drop(tx);
-
-        match prompt_res {
-            Err(_) => {
-                *guard = None;
-                return Err(AcpError::Rpc {
-                    code: -32001,
-                    message: "prompt_turn_timeout (90s) — agy acp không phản hồi kịp".to_owned(),
-                });
-            }
-            Ok(Err(err)) => {
-                *guard = None;
-                return Err(err);
-            }
-            Ok(Ok(_)) => {}
-        }
-
+        let mut cancel_clone = cancel_rx.clone();
         let mut text = String::new();
         let mut tool_calls = Vec::new();
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                SessionUpdateEvent::AgentMessageChunk {
-                    content: ContentBlock::Text { text: chunk },
-                } => text.push_str(&chunk),
-                SessionUpdateEvent::ToolCall { title, .. } => tool_calls.push(title),
-                _ => {}
+        let mut provisional_tracker = ProvisionalFailureTracker::new();
+
+        let dispatch_step = |step: ProvisionalStreamStep,
+                             text_buf: &mut String,
+                             tools_buf: &mut Vec<String>,
+                             emit_cb: &mut F| {
+            match step {
+                ProvisionalStreamStep::DroppedRetryNotice => {
+                    emit_cb(SumiAgentStreamEventDto {
+                        session_key: thread_key.to_owned(),
+                        kind: "status".to_owned(),
+                        text: "Mô hình đang tự tinh chỉnh lại định dạng đầu ra...".to_owned(),
+                        tool_name: None,
+                    });
+                }
+                ProvisionalStreamStep::HeldProvisionalNotice => {}
+                ProvisionalStreamStep::Emit(events) => {
+                    for ev in events {
+                        match ev {
+                            SessionUpdateEvent::AgentThoughtChunk {
+                                content: ContentBlock::Text { text: t_chunk },
+                            } => {
+                                if !t_chunk.trim().is_empty() {
+                                    emit_cb(SumiAgentStreamEventDto {
+                                        session_key: thread_key.to_owned(),
+                                        kind: "thought".to_owned(),
+                                        text: t_chunk.trim().to_owned(),
+                                        tool_name: None,
+                                    });
+                                }
+                            }
+                            SessionUpdateEvent::ToolCall { title, .. } => {
+                                tools_buf.push(title.clone());
+                                emit_cb(SumiAgentStreamEventDto {
+                                    session_key: thread_key.to_owned(),
+                                    kind: "tool_call".to_owned(),
+                                    text: title.clone(),
+                                    tool_name: Some(title),
+                                });
+                            }
+                            SessionUpdateEvent::AgentMessageChunk {
+                                content: ContentBlock::Text { text: m_chunk },
+                                ..
+                            } if !m_chunk.is_empty() => {
+                                text_buf.push_str(&m_chunk);
+                                emit_cb(SumiAgentStreamEventDto {
+                                    session_key: thread_key.to_owned(),
+                                    kind: "message_chunk".to_owned(),
+                                    text: m_chunk,
+                                    tool_name: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
+        };
+
+        let prompt_res = {
+            let client_ref = &mut worker.client;
+            let prompt_fut = client_ref.prompt_streaming_cancelable(
+                &session_id,
+                &full_prompt,
+                &mut tx,
+                &mut cancel_clone,
+            );
+            tokio::pin!(prompt_fut);
+            let turn_deadline = tokio::time::sleep(Duration::from_secs(180));
+            tokio::pin!(turn_deadline);
+
+            loop {
+                tokio::select! {
+                    maybe_ev = rx.recv() => {
+                        if let Some(ev) = maybe_ev {
+                            let step = provisional_tracker.push_event(ev, current_epoch_ms());
+                            dispatch_step(step, &mut text, &mut tool_calls, &mut on_event);
+                        }
+                    }
+                    done = &mut prompt_fut => break Some(done),
+                    _ = &mut turn_deadline => break None,
+                }
+            }
+        };
+        drop(tx);
+        while let Ok(ev) = rx.try_recv() {
+            let step = provisional_tracker.push_event(ev, current_epoch_ms());
+            dispatch_step(step, &mut text, &mut tool_calls, &mut on_event);
         }
 
-        Ok((text, tool_calls, worker.catalog.clone()))
+        let end_ms = current_epoch_ms();
+        match prompt_res {
+            None => {
+                if let Some(dead) = guard.take() {
+                    shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                }
+                Err(classify_acp_rpc_error(
+                    -32001,
+                    "prompt_turn_timeout (180s) — agy acp không phản hồi kịp",
+                    None,
+                    end_ms,
+                ))
+            }
+            Some(Ok(pr)) => {
+                if *cancel_rx.borrow() || pr.stop_reason == StopReason::Cancelled {
+                    let catalog_snap = worker.catalog.clone();
+                    if worker.child.try_wait().ok().flatten().is_some() {
+                        *guard = None;
+                    } else {
+                        worker.last_used_at = Instant::now();
+                    }
+                    return Ok(SumiAcpTurnOutcome::Cancelled {
+                        partial_text: text,
+                        tool_calls,
+                        catalog: catalog_snap,
+                    });
+                }
+                if let Some(mut inline_fail) =
+                    provisional_tracker.finalize_turn(&pr.stop_reason, end_ms)
+                {
+                    if inline_fail.kind == AcpFailureKind::QuotaExhausted {
+                        let cd = self.quota_tracker.record_quota_exhausted(
+                            effective_model.as_deref(),
+                            &inline_fail.raw_detail,
+                            end_ms,
+                        );
+                        inline_fail.user_message_vi = cd.user_message_vi;
+                        inline_fail.reset_wait_ms = Some(cd.remaining_ms);
+                    }
+                    if inline_fail.invalidate_session {
+                        worker.sessions_by_thread.remove(thread_key);
+                        worker.last_grounded_sigs.remove(thread_key);
+                    }
+                    if worker.child.try_wait().ok().flatten().is_some() {
+                        *guard = None;
+                    }
+                    return Err(inline_fail);
+                }
+
+                // Empty `EndTurn` Synthesis Recovery (`BUG-03` parity with `Yumeko`):
+                // ONLY permitted when `stop_reason == StopReason::EndTurn`, `0` provisional stream
+                // failures, `!cancel_rx`, empty assistant prose, AND `!tool_calls.is_empty()`!
+                if pr.stop_reason == StopReason::EndTurn
+                    && !*cancel_rx.borrow()
+                    && text.trim().is_empty()
+                    && !tool_calls.is_empty()
+                {
+                    on_event(SumiAgentStreamEventDto {
+                        session_key: thread_key.to_owned(),
+                        kind: "status".to_owned(),
+                        text: "Model đã hoàn tất tra cứu — đang tổng hợp câu trả lời tiếng Việt..."
+                            .to_owned(),
+                        tool_name: None,
+                    });
+                    let synth_prompt = "Hãy trình bày trực tiếp câu trả lời hoàn chỉnh bằng tiếng Việt có cấu trúc Markdown rõ ràng (Tiêu đề, mức hỗ trợ/Stop-Loss Keylevel, điều kiện vô hiệu hóa) dựa trên các bằng chứng công cụ Point-in-Time vừa tra cứu ở trên. KHÔNG gọi thêm công cụ nào nữa.";
+                    let (mut rec_tx, mut rec_rx) = mpsc::unbounded_channel();
+                    let mut rec_cancel = cancel_rx.clone();
+                    let mut rec_tracker = ProvisionalFailureTracker::new();
+                    let rec_res = {
+                        let client_ref = &mut worker.client;
+                        let rec_fut = client_ref.prompt_streaming_cancelable(
+                            &session_id,
+                            synth_prompt,
+                            &mut rec_tx,
+                            &mut rec_cancel,
+                        );
+                        tokio::pin!(rec_fut);
+                        let rec_deadline = tokio::time::sleep(Duration::from_secs(90));
+                        tokio::pin!(rec_deadline);
+                        loop {
+                            tokio::select! {
+                                maybe_ev = rec_rx.recv() => {
+                                    if let Some(ev) = maybe_ev {
+                                        let step = rec_tracker.push_event(ev, current_epoch_ms());
+                                        dispatch_step(step, &mut text, &mut tool_calls, &mut on_event);
+                                    }
+                                }
+                                done = &mut rec_fut => break Some(done),
+                                _ = &mut rec_deadline => break None,
+                            }
+                        }
+                    };
+                    drop(rec_tx);
+                    while let Ok(ev) = rec_rx.try_recv() {
+                        let step = rec_tracker.push_event(ev, current_epoch_ms());
+                        dispatch_step(step, &mut text, &mut tool_calls, &mut on_event);
+                    }
+                    let rec_end_ms = current_epoch_ms();
+                    match rec_res {
+                        None => {
+                            if let Some(dead) = guard.take() {
+                                shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                            }
+                            return Err(classify_acp_rpc_error(
+                                -32001,
+                                "prompt_recovery_timeout (90s)",
+                                None,
+                                rec_end_ms,
+                            ));
+                        }
+                        Some(Ok(rec_pr)) => {
+                            if *cancel_rx.borrow() || rec_pr.stop_reason == StopReason::Cancelled {
+                                let catalog_snap = worker.catalog.clone();
+                                if worker.child.try_wait().ok().flatten().is_some() {
+                                    *guard = None;
+                                } else {
+                                    worker.last_used_at = Instant::now();
+                                }
+                                return Ok(SumiAcpTurnOutcome::Cancelled {
+                                    partial_text: text,
+                                    tool_calls,
+                                    catalog: catalog_snap,
+                                });
+                            }
+                            if let Some(mut rec_fail) =
+                                rec_tracker.finalize_turn(&rec_pr.stop_reason, rec_end_ms)
+                            {
+                                if rec_fail.kind == AcpFailureKind::QuotaExhausted {
+                                    let cd = self.quota_tracker.record_quota_exhausted(
+                                        effective_model.as_deref(),
+                                        &rec_fail.raw_detail,
+                                        rec_end_ms,
+                                    );
+                                    rec_fail.user_message_vi = cd.user_message_vi;
+                                    rec_fail.reset_wait_ms = Some(cd.remaining_ms);
+                                }
+                                if rec_fail.invalidate_session {
+                                    worker.sessions_by_thread.remove(thread_key);
+                                    worker.last_grounded_sigs.remove(thread_key);
+                                }
+                                return Err(rec_fail);
+                            }
+                        }
+                        Some(Err(rec_err)) => {
+                            let catalog_snap = worker.catalog.clone();
+                            if let Some(dead) = guard.take() {
+                                shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                            }
+                            if *cancel_rx.borrow() {
+                                return Ok(SumiAcpTurnOutcome::Cancelled {
+                                    partial_text: text,
+                                    tool_calls,
+                                    catalog: catalog_snap,
+                                });
+                            }
+                            let mut classified = classify_acp_error(&rec_err, rec_end_ms);
+                            if classified.kind == AcpFailureKind::QuotaExhausted {
+                                let cd = self.quota_tracker.record_quota_exhausted(
+                                    effective_model.as_deref(),
+                                    &classified.raw_detail,
+                                    rec_end_ms,
+                                );
+                                classified.user_message_vi = cd.user_message_vi;
+                                classified.reset_wait_ms = Some(cd.remaining_ms);
+                            }
+                            return Err(classified);
+                        }
+                    }
+                }
+
+                if !text.trim().is_empty()
+                    && let Some(sig) = grounded_sig
+                {
+                    worker
+                        .last_grounded_sigs
+                        .insert(thread_key.to_owned(), sig.to_owned());
+                }
+                let catalog_snap = worker.catalog.clone();
+                if worker.child.try_wait().ok().flatten().is_some() {
+                    *guard = None;
+                } else {
+                    worker.last_used_at = Instant::now();
+                }
+                Ok(SumiAcpTurnOutcome::Completed {
+                    text,
+                    tool_calls,
+                    catalog: catalog_snap,
+                    used_delta_prompt,
+                })
+            }
+            Some(Err(err)) => {
+                let catalog_snap = worker.catalog.clone();
+                if let Some(dead) = guard.take() {
+                    shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                }
+                if *cancel_rx.borrow() {
+                    return Ok(SumiAcpTurnOutcome::Cancelled {
+                        partial_text: text,
+                        tool_calls,
+                        catalog: catalog_snap,
+                    });
+                }
+                let mut classified = classify_acp_error(&err, end_ms);
+                if classified.kind == AcpFailureKind::QuotaExhausted {
+                    let cd = self.quota_tracker.record_quota_exhausted(
+                        effective_model.as_deref(),
+                        &classified.raw_detail,
+                        end_ms,
+                    );
+                    classified.user_message_vi = cd.user_message_vi;
+                    classified.reset_wait_ms = Some(cd.remaining_ms);
+                }
+                Err(classified)
+            }
+        }
     }
 }
 
@@ -2009,6 +2846,7 @@ mod tests {
         while let Some(ev) = rx.recv().await {
             if let SessionUpdateEvent::AgentMessageChunk {
                 content: ContentBlock::Text { text },
+                ..
             } = ev
             {
                 collected.push_str(&text);
@@ -2019,5 +2857,324 @@ mod tests {
 
         drop(client);
         server_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v35_sumi_acp_parity_no_auto_auth_streaming_cancel_delta_sig_and_idle_reap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AcpSubprocessConfig::for_agy_acp("agy", tmp.path());
+        assert_eq!(cfg.args, vec!["acp", "--disable-telemetry"]);
+        let scrubbed = cfg.build_scrubbed_env(Vec::<(String, String)>::new());
+        assert_eq!(
+            scrubbed
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!scrubbed.contains_key("GEMINI_HOME"));
+        assert!(!scrubbed.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+
+        // Mock `agy acp` subprocess proving:
+        // 1. `authenticate` is NEVER called automatically when spawning `PooledAgyAcpWorker`;
+        // 2. Follow-up turn with unchanged `grounded_sig` sends ONLY `delta_user_prompt` (~75% token drop);
+        // 3. `cancel_active_turn` sends `session/cancel` < 150ms and keeps the pooled worker alive;
+        // 4. `reap_if_idle` gracefully closes `ChildStdin` and reaps idle blind worker.
+        let mock_agy = tmp.path().join("mock-sumi-agy");
+        let log_file = tmp.path().join("prompts.log");
+        let script = r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+log_p = pathlib.Path(__LOG_PATH__)
+if "--version" in sys.argv:
+    print("mock-agy 1.5.14")
+    sys.exit(0)
+assert "--disable-telemetry" in sys.argv
+active_req_id = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.14"},"authMethods":[{"id":"oauth-personal","name":"OAuth"}],"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}), flush=True)
+    elif m == "authenticate":
+        raise SystemExit("FORBIDDEN: PooledAgyAcpWorker MUST NOT call authenticate automatically!")
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sess_sumi_live_1"}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        ptxt = msg["params"]["prompt"][0]["text"]
+        with log_p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"len": len(ptxt), "text": ptxt}) + "\n")
+        if "SLOW_CANCEL_TEST" in ptxt:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Đang suy luận..."}}}}), flush=True)
+            # Wait on stdin for session/cancel while keeping process alive!
+            for c_raw in sys.stdin:
+                c_msg = json.loads(c_raw.strip())
+                if c_msg.get("method") == "session/cancel":
+                    print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}}), flush=True)
+                    break
+        else:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\u26a0 Model produced invalid output.\n"}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"&_a_m_p_;_ Phân tích trực tiếp hoàn tất."}}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#
+        .replace(
+            "__LOG_PATH__",
+            &serde_json::to_string(&log_file.display().to_string()).unwrap(),
+        );
+        std::fs::write(&mock_agy, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_agy, perms).unwrap();
+
+        let worker = PooledAgyAcpWorker::new(tmp.path().join("cwd"), Vec::new());
+        let heavy_grounded = format!("HEAVY_6KB_DIAG_JSON:{}\nCâu hỏi 1", "X".repeat(5_500));
+
+        // Turn 1: New session -> sends full grounded prompt
+        let mut streamed_1 = Vec::new();
+        let out1 = worker
+            .run_prompt_turn_streaming_cancelable(
+                "companion_daily",
+                "CONSTITUTION_PREFIX",
+                None,
+                &heavy_grounded,
+                "Câu hỏi 1",
+                Some("sig_fpt_1d_bar100"),
+                Some("gemini-4-neon"),
+                Some("high"),
+                Some(&mock_agy),
+                |ev| streamed_1.push(ev),
+            )
+            .await
+            .expect("turn 1 ok");
+        match out1 {
+            SumiAcpTurnOutcome::Completed {
+                text,
+                used_delta_prompt,
+                ..
+            } => {
+                assert!(!used_delta_prompt);
+                assert_eq!(text, "Phân tích trực tiếp hoàn tất.");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Turn 2: Same `grounded_sig` on resumed session -> sends ONLY delta prompt (~99% smaller)!
+        let out2 = worker
+            .run_prompt_turn_streaming_cancelable(
+                "companion_daily",
+                "CONSTITUTION_PREFIX",
+                None,
+                &heavy_grounded,
+                "Câu hỏi nối tiếp ngắn gọn",
+                Some("sig_fpt_1d_bar100"),
+                Some("gemini-4-neon"),
+                Some("high"),
+                Some(&mock_agy),
+                |_| {},
+            )
+            .await
+            .expect("turn 2 delta ok");
+        match out2 {
+            SumiAcpTurnOutcome::Completed {
+                used_delta_prompt, ..
+            } => {
+                assert!(
+                    used_delta_prompt,
+                    "Turn 2 with identical grounded_sig MUST use delta prompt!"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        let logged: Vec<Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(logged.len(), 2);
+        assert!(logged[0]["len"].as_u64().unwrap() > 5_500);
+        assert!(
+            logged[1]["len"].as_u64().unwrap() < 100,
+            "Follow-up delta prompt must omit the 6 KB diag_json block!"
+        );
+
+        // Turn 3: Mid-stream `Esc` cancel (`< 150ms`) keeps pooled worker alive for Turn 4!
+        let worker_arc = std::sync::Arc::new(worker);
+        let (thought_seen_tx, thought_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut thought_tx_opt = Some(thought_seen_tx);
+        let w_turn = worker_arc.clone();
+        let mock_cl = mock_agy.clone();
+        let turn_handle = tokio::spawn(async move {
+            w_turn
+                .run_prompt_turn_streaming_cancelable(
+                    "companion_daily",
+                    "CONSTITUTION_PREFIX",
+                    None,
+                    "SLOW_CANCEL_TEST",
+                    "SLOW_CANCEL_TEST",
+                    Some("sig_fpt_1d_bar100"),
+                    None,
+                    None,
+                    Some(&mock_cl),
+                    move |ev| {
+                        if ev.kind == "thought"
+                            && let Some(tx) = thought_tx_opt.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    },
+                )
+                .await
+        });
+        thought_seen_rx.await.unwrap();
+        let cancel_t0 = Instant::now();
+        let signalled = worker_arc.cancel_active_turn(Some("companion_daily"));
+        assert_eq!(signalled, 1);
+        let cancelled_res = turn_handle.await.unwrap().expect("cancel resolves cleanly");
+        assert!(
+            cancel_t0.elapsed() < Duration::from_millis(150),
+            "Esc session/cancel latency must be < 150ms, got {:?}",
+            cancel_t0.elapsed()
+        );
+        assert!(matches!(
+            cancelled_res,
+            SumiAcpTurnOutcome::Cancelled { .. }
+        ));
+
+        // Turn 4: Pooled worker is STILL alive (no respawn, delta sig still active!) + idle reap works
+        let out4 = worker_arc
+            .run_prompt_turn_streaming_cancelable(
+                "companion_daily",
+                "CONSTITUTION_PREFIX",
+                None,
+                &heavy_grounded,
+                "Hỏi tiếp sau khi bấm Esc",
+                Some("sig_fpt_1d_bar100"),
+                None,
+                None,
+                Some(&mock_agy),
+                |_| {},
+            )
+            .await
+            .expect("worker survived cancel");
+        assert!(matches!(
+            out4,
+            SumiAcpTurnOutcome::Completed {
+                used_delta_prompt: true,
+                ..
+            }
+        ));
+
+        assert!(
+            worker_arc.reap_if_idle(Duration::ZERO).await,
+            "reap_if_idle(0s) must gracefully reap idle worker"
+        );
+        assert!(
+            !worker_arc.reap_if_idle(Duration::ZERO).await,
+            "second reap_if_idle must be a no-op once reaped"
+        );
+
+        // Verify QuotaGroupTracker blocks default unspecified `model: None` after Gemini quota exhaustion,
+        // and ProvisionalFailureTracker handles post-tool `&_a_m_p_;_\n⚠ ...`, unprefixed `Failed to rebuild agent:`,
+        // and open-line prose continuation (`0` false positive)!
+        let qg = QuotaGroupTracker::new();
+        let now_ms = 1_760_000_000_000_i64;
+        let _ = qg.record_quota_exhausted(
+            Some("gemini-4-neon"),
+            "\u{26a0} Individual quota reached. Resets in 1h.",
+            now_ms,
+        );
+        assert!(qg.check_cooldown(None, now_ms + 500).is_some());
+        assert!(
+            qg.check_cooldown(Some("claude-sonnet-4-6"), now_ms + 500)
+                .is_none()
+        );
+        let qg_none = QuotaGroupTracker::new();
+        let cd_none = qg_none.record_quota_exhausted(
+            None,
+            "\u{26a0} Individual quota reached. Resets in 30m.",
+            now_ms,
+        );
+        assert_eq!(cd_none.group, AgyQuotaGroup::Gemini);
+        assert!(
+            qg_none
+                .check_cooldown(Some("claude-sonnet-4-6"), now_ms + 500)
+                .is_none()
+        );
+
+        let mut pt = ProvisionalFailureTracker::new();
+        let _ = pt.push_event(
+            SessionUpdateEvent::ToolCall {
+                tool_call_id: "t1".to_owned(),
+                title: "sumi_symbol_360".to_owned(),
+                status: Some("completed".to_owned()),
+            },
+            now_ms,
+        );
+        assert_eq!(
+            pt.push_event(
+                SessionUpdateEvent::AgentMessageChunk {
+                    content: ContentBlock::Text {
+                        text: "&_a_m_p_;_\n\u{26a0} Individual quota reached. Resets in 30m.\n"
+                            .to_owned(),
+                    },
+                    message_id: None,
+                },
+                now_ms,
+            ),
+            ProvisionalStreamStep::HeldProvisionalNotice
+        );
+        assert_eq!(
+            pt.finalize_turn(&StopReason::EndTurn, now_ms).unwrap().kind,
+            AcpFailureKind::QuotaExhausted
+        );
+
+        let mut rb = ProvisionalFailureTracker::new();
+        assert_eq!(
+            rb.push_event(
+                SessionUpdateEvent::AgentMessageChunk {
+                    content: ContentBlock::Text {
+                        text: "Agent connection was lost and could not be re-established: Failed to rebuild agent: session dropped\n"
+                            .to_owned(),
+                    },
+                    message_id: None,
+                },
+                now_ms,
+            ),
+            ProvisionalStreamStep::HeldProvisionalNotice
+        );
+        let rb_out = rb.finalize_turn(&StopReason::EndTurn, now_ms).unwrap();
+        assert_eq!(rb_out.kind, AcpFailureKind::PoisonedSession);
+        assert!(rb_out.invalidate_session);
+
+        let mut ol = ProvisionalFailureTracker::new();
+        let _ = ol.push_event(
+            SessionUpdateEvent::AgentMessageChunk {
+                content: ContentBlock::Text {
+                    text: "Ví dụ dòng cảnh báo: ".to_owned(),
+                },
+                message_id: None,
+            },
+            now_ms,
+        );
+        assert!(matches!(
+            ol.push_event(
+                SessionUpdateEvent::AgentMessageChunk {
+                    content: ContentBlock::Text {
+                        text: "\u{26a0} Verification Required".to_owned(),
+                    },
+                    message_id: None,
+                },
+                now_ms,
+            ),
+            ProvisionalStreamStep::Emit(_)
+        ));
+        assert!(ol.finalize_turn(&StopReason::EndTurn, now_ms).is_none());
     }
 }

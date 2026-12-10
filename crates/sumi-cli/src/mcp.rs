@@ -110,6 +110,20 @@ pub fn handle_jsonrpc_line(
                     })
                     .collect();
                 Value::Array(filtered)
+            } else if is_mcp_readonly_mode() {
+                let all = mcp_tool_definitions();
+                let filtered: Vec<Value> = all
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| {
+                        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                        sumi_agent_acp::PermissionPolicy::SUMI_CHAT_READONLY_MCP_TOOLS
+                            .contains(&name)
+                    })
+                    .collect();
+                Value::Array(filtered)
             } else {
                 mcp_tool_definitions()
             };
@@ -158,8 +172,7 @@ pub fn handle_jsonrpc_line(
             }
             match dispatch_tool(name, &args, market_db_override, data_dir_override) {
                 Ok(payload) => {
-                    let (text_out, bounded_structured) =
-                        encode_valid_bounded_mcp_json(&payload, MAX_AGENT_MCP_BYTES);
+                    let text_out = encode_valid_bounded_mcp_json(&payload, MAX_AGENT_MCP_BYTES);
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -170,7 +183,6 @@ pub fn handle_jsonrpc_line(
                                     "text": text_out
                                 }
                             ],
-                            "structuredContent": bounded_structured,
                             "isError": false
                         }
                     })
@@ -413,12 +425,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_knowledge_search",
-            "description": "Tìm kiếm toàn văn SQLite FTS5 unicode61 trên trọn kho Toàn thư QMV + Medio + Nukida và bài giảng chi tiết (<6KB).",
+            "description": "Tìm kiếm toàn văn SQLite FTS5 unicode61 trên kho Toàn thư QMV + Medio + Nukida, bài giảng F1 (`module='guide'`), và lịch sử phiên/luận điểm PIT (`module='session'`, `<= as_of`, <=4KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "module": { "type": "string" },
+                    "module": { "type": "string", "description": "Optional filter: 'guide', 'session' (PIT past chat/decisions <= as_of), 'constitution', 'profile', 'qmv_core', etc." },
+                    "as_of": { "type": "string", "description": "Optional YYYY-MM-DD PIT cutoff enforced when module='session'." },
                     "limit": { "type": "integer", "default": 5 }
                 },
                 "required": ["query"]
@@ -578,17 +591,17 @@ fn shrink_json_value_step(v: &mut Value, max_arr_len: usize, max_str_bytes: usiz
     }
 }
 
-fn encode_valid_bounded_mcp_json(payload: &Value, max_bytes: usize) -> (String, Value) {
+fn encode_valid_bounded_mcp_json(payload: &Value, max_bytes: usize) -> String {
     let initial = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
     if initial.len() <= max_bytes {
-        return (initial, payload.clone());
+        return initial;
     }
     let mut working = payload.clone();
     for (arr_cap, str_cap) in [(16, 2400), (10, 1200), (6, 600), (3, 240), (1, 120)] {
         shrink_json_value_step(&mut working, arr_cap, str_cap);
         let candidate = serde_json::to_string(&working).unwrap_or_else(|_| "{}".to_owned());
         if candidate.len() <= max_bytes {
-            return (candidate, working);
+            return candidate;
         }
     }
     let fallback = json!({
@@ -596,7 +609,7 @@ fn encode_valid_bounded_mcp_json(payload: &Value, max_bytes: usize) -> (String, 
         "advisoryOnly": true,
         "note": "Payload exceeded 6KB MCP budget and was compacted safely."
     });
-    (fallback.to_string(), fallback)
+    fallback.to_string()
 }
 
 fn compact_kt01_verdict_value(mut v: Value) -> Value {
@@ -905,10 +918,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call_resp["result"]["isError"], false);
-        assert_eq!(
-            call_resp["result"]["structuredContent"]["verdict"]["advisoryOnly"],
-            true
+        assert!(
+            call_resp["result"].get("structuredContent").is_none(),
+            "tools/call must not duplicate structuredContent on the wire"
         );
+        let call_payload: Value = serde_json::from_str(
+            call_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content[0].text"),
+        )
+        .unwrap();
+        assert_eq!(call_payload["verdict"]["advisoryOnly"], true);
 
         // 4. Legacy `sumi_export_kt01_verdict` works identically
         let exp_resp: Value = serde_json::from_str(
@@ -1876,11 +1896,19 @@ mod tests {
             )
             .unwrap();
             let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+            let ro_tools = list_val["result"]["tools"].as_array().unwrap();
             assert_eq!(
-                list_val["result"]["tools"].as_array().unwrap().len(),
-                24,
-                "MCP server must expose all 24 tools"
+                ro_tools.len(),
+                18,
+                "SUMI_MCP_READONLY=1 tools/list must expose the exact 18 read-only tools"
             );
+            for t in ro_tools {
+                let tname = t["name"].as_str().unwrap_or("");
+                assert!(
+                    sumi_agent_acp::PermissionPolicy::SUMI_CHAT_READONLY_MCP_TOOLS.contains(&tname),
+                    "Unexpected tool `{tname}` in SUMI_MCP_READONLY=1 tools/list"
+                );
+            }
 
             for (idx, (tool_name, args)) in all_24_calls.iter().enumerate() {
                 let req = json!({
@@ -2431,5 +2459,45 @@ mod tests {
             b9_paper["tradeMarkers"][0]["entryPrice"].as_f64().unwrap() > 100_000.0,
             "Marker on HOSE:FPT must use FPT's true ~120k VND price coordinate, got {b9_paper}"
         );
+    }
+
+    #[test]
+    fn v35_readonly_tools_list_18_parity_and_antigravity_cli_schema_budget() {
+        let op_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        let op_val: Value = serde_json::from_str(&op_raw).unwrap();
+        assert_eq!(
+            op_val["result"]["tools"].as_array().unwrap().len(),
+            24,
+            "Default operator tools/list must expose all 24 tools"
+        );
+
+        crate::agent_tools::with_test_mcp_readonly_mode(true, || {
+            let ro_raw = handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                None,
+                None,
+            )
+            .unwrap();
+            let ro_val: Value = serde_json::from_str(&ro_raw).unwrap();
+            let tools = ro_val["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 18);
+            let mut actual: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+            actual.sort_unstable();
+            let mut expected =
+                sumi_agent_acp::PermissionPolicy::SUMI_CHAT_READONLY_MCP_TOOLS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+
+            let ro_schema_bytes = serde_json::to_string(tools).unwrap().len();
+            assert!(
+                ro_schema_bytes < 25_000,
+                "Sumi 18-tool readonly schema ({ro_schema_bytes} bytes) must stay well under 25 KB so combined Yumeko+Sumi stays < 45,000 bytes"
+            );
+        });
     }
 }

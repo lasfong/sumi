@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -180,6 +180,8 @@ pub struct AppState {
     pub agent_blind_acp_worker: Arc<sumi_agent_acp::PooledAgyAcpWorker>,
     /// Resolved absolute path to the `sumi` CLI binary used by `sumi mcp`.
     pub resolved_sumi_mcp_bin: PathBuf,
+    /// Active in-RAM ACP turn checkpoint IDs protected against premature orphan reconciliation.
+    pub active_checkpoint_turn_ids: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// Resolves the `sumi` executable powering `sumi mcp` deterministically across macOS/Windows/dev
@@ -337,6 +339,7 @@ impl AppState {
             agent_acp_worker,
             agent_blind_acp_worker,
             resolved_sumi_mcp_bin,
+            active_checkpoint_turn_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
     }
 

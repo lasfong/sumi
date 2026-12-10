@@ -6,19 +6,23 @@
 //! - Progressive `SKILL.md` Browser + Dual-Gate `WFO 5-Fold` Skill Promotion & SHA-256 1-Click Rollback
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sumi_agent_acp::{
-    AcpSessionCatalog, AgentActionChipDto, AgyProbeStatus, OfflineAdvisorContext, probe_agy_binary,
+    AcpSessionCatalog, AgentActionChipDto, AgyProbeStatus, OfflineAdvisorContext,
+    SumiAcpTurnOutcome, SumiAgentStreamEventDto, probe_agy_binary,
     synthesize_offline_advisor_reply,
 };
 use sumi_agent_memory::{
     AgentLessonRecord, COMPANION_DAILY_SESSION_KEY, CompanionActionChipDto,
     CompanionChatMessageDto, CompanionIntentKind, ForwardScorecardDashboardDto,
     ForwardShadowEntryDto, SealBatchReceiptDto, SkillCompactEntry, SkillEvolutionProposal,
-    SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore, WfoValidationInput,
-    default_agent_brain_dir, utc_ms_to_ict_datetime,
+    SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore, SumiSkillCuratorTelemetry,
+    WfoValidationInput, current_sumi_boot_instance_id, default_agent_brain_dir,
+    is_canonical_sumi_skill, sha256_str, utc_ms_to_ict_datetime,
 };
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
@@ -29,10 +33,57 @@ use sumi_core::backtest::{
     BacktestConfig, BacktestRunOptions, WalkForwardConfig, run_walk_forward_validation,
 };
 use sumi_core::data::Timeframe;
-use tauri::State;
+use tauri::{Emitter, State};
 
 use crate::error::{DesktopError, DesktopResult};
 use crate::state::AppState;
+
+pub const SUMI_AGENT_STREAM_EVENT: &str = "sumi://agent-stream";
+static TURN_CHECKPOINT_RECONCILE_LOCK: StdMutex<()> = StdMutex::new(());
+
+struct ActiveTurnCheckpointGuard {
+    active_set: Arc<StdMutex<HashSet<String>>>,
+    turn_id: String,
+}
+
+impl ActiveTurnCheckpointGuard {
+    fn register(active_set: Arc<StdMutex<HashSet<String>>>, turn_id: String) -> Self {
+        if let Ok(mut guard) = active_set.lock() {
+            guard.insert(turn_id.clone());
+        }
+        Self {
+            active_set,
+            turn_id,
+        }
+    }
+}
+
+impl Drop for ActiveTurnCheckpointGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_set.lock() {
+            guard.remove(&self.turn_id);
+        }
+    }
+}
+
+fn reconcile_orphaned_turns_synchronized(
+    mem: &SumiAgentMemoryStore,
+    active_set: &StdMutex<HashSet<String>>,
+    now_ms: i64,
+) {
+    let _guard = TURN_CHECKPOINT_RECONCILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let active_snapshot: HashSet<String> = active_set.lock().map(|g| g.clone()).unwrap_or_default();
+    // Prior crashed boots (`boot_instance_id != current_sumi_boot_instance_id()`) reconcile at `0ms`;
+    // current-boot turns running in RAM (`active_snapshot`) are 100% excluded even across 270s turns!
+    let _ = mem.reconcile_orphaned_in_flight_turns_with_context(
+        600_000,
+        now_ms,
+        Some(current_sumi_boot_instance_id()),
+        Some(&active_snapshot),
+    );
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +143,10 @@ pub struct AgentChatTurnResponseDto {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSkillLabSnapshotDto {
     pub skills: Vec<SkillCompactEntry>,
+    #[serde(default)]
+    pub archived_skills: Vec<SkillCompactEntry>,
+    #[serde(default)]
+    pub curator_telemetry: Vec<SumiSkillCuratorTelemetry>,
     pub proposals: Vec<SkillEvolutionProposal>,
     pub ledger_events: Vec<SkillLedgerEvent>,
     pub recent_lessons: Vec<AgentLessonRecord>,
@@ -109,15 +164,24 @@ pub async fn agent_get_status_cmd(state: State<'_, AppState>) -> DesktopResult<S
                     .is_some_and(|b| b.enabled && !b.revealed)
         })
     };
+    if !blind_locked {
+        let _ = state
+            .agent_blind_acp_worker
+            .reap_if_idle(Duration::from_secs(300))
+            .await;
+    }
     let catalog = state.agent_acp_worker.catalog_or_default().await;
     let offline_mode = state.is_offline();
     let data_dir = state.data_dir.clone();
+    let active_chk_ids = Arc::clone(&state.active_checkpoint_turn_ids);
     let resolved_sumi_mcp_bin = state.resolved_sumi_mcp_bin.display().to_string();
+    let now_ms = Utc::now().timestamp_millis();
 
     tokio::task::spawn_blocking(move || {
         let agy_probe = probe_agy_binary(None);
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        reconcile_orphaned_turns_synchronized(&mem, &active_chk_ids, now_ms);
         let skills = mem
             .list_skills_compact()
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
@@ -147,7 +211,35 @@ pub async fn agent_get_status_cmd(state: State<'_, AppState>) -> DesktopResult<S
 }
 
 #[tauri::command]
+pub async fn agent_cancel_chat_turn_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_key: Option<String>,
+) -> DesktopResult<bool> {
+    let clean_key = session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let c_main = state.agent_acp_worker.cancel_active_turn(clean_key);
+    let c_blind = state.agent_blind_acp_worker.cancel_active_turn(clean_key);
+    let cancelled_any = (c_main + c_blind) > 0;
+    if cancelled_any {
+        let _ = app.emit(
+            SUMI_AGENT_STREAM_EVENT,
+            &SumiAgentStreamEventDto {
+                session_key: clean_key.unwrap_or(COMPANION_DAILY_SESSION_KEY).to_owned(),
+                kind: "status".to_owned(),
+                text: "cancelled".to_owned(),
+                tool_name: None,
+            },
+        );
+    }
+    Ok(cancelled_any)
+}
+
+#[tauri::command]
 pub async fn agent_chat_turn_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: AgentChatTurnInputDto,
 ) -> DesktopResult<AgentChatTurnResponseDto> {
@@ -486,8 +578,58 @@ pub async fn agent_chat_turn_cmd(
     };
 
     let mut final_resp: Option<AgentChatTurnResponseDto> = None;
+    let mut turn_was_cancelled = false;
+
+    if !blind_masked {
+        let _ = state
+            .agent_blind_acp_worker
+            .reap_if_idle(Duration::from_secs(300))
+            .await;
+    }
+
+    let checkpoint_turn_id = format!("turn_{now_ms}_{short_nonce}");
+    let checkpoint_as_of = input
+        .as_of_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            utc_ms_to_ict_datetime(now_ms)
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+
+    let _active_chk_guard = (prefer_acp && !blind_masked).then(|| {
+        ActiveTurnCheckpointGuard::register(
+            Arc::clone(&state.active_checkpoint_turn_ids),
+            checkpoint_turn_id.clone(),
+        )
+    });
+    let mut pending_chk_finish: Option<(&'static str, Option<String>, Option<String>, i64)> = None;
 
     if prefer_acp {
+        // Record Orca-grade `in_flight` Turn Checkpoint with ONLY the clean human prompt (0 synthetic JSON bloat)
+        if !blind_masked {
+            let dd_chk = state.data_dir.clone();
+            let tid_chk = checkpoint_turn_id.clone();
+            let sk_chk = session_key.clone();
+            let sym_chk = effective_ticker.clone();
+            let as_of_chk = checkpoint_as_of.clone();
+            let clean_q = input.prompt.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mem) =
+                    SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&dd_chk)), None)
+                {
+                    let _ = mem.begin_turn_checkpoint(
+                        &tid_chk, &sk_chk, &sym_chk, &as_of_chk, &clean_q, now_ms,
+                    );
+                }
+            })
+            .await;
+        }
+
         let blind_guard_header = if blind_masked {
             "🔒 CHẾ ĐỘ LUYỆN TẬP MÙ (SUMI_BLIND_LOCK=1 — 0% LỘ MÃ THẬT):\n\
              - TUYỆT ĐỐI KHÔNG đoán tên mã thật hay tra dữ liệu ngoài JSON ẩn danh bên dưới.\n\
@@ -505,11 +647,26 @@ pub async fn agent_chat_turn_cmd(
             .filter(|r| !r.injected_context_xml.is_empty())
             .map(|r| format!("{}\n\n", r.injected_context_xml))
             .unwrap_or_default();
+        let diag_serialized = serde_json::to_string(&diag_json).unwrap_or_default();
         let user_turn = format!(
-            "{blind_guard_header}{steer_section}{personal_ctx_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{}\n```\n\nCâu hỏi của Chủ nhân: {}",
-            serde_json::to_string(&diag_json).unwrap_or_default(),
+            "{blind_guard_header}{steer_section}{personal_ctx_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{diag_serialized}\n```\n\nCâu hỏi của Chủ nhân: {}",
             input.prompt
         );
+        let delta_turn = format!(
+            "{blind_guard_header}Câu hỏi tiếp nối của Chủ nhân (trên cùng ngữ cảnh biểu đồ & danh mục đã gửi ở lượt trước): {}",
+            input.prompt
+        );
+        let effective_as_of_or_bar = advisor_ctx_opt
+            .as_ref()
+            .map_or(checkpoint_as_of.as_str(), |c| c.as_of_label.as_str());
+        let grounded_sig = sha256_str(&format!(
+            "{effective_ticker}|{}|{checkpoint_as_of}|{effective_as_of_or_bar}|{blind_masked}|{}|{}|{}",
+            input.interval,
+            sha256_str(&diag_serialized),
+            sha256_str(&steer_section),
+            sha256_str(&personal_ctx_section),
+        ));
+
         let (worker, mode_label) = if blind_masked {
             (&state.agent_blind_acp_worker, "agy_acp_blind")
         } else {
@@ -517,18 +674,80 @@ pub async fn agent_chat_turn_cmd(
         };
         let new_session_dialogue = (!blind_masked && !recent_dialogue_xml.is_empty())
             .then_some(recent_dialogue_xml.as_str());
-        match worker
-            .run_prompt_turn_with_new_session_context(
+
+        let app_stream = app.clone();
+        let dd_partial = state.data_dir.clone();
+        let tid_partial = checkpoint_turn_id.clone();
+        let save_checkpoints = !blind_masked;
+        let partial_state = std::sync::Mutex::new((String::new(), 0usize, Instant::now()));
+
+        let turn_res = worker
+            .run_prompt_turn_streaming_cancelable(
                 &session_key,
                 &sys_prompt,
                 new_session_dialogue,
                 &user_turn,
+                &delta_turn,
+                Some(&grounded_sig),
                 input.model.as_deref(),
                 input.thought_level.as_deref(),
+                None,
+                |ev| {
+                    let _ = app_stream.emit(SUMI_AGENT_STREAM_EVENT, &ev);
+                    if save_checkpoints && ev.kind == "message_chunk" && !ev.text.is_empty() {
+                        let mut snap_to_flush: Option<String> = None;
+                        if let Ok(mut guard) = partial_state.lock() {
+                            guard.0.push_str(&ev.text);
+                            let grown = guard.0.len().saturating_sub(guard.1);
+                            if grown >= 480 || guard.2.elapsed() >= Duration::from_millis(1_500) {
+                                guard.1 = guard.0.len();
+                                guard.2 = Instant::now();
+                                snap_to_flush = Some(guard.0.clone());
+                            }
+                        }
+                        if let Some(partial_snap) = snap_to_flush {
+                            let dd = dd_partial.clone();
+                            let tid = tid_partial.clone();
+                            let ts_ms = Utc::now().timestamp_millis();
+                            tokio::task::spawn_blocking(move || {
+                                if let Ok(mem) = SumiAgentMemoryStore::open(
+                                    &default_agent_brain_dir(Some(&dd)),
+                                    None,
+                                ) {
+                                    let _ = mem.update_turn_checkpoint_partial(
+                                        &tid,
+                                        &partial_snap,
+                                        ts_ms,
+                                    );
+                                }
+                            });
+                        }
+                    }
+                },
             )
-            .await
-        {
-            Ok((live_text, tools, cat)) if !live_text.trim().is_empty() => {
+            .await;
+
+        let finish_ts_ms = Utc::now().timestamp_millis();
+        match turn_res {
+            Ok(SumiAcpTurnOutcome::Completed {
+                text: live_text,
+                tool_calls: tools,
+                catalog: cat,
+                ..
+            }) if !live_text.trim().is_empty() => {
+                if !blind_masked {
+                    pending_chk_finish =
+                        Some(("completed", Some(live_text.clone()), None, finish_ts_ms));
+                }
+                let _ = app.emit(
+                    SUMI_AGENT_STREAM_EVENT,
+                    &SumiAgentStreamEventDto {
+                        session_key: session_key.clone(),
+                        kind: "status".to_owned(),
+                        text: "done".to_owned(),
+                        tool_name: None,
+                    },
+                );
                 final_resp = Some(AgentChatTurnResponseDto {
                     reply_markdown: live_text,
                     runtime_mode: mode_label.to_owned(),
@@ -550,19 +769,80 @@ pub async fn agent_chat_turn_cmd(
                     assistant_message_id: persisted_assistant_id.clone(),
                 });
             }
+            Ok(SumiAcpTurnOutcome::Cancelled {
+                partial_text,
+                tool_calls: tools,
+                catalog: cat,
+            }) => {
+                turn_was_cancelled = true;
+                let cancelled_reply = if partial_text.trim().is_empty() {
+                    "*(Đã dừng lượt trả lời theo yêu cầu Esc)*".to_owned()
+                } else {
+                    format!(
+                        "{}\n\n*(Đã dừng lượt trả lời theo yêu cầu Esc)*",
+                        partial_text.trim()
+                    )
+                };
+                if !blind_masked {
+                    pending_chk_finish = Some((
+                        "cancelled",
+                        Some(partial_text.clone()),
+                        Some("user_esc_cancelled".to_owned()),
+                        finish_ts_ms,
+                    ));
+                }
+                final_resp = Some(AgentChatTurnResponseDto {
+                    reply_markdown: cancelled_reply,
+                    runtime_mode: mode_label.to_owned(),
+                    model_used: input
+                        .model
+                        .clone()
+                        .or(cat.current_model)
+                        .unwrap_or_else(|| "gemini-4-neon".to_owned()),
+                    tool_calls: tools,
+                    steering_files: steering_files.clone(),
+                    action_chips: action_chips.clone(),
+                    blind_masked,
+                    acp_error_note: None,
+                    companion_chips: companion_chips.clone(),
+                    session_key: session_key.clone(),
+                    intent_code: intent_code.clone(),
+                    symbol_context: resolved_symbol_ctx.clone(),
+                    user_message_id: persisted_user_id.clone(),
+                    assistant_message_id: persisted_assistant_id.clone(),
+                });
+            }
             Ok(_) => {
+                if !blind_masked {
+                    pending_chk_finish = Some((
+                        "completed",
+                        None,
+                        Some("empty_end_turn_rust_fallback".to_owned()),
+                        finish_ts_ms,
+                    ));
+                }
                 acp_error_note = Some(
                     "Antigravity ACP (`agy acp`) trả về phản hồi rỗng — đã chuyển sang bản phân tích định lượng dự phòng từ động cơ Rust."
                         .to_owned(),
                 );
             }
-            Err(err) => {
+            Err(fail) => {
+                if !blind_masked {
+                    pending_chk_finish = Some((
+                        "completed",
+                        None,
+                        Some(format!("{:?}", fail.kind)),
+                        finish_ts_ms,
+                    ));
+                }
                 acp_error_note = Some(format!(
-                    "Antigravity ACP (`agy acp`) không thể hoàn tất ({err}). Kiểm tra đăng nhập `agy` OAuth hoặc kết nối mạng; bên dưới là bản phân tích định lượng dự phòng từ động cơ Rust:"
+                    "{} — bên dưới là bản phân tích định lượng dự phòng từ động cơ Rust:",
+                    fail.user_message_vi
                 ));
             }
         }
     }
+    let _ = turn_was_cancelled;
 
     let resp = final_resp.unwrap_or_else(|| {
         let final_offline_md = if let Some(ref note) = acp_error_note {
@@ -613,6 +893,8 @@ pub async fn agent_chat_turn_cmd(
         let u_id = persisted_user_id.unwrap_or_else(|| format!("msg_u_{now_ms}_{short_nonce}"));
         let a_id =
             persisted_assistant_id.unwrap_or_else(|| format!("msg_a_{}_{short_nonce}", now_ms + 1));
+        let tool_calls_persist = resp.tool_calls.clone();
+        let tid_finish = checkpoint_turn_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(mem) =
                 SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir_persist)), None)
@@ -628,6 +910,28 @@ pub async fn agent_chat_turn_cmd(
                             .format("%Y-%m-%d")
                             .to_string()
                     });
+                // Record 0-LLM usage telemetry for any active Learned Skill referenced during this turn
+                let mut used_learned: HashSet<String> = HashSet::new();
+                for sk in &skills_persist {
+                    if !is_canonical_sumi_skill(sk) {
+                        used_learned.insert(sk.clone());
+                    }
+                }
+                if let Ok(compact_skills) = mem.list_skills_compact() {
+                    let reply_low = reply_txt.to_ascii_lowercase();
+                    let tools_low = tool_calls_persist.join(" ").to_ascii_lowercase();
+                    for sk in compact_skills {
+                        if sk.tier == "learned" {
+                            let slug_low = sk.name.to_ascii_lowercase();
+                            if reply_low.contains(&slug_low) || tools_low.contains(&slug_low) {
+                                used_learned.insert(sk.name);
+                            }
+                        }
+                    }
+                }
+                for sk_name in used_learned {
+                    let _ = mem.record_skill_usage(&sk_name, &trading_date, now_ms);
+                }
                 let _ = mem.append_companion_chat_message(&CompanionChatMessageDto {
                     message_id: u_id,
                     session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
@@ -656,6 +960,15 @@ pub async fn agent_chat_turn_cmd(
                     referenced_skills: skills_persist,
                     created_at_ms: now_ms + 1,
                 });
+                if let Some((chk_status, chk_partial, chk_reason, chk_ts)) = pending_chk_finish {
+                    let _ = mem.finish_turn_checkpoint(
+                        &tid_finish,
+                        chk_status,
+                        chk_partial.as_deref(),
+                        chk_reason.as_deref(),
+                        chk_ts,
+                    );
+                }
             }
         })
         .await;
@@ -670,9 +983,12 @@ pub async fn agent_list_companion_chat_cmd(
     limit: Option<usize>,
 ) -> DesktopResult<Vec<CompanionChatMessageDto>> {
     let data_dir = state.data_dir.clone();
+    let active_chk_ids = Arc::clone(&state.active_checkpoint_turn_ids);
+    let now_ms = Utc::now().timestamp_millis();
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        reconcile_orphaned_turns_synchronized(&mem, &active_chk_ids, now_ms);
         mem.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), limit.unwrap_or(120))
             .map_err(|e| DesktopError::Internal(e.to_string()))
     })
@@ -852,9 +1168,17 @@ pub async fn agent_list_skills_and_proposals_cmd(
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let today_ict = utc_ms_to_ict_datetime(now_ms)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = mem.run_deterministic_skill_curator(&today_ict, now_ms);
         let skills = mem
             .list_skills_compact()
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let archived_skills = mem.list_archived_learned_skills_compact();
+        let curator_telemetry = mem.list_skill_curator_telemetry().unwrap_or_default();
         let proposals = mem
             .list_skill_proposals()
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
@@ -886,6 +1210,8 @@ pub async fn agent_list_skills_and_proposals_cmd(
 
         Ok(AgentSkillLabSnapshotDto {
             skills,
+            archived_skills,
+            curator_telemetry,
             proposals,
             ledger_events,
             recent_lessons,
@@ -1091,6 +1417,11 @@ pub async fn agent_review_skill_proposal_cmd(
             let ev = mem
                 .approve_skill_proposal(&proposal_id, now_ms)
                 .map_err(|e| DesktopError::Validation(e.to_string()))?;
+            let today_ict = utc_ms_to_ict_datetime(now_ms)
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string();
+            let _ = mem.run_deterministic_skill_curator(&today_ict, now_ms);
             Ok(Some(ev))
         } else {
             mem.reject_skill_proposal(&proposal_id, now_ms)
@@ -1112,6 +1443,65 @@ pub async fn agent_rollback_learned_skill_cmd(
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.rollback_learned_skill(&skill_name, Utc::now().timestamp_millis())
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn agent_pin_learned_skill_cmd(
+    state: State<'_, AppState>,
+    skill_name: String,
+    pinned: bool,
+    as_of_date: Option<String>,
+) -> DesktopResult<SumiSkillCuratorTelemetry> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let eff_as_of = as_of_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(now_ms)
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        mem.set_learned_skill_pinned(&skill_name, pinned, &eff_as_of, now_ms)
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn agent_restore_learned_skill_cmd(
+    state: State<'_, AppState>,
+    skill_name: String,
+    as_of_date: Option<String>,
+) -> DesktopResult<SumiSkillCuratorTelemetry> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let eff_as_of = as_of_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(now_ms)
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        mem.restore_learned_skill_from_archive(&skill_name, &eff_as_of, now_ms)
             .map_err(|e| DesktopError::Validation(e.to_string()))
     })
     .await

@@ -53,7 +53,18 @@ pub fn run() {
             }
 
             let data_dir_for_ipc = app_state.data_dir.clone();
+            let blind_worker_reaper = app_state.agent_blind_acp_worker.clone();
             app.manage(app_state);
+
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    ticker.tick().await;
+                    let _ = blind_worker_reaper
+                        .reap_if_idle(std::time::Duration::from_secs(300))
+                        .await;
+                }
+            });
 
             deeplink::start_single_instance_ipc_listener(app.handle().clone(), data_dir_for_ipc);
             Ok(())
@@ -201,6 +212,7 @@ pub fn run() {
             // Sumi Agent v3.2 Co-Pilot, Autonomous Dojo Sparring, Twin-Track Arena & WFO Skill Lab (M6–M7)
             commands::agent::agent_get_status_cmd,
             commands::agent::agent_chat_turn_cmd,
+            commands::agent::agent_cancel_chat_turn_cmd,
             commands::agent::agent_list_companion_chat_cmd,
             commands::agent::agent_clear_companion_chat_cmd,
             commands::agent::agent_run_dojo_sparring_cmd,
@@ -210,6 +222,8 @@ pub fn run() {
             commands::agent::agent_propose_wfo_skill_cmd,
             commands::agent::agent_review_skill_proposal_cmd,
             commands::agent::agent_rollback_learned_skill_cmd,
+            commands::agent::agent_pin_learned_skill_cmd,
+            commands::agent::agent_restore_learned_skill_cmd,
             commands::agent::forward_scorecard_get_dashboard_cmd,
             commands::agent::forward_scorecard_seal_batch_cmd,
             commands::agent::forward_scorecard_seal_single_cmd,

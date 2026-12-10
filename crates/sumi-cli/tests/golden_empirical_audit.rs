@@ -1607,9 +1607,17 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
     )
     .expect("mcp radar response");
     let radar_resp: serde_json::Value = serde_json::from_str(&radar_resp_str).unwrap();
-    let live_ceiling = radar_resp["result"]["structuredContent"]["exposureCeiling"]
-        .as_str()
-        .unwrap_or("");
+    assert!(
+        radar_resp["result"].get("structuredContent").is_none(),
+        "tools/call must not duplicate structuredContent on the wire"
+    );
+    let radar_payload: serde_json::Value = serde_json::from_str(
+        radar_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("radar content[0].text"),
+    )
+    .unwrap();
+    let live_ceiling = radar_payload["exposureCeiling"].as_str().unwrap_or("");
     let live_ceiling_code = match live_ceiling {
         "CashZero" => "0/3",
         "OneThird" => "1/3",
@@ -1750,7 +1758,16 @@ fn golden_09_v330_chang4b_5a_5b_scorecard_blind_lock_and_qmv_real_audit() {
     );
     let parsed_mcp: Value = serde_json::from_str(&raw_mcp).unwrap();
     assert_eq!(parsed_mcp["result"]["isError"], false);
-    let sc = &parsed_mcp["result"]["structuredContent"];
+    assert!(
+        parsed_mcp["result"].get("structuredContent").is_none(),
+        "tools/call must not duplicate structuredContent on the wire"
+    );
+    let sc: Value = serde_json::from_str(
+        parsed_mcp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("pit bctc content[0].text"),
+    )
+    .unwrap();
     assert_eq!(sc["symbolPitBctc"]["ticker"].as_str(), Some("HOSE:FPT"));
     assert_eq!(
         sc["symbolPitBctc"]["u6Gate"]["passed"].as_bool(),
@@ -1783,8 +1800,15 @@ fn golden_09_v330_chang4b_5a_5b_scorecard_blind_lock_and_qmv_real_audit() {
     )
     .unwrap();
     assert_eq!(zero_ord_resp["result"]["isError"], false);
+    assert!(zero_ord_resp["result"].get("structuredContent").is_none());
+    let zero_ord_sc: Value = serde_json::from_str(
+        zero_ord_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("zero_ord content[0].text"),
+    )
+    .unwrap();
     assert_eq!(
-        zero_ord_resp["result"]["structuredContent"]["armedNextSessionOrders"]
+        zero_ord_sc["armedNextSessionOrders"]
             .as_array()
             .map(Vec::len),
         Some(0)
