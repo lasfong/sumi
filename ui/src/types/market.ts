@@ -2617,8 +2617,25 @@ export interface AgentLessonRecordDto {
   status: string
 }
 
+export interface SumiSkillCuratorTelemetryDto {
+  skillName: string
+  isCanonical: boolean
+  useCount: number
+  lastUsedAsOf: string | null
+  postApprovalEvalCount: number
+  postApprovalWinCount: number
+  pinned: boolean
+  curatorState: 'active' | 'stale' | 'archived' | string
+  staleReason: string | null
+  firstSeenAsOf: string
+  stateChangedAsOf: string
+  updatedAtMs: number
+}
+
 export interface AgentSkillLabSnapshotDto {
   skills: SkillCompactEntryDto[]
+  archivedSkills?: SkillCompactEntryDto[]
+  curatorTelemetry?: SumiSkillCuratorTelemetryDto[]
   proposals: SkillEvolutionProposalDto[]
   ledgerEvents: SkillLedgerEventDto[]
   recentLessons: AgentLessonRecordDto[]

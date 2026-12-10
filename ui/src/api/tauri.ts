@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import type {
   AblationStudyReport,
   AgentChatTurnInputDto,
@@ -85,6 +86,7 @@ import type {
   StrategyBacktestResponse,
   SubmitPaperOrderInput,
   SumiAgentStatusDto,
+  SumiSkillCuratorTelemetryDto,
   SymbolFlagRecord,
   SymbolFundamentalsResponse,
   SymbolSearchResult,
@@ -1358,9 +1360,39 @@ export async function agentGetStatus(): Promise<SumiAgentStatusDto> {
   return invoke<SumiAgentStatusDto>('agent_get_status_cmd')
 }
 
+export interface SumiAgentStreamEventDto {
+  sessionKey: string
+  kind: 'thought' | 'tool_call' | 'message_chunk' | 'status' | string
+  text: string
+  toolName?: string | null
+}
+
 export async function agentChatTurn(input: AgentChatTurnInputDto): Promise<AgentChatTurnResponseDto> {
   if (!isTauriRuntime()) return webFallbackApi.agentChatTurn(input)
   return invoke<AgentChatTurnResponseDto>('agent_chat_turn_cmd', { input })
+}
+
+export async function agentCancelChatTurn(sessionKey?: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) return webFallbackApi.agentCancelChatTurn(sessionKey ?? null)
+  return invoke<boolean>('agent_cancel_chat_turn_cmd', {
+    sessionKey: sessionKey ?? null,
+  })
+}
+
+export async function listenSumiAgentStream(
+  handler: (ev: SumiAgentStreamEventDto) => void,
+): Promise<() => void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return () => {}
+  }
+  const unlisten = await listen<SumiAgentStreamEventDto>('sumi://agent-stream', (event) => {
+    if (event?.payload) {
+      handler(event.payload)
+    }
+  })
+  return () => {
+    unlisten()
+  }
 }
 
 export async function agentRunDojoSparring(params?: {
@@ -1432,6 +1464,34 @@ export async function agentRollbackLearnedSkill(skillName: string): Promise<Skil
     throw new Error('Hoàn tác SHA-256 yêu cầu Sumi Desktop runtime')
   }
   return invoke<SkillLedgerEventDto>('agent_rollback_learned_skill_cmd', { skillName })
+}
+
+export async function agentPinLearnedSkill(
+  skillName: string,
+  pinned: boolean,
+  asOfDate?: string | null,
+): Promise<SumiSkillCuratorTelemetryDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.agentPinLearnedSkill(skillName, pinned, asOfDate ?? null)
+  }
+  return invoke<SumiSkillCuratorTelemetryDto>('agent_pin_learned_skill_cmd', {
+    skillName,
+    pinned,
+    asOfDate: asOfDate ?? null,
+  })
+}
+
+export async function agentRestoreLearnedSkill(
+  skillName: string,
+  asOfDate?: string | null,
+): Promise<SumiSkillCuratorTelemetryDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.agentRestoreLearnedSkill(skillName, asOfDate ?? null)
+  }
+  return invoke<SumiSkillCuratorTelemetryDto>('agent_restore_learned_skill_cmd', {
+    skillName,
+    asOfDate: asOfDate ?? null,
+  })
 }
 
 // ─── v3.2.1: Immutable SHA-256 Forward Shadow Scorecard (Sổ Tiền Kiểm Hàng Ngày) ───

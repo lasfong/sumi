@@ -2527,6 +2527,10 @@ export const webFallbackApi = {
     }
   },
 
+  agentCancelChatTurn(_sessionKey?: string | null) {
+    return false
+  },
+
   agentChatTurn(input: {
     prompt: string
     ticker: string
@@ -2736,9 +2740,47 @@ export const webFallbackApi = {
         description: `Quy trình chuẩn ${name} (QMV × Medio × Nukida)`,
         sha256: 'canonical_sha256',
       })),
+      archivedSkills: [],
+      curatorTelemetry: [],
       proposals: [],
       ledgerEvents: [],
       recentLessons: [],
+    }
+  },
+
+  agentPinLearnedSkill(skillName: string, pinned: boolean, asOfDate: string | null) {
+    const asOf = asOfDate ?? '2026-12-10'
+    return {
+      skillName,
+      isCanonical: false,
+      useCount: 0,
+      lastUsedAsOf: null,
+      postApprovalEvalCount: 0,
+      postApprovalWinCount: 0,
+      pinned,
+      curatorState: 'active',
+      staleReason: null,
+      firstSeenAsOf: asOf,
+      stateChangedAsOf: asOf,
+      updatedAtMs: Date.now(),
+    }
+  },
+
+  agentRestoreLearnedSkill(skillName: string, asOfDate: string | null) {
+    const asOf = asOfDate ?? '2026-12-10'
+    return {
+      skillName,
+      isCanonical: false,
+      useCount: 0,
+      lastUsedAsOf: asOf,
+      postApprovalEvalCount: 0,
+      postApprovalWinCount: 0,
+      pinned: false,
+      curatorState: 'active',
+      staleReason: null,
+      firstSeenAsOf: asOf,
+      stateChangedAsOf: asOf,
+      updatedAtMs: Date.now(),
     }
   },
 

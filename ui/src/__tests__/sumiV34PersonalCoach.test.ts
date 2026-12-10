@@ -593,16 +593,41 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
       },
     })
 
+    // Simulate transient post-sleep network drop on first attempt: MUST NOT prematurely stamp `lastPostAtcPersonalSyncDate`!
+    spySync.mockRejectedValueOnce(new Error('transient_post_sleep_network_drop'))
+    const failedPostSleep = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
+    expect(failedPostSleep).toBe(false)
+    expect(useWorkspaceStore.getState().syncingRealPortfolio).toBe(false)
+    expect(useWorkspaceStore.getState().lastPostAtcPersonalSyncDate).toBeNull()
+
+    // Simulate `companionSyncRealPortfolio` succeeding, while `refreshCompanionData(false)` experiences a transient IPC failure:
+    // MUST STILL return `false` and keep `lastPostAtcPersonalSyncDate` null so the next tick retries cleanly!
+    spyRoutine.mockRejectedValueOnce(new Error('transient_routine_refresh_ipc_drop'))
+    const failedRefreshStep = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
+    expect(failedRefreshStep).toBe(false)
+    expect(spySync).toHaveBeenCalledTimes(2)
+    expect(useWorkspaceStore.getState().syncingRealPortfolio).toBe(false)
+    expect(useWorkspaceStore.getState().lastPostAtcPersonalSyncDate).toBeNull()
+
+    // Immediate retry after wake-up succeeds on BOTH `companionSyncRealPortfolio` AND `refreshCompanionData(false)`
+    // and ONLY THEN stamps `lastPostAtcPersonalSyncDate`
     const ranFirst = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
     expect(ranFirst).toBe(true)
-    expect(spySync).toHaveBeenCalledTimes(1)
+    expect(spySync).toHaveBeenCalledTimes(3)
     expect(spySync).toHaveBeenCalledWith({ forceFull: false, backfillCandles: false })
     expect(useWorkspaceStore.getState().lastPostAtcPersonalSyncDate).toBe('2026-12-07')
 
-    // Second periodic tick on the same trading date MUST be a no-op (max 1x/trading-day)
+    // Subsequent periodic tick on the same trading date MUST be a no-op (max 1x/trading-day after success)
     const ranSecond = await useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
     expect(ranSecond).toBe(false)
-    expect(spySync).toHaveBeenCalledTimes(1)
+    expect(spySync).toHaveBeenCalledTimes(3)
+
+    // Verify WebFallback live stream + cancel contracts resolve safely without throwing in non-Tauri runtimes
+    const unlistenStream = await api.listenSumiAgentStream(() => {})
+    expect(typeof unlistenStream).toBe('function')
+    unlistenStream()
+    const cancelRes = await api.agentCancelChatTurn('copilot:daily_companion')
+    expect(cancelRes).toBe(false)
 
     // 4. [B10.3 Persistence]: Even AFTER `maybeRunPostAtcPersonalFillSync` called `refreshCompanionData(false)`
     // (whose fallback returned `dueReminders: []`), the unacknowledged due reminder MUST STILL stay visible
@@ -623,5 +648,25 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     spySync.mockRestore()
     spyRoutine.mockRestore()
     spyChecklist.mockRestore()
+  })
+
+  it('exposes 0-LLM Skill Curator pin, unpin, restore, and snapshot telemetry contracts cleanly', async () => {
+    const snap = await api.agentListSkillsAndProposals()
+    expect(snap.skills.length).toBe(14)
+    expect(Array.isArray(snap.archivedSkills)).toBe(true)
+    expect(Array.isArray(snap.curatorTelemetry)).toBe(true)
+
+    const pinned = await api.agentPinLearnedSkill('learned-s10-guard', true, '2026-12-10')
+    expect(pinned.skillName).toBe('learned-s10-guard')
+    expect(pinned.pinned).toBe(true)
+    expect(pinned.curatorState).toBe('active')
+
+    const unpinned = await api.agentPinLearnedSkill('learned-s10-guard', false, '2026-12-10')
+    expect(unpinned.pinned).toBe(false)
+
+    const restored = await api.agentRestoreLearnedSkill('learned-s10-guard', '2026-12-11')
+    expect(restored.curatorState).toBe('active')
+    expect(restored.postApprovalEvalCount).toBe(0)
+    expect(restored.lastUsedAsOf).toBe('2026-12-11')
   })
 })

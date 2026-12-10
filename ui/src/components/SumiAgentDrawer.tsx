@@ -4,6 +4,7 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  Pin,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -257,6 +258,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
   const [promptInput, setPromptInput] = useState<string>('')
   const [chatBusy, setChatBusy] = useState<boolean>(false)
+  const [activeTurnBlind, setActiveTurnBlind] = useState<boolean | null>(null)
+  const [liveStreamText, setLiveStreamText] = useState<string>('')
+  const [liveStreamThought, setLiveStreamThought] = useState<string>('')
+  const [liveStreamTools, setLiveStreamTools] = useState<string[]>([])
+  const chatBusyRef = useRef<boolean>(false)
+  const activeTurnBlindRef = useRef<boolean | null>(null)
+  const activeTurnSessionKeyRef = useRef<string | null>(null)
   const [blindMessages, setBlindMessages] = useState<CompanionRenderedChatItem[]>([])
   const messages = isBlindMasked ? blindMessages : companionMessages
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
@@ -363,11 +371,68 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   }, [open, isBlindMasked, dataStatus?.offlineMode])
 
   useEffect(() => {
-    if (!open || messages.length === 0) return
+    chatBusyRef.current = chatBusy
+  }, [chatBusy])
+
+  useEffect(() => {
+    if (activeTurnBlindRef.current !== null && activeTurnBlindRef.current !== isBlindMasked) {
+      setLiveStreamText('')
+      setLiveStreamThought('')
+      setLiveStreamTools([])
+    }
+    if (!open) return
+    let active = true
+    let cleanup: (() => void) | null = null
+    void api
+      .listenSumiAgentStream((ev) => {
+        if (!active || !chatBusyRef.current) return
+        if (activeTurnBlindRef.current !== isBlindMasked) return
+        if (isBlindMasked && !ev.sessionKey.startsWith('blind:')) return
+        if (!isBlindMasked && ev.sessionKey.startsWith('blind:')) return
+        if (ev.kind === 'message_chunk' && ev.text) {
+          setLiveStreamText((prev) => prev + ev.text)
+        } else if (ev.kind === 'thought' && ev.text) {
+          setLiveStreamThought((prev) => (prev + ev.text).slice(-320))
+        } else if (ev.kind === 'tool_call') {
+          const tname = (ev.toolName ?? ev.text).trim()
+          if (tname) {
+            setLiveStreamTools((prev) => (prev.includes(tname) ? prev : [...prev, tname]))
+          }
+        }
+      })
+      .then((unlisten) => {
+        if (active) {
+          cleanup = unlisten
+        } else {
+          unlisten()
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      if (cleanup) cleanup()
+    }
+  }, [open, isBlindMasked])
+
+  useEffect(() => {
+    if (!open || !chatBusy) return
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, chatBusy])
+
+  useEffect(() => {
+    if (!open || (messages.length === 0 && !liveStreamText)) return
     window.requestAnimationFrame(() => {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
     })
-  }, [open, messages.length])
+  }, [open, messages.length, liveStreamText])
 
   useEffect(() => {
     if (!open || tab !== 'skills') return
@@ -394,6 +459,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       symbolContext: sendInBlind ? null : activePane.ticker,
     }
     appendMsg((prev) => [...prev, userMsg])
+    setLiveStreamText('')
+    setLiveStreamThought('')
+    setLiveStreamTools([])
+    activeTurnBlindRef.current = sendInBlind
+    activeTurnSessionKeyRef.current = sendInBlind ? null : 'copilot:daily_companion'
+    setActiveTurnBlind(sendInBlind)
+    chatBusyRef.current = true
     setChatBusy(true)
 
     try {
@@ -441,8 +513,20 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     } catch (err) {
       pushToast('error', `Lỗi Sumi Agent: ${String(err)}`)
     } finally {
+      chatBusyRef.current = false
+      activeTurnBlindRef.current = null
+      activeTurnSessionKeyRef.current = null
+      setActiveTurnBlind(null)
       setChatBusy(false)
+      setLiveStreamText('')
+      setLiveStreamThought('')
+      setLiveStreamTools([])
     }
+  }
+
+  const cancelActiveTurn = () => {
+    if (!chatBusy) return
+    void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
   }
 
   const handleCompanionChip = (chip: CompanionActionChipDto) => {
@@ -1081,6 +1165,42 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 </div>
               ))
             )}
+            {chatBusy && activeTurnBlind === isBlindMasked && (
+              <div
+                className="p-2.5 rounded-lg space-y-1.5 mr-3"
+                style={{
+                  backgroundColor: 'var(--tv-bg-chart)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] opacity-75">
+                  <span>🤖 Sumi Agent đang phân tích trực tiếp...</span>
+                  <span className="opacity-70">Nhấn Esc để dừng</span>
+                </div>
+                {liveStreamTools.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {liveStreamTools.map((t) => (
+                      <span
+                        key={t}
+                        className="px-1.5 py-0.5 rounded text-[9.5px] font-mono"
+                        style={{
+                          backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                          color: '#6b9bff',
+                        }}
+                      >
+                        ⚙ {t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {liveStreamThought && !liveStreamText && (
+                  <div className="text-[10px] italic opacity-70 truncate">
+                    💭 {liveStreamThought.trim()}
+                  </div>
+                )}
+                {liveStreamText && <FormattedAgentMarkdown text={liveStreamText} />}
+              </div>
+            )}
             <div ref={messagesEndRef} />
           </div>
 
@@ -1106,13 +1226,25 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 border: '1px solid var(--tv-border)',
               }}
             />
-            <button
-              type="submit"
-              disabled={chatBusy || !promptInput.trim()}
-              className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
-            >
-              <Send className="w-3.5 h-3.5" />
-            </button>
+            {chatBusy ? (
+              <button
+                type="button"
+                aria-label="Dừng lượt trả lời hiện tại (Esc)"
+                title="Dừng lượt trả lời (Esc)"
+                onClick={cancelActiveTurn}
+                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+              >
+                Dừng
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!promptInput.trim()}
+                className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+            )}
           </form>
         </div>
       )}
@@ -1440,25 +1572,41 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <div className="flex gap-1.5">
                 <button
                   type="button"
+                  disabled={skillBusy}
                   onClick={async () => {
-                    await api.agentReviewSkillProposal(prop.proposalId, true)
-                    await refreshSkillLab()
-                    pushToast('success', `Đã duyệt thăng cấp kỹ năng ${prop.skillName}!`)
+                    setSkillBusy(true)
+                    try {
+                      await api.agentReviewSkillProposal(prop.proposalId, true)
+                      await refreshSkillLab()
+                      pushToast('success', `Đã duyệt thăng cấp kỹ năng ${prop.skillName}!`)
+                    } catch (err) {
+                      pushToast('error', `Không thể duyệt đề xuất: ${String(err)}`)
+                    } finally {
+                      setSkillBusy(false)
+                    }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[10.5px] font-semibold disabled:opacity-50"
                 >
-                  <CheckCircle2 className="w-3 h-3" /> Duyệt
+                  <CheckCircle2 aria-hidden="true" className="w-3 h-3" /> Duyệt
                 </button>
                 <button
                   type="button"
+                  disabled={skillBusy}
                   onClick={async () => {
-                    await api.agentReviewSkillProposal(prop.proposalId, false)
-                    await refreshSkillLab()
-                    pushToast('info', `Đã bác bỏ đề xuất ${prop.skillName}`)
+                    setSkillBusy(true)
+                    try {
+                      await api.agentReviewSkillProposal(prop.proposalId, false)
+                      await refreshSkillLab()
+                      pushToast('info', `Đã bác bỏ đề xuất ${prop.skillName}`)
+                    } catch (err) {
+                      pushToast('error', `Không thể bác bỏ đề xuất: ${String(err)}`)
+                    } finally {
+                      setSkillBusy(false)
+                    }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold disabled:opacity-50"
                 >
-                  <XCircle className="w-3 h-3" /> Bác bỏ
+                  <XCircle aria-hidden="true" className="w-3 h-3" /> Bác bỏ
                 </button>
               </div>
             </div>
@@ -1469,43 +1617,212 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             <div className="font-bold text-[10.5px] uppercase opacity-75">
               Kho Kỹ Năng Hiện Hành ({skillSnap?.skills.length ?? 14})
             </div>
-            {(skillSnap?.skills ?? []).map((sk) => (
-              <div
-                key={sk.name}
-                className="p-2 rounded flex items-center justify-between gap-2"
-                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
-              >
-                <button
-                  type="button"
-                  onClick={() => void api.agentViewSkill(sk.name).then(setViewingSkill)}
-                  className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1"
-                  style={{ color: 'var(--tv-text-primary)' }}
+            {(skillSnap?.skills ?? []).map((sk) => {
+              const tel = (skillSnap?.curatorTelemetry ?? []).find((t) => t.skillName === sk.name)
+              const isPinned = Boolean(tel?.pinned)
+              const curatorState = tel?.curatorState ?? 'active'
+              return (
+                <div
+                  key={sk.name}
+                  className="p-2 rounded flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
                 >
-                  <div className="font-semibold text-[10.5px] truncate">
-                    {sk.name}{' '}
-                    <span className="text-[9px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF]">{sk.tier}</span>
-                  </div>
-                  <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
-                    {sk.description.replace(/`/g, '')}
-                  </div>
-                </button>
-                {sk.tier === 'learned' && (
                   <button
                     type="button"
-                    onClick={async () => {
-                      await api.agentRollbackLearnedSkill(sk.name)
-                      await refreshSkillLab()
-                      pushToast('info', `Đã hoàn tác SHA-256 kỹ năng ${sk.name}`)
-                    }}
-                    className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer shrink-0 flex items-center gap-0.5"
-                    title="Hoàn tác 1 chạm qua .skill_ledger.jsonl"
+                    onClick={() =>
+                      void api
+                        .agentViewSkill(sk.name)
+                        .then(setViewingSkill)
+                        .catch((err) => pushToast('error', `Không thể mở kỹ năng: ${String(err)}`))
+                    }
+                    className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1"
+                    style={{ color: 'var(--tv-text-primary)' }}
                   >
-                    <RotateCcw className="w-3 h-3" /> Undo
+                    <div className="font-semibold text-[10.5px] truncate flex items-center gap-1">
+                      <span className="truncate">{sk.name}</span>
+                      <span className="text-[9px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF] shrink-0">
+                        {sk.tier}
+                      </span>
+                      {sk.tier === 'learned' && isPinned && (
+                        <span className="text-[9px] px-1 py-0.5 rounded bg-[#089981]/20 text-[#089981] shrink-0">
+                          Đã ghim
+                        </span>
+                      )}
+                      {sk.tier === 'learned' && !isPinned && curatorState === 'stale' && (
+                        <span className="text-[9px] px-1 py-0.5 rounded bg-[#F59E0B]/20 text-[#F59E0B] shrink-0">
+                          Ít dùng
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {sk.description.replace(/`/g, '')}
+                      {tel && tel.useCount > 0 ? ` · ${tel.useCount} lượt` : ''}
+                    </div>
                   </button>
-                )}
-              </div>
-            ))}
+                  {sk.tier === 'learned' && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={skillBusy}
+                        aria-pressed={isPinned}
+                        aria-label={`Ghim kỹ năng ${sk.name}`}
+                        onClick={async () => {
+                          setSkillBusy(true)
+                          try {
+                            await api.agentPinLearnedSkill(sk.name, !isPinned)
+                            await refreshSkillLab()
+                            pushToast(
+                              'success',
+                              !isPinned
+                                ? `Đã ghim bảo vệ kỹ năng ${sk.name}`
+                                : `Đã bỏ ghim kỹ năng ${sk.name}`,
+                            )
+                          } catch (err) {
+                            pushToast('error', `Không thể ghim kỹ năng: ${String(err)}`)
+                          } finally {
+                            setSkillBusy(false)
+                          }
+                        }}
+                        className={`px-1.5 py-1 rounded text-[9.5px] font-semibold border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50 ${
+                          isPinned
+                            ? 'bg-[#089981]/25 text-[#089981]'
+                            : 'bg-[#2962FF]/15 text-[#2962FF]'
+                        }`}
+                        title={isPinned ? 'Bỏ ghim kỹ năng' : 'Ghim bảo vệ kỹ năng khỏi lưu trữ tự động'}
+                      >
+                        <Pin aria-hidden="true" className="w-3 h-3" /> Ghim
+                      </button>
+                      {!isPinned && curatorState === 'stale' && (
+                        <button
+                          type="button"
+                          disabled={skillBusy}
+                          aria-label={`Khôi phục kỹ năng ${sk.name}`}
+                          onClick={async () => {
+                            setSkillBusy(true)
+                            try {
+                              await api.agentRestoreLearnedSkill(sk.name)
+                              await refreshSkillLab()
+                              pushToast('success', `Đã khôi phục kỹ năng ${sk.name} về trạng thái đang bật`)
+                            } catch (err) {
+                              pushToast('error', `Không thể khôi phục kỹ năng: ${String(err)}`)
+                            } finally {
+                              setSkillBusy(false)
+                            }
+                          }}
+                          className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                          title="Khôi phục kỹ năng về trạng thái đang bật"
+                        >
+                          Khôi phục
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={skillBusy}
+                        onClick={async () => {
+                          setSkillBusy(true)
+                          try {
+                            await api.agentRollbackLearnedSkill(sk.name)
+                            await refreshSkillLab()
+                            pushToast('info', `Đã hoàn tác SHA-256 kỹ năng ${sk.name}`)
+                          } catch (err) {
+                            pushToast('error', `Không thể hoàn tác kỹ năng: ${String(err)}`)
+                          } finally {
+                            setSkillBusy(false)
+                          }
+                        }}
+                        className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                        title="Hoàn tác 1 chạm qua .skill_ledger.jsonl"
+                      >
+                        <RotateCcw aria-hidden="true" className="w-3 h-3" /> Undo
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
+
+          {(skillSnap?.archivedSkills ?? []).length > 0 && (
+            <div className="space-y-1 pt-1">
+              <div className="font-bold text-[10.5px] uppercase opacity-75">
+                Kỹ Năng Đã Lưu Trữ 0-LLM ({skillSnap?.archivedSkills?.length ?? 0})
+              </div>
+              {(skillSnap?.archivedSkills ?? []).map((sk) => (
+                <div
+                  key={`archived-${sk.name}`}
+                  className="p-2 rounded flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px dashed var(--tv-border)' }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void api
+                        .agentViewSkill(sk.name)
+                        .then(setViewingSkill)
+                        .catch((err) => pushToast('error', `Không thể mở kỹ năng lưu trữ: ${String(err)}`))
+                    }
+                    className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1 opacity-80"
+                    style={{ color: 'var(--tv-text-primary)' }}
+                  >
+                    <div className="font-semibold text-[10.5px] truncate">
+                      {sk.name}{' '}
+                      <span className="text-[9px] px-1 py-0.5 rounded bg-[#64748B]/25 text-[#94A3B8]">
+                        archived
+                      </span>
+                    </div>
+                    <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {sk.description.replace(/`/g, '')}
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={skillBusy}
+                      aria-label={`Khôi phục kỹ năng ${sk.name}`}
+                      onClick={async () => {
+                        setSkillBusy(true)
+                        try {
+                          await api.agentRestoreLearnedSkill(sk.name)
+                          await refreshSkillLab()
+                          pushToast('success', `Đã khôi phục 1 chạm kỹ năng ${sk.name}!`)
+                        } catch (err) {
+                          pushToast('error', `Không thể khôi phục kỹ năng: ${String(err)}`)
+                        } finally {
+                          setSkillBusy(false)
+                        }
+                      }}
+                      className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      title="Khôi phục 1 chạm về kho kỹ năng đang bật"
+                    >
+                      Khôi phục
+                    </button>
+                    <button
+                      type="button"
+                      disabled={skillBusy}
+                      aria-pressed={false}
+                      aria-label={`Ghim kỹ năng ${sk.name}`}
+                      onClick={async () => {
+                        setSkillBusy(true)
+                        try {
+                          await api.agentPinLearnedSkill(sk.name, true)
+                          await refreshSkillLab()
+                          pushToast('success', `Đã khôi phục và ghim kỹ năng ${sk.name}!`)
+                        } catch (err) {
+                          pushToast('error', `Không thể ghim kỹ năng: ${String(err)}`)
+                        } finally {
+                          setSkillBusy(false)
+                        }
+                      }}
+                      className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#2962FF]/15 text-[#2962FF] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      title="Ghim và kích hoạt lại kỹ năng"
+                    >
+                      <Pin aria-hidden="true" className="w-3 h-3" /> Ghim
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {viewingSkill && (
             <div

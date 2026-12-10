@@ -608,7 +608,7 @@ export interface WorkspaceState {
       | CompanionRenderedChatItem[]
       | ((prev: CompanionRenderedChatItem[]) => CompanionRenderedChatItem[]),
   ) => void
-  refreshCompanionData: (dispatchDueNotifications?: boolean) => Promise<void>
+  refreshCompanionData: (dispatchDueNotifications?: boolean) => Promise<boolean>
   dismissDueCompanionReminder: (reminderId: string) => Promise<void>
   syncRealPortfolioNow: (forceFull?: boolean) => Promise<void>
   maybeRunPostAtcPersonalFillSync: () => Promise<boolean>
@@ -2797,12 +2797,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshCompanionData: async (dispatchDueNotifications = false) => {
     try {
       const asOf = get().yumekoAsOf
+      let pfOk = false
+      let routineOk = false
       const [pf, forensics, routine] = await Promise.all([
-        api.companionGetRealPortfolioShield(asOf).catch(() => null),
+        api
+          .companionGetRealPortfolioShield(asOf)
+          .then((v) => {
+            pfOk = true
+            return v
+          })
+          .catch(() => null),
         api.companionGetForensicsReport({ asOf }).catch(() => null),
         api
           .companionGetRoutineStatus({
             dispatchDueNotifications,
+          })
+          .then((v) => {
+            routineOk = true
+            return v
           })
           .catch(() => null),
       ])
@@ -2860,8 +2872,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           }
         }
       }
+      return pfOk && routineOk
     } catch {
       // ignore transient companion load errors
+      return false
     }
   },
 
@@ -2901,16 +2915,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (ictMins === null || ictMins < 15 * 60 + 10) return false
     if (st.lastPostAtcPersonalSyncDate === routine.tradingDate) return false
 
-    set({
-      lastPostAtcPersonalSyncDate: routine.tradingDate,
-      syncingRealPortfolio: true,
-    })
+    set({ syncingRealPortfolio: true })
     try {
       await api.companionSyncRealPortfolio({
         forceFull: false,
         backfillCandles: false,
       })
-      await get().refreshCompanionData(false)
+      const refreshedOk = await get().refreshCompanionData(false)
+      if (!refreshedOk) {
+        return false
+      }
+      set({ lastPostAtcPersonalSyncDate: routine.tradingDate })
       const afterChk = get().companionRoutineStatus?.checklist
       if (afterChk && afterChk.todayNewFillsCount > 0 && !afterChk.eod5sChoice) {
         set({ companionCard: 'checklist' })
