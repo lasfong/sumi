@@ -4188,6 +4188,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-lab"
+version = "3.5.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sumi-agent-memory",
+ "sumi-core",
+ "sumi-data",
+ "sumi-yumeko-bridge",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "uuid",
+]
+
+[[package]]
 name = "sumi-yumeko-bridge"
 version = "3.5.0"
 dependencies = [

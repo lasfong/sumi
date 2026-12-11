@@ -8,6 +8,7 @@ members = [
     "crates/sumi-agent-acp",
     "crates/sumi-cli",
     "crates/sumi-desktop",
+    "crates/sumi-lab",
 ]
 
 [workspace.package]
