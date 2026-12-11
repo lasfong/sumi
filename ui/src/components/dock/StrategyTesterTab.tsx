@@ -136,7 +136,13 @@ const QMV_PORTFOLIO_GROUPS: Array<{ value: string; label: string }> = [
   { value: 'QMV:SECTOR:UTILITIES_DEFENSIVE', label: 'Ngành: Điện / Nước / Bảo hiểm / Dược' },
 ]
 
-function EquityAndDrawdownChart({ points }: { points: StrategyEquityPointDto[] }) {
+function EquityAndDrawdownChart({
+  points,
+  referencePoints,
+}: {
+  points: StrategyEquityPointDto[]
+  referencePoints?: StrategyEquityPointDto[]
+}) {
   if (points.length < 2) {
     return (
       <div className="flex items-center justify-center h-full text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -150,18 +156,26 @@ function EquityAndDrawdownChart({ points }: { points: StrategyEquityPointDto[] }
   const ddH = 42
   const padX = 8
 
-  const eqs = points.map((p) => p.equity)
+  const hasRef = Boolean(referencePoints && referencePoints.length >= 2)
+  const eqs = hasRef
+    ? [...points.map((p) => p.equity), ...referencePoints!.map((p) => p.equity)]
+    : points.map((p) => p.equity)
   const minEq = Math.min(...eqs)
   const maxEq = Math.max(...eqs)
   const eqSpan = Math.max(1e-6, maxEq - minEq)
   const minDd = Math.min(...points.map((p) => p.underwaterPct), -1)
 
-  const toX = (i: number) => padX + (i / (points.length - 1)) * (w - padX * 2)
+  const toX = (i: number, len = points.length) => padX + (i / Math.max(1, len - 1)) * (w - padX * 2)
   const toEqY = (v: number) => 6 + (1 - (v - minEq) / eqSpan) * (eqH - 12)
   const toDdY = (pct: number) => eqH + 8 + (Math.min(0, pct) / minDd) * (ddH - 6)
 
   const eqLine = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toEqY(p.equity).toFixed(1)}`).join(' ')
   const eqArea = `${eqLine} L${toX(points.length - 1).toFixed(1)},${eqH} L${toX(0).toFixed(1)},${eqH} Z`
+  const refLine = hasRef
+    ? referencePoints!
+        .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i, referencePoints!.length).toFixed(1)},${toEqY(p.equity).toFixed(1)}`)
+        .join(' ')
+    : null
 
   const ddLine = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toDdY(p.underwaterPct).toFixed(1)}`).join(' ')
   const ddArea = `M${toX(0).toFixed(1)},${eqH + 8} ${ddLine.slice(1)} L${toX(points.length - 1).toFixed(1)},${eqH + 8} Z`
@@ -178,6 +192,16 @@ function EquityAndDrawdownChart({ points }: { points: StrategyEquityPointDto[] }
         </linearGradient>
       </defs>
       <path d={eqArea} fill="url(#sumiEqGrad)" />
+      {refLine && (
+        <path
+          d={refLine}
+          fill="none"
+          stroke="#F59E0B"
+          strokeWidth="1.35"
+          strokeDasharray="4 3"
+          opacity="0.9"
+        />
+      )}
       <path d={eqLine} fill="none" stroke={strokeColor} strokeWidth="1.8" />
       <line x1={padX} y1={eqH + 8} x2={w - padX} y2={eqH + 8} stroke="var(--tv-border)" strokeWidth="1" />
       <path d={ddArea} fill="rgba(242, 54, 69, 0.28)" />
@@ -297,7 +321,7 @@ export const StrategyTesterTab: React.FC = () => {
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
 
-  const [preset, setPreset] = useState<StrategyPresetSlug>('qmv_s1')
+  const [preset, setPreset] = useState<StrategyPresetSlug>(() => agentBacktestSync?.preset ?? 'qmv_s1')
   const [direction, setDirection] = useState<'long' | 'short' | 'both'>('long')
   const [signalCatalog, setSignalCatalog] = useState<SignalCatalogItemDto[]>([])
 
@@ -449,7 +473,7 @@ export const StrategyTesterTab: React.FC = () => {
   const [running, setRunning] = useState<
     'bt' | 'wfo' | 'mc' | 'pf' | 'sweep' | 'battle' | 'export' | 'ablation' | 'six_part' | 'deriv' | null
   >(null)
-  const [btResult, setBtResult] = useState<StrategyBacktestResponse | null>(null)
+  const [btResult, setBtResult] = useState<StrategyBacktestResponse | null>(() => agentBacktestSync?.result ?? null)
   const [wfoResult, setWfoResult] = useState<WalkForwardResponse | null>(null)
   const [mcResult, setMcResult] = useState<MonteCarloResponse | null>(null)
   const [sweepResult, setSweepResult] = useState<ParameterSweepResponseDto | null>(null)
@@ -458,6 +482,11 @@ export const StrategyTesterTab: React.FC = () => {
   const [wfoFolds, setWfoFolds] = useState('5')
   const [wfoIsRatio, setWfoIsRatio] = useState('70')
   const [wfoAnchored, setWfoAnchored] = useState(false)
+  const [ablationMode, setAblationMode] = useState<'stack' | 'leave_one_out'>('stack')
+  // Mũi A Opt-In Experimental Dials (strictly default false until owner approval)
+  const [enforceMax2ZoneTouches, setEnforceMax2ZoneTouches] = useState(false)
+  const [skipAfter3BarDirectionalRun, setSkipAfter3BarDirectionalRun] = useState(false)
+  const [s11RelaxHtfBiasOnSweep, setS11RelaxHtfBiasOnSweep] = useState(false)
 
   const upperTicker = activePane.ticker.toUpperCase()
   const isVn30f = upperTicker.includes('VN30F') || upperTicker.includes('VN301!')
@@ -569,6 +598,9 @@ export const StrategyTesterTab: React.FC = () => {
       cutHalfRescueOnSupportBreak: isQmvPreset && cutHalfRescueEnabled,
       medioKeylevelTrailing: isQmvPreset && medioKeylevelTrail,
       autoBreakevenAt1r: autoBreakeven1R || isVn30f,
+      enforceMax2ZoneTouches,
+      skipAfter3barDirectionalRun: skipAfter3BarDirectionalRun,
+      s11RelaxHtfBiasOnSweep,
       customRules:
         preset === 'custom'
           ? {
@@ -752,6 +784,7 @@ export const StrategyTesterTab: React.FC = () => {
         ltfInterval: effectiveLtf as '15m' | '5m' | '1h' | '1D',
         htfInterval: effectiveHtf as '1H' | '15m' | '1D' | '1W',
         initialNav: Number(initialCash) || 500_000_000,
+        s11RelaxHtfBiasOnSweep,
         fromTimestampMs: parseDateStartMs(fromDate),
         toTimestampMs: parseDateEndMs(toDate),
       })
@@ -1338,6 +1371,48 @@ export const StrategyTesterTab: React.FC = () => {
               <label className="inline-flex items-center gap-1 cursor-pointer select-none" style={{ color: 'var(--tv-text-secondary)' }} title="Tự dời cắt lỗ về Hòa vốn (Breakeven) khi đạt +1R">
                 <input type="checkbox" checked={autoBreakeven1R} onChange={(e) => setAutoBreakeven1R(e.target.checked)} className="m-0" />
                 <span>BE +1R</span>
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1 cursor-pointer select-none"
+                style={{ color: enforceMax2ZoneTouches ? '#F59E0B' : 'var(--tv-text-secondary)' }}
+                title="Dial Mũi A (Opt-in): Quá Tam Ba Bận — ưu tiên vùng hỗ trợ / Flip Zone chạm lần 1–2, từ chối vùng đã chạm >= 3 lần trên S1, S8, S9, S10"
+              >
+                <input
+                  type="checkbox"
+                  checked={enforceMax2ZoneTouches}
+                  onChange={(e) => setEnforceMax2ZoneTouches(e.target.checked)}
+                  className="m-0"
+                />
+                <span>Quá Tam Ba Bận (≤2 chạm)</span>
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1 cursor-pointer select-none"
+                style={{ color: skipAfter3BarDirectionalRun ? '#F59E0B' : 'var(--tv-text-secondary)' }}
+                title="Dial Mũi A (Opt-in): Bỏ qua tín hiệu mua đuổi cùng chiều khi giá đóng cửa tăng nóng 3 phiên liên tiếp (>= 2.2 ATR) sát vùng cản"
+              >
+                <input
+                  type="checkbox"
+                  checked={skipAfter3BarDirectionalRun}
+                  onChange={(e) => setSkipAfter3BarDirectionalRun(e.target.checked)}
+                  className="m-0"
+                />
+                <span>Chống đuổi 3 phiên (≥2.2 ATR)</span>
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1 cursor-pointer select-none"
+                style={{ color: s11RelaxHtfBiasOnSweep ? '#F59E0B' : 'var(--tv-text-secondary)' }}
+                title="Dial Mũi A (Opt-in): Trên S11 (VN30F1M / T+0), cho phép đảo chiều khi có Liquidity Sweep + 123BO (Room >= 1.5R) không cần chờ HTF Medio lật pha trễ"
+              >
+                <input
+                  type="checkbox"
+                  checked={s11RelaxHtfBiasOnSweep}
+                  onChange={(e) => setS11RelaxHtfBiasOnSweep(e.target.checked)}
+                  className="m-0"
+                />
+                <span>S11 Sweep + 123BO (≥1.5R)</span>
               </label>
 
               {(preset === 'qmv_s1' || useSupportStop) && (
@@ -1952,6 +2027,50 @@ export const StrategyTesterTab: React.FC = () => {
                     {ts ? `${ts.avg_bars_held.toFixed(1)}p · ${(ts.total_fees_and_tax / 1e6).toFixed(1)}tr` : '—'}
                   </div>
                 </div>
+                <div>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>Phí / Lợi thế gộp</div>
+                  <div className="font-bold text-[11.5px]">
+                    {!ts || ts.num_trades === 0 ? (
+                      '—'
+                    ) : ts.cost_to_gross_edge_pct == null || (ts.gross_profit_before_costs ?? 0) <= 1e-9 ? (
+                      <span style={{ color: 'var(--tv-down)' }}>Âm trước phí</span>
+                    ) : (
+                      <span
+                        style={{
+                          color:
+                            ts.cost_to_gross_edge_pct < 35
+                              ? 'var(--tv-up)'
+                              : ts.cost_to_gross_edge_pct <= 65
+                                ? 'var(--tv-warn-text)'
+                                : 'var(--tv-down)',
+                        }}
+                      >
+                        {ts.cost_to_gross_edge_pct.toFixed(1)}%
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ color: 'var(--tv-text-secondary)' }}>DSR (Độ tin cậy Sharpe)</div>
+                  <div className="font-bold text-[11.5px]">
+                    {ts?.deflated_sharpe_prob_pct != null ? (
+                      <span
+                        style={{
+                          color:
+                            ts.deflated_sharpe_prob_pct >= 75
+                              ? 'var(--tv-up)'
+                              : ts.deflated_sharpe_prob_pct >= 50
+                                ? 'var(--tv-warn-text)'
+                                : 'var(--tv-down)',
+                        }}
+                      >
+                        {ts.deflated_sharpe_prob_pct.toFixed(1)}%
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
             {btResult?.openPosition?.tranches && btResult.openPosition.tranches.length > 0 && (
@@ -2029,52 +2148,140 @@ export const StrategyTesterTab: React.FC = () => {
 
         {view === 'ablation' && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
-              <span style={{ color: 'var(--tv-text-secondary)' }}>
-                Kiểm định Tách lớp (Ablation): tắt lần lượt từng bộ lọc kỷ luật QMV × Medio × Nukida để đo giá trị đóng góp thực.
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span style={{ color: 'var(--tv-text-secondary)' }}>Chế độ giải phẫu:</span>
+                <button
+                  type="button"
+                  onClick={() => setAblationMode('stack')}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+                  style={{
+                    backgroundColor: ablationMode === 'stack' ? '#2962FF' : 'var(--tv-bg-panel)',
+                    borderColor: ablationMode === 'stack' ? '#2962FF' : 'var(--tv-border)',
+                    color: ablationMode === 'stack' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                  }}
+                >
+                  Cộng dần từng lớp (Rule Stack)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAblationMode('leave_one_out')}
+                  className="px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+                  style={{
+                    backgroundColor: ablationMode === 'leave_one_out' ? '#2962FF' : 'var(--tv-bg-panel)',
+                    borderColor: ablationMode === 'leave_one_out' ? '#2962FF' : 'var(--tv-border)',
+                    color: ablationMode === 'leave_one_out' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                  }}
+                >
+                  Tắt thử từng cổng (Leave-One-Out)
+                </button>
+              </div>
               <button
                 type="button"
                 disabled={running !== null}
                 onClick={() => void handleRunAblation()}
                 className="px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
               >
-                {running === 'ablation' ? 'Đang tách lớp...' : 'Chạy Ablation 5 Biến Thể'}
+                {running === 'ablation' ? 'Đang tách lớp...' : 'Chạy Giải Phẫu Quy Tắc (Ablation)'}
               </button>
             </div>
             {!ablationResult ? (
               <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                Nhấn "Chạy Ablation 5 Biến Thể" để kiểm chứng đóng góp của Cổng VNINDEX, Cổng RR &gt; 1.0, Chặn lãi Lai và Time-Stop T+4.
+                Nhấn &quot;Chạy Giải Phẫu Quy Tắc (Ablation)&quot; để xem bậc thang cộng dần 6 lớp (Naked Trigger → Cấu trúc → VPA → Cổng VNINDEX → Thoát lệnh → Dial mới) hoặc tắt thử từng cổng.
               </div>
             ) : (
-              <table className="tv-table tabular-nums">
-                <thead>
-                  <tr>
-                    <th scope="col">Cấu hình Kiểm định</th>
-                    <th scope="col" className="text-right">LN Ròng %</th>
-                    <th scope="col" className="text-right">Chênh lệch vs Đầy đủ</th>
-                    <th scope="col" className="text-right">Max DD</th>
-                    <th scope="col" className="text-right">Win% (Lệnh)</th>
-                    <th scope="col" className="text-right">PF</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ablationResult.variants.map((v) => (
-                    <tr key={v.variantId}>
-                      <td className="font-semibold">{v.labelVi}</td>
-                      <td className="text-right font-bold" style={{ color: v.totalReturnPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
-                        {v.totalReturnPct >= 0 ? '+' : ''}{v.totalReturnPct.toFixed(2)}%
-                      </td>
-                      <td className="text-right" style={{ color: v.deltaReturnVsFullPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
-                        {v.deltaReturnVsFullPct >= 0 ? '+' : ''}{v.deltaReturnVsFullPct.toFixed(2)}%
-                      </td>
-                      <td className="text-right text-[#F23645]">-{v.maxDrawdownPct.toFixed(2)}%</td>
-                      <td className="text-right">{v.winRatePct.toFixed(1)}% ({v.numTrades})</td>
-                      <td className="text-right">{v.profitFactor != null ? v.profitFactor.toFixed(2) : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              (() => {
+                const useStack =
+                  ablationMode === 'stack' &&
+                  Array.isArray(ablationResult.stackSteps) &&
+                  ablationResult.stackSteps.length > 0
+                const rows = useStack ? ablationResult.stackSteps! : ablationResult.variants
+                const maxPf = Math.max(
+                  1.5,
+                  ...rows.map((r) => (r.profitFactor != null && Number.isFinite(r.profitFactor) ? r.profitFactor : 0)),
+                )
+                return (
+                  <table className="tv-table tabular-nums">
+                    <thead>
+                      <tr>
+                        <th scope="col">{useStack ? 'Bậc thang Cộng dần Quy tắc (Rule Stack)' : 'Cấu hình Tắt thử (Leave-One-Out)'}</th>
+                        <th scope="col" className="text-right">LN Ròng %</th>
+                        <th scope="col" className="text-right">{useStack ? 'Δ LN vs Bậc trước' : 'Δ LN vs Đầy đủ'}</th>
+                        <th scope="col" className="text-right">Δ PF / Δ Sharpe</th>
+                        <th scope="col" className="text-right">Max DD</th>
+                        <th scope="col" className="text-right">Số lệnh (Win%)</th>
+                        <th scope="col" className="min-w-[140px]">Thanh PF / Sharpe</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((v, idx) => {
+                        const dRet = useStack ? (v.deltaReturnVsPrevPct ?? 0) : v.deltaReturnVsFullPct
+                        const dPf = v.deltaPfVsPrev ?? null
+                        const dSh = v.deltaSharpeVsPrev ?? null
+                        const pfVal = v.profitFactor != null && Number.isFinite(v.profitFactor) ? v.profitFactor : 0
+                        const barWidthPct = Math.max(4, Math.min(100, (pfVal / maxPf) * 100))
+                        const isFirstStep = useStack && idx === 0
+                        return (
+                          <tr key={v.variantId}>
+                            <td className="font-semibold">{v.labelVi}</td>
+                            <td className="text-right font-bold" style={{ color: v.totalReturnPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                              {v.totalReturnPct >= 0 ? '+' : ''}{v.totalReturnPct.toFixed(2)}%
+                            </td>
+                            <td
+                              className="text-right font-semibold"
+                              style={{
+                                color: isFirstStep
+                                  ? 'var(--tv-text-secondary)'
+                                  : dRet >= 0
+                                    ? 'var(--tv-up)'
+                                    : 'var(--tv-down)',
+                              }}
+                            >
+                              {isFirstStep ? 'Gốc' : `${dRet >= 0 ? '+' : ''}${dRet.toFixed(2)}%`}
+                            </td>
+                            <td className="text-right text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                              {isFirstStep ? (
+                                '—'
+                              ) : (
+                                <>
+                                  <span style={{ color: dPf == null ? undefined : dPf >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                                    {dPf != null ? `${dPf >= 0 ? '+' : ''}${dPf.toFixed(2)}` : '—'}
+                                  </span>
+                                  {' / '}
+                                  <span style={{ color: dSh == null ? undefined : dSh >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                                    {dSh != null ? `${dSh >= 0 ? '+' : ''}${dSh.toFixed(2)}` : '—'}
+                                  </span>
+                                </>
+                              )}
+                            </td>
+                            <td className="text-right text-[#F23645]">-{v.maxDrawdownPct.toFixed(2)}%</td>
+                            <td className="text-right">
+                              <strong>{v.numTrades}</strong> lệnh ({v.winRatePct.toFixed(1)}%)
+                            </td>
+                            <td>
+                              <div className="flex items-center gap-1.5">
+                                <div className="flex-1 h-2 rounded overflow-hidden" style={{ backgroundColor: 'var(--tv-hover)' }}>
+                                  <div
+                                    className="h-full rounded"
+                                    style={{
+                                      width: `${barWidthPct.toFixed(1)}%`,
+                                      backgroundColor: pfVal >= 1.25 ? '#089981' : pfVal >= 1.0 ? '#F59E0B' : '#F23645',
+                                    }}
+                                  />
+                                </div>
+                                <span className="text-[10.5px] whitespace-nowrap">
+                                  PF {v.profitFactor != null ? v.profitFactor.toFixed(2) : '—'} · SR{' '}
+                                  {v.sharpeRatio != null ? v.sharpeRatio.toFixed(2) : '—'}
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )
+              })()
             )}
           </div>
         )}
@@ -2576,9 +2783,48 @@ export const StrategyTesterTab: React.FC = () => {
                       {wfoResult.stitchedOosTearsheet.total_return_pct.toFixed(2)}%
                     </strong>
                   </span>
+                  {wfoResult.fullWindowIllusionReturnPct != null && (
+                    <span>
+                      Ảo giác Tối ưu Toàn kỳ:{' '}
+                      <strong className="text-[#F59E0B]">
+                        {wfoResult.fullWindowIllusionReturnPct >= 0 ? '+' : ''}
+                        {wfoResult.fullWindowIllusionReturnPct.toFixed(2)}%
+                      </strong>
+                    </span>
+                  )}
+                  <span>
+                    Độ suy hao ngoài mẫu (Degradation %):{' '}
+                    <strong
+                      style={{
+                        color:
+                          wfoResult.returnDegradationPct == null
+                            ? 'var(--tv-text-secondary)'
+                            : wfoResult.returnDegradationPct <= 35
+                              ? 'var(--tv-up)'
+                              : wfoResult.returnDegradationPct <= 65
+                                ? 'var(--tv-warn-text)'
+                                : 'var(--tv-down)',
+                      }}
+                    >
+                      {wfoResult.returnDegradationPct != null
+                        ? `${wfoResult.returnDegradationPct.toFixed(1)}%`
+                        : '—'}
+                    </strong>
+                  </span>
                 </div>
-                <div className="h-[118px] rounded p-1.5" style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}>
-                  <EquityAndDrawdownChart points={wfoResult.stitchedOosCurve} />
+                <div className="rounded p-1.5" style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}>
+                  {wfoResult.fullWindowBestIsCurve && wfoResult.fullWindowBestIsCurve.length >= 2 && (
+                    <div className="flex items-center justify-end gap-3 text-[10px] px-1 pb-0.5" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <span>━ Stitched Blind OOS</span>
+                      <span className="text-[#F59E0B]">┅ Ảo giác Tối ưu Toàn kỳ (Full-IS)</span>
+                    </div>
+                  )}
+                  <div className="h-[112px]">
+                    <EquityAndDrawdownChart
+                      points={wfoResult.stitchedOosCurve}
+                      referencePoints={wfoResult.fullWindowBestIsCurve}
+                    />
+                  </div>
                 </div>
                 {/* Full Per-Fold Breakdown Table */}
                 {wfoResult.folds.length > 0 && (
@@ -2717,7 +2963,56 @@ export const StrategyTesterTab: React.FC = () => {
                 Nhấn "Chạy Quét Lưới Tham Số" để tự động so sánh các tổ hợp tham số cho chiến lược đang chọn.
               </div>
             ) : (
-              <table className="tv-table tabular-nums">
+              <>
+                {(() => {
+                  const rets = sweepResult.variants.map((v) => v.tearsheet.total_return_pct).sort((a, b) => a - b)
+                  const totalV = sweepResult.plateau?.total_variants ?? rets.length
+                  const profV =
+                    sweepResult.plateau?.profitable_variants ?? rets.filter((r) => r > 0).length
+                  const profPct =
+                    sweepResult.plateau?.profitable_variants_pct ??
+                    (totalV > 0 ? (profV / totalV) * 100 : 0)
+                  const mid = Math.floor(rets.length / 2)
+                  const fallbackMedian =
+                    rets.length === 0
+                      ? 0
+                      : rets.length % 2 === 0
+                        ? 0.5 * (rets[mid - 1] + rets[mid])
+                        : rets[mid]
+                  const medianRet = sweepResult.plateau?.median_return_pct ?? fallbackMedian
+                  const passed =
+                    sweepResult.plateau?.plateau_passed ?? (profPct >= 65 && medianRet > 0)
+
+                  return (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded text-[11px] tabular-nums"
+                      style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+                    >
+                      <span>
+                        Độ bền Cao nguyên (Plateau):{' '}
+                        <strong>
+                          {profV}/{totalV} cấu hình có lãi ({profPct.toFixed(1)}%)
+                        </strong>{' '}
+                        · Trung vị{' '}
+                        <strong style={{ color: medianRet >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                          {medianRet >= 0 ? '+' : ''}
+                          {medianRet.toFixed(2)}%
+                        </strong>
+                      </span>
+                      <span
+                        className="px-2 py-0.5 rounded text-[10px] font-bold"
+                        style={
+                          passed
+                            ? { backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }
+                            : { backgroundColor: 'rgba(242, 54, 69, 0.16)', color: '#F23645' }
+                        }
+                      >
+                        {passed ? 'CAO NGUYÊN BỀN (>=65%)' : 'CẢNH BÁO ĐỈNH NHỌN (<65%)'}
+                      </span>
+                    </div>
+                  )
+                })()}
+                <table className="tv-table tabular-nums">
                 <thead>
                   <tr>
                     <th scope="col">#</th>
@@ -2754,6 +3049,7 @@ export const StrategyTesterTab: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              </>
             )}
           </div>
         )}

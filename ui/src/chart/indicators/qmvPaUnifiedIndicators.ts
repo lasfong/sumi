@@ -1308,6 +1308,7 @@ export interface MedioStructureBarPointTs {
   inNoMansLand: boolean
   impulseLegCount: number
   lateTrendParadoxWarning: boolean
+  keylevelTouches: number
 }
 
 /**
@@ -1329,6 +1330,8 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
 
   let flipZoneLevel: number | null = null
   let impulseLegCount = 0
+  let keylevelTouches = 0
+  let lastKeylevelTouchBar: number | null = null
 
   let pendingUpBreak: { brkIdx: number; oldPeak: number; candTrough: number; firstHi: number } | null = null
   let pendingDnBreak: { brkIdx: number; oldTrough: number; candPeak: number; firstLo: number } | null = null
@@ -1372,6 +1375,8 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       if (c.close > pendingUpBreak.oldPeak) {
         flipZoneLevel = pendingUpBreak.oldPeak
         impKeylevel = pendingUpBreak.candTrough
+        keylevelTouches = 0
+        lastKeylevelTouchBar = null
         activePeak = Math.max(pendingUpBreak.firstHi, effHigh)
         candTroughSincePeak = effLow
         if (trend !== 'uptrend') {
@@ -1392,6 +1397,8 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       if (c.close < pendingDnBreak.oldTrough) {
         flipZoneLevel = pendingDnBreak.oldTrough
         impKeylevel = pendingDnBreak.candPeak
+        keylevelTouches = 0
+        lastKeylevelTouchBar = null
         activeTrough = Math.min(pendingDnBreak.firstLo, effLow)
         candPeakSinceTrough = effHigh
         if (trend !== 'downtrend') {
@@ -1412,6 +1419,8 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       if (c.close < pendingTrendFlipDn.kl) {
         trend = 'downtrend'
         impKeylevel = activePeak
+        keylevelTouches = 0
+        lastKeylevelTouchBar = null
         activeTrough = effLow
         candPeakSinceTrough = effHigh
         impulseLegCount = 1
@@ -1427,6 +1436,8 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       if (c.close > pendingTrendFlipUp.kl) {
         trend = 'uptrend'
         impKeylevel = activeTrough
+        keylevelTouches = 0
+        lastKeylevelTouchBar = null
         activePeak = effHigh
         candTroughSincePeak = effLow
         impulseLegCount = 1
@@ -1615,6 +1626,29 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
           ? 'simple_wave_pullback'
           : 'none'
 
+    let touchedActiveZone = false
+    if (trend === 'uptrend') {
+      const hitKl = impKeylevel !== null && c.low <= impKeylevel + 0.45 * atr && c.close >= impKeylevel
+      const hitFz =
+        flipZoneLevel !== null &&
+        c.low <= flipZoneLevel + 0.45 * atr &&
+        c.close >= flipZoneLevel - 0.15 * atr &&
+        pullbackBars > 0
+      touchedActiveZone = hitKl || hitFz
+    } else if (trend === 'downtrend') {
+      const hitKl = impKeylevel !== null && c.high >= impKeylevel - 0.45 * atr && c.close <= impKeylevel
+      const hitFz =
+        flipZoneLevel !== null &&
+        c.high >= flipZoneLevel - 0.45 * atr &&
+        c.close <= flipZoneLevel + 0.15 * atr &&
+        pullbackBars > 0
+      touchedActiveZone = hitKl || hitFz
+    }
+    if (touchedActiveZone && (lastKeylevelTouchBar === null || t >= lastKeylevelTouchBar + 3)) {
+      keylevelTouches = Math.min(255, keylevelTouches + 1)
+      lastKeylevelTouchBar = t
+    }
+
     out[t] = {
       barIndex: t,
       timestamp: c.timestamp,
@@ -1636,6 +1670,7 @@ export function computePaMedioStructureTs(dataList: KLineData[]): MedioStructure
       inNoMansLand,
       impulseLegCount,
       lateTrendParadoxWarning: impulseLegCount >= 3,
+      keylevelTouches,
     }
   }
 

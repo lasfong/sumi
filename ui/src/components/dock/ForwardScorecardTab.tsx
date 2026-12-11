@@ -381,6 +381,125 @@ export const ForwardScorecardTab: React.FC = () => {
               ))}
             </div>
 
+            {/* Mũi C1: Strategy Health Strip (Kill-Line 2x OOS MaxDD & Frequency Drift · Advisory-Only) */}
+            {(dashboard.strategyHealth ?? []).length > 0 && (
+              <div
+                className="p-2 rounded shrink-0 space-y-1.5"
+                style={{
+                  backgroundColor: 'var(--tv-bg-elevated)',
+                  border: '1px solid var(--tv-border)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="font-bold flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+                    <span>Giám Sát Sức Khỏe Chiến Lược (Kill-Line 2.0× OOS MaxDD · Cố vấn Advisory-Only)</span>
+                  </span>
+                  <span style={{ color: 'var(--tv-text-muted)' }}>
+                    Không tự động khóa tín hiệu biểu đồ
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {(dashboard.strategyHealth ?? []).map((row) => {
+                    const statusColor =
+                      row.healthStatus === 'KILL_LINE_ALERT'
+                        ? '#F23645'
+                        : row.healthStatus === 'FREQ_DRIFT'
+                          ? '#FF9800'
+                          : row.healthStatus === 'WATCH'
+                            ? '#F59E0B'
+                            : '#089981'
+                    const statusLabel =
+                      row.healthStatus === 'KILL_LINE_ALERT'
+                        ? 'CẢNH BÁO KILL-LINE'
+                        : row.healthStatus === 'FREQ_DRIFT'
+                          ? 'LỆCH TẦN SUẤT'
+                          : row.healthStatus === 'WATCH'
+                            ? 'THEO DÕI (WATCH)'
+                            : 'KHỎE (KEEP)'
+                    const barWidthPct = Math.max(2, Math.min(100, row.distanceToKillLinePct))
+                    return (
+                      <div
+                        key={row.strategyId}
+                        className="px-2 py-1 rounded flex flex-col gap-0.5 text-[10px] tabular-nums"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-panel)',
+                          border: `1px solid ${row.healthStatus === 'KILL_LINE_ALERT' ? 'rgba(242, 54, 69, 0.45)' : 'var(--tv-border)'}`,
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="px-1.5 py-0.2 rounded font-bold text-[9.5px] shrink-0"
+                              style={{
+                                backgroundColor: `${statusColor}22`,
+                                color: statusColor,
+                                border: `1px solid ${statusColor}66`,
+                              }}
+                            >
+                              {statusLabel}
+                            </span>
+                            <span className="font-semibold truncate">{row.strategyLabelVi}</span>
+                            <span style={{ color: 'var(--tv-text-muted)' }}>
+                              ({row.filledTradesCount} lệnh · {row.distinctSealedSessions}p)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span>
+                              Lãi ròng:{' '}
+                              <strong style={{ color: pctColor(row.liveReturnPct) }}>
+                                {fmtPct(row.liveReturnPct)}
+                              </strong>
+                            </span>
+                            <span>
+                              DD thực tế:{' '}
+                              <strong style={{ color: statusColor }}>
+                                -{row.liveDdPct.toFixed(2)}%
+                              </strong>{' '}
+                              / Kill -{row.killLineDdPct.toFixed(1)}% ({row.distanceToKillLinePct.toFixed(0)}%)
+                            </span>
+                            <span>
+                              Mật độ:{' '}
+                              <strong>{row.tradesPer20Sessions.toFixed(1)}/20p</strong>{' '}
+                              <span style={{ color: row.frequencyDriftFlagged ? '#FF9800' : 'var(--tv-text-muted)' }}>
+                                {row.frequencyRatio !== null
+                                  ? `(${row.frequencyRatio.toFixed(2)}× chuẩn OOS)`
+                                  : '(<15p mẫu nhỏ)'}
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <div
+                            className="w-28 h-1.5 rounded overflow-hidden shrink-0"
+                            style={{ backgroundColor: 'var(--tv-bg-elevated)' }}
+                            title={`Quãng đường tới Kill-Line: ${row.distanceToKillLinePct.toFixed(1)}%`}
+                          >
+                            <div
+                              className="h-full rounded"
+                              style={{ width: `${barWidthPct}%`, backgroundColor: statusColor }}
+                            />
+                          </div>
+                          <span
+                            className="text-[9.5px] truncate"
+                            style={{
+                              color:
+                                row.healthStatus === 'KILL_LINE_ALERT'
+                                  ? '#F23645'
+                                  : 'var(--tv-text-secondary)',
+                            }}
+                            title={row.advisoryNoteVi}
+                          >
+                            {row.advisoryNoteVi}
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Filter Bar + SHA-256 Badge */}
             <div className="flex items-center justify-between gap-2 shrink-0 text-[10.5px]">
               <div className="flex items-center gap-1">

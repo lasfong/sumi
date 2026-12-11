@@ -1385,10 +1385,12 @@ pub async fn agent_propose_wfo_skill_cmd(
                 wfe_pct: wf.wfe_pct.unwrap_or(52.0),
                 oos_profit_factor: wf.stitched_oos_tearsheet.profit_factor.unwrap_or(1.1),
                 oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
+                plateau_profitable_pct: wf.plateau.profitable_variants_pct,
                 evidence_json: serde_json::json!({
                     "symbol": sym.ticker(),
                     "verdict": wf.verdict.label(),
                     "profitableFolds": wf.profitable_folds,
+                    "plateauProfitablePct": wf.plateau.profitable_variants_pct,
                 })
                 .to_string(),
                 created_at_ms: now_ms,

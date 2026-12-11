@@ -37,12 +37,15 @@ pub use analytics::{
 };
 
 pub use engine::{
-    BacktestRunOptions, BacktestRunResult, BacktestTrancheDto, MultiSymbolBattleReport,
-    OpenBacktestPosition, ParameterSweepReport, PresetBattleRow, SweepVariantRow, SymbolBattleRow,
-    is_bucket_incomplete_at_close, is_bucket_incomplete_at_close_for_symbol,
-    run_all_presets_battle, run_backtest, run_backtest_with_magnifier, run_backtest_with_options,
-    run_multi_symbol_battle, run_multi_symbol_battle_with_close_cutoff,
-    run_multi_symbol_battle_with_universe, run_parameter_sweep, run_pit_episodes_backtest,
+    BacktestRunOptions, BacktestRunResult, BacktestTrancheDto, HeadlessPrecomputedContext,
+    MIN_PLATEAU_PROFITABLE_PCT, MultiSymbolBattleReport, OpenBacktestPosition,
+    ParameterSweepReport, PlateauStabilitySummary, PresetBattleRow, SweepVariantRow,
+    SymbolBattleRow, compute_plateau_stability_from_returns, is_bucket_incomplete_at_close,
+    is_bucket_incomplete_at_close_for_symbol, run_all_presets_battle, run_backtest,
+    run_backtest_with_magnifier, run_backtest_with_options,
+    run_headless_variant_with_shared_catalog, run_multi_symbol_battle,
+    run_multi_symbol_battle_with_close_cutoff, run_multi_symbol_battle_with_universe,
+    run_parameter_sweep, run_pit_episodes_backtest,
 };
 pub use m4_unified::{
     AblationStudyReport, AblationVariantRowDto, MfeOptimalRReport, MfeTargetRowDto,
@@ -53,7 +56,8 @@ pub use m4_unified::{
 pub use metrics::{
     BacktestEquityPoint, BacktestExitReason, BacktestTearsheet, BacktestTrade,
     MIN_STATISTICAL_SAMPLE_TRADES, PNL_BREAKEVEN_EPS, RobustnessVerdict, UnexecutedSignal,
-    UnfilledReason, compute_tearsheet, evaluate_robustness,
+    UnfilledReason, compute_deflated_sharpe_prob_pct, compute_non_annualized_sharpe,
+    compute_tearsheet, evaluate_robustness, extract_bar_returns_from_equity_slice,
 };
 pub use monte_carlo::{
     DEFAULT_MONTE_CARLO_SEED, MAX_MONTE_CARLO_CHECKPOINTS, MAX_MONTE_CARLO_HORIZON,

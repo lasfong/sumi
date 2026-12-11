@@ -214,6 +214,15 @@ pub struct BacktestTearsheet {
     pub exposure_pct: f64,
     pub total_fees_and_tax: f64,
     pub low_sample_warning: bool,
+    /// Sum of `gross_pnl` across all closed round-trip trades (`realized_net_profit + closed_fees_and_tax`).
+    #[serde(default)]
+    pub gross_profit_before_costs: f64,
+    /// `total_fees_and_tax / gross_profit_before_costs * 100.0` when `gross_profit_before_costs > 1e-9` (`None` when `<= 1e-9`).
+    #[serde(default)]
+    pub cost_to_gross_edge_pct: Option<f64>,
+    /// Bailey & López de Prado (2014) Probabilistic / Deflated Sharpe Ratio (`0.0..=100.0%`).
+    #[serde(default)]
+    pub deflated_sharpe_prob_pct: Option<f64>,
 }
 
 impl BacktestTearsheet {
@@ -248,6 +257,9 @@ impl BacktestTearsheet {
             exposure_pct: 0.0,
             total_fees_and_tax: 0.0,
             low_sample_warning: true,
+            gross_profit_before_costs: 0.0,
+            cost_to_gross_edge_pct: None,
+            deflated_sharpe_prob_pct: None,
         }
     }
 }
@@ -428,6 +440,16 @@ pub fn compute_tearsheet(
     };
     let avg_r_multiple = (count_r > 0).then(|| sum_r / count_r as f64);
 
+    let total_fees_and_tax = closed_fees_and_tax + open_entry_fee.max(0.0);
+    let gross_profit_before_costs = realized_net_profit + closed_fees_and_tax;
+    let cost_to_gross_edge_pct = if gross_profit_before_costs > PNL_BREAKEVEN_EPS {
+        let pct = (total_fees_and_tax / gross_profit_before_costs) * 100.0;
+        pct.is_finite().then_some(pct)
+    } else {
+        None
+    };
+    let deflated_sharpe_prob_pct = compute_deflated_sharpe_prob_pct(&bar_returns, 1, None);
+
     BacktestTearsheet {
         initial_cash,
         final_cash,
@@ -455,8 +477,11 @@ pub fn compute_tearsheet(
         avg_bars_held,
         avg_r_multiple,
         exposure_pct,
-        total_fees_and_tax: closed_fees_and_tax + open_entry_fee.max(0.0),
+        total_fees_and_tax,
         low_sample_warning: num_trades < MIN_STATISTICAL_SAMPLE_TRADES,
+        gross_profit_before_costs,
+        cost_to_gross_edge_pct,
+        deflated_sharpe_prob_pct,
     }
 }
 
@@ -568,4 +593,208 @@ fn compute_sharpe_and_sortino(returns: &[f64], bars_per_year: f64) -> (Option<f6
     };
 
     (sharpe, sortino)
+}
+
+/// Extracts causal bar-to-bar return observations from an equity curve relative to `initial_cash`.
+#[must_use]
+pub fn extract_bar_returns_from_equity_slice(
+    initial_cash: f64,
+    equity_slice: &[BacktestEquityPoint],
+) -> Vec<f64> {
+    if equity_slice.is_empty() || initial_cash <= 0.0 || !initial_cash.is_finite() {
+        return Vec::new();
+    }
+    let mut bar_returns = Vec::with_capacity(equity_slice.len());
+    let mut prev_eq = initial_cash;
+    for pt in equity_slice {
+        if pt.equity.is_finite() {
+            let eq_clamped = pt.equity.max(0.0);
+            if prev_eq > 0.0 {
+                let r = (eq_clamped - prev_eq) / prev_eq;
+                if r.is_finite() {
+                    bar_returns.push(r);
+                }
+            } else if eq_clamped == 0.0 {
+                bar_returns.push(0.0);
+            }
+            prev_eq = eq_clamped;
+        }
+    }
+    bar_returns
+}
+
+/// Computes non-annualized per-bar Sharpe ratio (`mean / sample_std`) for `returns`.
+#[must_use]
+pub fn compute_non_annualized_sharpe(returns: &[f64]) -> Option<f64> {
+    let n = returns.len();
+    if n < 2 {
+        return None;
+    }
+    let mean = returns.iter().sum::<f64>() / (n as f64);
+    if !mean.is_finite() {
+        return None;
+    }
+    let var_sum: f64 = returns
+        .iter()
+        .map(|&r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum();
+    let std = (var_sum / ((n - 1) as f64)).sqrt();
+    if std > 1.0e-12 && std.is_finite() {
+        let sr = mean / std;
+        sr.is_finite().then_some(sr)
+    } else {
+        None
+    }
+}
+
+/// Computes Bailey & López de Prado (2014) Probabilistic / Deflated Sharpe Ratio (`0.0..=100.0%`),
+/// adjusting for sample length `T`, skewness `γ₃`, Pearson raw kurtosis `γ₄`, and multiple-testing
+/// expected maximum Sharpe `SR₀` across `num_trials` (`K = 1` for single runs, `K = N_variants` for Sweep/WFO).
+#[must_use]
+pub fn compute_deflated_sharpe_prob_pct(
+    returns: &[f64],
+    num_trials: usize,
+    trials_sr_bar_std: Option<f64>,
+) -> Option<f64> {
+    let n = returns.len();
+    if n < 3 {
+        return None;
+    }
+    let mean = returns.iter().sum::<f64>() / (n as f64);
+    if !mean.is_finite() {
+        return None;
+    }
+
+    let mut var_sum = 0.0_f64;
+    for &r in returns {
+        let d = r - mean;
+        var_sum += d * d;
+    }
+    let sample_std = (var_sum / ((n - 1) as f64)).sqrt();
+    if sample_std <= 1.0e-12 || !sample_std.is_finite() {
+        return None;
+    }
+
+    let sr_hat = mean / sample_std;
+    if !sr_hat.is_finite() {
+        return None;
+    }
+
+    let mut m3 = 0.0_f64;
+    let mut m4 = 0.0_f64;
+    for &r in returns {
+        let z = (r - mean) / sample_std;
+        let z2 = z * z;
+        m3 += z2 * z;
+        m4 += z2 * z2;
+    }
+    let skew = m3 / (n as f64);
+    let kurt_pearson = (m4 / (n as f64)).max(1.0);
+
+    let k = num_trials.max(1);
+    let sr0 = if k <= 1 {
+        0.0
+    } else {
+        const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
+        let kf = k as f64;
+        let p1 = (1.0 - 1.0 / kf).clamp(1.0e-12, 1.0 - 1.0e-12);
+        let p2 = (1.0 - 1.0 / (kf * std::f64::consts::E)).clamp(1.0e-12, 1.0 - 1.0e-12);
+        let z_max = (1.0 - EULER_MASCHERONI) * standard_normal_inv_cdf(p1)
+            + EULER_MASCHERONI * standard_normal_inv_cdf(p2);
+        let null_std = 1.0 / ((n - 1) as f64).sqrt();
+        let sigma_sr = trials_sr_bar_std
+            .filter(|s| s.is_finite() && *s > 1.0e-12)
+            .unwrap_or(null_std);
+        (sigma_sr * z_max).max(0.0)
+    };
+
+    let var_term =
+        (1.0 - skew * sr_hat + 0.25 * (kurt_pearson - 1.0) * sr_hat * sr_hat).max(1.0e-9);
+    let z_stat = ((sr_hat - sr0) * ((n - 1) as f64).sqrt()) / var_term.sqrt();
+    if !z_stat.is_finite() {
+        return None;
+    }
+    Some((standard_normal_cdf(z_stat) * 100.0).clamp(0.0, 100.0))
+}
+
+/// High-precision standard normal CDF `Φ(z)` (Abramowitz & Stegun 7.1.26, error `< 7.5e-8`).
+#[inline]
+fn standard_normal_cdf(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.5;
+    }
+    if z <= -12.0 {
+        return 0.0;
+    }
+    if z >= 12.0 {
+        return 1.0;
+    }
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let erfc_approx = poly * (-x * x).exp();
+    if z >= 0.0 {
+        (1.0 - 0.5 * erfc_approx).clamp(0.0, 1.0)
+    } else {
+        (0.5 * erfc_approx).clamp(0.0, 1.0)
+    }
+}
+
+/// Acklam's rational approximation for the standard normal quantile `Φ⁻¹(p)` (`p ∈ (0, 1)`, error `< 1.15e-9`).
+#[inline]
+fn standard_normal_inv_cdf(p: f64) -> f64 {
+    let p_clamped = p.clamp(1.0e-15, 1.0 - 1.0e-15);
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+
+    const P_LOW: f64 = 0.024_25;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p_clamped < P_LOW {
+        let q = (-2.0 * p_clamped.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p_clamped <= P_HIGH {
+        let q = p_clamped - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p_clamped).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
 }

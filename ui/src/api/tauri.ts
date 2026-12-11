@@ -1141,7 +1141,7 @@ export async function runStrategyParameterSweep(
   rankingMetric = 'sharpe',
 ): Promise<ParameterSweepResponseDto> {
   if (!isTauriRuntime()) {
-    throw new Error('Tối ưu hóa tham số (Parameter Sweep) yêu cầu Sumi Desktop runtime')
+    return webFallbackApi.runParameterSweep(input, rankingMetric)
   }
   return invoke<ParameterSweepResponseDto>('run_strategy_parameter_sweep', {
     input,

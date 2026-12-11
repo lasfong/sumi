@@ -370,6 +370,20 @@ pub struct StrategyParams {
     pub qmv_use_vnindex_gate: bool,
     /// S6 minimum confluence pillars (`2` or `3` out of 3).
     pub qmv_min_pillars: u8,
+
+    // Mũi A — Opt-in Experimental Dials (default `false` to preserve 100% golden_01..11 invariants)
+    /// Enforces *"Quá Tam Ba Bận"* (`support_touches <= 2` & `keylevel_touches <= 2`, penalizing `>= 3` touches) on `S1, S8, S9, S10`.
+    #[serde(default)]
+    pub enforce_max_2_zone_touches: bool,
+    /// Skips same-direction chase entries after 3 consecutive up/down closes expanding `>= 2.2 * ATR(14)` near resistance/support.
+    #[serde(default)]
+    pub skip_after_3bar_directional_run: bool,
+    /// On `S11` (`VN30F1M` / `T+0`), permits reversal entries on causal Liquidity Sweep + `123BO` with `Room >= 1.5R` without waiting for lagging HTF Medio flip.
+    #[serde(default)]
+    pub s11_relax_htf_bias_on_sweep: bool,
+    /// Internal rule-stacking stage selector for Sequential Ablation (`0` = full standard evaluation, `1` = naked core trigger, `2` = +structure/zone filter).
+    #[serde(default)]
+    pub ablation_stack_stage: u8,
 }
 
 impl Default for StrategyParams {
@@ -404,6 +418,10 @@ impl Default for StrategyParams {
             qmv_flow_high_zone: 75.0,
             qmv_use_vnindex_gate: true,
             qmv_min_pillars: 2,
+            enforce_max_2_zone_touches: false,
+            skip_after_3bar_directional_run: false,
+            s11_relax_htf_bias_on_sweep: false,
+            ablation_stack_stage: 0,
         }
     }
 }
@@ -493,6 +511,7 @@ impl StrategyParams {
         }
         self.qmv_flow_high_zone = self.qmv_flow_high_zone.clamp(52.0, 95.0);
         self.qmv_min_pillars = self.qmv_min_pillars.clamp(2, 4);
+        self.ablation_stack_stage = self.ablation_stack_stage.min(2);
     }
 
     #[must_use]
@@ -1826,7 +1845,7 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
             }
         }
         StrategyPresetKind::QmvSupportVpa => {
-            for &sup_w in &[20_usize, 40] {
+            for &sup_w in &[15_usize, 20, 40] {
                 for &rv in &[1.15_f64, 1.35] {
                     for &tm in &[0_u8, 1] {
                         let mut cfg = clean_base.clone();
@@ -1846,7 +1865,7 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
         }
         StrategyPresetKind::QmvSafeBottomDiv => {
             for &osc in &[0_u8, 1, 2, 3] {
-                for &cfm in &[0_u8, 1] {
+                for &(cfm, sl) in &[(0_u8, 8.5_f64), (1, 8.5), (1, 7.5)] {
                     let mut cfg = clean_base.clone();
                     cfg.params.qmv_div_osc = osc;
                     cfg.params.qmv_confirm_mode = cfm;
@@ -1855,11 +1874,11 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
                     cfg.risk.trailing_ma_period = Some(50);
                     cfg.risk.max_pyramiding = cfg.risk.max_pyramiding.max(3);
                     cfg.risk.cut_half_rescue_on_support_break = true;
-                    cfg.risk.stop_loss_pct = Some(8.5);
+                    cfg.risk.stop_loss_pct = Some(sl);
                     cfg.risk.take_profit_pct = None;
                     cfg.risk.max_holding_bars = None;
                     cfg.sanitize();
-                    out.push((cfg.param_summary(), cfg));
+                    out.push((format!("{}·SL{sl:.1}", cfg.param_summary()), cfg));
                 }
             }
         }
@@ -1884,7 +1903,12 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
         }
         StrategyPresetKind::QmvDualCycleFlow => {
             for &hp in &[0_u8, 1, 2] {
-                for &(lo_z, hi_z) in &[(25.0_f64, 78.0_f64), (32.0, 75.0)] {
+                for &(lo_z, hi_z) in &[
+                    (22.0_f64, 80.0_f64),
+                    (25.0, 78.0),
+                    (30.0, 75.0),
+                    (35.0, 72.0),
+                ] {
                     let mut cfg = clean_base.clone();
                     cfg.params.qmv_flow_horizon_pair = hp;
                     cfg.params.qmv_flow_low_zone = lo_z;
@@ -1900,8 +1924,8 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
             }
         }
         StrategyPresetKind::QmvCongestionBreakout => {
-            for &bw in &[9.0_f64, 12.0, 15.0] {
-                for &rv in &[1.3_f64, 1.6, 2.0] {
+            for &bw in &[8.0_f64, 10.0, 12.0, 15.0] {
+                for &rv in &[1.2_f64, 1.5, 1.9] {
                     let mut cfg = clean_base.clone();
                     cfg.params.max_squeeze_bw_pct = bw;
                     cfg.params.qmv_rvol_confirm = rv;
@@ -1917,11 +1941,12 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
         }
         StrategyPresetKind::QmvMultiGateConfluence => {
             for &vgate in &[true, false] {
-                for &pillars in &[3_u8, 4] {
+                for &(pillars, rv) in &[(3_u8, 1.15_f64), (3, 1.35), (4, 1.15)] {
                     for &tm in &[0_u8, 1] {
                         let mut cfg = clean_base.clone();
                         cfg.params.qmv_use_vnindex_gate = vgate;
                         cfg.params.qmv_min_pillars = pillars;
+                        cfg.params.qmv_rvol_confirm = rv;
                         cfg.params.qmv_trail_mode = tm;
                         if tm == 0 {
                             cfg.risk.support_stop_lookback = Some(20);
@@ -1936,7 +1961,7 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
                         }
                         cfg.risk.max_holding_bars = None;
                         cfg.sanitize();
-                        out.push((cfg.param_summary(), cfg));
+                        out.push((format!("{}·RV{rv:.2}", cfg.param_summary()), cfg));
                     }
                 }
             }
@@ -1946,7 +1971,7 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
         | StrategyPresetKind::PaMedioPullbackChoch
         | StrategyPresetKind::UnifiedTamHop123Bo
         | StrategyPresetKind::PaTwoWayDerivatives => {
-            for &rv in &[1.05_f64, 1.25, 1.50] {
+            for &rv in &[1.00_f64, 1.15, 1.30, 1.50] {
                 for &(sl, trail_kl) in &[(6.5_f64, true), (8.0, true), (7.5, false)] {
                     let mut cfg = clean_base.clone();
                     cfg.params.qmv_rvol_confirm = rv;

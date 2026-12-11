@@ -364,6 +364,9 @@ pub struct TwoWayDerivativesConfig {
     /// Uses Retest Limit at `touch_line` and auto-cancels if price runs `>= 1.5R` away without filling.
     pub use_retest_limit_with_1_5r_cancel: bool,
     pub target_rr: f64,
+    /// Opt-in Dial (`Mũi A`, default `false`): allows `S11` counter-trend reversal on causal Liquidity Sweep + `123BO` with `Room >= 1.5R` without waiting for lagging `HTF Medio` flip.
+    #[serde(default)]
+    pub s11_relax_htf_bias_on_sweep: bool,
 }
 
 impl Default for TwoWayDerivativesConfig {
@@ -379,6 +382,83 @@ impl Default for TwoWayDerivativesConfig {
             auto_breakeven_at_1r: true,
             use_retest_limit_with_1_5r_cancel: false,
             target_rr: 2.5,
+            s11_relax_htf_bias_on_sweep: false,
+        }
+    }
+}
+
+/// Strictly causal $O(1)$ detector for a Liquidity Sweep of nearest prior swing high/low
+/// followed by a confirmed Nukida `123BO` breakout at `breakout_idx` (`Mũi A Dial 3`).
+pub(crate) fn detect_causal_liquidity_sweep_before_123bo(
+    candles: &[Candle],
+    bo: &crate::indicators::Nukida123BoPattern,
+    breakout_idx: usize,
+) -> bool {
+    if breakout_idx >= candles.len() || bo.p1_idx >= breakout_idx || bo.p1_prime_idx >= breakout_idx
+    {
+        return false;
+    }
+    let struct_start = bo.p1_idx.saturating_sub(8);
+    let prior_end = struct_start;
+    let prior_start = prior_end.saturating_sub(35);
+    match bo.direction {
+        NukidaDirection::Long => {
+            let recent_trough = candles[struct_start..=bo.p1_prime_idx]
+                .iter()
+                .map(|c| c.low)
+                .fold(f64::INFINITY, f64::min);
+            let external_sweep = if prior_start < prior_end {
+                let prior_swing_low = candles[prior_start..prior_end]
+                    .iter()
+                    .map(|c| c.low)
+                    .fold(f64::INFINITY, f64::min);
+                prior_swing_low.is_finite()
+                    && recent_trough < prior_swing_low
+                    && candles[breakout_idx].close > prior_swing_low
+            } else {
+                false
+            };
+            let internal_sweep = if struct_start < bo.p1_idx {
+                let pre_p1_low = candles[struct_start..bo.p1_idx]
+                    .iter()
+                    .map(|c| c.low)
+                    .fold(f64::INFINITY, f64::min);
+                pre_p1_low.is_finite()
+                    && bo.p1_prime_price < pre_p1_low
+                    && candles[bo.p1_prime_idx].close >= pre_p1_low
+            } else {
+                false
+            };
+            external_sweep || internal_sweep
+        }
+        NukidaDirection::Short => {
+            let recent_peak = candles[struct_start..=bo.p1_prime_idx]
+                .iter()
+                .map(|c| c.high)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let external_sweep = if prior_start < prior_end {
+                let prior_swing_high = candles[prior_start..prior_end]
+                    .iter()
+                    .map(|c| c.high)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                prior_swing_high.is_finite()
+                    && recent_peak > prior_swing_high
+                    && candles[breakout_idx].close < prior_swing_high
+            } else {
+                false
+            };
+            let internal_sweep = if struct_start < bo.p1_idx {
+                let pre_p1_high = candles[struct_start..bo.p1_idx]
+                    .iter()
+                    .map(|c| c.high)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                pre_p1_high.is_finite()
+                    && bo.p1_prime_price > pre_p1_high
+                    && candles[bo.p1_prime_idx].close <= pre_p1_high
+            } else {
+                false
+            };
+            external_sweep || internal_sweep
         }
     }
 }
@@ -741,7 +821,10 @@ pub fn run_two_way_derivatives_s11(
                     // sole counter-trend reversal setup permitted when Room-to-Left >= 2.5R!
                     let finger_counter_trend_ok =
                         n_pt.is_finger_pattern && n_pt.room_to_opp_r >= 2.5;
-                    if trend_entry_ok || finger_counter_trend_ok {
+                    let sweep_counter_trend_ok = cfg.s11_relax_htf_bias_on_sweep
+                        && n_pt.room_to_opp_r >= 1.5
+                        && detect_causal_liquidity_sweep_before_123bo(ltf_candles, &bo, i);
+                    if trend_entry_ok || finger_counter_trend_ok || sweep_counter_trend_ok {
                         triggered = true;
                         if cfg.use_retest_limit_with_1_5r_cancel {
                             working_lim = Some(WorkingLimit {
@@ -767,8 +850,11 @@ pub fn run_two_way_derivatives_s11(
                     let fresh_flip =
                         lm.trend != prev_trend && lm.trend != MedioTrendState::Undefined;
                     let choch_or_diamond = lm.pullback_ended_trigger || lm.diamond_confluence;
-                    let htf_compatible =
-                        h_trend == MedioTrendState::Undefined || h_trend == lm.trend;
+                    let htf_compatible = h_trend == MedioTrendState::Undefined
+                        || h_trend == lm.trend
+                        || (cfg.s11_relax_htf_bias_on_sweep
+                            && fresh_flip
+                            && (ltf_medio[i - 1].false_break_trap || lm.false_break_trap));
                     if (fresh_flip || choch_or_diamond) && htf_compatible && !lm.in_no_mans_land {
                         let atr10: f64 = ltf_candles[i + 1 - 10..=i]
                             .iter()
@@ -909,6 +995,12 @@ pub struct AblationVariantRowDto {
     pub win_rate_pct: f64,
     pub num_trades: usize,
     pub delta_return_vs_full_pct: f64,
+    #[serde(default)]
+    pub delta_return_vs_prev_pct: f64,
+    #[serde(default)]
+    pub delta_pf_vs_prev: Option<f64>,
+    #[serde(default)]
+    pub delta_sharpe_vs_prev: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -917,9 +1009,12 @@ pub struct AblationStudyReport {
     pub symbol: String,
     pub preset_label: String,
     pub variants: Vec<AblationVariantRowDto>,
+    #[serde(default)]
+    pub stack_steps: Vec<AblationVariantRowDto>,
 }
 
-/// Runs a 5-way Ablation study toggling off each pillar of QMV × Medio × Nukida risk & entry discipline.
+/// Runs both the 5-way Leave-One-Out Ablation (`variants`) and 6-step Sequential Rule-Stacking
+/// (`stack_steps`) across QMV × Medio × Nukida risk, filter, and experimental Dial layers (`Mũi A`).
 #[must_use]
 pub fn run_qmv_pa_ablation_study(
     symbol: &str,
@@ -928,6 +1023,7 @@ pub fn run_qmv_pa_ablation_study(
     base_cfg: &BacktestConfig,
 ) -> AblationStudyReport {
     let mut full_cfg = base_cfg.clone();
+    full_cfg.params.ablation_stack_stage = 0;
     full_cfg.params.qmv_use_vnindex_gate = true;
     full_cfg.risk.min_pretrade_rr = full_cfg.risk.min_pretrade_rr.or(Some(1.0));
     full_cfg.risk.qmv_wave_trailing_2_3 = true;
@@ -949,7 +1045,11 @@ pub fn run_qmv_pa_ablation_study(
     no_time_stop.risk.setup_time_stop_bars = None;
 
     let specs = [
-        ("FULL", "Hệ thống Hợp nhất Đầy đủ (Baseline)", full_cfg),
+        (
+            "FULL",
+            "Hệ thống Hợp nhất Đầy đủ (Baseline)",
+            full_cfg.clone(),
+        ),
         (
             "NO_VNINDEX_GATE",
             "Tắt Cổng Thị trường Chung VNINDEX",
@@ -981,9 +1081,124 @@ pub fn run_qmv_pa_ablation_study(
     }
 
     let full_ret = raw_runs.first().map_or(0.0, |(_, _, t)| t.total_return_pct);
+    let full_pf = raw_runs.first().and_then(|(_, _, t)| t.profit_factor);
+    let full_sharpe = raw_runs.first().and_then(|(_, _, t)| t.sharpe_ratio);
     let variants = raw_runs
         .into_iter()
-        .map(|(vid, lbl, ts)| AblationVariantRowDto {
+        .map(|(vid, lbl, ts)| {
+            let d_ret = ts.total_return_pct - full_ret;
+            AblationVariantRowDto {
+                variant_id: vid.to_owned(),
+                label_vi: lbl.to_owned(),
+                total_return_pct: ts.total_return_pct,
+                max_drawdown_pct: ts.max_drawdown_pct,
+                sharpe_ratio: ts.sharpe_ratio,
+                profit_factor: ts.profit_factor,
+                win_rate_pct: ts.win_rate_pct,
+                num_trades: ts.num_trades,
+                delta_return_vs_full_pct: d_ret,
+                delta_return_vs_prev_pct: d_ret,
+                delta_pf_vs_prev: ts.profit_factor.zip(full_pf).map(|(c, f)| c - f),
+                delta_sharpe_vs_prev: ts.sharpe_ratio.zip(full_sharpe).map(|(c, f)| c - f),
+            }
+        })
+        .collect();
+
+    // Sequential 6-step Rule-Stacking (`Bước 1` Naked Core Trigger -> `Bước 6` + Experimental Dials)
+    let mut naked_base = base_cfg.clone();
+    naked_base.params.qmv_use_vnindex_gate = false;
+    naked_base.benchmark_non_downtrend_days = None;
+    naked_base.params.enforce_max_2_zone_touches = false;
+    naked_base.params.skip_after_3bar_directional_run = false;
+    naked_base.params.s11_relax_htf_bias_on_sweep = false;
+    naked_base.risk.min_pretrade_rr = None;
+    naked_base.risk.qmv_wave_trailing_2_3 = false;
+    naked_base.risk.medio_keylevel_trailing = false;
+    naked_base.risk.setup_time_stop_bars = None;
+
+    let mut step1_core = naked_base.clone();
+    step1_core.params.ablation_stack_stage = 1;
+
+    let mut step2_struct = naked_base.clone();
+    step2_struct.params.ablation_stack_stage = 2;
+
+    let mut step3_flow = naked_base.clone();
+    step3_flow.params.ablation_stack_stage = 0;
+
+    let mut step4_market = step3_flow.clone();
+    step4_market.params.qmv_use_vnindex_gate = true;
+    step4_market.benchmark_non_downtrend_days = base_cfg.benchmark_non_downtrend_days.clone();
+
+    let mut step5_baseline = full_cfg.clone();
+    step5_baseline.params.enforce_max_2_zone_touches = false;
+    step5_baseline.params.skip_after_3bar_directional_run = false;
+    step5_baseline.params.s11_relax_htf_bias_on_sweep = false;
+
+    let mut step6_dials = step5_baseline.clone();
+    step6_dials.params.enforce_max_2_zone_touches = true;
+    step6_dials.params.skip_after_3bar_directional_run = true;
+    step6_dials.params.s11_relax_htf_bias_on_sweep = true;
+
+    let stack_specs = [
+        (
+            "STACK_1_CORE_TRIGGER",
+            "B1 · Tín hiệu kích hoạt gốc (Naked Core Trigger)",
+            step1_core,
+        ),
+        (
+            "STACK_2_STRUCTURE_ZONE",
+            "B2 · + Bộ lọc Cấu trúc & Vùng giá (Zone / Keylevel)",
+            step2_struct,
+        ),
+        (
+            "STACK_3_VPA_FLOW",
+            "B3 · + Xác nhận Dòng tiền / Khối lượng VPA",
+            step3_flow,
+        ),
+        (
+            "STACK_4_MARKET_GATE",
+            "B4 · + Cổng Thị trường Chung (VNINDEX / HTF Bias)",
+            step4_market,
+        ),
+        (
+            "STACK_5_FULL_BASELINE",
+            "B5 · + Quản trị Thoát lệnh (R:R > 1.0 + Hybrid Trail + T+4 = Baseline)",
+            step5_baseline,
+        ),
+        (
+            "STACK_6_EXP_DIALS",
+            "B6 · + Công tắc Thử nghiệm Mới (Quá Tam Ba Bận + Chống Đuổi 3 Phiên + Sweep S11)",
+            step6_dials,
+        ),
+    ];
+
+    let mut stack_runs = Vec::with_capacity(stack_specs.len());
+    for (vid, lbl, cfg) in stack_specs {
+        let res = run_backtest_with_options(
+            symbol.to_owned(),
+            timeframe,
+            candles,
+            &cfg,
+            BacktestRunOptions::default(),
+        );
+        stack_runs.push((vid, lbl, res.tearsheet));
+    }
+
+    let step5_ret = stack_runs
+        .get(4)
+        .map_or(full_ret, |(_, _, ts)| ts.total_return_pct);
+    let mut stack_steps = Vec::with_capacity(stack_runs.len());
+    let mut prev_ts: Option<BacktestTearsheet> = None;
+    for (vid, lbl, ts) in stack_runs {
+        let (d_prev_ret, d_prev_pf, d_prev_sharpe) = match prev_ts.as_ref() {
+            Some(prev) => (
+                ts.total_return_pct - prev.total_return_pct,
+                ts.profit_factor.zip(prev.profit_factor).map(|(c, p)| c - p),
+                ts.sharpe_ratio.zip(prev.sharpe_ratio).map(|(c, p)| c - p),
+            ),
+            None => (0.0, None, None),
+        };
+        stack_steps.push(AblationVariantRowDto {
             variant_id: vid.to_owned(),
             label_vi: lbl.to_owned(),
             total_return_pct: ts.total_return_pct,
@@ -992,13 +1207,18 @@ pub fn run_qmv_pa_ablation_study(
             profit_factor: ts.profit_factor,
             win_rate_pct: ts.win_rate_pct,
             num_trades: ts.num_trades,
-            delta_return_vs_full_pct: ts.total_return_pct - full_ret,
-        })
-        .collect();
+            delta_return_vs_full_pct: ts.total_return_pct - step5_ret,
+            delta_return_vs_prev_pct: d_prev_ret,
+            delta_pf_vs_prev: d_prev_pf,
+            delta_sharpe_vs_prev: d_prev_sharpe,
+        });
+        prev_ts = Some(ts);
+    }
 
     AblationStudyReport {
         symbol: symbol.to_owned(),
         preset_label: base_cfg.preset.full_label().to_owned(),
         variants,
+        stack_steps,
     }
 }

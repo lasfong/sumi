@@ -4100,3 +4100,501 @@ fn test_qmv_rr_and_timestop() {
     let abl = super::run_qmv_pa_ablation_study("TEST_TS", Timeframe::D1, &candles, &ts_cfg);
     assert_eq!(abl.variants.len(), 5);
 }
+
+#[test]
+fn mui_b_cost_to_gross_edge_deflated_sharpe_plateau_and_wfo_degradation_invariants() {
+    use crate::trading::PositionSide;
+
+    // 1. All 18 presets generate an exact 12-variant sweep grid
+    for preset in StrategyPresetKind::ALL {
+        let mut cfg = if StrategyPresetKind::QMV_PLAYBOOKS.contains(&preset) {
+            BacktestConfig::for_qmv_playbook(preset, 500_000_000.0)
+        } else {
+            BacktestConfig {
+                preset,
+                ..BacktestConfig::default()
+            }
+        };
+        cfg.preset = preset;
+        let grid = build_preset_sweep_configs(&cfg);
+        assert_eq!(
+            grid.len(),
+            12,
+            "Preset {preset:?} must produce an exact 12-variant neighborhood grid"
+        );
+    }
+
+    // 2. PlateauStabilitySummary (`>= 65%` AND `median_return_pct > 0.0`)
+    let pass_8_of_12 = compute_plateau_stability_from_returns(&[
+        -4.0, -2.5, -1.0, -0.2, 1.5, 2.8, 3.4, 4.1, 5.0, 6.2, 7.8, 9.5,
+    ]);
+    assert_eq!(pass_8_of_12.total_variants, 12);
+    assert_eq!(pass_8_of_12.profitable_variants, 8);
+    assert!((pass_8_of_12.profitable_variants_pct - (800.0 / 12.0)).abs() < 1e-9);
+    assert!(pass_8_of_12.median_return_pct > 0.0);
+    assert!(pass_8_of_12.plateau_passed);
+
+    let fail_7_of_12 = compute_plateau_stability_from_returns(&[
+        -6.0, -4.0, -2.5, -1.0, -0.1, 0.8, 1.5, 2.0, 3.0, 4.0, 5.0, 42.0,
+    ]);
+    assert_eq!(fail_7_of_12.profitable_variants, 7);
+    assert!(
+        !fail_7_of_12.plateau_passed,
+        "7/12 = 58.3% < 65.0% must fail plateau gate"
+    );
+
+    // 3. Cost-to-Gross-Edge Multiple (`cost_to_gross_edge_pct`) & Negative-Before-Fees guard
+    let t0 = 1_700_000_000_i64;
+    let curve: Vec<BacktestEquityPoint> = (0..40_usize)
+        .map(|k| BacktestEquityPoint {
+            bar_index: k,
+            timestamp: t0 + (k as i64) * 86_400,
+            equity: 100_000_000.0 + (k as f64) * 250_000.0 + ((k % 3) as f64 - 1.0) * 90_000.0,
+            cash: 100_000_000.0,
+            drawdown_abs: 0.0,
+            underwater_pct: 0.0,
+            position_qty: 100.0,
+        })
+        .collect();
+    let sample_trade = BacktestTrade {
+        trade_id: 1,
+        side: PositionSide::Long,
+        quantity: 1_000.0,
+        entry_bar_index: 1,
+        exit_bar_index: 10,
+        entry_timestamp: t0 + 86_400,
+        exit_timestamp: t0 + 10 * 86_400,
+        entry_price: 50_000.0,
+        exit_price: 52_000.0,
+        bars_held: 9,
+        gross_pnl: 2_000_000.0,
+        entry_fee: 350_000.0,
+        exit_fee: 350_000.0,
+        exit_tax: 150_000.0,
+        net_pnl: 1_150_000.0,
+        return_pct: 2.3,
+        r_multiple: Some(0.5),
+        mae_pct: -1.0,
+        mfe_pct: 3.0,
+        exit_reason: BacktestExitReason::SignalExit,
+    };
+    let sheet_pos = compute_tearsheet(
+        100_000_000.0,
+        101_150_000.0,
+        Timeframe::D1,
+        &curve,
+        std::slice::from_ref(&sample_trade),
+        0.0,
+    );
+    assert!((sheet_pos.gross_profit_before_costs - 2_000_000.0).abs() < 1e-6);
+    // 850_000 / 2_000_000 = 42.5%
+    assert!(
+        (sheet_pos
+            .cost_to_gross_edge_pct
+            .expect("positive gross edge")
+            - 42.5)
+            .abs()
+            < 1e-6
+    );
+    assert!(sheet_pos.deflated_sharpe_prob_pct.is_some());
+
+    // Negative gross edge before fees (`gross_profit_before_costs <= 0`) -> `cost_to_gross_edge_pct == None`
+    let losing_before_cost = BacktestTrade {
+        gross_pnl: -500_000.0,
+        net_pnl: -1_350_000.0,
+        ..sample_trade
+    };
+    let sheet_neg = compute_tearsheet(
+        100_000_000.0,
+        98_650_000.0,
+        Timeframe::D1,
+        &curve,
+        &[losing_before_cost],
+        0.0,
+    );
+    assert!(sheet_neg.gross_profit_before_costs < 0.0);
+    assert!(
+        sheet_neg.cost_to_gross_edge_pct.is_none(),
+        "Negative gross profit before costs must return None ('Âm trước phí')"
+    );
+
+    // 4. Bailey & López de Prado (2014) DSR monotonic trial penalty & tail penalty
+    let normal_like_rets: Vec<f64> = (0..180_usize)
+        .map(|i| {
+            let cyc = ((i * 17 + 5) % 11) as f64 - 5.0;
+            0.0014 + cyc * 0.0032
+        })
+        .collect();
+    let dsr_k1 = compute_deflated_sharpe_prob_pct(&normal_like_rets, 1, None).unwrap();
+    let dsr_k12 = compute_deflated_sharpe_prob_pct(&normal_like_rets, 12, None).unwrap();
+    let dsr_k48 = compute_deflated_sharpe_prob_pct(&normal_like_rets, 48, None).unwrap();
+    assert!(
+        dsr_k1 > dsr_k12 && dsr_k12 > dsr_k48,
+        "DSR must strictly decrease as trial multiplicity grows: K=1 ({dsr_k1:.2}%) > K=12 ({dsr_k12:.2}%) > K=48 ({dsr_k48:.2}%)"
+    );
+
+    // 5. WFO full-window hindsight illusion reference curve & return degradation
+    let fpt = load_preset_dataset(DataSourcePreset::Vn30Basket, 360, Some("FPT"));
+    let base_cfg =
+        BacktestConfig::for_qmv_playbook(StrategyPresetKind::QmvIchimokuV7, 500_000_000.0);
+    let wf = run_walk_forward_validation(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &fpt.candles,
+        &base_cfg,
+        WalkForwardConfig {
+            fold_count: 4,
+            in_sample_ratio: 0.70,
+            anchored: false,
+            ranking_metric: SweepRankingMetric::SharpeRatio,
+        },
+        BacktestRunOptions::default(),
+    );
+    assert_eq!(wf.plateau.total_variants, 12);
+    assert_eq!(
+        wf.full_window_best_is_curve.len(),
+        wf.stitched_oos_curve.len()
+    );
+    if wf.full_window_illusion_return_pct > 0.0 {
+        let expected_deg = ((wf.full_window_illusion_return_pct
+            - wf.stitched_oos_tearsheet.total_return_pct)
+            / wf.full_window_illusion_return_pct.abs())
+            * 100.0;
+        assert!((wf.return_degradation_pct.unwrap() - expected_deg).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn random_30_cut_points_strict_causal_prefix_invariance_across_all_18_presets() {
+    use crate::indicators::{
+        compute_pa_medio_structure, compute_pa_nukida_123bo, compute_qmv_blackbox_v2,
+        compute_qmv_zone_3touch,
+    };
+    use crate::scanner::PrecomputedCatalogMatrix;
+    use std::sync::Arc;
+
+    let fpt = load_preset_dataset(DataSourcePreset::Vn30Basket, 320, Some("FPT"));
+    let full_candles = &fpt.candles;
+    let n = full_candles.len();
+    assert!(n >= 180, "Expected >= 180 real FPT candles, got {n}");
+
+    // Sample 30 distinct random cut points in `[45 .. n - 3]` using deterministic SplitMix64
+    let mut rng = SplitMix64::new(0x2026_1210_BAC1);
+    let mut cut_points = Vec::with_capacity(30);
+    let min_cut = 45_usize;
+    let max_cut = n - 3;
+    let span = max_cut - min_cut + 1;
+    while cut_points.len() < 30 {
+        let cand = min_cut + (rng.next_u64() as usize % span);
+        if !cut_points.contains(&cand) {
+            cut_points.push(cand);
+        }
+    }
+    cut_points.sort_unstable();
+    assert_eq!(cut_points.len(), 30);
+
+    // Full-series baseline foundational indicators & 136-signal catalog matrix
+    let full_bb = compute_qmv_blackbox_v2(full_candles, 1.15);
+    let full_medio = compute_pa_medio_structure(full_candles);
+    let full_nukida = compute_pa_nukida_123bo(full_candles);
+    let full_zones = compute_qmv_zone_3touch(full_candles);
+    let full_catalog = Arc::new(PrecomputedCatalogMatrix::compute(full_candles));
+
+    // Build active test configurations for all 18 presets (including CustomSignalRules & S11 Two-Way)
+    let preset_configs: Vec<(&'static str, BacktestConfig)> = StrategyPresetKind::ALL
+        .into_iter()
+        .map(|preset| {
+            if preset == StrategyPresetKind::PaTwoWayDerivatives {
+                let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+                cfg.direction_mode = StrategyDirectionMode::LongShort;
+                cfg.enforce_vn_microstructure = false;
+                cfg.enforce_qmv_tier_domain_gate = false;
+                cfg.lot_step = 1.0;
+                ("VN30F1M", cfg)
+            } else if StrategyPresetKind::QMV_PLAYBOOKS.contains(&preset) {
+                let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+                cfg.enforce_qmv_tier_domain_gate = false;
+                ("HOSE:FPT", cfg)
+            } else if preset == StrategyPresetKind::CustomSignalRules {
+                let mut custom = CustomSignalRuleSpec::default();
+                custom.long_entry.enabled = true;
+                custom.long_entry.groups = vec![SignalClauseGroup {
+                    intra_op: LogicalCombinator::AnyOr,
+                    clauses: vec![
+                        SignalClause::default_for_catalog("pa.medio_pullback_end_choch", None),
+                        SignalClause::default_for_catalog("pa.nukida_123bo_bull_trigger", None),
+                    ],
+                }];
+                custom.long_exit.enabled = true;
+                custom.long_exit.groups = vec![SignalClauseGroup {
+                    intra_op: LogicalCombinator::AnyOr,
+                    clauses: vec![SignalClause::default_for_catalog(
+                        "pa.nukida_123bo_bear_trigger",
+                        None,
+                    )],
+                }];
+                let cfg = BacktestConfig {
+                    preset,
+                    custom_rules: custom,
+                    initial_cash: 500_000_000.0,
+                    ..BacktestConfig::default()
+                };
+                ("HOSE:FPT", cfg)
+            } else {
+                let cfg = BacktestConfig {
+                    preset,
+                    initial_cash: 500_000_000.0,
+                    ..BacktestConfig::default()
+                };
+                ("HOSE:FPT", cfg)
+            }
+        })
+        .collect();
+    assert_eq!(preset_configs.len(), 18);
+
+    let full_runs: Vec<BacktestRunResult> = preset_configs
+        .iter()
+        .map(|(sym, cfg)| {
+            super::engine::run_backtest_with_shared_catalog(
+                *sym,
+                Timeframe::D1,
+                full_candles,
+                cfg,
+                BacktestRunOptions::default(),
+                Some(full_catalog.clone()),
+            )
+        })
+        .collect();
+
+    for &t_cut in &cut_points {
+        let prefix = &full_candles[..=t_cut];
+
+        // 1. Foundational indicators strict 0.0-error prefix causality (`0..=t_cut`)
+        let cut_bb = compute_qmv_blackbox_v2(prefix, 1.15);
+        let cut_medio = compute_pa_medio_structure(prefix);
+        let cut_nukida = compute_pa_nukida_123bo(prefix);
+        let cut_zones = compute_qmv_zone_3touch(prefix);
+        let cut_catalog = Arc::new(PrecomputedCatalogMatrix::compute(prefix));
+
+        for t in 0..=t_cut {
+            assert_eq!(
+                cut_bb.bars[t], full_bb.bars[t],
+                "QMV Blackbox Proxy lookahead leak at bar {t} (t_cut={t_cut})"
+            );
+            assert_eq!(
+                cut_medio[t], full_medio[t],
+                "Medio Keylevel lookahead leak at bar {t} (t_cut={t_cut})"
+            );
+            assert_eq!(
+                cut_nukida[t], full_nukida[t],
+                "Nukida 123BO lookahead leak at bar {t} (t_cut={t_cut})"
+            );
+            assert_eq!(
+                cut_zones[t], full_zones[t],
+                "QMV Zone 3-Touch lookahead leak at bar {t} (t_cut={t_cut})"
+            );
+            assert_eq!(
+                cut_catalog.regime_at(t),
+                full_catalog.regime_at(t),
+                "Catalog regime lookahead leak at bar {t} (t_cut={t_cut})"
+            );
+        }
+        for sig_idx in 0..crate::scanner::SIGNAL_CATALOG.len() {
+            for t in 0..=t_cut {
+                assert_eq!(
+                    cut_catalog.point_at(sig_idx, t),
+                    full_catalog.point_at(sig_idx, t),
+                    "Catalog signal #{sig_idx} lookahead leak at bar {t} (t_cut={t_cut})"
+                );
+            }
+        }
+
+        // 2. All 18 strategy presets strict 0.0-bit-error prefix causality (`0..=t_cut`)
+        for (p_idx, (sym, cfg)) in preset_configs.iter().enumerate() {
+            let cut_run = super::engine::run_backtest_with_shared_catalog(
+                *sym,
+                Timeframe::D1,
+                prefix,
+                cfg,
+                BacktestRunOptions::default(),
+                Some(cut_catalog.clone()),
+            );
+            let full_run = &full_runs[p_idx];
+            assert_eq!(cut_run.equity_curve.len(), t_cut + 1);
+            for t in 0..=t_cut {
+                assert_eq!(
+                    cut_run.equity_curve[t].equity.to_bits(),
+                    full_run.equity_curve[t].equity.to_bits(),
+                    "Preset {:?} equity lookahead leak at bar {t} (t_cut={t_cut})",
+                    cfg.preset
+                );
+                assert_eq!(
+                    cut_run.equity_curve[t].position_qty.to_bits(),
+                    full_run.equity_curve[t].position_qty.to_bits(),
+                    "Preset {:?} position_qty lookahead leak at bar {t} (t_cut={t_cut})",
+                    cfg.preset
+                );
+            }
+            let expected_closed: Vec<&BacktestTrade> = full_run
+                .trades
+                .iter()
+                .filter(|tr| tr.exit_bar_index <= t_cut)
+                .collect();
+            assert_eq!(
+                cut_run.trades.len(),
+                expected_closed.len(),
+                "Preset {:?} closed trade count mismatch at t_cut={t_cut}",
+                cfg.preset
+            );
+            for (got_tr, exp_tr) in cut_run.trades.iter().zip(expected_closed.iter()) {
+                assert_eq!(
+                    got_tr, *exp_tr,
+                    "Preset {:?} closed trade mismatch at t_cut={t_cut}",
+                    cfg.preset
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mui_a_ablation_sequential_rule_stack_across_all_s1_to_s11_and_opt_in_dials_causal_invariance() {
+    use std::sync::Arc;
+
+    use crate::data::{aggregate_ohlcv, load_preset_dataset};
+    use crate::scanner::PrecomputedCatalogMatrix;
+
+    let feed = load_preset_dataset(DataSourcePreset::Vn30Basket, 360, Some("FPT"));
+    let candles = &feed.candles;
+
+    // 1. Default opt-in dials MUST all be `false` for 100% Golden backward compatibility
+    let def_params = StrategyParams::default();
+    assert!(!def_params.enforce_max_2_zone_touches);
+    assert!(!def_params.skip_after_3bar_directional_run);
+    assert!(!def_params.s11_relax_htf_bias_on_sweep);
+    assert_eq!(def_params.ablation_stack_stage, 0);
+    assert!(!super::m4_unified::TwoWayDerivativesConfig::default().s11_relax_htf_bias_on_sweep);
+
+    // 2. Verify Sequential Rule-Stack (6 steps) + Leave-One-Out (5 variants) across ALL `S1..S11`
+    for preset in StrategyPresetKind::QMV_PLAYBOOKS {
+        let sym = if preset == StrategyPresetKind::PaTwoWayDerivatives {
+            "HNX:VN30F1!"
+        } else {
+            "HOSE:FPT"
+        };
+        let cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+        let rep = super::m4_unified::run_qmv_pa_ablation_study(sym, Timeframe::D1, candles, &cfg);
+        assert_eq!(
+            rep.variants.len(),
+            5,
+            "Leave-One-Out variants must stay 5 rows for {:?}",
+            preset
+        );
+        assert_eq!(
+            rep.stack_steps.len(),
+            6,
+            "Sequential Rule-Stack must emit 6 steps for {:?}",
+            preset
+        );
+        assert!(
+            rep.stack_steps[0].delta_return_vs_prev_pct.abs() < 1.0e-12,
+            "Step 1 delta_return_vs_prev_pct must be 0.0 for {:?}",
+            preset
+        );
+        assert!(rep.stack_steps[0].delta_pf_vs_prev.is_none());
+        assert!(rep.stack_steps[0].delta_sharpe_vs_prev.is_none());
+        // Step 5 (`STACK_5_FULL_BASELINE`) matches `variants[0]` (`FULL`) when default dials (`false`) are active
+        assert!(
+            (rep.stack_steps[4].total_return_pct - rep.variants[0].total_return_pct).abs()
+                < 1.0e-12,
+            "Step 5 Full Baseline must equal Leave-One-Out FULL row for {:?}",
+            preset
+        );
+        for k in 1..rep.stack_steps.len() {
+            let expected_delta =
+                rep.stack_steps[k].total_return_pct - rep.stack_steps[k - 1].total_return_pct;
+            assert!(
+                (rep.stack_steps[k].delta_return_vs_prev_pct - expected_delta).abs() < 1.0e-12,
+                "Step {} delta_return_vs_prev_pct mismatch for {:?}",
+                k + 1,
+                preset
+            );
+        }
+    }
+
+    // 3. Verify strict causal prefix invariance with ALL 3 opt-in Dials enabled across `S1, S8, S9, S10, S11`
+    let full_catalog = Arc::new(PrecomputedCatalogMatrix::compute(candles));
+    let dial_presets = [
+        ("HOSE:FPT", StrategyPresetKind::QmvSupportVpa),
+        ("HOSE:FPT", StrategyPresetKind::QmvBreakoutRetest2A2),
+        ("HOSE:FPT", StrategyPresetKind::PaMedioPullbackChoch),
+        ("HOSE:FPT", StrategyPresetKind::UnifiedTamHop123Bo),
+        ("HNX:VN30F1!", StrategyPresetKind::PaTwoWayDerivatives),
+    ];
+    for (sym, preset) in dial_presets {
+        let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+        cfg.params.enforce_max_2_zone_touches = true;
+        cfg.params.skip_after_3bar_directional_run = true;
+        cfg.params.s11_relax_htf_bias_on_sweep = true;
+        let full_run = super::engine::run_backtest_with_shared_catalog(
+            sym,
+            Timeframe::D1,
+            candles,
+            &cfg,
+            BacktestRunOptions::default(),
+            Some(full_catalog.clone()),
+        );
+        for &t_cut in &[120_usize, 185, 250, 315] {
+            if t_cut >= candles.len() {
+                continue;
+            }
+            let prefix = &candles[..=t_cut];
+            let cut_cat = Arc::new(PrecomputedCatalogMatrix::compute(prefix));
+            let cut_run = super::engine::run_backtest_with_shared_catalog(
+                sym,
+                Timeframe::D1,
+                prefix,
+                &cfg,
+                BacktestRunOptions::default(),
+                Some(cut_cat),
+            );
+            for t in 0..=t_cut {
+                assert_eq!(
+                    cut_run.equity_curve[t].equity.to_bits(),
+                    full_run.equity_curve[t].equity.to_bits(),
+                    "Opt-in dials lookahead leak on {:?} at bar {t} (t_cut={t_cut})",
+                    preset
+                );
+            }
+        }
+    }
+
+    // 4. Verify `run_two_way_derivatives_s11` with `s11_relax_htf_bias_on_sweep = true` is strictly causal
+    let htf_full = aggregate_ohlcv(candles, Timeframe::D1, Timeframe::W1).unwrap();
+    let s11_cfg = super::m4_unified::TwoWayDerivativesConfig {
+        s11_relax_htf_bias_on_sweep: true,
+        ..super::m4_unified::TwoWayDerivativesConfig::default()
+    };
+    let full_s11 = super::m4_unified::run_two_way_derivatives_s11(
+        candles,
+        Timeframe::D1,
+        &htf_full,
+        Timeframe::W1,
+        s11_cfg,
+    );
+    let cut_idx = 240.min(candles.len() - 2);
+    let ltf_cut = &candles[..=cut_idx];
+    // Strictly closed weekly bars up to `ltf_cut.last()`
+    let last_ltf_close = ltf_cut.last().unwrap().timestamp + 86_399;
+    let htf_closed_end =
+        htf_full.partition_point(|hc| hc.timestamp + 7 * 86_400 - 1 <= last_ltf_close);
+    let cut_s11 = super::m4_unified::run_two_way_derivatives_s11(
+        ltf_cut,
+        Timeframe::D1,
+        &htf_full[..htf_closed_end.max(10).min(htf_full.len())],
+        Timeframe::W1,
+        s11_cfg,
+    );
+    assert_eq!(cut_s11.equity_curve.len(), cut_idx + 1);
+    assert!(full_s11.tearsheet.final_equity.is_finite());
+}

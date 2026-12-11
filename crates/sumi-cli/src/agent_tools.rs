@@ -2912,6 +2912,7 @@ pub fn dispatch_agent_mcp_tool(
             })
             .to_string();
 
+            let plateau_pct = wf.plateau.profitable_variants_pct;
             let (wfo_run_id, passed_gate) = if persist_run {
                 let mem_dir = default_agent_brain_dir(data_dir_override);
                 let mem = SumiAgentMemoryStore::open(&mem_dir, None).map_err(|e| e.to_string())?;
@@ -2925,6 +2926,7 @@ pub fn dispatch_agent_mcp_tool(
                         wfe_pct: wfe_val,
                         oos_profit_factor: pf_val,
                         oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
+                        plateau_profitable_pct: plateau_pct,
                         evidence_json: evidence_json_str,
                         created_at_ms: Utc::now().timestamp_millis(),
                     })
@@ -2941,7 +2943,9 @@ pub fn dispatch_agent_mcp_tool(
                     && wfe_val.is_finite()
                     && wfe_val >= 50.0
                     && pf_val.is_finite()
-                    && pf_val >= 1.05;
+                    && pf_val >= 1.05
+                    && plateau_pct.is_finite()
+                    && plateau_pct >= 65.0;
                 (Value::Null, passed)
             };
 
@@ -2953,6 +2957,8 @@ pub fn dispatch_agent_mcp_tool(
                 "folds": folds,
                 "profitableFolds": wf.profitable_folds,
                 "wfePct": wfe_val,
+                "plateauProfitablePct": plateau_pct,
+                "returnDegradationPct": wf.return_degradation_pct,
                 "oosTrades": sample_trades,
                 "oosReturnPct": wf.stitched_oos_tearsheet.total_return_pct,
                 "oosProfitFactor": pf_val,

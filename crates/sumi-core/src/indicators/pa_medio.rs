@@ -86,6 +86,9 @@ pub struct MedioStructureBarPoint {
     pub impulse_leg_count: u8,
     /// Fires `true` when `impulse_leg_count >= 3` (`Nghịch lý Trường hợp 4`: cảnh báo sóng tăng đã già!).
     pub late_trend_paradox_warning: bool,
+    /// Causal count of distinct retest touches (`>= 3` bars apart) on the active `imp_keylevel` / `flip_zone_level` (`Quá Tam Ba Bận`).
+    #[serde(default)]
+    pub keylevel_touches: u8,
 }
 
 /// Evaluates `PA_MEDIO_KEYLEVEL_STRUCTURE` in a single strictly causal $O(N)$ pass (`0%` repaint).
@@ -110,6 +113,8 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
 
     let mut flip_zone_level: Option<f64> = None;
     let mut impulse_leg_count: u8 = 0;
+    let mut keylevel_touches: u8 = 0;
+    let mut last_keylevel_touch_bar: Option<usize> = None;
 
     // 2-Bar True Break pending states (prevents 1-bar false breaks from mutating `imp_keylevel`!)
     // Tuple: `(break_bar_idx, broken_level, candidate_origin, new_extreme)`
@@ -176,6 +181,8 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
                 // 2-Bar TRUE Break Up confirmed! Promote `cand_trough` to `imp_keylevel`!
                 flip_zone_level = Some(old_peak);
                 imp_keylevel = Some(cand_trough);
+                keylevel_touches = 0;
+                last_keylevel_touch_bar = None;
                 active_peak = first_hi.max(eff_high);
                 candidate_trough_since_peak = eff_low;
                 if trend != MedioTrendState::Uptrend {
@@ -200,6 +207,8 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
                 // 2-Bar TRUE Break Down confirmed! Promote `cand_peak` to `imp_keylevel`!
                 flip_zone_level = Some(old_trough);
                 imp_keylevel = Some(cand_peak);
+                keylevel_touches = 0;
+                last_keylevel_touch_bar = None;
                 active_trough = first_lo.min(eff_low);
                 candidate_peak_since_trough = eff_high;
                 if trend != MedioTrendState::Downtrend {
@@ -223,6 +232,8 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
             if c.close < kl {
                 trend = MedioTrendState::Downtrend;
                 imp_keylevel = Some(active_peak);
+                keylevel_touches = 0;
+                last_keylevel_touch_bar = None;
                 active_trough = eff_low;
                 candidate_peak_since_trough = eff_high;
                 impulse_leg_count = 1;
@@ -240,6 +251,8 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
             if c.close > kl {
                 trend = MedioTrendState::Uptrend;
                 imp_keylevel = Some(active_trough);
+                keylevel_touches = 0;
+                last_keylevel_touch_bar = None;
                 active_peak = eff_high;
                 candidate_trough_since_peak = eff_low;
                 impulse_leg_count = 1;
@@ -434,6 +447,31 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
             MedioPullbackKind::None
         };
 
+        // Causal touch counter on active `imp_keylevel` / `flip_zone_level` (distinct touches separated by `>= 3` bars)
+        let touched_active_zone = match trend {
+            MedioTrendState::Uptrend => {
+                let hit_kl =
+                    imp_keylevel.is_some_and(|kl| c.low <= kl + 0.45 * atr && c.close >= kl);
+                let hit_fz = flip_zone_level.is_some_and(|fz| {
+                    c.low <= fz + 0.45 * atr && c.close >= fz - 0.15 * atr && pullback_bars > 0
+                });
+                hit_kl || hit_fz
+            }
+            MedioTrendState::Downtrend => {
+                let hit_kl =
+                    imp_keylevel.is_some_and(|kl| c.high >= kl - 0.45 * atr && c.close <= kl);
+                let hit_fz = flip_zone_level.is_some_and(|fz| {
+                    c.high >= fz - 0.45 * atr && c.close <= fz + 0.15 * atr && pullback_bars > 0
+                });
+                hit_kl || hit_fz
+            }
+            MedioTrendState::Undefined => false,
+        };
+        if touched_active_zone && last_keylevel_touch_bar.is_none_or(|prev| t >= prev + 3) {
+            keylevel_touches = keylevel_touches.saturating_add(1);
+            last_keylevel_touch_bar = Some(t);
+        }
+
         out.push(MedioStructureBarPoint {
             bar_index: t,
             timestamp: c.timestamp,
@@ -455,6 +493,7 @@ pub fn compute_pa_medio_structure(candles: &[Candle]) -> Vec<MedioStructureBarPo
             in_no_mans_land,
             impulse_leg_count,
             late_trend_paradox_warning: impulse_leg_count >= 3,
+            keylevel_touches,
         });
     }
 

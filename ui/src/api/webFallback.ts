@@ -10,6 +10,7 @@ import type {
   IntervalKey,
   MonteCarloResponse,
   OhlcvBar,
+  ParameterSweepResponseDto,
   PriceAlertRecord,
   ReplaySnapshotResponse,
   ResolvedSymbol,
@@ -1048,6 +1049,10 @@ export const webFallbackApi = {
     const losers = trades.filter((t) => t.netPnl <= 0)
     const sumWin = winners.reduce((a, b) => a + b.netPnl, 0)
     const sumLoss = Math.abs(losers.reduce((a, b) => a + b.netPnl, 0))
+    const totalFeesAndTax = Math.abs(totalNetPnl) * 0.04 + 850_000
+    const grossProfitBeforeCosts = totalNetPnl + totalFeesAndTax
+    const costToGrossEdgePct =
+      grossProfitBeforeCosts > 1e-9 ? (totalFeesAndTax / grossProfitBeforeCosts) * 100 : null
 
     return {
       ticker: input.ticker,
@@ -1081,8 +1086,11 @@ export const webFallbackApi = {
         avg_bars_held: hold,
         avg_r_multiple: 1.18,
         exposure_pct: 44.5,
-        total_fees_and_tax: Math.abs(totalNetPnl) * 0.04 + 850_000,
+        total_fees_and_tax: totalFeesAndTax,
         low_sample_warning: trades.length < 15,
+        gross_profit_before_costs: grossProfitBeforeCosts,
+        cost_to_gross_edge_pct: costToGrossEdgePct,
+        deflated_sharpe_prob_pct: totalRetPct >= 0 ? 86.4 : 14.2,
       },
       inSampleTearsheet: null,
       outOfSampleTearsheet: null,
@@ -1109,6 +1117,15 @@ export const webFallbackApi = {
 
   runWfo(input: StrategyBacktestInput): WalkForwardResponse {
     const bt = this.runBacktest(input)
+    const oosRet = bt.tearsheet.total_return_pct
+    const illusionRet = oosRet > 0 ? oosRet * 1.28 : 8.5
+    const illusionCurve = bt.equityCurve.map((pt, idx) => {
+      const progress = bt.equityCurve.length > 1 ? idx / (bt.equityCurve.length - 1) : 1
+      return {
+        ...pt,
+        equity: pt.equity * (1 + 0.08 * progress),
+      }
+    })
     return {
       ticker: input.ticker,
       interval: input.interval,
@@ -1122,6 +1139,62 @@ export const webFallbackApi = {
       stitchedOosTearsheet: bt.tearsheet,
       stitchedOosCurve: bt.equityCurve,
       folds: [],
+      fullWindowBestIsCurve: illusionCurve,
+      fullWindowIllusionReturnPct: illusionRet,
+      returnDegradationPct:
+        illusionRet > 0 ? ((illusionRet - oosRet) / Math.abs(illusionRet)) * 100 : null,
+      plateau: {
+        total_variants: 12,
+        profitable_variants: 9,
+        profitable_variants_pct: 75.0,
+        median_return_pct: Math.max(2.4, oosRet * 0.85),
+        best_return_pct: illusionRet,
+        plateau_passed: true,
+      },
+    }
+  },
+
+  runParameterSweep(input: StrategyBacktestInput, rankingMetric = 'sharpe'): ParameterSweepResponseDto {
+    const bt = this.runBacktest(input)
+    const baseRet = bt.tearsheet.total_return_pct
+    const offsets = [4.2, 3.1, 2.4, 1.8, 1.1, 0.5, -0.3, -1.2, 2.0, 0.9, -2.4, 1.5]
+    const variants = offsets
+      .map((off, idx) => {
+        const ret = baseRet + off
+        return {
+          rank: idx + 1,
+          label: `Variant #${idx + 1} (${off >= 0 ? '+' : ''}${off.toFixed(1)}%)`,
+          config: {},
+          tearsheet: {
+            ...bt.tearsheet,
+            total_return_pct: ret,
+            deflated_sharpe_prob_pct: Math.max(5, Math.min(99, (bt.tearsheet.deflated_sharpe_prob_pct ?? 70) - 8)),
+          },
+          in_sample_return_pct: ret * 0.72,
+          out_of_sample_return_pct: ret * 0.28,
+          robustness: ret > 0 ? 'Robust' : 'Degraded',
+        }
+      })
+      .sort((a, b) => b.tearsheet.total_return_pct - a.tearsheet.total_return_pct)
+      .map((v, i) => ({ ...v, rank: i + 1 }))
+    const sortedAsc = variants.map((v) => v.tearsheet.total_return_pct).sort((a, b) => a - b)
+    const profCount = sortedAsc.filter((r) => r > 0).length
+    const profPct = (profCount / 12) * 100
+    const medianRet = 0.5 * (sortedAsc[5] + sortedAsc[6])
+    return {
+      ticker: input.ticker,
+      interval: input.interval,
+      presetLabel: bt.presetLabel,
+      rankingLabel: rankingMetric,
+      variants,
+      plateau: {
+        total_variants: 12,
+        profitable_variants: profCount,
+        profitable_variants_pct: profPct,
+        median_return_pct: medianRet,
+        best_return_pct: sortedAsc[11],
+        plateau_passed: profPct >= 65 && medianRet > 0,
+      },
     }
   },
 
@@ -2307,6 +2380,11 @@ export const webFallbackApi = {
   runStrategyAblation(input: StrategyBacktestInput) {
     const bt = this.runBacktest(input)
     const baseRet = bt.tearsheet.total_return_pct
+    const baseSharpe = bt.tearsheet.sharpe_ratio ?? 1.2
+    const basePf = bt.tearsheet.profit_factor ?? 1.5
+    const baseDd = bt.tearsheet.max_drawdown_pct
+    const baseWr = bt.tearsheet.win_rate_pct
+    const baseN = bt.tearsheet.num_trades
     return {
       symbol: input.ticker,
       presetLabel: bt.presetLabel,
@@ -2315,56 +2393,157 @@ export const webFallbackApi = {
           variantId: 'FULL',
           labelVi: 'Hệ thống Hợp nhất Đầy đủ (Baseline)',
           totalReturnPct: baseRet,
-          maxDrawdownPct: bt.tearsheet.max_drawdown_pct,
-          sharpeRatio: bt.tearsheet.sharpe_ratio,
-          profitFactor: bt.tearsheet.profit_factor,
-          winRatePct: bt.tearsheet.win_rate_pct,
-          numTrades: bt.tearsheet.num_trades,
+          maxDrawdownPct: baseDd,
+          sharpeRatio: baseSharpe,
+          profitFactor: basePf,
+          winRatePct: baseWr,
+          numTrades: baseN,
           deltaReturnVsFullPct: 0,
+          deltaReturnVsPrevPct: 0,
+          deltaPfVsPrev: 0,
+          deltaSharpeVsPrev: 0,
         },
         {
           variantId: 'NO_VNINDEX_GATE',
           labelVi: 'Tắt Cổng Thị trường Chung VNINDEX',
           totalReturnPct: baseRet - 4.8,
-          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 3.4,
-          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.25,
-          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.18,
-          winRatePct: bt.tearsheet.win_rate_pct - 4.0,
-          numTrades: bt.tearsheet.num_trades + 3,
+          maxDrawdownPct: baseDd + 3.4,
+          sharpeRatio: baseSharpe - 0.25,
+          profitFactor: basePf - 0.18,
+          winRatePct: baseWr - 4.0,
+          numTrades: baseN + 3,
           deltaReturnVsFullPct: -4.8,
+          deltaReturnVsPrevPct: -4.8,
+          deltaPfVsPrev: -0.18,
+          deltaSharpeVsPrev: -0.25,
         },
         {
           variantId: 'NO_RR_GATE',
           labelVi: 'Tắt Cổng Tiền kiểm R:R > 1.0',
           totalReturnPct: baseRet - 3.2,
-          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 2.1,
-          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.18,
-          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.12,
-          winRatePct: bt.tearsheet.win_rate_pct - 2.5,
-          numTrades: bt.tearsheet.num_trades + 4,
+          maxDrawdownPct: baseDd + 2.1,
+          sharpeRatio: baseSharpe - 0.18,
+          profitFactor: basePf - 0.12,
+          winRatePct: baseWr - 2.5,
+          numTrades: baseN + 4,
           deltaReturnVsFullPct: -3.2,
+          deltaReturnVsPrevPct: -3.2,
+          deltaPfVsPrev: -0.12,
+          deltaSharpeVsPrev: -0.18,
         },
         {
           variantId: 'NO_HYBRID_TRAIL',
           labelVi: 'Tắt Chặn lãi Lai (Medio Keylevel + 2/3 Sóng)',
           totalReturnPct: baseRet - 5.1,
-          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 2.9,
-          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.22,
-          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.2,
-          winRatePct: bt.tearsheet.win_rate_pct - 1.5,
-          numTrades: bt.tearsheet.num_trades,
+          maxDrawdownPct: baseDd + 2.9,
+          sharpeRatio: baseSharpe - 0.22,
+          profitFactor: basePf - 0.2,
+          winRatePct: baseWr - 1.5,
+          numTrades: baseN,
           deltaReturnVsFullPct: -5.1,
+          deltaReturnVsPrevPct: -5.1,
+          deltaPfVsPrev: -0.2,
+          deltaSharpeVsPrev: -0.22,
         },
         {
           variantId: 'NO_TIME_STOP',
           labelVi: 'Tắt Cắt lỗ Thời gian T+4 (Setup Time-Stop)',
           totalReturnPct: baseRet - 2.4,
-          maxDrawdownPct: bt.tearsheet.max_drawdown_pct + 1.6,
-          sharpeRatio: (bt.tearsheet.sharpe_ratio ?? 1.2) - 0.12,
-          profitFactor: (bt.tearsheet.profit_factor ?? 1.5) - 0.09,
-          winRatePct: bt.tearsheet.win_rate_pct - 1.0,
-          numTrades: bt.tearsheet.num_trades,
+          maxDrawdownPct: baseDd + 1.6,
+          sharpeRatio: baseSharpe - 0.12,
+          profitFactor: basePf - 0.09,
+          winRatePct: baseWr - 1.0,
+          numTrades: baseN,
           deltaReturnVsFullPct: -2.4,
+          deltaReturnVsPrevPct: -2.4,
+          deltaPfVsPrev: -0.09,
+          deltaSharpeVsPrev: -0.12,
+        },
+      ],
+      stackSteps: [
+        {
+          variantId: 'STACK_1_CORE_TRIGGER',
+          labelVi: 'B1 · Tín hiệu kích hoạt gốc (Naked Core Trigger)',
+          totalReturnPct: baseRet - 14.5,
+          maxDrawdownPct: baseDd + 8.2,
+          sharpeRatio: baseSharpe - 0.68,
+          profitFactor: Math.max(0.75, basePf - 0.52),
+          winRatePct: Math.max(32, baseWr - 12.0),
+          numTrades: baseN + 18,
+          deltaReturnVsFullPct: -14.5,
+          deltaReturnVsPrevPct: 0,
+          deltaPfVsPrev: null,
+          deltaSharpeVsPrev: null,
+        },
+        {
+          variantId: 'STACK_2_STRUCTURE_ZONE',
+          labelVi: 'B2 · + Bộ lọc Cấu trúc & Vùng giá (Zone / Keylevel)',
+          totalReturnPct: baseRet - 9.2,
+          maxDrawdownPct: baseDd + 5.1,
+          sharpeRatio: baseSharpe - 0.44,
+          profitFactor: Math.max(0.92, basePf - 0.34),
+          winRatePct: Math.max(36, baseWr - 7.5),
+          numTrades: baseN + 11,
+          deltaReturnVsFullPct: -9.2,
+          deltaReturnVsPrevPct: 5.3,
+          deltaPfVsPrev: 0.18,
+          deltaSharpeVsPrev: 0.24,
+        },
+        {
+          variantId: 'STACK_3_VPA_FLOW',
+          labelVi: 'B3 · + Xác nhận Dòng tiền / Khối lượng VPA',
+          totalReturnPct: baseRet - 5.4,
+          maxDrawdownPct: baseDd + 3.4,
+          sharpeRatio: baseSharpe - 0.26,
+          profitFactor: Math.max(1.05, basePf - 0.2),
+          winRatePct: Math.max(40, baseWr - 4.0),
+          numTrades: baseN + 6,
+          deltaReturnVsFullPct: -5.4,
+          deltaReturnVsPrevPct: 3.8,
+          deltaPfVsPrev: 0.14,
+          deltaSharpeVsPrev: 0.18,
+        },
+        {
+          variantId: 'STACK_4_MARKET_GATE',
+          labelVi: 'B4 · + Cổng Thị trường Chung (VNINDEX / HTF Bias)',
+          totalReturnPct: baseRet - 2.6,
+          maxDrawdownPct: baseDd + 1.5,
+          sharpeRatio: baseSharpe - 0.12,
+          profitFactor: Math.max(1.15, basePf - 0.09),
+          winRatePct: Math.max(44, baseWr - 1.5),
+          numTrades: baseN + 3,
+          deltaReturnVsFullPct: -2.6,
+          deltaReturnVsPrevPct: 2.8,
+          deltaPfVsPrev: 0.11,
+          deltaSharpeVsPrev: 0.14,
+        },
+        {
+          variantId: 'STACK_5_FULL_BASELINE',
+          labelVi: 'B5 · + Quản trị Thoát lệnh (R:R > 1.0 + Hybrid Trail + T+4 = Baseline)',
+          totalReturnPct: baseRet,
+          maxDrawdownPct: baseDd,
+          sharpeRatio: baseSharpe,
+          profitFactor: basePf,
+          winRatePct: baseWr,
+          numTrades: baseN,
+          deltaReturnVsFullPct: 0,
+          deltaReturnVsPrevPct: 2.6,
+          deltaPfVsPrev: 0.09,
+          deltaSharpeVsPrev: 0.12,
+        },
+        {
+          variantId: 'STACK_6_EXP_DIALS',
+          labelVi: 'B6 · + Công tắc Thử nghiệm Mới (Quá Tam Ba Bận + Chống Đuổi 3 Phiên + Sweep S11)',
+          totalReturnPct: baseRet + 1.8,
+          maxDrawdownPct: Math.max(1.2, baseDd - 0.9),
+          sharpeRatio: baseSharpe + 0.09,
+          profitFactor: basePf + 0.11,
+          winRatePct: Math.min(95, baseWr + 1.8),
+          numTrades: Math.max(1, baseN - 2),
+          deltaReturnVsFullPct: 1.8,
+          deltaReturnVsPrevPct: 1.8,
+          deltaPfVsPrev: 0.11,
+          deltaSharpeVsPrev: 0.09,
         },
       ],
     }
@@ -2904,6 +3083,31 @@ export const webFallbackApi = {
         },
       ],
       entries,
+      strategyHealth:
+        entries.length > 0
+          ? [
+              {
+                strategyId: 'S10',
+                strategyLabelVi: 'S10 — Tam Hợp QMV × Medio × Nukida',
+                filledTradesCount: 16,
+                distinctSealedSessions: sealMode === 'replay_60d_audit' ? 60 : 18,
+                liveReturnPct: 8.6,
+                liveDdPct: 1.45,
+                referenceOosMaxDdPct: 3.0,
+                watchLineDdPct: 3.0,
+                killLineDdPct: 6.0,
+                distanceToKillLinePct: (1.45 / 6.0) * 100,
+                tradesPer20Sessions: sealMode === 'replay_60d_audit' ? 5.33 : 4.44,
+                expectedOosTradesPer20Sessions: 5.0,
+                frequencyRatio: sealMode === 'replay_60d_audit' ? 5.33 / 5.0 : 4.44 / 5.0,
+                frequencyDriftFlagged: false,
+                healthStatus: 'KEEP',
+                advisoryNoteVi:
+                  'Sức khỏe nằm trong biên chuẩn OOS C5 (DD & tần suất ổn định) — duy trì kỷ luật đi vốn hiện hành.',
+                advisoryOnly: true,
+              },
+            ]
+          : [],
     }
   },
 
@@ -3959,6 +4163,69 @@ export const webFallbackApi = {
             disciplineLeakCostVnd: 28_500_000,
             feeAndTaxDragVnd: 10_100_000,
             topMistakeCode: 'M02_FOMO_CHASE',
+          },
+        ],
+      },
+      sixGapAttribution: {
+        periodLabel: '2021–2026',
+        referenceInitialCapitalVnd: 500_000_000,
+        realRealizedNetPnlVnd: 285_000_000,
+        systemDisciplinedBenchmarkPnlVnd: 490_000_000,
+        totalGapRealMinusSystemVnd: -205_000_000,
+        buckets: [
+          {
+            gapId: 'G1_DISCIPLINE_QUARANTINE',
+            shortCode: 'G1',
+            titleVi: 'Rò rỉ Kỷ luật Vào lệnh & Cắt lỗ (Quarantined M01..M04, M06..M10)',
+            impactVnd: -142_500_000,
+            shareOfTotalGapPct: (142_500_000 / 255_000_000) * 100,
+            affectedCampaigns: 16,
+            noteVi: 'Tổng thiệt hại từ các chiến dịch vi phạm quy tắc gốc đã bị cách ly theo Điều 8 Hiến pháp.',
+          },
+          {
+            gapId: 'G2_M05_EARLY_EXIT',
+            shortCode: 'G2',
+            titleVi: 'Rò rỉ Điểm Chốt lời Sớm (M05 Disposition Early Exit)',
+            impactVnd: -48_000_000,
+            shareOfTotalGapPct: (48_000_000 / 255_000_000) * 100,
+            affectedCampaigns: 5,
+            noteVi: 'Lợi nhuận bỏ lỡ do bán non cảm tính trên các lệnh đúng xu hướng so với quy tắc nuôi sóng 50% theo SMA20/SMA50.',
+          },
+          {
+            gapId: 'G3_FEES_TAX_SLIPPAGE',
+            shortCode: 'G3',
+            titleVi: 'Ma sát Phí, Thuế & Trượt giá Khớp lệnh (Fees, Tax & Execution Slippage)',
+            impactVnd: -24_600_000,
+            shareOfTotalGapPct: (24_600_000 / 255_000_000) * 100,
+            affectedCampaigns: 52,
+            noteVi: 'Tổng phí mua 0.15%, thuế + phí bán 0.25% và chênh lệch giá khớp thực tế so với giá tham chiếu tín hiệu.',
+          },
+          {
+            gapId: 'G4_T25_SETTLEMENT_LIMIT_LOCK',
+            shortCode: 'G4',
+            titleVi: 'Độ trễ Thanh toán T+2.5 & Tắc Thanh khoản Trần/Sàn (Settlement & Limit-Lock Drag)',
+            impactVnd: -11_400_000,
+            shareOfTotalGapPct: (11_400_000 / 255_000_000) * 100,
+            affectedCampaigns: 4,
+            noteVi: 'Thiệt hại phát sinh trên các phiên gãy hỗ trợ khi hàng chưa về tài khoản hoặc mở cửa khóa sàn.',
+          },
+          {
+            gapId: 'G5_BOARD_LOT_SPLIT_RESIDUALS',
+            shortCode: 'G5',
+            titleVi: 'Làm tròn Lô chẵn 100 CP & Nhiễu Chia tách/Cổ tức (Board-Lot & Split Residuals)',
+            impactVnd: -3_500_000,
+            shareOfTotalGapPct: (3_500_000 / 255_000_000) * 100,
+            affectedCampaigns: 9,
+            noteVi: 'Phần vốn lẻ không chia hết cho lô 100 CP và phần dư cổ phiếu lẻ sau chia tách.',
+          },
+          {
+            gapId: 'G6_SIZING_CASH_UTILIZATION_DELTA',
+            shortCode: 'G6',
+            titleVi: 'Khác biệt Phân bổ Vốn & Tỷ trọng Tiền mặt (Sizing & Cash Utilization Delta)',
+            impactVnd: 25_000_000,
+            shareOfTotalGapPct: (25_000_000 / 255_000_000) * 100,
+            affectedCampaigns: 52,
+            noteVi: 'Phần chênh lệch còn lại do đi vốn thực tế khác tỷ trọng chuẩn 1/3 – 1/3 – 1/3 của mô hình.',
           },
         ],
       },

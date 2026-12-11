@@ -8,12 +8,16 @@ use crate::model::Candle;
 use crate::scanner::{SessionDate, UniverseDefinition, UniverseMode, UniverseResolver};
 
 use super::engine::{
-    BacktestRunOptions, PrecomputedFeatures, SimulationCarryState, compare_tearsheets_desc,
+    BacktestRunOptions, PlateauStabilitySummary, PrecomputedFeatures, SimulationCarryState,
+    compare_tearsheets_desc, compute_cross_trial_sr_std, compute_plateau_stability_from_returns,
     is_bucket_incomplete_at_close_for_symbol, normalize_config_for_universe_feed,
     run_backtest_with_options, run_pit_episodes_backtest, simulate_window_with_carry_and_magnifier,
     slice_causal_series_for_symbol_and_options, venue_allows_short_for_symbol,
 };
-use super::metrics::{BacktestEquityPoint, BacktestTearsheet, BacktestTrade, compute_tearsheet};
+use super::metrics::{
+    BacktestEquityPoint, BacktestTearsheet, BacktestTrade, compute_deflated_sharpe_prob_pct,
+    compute_non_annualized_sharpe, compute_tearsheet, extract_bar_returns_from_equity_slice,
+};
 use super::strategy::{
     BacktestConfig, StrategyPresetKind, SweepRankingMetric, build_preset_sweep_configs,
 };
@@ -123,6 +127,14 @@ pub struct WalkForwardReport {
     /// Percentage of adjacent fold transitions that selected the identical parameter set (`0..=100%`).
     pub param_stability_pct: f64,
     pub verdict: WalkForwardVerdict,
+    /// Reference equity curve of the full-history best-in-hindsight variant evaluated over `[first_oos_bar_index .. total_bars)`.
+    pub full_window_best_is_curve: Vec<BacktestEquityPoint>,
+    /// Return `%` of the full-history best-in-hindsight variant over `[first_oos_bar_index .. total_bars)`.
+    pub full_window_illusion_return_pct: f64,
+    /// Out-of-sample return degradation vs full-history hindsight illusion (`((illusion - oos) / |illusion|) * 100%` when `illusion > 0`).
+    pub return_degradation_pct: Option<f64>,
+    /// 12-variant neighborhood plateau stability across the evaluated grid.
+    pub plateau: PlateauStabilitySummary,
 }
 
 /// Runs deterministic `K`-fold Rolling or Anchored Walk-Forward Optimization strictly gated by `options`.
@@ -206,6 +218,10 @@ pub fn run_walk_forward_validation_with_magnifier(
             wfe_pct: None,
             param_stability_pct: 0.0,
             verdict: WalkForwardVerdict::InsufficientData,
+            full_window_best_is_curve: Vec::new(),
+            full_window_illusion_return_pct: 0.0,
+            return_degradation_pct: None,
+            plateau: PlateauStabilitySummary::default(),
         };
     }
 
@@ -413,7 +429,7 @@ pub fn run_walk_forward_validation_with_magnifier(
 
     let final_stitched_cash = carry.cash;
     let final_open_fee = carry.open_position_total_entry_fee();
-    let stitched_oos_tearsheet = compute_tearsheet(
+    let mut stitched_oos_tearsheet = compute_tearsheet(
         clean_base.initial_cash,
         final_stitched_cash,
         timeframe,
@@ -421,6 +437,103 @@ pub fn run_walk_forward_validation_with_magnifier(
         &stitched_oos_trades,
         final_open_fee,
     );
+
+    // Evaluate full-history hindsight grid (`[0 .. n)`) to compute:
+    // 1. 12-variant neighborhood `PlateauStabilitySummary`
+    // 2. Cross-trial per-bar Sharpe dispersion for `K = grid.len()` DSR on `stitched_oos_tearsheet`
+    // 3. Full-window hindsight illusion curve over `[first_oos_start .. n)` + `return_degradation_pct`
+    let venue_short_ok = venue_allows_short_for_symbol(&symbol);
+    let mut hindsight_best_idx = 0_usize;
+    let mut hindsight_best_sheet: Option<BacktestTearsheet> = None;
+    let mut full_grid_returns = Vec::with_capacity(grid_with_features.len());
+    let mut full_trial_bar_srs = Vec::with_capacity(grid_with_features.len());
+    for (v_idx, (lbl, cfg, feats)) in grid_with_features.iter().enumerate() {
+        let (full_sim, _) = simulate_window_with_carry_and_magnifier(
+            causal_candles,
+            0,
+            n,
+            timeframe,
+            cfg,
+            feats,
+            options.incomplete_tail_bar,
+            None,
+            false,
+            false,
+            venue_short_ok,
+            intrabar_candles,
+        );
+        let full_open_fee = full_sim.open_position.as_ref().map_or(0.0, |p| p.entry_fee);
+        let full_sheet = compute_tearsheet(
+            cfg.initial_cash,
+            full_sim.final_cash,
+            timeframe,
+            &full_sim.equity_curve,
+            &full_sim.trades,
+            full_open_fee,
+        );
+        full_grid_returns.push(full_sheet.total_return_pct);
+        let full_bar_rets =
+            extract_bar_returns_from_equity_slice(cfg.initial_cash, &full_sim.equity_curve);
+        if let Some(sr_bar) = compute_non_annualized_sharpe(&full_bar_rets) {
+            full_trial_bar_srs.push(sr_bar);
+        }
+        let take = match &hindsight_best_sheet {
+            None => true,
+            Some(prev_best) => {
+                compare_tearsheets_desc(&full_sheet, prev_best, clean_wf.ranking_metric)
+                    .then_with(|| lbl.cmp(&grid_with_features[hindsight_best_idx].0))
+                    .is_lt()
+            }
+        };
+        if take {
+            hindsight_best_idx = v_idx;
+            hindsight_best_sheet = Some(full_sheet);
+        }
+    }
+    let plateau = compute_plateau_stability_from_returns(&full_grid_returns);
+    let oos_bar_rets =
+        extract_bar_returns_from_equity_slice(clean_base.initial_cash, &stitched_oos_curve);
+    let trials_sr_std = compute_cross_trial_sr_std(&full_trial_bar_srs);
+    stitched_oos_tearsheet.deflated_sharpe_prob_pct = compute_deflated_sharpe_prob_pct(
+        &oos_bar_rets,
+        grid_with_features.len().max(1),
+        trials_sr_std,
+    );
+
+    let (_, illusion_cfg, illusion_feats) = &grid_with_features[hindsight_best_idx];
+    let (illusion_sim, _) = simulate_window_with_carry_and_magnifier(
+        causal_candles,
+        first_oos_start,
+        n,
+        timeframe,
+        illusion_cfg,
+        illusion_feats,
+        options.incomplete_tail_bar,
+        None,
+        false,
+        true,
+        venue_short_ok,
+        intrabar_candles,
+    );
+    let illusion_open_fee = illusion_sim
+        .open_position
+        .as_ref()
+        .map_or(0.0, |p| p.entry_fee);
+    let illusion_sheet = compute_tearsheet(
+        illusion_cfg.initial_cash,
+        illusion_sim.final_cash,
+        timeframe,
+        &illusion_sim.equity_curve,
+        &illusion_sim.trades,
+        illusion_open_fee,
+    );
+    let full_window_best_is_curve = illusion_sim.equity_curve;
+    let full_window_illusion_return_pct = illusion_sheet.total_return_pct;
+    let return_degradation_pct = (full_window_illusion_return_pct > 0.0).then(|| {
+        ((full_window_illusion_return_pct - stitched_oos_tearsheet.total_return_pct)
+            / full_window_illusion_return_pct.abs())
+            * 100.0
+    });
 
     let mut stitched_equity_values = vec![None; n];
     let mut stitched_underwater_values = vec![None; n];
@@ -493,6 +606,10 @@ pub fn run_walk_forward_validation_with_magnifier(
         wfe_pct,
         param_stability_pct,
         verdict,
+        full_window_best_is_curve,
+        full_window_illusion_return_pct,
+        return_degradation_pct,
+        plateau,
     }
 }
 

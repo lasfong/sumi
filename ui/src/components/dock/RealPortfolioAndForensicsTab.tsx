@@ -253,66 +253,158 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
         )}
 
         {subTab === 'annual' && (
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <div className="font-bold text-[11.5px] flex items-center gap-1">
-                <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
-                <span>Tiến Bộ Kỷ Luật Theo Từng Năm (2021–2026)</span>
-              </div>
-              <table className="w-full border-collapse text-left tabular-nums text-[11px]">
-                <thead>
-                  <tr className="opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-                    <th className="py-1 px-1.5">Năm</th>
-                    <th className="py-1 px-1.5 text-right">Chiến dịch</th>
-                    <th className="py-1 px-1.5 text-right">Tuân thủ</th>
-                    <th className="py-1 px-1.5 text-right">Lãi đúng chuẩn</th>
-                    <th className="py-1 px-1.5 text-right">Rò rỉ kỷ luật</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(fp?.annualBreakdown ?? []).map((row) => (
-                    <tr key={row.year} style={{ borderBottom: '1px solid var(--tv-border)' }}>
-                      <td className="py-1 px-1.5 font-bold">{row.year}</td>
-                      <td className="py-1 px-1.5 text-right">{row.campaignCount}</td>
-                      <td className="py-1 px-1.5 text-right text-[#089981] font-semibold">
-                        {row.complianceRatePct.toFixed(1)}%
-                      </td>
-                      <td className="py-1 px-1.5 text-right">{fmtMillion(row.validMethodPnlVnd)}</td>
-                      <td className="py-1 px-1.5 text-right text-[#F23645] font-semibold">
-                        -{fmtMillion(row.disciplineLeakCostVnd)}
-                      </td>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <div className="font-bold text-[11.5px] flex items-center gap-1">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
+                  <span>Tiến Bộ Kỷ Luật Theo Từng Năm (2021–2026)</span>
+                </div>
+                <table className="w-full border-collapse text-left tabular-nums text-[11px]">
+                  <thead>
+                    <tr className="opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                      <th className="py-1 px-1.5">Năm</th>
+                      <th className="py-1 px-1.5 text-right">Chiến dịch</th>
+                      <th className="py-1 px-1.5 text-right">Tuân thủ</th>
+                      <th className="py-1 px-1.5 text-right">Lãi đúng chuẩn</th>
+                      <th className="py-1 px-1.5 text-right">Rò rỉ kỷ luật</th>
                     </tr>
+                  </thead>
+                  <tbody>
+                    {(fp?.annualBreakdown ?? []).map((row) => (
+                      <tr key={row.year} style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                        <td className="py-1 px-1.5 font-bold">{row.year}</td>
+                        <td className="py-1 px-1.5 text-right">{row.campaignCount}</td>
+                        <td className="py-1 px-1.5 text-right text-[#089981] font-semibold">
+                          {row.complianceRatePct.toFixed(1)}%
+                        </td>
+                        <td className="py-1 px-1.5 text-right">{fmtMillion(row.validMethodPnlVnd)}</td>
+                        <td className="py-1 px-1.5 text-right text-[#F23645] font-semibold">
+                          -{fmtMillion(row.disciplineLeakCostVnd)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-bold text-[11.5px] flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F23645]" />
+                  <span>Bảng Xếp Hạng Tật Xấu Cảm Tính (M01 → M10)</span>
+                </div>
+                <div className="space-y-1">
+                  {(fp?.topMistakes ?? []).map((b) => (
+                    <div
+                      key={b.shortCode}
+                      className="p-2 rounded space-y-0.5"
+                      style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+                    >
+                      <div className="flex items-center justify-between font-bold text-[11px]">
+                        <span>
+                          {b.shortCode} · {b.titleVi}
+                        </span>
+                        <span className="text-[#F23645]">-{fmtMillion(b.financialDamageVnd)}</span>
+                      </div>
+                      <div className="text-[10px] opacity-80">
+                        Vi phạm {b.campaignCount} chiến dịch (thua {b.losingCount}/{b.campaignCount}) · Thuốc trị:{' '}
+                        {b.coachingRemedyVi}
+                      </div>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="font-bold text-[11.5px] flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5 text-[#F23645]" />
-                <span>Bảng Xếp Hạng Tật Xấu Cảm Tính (M01 → M10)</span>
-              </div>
-              <div className="space-y-1">
-                {(fp?.topMistakes ?? []).map((b) => (
-                  <div
-                    key={b.shortCode}
-                    className="p-2 rounded space-y-0.5"
-                    style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
-                  >
-                    <div className="flex items-center justify-between font-bold text-[11px]">
-                      <span>
-                        {b.shortCode} · {b.titleVi}
-                      </span>
-                      <span className="text-[#F23645]">-{fmtMillion(b.financialDamageVnd)}</span>
-                    </div>
-                    <div className="text-[10px] opacity-80">
-                      Vi phạm {b.campaignCount} chiến dịch (thua {b.losingCount}/{b.campaignCount}) · Thuốc trị:{' '}
-                      {b.coachingRemedyVi}
-                    </div>
+            {personalForensics?.sixGapAttribution && (
+              <div
+                className="p-2.5 rounded space-y-1.5"
+                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="font-bold text-[11.5px] flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#2962FF]" />
+                    <span>
+                      Đối Soát 6-Gap Replay ({personalForensics.sixGapAttribution.periodLabel}): Danh Mục Thật vs. Chuẩn Kỷ Luật Hệ Thống
+                    </span>
                   </div>
-                ))}
+                  <div className="flex items-center gap-3 text-[10.5px] tabular-nums">
+                    <span>
+                      Vốn gốc tham chiếu:{' '}
+                      <strong>{fmtMillion(personalForensics.sixGapAttribution.referenceInitialCapitalVnd)}</strong>
+                    </span>
+                    <span>
+                      Lãi thực tế:{' '}
+                      <strong
+                        style={{
+                          color:
+                            personalForensics.sixGapAttribution.realRealizedNetPnlVnd >= 0
+                              ? '#089981'
+                              : '#F23645',
+                        }}
+                      >
+                        {fmtMillion(personalForensics.sixGapAttribution.realRealizedNetPnlVnd)}
+                      </strong>
+                    </span>
+                    <span>
+                      Chuẩn kỷ luật 1/3–1/3–1/3:{' '}
+                      <strong className="text-[#089981]">
+                        {fmtMillion(personalForensics.sixGapAttribution.systemDisciplinedBenchmarkPnlVnd)}
+                      </strong>
+                    </span>
+                    <span>
+                      Chênh lệch (Real − System):{' '}
+                      <strong
+                        style={{
+                          color:
+                            personalForensics.sixGapAttribution.totalGapRealMinusSystemVnd >= 0
+                              ? '#089981'
+                              : '#F23645',
+                        }}
+                      >
+                        {personalForensics.sixGapAttribution.totalGapRealMinusSystemVnd >= 0 ? '+' : ''}
+                        {fmtVnd(personalForensics.sixGapAttribution.totalGapRealMinusSystemVnd)}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                <table className="w-full border-collapse text-left tabular-nums text-[10.5px]">
+                  <thead>
+                    <tr className="opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                      <th className="py-1 px-1.5">Ngăn</th>
+                      <th className="py-1 px-1.5">Nguyên Nhân Gốc</th>
+                      <th className="py-1 px-1.5 text-right">Chiến dịch</th>
+                      <th className="py-1 px-1.5 text-right">Tác động ròng (VND)</th>
+                      <th className="py-1 px-1.5 text-right">Tỷ trọng %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {personalForensics.sixGapAttribution.buckets.map((bucket) => (
+                      <tr key={bucket.gapId} style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                        <td className="py-1 px-1.5 font-bold whitespace-nowrap">{bucket.shortCode}</td>
+                        <td className="py-1 px-1.5" title={bucket.noteVi}>
+                          <div className="font-semibold">{bucket.titleVi}</div>
+                          <div className="text-[9.5px] opacity-75">{bucket.noteVi}</div>
+                        </td>
+                        <td className="py-1 px-1.5 text-right">{bucket.affectedCampaigns}</td>
+                        <td
+                          className="py-1 px-1.5 text-right font-bold whitespace-nowrap"
+                          style={{ color: bucket.impactVnd >= 0 ? '#089981' : '#F23645' }}
+                        >
+                          {bucket.impactVnd >= 0 ? '+' : ''}
+                          {fmtVnd(bucket.impactVnd)} ({bucket.impactVnd >= 0 ? '+' : ''}
+                          {fmtMillion(bucket.impactVnd)})
+                        </td>
+                        <td className="py-1 px-1.5 text-right font-semibold whitespace-nowrap">
+                          {bucket.shareOfTotalGapPct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            </div>
+            )}
           </div>
         )}
 

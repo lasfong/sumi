@@ -92,6 +92,32 @@ pub struct PromotionGateCheckDto {
     pub target_label: String,
 }
 
+/// Per-strategy Advisory-Only live forward health telemetry (`Mũi C1` — Kill-Line `2.0x OOS MaxDD` & Frequency Drift).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyHealthRowDto {
+    pub strategy_id: String,
+    pub strategy_label_vi: String,
+    pub filled_trades_count: usize,
+    pub distinct_sealed_sessions: usize,
+    pub live_return_pct: f64,
+    pub live_dd_pct: f64,
+    pub reference_oos_max_dd_pct: f64,
+    pub watch_line_dd_pct: f64,
+    pub kill_line_dd_pct: f64,
+    /// Consumed `%` of the path toward `kill_line_dd_pct` (`(live_dd_pct / kill_line_dd_pct) * 100.0`).
+    pub distance_to_kill_line_pct: f64,
+    pub trades_per_20_sessions: f64,
+    pub expected_oos_trades_per_20_sessions: f64,
+    /// `Some(actual_freq / expected_oos_freq)` once `distinct_sealed_sessions >= 15`; `None` on smaller samples.
+    pub frequency_ratio: Option<f64>,
+    pub frequency_drift_flagged: bool,
+    /// `"KEEP"` | `"WATCH"` | `"FREQ_DRIFT"` | `"KILL_LINE_ALERT"`
+    pub health_status: String,
+    pub advisory_note_vi: String,
+    pub advisory_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardScorecardDashboardDto {
@@ -131,6 +157,8 @@ pub struct ForwardScorecardDashboardDto {
     pub promotion_verdict_vi: String,
     pub gates: Vec<PromotionGateCheckDto>,
     pub entries: Vec<ForwardShadowEntryDto>,
+    #[serde(default)]
+    pub strategy_health: Vec<StrategyHealthRowDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2024,6 +2052,8 @@ impl SumiAgentMemoryStore {
             )
         };
 
+        let strategy_health = compute_strategy_health_rows(&filled, distinct_days);
+
         Ok(ForwardScorecardDashboardDto {
             seal_mode: mode_clean.to_owned(),
             total_sealed_entries: total,
@@ -2056,6 +2086,7 @@ impl SumiAgentMemoryStore {
             promotion_verdict_vi: promotion_verdict_vi.to_owned(),
             gates,
             entries,
+            strategy_health,
         })
     }
 
@@ -2363,6 +2394,163 @@ impl SumiAgentMemoryStore {
     }
 }
 
+fn strategy_c5_oos_reference(strategy_id: &str) -> (&'static str, f64, f64) {
+    match strategy_id.trim().to_ascii_uppercase().as_str() {
+        "S1" => ("S1 · Mua Hỗ Trợ KT01", 3.8, 1.2),
+        "S2" => ("S2 · Đáy 2 Phân Kỳ", 3.2, 0.6),
+        "S3" => ("S3 · Ichimoku V7 6-18-36", 3.6, 1.4),
+        "S4" => ("S4 · Vòng Quay Kép Dòng Tiền", 3.5, 1.8),
+        "S5" => ("S5 · Tắc Nghẽn Bứt Phá", 3.5, 1.2),
+        "S6" => ("S6 · Hội Tụ Đa Cổng", 3.2, 1.0),
+        "S7" => ("S7 · Mua Chỉnh BB(15,2)", 3.4, 1.1),
+        "S8" => ("S8 · Vượt Cản Retest 2A-2", 3.6, 1.3),
+        "S9" => ("S9 · Medio Keylevel CHoCH", 3.4, 1.1),
+        "S10" => ("S10 · Tam Hợp QMV×PA 123BO", 3.0, 1.2),
+        "S11" => ("S11 · PA 2 Chiều VN30F/T+0", 4.0, 2.0),
+        _ => ("Chiến lược Tùy chỉnh / Học mới", 3.5, 1.2),
+    }
+}
+
+/// Computes per-strategy Advisory-Only health rows (`Kill-Line 2.0x OOS MaxDD` & `Frequency Drift`)
+/// from filled forward shadow entries (`Mũi C1` — never locks or suppresses chart signals).
+#[must_use]
+pub fn compute_strategy_health_rows(
+    filled: &[&ForwardShadowEntryDto],
+    distinct_sealed_days: usize,
+) -> Vec<StrategyHealthRowDto> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<&ForwardShadowEntryDto>> =
+        std::collections::BTreeMap::new();
+    for &entry in filled {
+        let sid = entry.strategy_id.trim().to_ascii_uppercase();
+        if sid.is_empty() || sid == "HARD_VETO" {
+            continue;
+        }
+        grouped.entry(sid).or_default().push(entry);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for (sid, mut rows) in grouped {
+        rows.sort_by(|a, b| {
+            a.seal_date
+                .cmp(&b.seal_date)
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+
+        let (label_vi, ref_oos_dd_pct, exp_freq_20d) = strategy_c5_oos_reference(&sid);
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut max_dd_pct = 0.0_f64;
+        for r in &rows {
+            if let Some(trade_ret) = r
+                .ret_t20_net_pct
+                .or(r.ret_t10_net_pct)
+                .or(r.ret_t3_net_pct)
+                .filter(|v| v.is_finite())
+            {
+                // 1/6-slot portfolio allocation (`16.67%` per position, matching Shadow Portfolio Gate 4)
+                eq *= (1.0 + (trade_ret * 0.01) / 6.0).max(0.01);
+                peak = peak.max(eq);
+                let dd = ((peak - eq) / peak) * 100.0;
+                max_dd_pct = max_dd_pct.max(dd);
+            }
+        }
+        let live_ret_pct = (eq - 1.0) * 100.0;
+        let watch_line = ref_oos_dd_pct;
+        let kill_line = 2.0 * ref_oos_dd_pct;
+        let dist_to_kill_pct = if kill_line > 1.0e-9 {
+            (max_dd_pct / kill_line) * 100.0
+        } else {
+            0.0
+        };
+
+        let trades_per_20 = if distinct_sealed_days > 0 {
+            (rows.len() as f64 / distinct_sealed_days as f64) * 20.0
+        } else {
+            0.0
+        };
+        let frequency_ratio = if distinct_sealed_days >= 15 && exp_freq_20d > 1.0e-9 {
+            Some(trades_per_20 / exp_freq_20d)
+        } else {
+            None
+        };
+        let frequency_drift_flagged =
+            frequency_ratio.is_some_and(|ratio| !(0.50..=2.00).contains(&ratio));
+
+        let (health_status, advisory_note_vi) = if dist_to_kill_pct >= 100.0 - 1.0e-9 {
+            (
+                "KILL_LINE_ALERT".to_owned(),
+                "Chiến lược đang lệch chuẩn kiểm định — cân nhắc hạ 1/2 quy mô hoặc rà soát trong Ablation"
+                    .to_owned(),
+            )
+        } else if frequency_drift_flagged {
+            (
+                "FREQ_DRIFT".to_owned(),
+                format!(
+                    "Mật độ lệnh lệch chuẩn OOS ({:.2}× kỳ vọng sau {} phiên) — rà soát lại bộ lọc chế độ thị trường (Advisory-Only)",
+                    frequency_ratio.unwrap_or(1.0),
+                    distinct_sealed_days
+                ),
+            )
+        } else if dist_to_kill_pct > 50.0 {
+            (
+                "WATCH".to_owned(),
+                "Sụt giảm vượt 1.0× OOS MaxDD (>50% quãng đường tới Kill-Line) — theo dõi sát kỷ luật cắt lỗ (Advisory-Only)"
+                    .to_owned(),
+            )
+        } else {
+            (
+                "KEEP".to_owned(),
+                "Độ lệch sụt giảm và tần suất lệnh nằm trong biên chuẩn OOS C5 (Advisory-Only)"
+                    .to_owned(),
+            )
+        };
+
+        out.push(StrategyHealthRowDto {
+            strategy_id: sid.clone(),
+            strategy_label_vi: if label_vi.starts_with(&sid) {
+                label_vi.to_owned()
+            } else {
+                format!("{sid} · {label_vi}")
+            },
+            filled_trades_count: rows.len(),
+            distinct_sealed_sessions: distinct_sealed_days,
+            live_return_pct: live_ret_pct,
+            live_dd_pct: max_dd_pct,
+            reference_oos_max_dd_pct: ref_oos_dd_pct,
+            watch_line_dd_pct: watch_line,
+            kill_line_dd_pct: kill_line,
+            distance_to_kill_line_pct: dist_to_kill_pct,
+            trades_per_20_sessions: trades_per_20,
+            expected_oos_trades_per_20_sessions: exp_freq_20d,
+            frequency_ratio,
+            frequency_drift_flagged,
+            health_status,
+            advisory_note_vi,
+            advisory_only: true,
+        });
+    }
+
+    // Sort alerts first (`KILL_LINE_ALERT` -> `FREQ_DRIFT` -> `WATCH` -> `KEEP`), then by distance_to_kill_line_pct desc
+    let status_rank = |s: &str| -> u8 {
+        match s {
+            "KILL_LINE_ALERT" => 0,
+            "FREQ_DRIFT" => 1,
+            "WATCH" => 2,
+            _ => 3,
+        }
+    };
+    out.sort_by(|a, b| {
+        status_rank(&a.health_status)
+            .cmp(&status_rank(&b.health_status))
+            .then_with(|| {
+                b.distance_to_kill_line_pct
+                    .total_cmp(&a.distance_to_kill_line_pct)
+            })
+            .then_with(|| a.strategy_id.cmp(&b.strategy_id))
+    });
+    out
+}
+
 #[cfg(test)]
 mod forward_scorecard_tests {
     use super::*;
@@ -2543,5 +2731,109 @@ mod forward_scorecard_tests {
         let dash_stale = mem.get_forward_scorecard_dashboard("live_eod").unwrap();
         assert_eq!(dash_stale.stale_bars_count, 1);
         assert_eq!(dash_stale.promotion_verdict, "GATE_FAILED");
+    }
+
+    #[test]
+    fn mui_c1_strategy_health_kill_line_watch_and_frequency_drift_advisory_only() {
+        let mk = |id: usize, strat: &str, ret_t20: f64| -> ForwardShadowEntryDto {
+            let sdate = format!("2026-09-{:02}", (id % 28) + 1);
+            let sha = compute_forward_entry_sha256(
+                "live_eod",
+                &sdate,
+                "HOSE:FPT",
+                "ACTIONABLE_LONG",
+                "LIMIT_TOUCH_LINE",
+                "2/3",
+                120_000.0,
+                Some(120_000.0),
+                Some(114_000.0),
+                Some(132_000.0),
+            );
+            ForwardShadowEntryDto {
+                entry_id: format!("fsc_test_{strat}_{id:03}"),
+                seal_mode: "live_eod".to_owned(),
+                seal_date: sdate.clone(),
+                sealed_at_ms: 1_757_000_000_000 + (id as i64) * 86_400_000,
+                ticker: "HOSE:FPT".to_owned(),
+                money_tier: "DT1".to_owned(),
+                source_actor: "cand_k_armed_t1".to_owned(),
+                strategy_id: strat.to_owned(),
+                verdict_kind: "ACTIONABLE_LONG".to_owned(),
+                order_type: "LIMIT_TOUCH_LINE".to_owned(),
+                nine_ball_ceiling: "2/3".to_owned(),
+                guard_change_alert: false,
+                vnindex_matched_date: true,
+                blackbox_provenance: "qmv_real".to_owned(),
+                blackbox_stars: 4,
+                signal_close_price: 120_000.0,
+                planned_entry_price: Some(120_000.0),
+                stop_loss_price: Some(114_000.0),
+                target_tp1_price: Some(132_000.0),
+                dojo_discipline_score: 94.0,
+                payload_sha256: sha,
+                sha256_valid: true,
+                fill_status: "FILLED_LIMIT".to_owned(),
+                filled_date: Some(sdate.clone()),
+                filled_price: Some(120_000.0),
+                ret_t3_net_pct: Some(ret_t20 * 0.3),
+                ret_t10_net_pct: Some(ret_t20 * 0.6),
+                ret_t20_net_pct: Some(ret_t20),
+                realized_r_t20: Some(ret_t20 / 5.0),
+                mfe_20d_pct: Some(ret_t20.max(0.5)),
+                mae_20d_pct: Some(ret_t20.min(-0.5)),
+                veto_saved_loss: false,
+                status_stage: "COMPLETED_T20".to_owned(),
+                last_graded_bar_date: Some(sdate),
+            }
+        };
+
+        // 1. `< 15` distinct sessions -> `frequency_ratio` MUST stay `None` (no premature small-sample drift flag!)
+        let e_keep = mk(1, "S10", 6.0);
+        let refs_small = vec![&e_keep];
+        let h_small = compute_strategy_health_rows(&refs_small, 10);
+        assert_eq!(h_small.len(), 1);
+        assert_eq!(h_small[0].health_status, "KEEP");
+        assert!(h_small[0].frequency_ratio.is_none());
+        assert!(!h_small[0].frequency_drift_flagged);
+        assert!(h_small[0].advisory_only);
+
+        // 2. `>= 15` sessions (`20` sessions):
+        // - `S10` (`ref_dd = 3.0%`, `kill_line = 6.0%`): 4 consecutive `-11%` losses -> 1/6-slot DD `~ 7.1% >= 6.0%` -> `KILL_LINE_ALERT`
+        // - `S8` (`ref_dd = 3.6%`, `kill_line = 7.2%`, `exp_freq = 1.3`): 1 loss `-24%` -> 1/6-slot DD `= 4.0% > 3.6%` (`55.6%` of kill-line, freq `1.0 / 1.3 = 0.77` normal) -> `WATCH`
+        // - `S3` (`exp_freq = 1.4`): 6 winning trades in 20 sessions (`actual = 6.0`, `ratio = 4.28 > 2.0`) -> `FREQ_DRIFT`
+        let owned: Vec<ForwardShadowEntryDto> = vec![
+            mk(1, "S10", -11.0),
+            mk(2, "S10", -11.0),
+            mk(3, "S10", -11.0),
+            mk(4, "S10", -11.0),
+            mk(5, "S8", -24.0),
+            mk(6, "S3", 5.0),
+            mk(7, "S3", 4.0),
+            mk(8, "S3", 6.0),
+            mk(9, "S3", 3.5),
+            mk(10, "S3", 4.5),
+            mk(11, "S3", 5.5),
+        ];
+        let refs: Vec<&ForwardShadowEntryDto> = owned.iter().collect();
+        let health = compute_strategy_health_rows(&refs, 20);
+        assert_eq!(health.len(), 3);
+
+        let s10 = health.iter().find(|r| r.strategy_id == "S10").unwrap();
+        assert_eq!(s10.health_status, "KILL_LINE_ALERT");
+        assert!(s10.distance_to_kill_line_pct >= 100.0);
+        assert!(
+            s10.advisory_note_vi
+                .contains("cân nhắc hạ 1/2 quy mô hoặc rà soát trong Ablation")
+        );
+        assert!(s10.advisory_only);
+
+        let s8 = health.iter().find(|r| r.strategy_id == "S8").unwrap();
+        assert_eq!(s8.health_status, "WATCH");
+        assert!(s8.distance_to_kill_line_pct > 50.0 && s8.distance_to_kill_line_pct < 100.0);
+
+        let s3 = health.iter().find(|r| r.strategy_id == "S3").unwrap();
+        assert_eq!(s3.health_status, "FREQ_DRIFT");
+        assert!(s3.frequency_drift_flagged);
+        assert!(s3.frequency_ratio.unwrap() > 2.0);
     }
 }

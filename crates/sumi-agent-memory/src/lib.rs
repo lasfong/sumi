@@ -320,6 +320,10 @@ pub struct PitMemoryRecallBundle {
     pub lessons: Vec<AgentLessonRecord>,
 }
 
+fn default_plateau_profitable_pct() -> f64 {
+    100.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WfoValidationInput {
@@ -331,6 +335,8 @@ pub struct WfoValidationInput {
     pub wfe_pct: f64,
     pub oos_profit_factor: f64,
     pub oos_max_dd_pct: f64,
+    #[serde(default = "default_plateau_profitable_pct")]
+    pub plateau_profitable_pct: f64,
     pub evidence_json: String,
     pub created_at_ms: i64,
 }
@@ -346,6 +352,8 @@ pub struct WfoValidationRecord {
     pub wfe_pct: f64,
     pub oos_profit_factor: f64,
     pub oos_max_dd_pct: f64,
+    #[serde(default = "default_plateau_profitable_pct")]
+    pub plateau_profitable_pct: f64,
     pub constitution_ok: bool,
     pub passed_gate: bool,
     pub evidence_json: String,
@@ -567,18 +575,19 @@ impl SumiAgentMemoryStore {
                 ON agent_lessons(resolved_date, symbol);
 
             CREATE TABLE IF NOT EXISTS wfo_validation_runs (
-                wfo_run_id        TEXT PRIMARY KEY,
-                hypothesis_title  TEXT NOT NULL,
-                playbook_id       TEXT NOT NULL,
-                sample_trades     INTEGER NOT NULL,
-                folds             INTEGER NOT NULL,
-                wfe_pct           REAL NOT NULL,
-                oos_profit_factor REAL NOT NULL,
-                oos_max_dd_pct    REAL NOT NULL,
-                constitution_ok   INTEGER NOT NULL,
-                passed_gate       INTEGER NOT NULL,
-                evidence_json     TEXT NOT NULL,
-                created_at_ms     INTEGER NOT NULL
+                wfo_run_id             TEXT PRIMARY KEY,
+                hypothesis_title       TEXT NOT NULL,
+                playbook_id            TEXT NOT NULL,
+                sample_trades          INTEGER NOT NULL,
+                folds                  INTEGER NOT NULL,
+                wfe_pct                REAL NOT NULL,
+                oos_profit_factor      REAL NOT NULL,
+                oos_max_dd_pct         REAL NOT NULL,
+                constitution_ok        INTEGER NOT NULL,
+                passed_gate            INTEGER NOT NULL,
+                evidence_json          TEXT NOT NULL,
+                created_at_ms          INTEGER NOT NULL,
+                plateau_profitable_pct REAL NOT NULL DEFAULT 100.0
             );
 
             CREATE TABLE IF NOT EXISTS skill_evolution_proposals (
@@ -676,6 +685,10 @@ impl SumiAgentMemoryStore {
         );
         let _ = conn.execute(
             "ALTER TABLE agent_turn_checkpoints ADD COLUMN boot_instance_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wfo_validation_runs ADD COLUMN plateau_profitable_pct REAL NOT NULL DEFAULT 100.0",
             [],
         );
         Ok(())
@@ -1549,7 +1562,9 @@ impl SumiAgentMemoryStore {
             && input.wfe_pct.is_finite()
             && input.wfe_pct >= 50.0
             && input.oos_profit_factor.is_finite()
-            && input.oos_profit_factor >= 1.05;
+            && input.oos_profit_factor >= 1.05
+            && input.plateau_profitable_pct.is_finite()
+            && input.plateau_profitable_pct >= 65.0;
 
         let run_id = input
             .wfo_run_id
@@ -1565,6 +1580,7 @@ impl SumiAgentMemoryStore {
             wfe_pct: input.wfe_pct,
             oos_profit_factor: input.oos_profit_factor,
             oos_max_dd_pct: input.oos_max_dd_pct,
+            plateau_profitable_pct: input.plateau_profitable_pct,
             constitution_ok,
             passed_gate,
             evidence_json: input.evidence_json,
@@ -1575,13 +1591,14 @@ impl SumiAgentMemoryStore {
         conn.execute(
             "INSERT INTO wfo_validation_runs
              (wfo_run_id, hypothesis_title, playbook_id, sample_trades, folds, wfe_pct,
-              oos_profit_factor, oos_max_dd_pct, constitution_ok, passed_gate, evidence_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+              oos_profit_factor, oos_max_dd_pct, constitution_ok, passed_gate, evidence_json, created_at_ms, plateau_profitable_pct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(wfo_run_id) DO UPDATE SET
                 sample_trades = excluded.sample_trades,
                 folds = excluded.folds,
                 wfe_pct = excluded.wfe_pct,
                 oos_profit_factor = excluded.oos_profit_factor,
+                plateau_profitable_pct = excluded.plateau_profitable_pct,
                 constitution_ok = excluded.constitution_ok,
                 passed_gate = excluded.passed_gate",
             params![
@@ -1597,6 +1614,7 @@ impl SumiAgentMemoryStore {
                 i32::from(rec.passed_gate),
                 rec.evidence_json,
                 rec.created_at_ms,
+                rec.plateau_profitable_pct,
             ],
         )?;
 
@@ -1625,9 +1643,10 @@ impl SumiAgentMemoryStore {
 
         // Gate 1B: Verify referenced `wfo_run_id` exists and passed the 5-Fold WFO statistical thresholds
         let conn = self.connect()?;
-        let wfo_row: Option<(i64, i64, f64, f64, i32, i32)> = conn
+        let wfo_row: Option<(i64, i64, f64, f64, i32, i32, f64)> = conn
             .query_row(
-                "SELECT sample_trades, folds, wfe_pct, oos_profit_factor, constitution_ok, passed_gate
+                "SELECT sample_trades, folds, wfe_pct, oos_profit_factor, constitution_ok, passed_gate,
+                        COALESCE(plateau_profitable_pct, 100.0)
                  FROM wfo_validation_runs WHERE wfo_run_id = ?1",
                 params![wfo_run_id],
                 |r| {
@@ -1638,12 +1657,15 @@ impl SumiAgentMemoryStore {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((sample_trades, folds, wfe_pct, oos_pf, const_ok, passed_gate)) = wfo_row else {
+        let Some((sample_trades, folds, wfe_pct, oos_pf, const_ok, passed_gate, plateau_pct)) =
+            wfo_row
+        else {
             return Err(AgentMemoryError::WfoGateRejected(format!(
                 "Missing WFO proof run `{wfo_run_id}`"
             )));
@@ -1667,6 +1689,11 @@ impl SumiAgentMemoryStore {
         if wfe_pct < 50.0 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
                 "WFO requires Walk-Forward Efficiency >= 50.0% (got {wfe_pct:.1}%)"
+            )));
+        }
+        if !plateau_pct.is_finite() || plateau_pct < 65.0 {
+            return Err(AgentMemoryError::WfoGateRejected(format!(
+                "WFO requires Plateau Stability >= 65.0% across 12-variant neighborhood grid (got {plateau_pct:.1}%)"
             )));
         }
         if oos_pf < 1.05 || passed_gate == 0 {
@@ -2524,6 +2551,7 @@ mod tests {
                 wfe_pct: 72.0,
                 oos_profit_factor: 1.8,
                 oos_max_dd_pct: 8.0,
+                plateau_profitable_pct: 83.3,
                 evidence_json: "{}".to_owned(),
                 created_at_ms: 100,
             })
@@ -2550,6 +2578,7 @@ mod tests {
                 wfe_pct: 38.5,
                 oos_profit_factor: 1.25,
                 oos_max_dd_pct: 11.0,
+                plateau_profitable_pct: 75.0,
                 evidence_json: "{}".to_owned(),
                 created_at_ms: 102,
             })
@@ -2565,7 +2594,34 @@ mod tests {
             Err(AgentMemoryError::WfoGateRejected(_))
         ));
 
-        // Case C: Valid WFO run (`N = 64 >= 30`, `5 folds`, `WFE = 68.4% >= 50%`, `PF = 1.74`)
+        // Case B2: Solitary Parameter Spike (`plateau_profitable_pct = 50.0% < 65.0%`) -> MUST REJECT
+        let spike_trap = store
+            .register_wfo_validation_run(WfoValidationInput {
+                wfo_run_id: Some("wfo_spike_trap".to_owned()),
+                hypothesis_title: "Đỉnh nhọn cô lập 6/12 cấu hình".to_owned(),
+                playbook_id: "S4".to_owned(),
+                sample_trades: 52,
+                folds: 5,
+                wfe_pct: 66.0,
+                oos_profit_factor: 1.55,
+                oos_max_dd_pct: 9.0,
+                plateau_profitable_pct: 50.0,
+                evidence_json: "{}".to_owned(),
+                created_at_ms: 104,
+            })
+            .unwrap();
+        assert!(!spike_trap.passed_gate);
+        assert!(matches!(
+            store.propose_skill_evolution(
+                "learned-spike-trap",
+                &spike_trap.wfo_run_id,
+                "---\ndescription: Spike\n---\nĐỉnh tham số cô lập có đặt SL cứng.",
+                105,
+            ),
+            Err(AgentMemoryError::WfoGateRejected(_))
+        ));
+
+        // Case C: Valid WFO run (`N = 64 >= 30`, `5 folds`, `WFE = 68.4% >= 50%`, `PF = 1.74`, `Plateau = 83.3% >= 65%`)
         let valid_wfo = store
             .register_wfo_validation_run(WfoValidationInput {
                 wfo_run_id: Some("wfo_valid_bbs20_guard".to_owned()),
@@ -2576,6 +2632,7 @@ mod tests {
                 wfe_pct: 68.4,
                 oos_profit_factor: 1.74,
                 oos_max_dd_pct: 7.2,
+                plateau_profitable_pct: 83.3,
                 evidence_json: r#"{"folds":5,"wfe":68.4}"#.to_owned(),
                 created_at_ms: 200,
             })
@@ -2694,6 +2751,7 @@ mod tests {
                 wfe_pct: 62.0,
                 oos_profit_factor: 1.45,
                 oos_max_dd_pct: 6.1,
+                plateau_profitable_pct: 75.0,
                 evidence_json: "{}".to_owned(),
                 created_at_ms: 100,
             })

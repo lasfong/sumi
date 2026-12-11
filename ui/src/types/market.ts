@@ -767,6 +767,10 @@ export interface StrategyBacktestInput {
   cutHalfRescueOnSupportBreak?: boolean | null
   medioKeylevelTrailing?: boolean | null
   autoBreakevenAt1r?: boolean | null
+  // Mũi A Opt-In Experimental Dials (default false)
+  enforceMax2ZoneTouches?: boolean | null
+  skipAfter3barDirectionalRun?: boolean | null
+  s11RelaxHtfBiasOnSweep?: boolean | null
 }
 
 export interface PortfolioConstituentAttribution {
@@ -838,6 +842,9 @@ export interface BacktestTearsheet {
   exposure_pct: number
   total_fees_and_tax: number
   low_sample_warning: boolean
+  gross_profit_before_costs?: number
+  cost_to_gross_edge_pct?: number | null
+  deflated_sharpe_prob_pct?: number | null
 }
 
 export interface StrategyEquityPointDto {
@@ -922,12 +929,16 @@ export interface AblationVariantRowDto {
   winRatePct: number
   numTrades: number
   deltaReturnVsFullPct: number
+  deltaReturnVsPrevPct?: number
+  deltaPfVsPrev?: number | null
+  deltaSharpeVsPrev?: number | null
 }
 
 export interface AblationStudyReport {
   symbol: string
   presetLabel: string
   variants: AblationVariantRowDto[]
+  stackSteps?: AblationVariantRowDto[]
 }
 
 export interface SixPartInventoryInputDto {
@@ -993,6 +1004,7 @@ export interface TwoWayDerivativesInputDto {
   autoBreakevenAt1r?: boolean | null
   useRetestLimitWith15rCancel?: boolean | null
   targetRr?: number | null
+  s11RelaxHtfBiasOnSweep?: boolean | null
   fromTimestampMs?: number | null
   toTimestampMs?: number | null
 }
@@ -1073,6 +1085,10 @@ export interface WalkForwardResponse {
   stitchedOosCurve: StrategyEquityPointDto[]
   folds: WalkForwardFoldResult[]
   barMagnifierBars?: number
+  fullWindowBestIsCurve?: StrategyEquityPointDto[]
+  fullWindowIllusionReturnPct?: number
+  returnDegradationPct?: number | null
+  plateau?: PlateauStabilitySummary
 }
 
 export interface QuantileEnvelope5 {
@@ -2171,12 +2187,22 @@ export interface SweepVariantRow {
   robustness: string | null
 }
 
+export interface PlateauStabilitySummary {
+  total_variants: number
+  profitable_variants: number
+  profitable_variants_pct: number
+  median_return_pct: number
+  best_return_pct: number
+  plateau_passed: boolean
+}
+
 export interface ParameterSweepResponseDto {
   ticker: string
   interval: string
   presetLabel: string
   rankingLabel: string
   variants: SweepVariantRow[]
+  plateau?: PlateauStabilitySummary
 }
 
 export interface PresetBattleItemDto {
@@ -2688,6 +2714,26 @@ export interface PromotionGateCheckDto {
   targetLabel: string
 }
 
+export interface StrategyHealthRowDto {
+  strategyId: string
+  strategyLabelVi: string
+  filledTradesCount: number
+  distinctSealedSessions: number
+  liveReturnPct: number
+  liveDdPct: number
+  referenceOosMaxDdPct: number
+  watchLineDdPct: number
+  killLineDdPct: number
+  distanceToKillLinePct: number
+  tradesPer20Sessions: number
+  expectedOosTradesPer20Sessions: number
+  frequencyRatio: number | null
+  frequencyDriftFlagged: boolean
+  healthStatus: 'KEEP' | 'WATCH' | 'FREQ_DRIFT' | 'KILL_LINE_ALERT' | string
+  advisoryNoteVi: string
+  advisoryOnly: boolean
+}
+
 export interface ForwardScorecardDashboardDto {
   sealMode: 'live_eod' | 'replay_60d_audit' | string
   totalSealedEntries: number
@@ -2720,6 +2766,7 @@ export interface ForwardScorecardDashboardDto {
   promotionVerdictVi: string
   gates: PromotionGateCheckDto[]
   entries: ForwardShadowEntryDto[]
+  strategyHealth?: StrategyHealthRowDto[]
 }
 
 export interface SealBatchReceiptDto {
@@ -3337,10 +3384,30 @@ export interface UserMistakeFingerprintDto {
   improvementTrendVi: string
 }
 
+export interface SixGapBucketDto {
+  gapId: string
+  shortCode: string
+  titleVi: string
+  impactVnd: number
+  shareOfTotalGapPct: number
+  affectedCampaigns: number
+  noteVi: string
+}
+
+export interface SixGapAttributionDto {
+  periodLabel: string
+  referenceInitialCapitalVnd: number
+  realRealizedNetPnlVnd: number
+  systemDisciplinedBenchmarkPnlVnd: number
+  totalGapRealMinusSystemVnd: number
+  buckets: SixGapBucketDto[]
+}
+
 export interface PersonalForensicsFullReportDto {
   asOf: string
   fingerprint: UserMistakeFingerprintDto
   campaigns: RealTradeCampaignDto[]
+  sixGapAttribution?: SixGapAttributionDto | null
 }
 
 export interface DejaVuWarningItemDto {

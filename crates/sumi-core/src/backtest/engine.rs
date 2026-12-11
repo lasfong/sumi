@@ -31,7 +31,9 @@ use crate::trading::{
 
 use super::metrics::{
     BacktestEquityPoint, BacktestExitReason, BacktestTearsheet, BacktestTrade, RobustnessVerdict,
-    UnexecutedSignal, UnfilledReason, compute_tearsheet, evaluate_robustness,
+    UnexecutedSignal, UnfilledReason, compute_deflated_sharpe_prob_pct,
+    compute_non_annualized_sharpe, compute_tearsheet, evaluate_robustness,
+    extract_bar_returns_from_equity_slice,
 };
 use super::strategy::{
     BacktestConfig, PositionSizingMode, StrategyDirectionMode, StrategyPresetKind,
@@ -113,6 +115,81 @@ pub struct SweepVariantRow {
     pub robustness: Option<RobustnessVerdict>,
 }
 
+/// Minimum profitable-variant ratio (`>= 65.0%`) across the 12-variant neighborhood grid required
+/// to pass the Plateau Stability anti-overfitting gate (`Mũi B`).
+pub const MIN_PLATEAU_PROFITABLE_PCT: f64 = 65.0;
+
+/// Neighborhood parameter-grid stability summary (`>= 65%` plateau rule against solitary spike traps).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PlateauStabilitySummary {
+    #[serde(default)]
+    pub total_variants: usize,
+    #[serde(default)]
+    pub profitable_variants: usize,
+    #[serde(default)]
+    pub profitable_variants_pct: f64,
+    #[serde(default)]
+    pub median_return_pct: f64,
+    #[serde(default)]
+    pub best_return_pct: f64,
+    #[serde(default)]
+    pub plateau_passed: bool,
+}
+
+/// Computes [`PlateauStabilitySummary`] from net `total_return_pct` across a parameter sweep grid.
+#[must_use]
+pub fn compute_plateau_stability_from_returns(returns_pct: &[f64]) -> PlateauStabilitySummary {
+    let mut finite: Vec<f64> = returns_pct
+        .iter()
+        .copied()
+        .map(|r| if r.is_finite() { r } else { 0.0 })
+        .collect();
+    let total_variants = finite.len();
+    if total_variants == 0 {
+        return PlateauStabilitySummary::default();
+    }
+    finite.sort_by(f64::total_cmp);
+    let profitable_variants = finite.iter().filter(|&&r| r > 0.0).count();
+    let profitable_variants_pct = (profitable_variants as f64 / total_variants as f64) * 100.0;
+    let mid = total_variants / 2;
+    let median_return_pct = if total_variants.is_multiple_of(2) {
+        0.5 * (finite[mid - 1] + finite[mid])
+    } else {
+        finite[mid]
+    };
+    let best_return_pct = *finite.last().unwrap_or(&0.0);
+    let plateau_passed =
+        profitable_variants_pct >= MIN_PLATEAU_PROFITABLE_PCT && median_return_pct > 0.0;
+
+    PlateauStabilitySummary {
+        total_variants,
+        profitable_variants,
+        profitable_variants_pct,
+        median_return_pct,
+        best_return_pct,
+        plateau_passed,
+    }
+}
+
+/// Computes empirical standard deviation across non-annualized per-bar Sharpe values.
+pub(crate) fn compute_cross_trial_sr_std(trial_srs: &[f64]) -> Option<f64> {
+    if trial_srs.len() < 2 {
+        return None;
+    }
+    let n = trial_srs.len() as f64;
+    let mean = trial_srs.iter().sum::<f64>() / n;
+    let var = trial_srs
+        .iter()
+        .map(|&s| {
+            let d = s - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let std = var.sqrt();
+    (std.is_finite() && std > 1.0e-12).then_some(std)
+}
+
 /// Complete output of a multi-variant parameter grid sweep on an instrument.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParameterSweepReport {
@@ -121,6 +198,8 @@ pub struct ParameterSweepReport {
     pub preset: StrategyPresetKind,
     pub ranking_metric: SweepRankingMetric,
     pub variants: Vec<SweepVariantRow>,
+    #[serde(default)]
+    pub plateau: PlateauStabilitySummary,
 }
 
 /// Single symbol row inside a multi-symbol universe strategy battle (`run_multi_symbol_battle`).
@@ -432,6 +511,7 @@ impl PrecomputedFeatures {
         let is_qmv = StrategyPresetKind::QMV_PLAYBOOKS.contains(&config.preset);
 
         let need_atr = is_qmv
+            || p.skip_after_3bar_directional_run
             || config.risk.stop_loss_atr_mult.is_some()
             || config.risk.trailing_stop_atr_mult.is_some()
             || config.risk.support_stop_lookback.is_some()
@@ -587,6 +667,9 @@ impl PrecomputedFeatures {
             && (config.risk.medio_keylevel_trailing
                 || config.risk.min_pretrade_rr.is_some()
                 || config.risk.max_entry_gap_up_pct.is_some()
+                || p.enforce_max_2_zone_touches
+                || p.skip_after_3bar_directional_run
+                || p.s11_relax_htf_bias_on_sweep
                 || matches!(
                     config.preset,
                     StrategyPresetKind::PaMedioPullbackChoch
@@ -760,7 +843,256 @@ pub(crate) fn venue_allows_short_for_symbol(symbol: &str) -> bool {
     .allows_short()
 }
 
-fn run_backtest_with_shared_catalog(
+/// Read-only precomputed catalog wrapper for headless sweeps (`crates/sumi-lab`).
+#[derive(Debug, Clone)]
+pub struct HeadlessPrecomputedContext {
+    pub symbol: String,
+    pub venue: ExchangeVenue,
+    pub shared_catalog: Arc<PrecomputedCatalogMatrix>,
+}
+
+impl HeadlessPrecomputedContext {
+    #[must_use]
+    pub fn build(symbol: impl Into<String>, causal_candles: &[Candle]) -> Self {
+        let symbol = symbol.into();
+        let venue = if symbol.trim().is_empty() {
+            ExchangeVenue::Hose
+        } else {
+            ExchangeVenue::infer_from_symbol_and_preset(&symbol, DataSourcePreset::CustomFile)
+        };
+        Self {
+            symbol,
+            venue,
+            shared_catalog: Arc::new(PrecomputedCatalogMatrix::compute(causal_candles)),
+        }
+    }
+
+    #[must_use]
+    pub fn run_variant(
+        &self,
+        timeframe: Timeframe,
+        causal_candles: &[Candle],
+        config: &BacktestConfig,
+        intrabar_candles: Option<&[Candle]>,
+    ) -> BacktestRunResult {
+        run_headless_variant_with_shared_catalog(
+            &self.symbol,
+            timeframe,
+            causal_candles,
+            config,
+            Some(Arc::clone(&self.shared_catalog)),
+            intrabar_candles,
+        )
+    }
+
+    /// Evaluates `[start_idx..end_idx)` against `full_causal_candles` reusing `self.shared_catalog`
+    /// (`bar_count == full_causal_candles.len()`, zero catalog recomputation) with `use_absolute_indices = true`
+    /// and mark-to-market settlement of any open position at `end_idx - 1`.
+    #[must_use]
+    pub fn run_variant_window(
+        &self,
+        timeframe: Timeframe,
+        full_causal_candles: &[Candle],
+        start_idx: usize,
+        end_idx: usize,
+        config: &BacktestConfig,
+    ) -> BacktestRunResult {
+        let mut clean_cfg = config.clone();
+        clean_cfg.sanitize();
+        let end = end_idx.min(full_causal_candles.len());
+        let start = start_idx.min(end);
+        if start >= end {
+            return BacktestRunResult {
+                symbol: self.symbol.clone(),
+                timeframe,
+                tearsheet: BacktestTearsheet::empty(clean_cfg.initial_cash),
+                config: clean_cfg,
+                bar_count: 0,
+                first_timestamp: None,
+                last_timestamp: None,
+                equity_curve: Vec::new(),
+                equity_values: Vec::new(),
+                equity_idx: SeriesBlockIndex::default(),
+                underwater_values: Vec::new(),
+                underwater_idx: SeriesBlockIndex::default(),
+                trades: Vec::new(),
+                open_position: None,
+                unexecuted_signals: Vec::new(),
+                split_bar_index: None,
+                in_sample_tearsheet: None,
+                out_of_sample_tearsheet: None,
+                robustness: None,
+            };
+        }
+
+        let mut features = PrecomputedFeatures::build_with_shared_catalog(
+            full_causal_candles,
+            &clean_cfg,
+            Some(Arc::clone(&self.shared_catalog)),
+        );
+        features.venue = self.venue;
+        if !self.symbol.trim().is_empty() && clean_cfg.enforce_qmv_tier_domain_gate {
+            let sym_code = self
+                .symbol
+                .trim()
+                .split(':')
+                .next_back()
+                .unwrap_or(self.symbol.trim());
+            if let Some(prof) = crate::scanner::lookup_qmv_profile(sym_code)
+                && (prof.money_tier == crate::scanner::QmvMoneyTier::Dt3
+                    || (clean_cfg.preset == StrategyPresetKind::QmvSafeBottomDiv
+                        && prof.money_tier != crate::scanner::QmvMoneyTier::Dt1))
+            {
+                features.tier_domain_blocked_long = true;
+            }
+            if features.qmv_blackbox_v2.is_some() {
+                let lim = match features.venue {
+                    ExchangeVenue::Upcom => 0.15,
+                    ExchangeVenue::Hnx => 0.10,
+                    ExchangeVenue::Hose => 0.07,
+                    _ => 0.0,
+                };
+                let (bb_cal, _) = crate::indicators::compute_qmv_blackbox_v2_for_symbol(
+                    Some(self.symbol.trim()),
+                    full_causal_candles,
+                    lim,
+                );
+                features.qmv_blackbox_v2 = Some(bb_cal);
+            }
+        }
+
+        let venue_allows_short = venue_allows_short_for_symbol(&self.symbol);
+        let (mut sim_out, mut carry_out) = simulate_window_with_carry(
+            full_causal_candles,
+            start,
+            end,
+            timeframe,
+            &clean_cfg,
+            &features,
+            false,
+            None,
+            false,
+            true,
+            venue_allows_short,
+        );
+
+        if let Some(mut pos) = carry_out.active_pos.take() {
+            let last_idx = end - 1;
+            let last_candle = &full_causal_candles[last_idx];
+            let exit_side = pos.side.exit_order_side();
+            let raw_px = if last_candle.close.is_finite() && last_candle.close > 0.0 {
+                last_candle.close
+            } else if last_candle.open.is_finite() && last_candle.open > 0.0 {
+                last_candle.open
+            } else {
+                pos.entry_price
+            };
+            let exec_price = apply_slippage(raw_px, exit_side, clean_cfg.slippage_bps);
+            pos.observe_price(raw_px);
+            pos.observe_price(exec_price);
+            close_position_into_trade(
+                pos,
+                last_idx,
+                last_idx,
+                true,
+                last_candle.timestamp,
+                exec_price,
+                BacktestExitReason::UniverseRemoval,
+                &clean_cfg,
+                &mut carry_out.cash,
+                &mut carry_out.next_trade_id,
+                &mut sim_out.trades,
+            );
+            carry_out.cash = carry_out.cash.max(0.0);
+            let prior_len = sim_out.equity_curve.len().saturating_sub(1);
+            let prior_peak = sim_out.equity_curve[..prior_len]
+                .iter()
+                .map(|pt| pt.equity)
+                .fold(clean_cfg.initial_cash, f64::max);
+            carry_out.peak_equity = prior_peak.max(carry_out.cash);
+            if let Some(last_pt) = sim_out.equity_curve.last_mut() {
+                last_pt.equity = carry_out.cash;
+                last_pt.cash = carry_out.cash;
+                last_pt.position_qty = 0.0;
+                last_pt.drawdown_abs = (carry_out.peak_equity - carry_out.cash).max(0.0);
+                last_pt.underwater_pct =
+                    if carry_out.peak_equity > 0.0 && carry_out.cash < carry_out.peak_equity {
+                        ((carry_out.cash - carry_out.peak_equity) / carry_out.peak_equity) * 100.0
+                    } else {
+                        0.0
+                    };
+            }
+            sim_out.final_cash = carry_out.cash;
+            sim_out.open_position = None;
+        }
+
+        let tearsheet = compute_tearsheet(
+            clean_cfg.initial_cash,
+            sim_out.final_cash,
+            timeframe,
+            &sim_out.equity_curve,
+            &sim_out.trades,
+            0.0,
+        );
+        let equity_values: Vec<Option<f64>> = sim_out
+            .equity_curve
+            .iter()
+            .map(|p| Some(p.equity))
+            .collect();
+        let underwater_values: Vec<Option<f64>> = sim_out
+            .equity_curve
+            .iter()
+            .map(|p| Some(p.underwater_pct))
+            .collect();
+        let equity_idx = SeriesBlockIndex::build(&equity_values);
+        let underwater_idx = SeriesBlockIndex::build(&underwater_values);
+
+        BacktestRunResult {
+            symbol: self.symbol.clone(),
+            timeframe,
+            config: clean_cfg,
+            bar_count: end - start,
+            first_timestamp: sim_out.equity_curve.first().map(|p| p.timestamp),
+            last_timestamp: sim_out.equity_curve.last().map(|p| p.timestamp),
+            equity_curve: sim_out.equity_curve,
+            equity_values,
+            equity_idx,
+            underwater_values,
+            underwater_idx,
+            trades: sim_out.trades,
+            open_position: None,
+            unexecuted_signals: sim_out.unexecuted_signals,
+            tearsheet,
+            split_bar_index: None,
+            in_sample_tearsheet: None,
+            out_of_sample_tearsheet: None,
+            robustness: None,
+        }
+    }
+}
+
+/// Runs a headless backtest variant sharing `Arc<PrecomputedCatalogMatrix>` with 100% bit-exact parity.
+#[must_use]
+pub fn run_headless_variant_with_shared_catalog(
+    symbol: &str,
+    timeframe: Timeframe,
+    causal_candles: &[Candle],
+    config: &BacktestConfig,
+    shared_catalog: Option<Arc<PrecomputedCatalogMatrix>>,
+    intrabar_candles: Option<&[Candle]>,
+) -> BacktestRunResult {
+    run_backtest_with_shared_catalog_and_magnifier(
+        symbol,
+        timeframe,
+        causal_candles,
+        config,
+        BacktestRunOptions::default(),
+        shared_catalog,
+        intrabar_candles,
+    )
+}
+
+pub(crate) fn run_backtest_with_shared_catalog(
     symbol: impl Into<String>,
     timeframe: Timeframe,
     candles: &[Candle],
@@ -992,7 +1324,10 @@ pub fn run_parameter_sweep(
     } else {
         None
     };
+    let k_trials = grid.len().max(1);
     let mut variants = Vec::with_capacity(grid.len());
+    let mut variant_bar_returns: Vec<Vec<f64>> = Vec::with_capacity(grid.len());
+    let mut trial_bar_srs: Vec<f64> = Vec::with_capacity(grid.len());
     for (label, cfg) in grid {
         let res = run_backtest_with_shared_catalog(
             symbol.clone(),
@@ -1005,6 +1340,12 @@ pub fn run_parameter_sweep(
             },
             shared_catalog.clone(),
         );
+        let bar_rets =
+            extract_bar_returns_from_equity_slice(res.config.initial_cash, &res.equity_curve);
+        if let Some(sr_bar) = compute_non_annualized_sharpe(&bar_rets) {
+            trial_bar_srs.push(sr_bar);
+        }
+        variant_bar_returns.push(bar_rets);
         variants.push(SweepVariantRow {
             rank: 0,
             label,
@@ -1018,6 +1359,18 @@ pub fn run_parameter_sweep(
             tearsheet: res.tearsheet,
         });
     }
+
+    let trials_sr_std = compute_cross_trial_sr_std(&trial_bar_srs);
+    for (row, bar_rets) in variants.iter_mut().zip(variant_bar_returns.iter()) {
+        row.tearsheet.deflated_sharpe_prob_pct =
+            compute_deflated_sharpe_prob_pct(bar_rets, k_trials, trials_sr_std);
+    }
+
+    let all_returns: Vec<f64> = variants
+        .iter()
+        .map(|v| v.tearsheet.total_return_pct)
+        .collect();
+    let plateau = compute_plateau_stability_from_returns(&all_returns);
 
     variants.sort_by(|a, b| {
         compare_tearsheets_desc(&a.tearsheet, &b.tearsheet, ranking_metric)
@@ -1033,6 +1386,7 @@ pub fn run_parameter_sweep(
         preset: clean_base.preset,
         ranking_metric,
         variants,
+        plateau,
     }
 }
 
@@ -4206,8 +4560,9 @@ fn evaluate_preset_signals_at_bar(
         return (false, false, false, false);
     }
     let p = &config.params;
+    let stage = p.ablation_stack_stage;
 
-    let (mut bull, bear, long_exit, short_exit) = match config.preset {
+    let (mut bull, mut bear, long_exit, short_exit) = match config.preset {
         StrategyPresetKind::SmaEmaTrendCross => {
             let (Some(s_prev), Some(s_cur), Some(e_prev), Some(e_cur)) = (
                 features.sma_fast.get(i - 1).copied().flatten(),
@@ -4243,7 +4598,9 @@ fn evaluate_preset_signals_at_bar(
             ) else {
                 return (false, false, false, false);
             };
-            let (allow_long, allow_short) = if p.macd_trend_ema >= 2 {
+            let (allow_long, allow_short) = if stage == 1 {
+                (true, true)
+            } else if p.macd_trend_ema >= 2 {
                 match features.macd_trend_ema.get(i).copied().flatten() {
                     Some(ema_v) => (close > ema_v, close < ema_v),
                     None => (false, false),
@@ -4337,7 +4694,8 @@ fn evaluate_preset_signals_at_bar(
                         | QmvCycleNode::Node8MarkdownPanic
                 )
             });
-            if (regime == MarketRegime::Downtrend && !e200_ok) || cycle_bad {
+            let structure_ok = !((regime == MarketRegime::Downtrend && !e200_ok) || cycle_bad);
+            if stage == 0 && !structure_ok {
                 return (false, false, false, false);
             }
             let vpa = features.qmv_vpa.get(i).copied().unwrap_or_default();
@@ -4353,7 +4711,15 @@ fn evaluate_preset_signals_at_bar(
                 QmvVnCandleClass::OneThirdBottomBear | QmvVnCandleClass::MarubozuBear
             ) && rvol5 >= 1.35;
 
-            let near_sup = zone.support_touches >= 2
+            let zone_sup_hit = if p.enforce_max_2_zone_touches {
+                (1..=2).contains(&zone.support_touches)
+                    && zone
+                        .support_zone_upper
+                        .is_some_and(|su| candles[i].low <= su + 0.35 * atr)
+            } else {
+                zone.support_touches >= 2
+            };
+            let near_sup = zone_sup_hit
                 || catalog_bool_recent(matrix, "sr.near_support", i, 3)
                 || features
                     .prior_support_low
@@ -4377,15 +4743,29 @@ fn evaluate_preset_signals_at_bar(
                 || ghost_bull
                 || catalog_bool_at(matrix, "vsa.spring", i)
                 || catalog_bool_at(matrix, "vsa.strong_demand_at_support", i);
-            let one_third_top_demand = close > prev_close
+            let raw_top_bull_candle = close > prev_close
                 && close >= candles[i].open
-                && rvol5 >= p.qmv_rvol_confirm.min(1.05)
                 && (geom.close_location >= 0.6667
                     || candle_eval.class == QmvVnCandleClass::OneThirdTopBull);
+            let one_third_top_demand = raw_top_bull_candle && rvol5 >= p.qmv_rvol_confirm.min(1.05);
+            let max2_ok = !p.enforce_max_2_zone_touches
+                || zone_touches_ok_for_retest(candles, features, i, atr);
 
-            let bull = !panic_at_support
-                && near_sup
-                && ((dry_up && one_third_top_demand) || spring_or_kill);
+            let bull = match stage {
+                1 => !panic_at_support && (raw_top_bull_candle || spring_or_kill),
+                2 => {
+                    !panic_at_support
+                        && structure_ok
+                        && near_sup
+                        && (raw_top_bull_candle || spring_or_kill)
+                }
+                _ => {
+                    !panic_at_support
+                        && near_sup
+                        && max2_ok
+                        && ((dry_up && one_third_top_demand) || spring_or_kill)
+                }
+            };
 
             let m50_break = features.sma_50.get(i).copied().flatten().is_some_and(|m| {
                 (close < m && prev_close < m) || (close < m * 0.985 && close < candles[i].open)
@@ -4472,10 +4852,16 @@ fn evaluate_preset_signals_at_bar(
                     && (rvol5 >= 0.95 || close > prev_close)
             };
 
-            let bull = div_ok
-                && deep_base_ok
-                && confirm_ok
-                && vpa.vpa_state != QmvVpaRegimeState::DistOnWayDown;
+            let bull = match stage {
+                1 => div_ok && close >= candles[i].open,
+                2 => div_ok && deep_base_ok && close >= candles[i].open,
+                _ => {
+                    div_ok
+                        && deep_base_ok
+                        && confirm_ok
+                        && vpa.vpa_state != QmvVpaRegimeState::DistOnWayDown
+                }
+            };
 
             // ZERO premature `rsi >= 70.0` exit! Exit ONLY on structural reversal/climax or non-trending bear divergence.
             let m20 = features.sma_20.get(i).copied().flatten();
@@ -4582,7 +4968,29 @@ fn evaluate_preset_signals_at_bar(
                 && (reg.ichimoku_v7_bear_trap_buy
                     || (dipped_below_kj && close > tk.max(kj) && rvol5 >= 0.95));
 
-            let bull = setup_3a || setup_3b;
+            let bull = match stage {
+                1 => {
+                    kumo_break
+                        || tk_cross_above_cloud
+                        || (dipped_below_kj && close > tk.max(kj) && close > candles[i].open)
+                }
+                2 => {
+                    let s3a_struct = close > m50
+                        && (kumo_break || tk_cross_above_cloud)
+                        && tk >= kj
+                        && past_c.is_finite()
+                        && close > past_c
+                        && raw_sa >= raw_sb;
+                    let s3b_struct = close > m50
+                        && m50_rising
+                        && close > top
+                        && close > candles[i].open
+                        && (reg.ichimoku_v7_bear_trap_buy
+                            || (dipped_below_kj && close > tk.max(kj)));
+                    s3a_struct || s3b_struct
+                }
+                _ => setup_3a || setup_3b,
+            };
 
             // Let big trend waves run: exit only on Kumo Bottom break, 2 closes below SMA50, or ChristmasTree climax below Kijun!
             let cloud_lost = close < bot && close < candles[i].open;
@@ -4636,12 +5044,18 @@ fn evaluate_preset_signals_at_bar(
                     && cf > pf + 2.0
                     && cs >= ps - 0.5
                     && cs >= 32.0);
-            let bull = trend_ok
-                && flow_support
-                && turn_up
-                && close > prev_close
-                && close >= candles[i].open
-                && rvol5 >= 0.90;
+            let bull = match stage {
+                1 => turn_up && close > prev_close && close >= candles[i].open,
+                2 => trend_ok && turn_up && close > prev_close && close >= candles[i].open,
+                _ => {
+                    trend_ok
+                        && flow_support
+                        && turn_up
+                        && close > prev_close
+                        && close >= candles[i].open
+                        && rvol5 >= 0.90
+                }
+            };
 
             let swing_exhausted = !reg.suppress_premature_rsi_sell
                 && ps >= p.qmv_flow_high_zone
@@ -4662,7 +5076,7 @@ fn evaluate_preset_signals_at_bar(
                 return (false, false, false, false);
             }
             let regime = matrix.regime_at(i);
-            if regime == MarketRegime::Downtrend {
+            if stage == 0 && regime == MarketRegime::Downtrend {
                 return (false, false, false, false);
             }
             let (Some(u_prev), Some(m_prev), Some(l_prev), Some(box_hi), Some(box_lo)) = (
@@ -4693,12 +5107,24 @@ fn evaluate_preset_signals_at_bar(
                 || (close > box_hi
                     && close > candles[i].open
                     && ((close - box_hi) / body_span) >= (2.0 / 3.0));
-            let bull = was_tight
-                && prev_close <= box_hi
-                && close > box_hi
-                && body_2_3_above_box
-                && rvol5 >= p.qmv_rvol_confirm
-                && geom.close_location >= 0.6667;
+            let bull = match stage {
+                1 => prev_close <= box_hi && close > box_hi && close > candles[i].open,
+                2 => {
+                    regime != MarketRegime::Downtrend
+                        && was_tight
+                        && prev_close <= box_hi
+                        && close > box_hi
+                        && body_2_3_above_box
+                }
+                _ => {
+                    was_tight
+                        && prev_close <= box_hi
+                        && close > box_hi
+                        && body_2_3_above_box
+                        && rvol5 >= p.qmv_rvol_confirm
+                        && geom.close_location >= 0.6667
+                }
+            };
 
             let m50_break = features.sma_50.get(i).copied().flatten().is_some_and(|m| {
                 (close < m && prev_close < m) || (close < m * 0.98 && close < candles[i].open)
@@ -4764,7 +5190,11 @@ fn evaluate_preset_signals_at_bar(
                 + u8::from(pillar3_setup)
                 + u8::from(pillar4_rvol);
             let req = p.qmv_min_pillars.clamp(3, 4);
-            let bull = pillar1_trend && score >= req && close > candles[i].open;
+            let bull = match stage {
+                1 => pillar3_setup && close > candles[i].open,
+                2 => pillar1_trend && pillar3_setup && close > candles[i].open,
+                _ => pillar1_trend && score >= req && close > candles[i].open,
+            };
 
             let vnidx_bear_shock =
                 p.qmv_use_vnindex_gate && !vnidx_ok && close < m20 && close < candles[i].open;
@@ -4815,12 +5245,34 @@ fn evaluate_preset_signals_at_bar(
                 || (reg.ichimoku_v7_bear_trap_buy && rvol5 >= 0.95)
                 || (m50_rising && bb15_lo_reclaim && rvol5 >= 0.95)
                 || (ma20_dry_pullback && rvol5 >= 0.95);
-            let bull = m50_ok
-                && m20_trend
-                && reg.mode != QmvMarketMode::TrendingDown
-                && pullback_trigger
-                && close >= candles[i].open
-                && close > prev_close * 0.998;
+            let bull = match stage {
+                1 => {
+                    (reg.bb15_2_second_dip_buy
+                        || reg.hidden_bull_div
+                        || reg.ichimoku_v7_bear_trap_buy
+                        || bb15_lo_reclaim)
+                        && close >= candles[i].open
+                }
+                2 => {
+                    m50_ok
+                        && m20_trend
+                        && reg.mode != QmvMarketMode::TrendingDown
+                        && (reg.bb15_2_second_dip_buy
+                            || reg.hidden_bull_div
+                            || reg.ichimoku_v7_bear_trap_buy
+                            || (m50_rising && bb15_lo_reclaim))
+                        && close >= candles[i].open
+                        && close > prev_close * 0.998
+                }
+                _ => {
+                    m50_ok
+                        && m20_trend
+                        && reg.mode != QmvMarketMode::TrendingDown
+                        && pullback_trigger
+                        && close >= candles[i].open
+                        && close > prev_close * 0.998
+                }
+            };
             // Lock out premature `RSI > 70` exits in TrendingUp! Exit only on SMA50 trend break or climax.
             let m50_lost = features.sma_50.get(i).copied().flatten().is_some_and(|m| {
                 (close < m && prev_close < m) || (close < m * 0.975 && close < candles[i].open)
@@ -4851,22 +5303,46 @@ fn evaluate_preset_signals_at_bar(
                 .copied()
                 .flatten()
                 .is_none_or(|m| close >= m * 0.99);
+            let atr = features.atr.get(i).copied().flatten().unwrap_or(0.0);
+            let sup_touch_ok = if p.enforce_max_2_zone_touches {
+                (1..=2).contains(&zone.support_touches)
+                    && zone
+                        .support_zone_upper
+                        .is_some_and(|su| candles[i].low <= su + 0.35 * atr)
+            } else {
+                zone.support_touches >= 2
+            };
+            let max2_ok = !p.enforce_max_2_zone_touches
+                || zone_touches_ok_for_retest(candles, features, i, atr);
             let breakout_2_3 = m50_ok
                 && zone.breakout_body_2_3
                 && rvol5 >= p.qmv_rvol_confirm
                 && close > candles[i].open;
             let retest_2a2 = m50_ok
                 && cycle_ok
+                && max2_ok
                 && (prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
                     || vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
-                    || zone.support_touches >= 2)
+                    || sup_touch_ok)
                 && (vpa.vpa_state == QmvVpaRegimeState::HealthyAbsorption
                     || vpa.spring
                     || vpa.kill_red
                     || rvol5 >= p.qmv_rvol_confirm.min(1.10))
                 && close > prev_close
                 && close > candles[i].open;
-            let bull = breakout_2_3 || retest_2a2;
+            let bull = match stage {
+                1 => {
+                    (zone.breakout_body_2_3 || (zone.support_touches >= 2 && close > prev_close))
+                        && close > candles[i].open
+                }
+                2 => {
+                    m50_ok
+                        && (zone.breakout_body_2_3
+                            || (cycle_ok && zone.support_touches >= 2 && close > prev_close))
+                        && close > candles[i].open
+                }
+                _ => breakout_2_3 || retest_2a2,
+            };
             let box67_trap = matches!(
                 cy.node,
                 QmvCycleNode::Node6Breakdown | QmvCycleNode::Node7Redistrib
@@ -4892,12 +5368,32 @@ fn evaluate_preset_signals_at_bar(
                 .copied()
                 .flatten()
                 .is_none_or(|m| close >= m * 0.985);
+            let atr = features.atr.get(i).copied().flatten().unwrap_or(0.0);
             let medio_up = mp.is_some_and(|m| m.trend == MedioTrendState::Uptrend);
             let choch = catalog_bool_at(matrix, "pa.medio_pullback_end_choch", i);
-            let fibo_conf = catalog_bool_at(matrix, "pa.medio_golden_fibo_confluence", i)
+            let raw_fibo = catalog_bool_at(matrix, "pa.medio_golden_fibo_confluence", i);
+            let fibo_conf = raw_fibo && close > prev_close && close > candles[i].open;
+            let fresh_flip_zone_12 = p.enforce_max_2_zone_touches
+                && mp.is_some_and(|m| {
+                    (1..=2).contains(&m.keylevel_touches)
+                        && m.flip_zone_level.is_some_and(|fz| {
+                            let safe_atr = if atr > 1.0e-9 {
+                                atr
+                            } else {
+                                (candles[i].high - candles[i].low).max(close.abs() * 0.012)
+                            };
+                            candles[i].low <= fz + 0.45 * safe_atr && close >= fz
+                        })
+                })
                 && close > prev_close
                 && close > candles[i].open;
-            let bull = medio_up && m50_ok && (choch || fibo_conf);
+            let max2_ok = !p.enforce_max_2_zone_touches
+                || zone_touches_ok_for_retest(candles, features, i, atr);
+            let bull = match stage {
+                1 => choch || raw_fibo,
+                2 => medio_up && (choch || fibo_conf),
+                _ => medio_up && m50_ok && max2_ok && (choch || fibo_conf || fresh_flip_zone_12),
+            };
             let trend_flip = mp.is_some_and(|m| m.trend == MedioTrendState::Downtrend);
             let m50_lost = features
                 .sma_50
@@ -4948,8 +5444,18 @@ fn evaluate_preset_signals_at_bar(
                         .is_some_and(|p| p.direction == crate::indicators::NukidaDirection::Long)
             });
 
-            let bull = (medio_ok && qmv_ok && trigger_ok && rvol5 >= 0.90)
-                || (finger_reversal_bull && qmv_ok && rvol5 >= 1.0);
+            let atr = features.atr.get(i).copied().flatten().unwrap_or(0.0);
+            let max2_ok = !p.enforce_max_2_zone_touches
+                || zone.breakout_body_2_3
+                || zone_touches_ok_for_retest(candles, features, i, atr);
+            let bull = match stage {
+                1 => trigger_ok || finger_reversal_bull,
+                2 => (medio_ok && trigger_ok) || finger_reversal_bull,
+                _ => {
+                    (medio_ok && max2_ok && qmv_ok && trigger_ok && rvol5 >= 0.90)
+                        || (finger_reversal_bull && qmv_ok && rvol5 >= 1.0)
+                }
+            };
             let xmas_warn = vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax;
             let medio_broken = mp.is_some_and(|m| m.trend == MedioTrendState::Downtrend);
             let m50_broken = features
@@ -4984,15 +5490,181 @@ fn evaluate_preset_signals_at_bar(
                     && n.active_123bo
                         .is_some_and(|p| p.direction == crate::indicators::NukidaDirection::Short)
             });
-            let bull = (medio_up && bo_bull) || finger_bull;
-            let bear = (medio_dn && bo_bear) || finger_bear;
-            (bull, bear, bear || medio_dn, bull || medio_up)
+            let sweep_bull = p.s11_relax_htf_bias_on_sweep
+                && np.is_some_and(|n| {
+                    !n.wick_sweep_penalty
+                        && n.room_to_opp_r >= 1.5
+                        && n.active_123bo.is_some_and(|pat| {
+                            pat.direction == crate::indicators::NukidaDirection::Long
+                                && super::m4_unified::detect_causal_liquidity_sweep_before_123bo(
+                                    candles, &pat, i,
+                                )
+                        })
+                });
+            let sweep_bear = p.s11_relax_htf_bias_on_sweep
+                && np.is_some_and(|n| {
+                    !n.wick_sweep_penalty
+                        && n.room_to_opp_r >= 1.5
+                        && n.active_123bo.is_some_and(|pat| {
+                            pat.direction == crate::indicators::NukidaDirection::Short
+                                && super::m4_unified::detect_causal_liquidity_sweep_before_123bo(
+                                    candles, &pat, i,
+                                )
+                        })
+                });
+            let (bull, bear) = match stage {
+                1 => (bo_bull || finger_bull, bo_bear || finger_bear),
+                2 => {
+                    let raw_up = mp.is_some_and(|m| m.trend == MedioTrendState::Uptrend);
+                    let raw_dn = mp.is_some_and(|m| m.trend == MedioTrendState::Downtrend);
+                    (
+                        (raw_up && bo_bull) || finger_bull,
+                        (raw_dn && bo_bear) || finger_bear,
+                    )
+                }
+                _ => (
+                    (medio_up && bo_bull) || finger_bull || sweep_bull,
+                    (medio_dn && bo_bear) || finger_bear || sweep_bear,
+                ),
+            };
+            let (l_exit, s_exit) = if p.s11_relax_htf_bias_on_sweep {
+                let fresh_medio_dn = medio_dn
+                    && features
+                        .pa_medio
+                        .get(i - 1)
+                        .is_none_or(|m| m.trend != MedioTrendState::Downtrend);
+                let fresh_medio_up = medio_up
+                    && features
+                        .pa_medio
+                        .get(i - 1)
+                        .is_none_or(|m| m.trend != MedioTrendState::Uptrend);
+                (bear || fresh_medio_dn, bull || fresh_medio_up)
+            } else {
+                (bear || medio_dn, bull || medio_up)
+            };
+            (bull, bear, l_exit, s_exit)
         }
     };
+    if p.skip_after_3bar_directional_run {
+        if bull && is_exhausted_3bar_directional_run(candles, features, i, true) {
+            bull = false;
+        }
+        if bear && is_exhausted_3bar_directional_run(candles, features, i, false) {
+            bear = false;
+        }
+    }
+    if bull && p.qmv_use_vnindex_gate && !qmv_vnindex_gate_ok(candles, i, config) {
+        bull = false;
+    }
     if features.tier_domain_blocked_long {
         bull = false;
     }
     (bull, bear, long_exit, short_exit)
+}
+
+#[inline]
+fn zone_touches_ok_for_retest(
+    candles: &[Candle],
+    features: &PrecomputedFeatures,
+    i: usize,
+    atr: f64,
+) -> bool {
+    let c = &candles[i];
+    let safe_atr = if atr > 1.0e-9 {
+        atr
+    } else {
+        (c.high - c.low).max(c.close.abs() * 0.012).max(1.0e-9)
+    };
+    let qmv_fatigued = features.qmv_zones.get(i).is_some_and(|z| {
+        z.third_touch_alert
+            || z.box_slope == crate::indicators::QmvBoxSlopeKind::FlatRev3
+            || (z.support_touches > 2
+                && z.support_zone_upper
+                    .is_some_and(|su| c.low <= su + 0.35 * safe_atr))
+    });
+    let medio_fatigued = features
+        .pa_medio
+        .get(i)
+        .is_some_and(|m| m.keylevel_touches > 2);
+    !qmv_fatigued && !medio_fatigued
+}
+
+fn is_exhausted_3bar_directional_run(
+    candles: &[Candle],
+    features: &PrecomputedFeatures,
+    i: usize,
+    is_bull: bool,
+) -> bool {
+    if i < 3 || i >= candles.len() {
+        return false;
+    }
+    let atr = features
+        .atr
+        .get(i)
+        .copied()
+        .flatten()
+        .unwrap_or_else(|| (candles[i].high - candles[i].low).max(candles[i].close.abs() * 0.012))
+        .max(1.0e-9);
+    let c0 = &candles[i];
+    let c1 = &candles[i - 1];
+    let c2 = &candles[i - 2];
+    let c3 = &candles[i - 3];
+    if is_bull {
+        let three_up = c0.close > c1.close && c1.close > c2.close && c2.close > c3.close;
+        if !three_up {
+            return false;
+        }
+        let base_lo = c3.close.min(c2.low).min(c1.low);
+        let total_span = (c0.close - c3.close).max(c0.high - base_lo);
+        if total_span < 2.2 * atr {
+            return false;
+        }
+        let prior_start = i.saturating_sub(25);
+        let prior_hi = candles[prior_start..i]
+            .iter()
+            .map(|b| b.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let near_qmv_res = features.qmv_zones.get(i).is_some_and(|z| {
+            !z.breakout_body_2_3
+                && z.resistance_zone_lower.is_some_and(|rl| {
+                    c0.high >= rl - 0.35 * atr
+                        && c0.close <= z.resistance_zone_mid.unwrap_or(rl) + 0.35 * atr
+                })
+        });
+        let near_medio_res = features.pa_medio.get(i).is_some_and(|m| {
+            m.in_no_mans_land
+                || m.swing_high
+                    .is_some_and(|sh| c0.high >= sh - 0.50 * atr && c0.close <= sh + 0.25 * atr)
+        });
+        let near_prior_hi = prior_hi.is_finite()
+            && c0.high >= prior_hi - 0.50 * atr
+            && c0.close <= prior_hi + 0.25 * atr;
+        near_qmv_res || near_medio_res || near_prior_hi
+    } else {
+        let three_dn = c0.close < c1.close && c1.close < c2.close && c2.close < c3.close;
+        if !three_dn {
+            return false;
+        }
+        let base_hi = c3.close.max(c2.high).max(c1.high);
+        let total_span = (c3.close - c0.close).max(base_hi - c0.low);
+        if total_span < 2.2 * atr {
+            return false;
+        }
+        let prior_start = i.saturating_sub(25);
+        let prior_lo = candles[prior_start..i]
+            .iter()
+            .map(|b| b.low)
+            .fold(f64::INFINITY, f64::min);
+        let near_medio_sup = features.pa_medio.get(i).is_some_and(|m| {
+            m.in_no_mans_land
+                || m.swing_low
+                    .is_some_and(|sl| c0.low <= sl + 0.50 * atr && c0.close >= sl - 0.25 * atr)
+        });
+        let near_prior_lo = prior_lo.is_finite()
+            && c0.low <= prior_lo + 0.50 * atr
+            && c0.close >= prior_lo - 0.25 * atr;
+        near_medio_sup || near_prior_lo
+    }
 }
 
 #[inline]

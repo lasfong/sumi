@@ -5,16 +5,17 @@ use sumi_core::backtest::{
     BacktestTearsheet, BacktestTrade, ConfluenceThresholdGate, CustomSignalRuleSpec,
     DEFAULT_MONTE_CARLO_SEED, DirectionalRuleLeg, FloatCmpOp, LogicalCombinator, MfeOptimalRReport,
     MonteCarloConfig, MonteCarloRiskMetrics, MonteCarloValidity, OpenBacktestPosition,
-    PortfolioConstituentAttribution, PortfolioUniverseFilter, PortfolioWeightingMode,
-    PositionSizingMode, PresetBattleRow, QuantileEnvelope5, RobustnessVerdict, SignalClause,
-    SignalClauseGroup, SignalPredicate, SixPartInventoryConfig, SixPartInventoryReport,
-    StopTakeConfig, StrategyDirectionMode, StrategyParams, StrategyPresetKind, SweepRankingMetric,
-    SweepVariantRow, TwoWayDerivativesConfig, TwoWayDerivativesReport, WalkForwardConfig,
-    WalkForwardFoldResult, WalkForwardVerdict, compute_advanced_tearsheet_analytics,
-    compute_mfe_optimal_r_table, render_backtest_report_html, run_all_presets_battle,
-    run_backtest_with_magnifier, run_monte_carlo_bootstrap, run_parameter_sweep,
-    run_portfolio_backtest, run_qmv_pa_ablation_study, run_six_part_inventory_sim,
-    run_two_way_derivatives_s11, run_walk_forward_validation_with_magnifier,
+    PlateauStabilitySummary, PortfolioConstituentAttribution, PortfolioUniverseFilter,
+    PortfolioWeightingMode, PositionSizingMode, PresetBattleRow, QuantileEnvelope5,
+    RobustnessVerdict, SignalClause, SignalClauseGroup, SignalPredicate, SixPartInventoryConfig,
+    SixPartInventoryReport, StopTakeConfig, StrategyDirectionMode, StrategyParams,
+    StrategyPresetKind, SweepRankingMetric, SweepVariantRow, TwoWayDerivativesConfig,
+    TwoWayDerivativesReport, WalkForwardConfig, WalkForwardFoldResult, WalkForwardVerdict,
+    compute_advanced_tearsheet_analytics, compute_mfe_optimal_r_table, render_backtest_report_html,
+    run_all_presets_battle, run_backtest_with_magnifier, run_monte_carlo_bootstrap,
+    run_parameter_sweep, run_portfolio_backtest, run_qmv_pa_ablation_study,
+    run_six_part_inventory_sim, run_two_way_derivatives_s11,
+    run_walk_forward_validation_with_magnifier,
 };
 use sumi_core::data::{DataSourcePreset, Timeframe, WatchlistFeedEntry};
 use sumi_core::model::Candle;
@@ -169,6 +170,13 @@ pub struct StrategyBacktestInput {
     pub medio_keylevel_trailing: Option<bool>,
     #[serde(default)]
     pub auto_breakeven_at_1r: Option<bool>,
+    // Mũi A Opt-in Experimental Dials (default false)
+    #[serde(default)]
+    pub enforce_max_2_zone_touches: Option<bool>,
+    #[serde(default)]
+    pub skip_after_3bar_directional_run: Option<bool>,
+    #[serde(default)]
+    pub s11_relax_htf_bias_on_sweep: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -255,6 +263,14 @@ pub struct WalkForwardResponse {
     pub stitched_oos_curve: Vec<StrategyEquityPointDto>,
     pub folds: Vec<WalkForwardFoldResult>,
     pub bar_magnifier_bars: usize,
+    #[serde(default)]
+    pub full_window_best_is_curve: Vec<StrategyEquityPointDto>,
+    #[serde(default)]
+    pub full_window_illusion_return_pct: f64,
+    #[serde(default)]
+    pub return_degradation_pct: Option<f64>,
+    #[serde(default)]
+    pub plateau: PlateauStabilitySummary,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -549,6 +565,15 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
     }
     if let Some(v) = input.qmv_min_pillars {
         params.qmv_min_pillars = v;
+    }
+    if let Some(v) = input.enforce_max_2_zone_touches {
+        params.enforce_max_2_zone_touches = v;
+    }
+    if let Some(v) = input.skip_after_3bar_directional_run {
+        params.skip_after_3bar_directional_run = v;
+    }
+    if let Some(v) = input.s11_relax_htf_bias_on_sweep {
+        params.s11_relax_htf_bias_on_sweep = v;
     }
 
     let is_qmv_preset = StrategyPresetKind::QMV_PLAYBOOKS.contains(&preset);
@@ -1032,6 +1057,10 @@ pub async fn run_strategy_wfo(
         stitched_oos_curve: map_equity_points(&report.stitched_oos_curve),
         folds: report.folds,
         bar_magnifier_bars: magnifier_bars,
+        full_window_best_is_curve: map_equity_points(&report.full_window_best_is_curve),
+        full_window_illusion_return_pct: report.full_window_illusion_return_pct,
+        return_degradation_pct: report.return_degradation_pct,
+        plateau: report.plateau,
     })
 }
 
@@ -1369,6 +1398,8 @@ pub struct ParameterSweepResponseDto {
     pub preset_label: String,
     pub ranking_label: String,
     pub variants: Vec<SweepVariantRow>,
+    #[serde(default)]
+    pub plateau: PlateauStabilitySummary,
 }
 
 /// Runs a deterministic parameter grid sweep across variants of the active strategy preset.
@@ -1413,6 +1444,7 @@ pub async fn run_strategy_parameter_sweep(
         preset_label: report.preset.full_label().to_owned(),
         ranking_label: format!("{:?}", report.ranking_metric),
         variants: report.variants,
+        plateau: report.plateau,
     })
 }
 
@@ -1537,6 +1569,8 @@ pub struct TwoWayDerivativesInputDto {
     pub auto_breakeven_at_1r: Option<bool>,
     pub use_retest_limit_with_1_5r_cancel: Option<bool>,
     pub target_rr: Option<f64>,
+    #[serde(default)]
+    pub s11_relax_htf_bias_on_sweep: Option<bool>,
     pub from_timestamp_ms: Option<i64>,
     pub to_timestamp_ms: Option<i64>,
 }
@@ -1625,6 +1659,7 @@ pub async fn run_two_way_derivatives_cmd(
         auto_breakeven_at_1r: input.auto_breakeven_at_1r.unwrap_or(true),
         use_retest_limit_with_1_5r_cancel: input.use_retest_limit_with_1_5r_cancel.unwrap_or(false),
         target_rr: input.target_rr.unwrap_or(2.5).clamp(1.2, 8.0),
+        s11_relax_htf_bias_on_sweep: input.s11_relax_htf_bias_on_sweep.unwrap_or(false),
     };
     tokio::task::spawn_blocking(move || {
         run_two_way_derivatives_s11(&ltf_candles, ltf_tf, &htf_candles, htf_tf, cfg)
@@ -1754,6 +1789,9 @@ mod tests {
             cut_half_rescue_on_support_break: None,
             medio_keylevel_trailing: None,
             auto_breakeven_at_1r: None,
+            enforce_max_2_zone_touches: None,
+            skip_after_3bar_directional_run: None,
+            s11_relax_htf_bias_on_sweep: None,
         }
     }
 

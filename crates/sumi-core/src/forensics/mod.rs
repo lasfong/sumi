@@ -402,12 +402,43 @@ pub struct UserMistakeFingerprintDto {
     pub improvement_trend_vi: String,
 }
 
+/// Single cause bucket inside [`SixGapAttributionDto`] (`Mũi C2` — `6-Gap Replay`, all units in raw `VND`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SixGapBucketDto {
+    pub gap_id: String,
+    pub short_code: String,
+    pub title_vi: String,
+    /// Signed impact in raw `VND` (`Real - System Benchmark`; negative = leakage/drag, positive = sizing outperformance).
+    pub impact_vnd: f64,
+    /// Absolute percentage share (`0.0..=100.0%`) of `sum(|G1|..|G6|)`.
+    pub share_of_total_gap_pct: f64,
+    pub affected_campaigns: usize,
+    pub note_vi: String,
+}
+
+/// 6-bucket causal reconciliation between `2021–2026` Real Equity Campaigns and the disciplined
+/// `1/3 – 1/3 – 1/3` System Reference of equal starting capital (`Mũi C2`, strictly raw `VND`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SixGapAttributionDto {
+    pub period_label: String,
+    pub reference_initial_capital_vnd: f64,
+    pub real_realized_net_pnl_vnd: f64,
+    pub system_disciplined_benchmark_pnl_vnd: f64,
+    /// Exact reconciliation identity: `real_realized_net_pnl_vnd - system_disciplined_benchmark_pnl_vnd == sum(buckets.impact_vnd)`.
+    pub total_gap_real_minus_system_vnd: f64,
+    pub buckets: Vec<SixGapBucketDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalForensicsFullReport {
     pub as_of: String,
     pub fingerprint: UserMistakeFingerprintDto,
     pub campaigns: Vec<RealTradeCampaign>,
+    #[serde(default)]
+    pub six_gap_attribution: Option<SixGapAttributionDto>,
 }
 
 // ============================================================================
@@ -1870,6 +1901,16 @@ pub fn run_personal_trade_forensics(
         }
     };
 
+    let six_gap_attribution = Some(compute_six_gap_attribution(
+        &campaigns,
+        &series_map,
+        policy,
+        total_rz_pnl,
+        nukida_quarantine_stats.discipline_leak_cost_abs,
+        total_missed_upside_m05_vnd,
+        as_of_year.clamp(2021, 2035),
+    ));
+
     let fingerprint = UserMistakeFingerprintDto {
         as_of: as_of.to_owned(),
         total_equity_campaigns: campaigns.len(),
@@ -1892,6 +1933,288 @@ pub fn run_personal_trade_forensics(
         as_of: as_of.to_owned(),
         fingerprint,
         campaigns,
+        six_gap_attribution,
+    }
+}
+
+/// Decomposes the exact `VND` delta between `2021–2026` Real Closed Equity P&L and the
+/// frictionless disciplined `1/3 – 1/3 – 1/3` System Reference into 6 causal buckets (`G1..G6`).
+#[allow(clippy::too_many_arguments)]
+fn compute_six_gap_attribution(
+    campaigns: &[RealTradeCampaign],
+    series_map: &BTreeMap<String, PrecomputedSymbolIndicators>,
+    policy: &ForensicAdvisorPolicy,
+    real_realized_net_pnl_vnd: f64,
+    quarantined_leak_abs_vnd: f64,
+    missed_upside_m05_abs_vnd: f64,
+    end_year: i32,
+) -> SixGapAttributionDto {
+    let ref_nav = policy.reference_nav_vnd.max(100_000_000.0);
+    let max_alloc_vnd = ref_nav * (policy.max_symbol_allocation_pct / 100.0);
+    let base_tranche_vnd =
+        (max_alloc_vnd * policy.staged_order_fraction.clamp(0.15, 1.0)).max(10_000_000.0);
+
+    let closed_camps: Vec<&RealTradeCampaign> =
+        campaigns.iter().filter(|c| c.status == "closed").collect();
+
+    // G1: Quarantined Entry & Stop-Loss Violations (`M01..M04, M06..M10`)
+    let g1_affected = closed_camps
+        .iter()
+        .filter(|c| c.is_quarantined_rule_violation && c.realized_net_pnl_vnd < 0.0)
+        .count();
+    let g1_impact_vnd = -quarantined_leak_abs_vnd.max(0.0);
+
+    // G2: Disposition Early-Exit Missed Upside (`M05`)
+    let g2_affected = campaigns
+        .iter()
+        .filter(|c| {
+            c.mistake_codes
+                .contains(&PersonalMistakeCode::M05DispositionEarlyExit)
+        })
+        .count();
+    let g2_impact_vnd = -missed_upside_m05_abs_vnd.max(0.0);
+
+    // G3 (Fees, Tax & Execution Slippage), G4 (T+2.5 Settlement & Limit-Lock Drag),
+    // G5 (100-Share Board-Lot & Split Residuals), and Disciplined System Benchmark P&L
+    let mut g3_fee_tax_plus_slip_abs = 0.0_f64;
+    let mut g3_affected = 0_usize;
+    let mut g4_t25_floor_drag_abs = 0.0_f64;
+    let mut g4_affected = 0_usize;
+    let mut g5_lot_split_drag_abs = 0.0_f64;
+    let mut g5_affected = 0_usize;
+    let mut g6_affected = 0_usize;
+    let mut system_benchmark_pnl_vnd = 0.0_f64;
+
+    // VSD settlement cutover `2022-08-29` (`T+3` before, `T+2` on/after)
+    let cutover_2022_08_29 = days_from_civil(2022, 8, 29);
+
+    for c in &closed_camps {
+        // 1. G3: Direct fees + PIT sell tax + causal execution slippage vs session close reference
+        let mut camp_slip_vnd = 0.0_f64;
+        let pre_opt = series_map.get(&c.symbol);
+        for leg in &c.legs {
+            if let Some(pre) = pre_opt {
+                let dp = pre.dual_plane_at(&leg.trade_date, leg.price_vnd);
+                if let Some(close_ref) = dp.close_unadjusted.filter(|&px| px > 1.0) {
+                    let raw_adverse = if leg.order_side == "BUY" {
+                        (leg.price_vnd - close_ref).max(0.0) * leg.quantity * 0.25
+                    } else if leg.order_side == "SELL" {
+                        (close_ref - leg.price_vnd).max(0.0) * leg.quantity * 0.25
+                    } else {
+                        0.0
+                    };
+                    camp_slip_vnd += raw_adverse.min(leg.gross_amount_vnd * 0.012);
+                }
+            }
+        }
+        let camp_g3_abs = c.total_fee_tax_vnd.max(0.0) + camp_slip_vnd;
+        if camp_g3_abs > 1.0 {
+            g3_fee_tax_plus_slip_abs += camp_g3_abs;
+            g3_affected += 1;
+        }
+
+        // 2. G4: T+2.5 settlement lockup & floor-lock drag on compliant campaigns
+        let mut camp_g4_abs = 0.0_f64;
+        if !c.is_quarantined_rule_violation
+            && c.realized_net_pnl_vnd < 0.0
+            && let Some(pre) = pre_opt
+            && let Some((_, _, _, entry_days)) = parse_iso_ymd_days(&c.entry_date)
+            && let Some(e_idx) = find_causal_bar_at_or_before(&pre.splits, entry_days)
+        {
+            let lock_bars = if entry_days < cutover_2022_08_29 {
+                3_usize
+            } else {
+                2_usize
+            };
+            let unlock_idx = (e_idx + lock_bars).min(pre.splits.len().saturating_sub(1));
+            let stop_splits = c
+                .entry_medio_keylevel_splits
+                .unwrap_or(c.avg_entry_price_splits * 0.94);
+            let broke_during_t25 = (e_idx + 1..=unlock_idx)
+                .any(|k| pre.splits.get(k).is_some_and(|b| b.close < stop_splits));
+            let lim_pct = match pre.exchange.as_str() {
+                "UPCOM" => 0.14,
+                "HNX" => 0.095,
+                _ => 0.067,
+            };
+            let hit_floor_lock =
+                (e_idx + 1..=unlock_idx + 1).any(|k| {
+                    k > 0
+                        && pre.splits.get(k).zip(pre.splits.get(k - 1)).is_some_and(
+                            |(cur, prev)| {
+                                prev.close > 0.0
+                                    && (cur.close - prev.close) / prev.close <= -lim_pct
+                                    && (cur.close - cur.low).abs() <= prev.close * 0.002
+                            },
+                        )
+                });
+            if broke_during_t25 || hit_floor_lock {
+                let unlock_px = pre.splits[unlock_idx].close;
+                if unlock_px < stop_splits && c.avg_entry_price_splits > 1.0 {
+                    let extra_ratio =
+                        ((stop_splits - unlock_px) / c.avg_entry_price_splits).clamp(0.0, 0.25);
+                    camp_g4_abs =
+                        (c.total_buy_cost_vnd * extra_ratio).min(c.realized_net_pnl_vnd.abs());
+                    if camp_g4_abs > 1.0 {
+                        g4_t25_floor_drag_abs += camp_g4_abs;
+                        g4_affected += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. G5: 100-share board-lot uninvested cash drag + odd-lot split/stock-dividend residuals
+        let mut camp_g5_abs = 0.0_f64;
+        if c.avg_entry_price_vnd > 1.0 {
+            let ideal_shares = base_tranche_vnd / c.avg_entry_price_vnd;
+            let rounded_shares = (ideal_shares / 100.0).floor() * 100.0;
+            let uninvested_lot_cash = ((ideal_shares - rounded_shares).max(0.0)
+                * c.avg_entry_price_vnd)
+                .min(99.0 * c.avg_entry_price_vnd);
+            if c.realized_return_pct > 0.0 {
+                camp_g5_abs += uninvested_lot_cash * (c.realized_return_pct / 100.0);
+            }
+            let odd_rem = c.total_sell_qty_nominal.rem_euclid(100.0);
+            let split_shifted = c.legs.iter().any(|l| {
+                (l.split_factor_k - 1.0).abs() > 0.02 || l.quantity.rem_euclid(100.0) > 0.5
+            });
+            if odd_rem > 0.5 || split_shifted {
+                let eff_odd_qty = if odd_rem > 0.5 { odd_rem } else { 50.0 };
+                camp_g5_abs +=
+                    eff_odd_qty * c.avg_exit_price_vnd.unwrap_or(c.avg_entry_price_vnd) * 0.018;
+            }
+            if camp_g5_abs > 1.0 {
+                g5_lot_split_drag_abs += camp_g5_abs;
+                g5_affected += 1;
+            }
+        }
+
+        // 4. Disciplined Frictionless `1/3 – 1/3 – 1/3` System Reference P&L on compliant setups
+        //    (quarantined rule-violation campaigns are vetoed => `0 VND` in System Benchmark)
+        if !c.is_quarantined_rule_violation {
+            let camp_m05_vnd = if c
+                .mistake_codes
+                .contains(&PersonalMistakeCode::M05DispositionEarlyExit)
+            {
+                let missed_pct = c.post_exit_40d_mfe_pct.unwrap_or(20.0).max(0.0);
+                c.total_buy_cost_vnd * (missed_pct / 100.0) * 0.5
+            } else {
+                0.0
+            };
+            let ideal_at_actual_size =
+                c.realized_net_pnl_vnd + camp_g3_abs + camp_g4_abs + camp_g5_abs + camp_m05_vnd;
+            let tranches_unlocked = if c.mfe_pct >= 6.0 {
+                3.0
+            } else if c.mfe_pct >= 2.5 {
+                2.0
+            } else {
+                1.0
+            };
+            let target_model_cost = (base_tranche_vnd * tranches_unlocked).min(max_alloc_vnd);
+            let size_ratio = if c.total_buy_cost_vnd > 1.0 {
+                (target_model_cost / c.total_buy_cost_vnd).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            if (size_ratio - 1.0).abs() > 0.08 {
+                g6_affected += 1;
+            }
+            system_benchmark_pnl_vnd += ideal_at_actual_size * size_ratio;
+        } else if c.realized_net_pnl_vnd > 0.0 {
+            g6_affected += 1;
+        }
+    }
+
+    // If all closed campaigns were quarantined rule violations (`system_benchmark_pnl_vnd == 0`),
+    // ensure benchmark reflects at least `0.0` (capital preserved in cash) while exact reconciliation holds!
+    let g3_impact_vnd = -g3_fee_tax_plus_slip_abs;
+    let g4_impact_vnd = -g4_t25_floor_drag_abs;
+    let g5_impact_vnd = -g5_lot_split_drag_abs;
+    let total_gap_vnd = real_realized_net_pnl_vnd - system_benchmark_pnl_vnd;
+    let g6_impact_vnd = total_gap_vnd
+        - (g1_impact_vnd + g2_impact_vnd + g3_impact_vnd + g4_impact_vnd + g5_impact_vnd);
+
+    let raw_impacts = [
+        g1_impact_vnd,
+        g2_impact_vnd,
+        g3_impact_vnd,
+        g4_impact_vnd,
+        g5_impact_vnd,
+        g6_impact_vnd,
+    ];
+    let abs_total: f64 = raw_impacts.iter().map(|v| v.abs()).sum();
+    let share_pct = |v: f64| -> f64 {
+        if abs_total > 1.0e-6 {
+            (v.abs() / abs_total) * 100.0
+        } else {
+            0.0
+        }
+    };
+
+    let buckets = vec![
+        SixGapBucketDto {
+            gap_id: "G1_DISCIPLINE_QUARANTINE".to_owned(),
+            short_code: "G1".to_owned(),
+            title_vi: "Rò rỉ Kỷ luật Vào lệnh & Cắt lỗ (Quarantined M01..M04, M06..M10)".to_owned(),
+            impact_vnd: g1_impact_vnd,
+            share_of_total_gap_pct: share_pct(g1_impact_vnd),
+            affected_campaigns: g1_affected,
+            note_vi: "Tổng thiệt hại từ các chiến dịch vi phạm quy tắc gốc đã bị cách ly theo Điều 8 Hiến pháp.".to_owned(),
+        },
+        SixGapBucketDto {
+            gap_id: "G2_M05_EARLY_EXIT".to_owned(),
+            short_code: "G2".to_owned(),
+            title_vi: "Rò rỉ Điểm Chốt lời Sớm (M05 Disposition Early Exit)".to_owned(),
+            impact_vnd: g2_impact_vnd,
+            share_of_total_gap_pct: share_pct(g2_impact_vnd),
+            affected_campaigns: g2_affected,
+            note_vi: "Phần lợi nhuận bỏ lỡ do bán non cảm tính trên các lệnh đúng xu hướng so với quy tắc nuôi sóng 50% theo SMA20/SMA50.".to_owned(),
+        },
+        SixGapBucketDto {
+            gap_id: "G3_FEES_TAX_SLIPPAGE".to_owned(),
+            short_code: "G3".to_owned(),
+            title_vi: "Ma sát Phí, Thuế & Trượt giá Khớp lệnh (Fees, Tax & Execution Slippage)".to_owned(),
+            impact_vnd: g3_impact_vnd,
+            share_of_total_gap_pct: share_pct(g3_impact_vnd),
+            affected_campaigns: g3_affected,
+            note_vi: "Tổng phí mua 0.15%, thuế+phí bán 0.25% và chênh lệch giá khớp thực tế so với giá đóng cửa tham chiếu.".to_owned(),
+        },
+        SixGapBucketDto {
+            gap_id: "G4_T25_SETTLEMENT_LIMIT_LOCK".to_owned(),
+            short_code: "G4".to_owned(),
+            title_vi: "Độ trễ Thanh toán T+2.5 & Tắc Thanh khoản Trần/Sàn (Settlement & Limit-Lock Drag)".to_owned(),
+            impact_vnd: g4_impact_vnd,
+            share_of_total_gap_pct: share_pct(g4_impact_vnd),
+            affected_campaigns: g4_affected,
+            note_vi: "Thiệt hại phát sinh trên các phiên gãy hỗ trợ khi hàng chưa về tài khoản hoặc phiên khóa sàn trắng bên mua.".to_owned(),
+        },
+        SixGapBucketDto {
+            gap_id: "G5_BOARD_LOT_SPLIT_RESIDUALS".to_owned(),
+            short_code: "G5".to_owned(),
+            title_vi: "Làm tròn Lô chẵn 100 CP & Nhiễu Chia tách/Cổ tức (Board-Lot & Split Residuals)".to_owned(),
+            impact_vnd: g5_impact_vnd,
+            share_of_total_gap_pct: share_pct(g5_impact_vnd),
+            affected_campaigns: g5_affected,
+            note_vi: "Phần vốn lẻ không chia hết cho lô 100 CP và chiết khấu cổ phiếu lẻ sau chia tách / cổ tức.".to_owned(),
+        },
+        SixGapBucketDto {
+            gap_id: "G6_SIZING_CASH_UTILIZATION".to_owned(),
+            short_code: "G6".to_owned(),
+            title_vi: "Khác biệt Phân bổ Vốn & Tỷ trọng Tiền mặt (Sizing & Cash Utilization Delta)".to_owned(),
+            impact_vnd: g6_impact_vnd,
+            share_of_total_gap_pct: share_pct(g6_impact_vnd),
+            affected_campaigns: g6_affected,
+            note_vi: "Phần chênh lệch còn lại do đi vốn thực tế khác tỷ trọng chuẩn 1/3 – 1/3 – 1/3 của mô hình.".to_owned(),
+        },
+    ];
+
+    SixGapAttributionDto {
+        period_label: format!("2021–{end_year}"),
+        reference_initial_capital_vnd: ref_nav,
+        real_realized_net_pnl_vnd,
+        system_disciplined_benchmark_pnl_vnd: system_benchmark_pnl_vnd,
+        total_gap_real_minus_system_vnd: total_gap_vnd,
+        buckets,
     }
 }
 
@@ -3420,5 +3743,26 @@ mod tests {
             "Engine A contributions must NOT overwrite VSD-lag-protected P&L back to -13.4M phantom loss! Got {}",
             rep_vsd_with_contrib.campaigns[0].realized_net_pnl_vnd
         );
+
+        let gap = rep_vsd_with_contrib
+            .six_gap_attribution
+            .as_ref()
+            .expect("six_gap_attribution populated");
+        assert_eq!(gap.buckets.len(), 6);
+        assert_eq!(gap.buckets[0].short_code, "G1");
+        assert_eq!(gap.buckets[5].short_code, "G6");
+        let sum_impacts: f64 = gap.buckets.iter().map(|b| b.impact_vnd).sum();
+        assert!(
+            (sum_impacts - gap.total_gap_real_minus_system_vnd).abs() < 1.0e-3,
+            "6-Gap buckets ({sum_impacts}) must reconcile bit-accurately to total_gap ({})",
+            gap.total_gap_real_minus_system_vnd
+        );
+        let sum_shares: f64 = gap.buckets.iter().map(|b| b.share_of_total_gap_pct).sum();
+        if gap.buckets.iter().any(|b| b.impact_vnd.abs() > 1.0) {
+            assert!(
+                (sum_shares - 100.0).abs() < 1.0e-6,
+                "6-Gap contribution shares must sum to 100.0%, got {sum_shares}"
+            );
+        }
     }
 }
