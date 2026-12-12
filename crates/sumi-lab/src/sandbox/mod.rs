@@ -1,3 +1,4 @@
+pub mod audit_suite;
 pub mod pa_touch_decay_3day;
 
 use std::collections::BTreeMap;
@@ -102,6 +103,21 @@ impl SandboxRegistry {
     pub fn with_builtins() -> Self {
         let mut reg = Self::default();
         reg.register(Arc::new(PaTouchDecay3DayPlugin));
+        reg.register(Arc::new(audit_suite::B3RsiPullbackSma50Plugin));
+        reg.register(Arc::new(audit_suite::SingleProxyBbV2Plugin));
+        reg.register(Arc::new(audit_suite::SingleOscillatorDuelPlugin));
+        reg.register(Arc::new(audit_suite::SingleIchimokuDuelPlugin));
+        reg.register(Arc::new(audit_suite::SingleBollingerDuelPlugin));
+        reg.register(Arc::new(audit_suite::SingleDivergenceDuelPlugin));
+        reg.register(Arc::new(audit_suite::PureVpaPillarPlugin));
+        reg.register(Arc::new(audit_suite::PureMedioPaPillarPlugin));
+        reg.register(Arc::new(audit_suite::PureNukida123BoPillarPlugin));
+        reg.register(Arc::new(audit_suite::AblateS1SupportVpaPlugin));
+        reg.register(Arc::new(audit_suite::AblateS2BottomDivPlugin));
+        reg.register(Arc::new(audit_suite::AblateS6MultiGatePlugin));
+        reg.register(Arc::new(audit_suite::AblateS8Retest2A2Plugin));
+        reg.register(Arc::new(audit_suite::AblateS9MedioChochPlugin));
+        reg.register(Arc::new(audit_suite::AblateS10TamHopPlugin));
         reg
     }
 

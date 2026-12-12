@@ -152,10 +152,11 @@ pub fn render_lab_report_html(rep: &FunnelRunReport, contaminated_holdout: bool)
 
   <div class="kpi-grid">
     <div class="kpi"><div class="kpi-label">Lũy kế Phép thử (M_batch / M_total)</div><div class="kpi-val">{m_batch} / {m_total}</div></div>
-    <div class="kpi"><div class="kpi-label">Lệnh Discovery (2010–2024)</div><div class="kpi-val">{trades}</div></div>
-    <div class="kpi"><div class="kpi-label">Sharpe / MaxDD (Discovery)</div><div class="kpi-val">{sharpe:.2} / {dd:.1}%</div></div>
+    <div class="kpi"><div class="kpi-label">Lệnh 8-Slot / Tổng Kèo (Từ chối)</div><div class="kpi-val">{trades} / {sig_trades} ({rej_trades})</div></div>
+    <div class="kpi"><div class="kpi-label">CAGR / MaxDD (1 Tỷ · 8 Slot)</div><div class="kpi-val">{cagr:+.1}% / {dd:.1}%</div></div>
+    <div class="kpi"><div class="kpi-label">Sharpe (8-Slot) / PF (Cấp Kèo)</div><div class="kpi-val">{sharpe:.2} / {tl_pf:.2}</div></div>
     <div class="kpi"><div class="kpi-label">WFE % / Suy hao OOS %</div><div class="kpi-val">{wfe:.1}% / {deg:.1}%</div></div>
-    <div class="kpi"><div class="kpi-label">Cost-to-Gross-Edge %</div><div class="kpi-val">{cost:.1}%</div></div>
+    <div class="kpi"><div class="kpi-label">Cost/Gross % / Avg Kèo %</div><div class="kpi-val">{cost:.1}% / {avg_tr:+.2}%</div></div>
     <div class="kpi"><div class="kpi-label">Deflated Sharpe (DSR)</div><div class="kpi-val">{dsr}</div></div>
   </div>
 "#,
@@ -170,11 +171,16 @@ pub fn render_lab_report_html(rep: &FunnelRunReport, contaminated_holdout: bool)
         m_batch = rep.batch_trials,
         m_total = rep.cumulative_family_trials,
         trades = rep.best_discovery.num_trades,
+        sig_trades = rep.best_discovery.trade_level.num_signal_trades,
+        rej_trades = rep.best_discovery.slot_rejected_trades,
+        cagr = rep.best_discovery.cagr_pct,
         sharpe = rep.best_discovery.sharpe_ratio,
+        tl_pf = rep.best_discovery.trade_level.profit_factor,
         dd = rep.best_discovery.max_drawdown_pct,
         wfe = wfe_pct,
         deg = deg_pct,
         cost = cost_pct,
+        avg_tr = rep.best_discovery.trade_level.avg_net_return_pct,
         dsr = dsr_str,
     );
 

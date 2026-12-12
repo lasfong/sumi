@@ -6,10 +6,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sumi_core::backtest::{
     AutonomousSimConfig, AutonomousSymbolInput, AutonomousTraderSim, BacktestConfig,
-    BacktestEquityPoint, BacktestExitReason, BacktestTrade, HeadlessPrecomputedContext,
-    PitFundamentalFilterMode, PitFundamentalObs, SignalClause, SignalClauseGroup, SignalPredicate,
-    TwoWayDerivativesConfig, compute_non_annualized_sharpe, compute_tearsheet,
-    extract_bar_returns_from_equity_slice, run_two_way_derivatives_s11,
+    BacktestEquityPoint, BacktestExitReason, BacktestTrade, FloatCmpOp, HeadlessPrecomputedContext,
+    LogicalCombinator, PitFundamentalFilterMode, PitFundamentalObs, PositionSizingMode,
+    SignalClause, SignalClauseGroup, SignalPredicate, TwoWayDerivativesConfig,
+    compute_non_annualized_sharpe, compute_tearsheet, extract_bar_returns_from_equity_slice,
+    run_two_way_derivatives_s11,
 };
 use sumi_core::data::{Timeframe, aggregate_ohlcv, civil_from_days};
 use sumi_core::indicators::compute_sma_slices;
@@ -17,11 +18,14 @@ use sumi_core::journal::{ExchangeVenue, VnPriceUnit, compute_daily_price_band};
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
     PitQuarterConfig, PitQuarterlyUniverseTable, PitUniverseFeedInput, QmvMoneyTier,
+    SignalDirection, find_catalog_entry,
 };
 use sumi_core::trading::PositionSide;
 use sumi_data::Interval;
 
-use crate::ablation::{Gate2AblationReport, VariantEvalSummary, run_rule_by_rule_ablation};
+use crate::ablation::{
+    Gate2AblationReport, TradeLevelMetrics, VariantEvalSummary, run_rule_by_rule_ablation,
+};
 use crate::bootstrap::{StationaryBootstrapReport, run_stationary_block_bootstrap};
 use crate::dsr::{DsrEvaluation, compute_trials_bar_sr_std, evaluate_deflated_sharpe};
 use crate::error::{LabError, LabResult};
@@ -30,8 +34,8 @@ use crate::sandbox::{
     verify_30_cut_causal_prefix,
 };
 use crate::spec::{
-    DialCandidatePoint, ExperimentRole, LoadedSpec, UniverseTrack, compute_candidate_sha256,
-    seed_from_hex,
+    DialCandidatePoint, ExitHarnessMode, ExperimentRole, HypothesisSection, LoadedSpec,
+    UniverseTrack, compute_candidate_sha256, seed_from_hex,
 };
 use crate::vault::{
     DerivativesVaultDataset, LabDataVault, VaultAccess, VnCashVaultDataset,
@@ -39,8 +43,9 @@ use crate::vault::{
 };
 
 const VN_T2_CUTOVER_TS_SEC: i64 = 1_661_731_200;
-const DEFAULT_PORTFOLIO_CASH_VND: f64 = 1_000_000_000.0;
-const DEFAULT_SLOT_CASH_VND: f64 = 100_000_000.0;
+pub const DEFAULT_PORTFOLIO_CASH_VND: f64 = 1_000_000_000.0;
+pub const PORTFOLIO_MAX_CONCURRENT_SLOTS: usize = 8;
+pub const DEFAULT_SLOT_CASH_VND: f64 = 125_000_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PitScopeFilter {
@@ -245,9 +250,12 @@ pub struct FunnelRunReport {
 
 pub(crate) struct PreparedEquitySymbol {
     pub(crate) ticker: String,
+    pub(crate) company_symbol: String,
     pub(crate) venue: ExchangeVenue,
+    pub(crate) is_kvnd_quote: bool,
     pub(crate) adjusted_candles: Vec<Candle>,
     pub(crate) pit_tiers: Vec<QmvMoneyTier>,
+    pub(crate) pit_ranks: Vec<u16>,
     pub(crate) u1_delist_exit_bar: Option<usize>,
     pub(crate) pit_fundamentals: Vec<PitFundamentalObs>,
     pub(crate) sma50: Vec<Option<f64>>,
@@ -260,6 +268,7 @@ pub struct PreparedEquityUniverse {
     pub timeframe: Timeframe,
     pub vnindex_candles: Vec<Candle>,
     pub vnindex_non_downtrend_days: Arc<BTreeSet<i64>>,
+    pub vnindex_above_sma50_days: Arc<BTreeSet<i64>>,
     pub(crate) symbols: Vec<PreparedEquitySymbol>,
     raw_auton_inputs: Vec<AutonomousSymbolInput>,
     calendar_days: Vec<i64>,
@@ -301,6 +310,16 @@ impl PreparedEquityUniverse {
             .filter_map(|s| s.adjusted_candles.last().map(|c| c.timestamp))
             .max()
             .unwrap_or(0);
+        let mut max_company_ts: HashMap<String, i64> =
+            HashMap::with_capacity(dataset.symbols.len());
+        for s in &dataset.symbols {
+            if let Some(last) = s.adjusted_candles.last() {
+                let entry = max_company_ts
+                    .entry(s.symbol.to_ascii_uppercase())
+                    .or_insert(last.timestamp);
+                *entry = (*entry).max(last.timestamp);
+            }
+        }
 
         // Identify symbols that participate in DT1 or DT2 in at least one quarter (or all symbols in tiny synthetic test fixtures).
         let eligible_raw: Vec<(usize, &crate::vault::EquitySymbolBars)> = dataset
@@ -311,7 +330,7 @@ impl PreparedEquityUniverse {
                 if small_synthetic_universe {
                     return true;
                 }
-                sym.adjusted_candles.iter().step_by(20).any(|c| {
+                sym.adjusted_candles.iter().step_by(10).any(|c| {
                     pit_table
                         .entry_at(&sym.symbol, c.timestamp)
                         .is_some_and(|e| {
@@ -326,37 +345,61 @@ impl PreparedEquityUniverse {
             .into_par_iter()
             .map(|(ord_idx, sym)| {
                 let mut pit_tiers = Vec::with_capacity(sym.adjusted_candles.len());
+                let mut pit_ranks = Vec::with_capacity(sym.adjusted_candles.len());
+                let mut max_close = 0.0_f64;
                 for c in &sym.adjusted_candles {
-                    let tier = if let Some(entry) = pit_table.entry_at(&sym.symbol, c.timestamp) {
-                        if small_synthetic_universe
-                            && entry.money_tier == QmvMoneyTier::Dt1
-                            && total_elig >= 2
-                        {
-                            // Deterministic synthetic fixture split when test DB has < 30 stocks total:
-                            if ord_idx % 2 == 0 {
+                    if c.close.is_finite() {
+                        max_close = max_close.max(c.close);
+                    }
+                    let (tier, rank) =
+                        if let Some(entry) = pit_table.entry_at(&sym.symbol, c.timestamp) {
+                            let eff_tier = if small_synthetic_universe
+                                && entry.money_tier == QmvMoneyTier::Dt1
+                                && total_elig >= 2
+                            {
+                                // Deterministic synthetic fixture split when test DB has < 30 stocks total:
+                                if ord_idx % 2 == 0 {
+                                    QmvMoneyTier::Dt1
+                                } else {
+                                    QmvMoneyTier::Dt2
+                                }
+                            } else {
+                                entry.money_tier
+                            };
+                            let eff_rank =
+                                entry.liquidity_rank.unwrap_or(9_999).min(u16::MAX as usize) as u16;
+                            (eff_tier, eff_rank)
+                        } else if small_synthetic_universe {
+                            let t = if ord_idx % 2 == 0 {
                                 QmvMoneyTier::Dt1
                             } else {
                                 QmvMoneyTier::Dt2
-                            }
+                            };
+                            (t, (ord_idx + 1).min(9_999) as u16)
                         } else {
-                            entry.money_tier
-                        }
-                    } else if small_synthetic_universe {
-                        if ord_idx % 2 == 0 {
-                            QmvMoneyTier::Dt1
-                        } else {
-                            QmvMoneyTier::Dt2
-                        }
-                    } else {
-                        QmvMoneyTier::Dt3
-                    };
+                            (QmvMoneyTier::Dt3, 9_999_u16)
+                        };
                     pit_tiers.push(tier);
+                    pit_ranks.push(rank);
                 }
+                for rc in &sym.raw_unadjusted_candles {
+                    if rc.close.is_finite() {
+                        max_close = max_close.max(rc.close);
+                    }
+                }
+                let is_kvnd_quote = max_close > 0.0 && max_close < 500.0;
 
-                // U1 Delist / >90 calendar day suspension audit
+                // U1 Delist / >90 calendar day suspension audit (accounting for multi-exchange transfers)
+                let company_upper = sym.symbol.to_ascii_uppercase();
+                let company_last_ts = max_company_ts
+                    .get(&company_upper)
+                    .copied()
+                    .unwrap_or_else(|| sym.adjusted_candles.last().map_or(0, |b| b.timestamp));
                 let u1_delist_exit_bar =
                     if enable_u1 && let Some(last_bar) = sym.adjusted_candles.last() {
-                        if max_global_ts - last_bar.timestamp > 90 * 86_400 {
+                        if max_global_ts - company_last_ts > 90 * 86_400
+                            && last_bar.timestamp == company_last_ts
+                        {
                             Some(sym.adjusted_candles.len() - 1)
                         } else {
                             None
@@ -373,9 +416,12 @@ impl PreparedEquityUniverse {
 
                 PreparedEquitySymbol {
                     ticker: sym.ticker.clone(),
+                    company_symbol: company_upper,
                     venue,
+                    is_kvnd_quote,
                     adjusted_candles: sym.adjusted_candles.clone(),
                     pit_tiers,
+                    pit_ranks,
                     u1_delist_exit_bar,
                     pit_fundamentals: sym.pit_fundamentals.clone(),
                     sma50,
@@ -398,15 +444,20 @@ impl PreparedEquityUniverse {
         let vni_closes: Vec<f64> = dataset.vnindex_candles.iter().map(|c| c.close).collect();
         let vni_sma50 = compute_sma_slices(&vni_closes, 50);
         let mut non_down_days = BTreeSet::new();
+        let mut strict_above_sma50_days = BTreeSet::new();
         for (i, c) in dataset.vnindex_candles.iter().enumerate() {
-            let ok = vni_sma50[i].is_none_or(|m| c.close >= m * 0.975);
-            if ok {
-                non_down_days.insert(c.timestamp.div_euclid(86_400));
+            let day = c.timestamp.div_euclid(86_400);
+            if vni_sma50[i].is_none_or(|m| c.close >= m * 0.975) {
+                non_down_days.insert(day);
+            }
+            if vni_sma50[i].is_none_or(|m| c.close >= m) {
+                strict_above_sma50_days.insert(day);
             }
         }
         if dataset.vnindex_candles.is_empty() {
             for &d in &calendar_days {
                 non_down_days.insert(d);
+                strict_above_sma50_days.insert(d);
             }
         }
 
@@ -431,6 +482,7 @@ impl PreparedEquityUniverse {
             timeframe,
             vnindex_candles: dataset.vnindex_candles,
             vnindex_non_downtrend_days: Arc::new(non_down_days),
+            vnindex_above_sma50_days: Arc::new(strict_above_sma50_days),
             symbols: prepared_symbols,
             raw_auton_inputs,
             calendar_days,
@@ -444,9 +496,422 @@ impl PreparedEquityUniverse {
             .map(|s| (s.ticker.as_str(), s.adjusted_candles.as_slice()))
     }
 
+    /// Passive `Buy & Hold VNINDEX` benchmark over `[start_sec, end_sec]` (`1 tỷ VND`, Vietnam buy/sell friction).
+    #[must_use]
+    pub fn evaluate_vnindex_buy_and_hold(
+        &self,
+        start_sec: i64,
+        end_sec: i64,
+        slippage_bps: f64,
+    ) -> VariantEvalSummary {
+        let s_idx = self
+            .vnindex_candles
+            .partition_point(|c| c.timestamp < start_sec);
+        let e_idx = self
+            .vnindex_candles
+            .partition_point(|c| c.timestamp <= end_sec);
+        if e_idx.saturating_sub(s_idx) < 2 {
+            return VariantEvalSummary::default();
+        }
+        let slice = &self.vnindex_candles[s_idx..e_idx];
+        let comm_rate = 15.0 * 1.0e-4;
+        let tax_rate = 10.0 * 1.0e-4;
+        let slip_rate = slippage_bps.max(0.0) * 1.0e-4;
+        let initial_cash = DEFAULT_PORTFOLIO_CASH_VND;
+
+        let entry_px = (slice[0].open.max(slice[0].close * 0.5)).max(1.0) * (1.0 + slip_rate);
+        let qty = initial_cash / (entry_px * (1.0 + comm_rate));
+        let entry_fee = qty * entry_px * comm_rate;
+        let mut peak = initial_cash;
+        let mut curve = Vec::with_capacity(slice.len());
+
+        for (idx, b) in slice.iter().enumerate() {
+            let is_last = idx + 1 == slice.len();
+            let eq = if is_last {
+                let exit_px = b.close * (1.0 - slip_rate);
+                let gross_val = qty * exit_px;
+                (gross_val * (1.0 - comm_rate - tax_rate)).max(1.0)
+            } else {
+                (qty * b.close).max(1.0)
+            };
+            peak = peak.max(eq);
+            let dd_abs = (peak - eq).max(0.0);
+            let uw_pct = if peak > 0.0 && eq < peak {
+                -((dd_abs / peak) * 100.0)
+            } else {
+                0.0
+            };
+            curve.push(BacktestEquityPoint {
+                bar_index: idx,
+                timestamp: b.timestamp,
+                equity: eq,
+                cash: if is_last { eq } else { 0.0 },
+                drawdown_abs: dd_abs,
+                underwater_pct: uw_pct,
+                position_qty: if is_last { 0.0 } else { qty },
+            });
+        }
+
+        let last_b = slice.last().expect("len >= 2");
+        let exit_px = last_b.close * (1.0 - slip_rate);
+        let gross_proceeds = qty * exit_px;
+        let exit_fee = gross_proceeds * comm_rate;
+        let exit_tax = gross_proceeds * tax_rate;
+        let gross_pnl = (exit_px - entry_px) * qty;
+        let net_pnl = gross_pnl - entry_fee - exit_fee - exit_tax;
+        let final_eq = (initial_cash + net_pnl).max(1.0);
+        let tr = BacktestTrade {
+            trade_id: 1,
+            side: PositionSide::Long,
+            quantity: qty,
+            entry_bar_index: 0,
+            exit_bar_index: slice.len() - 1,
+            entry_timestamp: slice[0].timestamp,
+            exit_timestamp: last_b.timestamp,
+            entry_price: entry_px,
+            exit_price: exit_px,
+            bars_held: slice.len() - 1,
+            gross_pnl,
+            entry_fee,
+            exit_fee,
+            exit_tax,
+            net_pnl,
+            return_pct: (net_pnl / initial_cash) * 100.0,
+            r_multiple: None,
+            mae_pct: 0.0,
+            mfe_pct: 0.0,
+            exit_reason: BacktestExitReason::UniverseRemoval,
+        };
+        let trades = vec![tr];
+        let sheet = compute_tearsheet(initial_cash, final_eq, self.timeframe, &curve, &trades, 0.0);
+        let bar_returns = extract_bar_returns_from_equity_slice(initial_cash, &curve);
+        let cost_ratio = if sheet.gross_profit_before_costs > 1.0e-6 {
+            sheet.total_fees_and_tax / sheet.gross_profit_before_costs
+        } else {
+            9.99
+        };
+        let trade_level = TradeLevelMetrics::from_trades(&trades);
+        VariantEvalSummary {
+            num_trades: 1,
+            realized_net_profit: sheet.realized_net_profit,
+            total_return_pct: sheet.total_return_pct,
+            cagr_pct: sheet.cagr_pct.unwrap_or(0.0),
+            max_drawdown_pct: sheet.max_drawdown_pct,
+            sharpe_ratio: sheet.sharpe_ratio.unwrap_or(0.0),
+            calmar_ratio: sheet.calmar_ratio.unwrap_or(0.0),
+            profit_factor: sheet.profit_factor.unwrap_or(0.0),
+            win_rate_pct: sheet.win_rate_pct,
+            total_fees_and_tax: sheet.total_fees_and_tax,
+            gross_profit_before_costs: sheet.gross_profit_before_costs,
+            cost_to_gross_edge_ratio: cost_ratio,
+            dt1_net_profit: sheet.realized_net_profit,
+            dt2_net_profit: 0.0,
+            daily_circuit_breaker_violations: 0,
+            trade_level,
+            slot_rejected_trades: 0,
+            avg_active_slots: 1.0,
+            max_active_slots: 1,
+            bar_returns,
+            equity_curve: curve,
+        }
+    }
+
+    /// Neutral `B0: Equal-Weight PIT` classical benchmark over `[start_sec, end_sec]` (`Fix 2` & `Chặng 2 Tier 1`):
+    /// - Strictly causal: on trading day `d`, constituent membership uses prior bar `i - 1` `PIT` tier & `PIT` BCTC solvency,
+    ///   and optional `VNINDEX >= SMA50` regime gating uses prior trading day `d_prev` (`Close[d-1]` signal -> `Open[d]` execution, zero lookahead!).
+    /// - Deducts realistic Vietnam round-trip friction (`15 bps` buy fee, `15+10 bps` sell fee/tax, `slippage_bps`) on regime entries/exits and quarterly PIT turnovers.
+    #[must_use]
+    pub fn evaluate_equal_weight_pit_benchmark(
+        &self,
+        start_sec: i64,
+        end_sec: i64,
+        scope: PitScopeFilter,
+        use_vnindex_sma50_gate: bool,
+        slippage_bps: f64,
+    ) -> VariantEvalSummary {
+        let win_days: Vec<i64> = if !self.vnindex_candles.is_empty() {
+            let mut vni_days: Vec<i64> = self
+                .vnindex_candles
+                .iter()
+                .map(|c| c.timestamp.div_euclid(86_400))
+                .filter(|&d| {
+                    let ts = d * 86_400;
+                    ts >= start_sec && ts <= end_sec
+                })
+                .collect();
+            vni_days.sort_unstable();
+            vni_days.dedup();
+            vni_days
+        } else {
+            self.calendar_days
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    let ts = d * 86_400;
+                    ts >= start_sec && ts <= end_sec
+                })
+                .collect()
+        };
+        if win_days.len() < 2 {
+            return VariantEvalSummary::default();
+        }
+
+        let mut day_idx_map = HashMap::with_capacity(win_days.len());
+        for (idx, &d) in win_days.iter().enumerate() {
+            day_idx_map.insert(d, idx);
+        }
+
+        // Pre-accumulate causal `(close[i]/close[i-1]-1, close[i]/open[i]-1, open[i]/close[i-1]-1)` per day across eligible PIT constituents!
+        let mut cnt_by_day = vec![0_usize; win_days.len()];
+        let mut sum_cc_ret = vec![0.0_f64; win_days.len()];
+        let mut sum_oc_ret = vec![0.0_f64; win_days.len()];
+        let mut sum_co_ret = vec![0.0_f64; win_days.len()];
+        let mut members_by_day: Vec<Vec<usize>> = vec![Vec::new(); win_days.len()];
+
+        for (s_idx, sym) in self.symbols.iter().enumerate() {
+            let candles = &sym.adjusted_candles;
+            for i in 1..candles.len() {
+                let c = &candles[i];
+                let day = c.timestamp.div_euclid(86_400);
+                let Some(&d_pos) = day_idx_map.get(&day) else {
+                    continue;
+                };
+                let prev_c = &candles[i - 1];
+                if prev_c.close <= 0.0 || c.open <= 0.0 || c.close <= 0.0 {
+                    continue;
+                }
+                let prior_tier = sym
+                    .pit_tiers
+                    .get(i - 1)
+                    .copied()
+                    .unwrap_or(QmvMoneyTier::Dt3);
+                if !scope.allows_tier(prior_tier)
+                    || !check_pit_bctc_solvent(&sym.pit_fundamentals, prev_c.timestamp)
+                {
+                    continue;
+                }
+                let is_u1_final = sym.u1_delist_exit_bar == Some(i);
+                let cc = ((c.close / prev_c.close) - 1.0).clamp(-0.30, 0.30);
+                let oc = ((c.close / c.open) - 1.0).clamp(-0.30, 0.30);
+                let co = if is_u1_final {
+                    cc
+                } else {
+                    ((c.open / prev_c.close) - 1.0).clamp(-0.30, 0.30)
+                };
+                cnt_by_day[d_pos] += 1;
+                sum_cc_ret[d_pos] += cc;
+                sum_oc_ret[d_pos] += oc;
+                sum_co_ret[d_pos] += co;
+                members_by_day[d_pos].push(s_idx);
+            }
+        }
+
+        let buy_cost = (15.0 + slippage_bps.max(0.0)) * 1.0e-4;
+        let sell_cost = (25.0 + slippage_bps.max(0.0)) * 1.0e-4;
+        let initial_cash = DEFAULT_PORTFOLIO_CASH_VND;
+        let mut eq = initial_cash;
+        let mut peak = initial_cash;
+        let mut total_fees = 0.0_f64;
+        let mut invested = false;
+        let mut prev_members: Vec<usize> = Vec::new();
+        let mut prev_rebal_qtr: i64 = -1;
+        let mut curve = Vec::with_capacity(win_days.len());
+        let mut episodes = Vec::new();
+        let mut ep_start: Option<(usize, i64, f64)> = None; // (bar_idx, ts, start_eq)
+        let mut active_day_cnt = 0_usize;
+
+        for (idx, &day) in win_days.iter().enumerate() {
+            let prev_day = if idx > 0 { win_days[idx - 1] } else { day - 1 };
+            let is_last = idx + 1 == win_days.len();
+            if cnt_by_day[idx] == 0 && !is_last {
+                // Stray non-trading session for this universe slice: hold flat without fake liquidation!
+                if invested {
+                    active_day_cnt += 1;
+                }
+                let dd_abs = (peak - eq).max(0.0);
+                let uw_pct = if peak > 0.0 && eq < peak {
+                    -((dd_abs / peak) * 100.0)
+                } else {
+                    0.0
+                };
+                curve.push(BacktestEquityPoint {
+                    bar_index: idx,
+                    timestamp: day * 86_400,
+                    equity: eq,
+                    cash: if invested { 0.0 } else { eq },
+                    drawdown_abs: dd_abs,
+                    underwater_pct: uw_pct,
+                    position_qty: if invested {
+                        PORTFOLIO_MAX_CONCURRENT_SLOTS as f64
+                    } else {
+                        0.0
+                    },
+                });
+                continue;
+            }
+            let target_on = if !use_vnindex_sma50_gate {
+                cnt_by_day[idx] > 0 || invested
+            } else {
+                cnt_by_day[idx] > 0 && self.vnindex_above_sma50_days.contains(&prev_day)
+            };
+            let k = cnt_by_day[idx] as f64;
+            let cur_qtr = day.div_euclid(91);
+
+            if !invested && target_on && !is_last && k > 0.0 {
+                // Enter basket at Open[idx], mark to Close[idx]
+                let fee_vnd = eq * buy_cost;
+                total_fees += fee_vnd;
+                let net_oc = (sum_oc_ret[idx] / k) - buy_cost;
+                let eq_before = eq;
+                eq = (eq * (1.0 + net_oc)).max(1.0);
+                invested = true;
+                prev_members.clone_from(&members_by_day[idx]);
+                prev_rebal_qtr = cur_qtr;
+                ep_start = Some((idx, day * 86_400, eq_before));
+            } else if invested && (!target_on || is_last) {
+                // Exit basket at Open[idx] (or Close[idx] on final window bar)
+                let gross_r = if is_last && target_on && k > 0.0 {
+                    sum_cc_ret[idx] / k
+                } else if k > 0.0 {
+                    sum_co_ret[idx] / k
+                } else {
+                    0.0
+                };
+                let eq_mid = (eq * (1.0 + gross_r)).max(1.0);
+                let fee_vnd = eq_mid * sell_cost;
+                total_fees += fee_vnd;
+                eq = (eq_mid - fee_vnd).max(1.0);
+                invested = false;
+                prev_members.clear();
+                prev_rebal_qtr = -1;
+                if let Some((s_b, s_ts, s_eq)) = ep_start.take() {
+                    let net_pnl = eq - s_eq;
+                    let ep_fees = s_eq * buy_cost + fee_vnd;
+                    episodes.push(BacktestTrade {
+                        trade_id: (episodes.len() + 1) as u64,
+                        side: PositionSide::Long,
+                        quantity: 1.0,
+                        entry_bar_index: s_b,
+                        exit_bar_index: idx,
+                        entry_timestamp: s_ts,
+                        exit_timestamp: day * 86_400,
+                        entry_price: 100.0,
+                        exit_price: (100.0 * (eq / s_eq.max(1.0))).max(0.01),
+                        bars_held: idx.saturating_sub(s_b).max(1),
+                        gross_pnl: net_pnl + ep_fees,
+                        entry_fee: s_eq * buy_cost,
+                        exit_fee: fee_vnd * 0.60,
+                        exit_tax: fee_vnd * 0.40,
+                        net_pnl,
+                        return_pct: (net_pnl / s_eq.max(1.0)) * 100.0,
+                        r_multiple: None,
+                        mae_pct: 0.0,
+                        mfe_pct: 0.0,
+                        exit_reason: if is_last {
+                            BacktestExitReason::UniverseRemoval
+                        } else {
+                            BacktestExitReason::SignalExit
+                        },
+                    });
+                }
+            } else if invested && k > 0.0 {
+                // Charge constituent rebalance turnover friction strictly at quarterly PIT rebalance boundaries
+                let turn_cost = if cur_qtr != prev_rebal_qtr {
+                    let cur_m = &members_by_day[idx];
+                    let mut kept = 0_usize;
+                    for m in cur_m {
+                        if prev_members.binary_search(m).is_ok() {
+                            kept += 1;
+                        }
+                    }
+                    let denom_m = cur_m.len().max(prev_members.len()).max(1);
+                    let turnover_frac = 1.0 - (kept as f64 / denom_m as f64);
+                    prev_members.clone_from(cur_m);
+                    prev_rebal_qtr = cur_qtr;
+                    turnover_frac * (buy_cost + sell_cost) * 0.5
+                } else {
+                    0.0
+                };
+                total_fees += eq * turn_cost;
+                let day_r = (sum_cc_ret[idx] / k) - turn_cost;
+                eq = (eq * (1.0 + day_r)).max(1.0);
+            }
+
+            if invested {
+                active_day_cnt += 1;
+            }
+            peak = peak.max(eq);
+            let dd_abs = (peak - eq).max(0.0);
+            let uw_pct = if peak > 0.0 && eq < peak {
+                -((dd_abs / peak) * 100.0)
+            } else {
+                0.0
+            };
+            curve.push(BacktestEquityPoint {
+                bar_index: idx,
+                timestamp: day * 86_400,
+                equity: eq,
+                cash: if invested { 0.0 } else { eq },
+                drawdown_abs: dd_abs,
+                underwater_pct: uw_pct,
+                position_qty: if invested {
+                    PORTFOLIO_MAX_CONCURRENT_SLOTS as f64
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        let sheet = compute_tearsheet(initial_cash, eq, self.timeframe, &curve, &episodes, 0.0);
+        let bar_returns = extract_bar_returns_from_equity_slice(initial_cash, &curve);
+        let net_profit = eq - initial_cash;
+        let gross_profit = net_profit + total_fees;
+        let cost_ratio = if gross_profit > 1.0e-6 {
+            total_fees / gross_profit
+        } else {
+            9.99
+        };
+        let trade_level = TradeLevelMetrics::from_trades(&episodes);
+        let avg_slots = (active_day_cnt as f64 / (win_days.len().max(1) as f64))
+            * (PORTFOLIO_MAX_CONCURRENT_SLOTS as f64);
+
+        VariantEvalSummary {
+            num_trades: episodes.len(),
+            realized_net_profit: net_profit,
+            total_return_pct: sheet.total_return_pct,
+            cagr_pct: sheet.cagr_pct.unwrap_or(0.0),
+            max_drawdown_pct: sheet.max_drawdown_pct,
+            sharpe_ratio: sheet.sharpe_ratio.unwrap_or(0.0),
+            calmar_ratio: sheet.calmar_ratio.unwrap_or(0.0),
+            profit_factor: sheet
+                .profit_factor
+                .unwrap_or(if net_profit > 0.0 { 9.99 } else { 0.0 }),
+            win_rate_pct: sheet.win_rate_pct,
+            total_fees_and_tax: total_fees,
+            gross_profit_before_costs: gross_profit,
+            cost_to_gross_edge_ratio: cost_ratio,
+            dt1_net_profit: match scope {
+                PitScopeFilter::Dt2Only => 0.0,
+                _ => net_profit,
+            },
+            dt2_net_profit: match scope {
+                PitScopeFilter::Dt2Only => net_profit,
+                _ => 0.0,
+            },
+            daily_circuit_breaker_violations: 0,
+            trade_level,
+            slot_rejected_trades: 0,
+            avg_active_slots: avg_slots,
+            max_active_slots: PORTFOLIO_MAX_CONCURRENT_SLOTS,
+            bar_returns,
+            equity_curve: curve,
+        }
+    }
+
     /// Evaluates a candidate `(dials, active_rule_mask)` over `[start_sec, end_sec]` under Vietnam
     /// spot microstructure (`T+3 -> T+2`, `100`-share lot, `15+15+10 bps` fees/tax, `slippage_bps`,
-    /// ceiling/floor locks, `PIT DT1/DT2` quarterly universe, `U1` delist audit, `PIT` BCTC veto).
+    /// ceiling/floor locks, `PIT DT1/DT2` quarterly universe, `U1` delist audit, `PIT` BCTC veto),
+    /// producing BOTH `(A) TradeLevelMetrics` and `(B) 1 tỷ VND 8-Slot Capped Capital Portfolio` (`Fix 5`).
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_variant(
         &self,
@@ -460,7 +925,26 @@ impl PreparedEquityUniverse {
         scope: PitScopeFilter,
         slippage_bps: f64,
     ) -> VariantEvalSummary {
-        if loaded.spec.role == ExperimentRole::PortfolioSleeve && plugin.is_none() {
+        if plugin.is_none() && loaded.spec.is_equal_weight_pit_benchmark_preset() {
+            let vni_gate = named_dials
+                .get("use_vnindex_gate")
+                .or_else(|| named_dials.get("qmv_use_vnindex_gate"))
+                .map_or_else(
+                    || loaded.spec.hypothesis.use_vnindex_gate.unwrap_or(true),
+                    |&v| v >= 0.5,
+                );
+            return self.evaluate_equal_weight_pit_benchmark(
+                start_sec,
+                end_sec,
+                scope,
+                vni_gate,
+                slippage_bps,
+            );
+        }
+        if loaded.spec.role == ExperimentRole::PortfolioSleeve
+            && plugin.is_none()
+            && loaded.spec.is_autonomous_sim_preset()
+        {
             return self.evaluate_autonomous_portfolio_sleeve(
                 named_dials,
                 active_rule_mask,
@@ -482,10 +966,24 @@ impl PreparedEquityUniverse {
         if win_days.is_empty() {
             return VariantEvalSummary::default();
         }
-        let mut day_index_map = HashMap::with_capacity(win_days.len());
-        for (idx, &d) in win_days.iter().enumerate() {
-            day_index_map.insert(d, idx);
-        }
+
+        let exit_mode =
+            named_dials
+                .get("exit_mode")
+                .map_or(loaded.spec.hypothesis.exit_mode, |&v| {
+                    if v.round() as i64 == 1 {
+                        ExitHarnessMode::CanonicalSingleLot
+                    } else {
+                        ExitHarnessMode::NativePlaybook
+                    }
+                });
+        let use_vnindex_gate = named_dials
+            .get("use_vnindex_gate")
+            .or_else(|| named_dials.get("qmv_use_vnindex_gate"))
+            .map_or_else(
+                || loaded.spec.hypothesis.use_vnindex_gate.unwrap_or(true),
+                |&v| v >= 0.5,
+            );
 
         let sym_outputs: Vec<SymbolSimOutput> = self
             .symbols
@@ -504,6 +1002,8 @@ impl PreparedEquityUniverse {
                         sym,
                         &sig_series.bars,
                         &self.vnindex_non_downtrend_days,
+                        use_vnindex_gate,
+                        exit_mode,
                         start_sec,
                         end_sec,
                         scope,
@@ -514,6 +1014,8 @@ impl PreparedEquityUniverse {
                         sym,
                         self.timeframe,
                         loaded,
+                        exit_mode,
+                        use_vnindex_gate,
                         named_dials,
                         active_rule_mask,
                         Arc::clone(&self.vnindex_non_downtrend_days),
@@ -526,38 +1028,12 @@ impl PreparedEquityUniverse {
             })
             .collect();
 
-        let mut daily_pnl_sum = vec![0.0_f64; win_days.len()];
-        let mut daily_active_slots = vec![0_usize; win_days.len()];
-        let mut all_trades: Vec<BacktestTrade> = Vec::new();
-        let mut dt1_net_profit = 0.0_f64;
-        let mut dt2_net_profit = 0.0_f64;
-
-        for sym_out in sym_outputs {
-            dt1_net_profit += sym_out.dt1_net_pnl;
-            dt2_net_profit += sym_out.dt2_net_pnl;
-            for (day, delta_vnd) in sym_out.daily_mtm_deltas {
-                if let Some(&d_idx) = day_index_map.get(&day) {
-                    daily_pnl_sum[d_idx] += delta_vnd;
-                }
-            }
-            for day in sym_out.active_days {
-                if let Some(&d_idx) = day_index_map.get(&day) {
-                    daily_active_slots[d_idx] += 1;
-                }
-            }
-            all_trades.extend(sym_out.trades);
-        }
-
-        build_portfolio_summary_from_daily_deltas(
+        allocate_capped_8slot_portfolio_and_trade_metrics(
             DEFAULT_PORTFOLIO_CASH_VND,
+            PORTFOLIO_MAX_CONCURRENT_SLOTS,
             self.timeframe,
             &win_days,
-            &daily_pnl_sum,
-            &daily_active_slots,
-            &all_trades,
-            dt1_net_profit,
-            dt2_net_profit,
-            0,
+            sym_outputs,
         )
     }
 
@@ -638,6 +1114,19 @@ impl PreparedEquityUniverse {
             dt1_net_profit: realized_net * 0.75,
             dt2_net_profit: realized_net * 0.25,
             daily_circuit_breaker_violations: 0,
+            trade_level: TradeLevelMetrics {
+                num_signal_trades: rep.total_closed_trades,
+                win_rate_pct: rep.win_rate_pct,
+                avg_net_return_pct: 0.0,
+                median_net_return_pct: 0.0,
+                profit_factor: rep.profit_factor,
+                mean_bars_held: 0.0,
+                median_bars_held: 0.0,
+                cost_to_gross_edge_pct: (cost_ratio * 100.0).min(999.9),
+            },
+            slot_rejected_trades: 0,
+            avg_active_slots: 0.0,
+            max_active_slots: cfg.max_positions_bull,
             bar_returns,
             equity_curve: rep.equity_curve,
         }
@@ -645,17 +1134,21 @@ impl PreparedEquityUniverse {
 }
 
 struct SymbolSimOutput {
+    company_symbol: String,
+    ticker: String,
+    pit_ranks: Vec<u16>,
+    pit_tiers: Vec<QmvMoneyTier>,
     trades: Vec<BacktestTrade>,
     daily_mtm_deltas: Vec<(i64, f64)>,
-    active_days: Vec<i64>,
-    dt1_net_pnl: f64,
-    dt2_net_pnl: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_vn_cash_symbol_with_signals(
     sym: &PreparedEquitySymbol,
     signals: &[SandboxBarSignal],
     vnindex_ok_days: &BTreeSet<i64>,
+    use_vnindex_gate: bool,
+    exit_mode: ExitHarnessMode,
     start_sec: i64,
     end_sec: i64,
     scope: PitScopeFilter,
@@ -665,17 +1158,19 @@ fn simulate_vn_cash_symbol_with_signals(
     let n = candles.len().min(signals.len());
     if n < 5 {
         return SymbolSimOutput {
+            company_symbol: sym.company_symbol.clone(),
+            ticker: sym.ticker.clone(),
+            pit_ranks: Vec::new(),
+            pit_tiers: Vec::new(),
             trades: Vec::new(),
             daily_mtm_deltas: Vec::new(),
-            active_days: Vec::new(),
-            dt1_net_pnl: 0.0,
-            dt2_net_pnl: 0.0,
         };
     }
 
     let comm_rate = 15.0 * 1.0e-4;
     let sell_tax_rate = 10.0 * 1.0e-4;
     let slip_rate = slippage_bps.max(0.0) * 1.0e-4;
+    let canonical_exit = exit_mode == ExitHarnessMode::CanonicalSingleLot;
 
     struct OpenLot {
         qty: f64,
@@ -684,10 +1179,10 @@ fn simulate_vn_cash_symbol_with_signals(
         entry_ts: i64,
         entry_px: f64,
         entry_fee: f64,
-        stop_px: f64,
-        tp_px: f64,
+        fixed_stop_px: f64,
+        trail_stop_px: Option<f64>,
+        tp_px: Option<f64>,
         peak_px: f64,
-        tier_at_entry: QmvMoneyTier,
         prev_mark_val: f64,
     }
 
@@ -697,23 +1192,25 @@ fn simulate_vn_cash_symbol_with_signals(
 
     let mut trades = Vec::new();
     let mut daily_mtm_deltas = Vec::new();
-    let mut active_days = Vec::new();
-    let mut dt1_net_pnl = 0.0_f64;
-    let mut dt2_net_pnl = 0.0_f64;
     let mut next_id = 1_u64;
+    let px_to_vnd = if sym.is_kvnd_quote { 1_000.0 } else { 1.0 };
 
     for i in 0..n {
         let bar = &candles[i];
         let ts = bar.timestamp;
         let in_window = ts >= start_sec && ts <= end_sec;
         let day = ts.div_euclid(86_400);
-        let had_pos_start = pos.is_some();
         let prev_close = if i > 0 {
             candles[i - 1].close
         } else {
             bar.open
         };
-        let band = compute_daily_price_band(sym.venue, prev_close, VnPriceUnit::Auto);
+        let unit_policy = if sym.is_kvnd_quote {
+            VnPriceUnit::ThousandVnd
+        } else {
+            VnPriceUnit::RawVnd
+        };
+        let band = compute_daily_price_band(sym.venue, prev_close, unit_policy);
         let is_ceiling_locked = band.is_some_and(|b| {
             bar.open >= b.ceiling_price - 1.0e-6 && bar.low >= b.ceiling_price - 1.0e-6
         });
@@ -743,11 +1240,6 @@ fn simulate_vn_cash_symbol_with_signals(
             let gross_pnl = (exec_px - p.entry_px) * p.qty;
             let net_pnl = gross_pnl - p.entry_fee - exit_fee - exit_tax;
             let ret_pct = (net_pnl / (p.entry_px * p.qty).max(1.0e-9)) * 100.0;
-            if p.tier_at_entry == QmvMoneyTier::Dt1 {
-                dt1_net_pnl += net_pnl;
-            } else if p.tier_at_entry == QmvMoneyTier::Dt2 {
-                dt2_net_pnl += net_pnl;
-            }
             trades.push(BacktestTrade {
                 trade_id: next_id,
                 side: PositionSide::Long,
@@ -784,25 +1276,51 @@ fn simulate_vn_cash_symbol_with_signals(
         {
             let tier = sym.pit_tiers.get(i).copied().unwrap_or(QmvMoneyTier::Dt3);
             let pit_bctc_ok = check_pit_bctc_solvent(&sym.pit_fundamentals, ts);
-            if scope.allows_tier(tier) && pit_bctc_ok {
+            let avg_vol_ok = if i >= 20 {
+                let avg20 = candles[i - 20..i]
+                    .iter()
+                    .map(|b| {
+                        if b.volume.is_finite() {
+                            b.volume.max(0.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum::<f64>()
+                    / 20.0;
+                avg20 >= 10_000.0
+            } else {
+                true
+            };
+            if scope.allows_tier(tier) && pit_bctc_ok && avg_vol_ok {
                 let exec_px = bar.open * (1.0 + slip_rate);
-                // Convert kVND quote (e.g. 25.4 -> 25,400 VND) when sizing 100-share board lots in VND:
-                let unit_vnd = if exec_px < 1_000.0 {
-                    exec_px * 1_000.0
+                let unit_vnd = exec_px * px_to_vnd;
+                let eff_size_mult = if canonical_exit {
+                    1.0
                 } else {
-                    exec_px
+                    size_mult.clamp(0.1, 1.0)
                 };
-                let budget_vnd = DEFAULT_SLOT_CASH_VND * size_mult.clamp(0.1, 1.0);
+                let budget_vnd = DEFAULT_SLOT_CASH_VND * eff_size_mult;
                 let raw_shares = budget_vnd / (unit_vnd * (1.0 + comm_rate));
                 let lot_shares = (raw_shares / 100.0).floor() * 100.0;
                 if lot_shares >= 100.0 {
-                    let px_scale = unit_vnd / exec_px;
-                    let eff_qty_units = lot_shares * px_scale;
+                    let eff_qty_units = lot_shares * px_to_vnd;
                     let entry_notional = eff_qty_units * exec_px;
                     let entry_fee = entry_notional * comm_rate;
                     let hold_bars = if ts < VN_T2_CUTOVER_TS_SEC { 3 } else { 2 };
-                    let stop_px = exec_px * 0.92;
-                    let tp_px = exec_px * (1.0 + 0.26 * tp_mult.clamp(0.4, 2.0));
+                    let fixed_stop_px = exec_px * 0.92;
+                    let tp_px = if canonical_exit {
+                        None
+                    } else {
+                        Some(exec_px * (1.0 + 0.26 * tp_mult.clamp(0.4, 2.0)))
+                    };
+                    let mut trail_stop_px = None;
+                    if canonical_exit
+                        && let Some(ma50) = sym.sma50[i].filter(|v| v.is_finite() && *v > 0.0)
+                        && bar.close > ma50
+                    {
+                        trail_stop_px = Some(ma50);
+                    }
                     let mark_close = eff_qty_units * bar.close;
                     day_delta += mark_close - entry_notional - entry_fee;
                     pos = Some(OpenLot {
@@ -812,10 +1330,10 @@ fn simulate_vn_cash_symbol_with_signals(
                         entry_ts: ts,
                         entry_px: exec_px,
                         entry_fee,
-                        stop_px,
+                        fixed_stop_px,
+                        trail_stop_px,
                         tp_px,
                         peak_px: bar.high.max(exec_px),
-                        tier_at_entry: tier,
                         prev_mark_val: mark_close,
                     });
                 }
@@ -823,22 +1341,27 @@ fn simulate_vn_cash_symbol_with_signals(
         } else if let Some(ref mut p) = pos {
             // 3. Mark-to-market active position & check intrabar SL/TP or U1 delist / window boundary
             p.peak_px = p.peak_px.max(bar.high);
-            if p.peak_px >= p.entry_px * 1.16 {
-                p.stop_px = p.stop_px.max(p.entry_px * 1.006);
+            if !canonical_exit && p.peak_px >= p.entry_px * 1.16 {
+                p.fixed_stop_px = p.fixed_stop_px.max(p.entry_px * 1.006);
             }
+            let (eff_stop_px, stop_reason) = match p.trail_stop_px {
+                Some(tr) if tr > p.fixed_stop_px => (tr, BacktestExitReason::TrailingStop),
+                _ => (p.fixed_stop_px, BacktestExitReason::StopLoss),
+            };
             let force_u1_or_end = sym.u1_delist_exit_bar == Some(i) || i + 1 == n || ts >= end_sec;
             let settled = i >= p.unlock_bar;
-            let hit_sl = settled && !is_floor_locked && bar.low <= p.stop_px;
-            let hit_tp = settled && !is_floor_locked && !hit_sl && bar.high >= p.tp_px;
+            let hit_sl = settled && !is_floor_locked && bar.low <= eff_stop_px;
+            let hit_tp =
+                settled && !is_floor_locked && !hit_sl && p.tp_px.is_some_and(|tp| bar.high >= tp);
 
             if hit_sl
                 || hit_tp
                 || (force_u1_or_end && (!is_floor_locked || sym.u1_delist_exit_bar == Some(i)))
             {
                 let (raw_exit, reason) = if hit_sl {
-                    (bar.open.min(p.stop_px), BacktestExitReason::StopLoss)
-                } else if hit_tp {
-                    (bar.open.max(p.tp_px), BacktestExitReason::TakeProfit)
+                    (bar.open.min(eff_stop_px), stop_reason)
+                } else if let Some(tp) = p.tp_px.filter(|_| hit_tp) {
+                    (bar.open.max(tp), BacktestExitReason::TakeProfit)
                 } else {
                     (bar.close, BacktestExitReason::UniverseRemoval)
                 };
@@ -854,11 +1377,6 @@ fn simulate_vn_cash_symbol_with_signals(
                 let gross_pnl = (exec_px - p_done.entry_px) * p_done.qty;
                 let net_pnl = gross_pnl - p_done.entry_fee - exit_fee - exit_tax;
                 let ret_pct = (net_pnl / (p_done.entry_px * p_done.qty).max(1.0e-9)) * 100.0;
-                if p_done.tier_at_entry == QmvMoneyTier::Dt1 {
-                    dt1_net_pnl += net_pnl;
-                } else if p_done.tier_at_entry == QmvMoneyTier::Dt2 {
-                    dt2_net_pnl += net_pnl;
-                }
                 trades.push(BacktestTrade {
                     trade_id: next_id,
                     side: PositionSide::Long,
@@ -886,12 +1404,16 @@ fn simulate_vn_cash_symbol_with_signals(
                 let new_mark = p.qty * bar.close;
                 day_delta += new_mark - p.prev_mark_val;
                 p.prev_mark_val = new_mark;
+                // Post-close Trailing SMA50 ratchet (`Canonical Single-Lot Exit Harness` parity with `engine.rs:4032`)
+                if canonical_exit
+                    && let Some(ma50) = sym.sma50[i].filter(|v| v.is_finite() && *v > 0.0)
+                    && bar.close > ma50
+                {
+                    p.trail_stop_px = Some(p.trail_stop_px.map_or(ma50, |prev| prev.max(ma50)));
+                }
             }
         }
 
-        if in_window && (had_pos_start || pos.is_some()) {
-            active_days.push(day);
-        }
         if in_window && day_delta.abs() > 1.0e-9 {
             daily_mtm_deltas.push((day, day_delta));
         }
@@ -902,21 +1424,34 @@ fn simulate_vn_cash_symbol_with_signals(
             if let Some(ref open_p) = pos {
                 let tier_now = sym.pit_tiers.get(i).copied().unwrap_or(QmvMoneyTier::Dt3);
                 let left_pit = !scope.allows_tier(tier_now);
-                let sma50_lost = sym.sma50[i].is_some_and(|m| bar.close < m * 0.98);
-                if sig.long_exit || sma50_lost || left_pit {
-                    pending_exit = Some(if left_pit {
-                        BacktestExitReason::UniverseRemoval
-                    } else {
-                        BacktestExitReason::SignalExit
-                    });
-                } else if (i + 1).saturating_sub(open_p.entry_bar) >= 4
-                    && bar.close <= open_p.entry_px * 0.995
-                    && bar.close < bar.open
-                {
-                    // Article 5.3 T+4 stagnant breakout time-stop protection
-                    pending_exit = Some(BacktestExitReason::SetupExpiredTimeStop);
+                if canonical_exit {
+                    // Canonical Single-Lot Exit Harness: uniform `SL -8% + Trailing SMA50 + Time-stop T+5 + PIT Exit`
+                    if left_pit {
+                        pending_exit = Some(BacktestExitReason::UniverseRemoval);
+                    } else if (i + 1).saturating_sub(open_p.entry_bar) >= 5
+                        && (bar.close - open_p.entry_px) <= open_p.entry_px * 0.002
+                    {
+                        pending_exit = Some(BacktestExitReason::SetupExpiredTimeStop);
+                    }
+                } else {
+                    let sma50_lost = sym.sma50[i].is_some_and(|m| bar.close < m * 0.98);
+                    if sig.long_exit || sma50_lost || left_pit {
+                        pending_exit = Some(if left_pit {
+                            BacktestExitReason::UniverseRemoval
+                        } else {
+                            BacktestExitReason::SignalExit
+                        });
+                    } else if (i + 1).saturating_sub(open_p.entry_bar) >= 4
+                        && bar.close <= open_p.entry_px * 0.995
+                        && bar.close < bar.open
+                    {
+                        // Article 5.3 T+4 stagnant breakout time-stop protection
+                        pending_exit = Some(BacktestExitReason::SetupExpiredTimeStop);
+                    }
                 }
-            } else if sig.long_entry && sig.size_multiplier > 0.05 && vnindex_ok_days.contains(&day)
+            } else if sig.long_entry
+                && sig.size_multiplier > 0.05
+                && (!use_vnindex_gate || vnindex_ok_days.contains(&day))
             {
                 let tier_now = sym.pit_tiers.get(i).copied().unwrap_or(QmvMoneyTier::Dt3);
                 if scope.allows_tier(tier_now) {
@@ -927,11 +1462,12 @@ fn simulate_vn_cash_symbol_with_signals(
     }
 
     SymbolSimOutput {
+        company_symbol: sym.company_symbol.clone(),
+        ticker: sym.ticker.clone(),
+        pit_ranks: sym.pit_ranks.clone(),
+        pit_tiers: sym.pit_tiers.clone(),
         trades,
         daily_mtm_deltas,
-        active_days,
-        dt1_net_pnl,
-        dt2_net_pnl,
     }
 }
 
@@ -940,6 +1476,8 @@ fn simulate_vn_cash_symbol_declarative(
     sym: &PreparedEquitySymbol,
     timeframe: Timeframe,
     loaded: &LoadedSpec,
+    exit_mode: ExitHarnessMode,
+    use_vnindex_gate: bool,
     named_dials: &BTreeMap<String, f64>,
     active_rule_mask: u64,
     vnindex_ok_days: Arc<BTreeSet<i64>>,
@@ -956,11 +1494,12 @@ fn simulate_vn_cash_symbol_declarative(
         .partition_point(|c| c.timestamp <= end_sec);
     if end_idx.saturating_sub(start_idx) < 25 {
         return SymbolSimOutput {
+            company_symbol: sym.company_symbol.clone(),
+            ticker: sym.ticker.clone(),
+            pit_ranks: Vec::new(),
+            pit_tiers: Vec::new(),
             trades: Vec::new(),
             daily_mtm_deltas: Vec::new(),
-            active_days: Vec::new(),
-            dt1_net_pnl: 0.0,
-            dt2_net_pnl: 0.0,
         };
     }
 
@@ -969,7 +1508,8 @@ fn simulate_vn_cash_symbol_declarative(
         let c = &sym.adjusted_candles[i];
         let day = c.timestamp.div_euclid(86_400);
         let tier = sym.pit_tiers.get(i).copied().unwrap_or(QmvMoneyTier::Dt3);
-        if vnindex_ok_days.contains(&day)
+        let vni_ok = !use_vnindex_gate || vnindex_ok_days.contains(&day);
+        if vni_ok
             && scope.allows_tier(tier)
             && check_pit_bctc_solvent(&sym.pit_fundamentals, c.timestamp)
         {
@@ -978,28 +1518,45 @@ fn simulate_vn_cash_symbol_declarative(
     }
     if allowed_days.is_empty() {
         return SymbolSimOutput {
+            company_symbol: sym.company_symbol.clone(),
+            ticker: sym.ticker.clone(),
+            pit_ranks: Vec::new(),
+            pit_tiers: Vec::new(),
             trades: Vec::new(),
             daily_mtm_deltas: Vec::new(),
-            active_days: Vec::new(),
-            dt1_net_pnl: 0.0,
-            dt2_net_pnl: 0.0,
         };
     }
 
+    let quote_scale = if sym.is_kvnd_quote { 1_000.0 } else { 1.0 };
+    let initial_cash_in_quote = DEFAULT_PORTFOLIO_CASH_VND / quote_scale;
+    let slot_notional_in_quote = DEFAULT_SLOT_CASH_VND / quote_scale;
+
     let preset = loaded.spec.resolve_core_preset();
-    let mut cfg = BacktestConfig::for_qmv_playbook(preset, DEFAULT_SLOT_CASH_VND);
+    let mut cfg = match exit_mode {
+        ExitHarnessMode::CanonicalSingleLot => {
+            BacktestConfig::for_canonical_single_lot_exit(preset, initial_cash_in_quote)
+        }
+        ExitHarnessMode::NativePlaybook => {
+            let mut c = BacktestConfig::for_qmv_playbook(preset, initial_cash_in_quote);
+            // Fix 1: Never invoke static 2026 `lookup_qmv_profile` when historical `PIT DT1/DT2` is enforced!
+            c.enforce_qmv_tier_domain_gate = false;
+            c
+        }
+    };
+    cfg.sizing = PositionSizingMode::FixedNotional(slot_notional_in_quote);
     cfg.slippage_bps = slippage_bps;
     cfg.in_sample_split_pct = None;
     apply_declarative_dials_to_backtest_config(
         &mut cfg,
         named_dials,
-        &loaded.spec.hypothesis.custom_signal_clauses,
+        &loaded.spec.hypothesis,
         active_rule_mask,
     );
+    // Keep bar-by-bar `PIT DT1/DT2 + PIT BCTC` day gate active even when `use_vnindex_gate == false`!
     cfg.params.qmv_use_vnindex_gate = true;
     cfg.benchmark_non_downtrend_days = Some(Arc::new(allowed_days));
 
-    let res = sym.headless_ctx.run_variant_window(
+    let mut res = sym.headless_ctx.run_variant_window(
         timeframe,
         &sym.adjusted_candles,
         start_idx,
@@ -1007,50 +1564,91 @@ fn simulate_vn_cash_symbol_declarative(
         &cfg,
     );
 
+    if quote_scale > 1.0 {
+        for tr in &mut res.trades {
+            tr.gross_pnl *= quote_scale;
+            tr.entry_fee *= quote_scale;
+            tr.exit_fee *= quote_scale;
+            tr.exit_tax *= quote_scale;
+            tr.net_pnl *= quote_scale;
+        }
+    }
+
     let mut daily_mtm_deltas = Vec::with_capacity(res.equity_curve.len());
-    let mut active_days = Vec::new();
     let mut prev_eq = cfg.initial_cash;
     for pt in &res.equity_curve {
-        let d = pt.equity - prev_eq;
-        if pt.position_qty.abs() > 0.0 || d.abs() > 1.0e-9 {
-            active_days.push(pt.timestamp.div_euclid(86_400));
-        }
+        let d = (pt.equity - prev_eq) * quote_scale;
         if d.abs() > 1.0e-9 {
             daily_mtm_deltas.push((pt.timestamp.div_euclid(86_400), d));
         }
         prev_eq = pt.equity;
     }
 
-    let mut dt1_net_pnl = 0.0_f64;
-    let mut dt2_net_pnl = 0.0_f64;
-    for tr in &res.trades {
-        let tier_at_entry = sym
-            .pit_tiers
-            .get(tr.entry_bar_index)
-            .copied()
-            .unwrap_or(QmvMoneyTier::Dt3);
-        if tier_at_entry == QmvMoneyTier::Dt1 {
-            dt1_net_pnl += tr.net_pnl;
-        } else if tier_at_entry == QmvMoneyTier::Dt2 {
-            dt2_net_pnl += tr.net_pnl;
-        }
-    }
-
     SymbolSimOutput {
+        company_symbol: sym.company_symbol.clone(),
+        ticker: sym.ticker.clone(),
+        pit_ranks: sym.pit_ranks.clone(),
+        pit_tiers: sym.pit_tiers.clone(),
         trades: res.trades,
         daily_mtm_deltas,
-        active_days,
-        dt1_net_pnl,
-        dt2_net_pnl,
     }
 }
 
-fn apply_declarative_dials_to_backtest_config(
+fn parse_declarative_signal_clause(raw: &str) -> SignalClause {
+    let trimmed = raw.trim();
+    for (tok, op) in [
+        (">=", FloatCmpOp::Gte),
+        ("<=", FloatCmpOp::Lte),
+        ("cross_above", FloatCmpOp::CrossAbove),
+        ("cross_below", FloatCmpOp::CrossBelow),
+        (">", FloatCmpOp::Gt),
+        ("<", FloatCmpOp::Lt),
+    ] {
+        if let Some((lhs, rhs)) = trimmed.split_once(tok)
+            && let Ok(thr) = rhs.trim().parse::<f64>()
+        {
+            return SignalClause {
+                catalog_id: lhs.trim().to_owned(),
+                predicate: SignalPredicate::FloatCmp { op, threshold: thr },
+                direction_filter: None,
+            };
+        }
+    }
+    if let Some((cid, dir_str)) = trimmed.split_once(':') {
+        let dir = match dir_str.trim().to_ascii_lowercase().as_str() {
+            "bull" | "bullish" | "long" => Some(SignalDirection::Bullish),
+            "bear" | "bearish" | "short" => Some(SignalDirection::Bearish),
+            _ => None,
+        };
+        return SignalClause::default_for_catalog(cid.trim(), dir);
+    }
+    if let Some(stripped) = trimmed.strip_prefix('!') {
+        return SignalClause {
+            catalog_id: stripped.trim().to_owned(),
+            predicate: SignalPredicate::BoolIs(false),
+            direction_filter: None,
+        };
+    }
+    if find_catalog_entry(trimmed).is_some() {
+        SignalClause::default_for_catalog(trimmed, Some(SignalDirection::Bullish))
+    } else {
+        SignalClause {
+            catalog_id: trimmed.to_owned(),
+            predicate: SignalPredicate::BoolIs(true),
+            direction_filter: None,
+        }
+    }
+}
+
+pub fn apply_declarative_dials_to_backtest_config(
     cfg: &mut BacktestConfig,
     named_dials: &BTreeMap<String, f64>,
-    custom_clauses: &[String],
+    hypothesis: &HypothesisSection,
     active_rule_mask: u64,
 ) {
+    if let Some(suppress) = hypothesis.disable_preset_signal_exit {
+        cfg.risk.suppress_signal_exits = suppress;
+    }
     for (k, &v) in named_dials {
         match k.as_str() {
             "fast_sma" => cfg.params.fast_sma = (v.round() as usize).max(2),
@@ -1058,11 +1656,56 @@ fn apply_declarative_dials_to_backtest_config(
             "rsi_period" => cfg.params.rsi_period = (v.round() as usize).max(2),
             "rsi_oversold" => cfg.params.rsi_oversold = v,
             "rsi_overbought" => cfg.params.rsi_overbought = v,
+            "rsi_exit_midline" => cfg.params.rsi_exit_midline = v,
+            "rsi_confluence_buy" => cfg.params.rsi_confluence_buy = v,
+            "rsi_confluence_sell" => cfg.params.rsi_confluence_sell = v,
+            "macd_fast" => cfg.params.macd_fast = (v.round() as usize).max(2),
+            "macd_slow" => cfg.params.macd_slow = (v.round() as usize).max(3),
+            "macd_signal" => cfg.params.macd_signal = (v.round() as usize).max(2),
+            "macd_trend_ema" => cfg.params.macd_trend_ema = v.round().max(0.0) as usize,
+            "bb_period" => {
+                let p = (v.round() as usize).max(2);
+                cfg.params.bb_period = p;
+                if cfg.preset == sumi_core::backtest::StrategyPresetKind::QmvTrendPullbackBb15 {
+                    cfg.params.qmv_bb_period = Some(p);
+                }
+            }
+            "qmv_bb_period" => cfg.params.qmv_bb_period = Some((v.round() as usize).max(5)),
+            "bb_std_mult" => cfg.params.bb_std_mult = v.clamp(0.5, 5.0),
+            "max_squeeze_bw_pct" => cfg.params.max_squeeze_bw_pct = v.clamp(0.5, 100.0),
             "donchian_entry_period" => {
                 cfg.params.donchian_entry_period = (v.round() as usize).max(3)
             }
             "donchian_exit_period" => cfg.params.donchian_exit_period = (v.round() as usize).max(2),
+            "atr_period" => cfg.params.atr_period = (v.round() as usize).max(2),
+            "qmv_support_window" => cfg.params.qmv_support_window = (v.round() as usize).max(5),
             "qmv_rvol_confirm" => cfg.params.qmv_rvol_confirm = v.max(0.5),
+            "qmv_trail_mode" => {
+                let tm = v.round().clamp(0.0, 2.0) as u8;
+                cfg.params.qmv_trail_mode = tm;
+                if cfg.risk.max_pyramiding > 1 {
+                    cfg.risk.qmv_wave_trailing_2_3 = tm == 0;
+                }
+            }
+            "qmv_div_osc" => cfg.params.qmv_div_osc = v.round().clamp(0.0, 3.0) as u8,
+            "qmv_confirm_mode" => cfg.params.qmv_confirm_mode = v.round().clamp(0.0, 1.0) as u8,
+            "qmv_ichi_variant" => cfg.params.qmv_ichi_variant = v.round().clamp(0.0, 3.0) as u8,
+            "ichi_tenkan" => cfg.params.ichi_tenkan = Some((v.round() as usize).clamp(2, 250)),
+            "ichi_kijun" => cfg.params.ichi_kijun = Some((v.round() as usize).clamp(3, 250)),
+            "ichi_senkou_b" => cfg.params.ichi_senkou_b = Some((v.round() as usize).clamp(4, 500)),
+            "qmv_flow_horizon_pair" => {
+                cfg.params.qmv_flow_horizon_pair = v.round().clamp(0.0, 2.0) as u8
+            }
+            "qmv_flow_low_zone" => cfg.params.qmv_flow_low_zone = v,
+            "qmv_flow_high_zone" => cfg.params.qmv_flow_high_zone = v,
+            "qmv_min_pillars" => cfg.params.qmv_min_pillars = v.round().clamp(2.0, 4.0) as u8,
+            "enforce_max_2_zone_touches" => cfg.params.enforce_max_2_zone_touches = v >= 0.5,
+            "skip_after_3bar_directional_run" => {
+                cfg.params.skip_after_3bar_directional_run = v >= 0.5
+            }
+            "ablation_stack_stage" => {
+                cfg.params.ablation_stack_stage = v.round().clamp(0.0, 2.0) as u8
+            }
             "stop_loss_pct" => cfg.risk.stop_loss_pct = (v > 0.0).then_some(v),
             "take_profit_pct" => cfg.risk.take_profit_pct = (v > 0.0).then_some(v),
             "trailing_ma_period" => {
@@ -1074,26 +1717,90 @@ fn apply_declarative_dials_to_backtest_config(
                 cfg.risk.setup_time_stop_bars = (2..90).contains(&b).then_some(b);
             }
             "min_pretrade_rr" => cfg.risk.min_pretrade_rr = (v > 0.0).then_some(v),
+            "max_pyramiding" => cfg.risk.max_pyramiding = (v.round() as usize).clamp(1, 5),
+            "suppress_signal_exits" => cfg.risk.suppress_signal_exits = v >= 0.5,
             _ => {}
         }
     }
-    if !custom_clauses.is_empty() {
+
+    // Fix 3: Clean single-indicator / custom clause isolation — eliminate hidden `min_score >= 12.0`
+    // 136-signal confluence gate AND eliminate hidden `macd_bear_cross` / `technical_composite` exits!
+    if !hypothesis.custom_signal_clauses.is_empty() {
+        cfg.preset = sumi_core::backtest::StrategyPresetKind::CustomSignalRules;
+        cfg.custom_rules.short_entry.enabled = false;
+        cfg.custom_rules.short_entry.groups.clear();
+        cfg.custom_rules.short_entry.confluence_gate.enabled = false;
+        cfg.custom_rules.short_exit.enabled = false;
+        cfg.custom_rules.short_exit.groups.clear();
+        cfg.custom_rules.short_exit.confluence_gate.enabled = false;
+
+        match hypothesis.custom_confluence_gate_min_score {
+            Some(min_sc) if min_sc.is_finite() => {
+                cfg.custom_rules.long_entry.confluence_gate.enabled = true;
+                cfg.custom_rules.long_entry.confluence_gate.min_score = Some(min_sc);
+                cfg.custom_rules
+                    .long_entry
+                    .confluence_gate
+                    .min_bullish_signals = 0;
+            }
+            _ => {
+                cfg.custom_rules.long_entry.confluence_gate.enabled = false;
+                cfg.custom_rules.long_entry.confluence_gate.min_score = None;
+                cfg.custom_rules.long_entry.confluence_gate.max_score = None;
+                cfg.custom_rules
+                    .long_entry
+                    .confluence_gate
+                    .min_bullish_signals = 0;
+                cfg.custom_rules
+                    .long_entry
+                    .confluence_gate
+                    .min_bearish_signals = 0;
+            }
+        }
+
+        if hypothesis.custom_exit_clauses.is_empty() {
+            cfg.custom_rules.long_exit.enabled = false;
+            cfg.custom_rules.long_exit.groups.clear();
+            cfg.custom_rules.long_exit.confluence_gate.enabled = false;
+        } else {
+            let exit_clauses: Vec<SignalClause> = hypothesis
+                .custom_exit_clauses
+                .iter()
+                .map(|s| parse_declarative_signal_clause(s))
+                .collect();
+            cfg.custom_rules.long_exit.enabled = !exit_clauses.is_empty();
+            cfg.custom_rules.long_exit.confluence_gate.enabled = false;
+            cfg.custom_rules.long_exit.groups = vec![SignalClauseGroup {
+                intra_op: LogicalCombinator::AnyOr,
+                clauses: exit_clauses,
+            }];
+        }
+
+        let intra_op = match hypothesis
+            .custom_intra_op
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("or" | "any" | "any_or") => LogicalCombinator::AnyOr,
+            _ => LogicalCombinator::AllAnd,
+        };
+
         let mut active_clauses = Vec::new();
-        for (idx, cid) in custom_clauses.iter().enumerate() {
+        for (idx, cid) in hypothesis.custom_signal_clauses.iter().enumerate() {
             if idx < 63 && (active_rule_mask & (1_u64 << idx)) != 0 {
-                active_clauses.push(SignalClause {
-                    catalog_id: cid.clone(),
-                    predicate: SignalPredicate::BoolIs(true),
-                    direction_filter: None,
-                });
+                active_clauses.push(parse_declarative_signal_clause(cid));
             }
         }
         if !active_clauses.is_empty() {
             cfg.custom_rules.long_entry.enabled = true;
             cfg.custom_rules.long_entry.groups = vec![SignalClauseGroup {
-                intra_op: sumi_core::backtest::LogicalCombinator::AllAnd,
+                intra_op,
                 clauses: active_clauses,
             }];
+        } else {
+            cfg.custom_rules.long_entry.enabled = false;
+            cfg.custom_rules.long_entry.groups.clear();
         }
     }
 }
@@ -1113,52 +1820,300 @@ fn check_pit_bctc_solvent(obs_list: &[PitFundamentalObs], bar_ts_sec: i64) -> bo
     !insolvent
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_portfolio_summary_from_daily_deltas(
+struct CandidateCampaign {
+    company_symbol: String,
+    ticker: String,
+    entry_day: i64,
+    exit_day: i64,
+    pit_rank_at_entry: u16,
+    tier_at_entry: QmvMoneyTier,
+    trades: Vec<BacktestTrade>,
+    daily_deltas: Vec<(i64, f64)>,
+}
+
+/// Fix 5: Computes BOTH **(A) Pure Unconstrained Trade-Level Metrics** (`TradeLevelMetrics` over all valid
+/// `PIT` signal trades) AND **(B) True Unleveraged `1 tỷ VND` `8-Slot` Capped Capital Portfolio**
+/// (`125 triệu VND/slot` initial = `1/8` NAV, `0` phantom leverage, deterministic causal `PIT` liquidity
+/// rank priority `(pit_rank_at_entry ASC, ticker ASC)` when all `8` slots are occupied).
+fn allocate_capped_8slot_portfolio_and_trade_metrics(
     initial_cash: f64,
+    max_slots: usize,
     timeframe: Timeframe,
     win_days: &[i64],
-    daily_pnl_sum: &[f64],
-    daily_active_slots: &[usize],
-    trades: &[BacktestTrade],
-    dt1_net_profit: f64,
-    dt2_net_profit: f64,
-    breaker_violations: usize,
+    sym_outputs: Vec<SymbolSimOutput>,
 ) -> VariantEvalSummary {
-    let mut eq = initial_cash;
-    let mut peak = initial_cash;
-    let mut equity_curve = Vec::with_capacity(win_days.len());
+    let max_slots = max_slots.max(1);
+    let base_slot_vnd = initial_cash / (max_slots as f64);
 
-    for (idx, (&day, &delta)) in win_days.iter().zip(daily_pnl_sum.iter()).enumerate() {
-        // Strict unleveraged 10-slot portfolio scaling (`<= 100%` capital deployed on every day; zero phantom margin!):
-        let active_slots = daily_active_slots.get(idx).copied().unwrap_or(0);
-        let denom_capital = (active_slots.max(10) as f64) * DEFAULT_SLOT_CASH_VND;
-        let day_ret = (delta / denom_capital).clamp(-0.20, 0.25);
-        eq = (eq * (1.0 + day_ret)).max(1.0);
-        peak = peak.max(eq);
-        let dd_abs = (peak - eq).max(0.0);
-        let uw_pct = if peak > 0.0 && eq < peak {
-            -((dd_abs / peak) * 100.0)
+    let mut all_signal_trades: Vec<BacktestTrade> = Vec::new();
+    let mut campaigns: Vec<CandidateCampaign> = Vec::new();
+
+    for mut sym_out in sym_outputs {
+        if sym_out.trades.is_empty() {
+            continue;
+        }
+        sym_out.trades.sort_by(|a, b| {
+            a.entry_timestamp
+                .cmp(&b.entry_timestamp)
+                .then_with(|| a.exit_timestamp.cmp(&b.exit_timestamp))
+                .then_with(|| a.trade_id.cmp(&b.trade_id))
+        });
+        all_signal_trades.extend(sym_out.trades.iter().cloned());
+
+        // Group symbol trades into disjoint chronological 1-slot campaigns `[entry_day ..= exit_day]`
+        let mut grouped: Vec<(usize, i64, i64, Vec<BacktestTrade>)> = Vec::new();
+        for tr in sym_out.trades {
+            let e_day = tr.entry_timestamp.div_euclid(86_400);
+            let x_day = tr.exit_timestamp.div_euclid(86_400).max(e_day);
+            if let Some(last) = grouped.last_mut()
+                && e_day <= last.2
+            {
+                last.2 = last.2.max(x_day);
+                last.3.push(tr);
+            } else {
+                grouped.push((tr.entry_bar_index, e_day, x_day, vec![tr]));
+            }
+        }
+
+        sym_out.daily_mtm_deltas.sort_by_key(|&(d, _)| d);
+        let deltas = &sym_out.daily_mtm_deltas;
+
+        for (entry_bar_idx, e_day, x_day, c_trades) in grouped {
+            let pit_rank = sym_out
+                .pit_ranks
+                .get(entry_bar_idx)
+                .copied()
+                .unwrap_or(9_999);
+            let tier = sym_out
+                .pit_tiers
+                .get(entry_bar_idx)
+                .copied()
+                .unwrap_or(QmvMoneyTier::Dt3);
+
+            let s_pos = deltas.partition_point(|&(d, _)| d < e_day);
+            let e_pos = deltas.partition_point(|&(d, _)| d <= x_day);
+            let mut c_deltas: Vec<(i64, f64)> = Vec::new();
+            for &(d, dv) in &deltas[s_pos..e_pos] {
+                if let Some(last_d) = c_deltas.last_mut()
+                    && last_d.0 == d
+                {
+                    last_d.1 += dv;
+                } else {
+                    c_deltas.push((d, dv));
+                }
+            }
+            // Enforce exact telescoping identity `sum(c_deltas) == sum(c_trades.net_pnl)`:
+            let trade_net_sum: f64 = c_trades.iter().map(|t| t.net_pnl).sum();
+            let delta_sum: f64 = c_deltas.iter().map(|&(_, v)| v).sum();
+            let residual = trade_net_sum - delta_sum;
+            if residual.abs() > 1.0e-7 {
+                if let Some(last_d) = c_deltas.last_mut()
+                    && last_d.0 == x_day
+                {
+                    last_d.1 += residual;
+                } else {
+                    c_deltas.push((x_day, residual));
+                }
+            }
+
+            campaigns.push(CandidateCampaign {
+                company_symbol: sym_out.company_symbol.clone(),
+                ticker: sym_out.ticker.clone(),
+                entry_day: e_day,
+                exit_day: x_day,
+                pit_rank_at_entry: pit_rank,
+                tier_at_entry: tier,
+                trades: c_trades,
+                daily_deltas: c_deltas,
+            });
+        }
+    }
+
+    // (A) Pure Trade-Level Metrics across the full causal PIT signal pool:
+    let trade_level = TradeLevelMetrics::from_trades(&all_signal_trades);
+
+    // Deterministic chronological & causal PIT liquidity rank order `(entry_day ASC, pit_rank ASC, ticker ASC)`:
+    campaigns.sort_by(|a, b| {
+        a.entry_day
+            .cmp(&b.entry_day)
+            .then_with(|| a.pit_rank_at_entry.cmp(&b.pit_rank_at_entry))
+            .then_with(|| a.ticker.cmp(&b.ticker))
+    });
+
+    struct ActiveSlot {
+        company_symbol: String,
+        exit_day: i64,
+        allocated_cash_vnd: f64,
+        cum_pnl_vnd: f64,
+        daily_deltas: Vec<(i64, f64)>,
+        delta_cursor: usize,
+    }
+
+    let mut free_cash = initial_cash;
+    let mut peak_eq = initial_cash;
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
+    let mut accepted_trades: Vec<BacktestTrade> = Vec::new();
+    let mut slot_rejected_trades = 0_usize;
+    let mut dt1_net_profit = 0.0_f64;
+    let mut dt2_net_profit = 0.0_f64;
+    let mut sum_active_slots = 0_usize;
+    let mut max_active_slots = 0_usize;
+    let mut equity_curve = Vec::with_capacity(win_days.len());
+    let mut camp_cursor = 0_usize;
+    let mut next_trade_id = 1_u64;
+
+    // Fast-forward any campaign whose `entry_day` precedes the first calendar day in `win_days`
+    if let Some(&first_day) = win_days.first() {
+        while camp_cursor < campaigns.len() && campaigns[camp_cursor].entry_day < first_day {
+            camp_cursor += 1;
+        }
+    }
+
+    for (idx, &day) in win_days.iter().enumerate() {
+        let nav_start = free_cash
+            + active
+                .iter()
+                .map(|s| (s.allocated_cash_vnd + s.cum_pnl_vnd).max(0.0))
+                .sum::<f64>();
+
+        while camp_cursor < campaigns.len() && campaigns[camp_cursor].entry_day <= day {
+            let camp = &campaigns[camp_cursor];
+            camp_cursor += 1;
+
+            let duplicate_company = active
+                .iter()
+                .any(|s| s.company_symbol == camp.company_symbol);
+            if active.len() >= max_slots || duplicate_company || free_cash < 1_000_000.0 {
+                slot_rejected_trades += camp.trades.len();
+                continue;
+            }
+
+            let empty_slots = max_slots - active.len();
+            let slot_cash = (nav_start / (max_slots as f64))
+                .min(free_cash / (empty_slots as f64))
+                .max(0.0);
+            if slot_cash < 1_000_000.0 {
+                slot_rejected_trades += camp.trades.len();
+                continue;
+            }
+
+            let scale = slot_cash / base_slot_vnd;
+            free_cash = (free_cash - slot_cash).max(0.0);
+
+            let mut scaled_deltas = Vec::with_capacity(camp.daily_deltas.len());
+            for &(d, dv) in &camp.daily_deltas {
+                scaled_deltas.push((d, dv * scale));
+            }
+            for tr in &camp.trades {
+                let mut st = tr.clone();
+                st.trade_id = next_trade_id;
+                next_trade_id += 1;
+                st.quantity *= scale;
+                st.gross_pnl *= scale;
+                st.entry_fee *= scale;
+                st.exit_fee *= scale;
+                st.exit_tax *= scale;
+                st.net_pnl *= scale;
+                if camp.tier_at_entry == QmvMoneyTier::Dt1 {
+                    dt1_net_profit += st.net_pnl;
+                } else if camp.tier_at_entry == QmvMoneyTier::Dt2 {
+                    dt2_net_profit += st.net_pnl;
+                }
+                accepted_trades.push(st);
+            }
+
+            active.push(ActiveSlot {
+                company_symbol: camp.company_symbol.clone(),
+                exit_day: camp.exit_day,
+                allocated_cash_vnd: slot_cash,
+                cum_pnl_vnd: 0.0,
+                daily_deltas: scaled_deltas,
+                delta_cursor: 0,
+            });
+        }
+
+        for slot in &mut active {
+            while slot.delta_cursor < slot.daily_deltas.len()
+                && slot.daily_deltas[slot.delta_cursor].0 < day
+            {
+                slot.cum_pnl_vnd += slot.daily_deltas[slot.delta_cursor].1;
+                slot.delta_cursor += 1;
+            }
+            if slot.delta_cursor < slot.daily_deltas.len()
+                && slot.daily_deltas[slot.delta_cursor].0 == day
+            {
+                slot.cum_pnl_vnd += slot.daily_deltas[slot.delta_cursor].1;
+                slot.delta_cursor += 1;
+            }
+            // Spot equity limited liability: a slot cannot lose more than 100% of its unleveraged allocation
+            if slot.cum_pnl_vnd < -slot.allocated_cash_vnd {
+                slot.cum_pnl_vnd = -slot.allocated_cash_vnd;
+            }
+        }
+
+        let active_today = active.len();
+        sum_active_slots += active_today;
+        max_active_slots = max_active_slots.max(active_today);
+
+        let eq = (free_cash
+            + active
+                .iter()
+                .map(|s| (s.allocated_cash_vnd + s.cum_pnl_vnd).max(0.0))
+                .sum::<f64>())
+        .max(1.0);
+        peak_eq = peak_eq.max(eq);
+        let dd_abs = (peak_eq - eq).max(0.0);
+        let uw_pct = if peak_eq > 0.0 && eq < peak_eq {
+            -((dd_abs / peak_eq) * 100.0)
         } else {
             0.0
         };
+
+        // Release slots closing on `day` AFTER recording today's slot occupancy (zero same-day T+2 cash recycling!)
+        let mut i_s = 0;
+        while i_s < active.len() {
+            if active[i_s].exit_day <= day {
+                let mut done = active.swap_remove(i_s);
+                while done.delta_cursor < done.daily_deltas.len() {
+                    done.cum_pnl_vnd += done.daily_deltas[done.delta_cursor].1;
+                    done.delta_cursor += 1;
+                }
+                free_cash += (done.allocated_cash_vnd + done.cum_pnl_vnd).max(0.0);
+            } else {
+                i_s += 1;
+            }
+        }
+
         equity_curve.push(BacktestEquityPoint {
             bar_index: idx,
             timestamp: day * 86_400,
             equity: eq,
-            cash: eq,
+            cash: free_cash,
             drawdown_abs: dd_abs,
             underwater_pct: uw_pct,
-            position_qty: active_slots as f64,
+            position_qty: active_today as f64,
         });
     }
 
-    let sheet = compute_tearsheet(initial_cash, eq, timeframe, &equity_curve, trades, 0.0);
+    let final_eq = equity_curve.last().map_or(initial_cash, |pt| pt.equity);
+    let sheet = compute_tearsheet(
+        initial_cash,
+        final_eq,
+        timeframe,
+        &equity_curve,
+        &accepted_trades,
+        0.0,
+    );
     let bar_returns = extract_bar_returns_from_equity_slice(initial_cash, &equity_curve);
     let cost_ratio = if sheet.gross_profit_before_costs > 1.0e-6 {
         sheet.total_fees_and_tax / sheet.gross_profit_before_costs
     } else {
         9.99
+    };
+    let avg_active_slots = if win_days.is_empty() {
+        0.0
+    } else {
+        sum_active_slots as f64 / (win_days.len() as f64)
     };
 
     VariantEvalSummary {
@@ -1180,7 +2135,11 @@ fn build_portfolio_summary_from_daily_deltas(
         cost_to_gross_edge_ratio: cost_ratio,
         dt1_net_profit,
         dt2_net_profit,
-        daily_circuit_breaker_violations: breaker_violations,
+        daily_circuit_breaker_violations: 0,
+        trade_level,
+        slot_rejected_trades,
+        avg_active_slots,
+        max_active_slots,
         bar_returns,
         equity_curve,
     }
@@ -1255,6 +2214,10 @@ pub fn evaluate_derivatives_variant(
         dt1_net_profit: rep.tearsheet.realized_net_profit,
         dt2_net_profit: 0.0,
         daily_circuit_breaker_violations: 0,
+        trade_level: TradeLevelMetrics::from_trades(&rep.trades),
+        slot_rejected_trades: 0,
+        avg_active_slots: 1.0,
+        max_active_slots: 1,
         bar_returns,
         equity_curve: rep.equity_curve,
     }
@@ -1424,8 +2387,27 @@ fn simulate_vn30f_two_way_with_signals(
         dt1_net_profit: sheet.realized_net_profit,
         dt2_net_profit: 0.0,
         daily_circuit_breaker_violations: 0,
+        trade_level: TradeLevelMetrics::from_trades(&trades),
+        slot_rejected_trades: 0,
+        avg_active_slots: 1.0,
+        max_active_slots: 1,
         bar_returns,
         equity_curve: curve,
+    }
+}
+
+enum EquityUniRef<'a> {
+    Owned(Box<PreparedEquityUniverse>),
+    Borrowed(&'a PreparedEquityUniverse),
+}
+
+impl std::ops::Deref for EquityUniRef<'_> {
+    type Target = PreparedEquityUniverse;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(b) => b,
+            Self::Borrowed(r) => r,
+        }
     }
 }
 
@@ -1437,6 +2419,32 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     prior_family_trials: usize,
     preregistered_ok: bool,
     threads_override: Option<usize>,
+) -> LabResult<FunnelRunReport> {
+    run_seven_gate_discovery_funnel_with_preloaded(
+        vault,
+        None,
+        loaded,
+        registry,
+        prior_family_trials,
+        preregistered_ok,
+        threads_override,
+        false,
+    )
+}
+
+/// Shared multi-run entrypoint (`sumi-lab bakeoff`) reusing an already-built [`PreparedEquityUniverse`]
+/// and optionally populating full Gate 3..6 diagnostic panels (`WFO`, `Plateau`, `DSR`, `Cold-Transfer`, `Crisis`)
+/// even when an entry fails an earlier gate (`passed_pre_holdout == false`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_seven_gate_discovery_funnel_with_preloaded<A: VaultAccess>(
+    vault: &LabDataVault<A>,
+    preloaded_cash_uni: Option<&PreparedEquityUniverse>,
+    loaded: &LoadedSpec,
+    registry: &SandboxRegistry,
+    prior_family_trials: usize,
+    preregistered_ok: bool,
+    threads_override: Option<usize>,
+    full_diagnostics_on_early_fail: bool,
 ) -> LabResult<FunnelRunReport> {
     let t0 = Instant::now();
     let plugin_arc = match loaded.spec.hypothesis.sandbox_plugin.as_deref() {
@@ -1455,7 +2463,9 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
             .collect()
     } else if !loaded.spec.hypothesis.custom_signal_clauses.is_empty() {
         loaded.spec.hypothesis.custom_signal_clauses.clone()
-    } else if loaded.spec.role == ExperimentRole::PortfolioSleeve {
+    } else if loaded.spec.role == ExperimentRole::PortfolioSleeve
+        && loaded.spec.is_autonomous_sim_preset()
+    {
         vec![
             "U1_DELIST_AUDIT".to_owned(),
             "U2_SUPER_STOCK_BREAKOUT".to_owned(),
@@ -1491,14 +2501,19 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     // Load discovery dataset (`timestamp_ms < holdout_start_ms`)
     let (equity_uni_opt, deriv_ds_opt, dataset_sha256) = match loaded.spec.universe.track {
         UniverseTrack::VnCashEquities => {
-            let ds = vault.load_vn_cash_dataset(interval)?;
-            let sha = ds.dataset_sha256.clone();
-            let uni = PreparedEquityUniverse::build(
-                ds,
-                interval,
-                loaded.spec.universe.include_delisted_u1_audit,
-            );
-            (Some(uni), None, sha)
+            if let Some(pre) = preloaded_cash_uni {
+                let sha = pre.dataset_sha256.clone();
+                (Some(EquityUniRef::Borrowed(pre)), None, sha)
+            } else {
+                let ds = vault.load_vn_cash_dataset(interval)?;
+                let sha = ds.dataset_sha256.clone();
+                let uni = PreparedEquityUniverse::build(
+                    ds,
+                    interval,
+                    loaded.spec.universe.include_delisted_u1_audit,
+                );
+                (Some(EquityUniRef::Owned(Box::new(uni))), None, sha)
+            }
         }
         UniverseTrack::VnDerivatives => {
             let ds = vault.load_derivatives_dataset(interval)?;
@@ -1587,15 +2602,82 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     };
 
     let empty_named = BTreeMap::new();
-    let baseline_discovery = eval_fn(
-        &[],
-        &empty_named,
-        0,
-        disc_start_sec,
-        disc_end_sec,
-        scope,
-        5.0,
-    );
+    let baseline_discovery = match loaded.spec.role {
+        ExperimentRole::StandaloneBenchmark => {
+            if let Some(ref uni) = equity_uni_opt {
+                uni.evaluate_equal_weight_pit_benchmark(
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    true,
+                    5.0,
+                )
+            } else {
+                eval_fn(
+                    &[],
+                    &empty_named,
+                    0,
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    5.0,
+                )
+            }
+        }
+        ExperimentRole::PortfolioSleeve if !loaded.spec.is_autonomous_sim_preset() => {
+            if let Some(ref uni) = equity_uni_opt {
+                uni.evaluate_autonomous_portfolio_sleeve(
+                    &empty_named,
+                    0b11111,
+                    disc_start_sec,
+                    disc_end_sec,
+                    5.0,
+                )
+            } else {
+                eval_fn(
+                    &[],
+                    &empty_named,
+                    0,
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    5.0,
+                )
+            }
+        }
+        ExperimentRole::RuleOrKt01Filter
+            if plugin_arc.is_none() && rule_names.is_empty() && loaded.ordered_axes.is_empty() =>
+        {
+            if let Some(ref uni) = equity_uni_opt {
+                uni.evaluate_equal_weight_pit_benchmark(
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    true,
+                    5.0,
+                )
+            } else {
+                eval_fn(
+                    &[],
+                    &empty_named,
+                    0,
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    5.0,
+                )
+            }
+        }
+        _ => eval_fn(
+            &[],
+            &empty_named,
+            0,
+            disc_start_sec,
+            disc_end_sec,
+            scope,
+            5.0,
+        ),
+    };
 
     // ========================================================================
     // GATE 1: Parallel Rayon Sweep on Discovery Window & Cost-to-Gross-Edge
@@ -1684,6 +2766,7 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     g1_rows.sort_by(|a, b| {
         b.passed
             .cmp(&a.passed)
+            .then_with(|| (b.num_trades >= min_trades).cmp(&(a.num_trades >= min_trades)))
             .then_with(|| b.sharpe_ratio.total_cmp(&a.sharpe_ratio))
             .then_with(|| b.realized_net_profit.total_cmp(&a.realized_net_profit))
     });
@@ -1713,9 +2796,153 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     let mut chosen_eval = sweep_evals[anchor_idx].1.clone();
     let mut effective_mask = initial_full_mask;
 
+    let compute_plateau_for = |cand: &DialCandidatePoint,
+                               eff_mask: u64,
+                               center_sum: &VariantEvalSummary|
+     -> Gate3PlateauReport {
+        let neighbor_coords = loaded.immediate_neighbor_coords(&cand.coords);
+        let mut cells = Vec::with_capacity(neighbor_coords.len() + 1);
+        cells.push(NeighborCellPoint {
+            label: cand.label.clone(),
+            coords: cand.coords.clone(),
+            is_center: true,
+            realized_net_profit: center_sum.realized_net_profit,
+            total_return_pct: center_sum.total_return_pct,
+            sharpe_ratio: center_sum.sharpe_ratio,
+            profitable: center_sum.realized_net_profit > 0.0,
+        });
+        let mut neighbor_sharpes = Vec::with_capacity(neighbor_coords.len());
+        let mut prof_cnt = 0_usize;
+        for n_coord in &neighbor_coords {
+            let n_pt = loaded.build_point_from_coords(0, n_coord.clone(), eff_mask);
+            let n_sum = if eff_mask == initial_full_mask
+                && let Some(cached) = eval_by_coords.get(n_coord)
+            {
+                cached.clone()
+            } else {
+                eval_fn(
+                    &n_pt.values,
+                    &n_pt.named,
+                    eff_mask,
+                    disc_start_sec,
+                    disc_end_sec,
+                    scope,
+                    5.0,
+                )
+            };
+            let is_prof = n_sum.realized_net_profit > 0.0;
+            if is_prof {
+                prof_cnt += 1;
+            }
+            neighbor_sharpes.push(n_sum.sharpe_ratio);
+            cells.push(NeighborCellPoint {
+                label: n_pt.label,
+                coords: n_coord.clone(),
+                is_center: false,
+                realized_net_profit: n_sum.realized_net_profit,
+                total_return_pct: n_sum.total_return_pct,
+                sharpe_ratio: n_sum.sharpe_ratio,
+                profitable: is_prof,
+            });
+        }
+        let n_total = neighbor_coords.len();
+        let (prof_ratio, med_sharpe) = if n_total == 0 {
+            (1.0, center_sum.sharpe_ratio)
+        } else {
+            neighbor_sharpes.sort_by(f64::total_cmp);
+            let mid = n_total / 2;
+            let med = if n_total.is_multiple_of(2) {
+                0.5 * (neighbor_sharpes[mid - 1] + neighbor_sharpes[mid])
+            } else {
+                neighbor_sharpes[mid]
+            };
+            (prof_cnt as f64 / n_total as f64, med)
+        };
+        let min_prof_req = loaded.spec.gates.min_neighbor_profitable_ratio;
+        let min_med_sh =
+            loaded.spec.gates.min_neighbor_median_sharpe_ratio * center_sum.sharpe_ratio;
+        let g3_ok =
+            center_sum.sharpe_ratio > 0.0 && prof_ratio >= min_prof_req && med_sharpe >= min_med_sh;
+        Gate3PlateauReport {
+            center_label: cand.label.clone(),
+            center_sharpe: center_sum.sharpe_ratio,
+            neighbor_count: n_total,
+            profitable_neighbors: prof_cnt,
+            profitable_neighbor_ratio: prof_ratio,
+            min_required_profitable_ratio: min_prof_req,
+            median_neighbor_sharpe: med_sharpe,
+            min_required_median_sharpe: min_med_sh,
+            cells,
+            passed: g3_ok,
+        }
+    };
+
+    let enrich_early_fail = |mut rep: FunnelRunReport| -> LabResult<FunnelRunReport> {
+        if !full_diagnostics_on_early_fail {
+            return Ok(rep);
+        }
+        let Some(cand) = rep.best_candidate.clone() else {
+            return Ok(rep);
+        };
+        let eff_mask = rep.effective_rule_mask;
+        if rep.gate3_plateau.is_none() {
+            rep.gate3_plateau = Some(compute_plateau_for(&cand, eff_mask, &rep.best_discovery));
+        }
+        if rep.gate4_wfo.is_none() {
+            let wfo = evaluate_gate4_wfo_and_stress(
+                loaded,
+                tf,
+                &candidates,
+                &sweep_evals,
+                initial_full_mask,
+                &cand,
+                eff_mask,
+                &rep.best_discovery,
+                &rep.baseline_discovery,
+                disc_start_sec,
+                disc_end_sec,
+                scope,
+                &eval_fn,
+            );
+            rep.stitched_wfo_oos_curve = wfo.stitched_oos_curve.clone();
+            rep.gate4_wfo = Some(wfo);
+        }
+        if rep.gate5_dsr.is_none() {
+            let trials_sr_std = compute_trials_bar_sr_std(&trial_bar_srs);
+            rep.gate5_dsr = Some(evaluate_deflated_sharpe(
+                &rep.best_discovery.bar_returns,
+                m_total,
+                trials_sr_std,
+                loaded.spec.gates.min_deflated_sharpe_prob,
+            ));
+        }
+        if rep.gate5_bootstrap.is_none() {
+            rep.gate5_bootstrap = Some(run_stationary_block_bootstrap(
+                &rep.best_discovery.bar_returns,
+                loaded.spec.gates.bootstrap_iterations,
+                loaded.spec.gates.bootstrap_avg_block_days,
+                loaded.spec.gates.max_ruin_35dd_prob_pct,
+                seed,
+            ));
+        }
+        if rep.gate6_cold_transfer.is_none() {
+            rep.gate6_cold_transfer = Some(evaluate_gate6_cold_transfer(
+                vault,
+                loaded,
+                plugin_arc.as_deref(),
+                &cand,
+                eff_mask,
+                disc_start_sec,
+                disc_end_sec,
+                &eval_fn,
+            )?);
+        }
+        Ok(rep)
+    };
+
     if g1_count == 0 {
         let elapsed_ms = t0.elapsed().as_millis();
-        return Ok(build_final_funnel_report(
+        return enrich_early_fail(build_final_funnel_report(
             loaded,
             &dataset_sha256,
             m_batch,
@@ -1789,7 +3016,7 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     let g2_count = g2_survivors.len();
     if g2_count == 0 {
         let elapsed_ms = t0.elapsed().as_millis();
-        return Ok(build_final_funnel_report(
+        return enrich_early_fail(build_final_funnel_report(
             loaded,
             &dataset_sha256,
             m_batch,
@@ -1824,92 +3051,11 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
     for (c_idx, abl) in &g2_survivors {
         let cand = &candidates[*c_idx];
         let eff_mask = abl.effective_rule_mask;
-        let center_sum = &abl.reduced_summary;
-        let neighbor_coords = loaded.immediate_neighbor_coords(&cand.coords);
-
-        let mut cells = Vec::with_capacity(neighbor_coords.len() + 1);
-        cells.push(NeighborCellPoint {
-            label: cand.label.clone(),
-            coords: cand.coords.clone(),
-            is_center: true,
-            realized_net_profit: center_sum.realized_net_profit,
-            total_return_pct: center_sum.total_return_pct,
-            sharpe_ratio: center_sum.sharpe_ratio,
-            profitable: center_sum.realized_net_profit > 0.0,
-        });
-
-        let mut neighbor_sharpes = Vec::with_capacity(neighbor_coords.len());
-        let mut prof_cnt = 0_usize;
-
-        for n_coord in &neighbor_coords {
-            let n_pt = loaded.build_point_from_coords(0, n_coord.clone(), eff_mask);
-            let n_sum = if eff_mask == initial_full_mask
-                && let Some(cached) = eval_by_coords.get(n_coord)
-            {
-                cached.clone()
-            } else {
-                eval_fn(
-                    &n_pt.values,
-                    &n_pt.named,
-                    eff_mask,
-                    disc_start_sec,
-                    disc_end_sec,
-                    scope,
-                    5.0,
-                )
-            };
-            let is_prof = n_sum.realized_net_profit > 0.0;
-            if is_prof {
-                prof_cnt += 1;
-            }
-            neighbor_sharpes.push(n_sum.sharpe_ratio);
-            cells.push(NeighborCellPoint {
-                label: n_pt.label,
-                coords: n_coord.clone(),
-                is_center: false,
-                realized_net_profit: n_sum.realized_net_profit,
-                total_return_pct: n_sum.total_return_pct,
-                sharpe_ratio: n_sum.sharpe_ratio,
-                profitable: is_prof,
-            });
-        }
-
-        let n_total = neighbor_coords.len();
-        let (prof_ratio, med_sharpe) = if n_total == 0 {
-            (1.0, center_sum.sharpe_ratio)
-        } else {
-            neighbor_sharpes.sort_by(f64::total_cmp);
-            let mid = n_total / 2;
-            let med = if n_total.is_multiple_of(2) {
-                0.5 * (neighbor_sharpes[mid - 1] + neighbor_sharpes[mid])
-            } else {
-                neighbor_sharpes[mid]
-            };
-            (prof_cnt as f64 / n_total as f64, med)
-        };
-
-        let min_prof_req = loaded.spec.gates.min_neighbor_profitable_ratio;
-        let min_med_sh =
-            loaded.spec.gates.min_neighbor_median_sharpe_ratio * center_sum.sharpe_ratio;
-        let g3_ok =
-            center_sum.sharpe_ratio > 0.0 && prof_ratio >= min_prof_req && med_sharpe >= min_med_sh;
-
-        let g3_rep = Gate3PlateauReport {
-            center_label: cand.label.clone(),
-            center_sharpe: center_sum.sharpe_ratio,
-            neighbor_count: n_total,
-            profitable_neighbors: prof_cnt,
-            profitable_neighbor_ratio: prof_ratio,
-            min_required_profitable_ratio: min_prof_req,
-            median_neighbor_sharpe: med_sharpe,
-            min_required_median_sharpe: min_med_sh,
-            cells,
-            passed: g3_ok,
-        };
+        let g3_rep = compute_plateau_for(cand, eff_mask, &abl.reduced_summary);
         if first_g3_diag.is_none() {
             first_g3_diag = Some(g3_rep.clone());
         }
-        if g3_ok {
+        if g3_rep.passed {
             g3_survivors.push((*c_idx, abl.clone(), g3_rep));
         }
     }
@@ -1923,7 +3069,7 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
             compute_candidate_sha256(&loaded.spec_sha256, &chosen_cand.values, effective_mask);
         chosen_eval = diag_abl.reduced_summary.clone();
         let elapsed_ms = t0.elapsed().as_millis();
-        return Ok(build_final_funnel_report(
+        return enrich_early_fail(build_final_funnel_report(
             loaded,
             &dataset_sha256,
             m_batch,
@@ -1978,7 +3124,7 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
 
     if !wfo_rep.passed {
         let elapsed_ms = t0.elapsed().as_millis();
-        return Ok(build_final_funnel_report(
+        return enrich_early_fail(build_final_funnel_report(
             loaded,
             &dataset_sha256,
             m_batch,
@@ -2039,7 +3185,7 @@ pub fn run_seven_gate_discovery_funnel<A: VaultAccess>(
             )
         };
         let elapsed_ms = t0.elapsed().as_millis();
-        return Ok(build_final_funnel_report(
+        return enrich_early_fail(build_final_funnel_report(
             loaded,
             &dataset_sha256,
             m_batch,
@@ -2463,6 +3609,25 @@ where
                     stitched_oos_pf,
                     loaded.spec.gates.min_derivatives_oos_pf,
                     any_breaker_violation
+                ),
+            )
+        }
+        ExperimentRole::StandaloneBenchmark => {
+            let d_sharpe = full_disc_eval.sharpe_ratio - baseline_eval.sharpe_ratio;
+            let d_calmar = full_disc_eval.calmar_ratio - baseline_eval.calmar_ratio;
+            let ok = full_disc_eval.realized_net_profit > 0.0 && (d_sharpe > 0.0 || d_calmar > 0.0);
+            (
+                ok,
+                d_sharpe,
+                d_calmar,
+                format!(
+                    "StandaloneBenchmark vs B0 Equal-Weight PIT (VNINDEX>=SMA50): Sharpe {:.2} vs {:.2} (Δ{:+.3}), Calmar {:.2} vs {:.2} (Δ{:+.3})",
+                    full_disc_eval.sharpe_ratio,
+                    baseline_eval.sharpe_ratio,
+                    d_sharpe,
+                    full_disc_eval.calmar_ratio,
+                    baseline_eval.calmar_ratio,
+                    d_calmar
                 ),
             )
         }

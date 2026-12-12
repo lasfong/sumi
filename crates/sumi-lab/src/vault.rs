@@ -19,7 +19,7 @@ pub const SEALED_EQUITY_HOLDOUT_START_MS: i64 = 1_735_689_600_000;
 /// Minimum calendar holdout span (`180` days) for `15m / 1H / 4H / 1D` derivatives when series span permits.
 const MIN_DERIVATIVES_HOLDOUT_DAYS_MS: i64 = 180 * 86_400_000;
 
-/// Resolves default `sumi_market.db` path (`explicit --db` > `SUMI_MARKET_DB` > workspace `sumi/data/cache/sumi_market.db` > `sumi_data_dir()`).
+/// Resolves default `sumi_market.db` path (`explicit --db` > `SUMI_MARKET_DB` > primary `sumi_data_dir()/sumi_market.db` (`~/.local/share/sumi/sumi_market.db`) > workspace `sumi/data/cache/sumi_market.db`).
 #[must_use]
 pub fn resolve_market_db_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -31,11 +31,15 @@ pub fn resolve_market_db_path(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    let primary = sumi_data_dir().join("sumi_market.db");
+    if primary.is_file() || std::env::var_os("SUMI_DATA_DIR").is_some() {
+        return primary;
+    }
     let ws_cache = PathBuf::from("/Users/mizuhara/workspace/sumi/data/cache/sumi_market.db");
     if ws_cache.is_file() {
         return ws_cache;
     }
-    sumi_data_dir().join("sumi_market.db")
+    primary
 }
 
 /// Parses `"YYYY-MM-DD"` into UTC start-of-day milliseconds (`00:00:00.000Z`).
@@ -577,27 +581,40 @@ impl<A: VaultAccess> LabDataVault<A> {
     }
 
     fn load_pit_fundamentals_map(&self) -> LabResult<BTreeMap<String, Vec<PitFundamentalObs>>> {
-        let has_table: bool = self
+        let table_name = if self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        {
+            "symbol_pit_quarterly_fundamentals"
+        } else if self
             .conn
             .query_row(
                 "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'pit_quarterly_fundamentals'",
                 [],
-                |r| r.get(0),
+                |r| r.get::<_, bool>(0),
             )
-            .unwrap_or(false);
-        if !has_table {
+            .unwrap_or(false)
+        {
+            "pit_quarterly_fundamentals"
+        } else {
             return Ok(BTreeMap::new());
-        }
+        };
 
         let mut map: BTreeMap<String, Vec<PitFundamentalObs>> = BTreeMap::new();
         if let Some(cut_ms) = self.access.sql_exclusive_upper_ms() {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT symbol, fiscal_year, fiscal_quarter, public_visible_ts_ms,
                         eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct
-                 FROM pit_quarterly_fundamentals
+                 FROM {table_name}
                  WHERE public_visible_ts_ms < ?1
-                 ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC",
-            )?;
+                 ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![cut_ms], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -618,12 +635,13 @@ impl<A: VaultAccess> LabDataVault<A> {
                 map.entry(sym.to_ascii_uppercase()).or_default().push(obs);
             }
         } else {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT symbol, fiscal_year, fiscal_quarter, public_visible_ts_ms,
                         eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct
-                 FROM pit_quarterly_fundamentals
-                 ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC",
-            )?;
+                 FROM {table_name}
+                 ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,

@@ -476,6 +476,36 @@ fn render_summary_markdown(
             * 100.0
     );
 
+    let tl = &rep.best_discovery.trade_level;
+    let _ = writeln!(
+        md,
+        "### Song Hành Thước Đo Cấp Kèo `(A)` vs. Danh Mục Vốn Thật `1 Tỷ VND / 8 Slot` `(B)`\n"
+    );
+    let _ = writeln!(
+        md,
+        "- **(A) Thuần Cấp Lệnh (`Signal Pool`):** `N = {}` lệnh | Win Rate = `{:.1}%` | Avg Net/Trade = `{:+.2}%` (Median `{:+.2}%`) | PF = `{:.2}` | Nắm giữ TB/Trung vị = `{:.1} / {:.1}` phiên | Cost/Gross = `{:.1}%`",
+        tl.num_signal_trades,
+        tl.win_rate_pct,
+        tl.avg_net_return_pct,
+        tl.median_net_return_pct,
+        tl.profit_factor,
+        tl.mean_bars_held,
+        tl.median_bars_held,
+        tl.cost_to_gross_edge_pct,
+    );
+    let _ = writeln!(
+        md,
+        "- **(B) Danh Mục Vốn Thật `1 Tỷ VND` (`<= 8 Slot × 125M`, `0` Đòn bẩy):** Khớp `{}` lệnh (từ chối đầy slot: `{}` lệnh) | CAGR = `{:+.2}%/năm` | Return = `{:+.2}%` | MaxDD = `{:.2}%` | Sharpe = `{:.2}` | Slot sử dụng TB/Max = `{:.2} / {}`\n",
+        rep.best_discovery.num_trades,
+        rep.best_discovery.slot_rejected_trades,
+        rep.best_discovery.cagr_pct,
+        rep.best_discovery.total_return_pct,
+        rep.best_discovery.max_drawdown_pct,
+        rep.best_discovery.sharpe_ratio,
+        rep.best_discovery.avg_active_slots,
+        rep.best_discovery.max_active_slots,
+    );
+
     let _ = writeln!(md, "## 2. Phễu Sinh Tồn 7 Tầng\n");
     for st in &rep.survival_funnel {
         let _ = writeln!(md, "- **{}**: `{}` sống sót", st.gate_name, st.survivors);

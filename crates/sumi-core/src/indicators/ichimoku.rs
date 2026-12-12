@@ -71,6 +71,19 @@ impl IchimokuConfig {
         }
     }
 
+    /// Modern 5-day-week institutional Ichimoku variant (`Tenkan=10, Kijun=30, SenkouB=60, Displacement=30`).
+    #[inline]
+    #[must_use]
+    pub const fn modern_5day() -> Self {
+        Self {
+            tenkan_period: 10,
+            kijun_period: 30,
+            senkou_b_period: 60,
+            displacement: 30,
+            show_chikou: true,
+        }
+    }
+
     /// Clamps configuration fields into valid mathematical domains (`1..=500` periods, `0..=250` shift).
     #[must_use]
     pub fn sanitized(self) -> Self {

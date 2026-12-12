@@ -576,7 +576,8 @@ impl PrecomputedFeatures {
                 Vec::new()
             };
         let bb = if config.preset == StrategyPresetKind::QmvTrendPullbackBb15 {
-            compute_bollinger_slices(&closes, 15, 2.0)
+            let s7_period = p.qmv_bb_period.unwrap_or(15);
+            compute_bollinger_slices(&closes, s7_period, p.bb_std_mult)
         } else if matches!(
             config.preset,
             StrategyPresetKind::BollingerSqueezeBreakout
@@ -624,29 +625,46 @@ impl PrecomputedFeatures {
                 (Vec::new(), Vec::new())
             };
 
-        let (ichimoku_s3, ichi_s3_raw_sa, ichi_s3_raw_sb) =
-            if config.preset == StrategyPresetKind::QmvIchimokuV7 && len > 0 {
-                let icfg = match p.qmv_ichi_variant {
-                    1 => IchimokuConfig::qmv_short(),
-                    2 => IchimokuConfig::default(),
-                    _ => IchimokuConfig::qmv_v7(),
+        let (ichimoku_s3, ichi_s3_raw_sa, ichi_s3_raw_sb) = if config.preset
+            == StrategyPresetKind::QmvIchimokuV7
+            && len > 0
+        {
+            let icfg =
+                if p.ichi_tenkan.is_some() || p.ichi_kijun.is_some() || p.ichi_senkou_b.is_some() {
+                    let tk = p.ichi_tenkan.unwrap_or(6).clamp(2, 250);
+                    let kj = p.ichi_kijun.unwrap_or(tk * 3).clamp(tk.max(3), 250);
+                    let sb = p.ichi_senkou_b.unwrap_or(kj * 2).clamp(kj.max(4), 500);
+                    IchimokuConfig {
+                        tenkan_period: tk,
+                        kijun_period: kj,
+                        senkou_b_period: sb,
+                        displacement: kj,
+                        show_chikou: true,
+                    }
+                } else {
+                    match p.qmv_ichi_variant {
+                        1 => IchimokuConfig::qmv_short(),
+                        2 => IchimokuConfig::default(),
+                        3 => IchimokuConfig::modern_5day(),
+                        _ => IchimokuConfig::qmv_v7(),
+                    }
                 };
-                let out = compute_ichimoku(candles, icfg);
-                let r_sb = donchian_midpoint_series(candles, icfg.senkou_b_period);
-                let mut r_sa = Vec::with_capacity(len);
-                for idx in 0..len {
-                    let sa = match (out.tenkan[idx], out.kijun[idx]) {
-                        (Some(tk), Some(kj)) if tk.is_finite() && kj.is_finite() => {
-                            Some(0.5 * tk + 0.5 * kj)
-                        }
-                        _ => None,
-                    };
-                    r_sa.push(sa);
-                }
-                (out, r_sa, r_sb)
-            } else {
-                (IchimokuOutput::default(), Vec::new(), Vec::new())
-            };
+            let out = compute_ichimoku(candles, icfg);
+            let r_sb = donchian_midpoint_series(candles, icfg.senkou_b_period);
+            let mut r_sa = Vec::with_capacity(len);
+            for idx in 0..len {
+                let sa = match (out.tenkan[idx], out.kijun[idx]) {
+                    (Some(tk), Some(kj)) if tk.is_finite() && kj.is_finite() => {
+                        Some(0.5 * tk + 0.5 * kj)
+                    }
+                    _ => None,
+                };
+                r_sa.push(sa);
+            }
+            (out, r_sa, r_sb)
+        } else {
+            (IchimokuOutput::default(), Vec::new(), Vec::new())
+        };
 
         let atr = if need_atr {
             compute_atr(candles, p.atr_period)
@@ -931,7 +949,12 @@ impl HeadlessPrecomputedContext {
             Some(Arc::clone(&self.shared_catalog)),
         );
         features.venue = self.venue;
-        if !self.symbol.trim().is_empty() && clean_cfg.enforce_qmv_tier_domain_gate {
+        // Fix 1: Never consult the static 2026 `lookup_qmv_profile` money-tier gate when historical
+        // Point-in-Time (`PIT DT1/DT2`) day gating (`benchmark_non_downtrend_days`) is active or
+        // when `enforce_qmv_tier_domain_gate` is disabled, eliminating reverse survivorship bias!
+        let apply_static_2026_tier_gate = clean_cfg.enforce_qmv_tier_domain_gate
+            && clean_cfg.benchmark_non_downtrend_days.is_none();
+        if !self.symbol.trim().is_empty() && apply_static_2026_tier_gate {
             let sym_code = self
                 .symbol
                 .trim()
@@ -1738,7 +1761,10 @@ pub fn run_pit_episodes_backtest(
         );
     }
 
-    // `UniverseMode::PointInTime`: identify maximal contiguous active index episodes `[ep_start..ep_end)`.
+    // `UniverseMode::PointInTime`: historical PIT schedule governs constituent eligibility —
+    // explicitly disable the static 2026 `lookup_qmv_profile` money-tier gate (`Fix 1`).
+    clean_cfg.enforce_qmv_tier_domain_gate = false;
+    // Identify maximal contiguous active index episodes `[ep_start..ep_end)`.
     let mut episodes: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
     for (idx, c) in causal_candles.iter().enumerate() {
@@ -4372,54 +4398,57 @@ fn evaluate_close_of_bar_order(
         let has_unlocked_exit = unlocked_at_next > 1.0e-9;
 
         if has_unlocked_exit {
-            // 1. Check opposite reversal signal first when `LongShort` is active AND venue permits the new side (`BUG-008`).
-            let opposite_entry = match pos.side {
-                PositionSide::Long => bear_entry,
-                PositionSide::Short => bull_entry,
-            };
-            let opposite_side = match pos.side {
-                PositionSide::Long => PositionSide::Short,
-                PositionSide::Short => PositionSide::Long,
-            };
-            let opposite_side_permitted = venue_allows_short || opposite_side == PositionSide::Long;
-            if opposite_entry
-                && config.direction_mode == StrategyDirectionMode::LongShort
-                && opposite_side_permitted
-            {
-                return Some(PendingStrategyOrder::Reverse {
-                    new_side: opposite_side,
-                    signal_bar: i,
-                });
-            }
-
-            // 2. Check strategy exit rule (`CustomSignalRules` keeps all 4 directional legs strictly isolated
-            //    so `short_entry` / `long_entry` never leaks into `LongOnly` / `ShortOnly` exits).
-            let rule_exit = if config.preset == StrategyPresetKind::CustomSignalRules {
-                match pos.side {
-                    PositionSide::Long => long_exit,
-                    PositionSide::Short => short_exit,
-                }
-            } else {
-                match pos.side {
-                    PositionSide::Long => long_exit || bear_entry,
-                    PositionSide::Short => short_exit || bull_entry,
-                }
-            };
-            if rule_exit {
-                if config.risk.cut_half_rescue_on_support_break
-                    && pos.tranches.len() >= 2
-                    && !pos.rescued_half
+            if !config.risk.suppress_signal_exits {
+                // 1. Check opposite reversal signal first when `LongShort` is active AND venue permits the new side (`BUG-008`).
+                let opposite_entry = match pos.side {
+                    PositionSide::Long => bear_entry,
+                    PositionSide::Short => bull_entry,
+                };
+                let opposite_side = match pos.side {
+                    PositionSide::Long => PositionSide::Short,
+                    PositionSide::Short => PositionSide::Long,
+                };
+                let opposite_side_permitted =
+                    venue_allows_short || opposite_side == PositionSide::Long;
+                if opposite_entry
+                    && config.direction_mode == StrategyDirectionMode::LongShort
+                    && opposite_side_permitted
                 {
-                    return Some(PendingStrategyOrder::PartialExit {
-                        fraction_bits: 0.5_f64.to_bits(),
+                    return Some(PendingStrategyOrder::Reverse {
+                        new_side: opposite_side,
                         signal_bar: i,
-                        reason: BacktestExitReason::PartialSupportRescue,
                     });
                 }
-                return Some(PendingStrategyOrder::Exit {
-                    signal_bar: i,
-                    reason: BacktestExitReason::SignalExit,
-                });
+
+                // 2. Check strategy exit rule (`CustomSignalRules` keeps all 4 directional legs strictly isolated
+                //    so `short_entry` / `long_entry` never leaks into `LongOnly` / `ShortOnly` exits).
+                let rule_exit = if config.preset == StrategyPresetKind::CustomSignalRules {
+                    match pos.side {
+                        PositionSide::Long => long_exit,
+                        PositionSide::Short => short_exit,
+                    }
+                } else {
+                    match pos.side {
+                        PositionSide::Long => long_exit || bear_entry,
+                        PositionSide::Short => short_exit || bull_entry,
+                    }
+                };
+                if rule_exit {
+                    if config.risk.cut_half_rescue_on_support_break
+                        && pos.tranches.len() >= 2
+                        && !pos.rescued_half
+                    {
+                        return Some(PendingStrategyOrder::PartialExit {
+                            fraction_bits: 0.5_f64.to_bits(),
+                            signal_bar: i,
+                            reason: BacktestExitReason::PartialSupportRescue,
+                        });
+                    }
+                    return Some(PendingStrategyOrder::Exit {
+                        signal_bar: i,
+                        reason: BacktestExitReason::SignalExit,
+                    });
+                }
             }
 
             // Milestone M4: `Cut 1/2` Multi-Tranche Support-Break Rescue (`TEST-QMV-TRANCHE-T2-CUT-HALF`):
@@ -5240,14 +5269,28 @@ fn evaluate_preset_signals_at_bar(
                 && (vpa.spring
                     || vpa.kill_red
                     || prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2);
-            let pullback_trigger = reg.bb15_2_second_dip_buy
+            let custom_bb_second_dip = if p.qmv_bb_period.is_some_and(|bp| bp != 15) {
+                let prior_dip = (i.saturating_sub(20)..i.saturating_sub(2)).any(|k| {
+                    features
+                        .bb
+                        .lower
+                        .get(k)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|lo| candles[k].low <= lo * 1.005)
+                });
+                prior_dip && bb15_lo_reclaim && close > candles[i].open
+            } else {
+                reg.bb15_2_second_dip_buy
+            };
+            let pullback_trigger = custom_bb_second_dip
                 || reg.hidden_bull_div
                 || (reg.ichimoku_v7_bear_trap_buy && rvol5 >= 0.95)
                 || (m50_rising && bb15_lo_reclaim && rvol5 >= 0.95)
                 || (ma20_dry_pullback && rvol5 >= 0.95);
             let bull = match stage {
                 1 => {
-                    (reg.bb15_2_second_dip_buy
+                    (custom_bb_second_dip
                         || reg.hidden_bull_div
                         || reg.ichimoku_v7_bear_trap_buy
                         || bb15_lo_reclaim)
@@ -5257,7 +5300,7 @@ fn evaluate_preset_signals_at_bar(
                     m50_ok
                         && m20_trend
                         && reg.mode != QmvMarketMode::TrendingDown
-                        && (reg.bb15_2_second_dip_buy
+                        && (custom_bb_second_dip
                             || reg.hidden_bull_div
                             || reg.ichimoku_v7_bear_trap_buy
                             || (m50_rising && bb15_lo_reclaim))

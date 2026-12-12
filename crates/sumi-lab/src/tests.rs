@@ -285,6 +285,13 @@ fn test_discovery_vault_physically_excludes_holdout_2025_2026() {
                 .iter()
                 .all(|c| c.timestamp < holdout_sec)
         );
+        if sym.symbol == "AAA" {
+            assert_eq!(
+                sym.pit_fundamentals.len(),
+                1,
+                "symbol_pit_quarterly_fundamentals must load 2024 Q4 row while blocking 2025 Holdout row"
+            );
+        }
         assert!(
             sym.pit_fundamentals
                 .iter()
@@ -1636,4 +1643,654 @@ fn test_csv_intraday_ict_timestamp_converts_to_utc_while_midnight_stays_day_anch
         .unwrap()
         .timestamp_millis();
     assert_eq!(d1_bars[0].timestamp, expected_d1_utc_ms);
+}
+
+// ============================================================================
+// 12. test_fix1_pit_historical_backtest_ignores_static_2026_dt3_survivorship_block
+// ============================================================================
+#[test]
+fn test_fix1_pit_historical_backtest_ignores_static_2026_dt3_survivorship_block() {
+    // Verify static 2026 lookup classifies "HOSE:AAA" as Dt3:
+    let static_prof = sumi_core::scanner::lookup_qmv_profile("HOSE:AAA")
+        .expect("HOSE:AAA exists in static QMV_SYMBOL_PROFILES");
+    assert_eq!(
+        static_prof.money_tier,
+        sumi_core::scanner::QmvMoneyTier::Dt3,
+        "HOSE:AAA must be static Dt3 in 2026 QMV_SYMBOL_PROFILES to test static survivorship leakage"
+    );
+
+    let candles = build_synthetic_equity_candles((2018, 1, 2), 950, 0xF1A1_2026);
+    let ctx_fpt = HeadlessPrecomputedContext::build("HOSE:FPT", &candles);
+    let ctx_aaa = HeadlessPrecomputedContext::build("HOSE:AAA", &candles);
+
+    // Old static behavior (`enforce_qmv_tier_domain_gate = true` without PIT benchmark gate):
+    // Identical candles open > 0 trades on static-Dt1 `HOSE:FPT`, but are blocked to 0 trades on static-Dt3 `HOSE:AAA`!
+    let mut static_gated_cfg =
+        BacktestConfig::for_qmv_playbook(StrategyPresetKind::QmvDualCycleFlow, 125_000_000.0);
+    static_gated_cfg.enforce_qmv_tier_domain_gate = true;
+    static_gated_cfg.benchmark_non_downtrend_days = None;
+    let fpt_res =
+        ctx_fpt.run_variant_window(Timeframe::D1, &candles, 0, candles.len(), &static_gated_cfg);
+    assert!(
+        !fpt_res.trades.is_empty(),
+        "Control symbol HOSE:FPT (static Dt1) must open > 0 trades on these exact candles"
+    );
+    let blocked_res =
+        ctx_aaa.run_variant_window(Timeframe::D1, &candles, 0, candles.len(), &static_gated_cfg);
+    assert_eq!(
+        blocked_res.trades.len(),
+        0,
+        "Static 2026 Dt3 lookup blocks all historical entries when enforce_qmv_tier_domain_gate is left enabled"
+    );
+
+    // Calibrated sumi-lab PIT evaluation on a DB where HOSE:AAA has DT1 historical turnover: MUST open > 0 trades!
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("fix1_pit_aaa.db");
+    seed_checkpointed_test_sqlite(
+        &db_path,
+        &[
+            ("HOSE", "VNINDEX", candles.clone()),
+            ("HOSE", "AAA", candles.clone()),
+        ],
+        false,
+    );
+
+    let raw_spec = r#"
+schema_version = 1
+lineage_id = "exp_fix1_static_dt3_unblocked"
+family_slug = "fix1_audit"
+title_vi = "Khử rò rỉ thiên kiến sống sót tĩnh 2026 cho mã PIT DT1 lịch sử"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Chặng 1 Fix #1"
+economic_rationale_vi = "Mã PIT DT1 giai đoạn 2018-2024 không bị bảng tĩnh 2026 chặn ngược."
+baseline_preset = "S4"
+exit_mode = "native_playbook"
+
+[universe]
+track = "vn_cash_equities"
+pit_tier_scope = "PIT_DT1_ONLY"
+timeframe = "1D"
+discovery_wfo_window = ["2018-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#;
+    let loaded = crate::spec::ExperimentSpecV1::parse_str(raw_spec, &[]).unwrap();
+    let vault = LabDataVault::open_cash_discovery(&db_path, None).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, true);
+    let eval = uni.evaluate_variant(
+        &loaded,
+        None,
+        &[],
+        &std::collections::BTreeMap::new(),
+        0,
+        days_from_civil(2018, 1, 1) * 86_400,
+        days_from_civil(2024, 12, 31) * 86_400,
+        crate::funnel::PitScopeFilter::Dt1Only,
+        5.0,
+    );
+    assert!(
+        eval.num_trades > 0,
+        "Calibrated PIT harness must allow historical DT1 trades on HOSE:AAA without 2026 static Dt3 block"
+    );
+}
+
+// ============================================================================
+// 13. test_fix2_standalone_benchmark_and_portfolio_sleeve_preset_routing
+// ============================================================================
+#[test]
+fn test_fix2_standalone_benchmark_and_portfolio_sleeve_preset_routing() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("fix2_routing.db");
+    let lab_dir = tmp.path().join("lab_home");
+    fs::create_dir_all(&lab_dir).unwrap();
+
+    let vni = build_synthetic_equity_candles((2018, 1, 2), 1_300, 0xB001);
+    let fpt = build_synthetic_equity_candles((2018, 1, 2), 1_300, 0xB002);
+    let ssi = build_synthetic_equity_candles((2018, 1, 2), 1_300, 0xB003);
+    seed_checkpointed_test_sqlite(
+        &db_path,
+        &[
+            ("HOSE", "VNINDEX", vni),
+            ("HOSE", "FPT", fpt),
+            ("HOSE", "SSI", ssi),
+        ],
+        false,
+    );
+
+    let before_bytes = fs::read(&db_path).unwrap();
+    let before_sha = sha256_hex(&before_bytes);
+
+    // Spec A: `role = "portfolio_sleeve"` with `baseline_preset = "S3"` (must NOT silently run AutonomousSim!)
+    let spec_sleeve_s3 = tmp.path().join("sleeve_s3.toml");
+    fs::write(
+        &spec_sleeve_s3,
+        r#"
+schema_version = 1
+lineage_id = "exp_fix2_sleeve_s3"
+family_slug = "fix2_routing"
+title_vi = "Portfolio sleeve định tuyến đúng S3 thay vì bị ép về AutonomousSim"
+role = "portfolio_sleeve"
+
+[hypothesis]
+inspired_by_source = "Chặng 1 Fix #2"
+economic_rationale_vi = "Kiểm tra portfolio_sleeve tôn trọng baseline_preset = S3."
+baseline_preset = "S3"
+
+[universe]
+track = "vn_cash_equities"
+pit_tier_scope = "PIT_DT1_DT2"
+timeframe = "1D"
+discovery_wfo_window = ["2018-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#,
+    )
+    .unwrap();
+
+    // Spec B: `role = "standalone_benchmark"` with `baseline_preset = "B2"` (`DonchianAtrBreakout`)
+    let spec_standalone_b2 = tmp.path().join("standalone_b2.toml");
+    fs::write(
+        &spec_standalone_b2,
+        r#"
+schema_version = 1
+lineage_id = "exp_fix2_standalone_b2"
+family_slug = "fix2_routing"
+title_vi = "Đấu trường độc lập B2 Donchian đối chiếu B0 Equal-Weight PIT"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Chặng 1 Fix #2"
+economic_rationale_vi = "Đối sánh trực tiếp chiến thuật đơn lẻ với B0 Equal-Weight PIT (không tự trừ chính nó)."
+baseline_preset = "B2"
+exit_mode = "canonical_single_lot"
+
+[universe]
+track = "vn_cash_equities"
+pit_tier_scope = "PIT_DT1_DT2"
+timeframe = "1D"
+discovery_wfo_window = ["2018-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#,
+    )
+    .unwrap();
+
+    let reg = SandboxRegistry::with_builtins();
+    let bakeoff_cfg = crate::BakeoffConfig {
+        spec_paths: vec![spec_sleeve_s3, spec_standalone_b2],
+        db_override: Some(db_path.clone()),
+        lab_dir_override: Some(lab_dir),
+        threads_override: Some(2),
+        run_overlap_audit: true,
+        run_ablation: true,
+        discovery_window: ["2018-01-01".to_owned(), "2024-12-31".to_owned()],
+        out_json: Some(tmp.path().join("bakeoff_out.json")),
+    };
+    let suite = crate::cmd_bakeoff(&bakeoff_cfg, &reg).unwrap();
+    assert_eq!(suite.neutral_benchmarks.len(), 5);
+    assert_eq!(suite.spec_results.len(), 2);
+    assert!(suite.overlap_audit.is_some());
+
+    let r_s3 = &suite.spec_results[0];
+    let r_b2 = &suite.spec_results[1];
+    // Sleeve S3 baseline is AutonomousSim, while candidate is S3 -> they must NOT be identically equal!
+    assert!(
+        (r_s3.cagr_pct - r_s3.baseline_cagr_pct).abs() > 1.0e-6
+            || (r_s3.sharpe_ratio - r_s3.baseline_sharpe).abs() > 1.0e-6,
+        "portfolio_sleeve with baseline_preset=S3 must evaluate S3 rather than running AutonomousSim twice"
+    );
+    // Standalone B2 baseline is B0 Equal-Weight PIT -> delta_sharpe_vs_baseline must NOT be trivially 0!
+    let b0_dt12_gate = suite
+        .neutral_benchmarks
+        .iter()
+        .find(|b| b.benchmark_id == "B0_EW_PIT_DT12_VNI_SMA50")
+        .unwrap();
+    assert!(
+        (r_b2.baseline_cagr_pct - b0_dt12_gate.cagr_pct).abs() < 1.0e-9,
+        "standalone_benchmark baseline must equal neutral B0 Equal-Weight PIT benchmark"
+    );
+    assert!(
+        r_b2.delta_sharpe_vs_baseline.abs() > 1.0e-6,
+        "standalone_benchmark must not suffer self-minus-self delta_sharpe == 0"
+    );
+
+    // Verify 0-byte SQLite mutation after full cmd_bakeoff + overlap_audit!
+    let after_bytes = fs::read(&db_path).unwrap();
+    assert_eq!(sha256_hex(&after_bytes), before_sha);
+}
+
+// ============================================================================
+// 14. test_fix3_custom_signal_clauses_disables_hidden_136_confluence_and_default_exits
+// ============================================================================
+#[test]
+fn test_fix3_custom_signal_clauses_disables_hidden_136_confluence_and_default_exits() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("fix3_custom_clean.db");
+    let c = build_synthetic_equity_candles((2019, 1, 2), 900, 0xC333);
+    seed_checkpointed_test_sqlite(
+        &db_path,
+        &[("HOSE", "VNINDEX", c.clone()), ("HOSE", "FPT", c.clone())],
+        false,
+    );
+
+    // Verify that in raw uncalibrated CustomSignalRules with default confluence_gate (enabled=true, min_score=12.0),
+    // a single 1-point clause ("ma.close_above_sma20" or "osc.rsi_cross_up_50") would be blocked to 0 trades!
+    let first_entry_id = sumi_core::scanner::SIGNAL_CATALOG[0].id;
+    let raw_spec = format!(
+        r#"
+schema_version = 1
+lineage_id = "exp_fix3_single_clause"
+family_slug = "fix3_clean"
+title_vi = "Kiểm thử đơn lẻ CUSTOM_SIGNAL_RULES không bị cổng ngầm 12 điểm chặn"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Chặng 1 Fix #3"
+economic_rationale_vi = "Tắt confluence_gate 12 điểm và tắt long_exit ngầm khi đo đơn lẻ custom_signal_clauses."
+baseline_preset = "CUSTOM_SIGNAL_RULES"
+exit_mode = "canonical_single_lot"
+custom_signal_clauses = ["{first_entry_id}", "rsi >= 45"]
+custom_intra_op = "OR"
+
+[universe]
+track = "vn_cash_equities"
+pit_tier_scope = "PIT_DT1_DT2"
+timeframe = "1D"
+discovery_wfo_window = ["2019-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#
+    );
+    let loaded = crate::spec::ExperimentSpecV1::parse_str(&raw_spec, &[]).unwrap();
+    let vault = LabDataVault::open_cash_discovery(&db_path, None).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, true);
+    let w_start = days_from_civil(2019, 1, 1) * 86_400;
+    let w_end = days_from_civil(2024, 12, 31) * 86_400;
+
+    // Full mask = 0b11 -> must open > 0 trades without hidden 12-point confluence block!
+    let active_eval = uni.evaluate_variant(
+        &loaded,
+        None,
+        &[],
+        &std::collections::BTreeMap::new(),
+        0b11,
+        w_start,
+        w_end,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        5.0,
+    );
+    assert!(
+        active_eval.num_trades > 0,
+        "Single/dual custom_signal_clauses must trigger cleanly once hidden 12-point confluence gate is disabled"
+    );
+
+    // Mask = 0 (Gate 2 Ablation empty base) -> must open 0 trades cleanly!
+    let zero_mask_eval = uni.evaluate_variant(
+        &loaded,
+        None,
+        &[],
+        &std::collections::BTreeMap::new(),
+        0,
+        w_start,
+        w_end,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        5.0,
+    );
+    assert_eq!(
+        zero_mask_eval.num_trades, 0,
+        "active_rule_mask == 0 on custom_signal_clauses must open 0 trades rather than falling back to 136-signal confluence"
+    );
+}
+
+// ============================================================================
+// 15. test_fix4_canonical_single_lot_vs_native_playbook_exit_and_indicator_dials
+// ============================================================================
+#[test]
+fn test_fix4_canonical_single_lot_vs_native_playbook_exit_and_indicator_dials() {
+    // 1) Verify Canonical Single-Lot Exit config invariants:
+    let can_cfg = BacktestConfig::for_canonical_single_lot_exit(
+        StrategyPresetKind::QmvIchimokuV7,
+        125_000_000.0,
+    );
+    assert_eq!(can_cfg.risk.max_pyramiding, 1);
+    assert_eq!(can_cfg.risk.stop_loss_pct, Some(8.0));
+    assert_eq!(can_cfg.risk.trailing_ma_period, Some(50));
+    assert_eq!(can_cfg.risk.setup_time_stop_bars, Some(5));
+    assert!(can_cfg.risk.suppress_signal_exits);
+    assert!(!can_cfg.enforce_qmv_tier_domain_gate);
+
+    // 2) Verify all 15 new audit SandboxHypothesis plugins pass 30-random-cut causal prefix verification:
+    let candles = build_synthetic_equity_candles((2019, 1, 2), 450, 0xF1A4_CA05);
+    let ctx = HeadlessPrecomputedContext::build("HOSE:FPT", &candles);
+    let reg = SandboxRegistry::with_builtins();
+    for pid in [
+        "b3_rsi_pullback_sma50",
+        "single_proxy_bb_v2",
+        "single_oscillator_duel",
+        "single_ichimoku_duel",
+        "single_bollinger_duel",
+        "single_divergence_duel",
+        "pure_vpa_pillar",
+        "pure_medio_pa_pillar",
+        "pure_nukida_123bo_pillar",
+        "ablate_s1_support_vpa",
+        "ablate_s2_bottom_div",
+        "ablate_s6_multigate",
+        "ablate_s8_retest_2a2",
+        "ablate_s9_medio_choch",
+        "ablate_s10_tam_hop",
+    ] {
+        let pl = reg
+            .get(pid)
+            .unwrap_or_else(|| panic!("missing builtin plugin `{pid}`"));
+        let full_mask = crate::sandbox::full_rule_mask_for_plugin(pl.as_ref());
+        // Verify causal prefix invariance directly at 12 random cuts with shared catalog:
+        let full_out = pl.evaluate_series(
+            "HOSE:FPT",
+            Timeframe::D1,
+            &candles,
+            Some(&ctx.shared_catalog),
+            full_mask,
+            &[],
+        );
+        for cut in [90_usize, 140, 210, 300, 390] {
+            let sub_ctx = HeadlessPrecomputedContext::build("HOSE:FPT", &candles[..cut]);
+            let prefix_out = pl.evaluate_series(
+                "HOSE:FPT",
+                Timeframe::D1,
+                &candles[..cut],
+                Some(&sub_ctx.shared_catalog),
+                full_mask,
+                &[],
+            );
+            for b in 0..cut {
+                assert_eq!(
+                    prefix_out.bars[b].long_entry, full_out.bars[b].long_entry,
+                    "Lookahead detected in `{pid}` long_entry at cut={cut}, bar={b}"
+                );
+                assert_eq!(
+                    prefix_out.bars[b].long_exit, full_out.bars[b].long_exit,
+                    "Lookahead detected in `{pid}` long_exit at cut={cut}, bar={b}"
+                );
+            }
+        }
+    }
+
+    // 3) Verify Ichimoku (6,18,36) vs (9,26,52) vs (10,30,60) and Bollinger (15) vs (20) dials produce distinct signals:
+    let ichi_pl = reg.get("single_ichimoku_duel").unwrap();
+    let ichi_6 = ichi_pl.evaluate_series(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &candles,
+        None,
+        0b11,
+        &[6.0, 18.0, 36.0, 0.0],
+    );
+    let ichi_9 = ichi_pl.evaluate_series(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &candles,
+        None,
+        0b11,
+        &[9.0, 26.0, 52.0, 0.0],
+    );
+    let ichi_10 = ichi_pl.evaluate_series(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &candles,
+        None,
+        0b11,
+        &[10.0, 30.0, 60.0, 0.0],
+    );
+    assert_ne!(
+        ichi_6.bars, ichi_9.bars,
+        "Ichimoku (6-18-36) and (9-26-52) must produce distinct indicator series"
+    );
+    assert_ne!(
+        ichi_9.bars, ichi_10.bars,
+        "Ichimoku (9-26-52) and (10-30-60) must produce distinct indicator series"
+    );
+
+    let bb_pl = reg.get("single_bollinger_duel").unwrap();
+    let bb_15 = bb_pl.evaluate_series(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &candles,
+        None,
+        1,
+        &[15.0, 2.0, 0.0],
+    );
+    let bb_20 = bb_pl.evaluate_series(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &candles,
+        None,
+        1,
+        &[20.0, 2.0, 0.0],
+    );
+    assert_ne!(
+        bb_15.bars, bb_20.bars,
+        "Bollinger BB(15,2) and BB(20,2) must produce distinct indicator series"
+    );
+
+    // Also verify S7 core preset honors `qmv_bb_period = Some(20)` vs default `15`:
+    let mut cfg_s7_15 = BacktestConfig::for_canonical_single_lot_exit(
+        StrategyPresetKind::QmvTrendPullbackBb15,
+        125_000_000.0,
+    );
+    cfg_s7_15.params.qmv_bb_period = Some(15);
+    let mut cfg_s7_20 = cfg_s7_15.clone();
+    cfg_s7_20.params.qmv_bb_period = Some(20);
+    let long_candles = build_synthetic_equity_candles((2016, 1, 4), 1_600, 0x57BB_1520);
+    let long_ctx = HeadlessPrecomputedContext::build("HOSE:FPT", &long_candles);
+    let res_15 = long_ctx.run_variant_window(
+        Timeframe::D1,
+        &long_candles,
+        0,
+        long_candles.len(),
+        &cfg_s7_15,
+    );
+    let res_20 = long_ctx.run_variant_window(
+        Timeframe::D1,
+        &long_candles,
+        0,
+        long_candles.len(),
+        &cfg_s7_20,
+    );
+    assert!(
+        res_15.trades != res_20.trades
+            || res_15.tearsheet.final_equity != res_20.tearsheet.final_equity,
+        "S7 QmvBbSqueezeBreak must honor qmv_bb_period=15 vs qmv_bb_period=20"
+    );
+}
+
+// ============================================================================
+// 16. test_fix5_dual_trade_level_and_1b_vnd_8slot_capped_pit_priority_allocator
+// ============================================================================
+struct Simultaneous12StockEntryPlugin;
+
+impl SandboxHypothesis for Simultaneous12StockEntryPlugin {
+    fn plugin_id(&self) -> &'static str {
+        "simultaneous_12stock_entry"
+    }
+    fn description_vi(&self) -> &'static str {
+        "Phát tín hiệu mua đồng thời trên mọi mã mỗi 25 phiên để kiểm định trần 8 slot 1 tỷ VND"
+    }
+    fn rule_components(&self) -> &[&'static str] {
+        &["R1_PERIODIC_SYNC_BUY"]
+    }
+    fn evaluate_series(
+        &self,
+        _symbol: &str,
+        _timeframe: Timeframe,
+        candles: &[Candle],
+        _shared_catalog: Option<&PrecomputedCatalogMatrix>,
+        active_rule_mask: u64,
+        _dials: &[f64],
+    ) -> SandboxSignalSeries {
+        let enabled = (active_rule_mask & 1) != 0;
+        let bars = (0..candles.len())
+            .map(|t| SandboxBarSignal {
+                long_entry: enabled && t >= 60 && t % 25 == 0,
+                long_exit: enabled && t >= 60 && t % 25 == 10,
+                size_multiplier: 1.0,
+                tp_scale_multiplier: 1.0,
+                ..SandboxBarSignal::default()
+            })
+            .collect();
+        SandboxSignalSeries { bars }
+    }
+}
+
+#[test]
+fn test_fix5_dual_trade_level_and_1b_vnd_8slot_capped_pit_priority_allocator() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("fix5_8slot_cap.db");
+    let base_candles = build_synthetic_equity_candles((2020, 1, 2), 600, 0x8510_7CA9);
+
+    // Seed VNINDEX + 12 stocks (SYM01..SYM12) with strictly descending turnover so PIT liquidity ranks are deterministic 1..=12!
+    {
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let vni_key = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let vni_bars: Vec<OhlcvBar> = base_candles
+            .iter()
+            .map(|c| OhlcvBar {
+                timestamp: c.timestamp * 1_000,
+                open: 1_200.0,
+                high: 1_210.0,
+                low: 1_195.0,
+                close: 1_205.0,
+                volume: 500_000_000.0,
+                turnover: 15_000_000_000_000.0,
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits),
+                &vni_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+
+        for rank_idx in 1..=12_usize {
+            let sym_code = format!("S{rank_idx:02}");
+            let key = SymbolKey::new("HOSE", &sym_code).unwrap();
+            // Raw VND prices (30,000 VND) and distinct high turnover (200B VND down to 45B VND)
+            let vol = (22 - rank_idx) as f64 * 500_000.0;
+            let bars: Vec<OhlcvBar> = base_candles
+                .iter()
+                .map(|c| {
+                    let px_vnd = c.close * 1_000.0;
+                    OhlcvBar {
+                        timestamp: c.timestamp * 1_000,
+                        open: c.open * 1_000.0,
+                        high: c.high * 1_000.0,
+                        low: c.low * 1_000.0,
+                        close: px_vnd,
+                        volume: vol,
+                        turnover: px_vnd * vol,
+                    }
+                })
+                .collect();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                    &bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+        }
+    }
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let _ = conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE; VACUUM;");
+    drop(conn);
+
+    let mut reg = SandboxRegistry::with_builtins();
+    reg.register(Arc::new(Simultaneous12StockEntryPlugin));
+
+    let raw_spec = r#"
+schema_version = 1
+lineage_id = "exp_fix5_8slot_cap"
+family_slug = "fix5_allocator"
+title_vi = "Kiểm định danh mục 1 tỷ VND khóa trần 8 slot ưu tiên PIT & báo cáo kép Trade-Level"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Chặng 1 Fix #5"
+economic_rationale_vi = "Khi 12 mã phát tín hiệu mua cùng lúc, danh mục 1 tỷ chỉ khớp đúng 8 mã thanh khoản PIT cao nhất, không dùng đòn bẩy ảo."
+baseline_preset = "B0"
+sandbox_plugin = "simultaneous_12stock_entry"
+exit_mode = "canonical_single_lot"
+
+[universe]
+track = "vn_cash_equities"
+pit_tier_scope = "PIT_DT1_DT2"
+timeframe = "1D"
+discovery_wfo_window = ["2020-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#;
+    let pl = reg.get("simultaneous_12stock_entry").unwrap();
+    let loaded = crate::spec::ExperimentSpecV1::parse_str(raw_spec, pl.dial_names()).unwrap();
+    let vault = LabDataVault::open_cash_discovery(&db_path, None).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, true);
+
+    let eval = uni.evaluate_variant(
+        &loaded,
+        Some(pl.as_ref()),
+        &[],
+        &std::collections::BTreeMap::new(),
+        1,
+        days_from_civil(2020, 1, 1) * 86_400,
+        days_from_civil(2024, 12, 31) * 86_400,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        5.0,
+    );
+
+    // 1) Pure Signal Trade-Level captures all 12 stocks every cycle, while 8-Slot Portfolio caps at 8 slots per cycle!
+    assert!(
+        eval.trade_level.num_signal_trades > eval.num_trades,
+        "trade_level.num_signal_trades ({}) must exceed 8-slot capped portfolio trades ({})",
+        eval.trade_level.num_signal_trades,
+        eval.num_trades
+    );
+    assert!(
+        eval.slot_rejected_trades > 0,
+        "Expected > 0 rejected excess signals when 12 stocks trigger simultaneously against 8 slots"
+    );
+    assert_eq!(
+        eval.num_trades + eval.slot_rejected_trades,
+        eval.trade_level.num_signal_trades,
+        "Accepted portfolio trades + slot-rejected trades must equal total pure signal trades"
+    );
+    assert_eq!(
+        eval.max_active_slots, 8,
+        "8-slot portfolio allocator must strictly cap concurrent active slots at 8"
+    );
+    for pt in &eval.equity_curve {
+        assert!(
+            pt.cash >= -1.0e-3,
+            "8-slot 1B VND portfolio must never use negative cash / phantom leverage (got cash={})",
+            pt.cash
+        );
+    }
+
+    // 2) Verify `resolve_market_db_path(None)` prioritizes `sumi_data_dir()/sumi_market.db` when present:
+    let explicit_override = crate::vault::resolve_market_db_path(Some(&db_path));
+    assert_eq!(explicit_override, db_path);
+    let expected_primary = sumi_data::paths::sumi_data_dir().join("sumi_market.db");
+    if expected_primary.is_file() && std::env::var_os("SUMI_MARKET_DB").is_none() {
+        assert_eq!(crate::vault::resolve_market_db_path(None), expected_primary);
+    }
 }

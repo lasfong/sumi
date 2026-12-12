@@ -2,6 +2,7 @@
 
 pub mod ablation;
 pub mod backfill;
+pub mod bakeoff;
 pub mod bootstrap;
 pub mod bundle;
 pub mod dsr;
@@ -42,6 +43,10 @@ use crate::spec::{ExperimentRole, ExperimentSpecV1, LoadedSpec, UniverseTrack};
 use crate::vault::{
     LabDataVault, SEALED_EQUITY_HOLDOUT_START_MS, compute_derivatives_holdout_start_ms,
     holdout_seal, parse_ymd_end_inclusive_ms, parse_ymd_start_ms, resolve_market_db_path,
+};
+pub use bakeoff::{
+    BakeoffConfig, BakeoffSpecResultRow, BakeoffSuiteReport, NeutralBenchmarkRow,
+    ProxyBbOverlapAuditReport, cmd_bakeoff, collect_spec_paths_from_dir,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,7 +331,9 @@ pub fn cmd_ablate(
             .collect()
     } else if !loaded.spec.hypothesis.custom_signal_clauses.is_empty() {
         loaded.spec.hypothesis.custom_signal_clauses.clone()
-    } else if loaded.spec.role == ExperimentRole::PortfolioSleeve {
+    } else if loaded.spec.role == ExperimentRole::PortfolioSleeve
+        && loaded.spec.is_autonomous_sim_preset()
+    {
         vec![
             "U1_DELIST_AUDIT".to_owned(),
             "U2_SUPER_STOCK_BREAKOUT".to_owned(),

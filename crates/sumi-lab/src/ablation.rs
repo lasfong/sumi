@@ -1,7 +1,114 @@
 use serde::{Deserialize, Serialize};
-use sumi_core::backtest::BacktestEquityPoint;
+use sumi_core::backtest::{BacktestEquityPoint, BacktestTrade};
+
+/// Pure trade-level performance diagnostics computed across the complete causal signal pool (`Fix 5A`),
+/// independent of portfolio slot saturation (`8`-slot cap).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradeLevelMetrics {
+    pub num_signal_trades: usize,
+    pub win_rate_pct: f64,
+    pub avg_net_return_pct: f64,
+    pub median_net_return_pct: f64,
+    pub profit_factor: f64,
+    pub mean_bars_held: f64,
+    pub median_bars_held: f64,
+    pub cost_to_gross_edge_pct: f64,
+}
+
+impl Default for TradeLevelMetrics {
+    fn default() -> Self {
+        Self {
+            num_signal_trades: 0,
+            win_rate_pct: 0.0,
+            avg_net_return_pct: 0.0,
+            median_net_return_pct: 0.0,
+            profit_factor: 0.0,
+            mean_bars_held: 0.0,
+            median_bars_held: 0.0,
+            cost_to_gross_edge_pct: 999.9,
+        }
+    }
+}
+
+impl TradeLevelMetrics {
+    #[must_use]
+    pub fn from_trades(trades: &[BacktestTrade]) -> Self {
+        if trades.is_empty() {
+            return Self::default();
+        }
+        let n = trades.len();
+        let mut wins = 0_usize;
+        let mut sum_ret = 0.0_f64;
+        let mut sum_bars = 0_usize;
+        let mut pos_net = 0.0_f64;
+        let mut neg_net_abs = 0.0_f64;
+        let mut sum_gross = 0.0_f64;
+        let mut sum_costs = 0.0_f64;
+        let mut rets = Vec::with_capacity(n);
+        let mut bars = Vec::with_capacity(n);
+
+        for tr in trades {
+            if tr.net_pnl > 1.0e-9 {
+                wins += 1;
+                pos_net += tr.net_pnl;
+            } else if tr.net_pnl < -1.0e-9 {
+                neg_net_abs += tr.net_pnl.abs();
+            }
+            sum_ret += tr.return_pct;
+            sum_bars += tr.bars_held;
+            sum_gross += tr.gross_pnl;
+            sum_costs += tr.entry_fee + tr.exit_fee + tr.exit_tax;
+            rets.push(if tr.return_pct.is_finite() {
+                tr.return_pct
+            } else {
+                0.0
+            });
+            bars.push(tr.bars_held as f64);
+        }
+
+        rets.sort_by(f64::total_cmp);
+        bars.sort_by(f64::total_cmp);
+        let median_of = |sorted: &[f64]| -> f64 {
+            let mid = sorted.len() / 2;
+            if sorted.len().is_multiple_of(2) {
+                0.5 * (sorted[mid - 1] + sorted[mid])
+            } else {
+                sorted[mid]
+            }
+        };
+
+        let pf = if neg_net_abs > 1.0e-9 {
+            pos_net / neg_net_abs
+        } else if pos_net > 1.0e-9 {
+            9.99
+        } else {
+            0.0
+        };
+        let cost_pct = if sum_gross > 1.0e-6 {
+            ((sum_costs / sum_gross) * 100.0).min(999.9)
+        } else {
+            999.9
+        };
+
+        Self {
+            num_signal_trades: n,
+            win_rate_pct: (wins as f64 / n as f64) * 100.0,
+            avg_net_return_pct: sum_ret / (n as f64),
+            median_net_return_pct: median_of(&rets),
+            profit_factor: pf,
+            mean_bars_held: sum_bars as f64 / (n as f64),
+            median_bars_held: median_of(&bars),
+            cost_to_gross_edge_pct: cost_pct,
+        }
+    }
+}
 
 /// Standardized evaluation snapshot of a single `(dials, active_rule_mask)` run on a window/tier slice.
+///
+/// Primary portfolio fields (`num_trades`, `realized_net_profit`, `total_return_pct`, `cagr_pct`, `max_drawdown_pct`,
+/// `sharpe_ratio`, `profit_factor`) reflect **(B) the unleveraged `1 tỷ VND` `8-Slot` Capped Capital Portfolio**
+/// (`125 triệu VND/slot` initial, deterministic causal `PIT` liquidity rank priority), while `trade_level` reports
+/// **(A) Pure Unconstrained Trade-Level Metrics** across all valid `PIT` signals (`Fix 5`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariantEvalSummary {
     pub num_trades: usize,
@@ -20,6 +127,14 @@ pub struct VariantEvalSummary {
     pub dt1_net_profit: f64,
     pub dt2_net_profit: f64,
     pub daily_circuit_breaker_violations: usize,
+    #[serde(default)]
+    pub trade_level: TradeLevelMetrics,
+    #[serde(default)]
+    pub slot_rejected_trades: usize,
+    #[serde(default)]
+    pub avg_active_slots: f64,
+    #[serde(default)]
+    pub max_active_slots: usize,
     #[serde(skip)]
     pub bar_returns: Vec<f64>,
     #[serde(skip)]
@@ -44,6 +159,10 @@ impl Default for VariantEvalSummary {
             dt1_net_profit: 0.0,
             dt2_net_profit: 0.0,
             daily_circuit_breaker_violations: 0,
+            trade_level: TradeLevelMetrics::default(),
+            slot_rejected_trades: 0,
+            avg_active_slots: 0.0,
+            max_active_slots: 0,
             bar_returns: Vec::new(),
             equity_curve: Vec::new(),
         }

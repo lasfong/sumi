@@ -1544,6 +1544,23 @@ fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_shee
         raw_conn
             .execute_batch(
                 "PRAGMA user_version = 3;
+                 DELETE FROM bars WHERE timestamp_ms > 1796083200000;
+                 UPDATE series_meta
+                 SET latest_ms = COALESCE((
+                         SELECT MAX(b.timestamp_ms) FROM bars b
+                         WHERE b.exchange = series_meta.exchange
+                           AND b.symbol = series_meta.symbol
+                           AND b.interval = series_meta.interval
+                           AND b.adjustment = series_meta.adjustment
+                     ), 0),
+                     bar_count = (
+                         SELECT COUNT(*) FROM bars b
+                         WHERE b.exchange = series_meta.exchange
+                           AND b.symbol = series_meta.symbol
+                           AND b.interval = series_meta.interval
+                           AND b.adjustment = series_meta.adjustment
+                     )
+                 WHERE latest_ms > 1796083200000;
                  UPDATE bars
                  SET open = open * 1.023, high = high * 1.023, low = low * 1.023, close = 46649.0, source = 'cafef_spliced'
                  WHERE exchange = 'HOSE' AND symbol = 'FPT' AND interval = '1D'

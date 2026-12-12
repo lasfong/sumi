@@ -6,7 +6,8 @@ use sumi_lab::error::LabResult;
 use sumi_lab::sandbox::SandboxRegistry;
 use sumi_lab::vault::resolve_market_db_path;
 use sumi_lab::{
-    cmd_ablate, cmd_ledger, cmd_promote, cmd_register, cmd_run, cmd_unseal_holdout, cmd_verify_cli,
+    BakeoffConfig, cmd_ablate, cmd_bakeoff, cmd_ledger, cmd_promote, cmd_register, cmd_run,
+    cmd_unseal_holdout, cmd_verify_cli, collect_spec_paths_from_dir,
 };
 
 fn main() -> ExitCode {
@@ -195,6 +196,113 @@ fn dispatch(args: &[String], json_out: bool) -> LabResult<()> {
                 }
             }
         }
+        "bakeoff" => {
+            let db_override = flag_value(rest, "--db").map(PathBuf::from);
+            let lab_dir_override = flag_value(rest, "--lab-dir").map(PathBuf::from);
+            let out_json = flag_value(rest, "--out-json").map(PathBuf::from);
+            let run_overlap_audit = rest.iter().any(|a| a == "--overlap-audit");
+            let run_ablation = rest.iter().any(|a| a == "--with-ablation");
+            let threads_override = match flag_value(rest, "--threads") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    sumi_lab::error::LabError::InvalidSpec(format!("invalid --threads `{raw}`"))
+                })?),
+                None => None,
+            };
+            let mut spec_paths = Vec::new();
+            if let Some(dir_str) = flag_value(rest, "--spec-dir") {
+                spec_paths.extend(collect_spec_paths_from_dir(std::path::Path::new(&dir_str))?);
+            }
+            if let Some(raw_specs) = flag_value(rest, "--specs") {
+                for tok in raw_specs
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    spec_paths.push(PathBuf::from(tok));
+                }
+            }
+            if let Some(single_spec) = flag_value(rest, "--spec") {
+                spec_paths.push(PathBuf::from(single_spec));
+            }
+            spec_paths.sort();
+            spec_paths.dedup();
+
+            let cfg = BakeoffConfig {
+                spec_paths,
+                db_override,
+                lab_dir_override,
+                threads_override,
+                run_overlap_audit,
+                run_ablation,
+                discovery_window: ["2010-01-01".to_owned(), "2024-12-31".to_owned()],
+                out_json,
+            };
+            let rep = cmd_bakeoff(&cfg, &registry)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "=== ĐẤU TRƯỜNG BAKEOFF DISCOVERY ({}..{}, {} mã PIT, {} ms) ===",
+                    rep.discovery_window[0],
+                    rep.discovery_window[1],
+                    rep.total_symbols_in_pit_universe,
+                    rep.elapsed_ms
+                );
+                println!(
+                    "Kho dữ liệu: {} (SHA-256: {})",
+                    rep.db_path, rep.dataset_sha256
+                );
+                println!("\n[1] BENCHMARKS TRUNG LẬP:");
+                for b in &rep.neutral_benchmarks {
+                    println!(
+                        "  • {:<26} | CAGR={:+6.2}% | Sharpe={:5.2} | MaxDD={:5.1}% | OOS_CAGR={:+6.2}% | 2022_DD={:5.1}%",
+                        b.benchmark_id,
+                        b.cagr_pct,
+                        b.sharpe_ratio,
+                        b.max_drawdown_pct,
+                        b.stitched_5fold_oos_cagr_pct,
+                        b.crisis_2022_max_dd_pct
+                    );
+                }
+                if !rep.spec_results.is_empty() {
+                    println!("\n[2] KẾT QUẢ ĐỐI SÁNH ({} SPECS):", rep.spec_results.len());
+                    for r in &rep.spec_results {
+                        println!(
+                            "  • {:<34} [{}] | Port(N={:<4} Rej={:<4} CAGR={:+6.2}% SR={:5.2} DD={:5.1}%) | Trade(N={:<5} WR={:4.1}% Avg={:+5.2}% PF={:4.2}) | OOS_CAGR={:+6.2}% | Gate={}",
+                            r.lineage_id,
+                            r.exit_mode.as_str(),
+                            r.portfolio_num_trades,
+                            r.slot_rejected_trades,
+                            r.cagr_pct,
+                            r.sharpe_ratio,
+                            r.max_drawdown_pct,
+                            r.trade_level.num_signal_trades,
+                            r.trade_level.win_rate_pct,
+                            r.trade_level.avg_net_return_pct,
+                            r.trade_level.profit_factor,
+                            r.stitched_oos_cagr_pct.unwrap_or(0.0),
+                            if r.passed_pre_holdout {
+                                "PASS 0..6".to_owned()
+                            } else {
+                                format!("KILL G{}", r.failed_gate.unwrap_or(1))
+                            }
+                        );
+                    }
+                }
+                if let Some(ref ov) = rep.overlap_audit {
+                    println!(
+                        "\n[3] KIỂM TOÁN TRÙNG LẶP PROXYBB V2 ({} mã · {} phiên PIT DT1/DT2):",
+                        ov.total_symbols_evaluated, ov.total_pit_dt12_symbol_days
+                    );
+                    for c in &ov.continuous_correlations {
+                        println!(
+                            "  • r({:<22}, {:<26}) = {:+.4} (n={})",
+                            c.proxy_bb_metric, c.classical_metric, c.pearson_r, c.sample_bars
+                        );
+                    }
+                }
+            }
+        }
         "unseal-holdout" => {
             let lineage = flag_value(rest, "--lineage").ok_or_else(|| {
                 sumi_lab::error::LabError::InvalidSpec("missing --lineage <id>".to_owned())
@@ -309,6 +417,7 @@ USAGE:
   sumi-lab register --spec <path.toml> [--lab-dir <dir>] [--json]
   sumi-lab run --spec <path.toml> [--threads <N>] [--db <path>] [--lab-dir <dir>] [--json]
   sumi-lab ablate --spec <path.toml> [--db <path>] [--lab-dir <dir>] [--json]
+  sumi-lab bakeoff [--spec-dir <dir>] [--specs <p1,p2>] [--spec <path.toml>] [--with-ablation] [--overlap-audit] [--out-json <path>] [--threads <N>] [--db <path>] [--lab-dir <dir>] [--json]
   sumi-lab unseal-holdout --lineage <id> --candidate-sha256 <hex> [--allow-contaminated-rerun] [--db <path>] [--lab-dir <dir>] [--json]
   sumi-lab verify --bundle <bundle_dir> [--db <path>] [--no-replay] [--json]
   sumi-lab promote --bundle <bundle_dir> [--data-dir <sumi_data_dir>] [--lab-dir <dir>] [--json]"

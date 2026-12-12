@@ -358,8 +358,20 @@ pub struct StrategyParams {
     pub qmv_div_osc: u8,
     /// S2 candle confirmation (`0 = Close > PrevClose`, `1 = Bullish Pattern / Spring`).
     pub qmv_confirm_mode: u8,
-    /// S3 Ichimoku variant (`0 = QMV V7 6-18-36`, `1 = QMV Short 3-6-18`, `2 = Classic 9-26-52`).
+    /// S3 Ichimoku variant (`0 = QMV V7 6-18-36`, `1 = QMV Short 3-6-18`, `2 = Classic 9-26-52`, `3 = Modern 5-Day 10-30-60`).
     pub qmv_ichi_variant: u8,
+    /// Optional explicit Ichimoku Tenkan-sen override (`Some(6 | 9 | 10)`).
+    #[serde(default)]
+    pub ichi_tenkan: Option<usize>,
+    /// Optional explicit Ichimoku Kijun-sen & displacement override (`Some(18 | 26 | 30)`).
+    #[serde(default)]
+    pub ichi_kijun: Option<usize>,
+    /// Optional explicit Ichimoku Senkou Span B override (`Some(36 | 52 | 60)`).
+    #[serde(default)]
+    pub ichi_senkou_b: Option<usize>,
+    /// Optional Bollinger lookback override for `S7` (`None` = canonical `15`; `Some(20)` = classic `BB(20,2)` comparison).
+    #[serde(default)]
+    pub qmv_bb_period: Option<usize>,
     /// S4 ProxyBB Z-50 horizon pair (`0 = T+ 03+05`, `1 = T++ 05+10`, `2 = Swing 10+20`).
     pub qmv_flow_horizon_pair: u8,
     /// S4 low turn-up zone (`20..=35`).
@@ -413,6 +425,10 @@ impl Default for StrategyParams {
             qmv_div_osc: 0,
             qmv_confirm_mode: 0,
             qmv_ichi_variant: 0,
+            ichi_tenkan: None,
+            ichi_kijun: None,
+            ichi_senkou_b: None,
+            qmv_bb_period: None,
             qmv_flow_horizon_pair: 1,
             qmv_flow_low_zone: 30.0,
             qmv_flow_high_zone: 75.0,
@@ -500,7 +516,11 @@ impl StrategyParams {
         self.qmv_trail_mode = self.qmv_trail_mode.min(2);
         self.qmv_div_osc = self.qmv_div_osc.min(3);
         self.qmv_confirm_mode = self.qmv_confirm_mode.min(1);
-        self.qmv_ichi_variant = self.qmv_ichi_variant.min(2);
+        self.qmv_ichi_variant = self.qmv_ichi_variant.min(3);
+        self.ichi_tenkan = self.ichi_tenkan.map(|v| v.clamp(2, 250));
+        self.ichi_kijun = self.ichi_kijun.map(|v| v.clamp(3, 250));
+        self.ichi_senkou_b = self.ichi_senkou_b.map(|v| v.clamp(4, 500));
+        self.qmv_bb_period = self.qmv_bb_period.map(|v| v.clamp(5, 200));
         self.qmv_flow_horizon_pair = self.qmv_flow_horizon_pair.min(2);
         if !self.qmv_flow_low_zone.is_finite() {
             self.qmv_flow_low_zone = 30.0;
@@ -579,12 +599,23 @@ impl StrategyParams {
                 format!("{osc}+{cfm}")
             }
             StrategyPresetKind::QmvIchimokuV7 => {
-                let v = match self.qmv_ichi_variant {
-                    1 => "Ichi(3-6-18)",
-                    2 => "Ichi(9-26-52)",
-                    _ => "IchiQMV(6-18-36)",
-                };
-                format!("{v}·RVOL>={:.1}", self.qmv_rvol_confirm)
+                if self.ichi_tenkan.is_some()
+                    || self.ichi_kijun.is_some()
+                    || self.ichi_senkou_b.is_some()
+                {
+                    let tk = self.ichi_tenkan.unwrap_or(6);
+                    let kj = self.ichi_kijun.unwrap_or(tk * 3);
+                    let sb = self.ichi_senkou_b.unwrap_or(kj * 2);
+                    format!("Ichi({tk}-{kj}-{sb})·RVOL>={:.1}", self.qmv_rvol_confirm)
+                } else {
+                    let v = match self.qmv_ichi_variant {
+                        1 => "Ichi(3-6-18)",
+                        2 => "Ichi(9-26-52)",
+                        3 => "Ichi(10-30-60)",
+                        _ => "IchiQMV(6-18-36)",
+                    };
+                    format!("{v}·RVOL>={:.1}", self.qmv_rvol_confirm)
+                }
             }
             StrategyPresetKind::QmvDualCycleFlow => {
                 let hp = match self.qmv_flow_horizon_pair {
@@ -616,7 +647,11 @@ impl StrategyParams {
                 }
             ),
             StrategyPresetKind::QmvTrendPullbackBb15 => {
-                format!("BB(15,2)·Dip2·RVOL>={:.1}", self.qmv_rvol_confirm)
+                let bp = self.qmv_bb_period.unwrap_or(15);
+                format!(
+                    "BB({bp},{:.1})·Dip2·RVOL>={:.1}",
+                    self.bb_std_mult, self.qmv_rvol_confirm
+                )
             }
             StrategyPresetKind::QmvBreakoutRetest2A2 => {
                 format!("Retest2A2·RVOL>={:.1}", self.qmv_rvol_confirm)
@@ -685,6 +720,10 @@ pub struct StopTakeConfig {
     /// Number of subsequent bars (`1..=5`) a causal `Limit Touch-Line` buy order stays active when `Open[T+1]` gaps `> max_entry_gap_up_pct`.
     #[serde(default)]
     pub limit_retest_touch_bars: u8,
+    /// When `true`, suppresses strategy-specific `long_exit / short_exit / reversal` triggers so a standardized
+    /// exit harness (`SL -8% + Trailing SMA50 + Time-stop T+5`) can isolate pure entry-signal alpha.
+    #[serde(default)]
+    pub suppress_signal_exits: bool,
 }
 
 impl Default for StopTakeConfig {
@@ -713,6 +752,7 @@ impl Default for StopTakeConfig {
             hybrid_core_trend_half: false,
             max_entry_gap_up_pct: None,
             limit_retest_touch_bars: 0,
+            suppress_signal_exits: false,
         }
     }
 }
@@ -1662,6 +1702,54 @@ impl BacktestConfig {
             }
             _ => {}
         }
+        cfg.sanitize();
+        cfg
+    }
+
+    /// Builds the standardized **Canonical Single-Lot Exit Harness** (`sumi-lab` Entry-Attribution Arena):
+    /// - Single lot (`max_pyramiding = 1`, no 3-tranche scale-in or `Cut 1/2` rescue, no `2/3-wave` or `1.5%` ATO gap gate).
+    /// - Vietnam historical settlement (`T+3` pre-`2022-08-29` -> `T+2` post-`2022-08-29`, `100`-share board lot,
+    ///   `15 bps` commission, `10 bps` sell tax, ceiling/floor locks).
+    /// - Uniform protective exit across ALL presets & single indicators: `SL -8%`, `Trailing SMA(50)`, `Time-stop T+5`,
+    ///   with `suppress_signal_exits = true` and `enforce_qmv_tier_domain_gate = false` (governed by historical `PIT`).
+    #[must_use]
+    pub fn for_canonical_single_lot_exit(preset: StrategyPresetKind, initial_cash: f64) -> Self {
+        let mut cfg = Self {
+            preset,
+            initial_cash,
+            commission_bps: 15.0,
+            tax_sell_bps: 10.0,
+            slippage_bps: 5.0,
+            lot_step: 100.0,
+            in_sample_split_pct: None,
+            enforce_vn_microstructure: true,
+            enforce_qmv_tier_domain_gate: false,
+            min_entry_avg_vol_20: 10_000.0,
+            ..Self::default()
+        };
+        cfg.risk.stop_loss_pct = Some(8.0);
+        cfg.risk.stop_loss_atr_mult = None;
+        cfg.risk.take_profit_pct = None;
+        cfg.risk.take_profit_rr_mult = None;
+        cfg.risk.trailing_stop_atr_mult = None;
+        cfg.risk.max_holding_bars = None;
+        cfg.risk.min_holding_bars = 2;
+        cfg.risk.support_stop_lookback = None;
+        cfg.risk.qmv_wave_trailing_2_3 = false;
+        cfg.risk.max_pyramiding = 1;
+        cfg.risk.scale_out_pct = None;
+        cfg.risk.tp1_pct = None;
+        cfg.risk.trailing_ma_period = Some(50);
+        cfg.risk.trailing_kijun_period = None;
+        cfg.risk.min_pretrade_rr = None;
+        cfg.risk.setup_time_stop_bars = Some(5);
+        cfg.risk.cut_half_rescue_on_support_break = false;
+        cfg.risk.medio_keylevel_trailing = false;
+        cfg.risk.auto_breakeven_at_1r = false;
+        cfg.risk.hybrid_core_trend_half = false;
+        cfg.risk.max_entry_gap_up_pct = None;
+        cfg.risk.limit_retest_touch_bars = 0;
+        cfg.risk.suppress_signal_exits = true;
         cfg.sanitize();
         cfg
     }

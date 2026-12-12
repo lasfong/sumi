@@ -18,6 +18,7 @@ pub enum ExperimentRole {
     PortfolioSleeve,
     RuleOrKt01Filter,
     DerivativesS11,
+    StandaloneBenchmark,
 }
 
 impl ExperimentRole {
@@ -27,6 +28,28 @@ impl ExperimentRole {
             Self::PortfolioSleeve => "portfolio_sleeve",
             Self::RuleOrKt01Filter => "rule_or_kt01_filter",
             Self::DerivativesS11 => "derivatives_s11",
+            Self::StandaloneBenchmark => "standalone_benchmark",
+        }
+    }
+}
+
+/// Standardized exit execution harness separating entry-signal quality from playbook trade-management alpha (`Fix 4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitHarnessMode {
+    /// Native QMV / Preset exit (`3`-lot pyramiding, `2/3`-wave + `50%` Core SMA50, `1.5%` ATO gap gate, and preset signal exits).
+    #[default]
+    NativePlaybook,
+    /// Standardized single-lot entry-attribution harness (`1` lot, `T+3 -> T+2`, `SL -8%`, `Trailing SMA50`, `Time-stop T+5`, no preset signal exit).
+    CanonicalSingleLot,
+}
+
+impl ExitHarnessMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativePlaybook => "native_playbook",
+            Self::CanonicalSingleLot => "canonical_single_lot",
         }
     }
 }
@@ -72,6 +95,18 @@ pub struct HypothesisSection {
     pub sandbox_plugin: Option<String>,
     #[serde(default)]
     pub custom_signal_clauses: Vec<String>,
+    #[serde(default)]
+    pub exit_mode: ExitHarnessMode,
+    #[serde(default)]
+    pub use_vnindex_gate: Option<bool>,
+    #[serde(default)]
+    pub custom_intra_op: Option<String>,
+    #[serde(default)]
+    pub custom_exit_clauses: Vec<String>,
+    #[serde(default)]
+    pub custom_confluence_gate_min_score: Option<f64>,
+    #[serde(default)]
+    pub disable_preset_signal_exit: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,6 +400,35 @@ impl ExperimentSpecV1 {
         Ok(axes)
     }
 
+    /// Returns `true` ONLY when `baseline_preset` explicitly requests the multi-playbook `AutonomousTraderSim`
+    /// (`"AUTONOMOUS_SIM" | "AUTONOMOUS_TRADER_SIM" | "CAND_C" | "V321_UNIFIED"` or blank), never hijacking `S1..S10`!
+    #[must_use]
+    pub fn is_autonomous_sim_preset(&self) -> bool {
+        let p = self.hypothesis.baseline_preset.trim().to_ascii_uppercase();
+        p.is_empty()
+            || matches!(
+                p.as_str(),
+                "AUTONOMOUS"
+                    | "AUTONOMOUS_SIM"
+                    | "AUTONOMOUS_TRADER_SIM"
+                    | "CAND_C"
+                    | "V321_UNIFIED"
+            )
+    }
+
+    /// Returns `true` when `baseline_preset` explicitly designates the neutral `B0` Equal-Weight PIT benchmark.
+    #[must_use]
+    pub fn is_equal_weight_pit_benchmark_preset(&self) -> bool {
+        matches!(
+            self.hypothesis
+                .baseline_preset
+                .trim()
+                .to_ascii_uppercase()
+                .as_str(),
+            "B0" | "EQUAL_WEIGHT_PIT" | "EW_PIT" | "B0_EQUAL_WEIGHT"
+        )
+    }
+
     /// Resolves `baseline_preset` string to a `sumi-core` [`StrategyPresetKind`] when applicable.
     #[must_use]
     pub fn resolve_core_preset(&self) -> StrategyPresetKind {
@@ -375,6 +439,22 @@ impl ExperimentSpecV1 {
             .to_ascii_uppercase()
             .as_str()
         {
+            "B1" | "SMA_EMA" | "SMA_EMA_TREND_CROSS" | "SMAEMATRENDCROSS" => {
+                StrategyPresetKind::SmaEmaTrendCross
+            }
+            "B2" | "DONCHIAN" | "DONCHIAN_ATR_BREAKOUT" | "DONCHIANATRBREAKOUT" => {
+                StrategyPresetKind::DonchianAtrBreakout
+            }
+            "B3" | "RSI" | "RSI_MEAN_REVERSION" | "RSIMEANREVERSION" => {
+                StrategyPresetKind::RsiMeanReversion
+            }
+            "MACD" | "MACD_MOMENTUM" | "MACDMOMENTUM" => StrategyPresetKind::MacdMomentum,
+            "BB_SQUEEZE" | "BOLLINGER_SQUEEZE_BREAKOUT" | "BOLLINGERSQUEEZEBREAKOUT" => {
+                StrategyPresetKind::BollingerSqueezeBreakout
+            }
+            "RSI_BB" | "RSI_BOLLINGER_CONFLUENCE" | "RSIBOLLINGERCONFLUENCE" => {
+                StrategyPresetKind::RsiBollingerConfluence
+            }
             "S1" | "QMV_SUPPORT_VPA" => StrategyPresetKind::QmvSupportVpa,
             "S2" | "QMV_SAFE_BOTTOM_DIV" => StrategyPresetKind::QmvSafeBottomDiv,
             "S3" | "QMV_ICHIMOKU_V7" => StrategyPresetKind::QmvIchimokuV7,
@@ -390,16 +470,6 @@ impl ExperimentSpecV1 {
             "S11" | "PA_TWO_WAY_DERIVATIVES" => StrategyPresetKind::PaTwoWayDerivatives,
             "CUSTOM" | "CUSTOM_SIGNAL_RULES" | "CUSTOMSIGNALRULES" => {
                 StrategyPresetKind::CustomSignalRules
-            }
-            "DONCHIAN" | "DONCHIAN_ATR_BREAKOUT" | "DONCHIANATRBREAKOUT" => {
-                StrategyPresetKind::DonchianAtrBreakout
-            }
-            "RSI" | "RSI_MEAN_REVERSION" | "RSIMEANREVERSION" => {
-                StrategyPresetKind::RsiMeanReversion
-            }
-            "MACD" | "MACD_MOMENTUM" | "MACDMOMENTUM" => StrategyPresetKind::MacdMomentum,
-            "BB_SQUEEZE" | "BOLLINGER_SQUEEZE_BREAKOUT" | "BOLLINGERSQUEEZEBREAKOUT" => {
-                StrategyPresetKind::BollingerSqueezeBreakout
             }
             _ => StrategyPresetKind::UnifiedTamHop123Bo,
         }
