@@ -1234,6 +1234,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     for (const spec of pane.indicators) {
       const isYumekoRealInd =
         spec.name === 'QMV_STOCK_BB' ||
+        spec.name === 'QMV_BLACKBOX_PROXY' ||
         spec.name === 'QMV_ACTIVE_MONEY' ||
         spec.name === 'QMV_FOREIGN_FLOW'
       const isFinInd =

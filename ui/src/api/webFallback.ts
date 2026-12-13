@@ -954,6 +954,8 @@ export const webFallbackApi = {
 
   runBacktest(input: StrategyBacktestInput): StrategyBacktestResponse {
     const presetLabels: Record<StrategyBacktestInput['preset'], string> = {
+      sumi_v4_pa_vp_vpa:
+        'Sumi v4 Chủ Lực · PA Flip-Zone ≤2 Chạm × Rolling VP60 × VPA Tiết Cung (Native BB v4.1)',
       qmv_s1: 'QMV S1 — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)',
       qmv_s2: 'QMV S2 — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)',
       qmv_s3: 'QMV S3 — Xu Hướng Mây Ichimoku V7 (6-18-36)',
@@ -1240,16 +1242,16 @@ export const webFallbackApi = {
 
   getSignalCatalog(): SignalCatalogItemDto[] {
     return [
-      { id: 'health.composite_score', astAlias: 'health_score', labelEn: 'Technical Health Score', labelVi: 'Điểm Sức khỏe Kỹ thuật (4-Family)', description: 'Composite causal health score [-100..+100]', category: 'health', categoryLabel: 'Technical Health', outputType: 'FLOAT', status: 'ACTIVE', warmupBars: 50 },
-      { id: 'tech.golden_cross', astAlias: 'golden_cross', labelEn: 'SMA20 / EMA50 Golden Cross', labelVi: 'Giao cắt Vàng SMA20/EMA50', description: 'Bullish moving average crossover', category: 'technical', categoryLabel: 'Technical Crossovers', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 50 },
-      { id: 'tech.macd_bull_cross', astAlias: 'macd_bull', labelEn: 'MACD Bullish Cross', labelVi: 'MACD Cắt Lên Đường Tín Hiệu', description: 'MACD line crosses above signal', category: 'technical', categoryLabel: 'Technical Crossovers', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 35 },
-      { id: 'tech.rsi_oversold_cross_up', astAlias: 'rsi_os_up', labelEn: 'RSI(14) Cross Above 30', labelVi: 'RSI(14) Vượt Lên Vùng Quá Bán 30', description: 'RSI exits oversold territory', category: 'technical', categoryLabel: 'Technical Crossovers', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 15 },
-      { id: 'vol.rvol_spike_2x', astAlias: 'vol_2x', labelEn: 'Volume Spike >= 2.0x', labelVi: 'Đột biến Khối lượng >= 2.0x', description: 'Relative volume surge above 2x 20-bar mean', category: 'volume', categoryLabel: 'Relative Volume', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20 },
-      { id: 'ichi.kumo_breakout', astAlias: 'kumo_brk', labelEn: 'Ichimoku Kumo Breakout', labelVi: 'Phá vỡ Đám mây Ichimoku (Kumo)', description: 'Close breaks above Senkou Span A & B cloud', category: 'ichimoku', categoryLabel: 'Ichimoku Kinko Hyo', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 52 },
-      { id: 'pattern.bb_squeeze_breakout', astAlias: 'bb_sqz_brk', labelEn: 'Bollinger Squeeze Breakout', labelVi: 'Bứt phá Nén Bollinger Bands', description: 'Volatility expansion breakout', category: 'pattern', categoryLabel: 'Candlestick & Volatility Patterns', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20 },
-      { id: 'qmv.v2.blackbox_star_4plus', astAlias: 'qmv_bb_4star', labelEn: 'QMV Blackbox >= 4 Stars Improving', labelVi: 'QMV Hộp Đen ≥ 4★ + Tốt Hơn', description: 'Asymmetric QMV Blackbox v2 >= 4 stars', category: 'flow', categoryLabel: 'Order Flow Proxy', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 25, isQmvCore: true, isOhlcvProxy: true },
-      { id: 'pa.medio_pullback_end_choch', astAlias: 'medio_choch', labelEn: 'Medio PA Pullback Ended CHoCH', labelVi: 'Medio PA — Kết Thúc Sóng Hồi (CHoCH)', description: 'Medio Important Keylevel CHoCH', category: 'structure', categoryLabel: 'Market & Candle Structure', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 15, isQmvCore: true },
-      { id: 'pa.nukida_123bo_bull_trigger', astAlias: 'nukida_123bo', labelEn: 'Nukida PA 123BO Bullish Breakout', labelVi: 'Nukida PA — Phá Vỡ 123BO Mua + VPA SMA5', description: 'Validated 1-1prime-2-3-BO Long', category: 'pattern', categoryLabel: 'Candlestick & Volatility Patterns', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20, isQmvCore: true },
+      { id: 'health.composite_score', astAlias: 'health_score', labelEn: 'Technical Health Score', labelVi: 'Điểm Sức khỏe Kỹ thuật (4-Family)', description: 'Composite causal health score [-100..+100]', category: 'health', categoryLabel: 'Technical Health', outputType: 'FLOAT', status: 'ACTIVE', warmupBars: 50, qmvRole: 'tier1_flow_context' },
+      { id: 'qmv.v2.blackbox_star_4plus', astAlias: 'qmv_bb_4star', labelEn: 'QMV Blackbox >= 4 Stars Improving', labelVi: 'QMV Hộp Đen ≥ 4★ + Tốt Hơn', description: 'Asymmetric QMV Blackbox v2 >= 4 stars', category: 'flow', categoryLabel: 'Order Flow Proxy', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 25, isQmvCore: true, isOhlcvProxy: true, qmvRole: 'tier1_flow_context' },
+      { id: 'qmv.vsa_support_dry_up', astAlias: 'qmv_vsa_dry_up', labelEn: 'QMV Support Supply Dry-Up', labelVi: 'QMV — Hỗ Trợ Cứng Cạn Cung (Tiết Cung 2A-2)', description: 'Support dry-up <= 0.75x vol', category: 'vsa', categoryLabel: 'VSA & Supply Dry-Up', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 25, isQmvCore: true, qmvRole: 'tier2_entry_trigger' },
+      { id: 'pa.medio_pullback_end_choch', astAlias: 'medio_choch', labelEn: 'Medio PA Pullback Ended CHoCH', labelVi: 'Medio PA — Kết Thúc Sóng Hồi (CHoCH)', description: 'Medio Important Keylevel CHoCH', category: 'structure', categoryLabel: 'Market & Candle Structure', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 15, isQmvCore: true, qmvRole: 'tier2_entry_trigger' },
+      { id: 'pa.nukida_123bo_bull_trigger', astAlias: 'nukida_123bo', labelEn: 'Nukida PA 123BO Bullish Breakout', labelVi: 'Nukida PA — Phá Vỡ 123BO Mua + VPA SMA5', description: 'Validated 1-1prime-2-3-BO Long', category: 'pattern', categoryLabel: 'Candlestick & Volatility Patterns', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20, isQmvCore: true, qmvRole: 'derivatives_only_s11' },
+      { id: 'vol.rvol_spike_2x', astAlias: 'vol_2x', labelEn: 'Volume Spike >= 2.0x', labelVi: 'Đột biến Khối lượng >= 2.0x', description: 'Relative volume surge above 2x 20-bar mean', category: 'volume', categoryLabel: 'Relative Volume', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 20, qmvRole: 'tier2_entry_trigger' },
+      { id: 'ichi.kumo_breakout', astAlias: 'kumo_brk', labelEn: 'Ichimoku Kumo Breakout', labelVi: 'Phá vỡ Đám mây Ichimoku (Kumo)', description: 'Close breaks above Senkou Span A & B cloud', category: 'ichimoku', categoryLabel: 'Ichimoku Kinko Hyo', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 52, qmvRole: 'tier2_entry_trigger' },
+      { id: 'qmv.v2.majority_2of3_bear_div', astAlias: 'qmv_2of3_bear_div', labelEn: 'Majority >=2/3 Bearish Divergence', labelVi: 'Phân Kỳ Đỉnh Đồng Thuận ≥2/3 (RSI/MACD/CCI)', description: 'Causal >=2/3 regular bearish divergence', category: 'divergence', categoryLabel: 'Divergence', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 35, isQmvCore: true, qmvRole: 'tier2_exit_warning' },
+      { id: 'qmv.v2.vpa_climax_christmas_tree', astAlias: 'qmv_xmas_climax', labelEn: 'Christmas Tree Buying Climax', labelVi: 'VPA — Cảnh Báo Đỉnh Cây Thông Climax', description: 'Parabolic climax distribution warning', category: 'vsa', categoryLabel: 'VSA', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 25, isQmvCore: true, qmvRole: 'tier2_exit_warning' },
+      { id: 'tech.golden_cross', astAlias: 'golden_cross', labelEn: 'SMA20 / EMA50 Golden Cross', labelVi: 'Giao cắt Vàng SMA20/EMA50', description: 'Lagging moving average crossover', category: 'technical', categoryLabel: 'Technical Crossovers', outputType: 'BOOL', status: 'ACTIVE', warmupBars: 50, qmvRole: 'deprecated_anti_pattern' },
     ]
   },
 
@@ -1315,6 +1317,14 @@ export const webFallbackApi = {
           beneishManipulatorRisk: false,
           paMedioTrend: 'UP',
           paNukidaSignal: idx % 4 === 0 ? '123BO_LONG' : null,
+          nativeBbStatus:
+            idx % 4 === 0 ? 'TienKhoe' : idx % 4 === 1 ? 'TienDuyTri' : idx % 4 === 2 ? 'TienBaoHoa' : 'TienYeu',
+          nativeBbEm03: idx % 4 <= 1 ? 0.34 - idx * 0.02 : -0.18,
+          nativeBbPriorityScore: Math.max(12, Math.min(96, 86 - (idx % 5) * 14)),
+          nativeBbSupplyDryup: idx % 3 === 0,
+          nativeBbStealthAccum: idx % 4 === 1,
+          nativeBbFomoVeto: idx % 9 === 8,
+          tier1FlowGatePass: !isBoCung && idx % 4 <= 1 && idx % 9 !== 8,
         }
       })
 
@@ -1329,6 +1339,13 @@ export const webFallbackApi = {
       if (sgTarget && r.qmvSectorGroup !== sgTarget) return false
       if (mtTarget && r.moneyTier !== mtTarget) return false
       if (ptTarget && r.priceTier !== ptTarget) return false
+      if (input.onlyTier1FlowPass && !r.tier1FlowGatePass) return false
+      if (input.onlyV4FlipzoneDryup && !(r.tier1FlowGatePass && r.nativeBbSupplyDryup)) return false
+      if (input.onlyNativeBbSupplyDryup && !r.nativeBbSupplyDryup) return false
+      if (input.onlyNativeBbStealthAccum && !r.nativeBbStealthAccum) return false
+      if (input.onlyNativeBbOutflowWarn && !(r.nativeBbStatus === 'TienBaoHoa' || r.nativeBbStatus === 'TienYeu')) {
+        return false
+      }
       return true
     })
 
@@ -1364,6 +1381,12 @@ export const webFallbackApi = {
       boCungHiddenCount,
       replayLocked: false,
       blindMasked: false,
+      recommendedMaxSlots: 4,
+      slotNavPct: 12.5,
+      vnindexRv20Pct: 14.2,
+      pitBreadthAboveSma50Pct: 58.2,
+      slotGearReasonVi:
+        'Thuận xu hướng chuẩn (4 Slot = 50% NAV): VNINDEX trên SMA20–50 · RV20 14.2% · Độ rộng ≥SMA50 58%',
       marketBreadthBb: {
         evaluatedTimestamp: Math.floor(Date.now() / 1000),
         participatingCount: allRows.length,
@@ -1808,9 +1831,10 @@ export const webFallbackApi = {
     return {
       symbol: sym.toUpperCase(),
       asOf,
-      sourceProvenance: 'local_proxy',
+      sourceProvenance: 'sumi_native_bb_v41',
       isProviderProprietary: false,
       stockBb: [],
+      nativeBbV41: [],
       activeMoney: [],
       foreignFlow: [],
     }
@@ -2196,6 +2220,7 @@ export const webFallbackApi = {
       interval,
       blindMasked: ticker.startsWith('MÃ ẨN'),
       replayLocked: isBlind,
+      blackboxProvenance: ticker.startsWith('MÃ ẨN') ? 'blind_normalized' : 'sumi_native_bb_v41',
       diagnosis: {
         barCount: bars.length,
         lastClose: close,
@@ -2323,6 +2348,47 @@ export const webFallbackApi = {
         actionStance: 'ACCUMULATE_1_3',
         actionLabelVi: 'Thăm Dò Lô 1 (1/3) · Dòng Tiền Khỏe & Gần Hỗ Trợ',
         foxAdvocateWarnings: [],
+        sumiV4TwoStep: {
+          nativeBbStatus: 'TienKhoe',
+          nativeBbStatusLabelVi: 'Tiền Khỏe',
+          hasUnadjustedBar: true,
+          tmc: 1.48,
+          tsc: 0.74,
+          tma20: 1.02,
+          tma50: 0.68,
+          em03: 0.42,
+          em05: 0.36,
+          dspiV4: 0.74,
+          mpicpV4: 66.0,
+          rs20VsVnindexPct: 4.8,
+          tieBreakerPriorityScore: 84.5,
+          retailFomoVeto: false,
+          supplyDryupBull: true,
+          tPlusAbsorption: true,
+          stealthAccumulation: false,
+          sma50: Number((close * 0.93).toFixed(2)),
+          aboveSma50: true,
+          cycleNode0To3: true,
+          tier1FlowGatePass: true,
+          tier1OverallPass: true,
+          flipZoneLevel: Number((close * 0.96).toFixed(2)),
+          flipZoneTouches: 2,
+          thirdTouchWeakened: false,
+          vp60Valid: true,
+          vp60Poc: Number((close * 0.97).toFixed(2)),
+          vp60Vah: Number((close * 0.99).toFixed(2)),
+          vp60Val: Number((close * 0.94).toFixed(2)),
+          vp60InLvnOrOpenAir: false,
+          vp60NextHvnAbove: res,
+          vp60PriorTouches20d: 1,
+          vp60CausalRr: 1.85,
+          vpaTietCung2a2: true,
+          vpaBreakout23: false,
+          vpaClimaxWarning: false,
+          legARetestReady: true,
+          legBBreakoutReady: false,
+          veto3dayOrRr: false,
+        },
       },
     }
   },

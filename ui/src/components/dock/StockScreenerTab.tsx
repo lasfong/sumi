@@ -8,7 +8,6 @@ import {
   FilterX,
   ListPlus,
   Lock,
-  Plus,
   Radar,
   RefreshCw,
   SlidersHorizontal,
@@ -30,6 +29,7 @@ type SortKey =
   | 'changePct'
   | 'lastVolume'
   | 'rvol20'
+  | 'nativeBbPriorityScore'
   | 'starRating'
   | 'qmvFlowZ50T05'
   | 'rsi14'
@@ -37,6 +37,13 @@ type SortKey =
   | 'roe'
   | 'qmvRealTmc'
   | 'healthScore'
+
+type SumiV4QuickPresetMode =
+  | 'none'
+  | 'flipzone_dryup'
+  | 'stealth_accum'
+  | 'tier1_only'
+  | 'exit_warning'
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
@@ -55,43 +62,54 @@ const CATEGORY_TABS = [
   { key: 'health', label: 'Điểm Sức khỏe' },
 ]
 
-const QMV_QUICK_PRESETS: Array<{ label: string; title: string; signals: string[] }> = [
+const SUMI_V4_TWO_STEP_PRESETS: Array<{
+  mode: Exclude<SumiV4QuickPresetMode, 'none'>
+  label: string
+  title: string
+  isWarning?: boolean
+}> = [
   {
-    label: 'Hỗ trợ cạn cung (KT01)',
-    title: 'Giá tích lũy sát hỗ trợ cứng >=2 phiên kèm tiết cung Vol < 0.75x MA20',
-    signals: ['qmv.vsa_support_dry_up'],
+    mode: 'flipzone_dryup',
+    label: '★ Sumi v4 Chuẩn: Tầng 1 Tiền Vào + Flip-Zone/Hỗ Trợ Cạn Cung',
+    title:
+      'Bước 1 đạt Cổng Dòng Tiền Sumi Native BB v4.1 (Tiền Khỏe/Duy Trì, EM03 ≥ -0.05, không FOMO ≥82, Node 0..3 trên SMA50) + Bước 2 Retest Flip-Zone/Hỗ trợ ≤2 chạm cạn cung 2A-2',
   },
   {
-    label: 'Vượt Mây V7 (6-18-36)',
-    title: 'Giá cắt lên trên đám mây Kumo chuẩn QMV V7 (6, 18, 36, dịch 18)',
-    signals: ['qmv.ichimoku_v7_kumo_break_up'],
+    mode: 'stealth_accum',
+    label: '★ Sumi v4: Tầng 1 Tiền Vào + Gom Ngầm Nền Hẹp (Stealth Accum)',
+    title:
+      'Bước 1 đạt Cổng Dòng Tiền Sumi Native BB v4.1 + Gom ngầm nền hẹp (TMC > TMA50, EM05 > 0, biên độ hẹp trước khi nổ sóng)',
   },
   {
-    label: 'Đảo chiều T+ (Proxy)',
-    title: 'Chu kỳ T+ (Z-50 OHLCV Proxy) cắt lên từ vùng Duy trì <= 35 kèm nến hồi phục',
-    signals: ['qmv.reversal_up_t_plus'],
+    mode: 'tier1_only',
+    label: '◇ Tầng 1 Đơn Thuần: Danh Sách Cổ Phiếu Có Tiền Vào (Native BB v4.1)',
+    title:
+      'Lọc toàn bộ cổ phiếu đang có Dòng tiền Tổ chức T+2 chảy vào (Sumi Native BB v4.1 đạt cổng Tầng 1), xếp hạng theo Điểm Ưu Tiên Vốn 0–100',
   },
   {
-    label: 'Phân kỳ Đáy CCI(14)',
-    title: 'Phân kỳ dương thường trên CCI(14) tại vùng đáy (trễ nhân quả 3 nến xác nhận)',
-    signals: ['divergence.cci_regular_bullish'],
-  },
-  {
-    label: 'Vượt Đỉnh 50p + Vol',
-    title: 'Thiết lập đỉnh cao mới 50 phiên kèm khối lượng >= 1.5x MA20',
-    signals: ['qmv.new_high_50', 'volume.rvol_spike_1_5x'],
-  },
-  {
-    label: '★ Hộp đen ≥4★ + Medio CHoCH',
-    title: 'QMV Blackbox >= 4 sao Tốt hơn đồng thuận kết thúc sóng hồi Medio Keylevel',
-    signals: ['qmv.v2.blackbox_star_4plus', 'pa.medio_pullback_end_choch'],
-  },
-  {
-    label: '★ Nukida 123BO + VPA Hấp thụ',
-    title: 'Phá vỡ 123BO Nukida thuận Vùng Bò kèm VPA hấp thụ cầu khỏe / Kill Nến Đỏ',
-    signals: ['pa.nukida_123bo_bull_trigger', 'qmv.v2.vpa_effort_result_bull'],
+    mode: 'exit_warning',
+    label: '⚠ Cảnh Báo Tiền Ra / Phân Kỳ Đỉnh ≥2/3 & Climax (Canh Bán)',
+    title:
+      'Cảnh báo Đỉnh Cây Thông Climax, Phân kỳ Âm đồng thuận ≥2/3 kèm EM05 < 0, Hộp 6–7 phân phối hoặc Tiền Bão Hòa quay đầu — ưu tiên khóa lãi / hạ tỷ trọng',
+    isWarning: true,
   },
 ]
+
+const DRYUP_SIGNAL_IDS = new Set([
+  'qmv.vsa_support_dry_up',
+  'qmv.vsa_withholding_supply',
+  'qmv.congestion_zone',
+  'vsa.no_supply',
+  'volume.dry_up_pullback',
+])
+
+const VOL_SPIKE_SIGNAL_IDS = new Set([
+  'vol.rvol_spike_2x',
+  'volume.spike_2x',
+  'volume.rvol_spike_1_5x',
+  'volume.climax_3x',
+  'qmv.new_high_50',
+])
 
 export const StockScreenerTab: React.FC = () => {
   const watchlists = useWorkspaceStore((s) => s.watchlists)
@@ -110,7 +128,8 @@ export const StockScreenerTab: React.FC = () => {
   const createWatchlistWithSymbols = useWorkspaceStore((s) => s.createWatchlistWithSymbols)
 
   const [catalog, setCatalog] = useState<SignalCatalogItemDto[]>([])
-  const [showAllCatalog, setShowAllCatalog] = useState(false)
+  const [showDeprecatedSignals, setShowDeprecatedSignals] = useState(false)
+  const [v4PresetMode, setV4PresetMode] = useState<SumiV4QuickPresetMode>('none')
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
 
   // QMV Universe & Taxonomy filters
@@ -156,7 +175,7 @@ export const StockScreenerTab: React.FC = () => {
 
   const [scanning, setScanning] = useState(false)
   const [result, setResult] = useState<StockScreenerResponse | null>(null)
-  const [sortCol, setSortCol] = useState<SortKey>('healthScore')
+  const [sortCol, setSortCol] = useState<SortKey>('nativeBbPriorityScore')
   const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('descending')
   const [liveStatus, setLiveStatus] = useState('')
   const [renderLimit, setRenderLimit] = useState(80)
@@ -197,17 +216,62 @@ export const StockScreenerTab: React.FC = () => {
     void refreshSavedScreens()
   }, [refreshSavedScreens])
 
-  const visibleCatalog = useMemo(() => {
-    const base = showAllCatalog ? catalog : catalog.filter((c) => c.isQmvCore !== false)
-    if (categoryFilter === 'all') return base
-    return base.filter((c) => c.category === categoryFilter)
-  }, [catalog, showAllCatalog, categoryFilter])
+  const groupedSignalOptions = useMemo(() => {
+    const filtered = categoryFilter === 'all' ? catalog : catalog.filter((c) => c.category === categoryFilter)
+    const tier1: SignalCatalogItemDto[] = []
+    const tier2Entry: SignalCatalogItemDto[] = []
+    const tier2Exit: SignalCatalogItemDto[] = []
+    const derivS11: SignalCatalogItemDto[] = []
+    const deprecated: SignalCatalogItemDto[] = []
+    for (const sig of filtered) {
+      switch (sig.qmvRole) {
+        case 'tier1_flow_context':
+          tier1.push(sig)
+          break
+        case 'tier2_exit_warning':
+          tier2Exit.push(sig)
+          break
+        case 'derivatives_only_s11':
+          derivS11.push(sig)
+          break
+        case 'deprecated_anti_pattern':
+          deprecated.push(sig)
+          break
+        case 'tier2_entry_trigger':
+        default:
+          tier2Entry.push(sig)
+          break
+      }
+    }
+    return { tier1, tier2Entry, tier2Exit, derivS11, deprecated }
+  }, [catalog, categoryFilter])
 
   const signalLabelMap = useMemo(() => {
     const m = new Map<string, SignalCatalogItemDto>()
     for (const c of catalog) m.set(c.id, c)
     return m
   }, [catalog])
+
+  const contradictionWarningVi = useMemo(() => {
+    if (selectedSignals.length < 2) return null
+    const hasDryup = selectedSignals.some(
+      (id) => DRYUP_SIGNAL_IDS.has(id) || id.includes('dry_up') || id.includes('withholding'),
+    )
+    const hasSpike = selectedSignals.some(
+      (id) => VOL_SPIKE_SIGNAL_IDS.has(id) || id.includes('spike') || id.includes('climax'),
+    )
+    if (hasDryup && hasSpike) {
+      return 'Cảnh báo mâu thuẫn vật lý: Đang ghép AND đồng thời "Tiết cung / Vol cạn" với "Nổ Vol đột biến" trên cùng 1 phiên.'
+    }
+    const roles = new Set(selectedSignals.map((id) => signalLabelMap.get(id)?.qmvRole).filter(Boolean))
+    if (
+      roles.has('tier2_exit_warning') &&
+      (roles.has('tier1_flow_context') || roles.has('tier2_entry_trigger'))
+    ) {
+      return 'Cảnh báo mâu thuẫn vật lý: Đang ghép AND đồng thời tín hiệu "Mua Tầng 1–2" với "Cảnh báo Bán / Climax".'
+    }
+    return null
+  }, [selectedSignals, signalLabelMap])
 
   const parseOptNum = (v: string): number | null => {
     const t = v.trim()
@@ -222,6 +286,7 @@ export const StockScreenerTab: React.FC = () => {
       onlySafeAntiDelisting ||
       onlyU6QualityPass ||
       onlyU3LeaderPass ||
+      v4PresetMode !== 'none' ||
       moneyTierFilter ||
       selectedSignals.length > 0 ||
       sectorGroupFilter ||
@@ -250,6 +315,7 @@ export const StockScreenerTab: React.FC = () => {
     setOnlySafeAntiDelisting(false)
     setOnlyU6QualityPass(false)
     setOnlyU3LeaderPass(false)
+    setV4PresetMode('none')
     setSelectedSignals([])
     setPendingSignalId('')
     setSectorGroupFilter('')
@@ -283,6 +349,7 @@ export const StockScreenerTab: React.FC = () => {
     onlySafeAntiDelisting,
     onlyU6QualityPass,
     onlyU3LeaderPass,
+    v4PresetMode,
     categoryFilter,
     selectedSignals,
     regimeFilter,
@@ -316,6 +383,7 @@ export const StockScreenerTab: React.FC = () => {
     setOnlySafeAntiDelisting(Boolean(filterJson.onlySafeAntiDelisting ?? false))
     setOnlyU6QualityPass(Boolean(filterJson.onlyU6QualityPass ?? false))
     setOnlyU3LeaderPass(Boolean(filterJson.onlyU3LeaderPass ?? false))
+    setV4PresetMode((filterJson.v4PresetMode as SumiV4QuickPresetMode) ?? 'none')
     setCategoryFilter(String(filterJson.categoryFilter ?? 'all'))
     setSelectedSignals(Array.isArray(filterJson.selectedSignals) ? (filterJson.selectedSignals as string[]) : [])
     setRegimeFilter(String(filterJson.regimeFilter ?? ''))
@@ -381,6 +449,13 @@ export const StockScreenerTab: React.FC = () => {
         minRoe: parseOptNum(minRoe),
         onlyMoneyInToday,
         minQmvTmc: parseOptNum(minQmvTmc),
+        onlyTier1FlowPass:
+          v4PresetMode === 'flipzone_dryup' ||
+          v4PresetMode === 'stealth_accum' ||
+          v4PresetMode === 'tier1_only',
+        onlyV4FlipzoneDryup: v4PresetMode === 'flipzone_dryup',
+        onlyNativeBbStealthAccum: v4PresetMode === 'stealth_accum',
+        onlyNativeBbOutflowWarn: v4PresetMode === 'exit_warning',
       })
       if (seq !== requestSeqRef.current) return
       setResult(res)
@@ -410,6 +485,7 @@ export const StockScreenerTab: React.FC = () => {
     onlySafeAntiDelisting,
     onlyU6QualityPass,
     onlyU3LeaderPass,
+    v4PresetMode,
     selectedSignals,
     categoryFilter,
     regimeFilter,
@@ -483,6 +559,9 @@ export const StockScreenerTab: React.FC = () => {
       'KhoiLuong',
       'KLGD20_TB',
       'RVol20',
+      'UuTienVon_NativeBB_v41',
+      'TrangThai_NativeBB_v41',
+      'EM03_v41',
       'QMV_Flow_Z50_T05_Proxy',
       'QMV_Flow_Z50_T20_Proxy',
       'RSI14',
@@ -507,6 +586,9 @@ export const StockScreenerTab: React.FC = () => {
           Math.round(r.lastVolume),
           r.avgVol20 != null ? Math.round(r.avgVol20) : '',
           r.rvol20 != null ? r.rvol20.toFixed(2) : '',
+          r.nativeBbPriorityScore != null ? r.nativeBbPriorityScore.toFixed(1) : '',
+          r.nativeBbStatus ?? '',
+          r.nativeBbEm03 != null ? r.nativeBbEm03.toFixed(2) : '',
           r.qmvFlowZ50T05 != null ? r.qmvFlowZ50T05.toFixed(1) : '',
           r.qmvFlowZ50T20 != null ? r.qmvFlowZ50T20.toFixed(1) : '',
           r.rsi14 != null ? r.rsi14.toFixed(1) : '',
@@ -1128,11 +1210,63 @@ export const StockScreenerTab: React.FC = () => {
         </div>
       )}
 
-      {/* Bar 2 (`30px` single-line horizontal scroll: Thermometer + 9-Ball + Trà đá + Signal Builder & Quick Presets — `BUG-V32-003`) */}
+      {/* Bar 2 (`30px` single-line horizontal scroll: Slot Gearbox + Thermometer + 9-Ball + 2-Step Sumi v4 Presets & Signal Builder) */}
       <div
         className="h-[30px] flex items-center gap-1.5 px-2.5 py-0.5 flex-nowrap overflow-x-auto no-scrollbar shrink-0 text-[10px] tabular-nums"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
       >
+        {result && (
+          <div
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor:
+                (result.recommendedMaxSlots ?? 0) === 0
+                  ? 'rgba(242, 54, 69, 0.14)'
+                  : (result.recommendedMaxSlots ?? 0) >= 6
+                    ? 'rgba(8, 153, 129, 0.14)'
+                    : 'var(--tv-bg-elevated)',
+              borderColor:
+                (result.recommendedMaxSlots ?? 0) === 0
+                  ? 'rgba(242, 54, 69, 0.5)'
+                  : (result.recommendedMaxSlots ?? 0) >= 6
+                    ? 'rgba(8, 153, 129, 0.5)'
+                    : 'var(--tv-border)',
+            }}
+            title={
+              result.slotGearReasonVi ??
+              'Đồng hồ Hộp số Vốn Thị Trường nhân quả (VNINDEX vs SMA20–50, RV20, Độ rộng PIT >= SMA50)'
+            }
+          >
+            <span className="font-bold" style={{ color: 'var(--tv-text-secondary)' }}>
+              Hộp Số Vốn Thị Trường:
+            </span>
+            <span
+              className="px-1.5 py-0 rounded font-extrabold"
+              style={{
+                backgroundColor:
+                  (result.recommendedMaxSlots ?? 0) === 0
+                    ? 'rgba(242, 54, 69, 0.22)'
+                    : (result.recommendedMaxSlots ?? 0) >= 4
+                      ? 'rgba(8, 153, 129, 0.22)'
+                      : 'rgba(251, 192, 45, 0.22)',
+                color:
+                  (result.recommendedMaxSlots ?? 0) === 0
+                    ? '#F23645'
+                    : (result.recommendedMaxSlots ?? 0) >= 4
+                      ? '#089981'
+                      : 'var(--tv-warn-text)',
+              }}
+            >
+              {result.recommendedMaxSlots ?? 4} Slot Mở Mới (× {(result.slotNavPct ?? 12.5).toFixed(1)}% NAV)
+            </span>
+            <span className="max-w-[260px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+              {result.vnindexRv20Pct != null ? `RV20 ${result.vnindexRv20Pct.toFixed(1)}% · ` : ''}
+              {result.pitBreadthAboveSma50Pct != null
+                ? `Độ rộng ≥SMA50 ${result.pitBreadthAboveSma50Pct.toFixed(0)}%`
+                : (result.slotGearReasonVi ?? '')}
+            </span>
+          </div>
+        )}
         {result?.marketBreadthBb &&
           result?.nineBallRotation &&
           (result.nineBallRotation.alertBannerVi ||
@@ -1279,34 +1413,118 @@ export const StockScreenerTab: React.FC = () => {
 
         <div className="tv-divider-v shrink-0" />
 
+        <span className="inline-flex items-center gap-0.5 font-semibold text-[#2962FF] shrink-0 whitespace-nowrap">
+          <Radar className="w-2.5 h-2.5" />
+          <span>Phễu 2 Bước Sumi v4:</span>
+        </span>
+        {SUMI_V4_TWO_STEP_PRESETS.map((preset) => {
+          const active = v4PresetMode === preset.mode
+          return (
+            <button
+              key={preset.mode}
+              type="button"
+              onClick={() => {
+                const nextMode = active ? 'none' : preset.mode
+                setV4PresetMode(nextMode)
+                if (nextMode !== 'none' && nextMode !== 'exit_warning') {
+                  setSortCol('nativeBbPriorityScore')
+                  setSortDir('descending')
+                }
+              }}
+              title={preset.title}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border cursor-pointer shrink-0 whitespace-nowrap font-medium"
+              style={{
+                backgroundColor: active
+                  ? preset.isWarning
+                    ? 'rgba(242, 54, 69, 0.16)'
+                    : 'rgba(8, 153, 129, 0.16)'
+                  : 'var(--tv-bg-elevated)',
+                borderColor: active
+                  ? preset.isWarning
+                    ? '#F23645'
+                    : '#089981'
+                  : 'var(--tv-border)',
+                color: active
+                  ? preset.isWarning
+                    ? '#F23645'
+                    : '#089981'
+                  : 'var(--tv-text-primary)',
+              }}
+            >
+              <span>{preset.label}</span>
+            </button>
+          )
+        })}
+
+        <div className="tv-divider-v shrink-0" />
+
         <select
-          aria-label="Thêm tín hiệu QMV kết hợp (AND)"
+          aria-label="Thêm tín hiệu QMV theo Phễu 2 Bước (AND)"
           value={pendingSignalId}
           onChange={(e) => addSignalChip(e.target.value)}
-          className="max-w-[185px] px-1.5 py-0.5 rounded text-[10px] shrink-0"
+          className="max-w-[215px] px-1.5 py-0.5 rounded text-[10px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
-          <option value="">+ Tín hiệu QMV (AND)...</option>
-          {visibleCatalog.map((sig) => (
-            <option key={sig.id} value={sig.id}>
-              {sig.isOhlcvProxy ? '[Proxy] ' : ''}
-              {sig.labelVi}
-            </option>
-          ))}
+          <option value="">+ Tín hiệu Phễu 2 Bước (AND)...</option>
+          {groupedSignalOptions.tier1.length > 0 && (
+            <optgroup label="Bước 1 (Tầng 1 — Tiền Vào & Bối Cảnh)">
+              {groupedSignalOptions.tier1.map((sig) => (
+                <option key={sig.id} value={sig.id}>
+                  {sig.labelVi}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {groupedSignalOptions.tier2Entry.length > 0 && (
+            <optgroup label="Bước 2 (Tầng 2 — Điểm Vào Giá & Khối Lượng)">
+              {groupedSignalOptions.tier2Entry.map((sig) => (
+                <option key={sig.id} value={sig.id}>
+                  {sig.labelVi}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {groupedSignalOptions.tier2Exit.length > 0 && (
+            <optgroup label="Bước 2 (Tầng 2 — Cảnh Báo Bán & Phân Kỳ Đỉnh)">
+              {groupedSignalOptions.tier2Exit.map((sig) => (
+                <option key={sig.id} value={sig.id}>
+                  {sig.labelVi}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {groupedSignalOptions.derivS11.length > 0 && (
+            <optgroup label="Phái Sinh Chuyên Biệt (S11 VN30F1! T+0)">
+              {groupedSignalOptions.derivS11.map((sig) => (
+                <option key={sig.id} value={sig.id}>
+                  {sig.labelVi}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {showDeprecatedSignals && groupedSignalOptions.deprecated.length > 0 && (
+            <optgroup label="Nghiên Cứu Đối Chứng (13 TH Nhiễu / Đã Loại Bỏ)">
+              {groupedSignalOptions.deprecated.map((sig) => (
+                <option key={sig.id} value={sig.id}>
+                  [Đã ẩn] {sig.labelVi}
+                </option>
+              ))}
+            </optgroup>
+          )}
         </select>
 
         <label
           className="inline-flex items-center gap-1 cursor-pointer select-none shrink-0 whitespace-nowrap"
           style={{ color: 'var(--tv-text-secondary)' }}
-          title="Mặc định ẩn các tín hiệu nến nhiễu ngoài QMV; bật để hiện đủ 135 tín hiệu sumi-core"
+          title="Mặc định ẩn 13 tín hiệu nhiễu / bẫy bắt dao rơi (DeprecatedAntiPattern); bật để tra cứu nghiên cứu"
         >
           <input
             type="checkbox"
-            checked={showAllCatalog}
-            onChange={(e) => setShowAllCatalog(e.target.checked)}
+            checked={showDeprecatedSignals}
+            onChange={(e) => setShowDeprecatedSignals(e.target.checked)}
             className="m-0"
           />
-          <span>Đủ 135 TH</span>
+          <span>Hiện 13 TH Nhiễu</span>
         </label>
 
         {selectedSignals.map((sigId) => {
@@ -1334,32 +1552,20 @@ export const StockScreenerTab: React.FC = () => {
           )
         })}
 
-        <span className="inline-flex items-center gap-0.5 font-semibold text-[#2962FF] shrink-0 whitespace-nowrap">
-          <Radar className="w-2.5 h-2.5" />
-          <span>Lọc nhanh:</span>
-        </span>
-        {QMV_QUICK_PRESETS.map((preset) => {
-          const active =
-            preset.signals.length === selectedSignals.length &&
-            preset.signals.every((s) => selectedSignals.includes(s))
-          return (
-            <button
-              key={preset.label}
-              type="button"
-              onClick={() => setSelectedSignals(active ? [] : preset.signals)}
-              title={preset.title}
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border cursor-pointer shrink-0 whitespace-nowrap"
-              style={{
-                backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
-                borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
-                color: active ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
-              }}
-            >
-              <Plus className="w-2.5 h-2.5" />
-              <span>{preset.label}</span>
-            </button>
-          )
-        })}
+        {contradictionWarningVi && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: 'rgba(255, 152, 0, 0.16)',
+              border: '1px solid rgba(180, 83, 9, 0.5)',
+              color: 'var(--tv-warn-text)',
+            }}
+            title={contradictionWarningVi}
+          >
+            <AlertTriangle className="w-3 h-3 shrink-0" />
+            <span>{contradictionWarningVi}</span>
+          </span>
+        )}
       </div>
 
       <div role="status" className="sr-only-live">
@@ -1415,6 +1621,12 @@ export const StockScreenerTab: React.FC = () => {
               {renderSortHeader('changePct', '% Đổi', true)}
               {renderSortHeader('lastVolume', 'KLGD', true)}
               {renderSortHeader('rvol20', 'RVol(20)', true)}
+              {renderSortHeader(
+                'nativeBbPriorityScore',
+                'Điểm Ưu Tiên Vốn (BB v4.1 0–100)',
+                true,
+                'Điểm Ưu Tiên Vốn Sumi Native BB v4.1 (Tie-Breaker 0–100): Trạng thái Dòng tiền Vật lý T+2 + EM03 + RS20',
+              )}
               {renderSortHeader('starRating', '0–5★ Động lượng', true, 'Thang điểm QMV Blackbox Proxy v2 (0–5★ + Tốt hơn/Ổn định/Kém hơn)')}
               {renderSortHeader(
                 'qmvFlowZ50T05',
@@ -1433,7 +1645,7 @@ export const StockScreenerTab: React.FC = () => {
           <tbody>
             {sortedRows.length === 0 ? (
               <tr>
-                <td colSpan={15} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
+                <td colSpan={16} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
                   {scanning
                     ? 'Đang quét 475 mã Việt Nam theo bộ tiêu chí QMV...'
                     : 'Không có cổ phiếu nào khớp tổ hợp điều kiện hiện tại. Nhấn "Gỡ bộ lọc mặc định" để mở rộng.'}
@@ -1520,6 +1732,81 @@ export const StockScreenerTab: React.FC = () => {
                       }}
                     >
                       {row.rvol20 != null ? `${row.rvol20.toFixed(2)}x` : '—'}
+                    </td>
+                    <td className="text-right text-[10.5px]">
+                      <div className="inline-flex items-center gap-1 justify-end">
+                        <strong
+                          style={{
+                            color:
+                              (row.nativeBbPriorityScore ?? 0) >= 65
+                                ? 'var(--tv-up)'
+                                : (row.nativeBbPriorityScore ?? 0) <= 35
+                                  ? 'var(--tv-down)'
+                                  : 'var(--tv-text-primary)',
+                          }}
+                        >
+                          {row.nativeBbPriorityScore != null ? row.nativeBbPriorityScore.toFixed(0) : '—'}
+                        </strong>
+                        {row.nativeBbStatus && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{
+                              backgroundColor:
+                                row.nativeBbStatus === 'TienKhoe'
+                                  ? 'rgba(8, 153, 129, 0.18)'
+                                  : row.nativeBbStatus === 'TienDuyTri'
+                                    ? 'rgba(41, 98, 255, 0.16)'
+                                    : row.nativeBbStatus === 'TienBaoHoa'
+                                      ? 'rgba(255, 152, 0, 0.16)'
+                                      : 'rgba(242, 54, 69, 0.16)',
+                              color:
+                                row.nativeBbStatus === 'TienKhoe'
+                                  ? '#089981'
+                                  : row.nativeBbStatus === 'TienDuyTri'
+                                    ? '#5B8DEF'
+                                    : row.nativeBbStatus === 'TienBaoHoa'
+                                      ? 'var(--tv-warn-text)'
+                                      : '#F23645',
+                            }}
+                            title={`Sumi Native BB v4.1: ${row.nativeBbStatus} · EM03 ${row.nativeBbEm03 != null ? `${row.nativeBbEm03 >= 0 ? '+' : ''}${row.nativeBbEm03.toFixed(2)}` : '—'}`}
+                          >
+                            {row.nativeBbStatus === 'TienKhoe'
+                              ? 'Khỏe'
+                              : row.nativeBbStatus === 'TienDuyTri'
+                                ? 'Duy trì'
+                                : row.nativeBbStatus === 'TienBaoHoa'
+                                  ? 'Bão hòa'
+                                  : 'Yếu'}
+                          </span>
+                        )}
+                        {row.nativeBbSupplyDryup && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: '#089981' }}
+                            title="Tiết cung Tăng giá (dM > 0, dS < 0, EM03 > 0)"
+                          >
+                            2A2
+                          </span>
+                        )}
+                        {row.nativeBbStealthAccum && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-bold"
+                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#60A5FA' }}
+                            title="Gom ngầm Nền hẹp (Stealth Accumulation)"
+                          >
+                            GOM
+                          </span>
+                        )}
+                        {row.nativeBbFomoVeto && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: '#F23645' }}
+                            title="Khóa FOMO Nhỏ lẻ (MPICP ≥ 82)"
+                          >
+                            FOMO
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="text-right text-[10.5px]">
                       <span

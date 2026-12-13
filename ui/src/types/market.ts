@@ -684,6 +684,7 @@ export interface CustomRulesInput {
 }
 
 export type StrategyPresetSlug =
+  | 'sumi_v4_pa_vp_vpa'
   | 'qmv_s1'
   | 'qmv_s2'
   | 'qmv_s3'
@@ -1126,6 +1127,13 @@ export interface MonteCarloResponse {
 
 // ─── QMV Stock Screener (123 Signals) Types ────────────────────────────────
 
+export type QmvSignalRoleSlug =
+  | 'tier1_flow_context'
+  | 'tier2_entry_trigger'
+  | 'tier2_exit_warning'
+  | 'derivatives_only_s11'
+  | 'deprecated_anti_pattern'
+
 export interface SignalCatalogItemDto {
   id: string
   astAlias: string
@@ -1139,6 +1147,7 @@ export interface SignalCatalogItemDto {
   warmupBars: number
   isQmvCore?: boolean
   isOhlcvProxy?: boolean
+  qmvRole?: QmvSignalRoleSlug
 }
 
 export type ScreenerExchangeFilter =
@@ -1200,6 +1209,12 @@ export interface StockScreenerInput {
   onlyU3LeaderPass?: boolean | null
   minEpsYoy?: number | null
   maxDilutionPct?: number | null
+  // Sumi v4 2-Step Screener Native BB v4.1 filters (additive backward-compatible)
+  onlyTier1FlowPass?: boolean | null
+  onlyV4FlipzoneDryup?: boolean | null
+  onlyNativeBbSupplyDryup?: boolean | null
+  onlyNativeBbStealthAccum?: boolean | null
+  onlyNativeBbOutflowWarn?: boolean | null
 }
 
 export interface QmvMarketBreadthBbDto {
@@ -1327,6 +1342,14 @@ export interface ScreenerRowDto {
   u3GatePassed?: boolean
   u3VetoReasonVi?: string | null
   isU4PromotedDt2?: boolean
+  // Sumi v4 Native BB v4.1 & 2-Step Funnel columns (additive backward-compatible)
+  nativeBbStatus?: 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu' | string
+  nativeBbEm03?: number | null
+  nativeBbPriorityScore?: number | null
+  nativeBbSupplyDryup?: boolean
+  nativeBbStealthAccum?: boolean
+  nativeBbFomoVeto?: boolean
+  tier1FlowGatePass?: boolean
 }
 
 export interface StockScreenerResponse {
@@ -1344,6 +1367,12 @@ export interface StockScreenerResponse {
   boCungHiddenCount?: number
   replayLocked?: boolean
   blindMasked?: boolean
+  // Sumi v4 Market Slot Gearbox (6 -> 4 -> 2 -> 0 × 12.5% NAV)
+  recommendedMaxSlots?: 6 | 4 | 2 | 0 | number
+  slotNavPct?: number
+  vnindexRv20Pct?: number | null
+  pitBreadthAboveSma50Pct?: number | null
+  slotGearReasonVi?: string | null
 }
 
 export interface ChartPaneConfig {
@@ -1710,14 +1739,40 @@ export interface QmvForeignFlowPointDto {
   netVolume: number | null
 }
 
+export interface NativeBbV41ChartPointDto {
+  date: string
+  timestampMs: number
+  hasUnadjustedBar: boolean
+  tmc: number
+  tsc: number
+  tma20: number
+  tma50: number
+  bbStatus: 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu' | string
+  em03: number
+  em05: number
+  z50Em03: number
+  z50Em05: number
+  z50Em20: number
+  dspiV4: number
+  mpicpV4: number
+  rs20VsVnindexPct: number
+  supplyDryupBull: boolean
+  stealthAccumulation: boolean
+  tPlusAbsorption: boolean
+  retailFomoVeto: boolean
+  signedStars: number
+  tieBreakerPriorityScore: number
+}
+
 export interface QmvRealChartSeriesDto {
   symbol: string
   asOf: string | null
-  sourceProvenance: 'qmv_real' | 'local_proxy' | string
+  sourceProvenance: 'qmv_real' | 'sumi_native_bb_v41' | 'local_proxy' | string
   isProviderProprietary: boolean
   stockBb: QmvStockBbPointDto[]
   activeMoney: QmvActiveMoneyPointDto[]
   foreignFlow: QmvForeignFlowPointDto[]
+  nativeBbV41?: NativeBbV41ChartPointDto[]
 }
 
 export type Kt01GateVerdict = 'PASS' | 'WATCH' | 'WAIT_PULLBACK' | 'REJECT'
@@ -2443,6 +2498,49 @@ export interface QmvPaUnifiedDiagnosisDto {
     u3Passed: boolean
     u3VetoReasonVi: string | null
   } | null
+  sumiV4TwoStep?: SumiV4TwoStepSummaryDto | null
+}
+
+export interface SumiV4TwoStepSummaryDto {
+  nativeBbStatus: 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu' | string
+  nativeBbStatusLabelVi: string
+  hasUnadjustedBar: boolean
+  tmc: number
+  tsc: number
+  tma20: number
+  tma50: number
+  em03: number
+  em05: number
+  dspiV4: number
+  mpicpV4: number
+  rs20VsVnindexPct: number
+  tieBreakerPriorityScore: number
+  retailFomoVeto: boolean
+  supplyDryupBull: boolean
+  tPlusAbsorption: boolean
+  stealthAccumulation: boolean
+  sma50: number | null
+  aboveSma50: boolean
+  cycleNode0To3: boolean
+  tier1FlowGatePass: boolean
+  tier1OverallPass: boolean
+  flipZoneLevel: number | null
+  flipZoneTouches: number
+  thirdTouchWeakened: boolean
+  vp60Valid: boolean
+  vp60Poc: number | null
+  vp60Vah: number | null
+  vp60Val: number | null
+  vp60InLvnOrOpenAir: boolean
+  vp60NextHvnAbove: number | null
+  vp60PriorTouches20d: number
+  vp60CausalRr: number | null
+  vpaTietCung2a2: boolean
+  vpaBreakout23: boolean
+  vpaClimaxWarning: boolean
+  legARetestReady: boolean
+  legBBreakoutReady: boolean
+  veto3dayOrRr: boolean
 }
 
 export interface QmvPaCopilotResponseDto {
@@ -2451,7 +2549,7 @@ export interface QmvPaCopilotResponseDto {
   blindMasked: boolean
   replayLocked: boolean
   staleSessionsBehindVnindex?: number
-  blackboxProvenance?: 'qmv_real' | 'local_proxy_calibrated' | 'local_proxy_haircut50' | 'local_proxy' | 'blind_normalized' | string
+  blackboxProvenance?: 'qmv_real' | 'sumi_native_bb_v41' | 'local_proxy_calibrated' | 'local_proxy_haircut50' | 'local_proxy' | 'blind_normalized' | string
   blackboxWarningVi?: string | null
   diagnosis: QmvPaUnifiedDiagnosisDto | null
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v3.5.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
+# Sumi Supercharts v4.0.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
-#   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` CLI
+#   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` & `sumi-lab` CLIs
 #   - Packages `Sumi.app` with `CFBundleURLTypes` (`sumi://` URI scheme)
 #   - Applies ad-hoc `codesign --force --deep --sign -` (no Apple Developer ID needed)
 #   - Purges legacy/staging `.app` duplicates so macOS Spotlight & LaunchServices index
@@ -37,7 +37,7 @@ for arg in "$@"; do
   esac
 done
 
-export PATH="/opt/homebrew/opt/rustup/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+export PATH="${HOME}/.rustup/toolchains/stable-aarch64-apple-darwin/bin:/opt/homebrew/opt/rustup/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "ERROR: cargo not found on PATH. Install Rust via rustup first." >&2
@@ -49,16 +49,16 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-3.5.0}"
+VERSION="${VERSION:-4.0.0}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."
 npm --prefix "${REPO_ROOT}/ui" ci --no-audit --no-fund >/dev/null 2>&1 || npm --prefix "${REPO_ROOT}/ui" install --no-audit --no-fund
 npm --prefix "${REPO_ROOT}/ui" run build
 
-echo "==> [2/4] Building Rust Tauri v2 desktop binary (custom-protocol) & sumi CLI (release)..."
+echo "==> [2/4] Building Rust Tauri v2 desktop binary (custom-protocol), sumi CLI & sumi-lab CLI (release)..."
 (cd "${REPO_ROOT}" && cargo build --release --package sumi-desktop --features custom-protocol)
-(cd "${REPO_ROOT}" && cargo build --release --package sumi-cli)
+(cd "${REPO_ROOT}" && cargo build --release --package sumi-cli --package sumi-lab)
 
 TARGET_DIR="$(cd "${REPO_ROOT}" && cargo metadata --format-version=1 --no-deps | node -e "const fs = require('fs'); process.stdout.write(JSON.parse(fs.readFileSync(0,'utf8')).target_directory || '');" 2>/dev/null || true)"
 TARGET_DIR="${TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO_ROOT}/target}}"
@@ -72,6 +72,12 @@ fi
 CLI_BIN_PATH="${TARGET_DIR}/release/sumi"
 if [[ ! -x "${CLI_BIN_PATH}" ]]; then
   echo "ERROR: Expected release CLI binary at ${CLI_BIN_PATH}" >&2
+  exit 1
+fi
+
+LAB_BIN_PATH="${TARGET_DIR}/release/sumi-lab"
+if [[ ! -x "${LAB_BIN_PATH}" ]]; then
+  echo "ERROR: Expected release sumi-lab binary at ${LAB_BIN_PATH}" >&2
   exit 1
 fi
 
@@ -178,14 +184,18 @@ if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   mkdir -p "${INSTALL_DIR}" "${HOME}/.local/bin"
   rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
   cp -R "${STAGE_APP}" "${INSTALL_DIR}/${APP_NAME}.app"
+  codesign --force --deep --sign - "${INSTALL_DIR}/${APP_NAME}.app"
   cp "${CLI_BIN_PATH}" "${HOME}/.local/bin/sumi"
   chmod +x "${HOME}/.local/bin/sumi"
   codesign --force --sign - "${HOME}/.local/bin/sumi" >/dev/null 2>&1 || true
+  cp "${LAB_BIN_PATH}" "${HOME}/.local/bin/sumi-lab"
+  chmod +x "${HOME}/.local/bin/sumi-lab"
+  codesign --force --sign - "${HOME}/.local/bin/sumi-lab" >/dev/null 2>&1 || true
   if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -u "${STAGE_APP}" >/dev/null 2>&1 || true
     "${LSREGISTER}" -f "${INSTALL_DIR}/${APP_NAME}.app" || true
   fi
-  echo "==> Installed single canonical app: ${INSTALL_DIR}/${APP_NAME}.app and ${HOME}/.local/bin/sumi"
+  echo "==> Installed single canonical app: ${INSTALL_DIR}/${APP_NAME}.app, ${HOME}/.local/bin/sumi, and ${HOME}/.local/bin/sumi-lab"
 else
   mkdir -p "${DIST_DIR}"
   rm -rf "${DIST_DIR}/${APP_NAME}.app"

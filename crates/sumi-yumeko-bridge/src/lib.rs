@@ -30,8 +30,8 @@ pub use evidence::{
 };
 pub use reader::{
     Dm01HoldingDto, Dm01WatchlistEntryDto, DnseLoadedSeries, EpisodicThesisDto,
-    MacroObservationDto, QmvActiveMoneyPointDto, QmvForeignFlowPointDto, QmvRealChartSeriesDto,
-    QmvScreenerSnapshotDto, QmvStockBbPointDto, QmvStockBlackboxSnapshotDto,
+    MacroObservationDto, NativeBbV41ChartPointDto, QmvActiveMoneyPointDto, QmvForeignFlowPointDto,
+    QmvRealChartSeriesDto, QmvScreenerSnapshotDto, QmvStockBbPointDto, QmvStockBlackboxSnapshotDto,
     ResearchExportVerificationDto, SectorBreadthSnapshotDto, TopDownSymbolContextDto,
     ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus, YumekoReadOnlyBridge,
 };

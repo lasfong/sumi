@@ -103,14 +103,14 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
   },
   {
     name: 'QMV_BLACKBOX_PROXY',
-    titleVi: 'QMV Blackbox Proxy v2 (TMC/TMA20/50 + Z50_Safe + 0–5★)',
+    titleVi: 'Sumi Native BB v4.1 (Physical T+2 · TMC/TMA20/50 + EM03/05 + DSPI v4)',
     category: 'QMV Cốt lõi',
     tier: 'core',
     isMain: false,
     defaultParams: [],
     paramLabels: [],
     lineLabels: ['TMC', 'TMA20', 'TMA50'],
-    description: 'Bản nâng cấp v2 bất đối xứng Cầu/Cung (alpha=1.15), giảm chấn Z50_Safe chống bẫy biên độ chết & chấm điểm 0–5★ Tốt hơn/Kém hơn',
+    description: 'Mô hình bảo toàn vật lý hai chiều Sumi Native BB v4.1 (ghép 1D splits + 1D unadjusted + VNINDEX RS20): tách Hộp Tiền Cầu TMC & Hộp Cung TSC qua MAD_50, EM03/EM05 và khóa FOMO MPICP >= 82',
     isOhlcvProxy: true,
   },
   {
@@ -385,14 +385,14 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
   // ─── 3 Chỉ Báo QMV Blackbox Thật từ Kho Yumeko (Read-Only, Wave 2) ──────
   {
     name: 'QMV_STOCK_BB',
-    titleVi: 'QMV Stock Blackbox Thật (TMC / TMA20 / TMA50 / DSPI)',
+    titleVi: 'QMV Stock Blackbox Thật (TMC / TMA20 / TMA50 / DSPI · Fallback BB v4.1)',
     category: 'Yumeko QMV Thật',
     tier: 'yumeko',
     isMain: false,
     defaultParams: [],
     paramLabels: [],
     lineLabels: ['TMC', 'TMA20', 'TMA50', 'DSPI'],
-    description: 'Đọc trực tiếp từ yumeko-app.sqlite (qmv_real) — tự gắn nhãn Fallback OHLCV Proxy nếu chưa có dữ liệu cho mã đang xem',
+    description: 'Đọc trực tiếp từ yumeko-app.sqlite (qmv_real) — tự động chuyển sang Sumi Native BB v4.1 (Physical T+2) minh bạch nếu mã ngoài rổ hoặc chạy độc lập',
     isYumekoReal: true,
   },
   {

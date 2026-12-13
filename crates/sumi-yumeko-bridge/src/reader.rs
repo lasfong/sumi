@@ -267,15 +267,44 @@ pub struct QmvForeignFlowPointDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeBbV41ChartPointDto {
+    pub date: String,
+    pub timestamp_ms: i64,
+    pub has_unadjusted_bar: bool,
+    pub tmc: f64,
+    pub tsc: f64,
+    pub tma20: f64,
+    pub tma50: f64,
+    pub bb_status: String,
+    pub em_03: f64,
+    pub em_05: f64,
+    pub z50_em_03: f64,
+    pub z50_em_05: f64,
+    pub z50_em_20: f64,
+    pub dspi_v4: f64,
+    pub mpicp_v4: f64,
+    pub rs20_vs_vnindex_pct: f64,
+    pub supply_dryup_bull: bool,
+    pub stealth_accumulation: bool,
+    pub t_plus_absorption: bool,
+    pub retail_fomo_veto: bool,
+    pub signed_stars: i8,
+    pub tie_breaker_priority_score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QmvRealChartSeriesDto {
     pub symbol: String,
     pub as_of: Option<String>,
-    /// `"qmv_real"` when >= 1 authentic series exists, `"local_proxy"` otherwise.
+    /// `"qmv_real"` when >= 1 authentic series exists, `"sumi_native_bb_v41"` when hydrated from `sumi_market.db`, `"local_proxy"` otherwise.
     pub source_provenance: String,
     pub is_provider_proprietary: bool,
     pub stock_bb: Vec<QmvStockBbPointDto>,
     pub active_money: Vec<QmvActiveMoneyPointDto>,
     pub foreign_flow: Vec<QmvForeignFlowPointDto>,
+    #[serde(default)]
+    pub native_bb_v41: Vec<NativeBbV41ChartPointDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,6 +886,7 @@ impl YumekoReadOnlyBridge {
                 stock_bb: Vec::new(),
                 active_money: Vec::new(),
                 foreign_flow: Vec::new(),
+                native_bb_v41: Vec::new(),
             });
         }
 
@@ -1098,6 +1128,7 @@ impl YumekoReadOnlyBridge {
             stock_bb,
             active_money,
             foreign_flow,
+            native_bb_v41: Vec::new(),
         })
     }
 

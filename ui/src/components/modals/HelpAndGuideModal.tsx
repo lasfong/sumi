@@ -103,7 +103,7 @@ export const HelpAndGuideModal: React.FC = () => {
           <div className="flex items-center gap-2">
             <HelpCircle className="w-4 h-4 text-[#2962FF]" />
             <h2 id="sumi-help-guide-title" className="text-[14px] font-bold m-0">
-              Cẩm Nang Sử Dụng Sumi v3.5.0 — Người Bạn Đồng Hành 15 Phút/Ngày (F1)
+              Cẩm Nang Sử Dụng Sumi v4.0.0 — Người Bạn Đồng Hành 15 Phút/Ngày (F1)
             </h2>
           </div>
           <div className="flex items-center gap-2">

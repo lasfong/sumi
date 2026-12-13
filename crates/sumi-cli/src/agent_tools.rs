@@ -85,6 +85,9 @@ pub fn parse_symbol_key_flexible(raw: &str) -> Result<SymbolKey, String> {
 
 pub fn parse_preset_flexible(raw: &str) -> StrategyPresetKind {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "sumi_v4" | "sumi_v4_pa_vp_vpa" | "cand_v4_1_pa_flipzone_vp" | "sumiv4paflipzonevp" => {
+            StrategyPresetKind::SumiV4PaFlipzoneVp
+        }
         "s1" | "qmv_s1" | "qmvsupportvpa" => StrategyPresetKind::QmvSupportVpa,
         "s2" | "qmv_s2" | "qmvsafebottomdiv" => StrategyPresetKind::QmvSafeBottomDiv,
         "s3" | "qmv_s3" | "qmvichimokuv7" => StrategyPresetKind::QmvIchimokuV7,
@@ -109,6 +112,7 @@ pub fn parse_preset_flexible(raw: &str) -> StrategyPresetKind {
 
 pub fn playbook_short_code(p: StrategyPresetKind) -> &'static str {
     match p {
+        StrategyPresetKind::SumiV4PaFlipzoneVp => "SUMI_V4",
         StrategyPresetKind::QmvSupportVpa => "S1",
         StrategyPresetKind::QmvSafeBottomDiv => "S2",
         StrategyPresetKind::QmvIchimokuV7 => "S3",

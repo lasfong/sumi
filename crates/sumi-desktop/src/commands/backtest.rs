@@ -451,6 +451,9 @@ fn build_custom_rule_spec(custom: &CustomRulesInput) -> CustomSignalRuleSpec {
 
 fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
     let preset = match input.preset.trim().to_ascii_lowercase().as_str() {
+        "sumi_v4_pa_vp_vpa" | "sumi_v4" | "cand_v4_1_pa_flipzone_vp" | "v4_pa_vp_vpa" => {
+            StrategyPresetKind::SumiV4PaFlipzoneVp
+        }
         "qmv_s1" | "qmv_s1_support_vpa" | "qmv_support_vpa" => StrategyPresetKind::QmvSupportVpa,
         "qmv_s2" | "qmv_s2_safe_bottom" | "qmv_safe_bottom_div" => {
             StrategyPresetKind::QmvSafeBottomDiv
@@ -622,7 +625,11 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
             .min_pretrade_rr
             .filter(|v| v.is_finite() && *v > 0.1)
             .or_else(|| pb_defaults.as_ref().and_then(|d| d.risk.min_pretrade_rr)),
-        setup_time_stop_bars: input.setup_time_stop_bars.filter(|&b| b >= 2),
+        setup_time_stop_bars: input.setup_time_stop_bars.filter(|&b| b >= 2).or_else(|| {
+            pb_defaults
+                .as_ref()
+                .and_then(|d| d.risk.setup_time_stop_bars)
+        }),
         cut_half_rescue_on_support_break: input.cut_half_rescue_on_support_break.unwrap_or_else(
             || {
                 pb_defaults
@@ -692,9 +699,76 @@ fn build_backtest_config(input: &StrategyBacktestInput) -> BacktestConfig {
             0.0
         },
         benchmark_non_downtrend_days: None,
+        pit_active_tier_days: None,
+        pit_fill_open_days: None,
+        raw_unadjusted_candles: None,
+        benchmark_candles: None,
     };
     cfg.sanitize();
     cfg
+}
+
+fn load_vnindex_candles(
+    state: &AppState,
+    max_timestamp_sec: Option<i64>,
+) -> Option<std::sync::Arc<Vec<Candle>>> {
+    let key = SymbolKey::parse("HOSE:VNINDEX").ok()?;
+    let series = SeriesKey::new(&key, Interval::D1, Adjustment::Splits);
+    let res = state
+        .market_store
+        .query_bars(&series, sumi_data::BarQueryMode::Init, 8_000)
+        .ok()?;
+    if res.bars.len() < 30 {
+        return None;
+    }
+    let candles: Vec<Candle> = res
+        .bars
+        .iter()
+        .map(|b| b.to_core_candle(Interval::D1))
+        .filter(|c| max_timestamp_sec.is_none_or(|mx| c.timestamp <= mx))
+        .collect();
+    (!candles.is_empty()).then(|| std::sync::Arc::new(candles))
+}
+
+fn load_symbol_unadjusted_d1_candles(
+    state: &AppState,
+    ticker: &str,
+    max_timestamp_sec: Option<i64>,
+) -> Option<std::sync::Arc<Vec<Candle>>> {
+    let sym = SymbolKey::parse(ticker).ok()?;
+    let series = SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted);
+    let res = state
+        .market_store
+        .query_bars(&series, sumi_data::BarQueryMode::Init, 8_000)
+        .ok()?;
+    if res.bars.is_empty() {
+        return None;
+    }
+    let candles: Vec<Candle> = res
+        .bars
+        .iter()
+        .map(|b| b.to_core_candle(Interval::D1))
+        .filter(|c| max_timestamp_sec.is_none_or(|mx| c.timestamp <= mx))
+        .collect();
+    (!candles.is_empty()).then(|| std::sync::Arc::new(candles))
+}
+
+fn attach_vn_daily_context(
+    state: &AppState,
+    ticker: &str,
+    iv: Interval,
+    candles: &[Candle],
+    cfg: &mut BacktestConfig,
+) {
+    if !cfg.enforce_vn_microstructure {
+        return;
+    }
+    let max_ts = candles.last().map(|c| c.timestamp);
+    cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(state);
+    if iv == Interval::D1 {
+        cfg.benchmark_candles = load_vnindex_candles(state, max_ts);
+        cfg.raw_unadjusted_candles = load_symbol_unadjusted_d1_candles(state, ticker, max_ts);
+    }
 }
 
 fn load_vnindex_non_downtrend_days(
@@ -943,9 +1017,7 @@ pub async fn run_strategy_backtest(
     )
     .await?;
     let mut cfg = build_backtest_config(&input);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let intrabar_candles = if cfg.risk.use_bar_magnifier {
         load_intrabar_magnifier_candles(&state, &ticker, iv, &candles)
     } else {
@@ -1012,9 +1084,7 @@ pub async fn run_strategy_wfo(
     )
     .await?;
     let mut cfg = build_backtest_config(&input.backtest);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let intrabar_candles = if cfg.risk.use_bar_magnifier {
         load_intrabar_magnifier_candles(&state, &ticker, iv, &candles)
     } else {
@@ -1080,9 +1150,7 @@ pub async fn run_strategy_monte_carlo(
     )
     .await?;
     let mut cfg = build_backtest_config(&input.backtest);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let intrabar_candles = if cfg.risk.use_bar_magnifier {
         load_intrabar_magnifier_candles(&state, &ticker, iv, &candles)
     } else {
@@ -1224,6 +1292,9 @@ pub async fn run_strategy_portfolio(
     let mut cfg = build_backtest_config(&input.backtest);
     cfg.enforce_vn_microstructure = true;
     cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
+    if iv == Interval::D1 {
+        cfg.benchmark_candles = load_vnindex_candles(&state, None);
+    }
     let weighting = match input
         .weighting
         .as_deref()
@@ -1339,9 +1410,7 @@ pub async fn export_backtest_report_html(
     )
     .await?;
     let mut cfg = build_backtest_config(&input);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let intrabar_candles = if cfg.risk.use_bar_magnifier {
         load_intrabar_magnifier_candles(&state, &ticker, iv, &candles)
     } else {
@@ -1420,9 +1489,7 @@ pub async fn run_strategy_parameter_sweep(
     )
     .await?;
     let mut cfg = build_backtest_config(&input);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let metric = parse_ranking_metric(ranking_metric.as_deref());
 
     let report = tokio::task::spawn_blocking(move || {
@@ -1470,6 +1537,7 @@ pub struct PresetsBattleResponseDto {
 
 fn preset_kind_to_slug(kind: StrategyPresetKind) -> &'static str {
     match kind {
+        StrategyPresetKind::SumiV4PaFlipzoneVp => "sumi_v4_pa_vp_vpa",
         StrategyPresetKind::QmvSupportVpa => "qmv_s1",
         StrategyPresetKind::QmvSafeBottomDiv => "qmv_s2",
         StrategyPresetKind::QmvIchimokuV7 => "qmv_s3",
@@ -1537,7 +1605,7 @@ pub async fn run_strategy_ablation_cmd(
     input: StrategyBacktestInput,
 ) -> DesktopResult<AblationStudyReport> {
     let max_bars = input.max_bars.unwrap_or(2_500).clamp(60, 5_000);
-    let (ticker, _, tf, candles) = load_backtest_candles(
+    let (ticker, iv, tf, candles) = load_backtest_candles(
         &state,
         &input.ticker,
         &input.interval,
@@ -1547,9 +1615,7 @@ pub async fn run_strategy_ablation_cmd(
     )
     .await?;
     let mut cfg = build_backtest_config(&input);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     tokio::task::spawn_blocking(move || run_qmv_pa_ablation_study(&ticker, tf, &candles, &cfg))
         .await
         .map_err(|e| DesktopError::Internal(e.to_string()))
@@ -1686,9 +1752,7 @@ pub async fn run_strategy_presets_battle(
     )
     .await?;
     let mut cfg = build_backtest_config(&input);
-    if cfg.enforce_vn_microstructure {
-        cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days(&state);
-    }
+    attach_vn_daily_context(&state, &ticker, iv, &candles, &mut cfg);
     let metric = parse_ranking_metric(ranking_metric.as_deref());
     let ticker_out = ticker.clone();
 
@@ -1983,5 +2047,24 @@ mod tests {
             Some(&sub_bars),
         );
         assert_eq!(wf.total_bars, candles.len());
+    }
+
+    #[test]
+    fn build_backtest_config_wires_sumi_v4_pa_vp_vpa_and_slug_roundtrip() {
+        let mut inp = sample_input("sumi_v4_pa_vp_vpa");
+        inp.stop_loss_pct = None;
+        inp.take_profit_pct = None;
+        let cfg = build_backtest_config(&inp);
+        assert_eq!(cfg.preset, StrategyPresetKind::SumiV4PaFlipzoneVp);
+        assert_eq!(
+            preset_kind_to_slug(StrategyPresetKind::SumiV4PaFlipzoneVp),
+            "sumi_v4_pa_vp_vpa"
+        );
+        assert_eq!(cfg.risk.max_pyramiding, 1);
+        assert_eq!(cfg.risk.stop_loss_pct, Some(6.0));
+        assert_eq!(cfg.risk.trailing_ma_period, Some(50));
+        assert_eq!(cfg.risk.setup_time_stop_bars, Some(5));
+        assert!(cfg.risk.qmv_wave_trailing_2_3);
+        assert!(cfg.risk.hybrid_core_trend_half);
     }
 }

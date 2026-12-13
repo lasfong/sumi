@@ -765,6 +765,9 @@ pub fn run_backtest_headless(
     }
 
     let preset = match params.preset.trim().to_ascii_lowercase().as_str() {
+        "sumi_v4_pa_vp_vpa" | "sumi_v4" | "cand_v4_1_pa_flipzone_vp" => {
+            StrategyPresetKind::SumiV4PaFlipzoneVp
+        }
         "qmv_s1" => StrategyPresetKind::QmvSupportVpa,
         "qmv_s2" => StrategyPresetKind::QmvSafeBottomDiv,
         "qmv_s3" => StrategyPresetKind::QmvIchimokuV7,

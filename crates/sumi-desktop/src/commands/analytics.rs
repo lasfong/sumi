@@ -1526,15 +1526,46 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     || disp_ticker.starts_with("BINANCE:")
                     || disp_ticker.starts_with("OKX:")
                     || disp_ticker.starts_with("BYBIT:"));
-            let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
-                (!blind_masked).then_some(disp_ticker.as_str()),
-                &candles,
-                vni_candles.as_deref(),
-                None,
-                venue_limit,
-                None,
-                is_replay_t0,
-            );
+            let rep_unadj_candles: Option<Vec<Candle>> = if blind_masked {
+                None
+            } else {
+                SymbolKey::parse(&disp_ticker)
+                    .ok()
+                    .and_then(|rk| {
+                        let cut_ms = bars.last().map(|b| b.timestamp);
+                        let mode = match cut_ms {
+                            Some(cut) => BarQueryMode::Forward {
+                                before_ms: cut.saturating_add(1),
+                            },
+                            None => BarQueryMode::Init,
+                        };
+                        store
+                            .query_bars(
+                                &SeriesKey::new(&rk, Interval::D1, Adjustment::Unadjusted),
+                                mode,
+                                400,
+                            )
+                            .ok()
+                    })
+                    .map(|p| {
+                        p.bars
+                            .iter()
+                            .map(|b| b.to_core_candle(Interval::D1))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<Candle>| !v.is_empty())
+            };
+            let mut diagnosis =
+                sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+                    (!blind_masked).then_some(disp_ticker.as_str()),
+                    &candles,
+                    rep_unadj_candles.as_deref(),
+                    vni_candles.as_deref(),
+                    None,
+                    venue_limit,
+                    None,
+                    is_replay_t0,
+                );
             if !blind_masked
                 && !is_replay_t0
                 && let Ok(rep_sym) = SymbolKey::parse(&disp_ticker)
@@ -1652,12 +1683,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
             let prov = if blind_masked {
                 "blind_normalized".to_owned()
             } else {
-                diagnosis
-                    .as_ref()
-                    .map_or("local_proxy", |d| {
-                        d.blackbox_proxy_reliability.provenance_code_when_proxy()
-                    })
-                    .to_owned()
+                "sumi_native_bb_v41".to_owned()
             };
             let warn_vi = if blind_masked {
                 None
@@ -1703,7 +1729,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
             blind_masked: false,
             replay_locked: false,
             stale_sessions_behind_vnindex: 0,
-            blackbox_provenance: "local_proxy".to_owned(),
+            blackbox_provenance: "sumi_native_bb_v41".to_owned(),
             blackbox_warning_vi: None,
             diagnosis,
         });
@@ -1787,14 +1813,22 @@ pub async fn compute_qmv_pa_copilot_cmd(
             })
             .filter(|v: &Vec<Candle>| v.len() >= 25);
 
-        let unadj_close = store
+        let unadj_candles: Vec<Candle> = store
             .query_bars(
                 &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
                 mode,
-                1,
+                1_000,
             )
             .ok()
-            .and_then(|p| p.bars.last().map(|b| b.close));
+            .map(|p| {
+                p.bars
+                    .iter()
+                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unadj_close = unadj_candles.last().map(|b| b.close);
 
         let is_deriv_t0 = sym.symbol.starts_with("VN30F")
             || sym.symbol.ends_with("F1!")
@@ -1813,9 +1847,10 @@ pub async fn compute_qmv_pa_copilot_cmd(
             .then(|| lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier))
             .flatten();
 
-        let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+        let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
             Some(sym.symbol.as_str()),
             &candles,
+            (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
             vni_candles.as_deref(),
             unadj_close,
             venue_limit,
@@ -1837,16 +1872,8 @@ pub async fn compute_qmv_pa_copilot_cmd(
             0
         };
 
-        let mut blackbox_provenance = diagnosis
-            .as_ref()
-            .map_or("local_proxy", |d| {
-                d.blackbox_proxy_reliability.provenance_code_when_proxy()
-            })
-            .to_owned();
-        let mut blackbox_warning_vi = diagnosis
-            .as_ref()
-            .and_then(|d| d.blackbox_proxy_reliability.warning_vi())
-            .map(ToOwned::to_owned);
+        let mut blackbox_provenance = "sumi_native_bb_v41".to_owned();
+        let mut blackbox_warning_vi: Option<String> = None;
 
         // Upgrade `qmv_blackbox` to authentic Yumeko `qmv_real` whenever available, then apply
         // Chặng 3B Single-Brain `CAND_K` Gates (`U6 PIT BCTC IAS-33` + `U3 RS / Anti-Chase`)!

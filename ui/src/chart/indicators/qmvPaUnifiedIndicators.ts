@@ -9,15 +9,657 @@
  *  7. `PA_NUKIDA_123BO`       (Nukida 1-1'-2-3-TouchLine-BO Long/Short + 1.5R Limit Guard + VPA SMA5)
  */
 import type { IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
+import type { NativeBbV41ChartPointDto } from '../../types/market'
+
+export type QmvBbStatusTs = 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu'
+
+export interface NativeBbV41TsPoint {
+  barIndex: number
+  timestamp: number
+  hasUnadjustedBar: boolean
+  physicalTurnoverVnd: number
+  physicalVolume: number
+  deltaValT2: number
+  deltaVolT2: number
+  normVal50: number
+  normVol50: number
+  rawDmStep: number
+  rawDsStep: number
+  scaledDmStep: number
+  scaledDsStep: number
+  tmc: number
+  tsc: number
+  tma20: number
+  tma50: number
+  bbStatus: QmvBbStatusTs
+  dm03: number
+  dm05: number
+  dm10: number
+  dm20: number
+  dm50: number
+  ds03: number
+  ds05: number
+  ds10: number
+  ds20: number
+  ds50: number
+  em03: number
+  em05: number
+  em10: number
+  em20: number
+  em50: number
+  z50Em03: number
+  z50Em05: number
+  z50Em10: number
+  z50Em20: number
+  z50Em50: number
+  dspiV4: number
+  mpicpV4: number
+  tPlusAbsorption: boolean
+  supplyDryupBull: boolean
+  stealthAccumulation: boolean
+  retailFomoVeto: boolean
+  rs20VsVnindexPct: number
+  signedStars: number
+  tieBreakerPriorityScore: number
+  passesTier1FlowGate: boolean
+}
+
+export interface NativeBbV41TsSeries {
+  methodologyVersion: string
+  demandAsymmetry: number
+  unadjustedMatchedBars: number
+  unadjustedCoveragePct: number
+  bars: NativeBbV41TsPoint[]
+}
+
+export const NATIVE_BB_V41_ALPHA_DEMAND_TS = 1.15
+export const NATIVE_BB_V41_FOMO_VETO_MPICP_TS = 82.0
+export const NATIVE_BB_V41_METHODOLOGY_VERSION_TS = 'sumi_native_bb_v4.1_dual_conservation'
+
+type BackendNativeBbLookupFn = (ticker: string) => NativeBbV41ChartPointDto[] | undefined
+let backendNativeBbLookup: BackendNativeBbLookupFn | null = null
+
+export function registerBackendNativeBbV41Lookup(fn: BackendNativeBbLookupFn): void {
+  backendNativeBbLookup = fn
+}
+
+export function utcCivilDayTs(ts: number): number {
+  const tsSec = Math.abs(ts) > 100_000_000_000 ? Math.floor(ts / 1000) : Math.floor(ts)
+  return Math.floor(tsSec / 86_400)
+}
+
+export function barDateKeyIctTs(timestampMs: number): string {
+  const ms = Math.abs(timestampMs) > 100_000_000_000 ? timestampMs : timestampMs * 1000
+  const d = new Date(ms + 7 * 3_600_000)
+  const y = d.getUTCFullYear()
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(d.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function inferSeriesQuoteScaleTs(candles: KLineData[]): number {
+  let maxClose = 0
+  let firstValidClose = 0
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i].close
+    if (Number.isFinite(c) && c > 0) {
+      if (firstValidClose === 0) firstValidClose = c
+      if (c > maxClose) maxClose = c
+    }
+  }
+  return maxClose > 0 && (maxClose < 500 || firstValidClose < 50) ? 1_000 : 1
+}
+
+function medianOfSliceTs(arr: Float64Array, start: number, endInclusive: number): number {
+  const len = endInclusive - start + 1
+  if (len <= 0) return 0
+  const copy = Array.from(arr.subarray(start, endInclusive + 1)).sort((a, b) => a - b)
+  const mid = len >> 1
+  return len % 2 === 1 ? copy[mid] : 0.5 * (copy[mid - 1] + copy[mid])
+}
+
+function causalMedian50Ts(arr: Float64Array, t: number): number {
+  const start = Math.max(0, t + 1 - 50)
+  return medianOfSliceTs(arr, start, t)
+}
+
+function causalMad50Ts(arr: Float64Array, t: number, floor: number): number {
+  const start = Math.max(0, t + 1 - 50)
+  const len = t + 1 - start
+  const med = medianOfSliceTs(arr, start, t)
+  const dev = new Array<number>(len)
+  for (let i = 0; i < len; i++) {
+    dev[i] = Math.abs(arr[start + i] - med)
+  }
+  dev.sort((a, b) => a - b)
+  const mid = len >> 1
+  const medDev = len % 2 === 1 ? dev[mid] : 0.5 * (dev[mid - 1] + dev[mid])
+  return Math.max(floor, 1.4826 * medDev)
+}
+
+/**
+ * Exact 1:1 TypeScript port of Rust `sumi_core::indicators::proxy_bb::compute_damped_z50_series`.
+ */
+export function computeDampedZ50SeriesTs(
+  rawValues: Array<number | null>,
+  candles: KLineData[],
+  minEffectiveSpan: number,
+): Float64Array {
+  const n = Math.min(rawValues.length, candles.length)
+  const out = new Float64Array(n)
+  const WIN = 50
+  const spanFloor = Math.max(minEffectiveSpan, 12.0)
+
+  for (let t = 0; t < n; t++) {
+    const curr = rawValues[t]
+    if (curr === null || curr === undefined || !Number.isFinite(curr)) {
+      out[t] = 50.0
+      continue
+    }
+    const wStart = Math.max(0, t + 1 - WIN)
+    let sum = 0
+    let sqSum = 0
+    let cnt = 0
+    let minV = Infinity
+    let maxV = -Infinity
+    let pLo = Infinity
+    let pHi = -Infinity
+
+    for (let k = wStart; k <= t; k++) {
+      const v = rawValues[k]
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        sum += v
+        sqSum += v * v
+        cnt += 1
+        if (v < minV) minV = v
+        if (v > maxV) maxV = v
+      }
+      const c = candles[k]
+      if (Number.isFinite(c.low) && Number.isFinite(c.high)) {
+        if (c.low < pLo) pLo = c.low
+        if (c.high > pHi) pHi = c.high
+      }
+    }
+
+    if (cnt < 5 || !Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      out[t] = 50.0
+      continue
+    }
+
+    const mean = sum / cnt
+    const variance = Math.max(0, sqSum / cnt - mean * mean)
+    const stdDev = Math.sqrt(variance)
+
+    const anchoredHi =
+      stdDev > 1e-6 ? Math.max(Math.min(maxV, mean + 2.25 * stdDev), mean + 0.5 * stdDev) : maxV
+    const anchoredLo =
+      stdDev > 1e-6 ? Math.min(Math.max(minV, mean - 2.25 * stdDev), mean - 0.5 * stdDev) : minV
+
+    const rawSpan = Math.max(0, anchoredHi - anchoredLo)
+    const effSpan = Math.max(rawSpan, spanFloor)
+    const mid = 0.5 * (anchoredHi + anchoredLo)
+    const zDamped = Math.max(0, Math.min(100, 50 + (100 * (curr - mid)) / effSpan))
+
+    const pMid = Math.max(1e-9, 0.5 * (pHi + pLo))
+    const priceRelSpan = pHi >= pLo && Number.isFinite(pLo) ? (pHi - pLo) / pMid : 0
+    const activityWeight =
+      Math.max(0, Math.min(1, priceRelSpan / 0.035)) * Math.max(0, Math.min(1, rawSpan / spanFloor))
+    const zSafe = 50 + activityWeight * (zDamped - 50)
+    out[t] = Math.max(0, Math.min(100, zSafe))
+  }
+  return out
+}
+
+/**
+ * Exact 1:1 TypeScript parity port of Rust `sumi_core::indicators::native_bb_v4::compute_sumi_native_bb_v41_with_benchmark`
+ * (`30-Cut Bit-Exact` prefix-invariant, separating Demand Money Box `TMC` & Supply Share Box `TSC` via `MAD_50` co-scaling).
+ */
+export function computeSumiNativeBbV41Ts(
+  adjustedCandles: KLineData[],
+  rawUnadjustedCandles?: KLineData[] | null,
+  vnindexCandles?: KLineData[] | null,
+  alphaDemand = NATIVE_BB_V41_ALPHA_DEMAND_TS,
+): NativeBbV41TsSeries {
+  const n = adjustedCandles.length
+  const EPS = 1e-9
+  const alphaD = Number.isFinite(alphaDemand)
+    ? Math.max(0.85, Math.min(1.6, alphaDemand))
+    : NATIVE_BB_V41_ALPHA_DEMAND_TS
+
+  if (n === 0) {
+    return {
+      methodologyVersion: NATIVE_BB_V41_METHODOLOGY_VERSION_TS,
+      demandAsymmetry: alphaD,
+      unadjustedMatchedBars: 0,
+      unadjustedCoveragePct: 0,
+      bars: [],
+    }
+  }
+
+  const fallbackQuoteScale = inferSeriesQuoteScaleTs(adjustedCandles)
+
+  const vniDayMap = new Map<number, number>()
+  if (vnindexCandles && vnindexCandles.length > 0) {
+    for (let i = 0; i < vnindexCandles.length; i++) {
+      const vc = vnindexCandles[i]
+      if (Number.isFinite(vc.close) && vc.close > 0) {
+        vniDayMap.set(utcCivilDayTs(vc.timestamp), vc.close)
+      }
+    }
+  }
+  const vniDayCloses = Array.from(vniDayMap.entries()).sort((a, b) => a[0] - b[0])
+
+  const lookupVniCloseOnOrBefore = (targetDay: number): number | null => {
+    if (vniDayCloses.length === 0) return null
+    let lo = 0
+    let hi = vniDayCloses.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (vniDayCloses[mid][0] <= targetDay) lo = mid + 1
+      else hi = mid
+    }
+    const idx = lo - 1
+    if (idx < 0) return null
+    const [dFound, px] = vniDayCloses[idx]
+    return targetDay - dFound <= 7 && px > 0 ? px : null
+  }
+
+  const unadjByDay = new Map<number, [number, number]>()
+  if (rawUnadjustedCandles && rawUnadjustedCandles.length > 0) {
+    const uScale = inferSeriesQuoteScaleTs(rawUnadjustedCandles)
+    for (let i = 0; i < rawUnadjustedCandles.length; i++) {
+      const rc = rawUnadjustedCandles[i]
+      const vol = rc.volume ?? 0
+      if (Number.isFinite(rc.close) && rc.close > 0 && Number.isFinite(vol) && vol >= 0) {
+        const o = Number.isFinite(rc.open) && rc.open > 0 ? rc.open : rc.close
+        const h = Number.isFinite(rc.high) ? Math.max(rc.high, o, rc.close) : rc.close
+        const l = Number.isFinite(rc.low) ? Math.min(rc.low, o, rc.close) : rc.close
+        const typVnd = Math.max(0, (h + l + rc.close) / 3) * uScale
+        unadjByDay.set(utcCivilDayTs(rc.timestamp), [typVnd, Math.max(0, vol)])
+      }
+    }
+  }
+
+  const valArr = new Float64Array(n)
+  const volArr = new Float64Array(n)
+  const matchedFlags = new Array<boolean>(n).fill(false)
+  let unadjustedMatchedBars = 0
+
+  for (let t = 0; t < n; t++) {
+    const c = adjustedCandles[t]
+    const day = utcCivilDayTs(c.timestamp)
+    const hit = unadjByDay.get(day)
+    if (hit !== undefined) {
+      matchedFlags[t] = true
+      unadjustedMatchedBars += 1
+      valArr[t] = hit[0] * hit[1]
+      volArr[t] = hit[1]
+    } else {
+      const close = Number.isFinite(c.close) && c.close > 0 ? c.close : 0
+      const open = Number.isFinite(c.open) && c.open > 0 ? c.open : close
+      const high = Number.isFinite(c.high) ? Math.max(c.high, open, close) : close
+      const low = Number.isFinite(c.low) ? Math.min(c.low, open, close) : close
+      const adjVol = Number.isFinite(c.volume) && (c.volume ?? 0) >= 0 ? c.volume! : 0
+      const typVnd = Math.max(0, (high + low + close) / 3) * fallbackQuoteScale
+      valArr[t] = typVnd * adjVol
+      volArr[t] = adjVol
+    }
+  }
+
+  const deltaVal2Arr = new Float64Array(n)
+  const deltaVol2Arr = new Float64Array(n)
+  const normValArr = new Float64Array(n)
+  const normVolArr = new Float64Array(n)
+  const rawDmArr = new Float64Array(n)
+  const rawDsArr = new Float64Array(n)
+  const scaledDmArr = new Float64Array(n)
+  const scaledDsArr = new Float64Array(n)
+  const tmc = new Float64Array(n)
+  const tsc = new Float64Array(n)
+  const tma20 = new Float64Array(n)
+  const tma50 = new Float64Array(n)
+  const rTildeArr = new Float64Array(n)
+
+  let trSum20 = 0
+  let atr20 = 0
+  let tmcSum20 = 0
+  let tmcSum50 = 0
+
+  for (let t = 0; t < n; t++) {
+    const c = adjustedCandles[t]
+    const close = Number.isFinite(c.close) && c.close > 0 ? c.close : 0
+    const open = Number.isFinite(c.open) && c.open > 0 ? c.open : close
+    const high = Number.isFinite(c.high) ? Math.max(c.high, open, close) : close
+    const low = Number.isFinite(c.low) ? Math.min(c.low, open, close) : close
+    const prevC =
+      t > 0 && Number.isFinite(adjustedCandles[t - 1].close) && adjustedCandles[t - 1].close > 0
+        ? adjustedCandles[t - 1].close
+        : open
+
+    const deltaC = close - prevC
+    const trHi = Math.max(high, prevC)
+    const trLo = Math.min(low, prevC)
+    const tr = Math.max(0, trHi - trLo)
+    if (t < 20) {
+      trSum20 += tr
+      atr20 = Math.max(trSum20 / (t + 1), close * 0.005)
+    } else {
+      atr20 = Math.max((atr20 * 19 + tr) / 20, close * 0.005)
+    }
+
+    const hlSpan = Math.max(0, high - low)
+    const posT =
+      hlSpan > EPS
+        ? Math.max(0, Math.min(1, (close - low) / hlSpan))
+        : deltaC > 0
+          ? 1.0
+          : deltaC < 0
+            ? 0.0
+            : 0.5
+    const rTilde = Math.max(-2, Math.min(2, deltaC / (atr20 + EPS)))
+    rTildeArr[t] = rTilde
+
+    const sma2Val = t >= 2 ? 0.5 * (valArr[t - 1] + valArr[t - 2]) : valArr[0]
+    const sma2Vol = t >= 2 ? 0.5 * (volArr[t - 1] + volArr[t - 2]) : volArr[0]
+    const med50Val = causalMedian50Ts(valArr, t)
+    const med50Vol = causalMedian50Ts(volArr, t)
+
+    const dVal2 = med50Val > EPS ? Math.max(-4, Math.min(4, (valArr[t] - sma2Val) / (med50Val + EPS))) : 0
+    const dVol2 = med50Vol > EPS ? Math.max(-4, Math.min(4, (volArr[t] - sma2Vol) / (med50Vol + EPS))) : 0
+    const nVal = med50Val > EPS ? Math.max(0, Math.min(5, valArr[t] / (med50Val + EPS))) : 0
+    const nVol = med50Vol > EPS ? Math.max(0, Math.min(5, volArr[t] / (med50Vol + EPS))) : 0
+
+    deltaVal2Arr[t] = dVal2
+    deltaVol2Arr[t] = dVol2
+    normValArr[t] = nVal
+    normVolArr[t] = nVol
+
+    const wPlus = posT >= 2 / 3 ? 1.0 : posT > 1 / 3 ? 2 / 3 : 0.5
+    const wMinus = posT <= 1 / 3 ? 1.0 : posT < 2 / 3 ? 2 / 3 : 0.5
+
+    const upOrHighPin = deltaC > 0 || (Math.abs(deltaC) <= EPS && posT >= 0.67)
+    const downOrLowPin = !upOrHighPin && (deltaC < 0 || (Math.abs(deltaC) <= EPS && posT <= 0.33))
+
+    let dmT = 0
+    if (upOrHighPin) {
+      const dryUpBonus = dVol2 < 0 ? 0.35 * Math.abs(dVol2) * Math.max(rTilde, 0.25) : 0
+      dmT = alphaD * wPlus * (0.55 * Math.max(dVal2, 0) + 0.45 * nVal + dryUpBonus)
+    } else if (downOrLowPin) {
+      const gammaDown = nVol > 1.15 || dVol2 > 0 ? 1.35 : nVol <= 0.75 && dVol2 < 0 ? 0.55 : 0.85
+      dmT = -wMinus * (0.55 * Math.max(dVal2, 0) + 0.45 * nVal * gammaDown)
+    }
+
+    const wDir = upOrHighPin ? wPlus : downOrLowPin ? wMinus : 0.5
+    const wickSupplySkew = tr > EPS ? (high - close - (close - low)) / (tr + EPS) : 0
+    const dsT = wDir * dVol2 + 0.45 * Math.max(nVol - 1.15, 0) * wickSupplySkew
+
+    rawDmArr[t] = dmT
+    rawDsArr[t] = dsT
+
+    const madDm = causalMad50Ts(rawDmArr, t, 0.05)
+    const madDs = causalMad50Ts(rawDsArr, t, 0.05)
+    const sDm = Math.max(-6, Math.min(6, dmT / (madDm + EPS)))
+    const sDs = Math.max(-6, Math.min(6, dsT / (madDs + EPS)))
+    scaledDmArr[t] = sDm
+    scaledDsArr[t] = sDs
+
+    tmc[t] = t > 0 ? tmc[t - 1] + sDm : sDm
+    tsc[t] = t > 0 ? tsc[t - 1] + sDs : sDs
+
+    tmcSum20 += tmc[t]
+    tmcSum50 += tmc[t]
+    if (t >= 20) tmcSum20 -= tmc[t - 20]
+    if (t >= 50) tmcSum50 -= tmc[t - 50]
+    tma20[t] = tmcSum20 / Math.min(t + 1, 20)
+    tma50[t] = tmcSum50 / Math.min(t + 1, 50)
+  }
+
+  const calcHorizon = (k: number): { dmV: Float64Array; dsV: Float64Array; emOpt: Array<number | null> } => {
+    const dmV = new Float64Array(n)
+    const dsV = new Float64Array(n)
+    const emOpt = new Array<number | null>(n)
+    const minWarm = Math.min(k, 3)
+    for (let t = 0; t < n; t++) {
+      const dm = t >= k ? tmc[t] - tmc[t - k] : tmc[t]
+      const ds = t >= k ? tsc[t] - tsc[t - k] : tsc[t]
+      dmV[t] = dm
+      dsV[t] = ds
+      emOpt[t] = t + 1 >= minWarm ? dm - ds : null
+    }
+    return { dmV, dsV, emOpt }
+  }
+
+  const h03 = calcHorizon(3)
+  const h05 = calcHorizon(5)
+  const h10 = calcHorizon(10)
+  const h20 = calcHorizon(20)
+  const h50 = calcHorizon(50)
+
+  const z50_03 = computeDampedZ50SeriesTs(h03.emOpt, adjustedCandles, 1.8)
+  const z50_05 = computeDampedZ50SeriesTs(h05.emOpt, adjustedCandles, 2.4)
+  const z50_10 = computeDampedZ50SeriesTs(h10.emOpt, adjustedCandles, 3.4)
+  const z50_20 = computeDampedZ50SeriesTs(h20.emOpt, adjustedCandles, 4.8)
+  const z50_50 = computeDampedZ50SeriesTs(h50.emOpt, adjustedCandles, 7.5)
+
+  const bars: NativeBbV41TsPoint[] = new Array(n)
+  for (let t = 0; t < n; t++) {
+    const bbStatus: QmvBbStatusTs =
+      tmc[t] >= tma20[t] && tma20[t] > tma50[t]
+        ? 'TienKhoe'
+        : tmc[t] >= tma20[t] && tma20[t] <= tma50[t]
+          ? 'TienDuyTri'
+          : tmc[t] < tma20[t] && tma20[t] >= tma50[t]
+            ? 'TienBaoHoa'
+            : 'TienYeu'
+
+    const em03 = h03.dmV[t] - h03.dsV[t]
+    const em05 = h05.dmV[t] - h05.dsV[t]
+    const em10 = h10.dmV[t] - h10.dsV[t]
+    const em20 = h20.dmV[t] - h20.dsV[t]
+    const em50 = h50.dmV[t] - h50.dsV[t]
+
+    const dspiV4 = Math.max(-1, Math.min(1, Math.tanh(0.18 * em05 + 0.08 * em20)))
+    const turnoverCrowd = Math.max(0, Math.min(100, 20.0 * normValArr[t]))
+    const mpicpV4 = Math.max(0, Math.min(100, 0.5 * z50_05[t] + 0.3 * z50_20[t] + 0.2 * turnoverCrowd))
+    const retailFomoVeto = mpicpV4 >= NATIVE_BB_V41_FOMO_VETO_MPICP_TS
+
+    let rs20VsVnindexPct = 0
+    if (
+      t >= 20 &&
+      Number.isFinite(adjustedCandles[t].close) &&
+      adjustedCandles[t].close > 0 &&
+      Number.isFinite(adjustedCandles[t - 20].close) &&
+      adjustedCandles[t - 20].close > 0
+    ) {
+      const curDay = utcCivilDayTs(adjustedCandles[t].timestamp)
+      const prev20Day = utcCivilDayTs(adjustedCandles[t - 20].timestamp)
+      const vCur = lookupVniCloseOnOrBefore(curDay)
+      const vPrev = lookupVniCloseOnOrBefore(prev20Day)
+      if (vCur !== null && vPrev !== null) {
+        const stockR20 = ((adjustedCandles[t].close - adjustedCandles[t - 20].close) / adjustedCandles[t - 20].close) * 100
+        const vniR20 = ((vCur - vPrev) / vPrev) * 100
+        rs20VsVnindexPct = Math.max(-60, Math.min(60, stockR20 - vniR20))
+      }
+    }
+
+    const w20Start = Math.max(0, t + 1 - 20)
+    let p20Lo = Infinity
+    let p20Hi = -Infinity
+    for (let k = w20Start; k <= t; k++) {
+      const cb = adjustedCandles[k]
+      if (Number.isFinite(cb.low) && cb.low < p20Lo) p20Lo = cb.low
+      if (Number.isFinite(cb.high) && cb.high > p20Hi) p20Hi = cb.high
+    }
+    const p20Mid = Math.max(EPS, 0.5 * (p20Hi + p20Lo))
+    const tight20dSpan = p20Hi >= p20Lo && (p20Hi - p20Lo) / p20Mid <= 0.14
+
+    const supplyDryupBull =
+      t >= 5 &&
+      normVolArr[t] <= 0.8 &&
+      deltaVol2Arr[t] < 0 &&
+      h03.dsV[t] < -0.1 &&
+      em03 >= 0 &&
+      rawDmArr[t] >= -0.25 &&
+      rTildeArr[t] >= -0.65
+
+    const prevZ03 = t > 0 ? z50_03[t - 1] : 50
+    const prevZ05 = t > 0 ? z50_05[t - 1] : 50
+    const lowZoneTurnUp =
+      (prevZ03 <= 35 && z50_03[t] >= prevZ03 + 2) || (prevZ05 <= 35 && z50_05[t] >= prevZ05 + 2)
+    const tPlusAbsorption =
+      t >= 20 &&
+      tmc[t] >= tma20[t] &&
+      em03 >= 0 &&
+      Math.min(prevZ03, prevZ05) <= 35 &&
+      lowZoneTurnUp &&
+      !retailFomoVeto
+
+    const stealthAccumulation =
+      t >= 20 &&
+      tight20dSpan &&
+      tmc[t] >= tma20[t] &&
+      em10 > 0.35 &&
+      h10.dsV[t] <= 0.15 &&
+      !retailFomoVeto
+
+    let stars = 0
+    if (bbStatus === 'TienKhoe' || bbStatus === 'TienDuyTri') stars += 1
+    else stars -= 1
+    if (bbStatus === 'TienKhoe') stars += 1
+    else if (bbStatus === 'TienYeu') stars -= 1
+    if (em03 >= 0 && em05 >= 0) stars += 1
+    else if (em03 < 0 && em05 < 0) stars -= 1
+    if (dspiV4 >= 0.08) stars += 1
+    else if (dspiV4 <= -0.08) stars -= 1
+    if ((supplyDryupBull || stealthAccumulation || tPlusAbsorption) && !retailFomoVeto) stars += 1
+    else if (h03.dsV[t] > 0.6 && h03.dmV[t] < -0.4) stars -= 1
+    const signedStars = Math.max(-5, Math.min(5, stars))
+
+    const statusPts =
+      bbStatus === 'TienKhoe' ? 27 : bbStatus === 'TienDuyTri' ? 20 : bbStatus === 'TienBaoHoa' ? 8 : 0
+    const boxStructurePts =
+      13 *
+      Math.tanh(
+        0.13 * Math.max(0, tma20[t] - tma50[t]) +
+          0.07 * Math.max(0, em20) +
+          0.04 * Math.max(0, em50) +
+          0.05 * Math.max(0, h20.dmV[t]),
+      )
+    const moderateShortFlowPts =
+      9 *
+      (1 +
+        Math.tanh(
+          0.55 * Math.max(-1.8, Math.min(1.1, em03)) + 0.4 * Math.max(-1.8, Math.min(1.3, em05)),
+        ))
+    const supplyContractionPts =
+      14 *
+      Math.max(-0.5, Math.tanh(-0.38 * h03.dsV[t] - 0.22 * h05.dsV[t] - 0.1 * h10.dsV[t]))
+    const inflectionBonusPts =
+      (tPlusAbsorption ? 9 : 0) + (supplyDryupBull ? 8 : 0) + (stealthAccumulation ? 8 : 0)
+    const rs20Pts = 12 * Math.tanh(Math.max(-16, Math.min(14, rs20VsVnindexPct)) / 11)
+    const fomoPenalty = retailFomoVeto
+      ? 36
+      : mpicpV4 >= 75
+        ? 16.5 + 2.4 * (mpicpV4 - 75)
+        : mpicpV4 >= 52
+          ? (16.5 / 23) * (mpicpV4 - 52)
+          : 0
+    const tieBreakerPriorityScore = Math.max(
+      0,
+      Math.min(
+        100,
+        statusPts +
+          boxStructurePts +
+          moderateShortFlowPts +
+          supplyContractionPts +
+          inflectionBonusPts +
+          rs20Pts -
+          fomoPenalty,
+      ),
+    )
+    const passesTier1FlowGate =
+      (bbStatus === 'TienKhoe' || bbStatus === 'TienDuyTri') && em03 >= -0.05 && !retailFomoVeto
+
+    bars[t] = {
+      barIndex: t,
+      timestamp: adjustedCandles[t].timestamp,
+      hasUnadjustedBar: matchedFlags[t],
+      physicalTurnoverVnd: valArr[t],
+      physicalVolume: volArr[t],
+      deltaValT2: deltaVal2Arr[t],
+      deltaVolT2: deltaVol2Arr[t],
+      normVal50: normValArr[t],
+      normVol50: normVolArr[t],
+      rawDmStep: rawDmArr[t],
+      rawDsStep: rawDsArr[t],
+      scaledDmStep: scaledDmArr[t],
+      scaledDsStep: scaledDsArr[t],
+      tmc: tmc[t],
+      tsc: tsc[t],
+      tma20: tma20[t],
+      tma50: tma50[t],
+      bbStatus,
+      dm03: h03.dmV[t],
+      dm05: h05.dmV[t],
+      dm10: h10.dmV[t],
+      dm20: h20.dmV[t],
+      dm50: h50.dmV[t],
+      ds03: h03.dsV[t],
+      ds05: h05.dsV[t],
+      ds10: h10.dsV[t],
+      ds20: h20.dsV[t],
+      ds50: h50.dsV[t],
+      em03,
+      em05,
+      em10,
+      em20,
+      em50,
+      z50Em03: z50_03[t],
+      z50Em05: z50_05[t],
+      z50Em10: z50_10[t],
+      z50Em20: z50_20[t],
+      z50Em50: z50_50[t],
+      dspiV4,
+      mpicpV4,
+      tPlusAbsorption,
+      supplyDryupBull,
+      stealthAccumulation,
+      retailFomoVeto,
+      rs20VsVnindexPct,
+      signedStars,
+      tieBreakerPriorityScore,
+      passesTier1FlowGate,
+    }
+  }
+
+  return {
+    methodologyVersion: NATIVE_BB_V41_METHODOLOGY_VERSION_TS,
+    demandAsymmetry: alphaD,
+    unadjustedMatchedBars,
+    unadjustedCoveragePct: (100 * unadjustedMatchedBars) / n,
+    bars,
+  }
+}
 
 export interface AsymmetricProxyPt {
   tmc?: number
+  tsc?: number
   tma20?: number
   tma50?: number
   dspiScaled?: number
   z50Safe?: number
   stars?: number
   isReal?: number
+  bbStatus?: string
+  em03?: number
+  em05?: number
+  dspiV4?: number
+  mpicpV4?: number
+  retailFomoVeto?: boolean
+  supplyDryupBull?: boolean
+  stealthAccumulation?: boolean
+  tieBreakerPriorityScore?: number
+  hasUnadjustedBar?: boolean
   recalDspiV3?: number
   recalBb20V3?: number
   recalHybridPullbackV3?: boolean
@@ -172,66 +814,75 @@ export function computeRecalibratedBbV3Ts(dataList: KLineData[]): RecalibratedBb
 }
 
 /**
- * Shared causal asymmetric `QMV_BLACKBOX_PROXY` calculator upgraded to `Recalibrated BB v3`
- * (`recalDspiV3`, `recalBb20V3`, `recalHybridPullbackV3` + dead-amplitude damping).
- * Used by both `QMV_BLACKBOX_PROXY` and the transparent fallback of `QMV_STOCK_BB`.
+ * Shared causal `Sumi Native BB v4.1 (Physical T+2)` calculator replacing legacy `ProxyBB v2 / Recalibrated BB v3`
+ * as the default standalone cashflow engine across `QMV_BLACKBOX_PROXY` and `QMV_STOCK_BB` fallback.
+ * Prefers backend `1D unadjusted + VNINDEX RS20` series when available, falling back smoothly to `computeSumiNativeBbV41Ts(dataList)`.
  */
-export function computeQmvBlackboxProxyV2(dataList: KLineData[], _alpha = 1.15): AsymmetricProxyPt[] {
+export function computeQmvBlackboxProxyV2(
+  dataList: KLineData[],
+  alpha = NATIVE_BB_V41_ALPHA_DEMAND_TS,
+  tickerHint?: string,
+): AsymmetricProxyPt[] {
   const n = dataList.length
   if (n === 0) return []
-  const recal = computeRecalibratedBbV3Ts(dataList)
-  const tmc = new Float64Array(n)
-  const tma20 = new Float64Array(n)
-  const tma50 = new Float64Array(n)
 
-  for (let t = 0; t < n; t++) {
-    const r3 = recal[t]
-    const normStep = r3.weightedTurnover > 1e-12 ? (r3.asymmetricFlow / r3.weightedTurnover) * r3.liquidityWeight * 10 : 0
-    tmc[t] = t > 0 ? tmc[t - 1] + normStep : 0
+  const backendRows = tickerHint && backendNativeBbLookup ? backendNativeBbLookup(tickerHint) : undefined
+  const byDate =
+    backendRows && backendRows.length > 0 ? new Map(backendRows.map((p) => [p.date, p])) : null
+  const byDay =
+    backendRows && backendRows.length > 0
+      ? new Map(backendRows.map((p) => [utcCivilDayTs(p.timestampMs), p]))
+      : null
 
-    let s20 = 0
-    const st20 = Math.max(0, t - 19)
-    for (let k = st20; k <= t; k++) s20 += tmc[k]
-    tma20[t] = s20 / (t - st20 + 1)
-
-    let s50 = 0
-    const st50 = Math.max(0, t - 49)
-    for (let k = st50; k <= t; k++) s50 += tmc[k]
-    tma50[t] = s50 / (t - st50 + 1)
-  }
-
+  const localNb = computeSumiNativeBbV41Ts(dataList, null, null, alpha)
   const out: AsymmetricProxyPt[] = new Array(n)
-  for (let t = 0; t < n; t++) {
-    const r3 = recal[t]
-    const wStart = Math.max(0, t - 49)
-    let pLo = Infinity
-    let pHi = -Infinity
-    for (let k = wStart; k <= t; k++) {
-      if (dataList[k].low < pLo) pLo = dataList[k].low
-      if (dataList[k].high > pHi) pHi = dataList[k].high
-    }
-    const pMid = Math.max(1e-9, 0.5 * (pHi + pLo))
-    const actWeight = Math.min(1, (pHi - pLo) / pMid / 0.035)
-    const zSafe = 50 + actWeight * (r3.recalBb20V3 - 50)
-    const dspi = actWeight * r3.recalDspiV3
 
-    let stars = 0
-    if (tmc[t] >= tma20[t]) stars++
-    if (tmc[t] > tma20[t] && tma20[t] > tma50[t]) stars++
-    if (dspi >= 0.08) stars++
-    if (zSafe >= 52 && zSafe <= 82) stars += 2
+  for (let t = 0; t < n; t++) {
+    const bar = dataList[t]
+    const bHit =
+      (byDate ? byDate.get(barDateKeyIctTs(bar.timestamp)) : undefined) ??
+      (byDay ? byDay.get(utcCivilDayTs(bar.timestamp)) : undefined)
+    const loc = localNb.bars[t]
+
+    const tmc = bHit ? bHit.tmc : loc.tmc
+    const tsc = bHit ? bHit.tsc : loc.tsc
+    const tma20 = bHit ? bHit.tma20 : loc.tma20
+    const tma50 = bHit ? bHit.tma50 : loc.tma50
+    const em03 = bHit ? bHit.em03 : loc.em03
+    const em05 = bHit ? bHit.em05 : loc.em05
+    const z50Safe = bHit ? bHit.z50Em05 : loc.z50Em05
+    const dspiV4 = bHit ? bHit.dspiV4 : loc.dspiV4
+    const mpicpV4 = bHit ? bHit.mpicpV4 : loc.mpicpV4
+    const retailFomoVeto = bHit ? bHit.retailFomoVeto : loc.retailFomoVeto
+    const supplyDryupBull = bHit ? bHit.supplyDryupBull : loc.supplyDryupBull
+    const stealthAccumulation = bHit ? bHit.stealthAccumulation : loc.stealthAccumulation
+    const signedStars = bHit ? bHit.signedStars : loc.signedStars
+    const bbStatus = bHit ? bHit.bbStatus : loc.bbStatus
+    const tieBreakerPriorityScore = bHit ? bHit.tieBreakerPriorityScore : loc.tieBreakerPriorityScore
+    const hasUnadjustedBar = bHit ? bHit.hasUnadjustedBar : loc.hasUnadjustedBar
 
     out[t] = {
-      tmc: tmc[t],
-      tma20: tma20[t],
-      tma50: tma50[t],
-      dspiScaled: tma50[t] + dspi * 12,
-      z50Safe: zSafe,
-      stars: Math.min(5, stars),
+      tmc,
+      tsc,
+      tma20,
+      tma50,
+      dspiScaled: tma50 + dspiV4 * 12,
+      z50Safe,
+      stars: Math.max(0, Math.min(5, Math.round((signedStars + 5) / 2))),
       isReal: 0,
-      recalDspiV3: r3.recalDspiV3,
-      recalBb20V3: r3.recalBb20V3,
-      recalHybridPullbackV3: r3.recalHybridPullbackV3,
+      bbStatus,
+      em03,
+      em05,
+      dspiV4,
+      mpicpV4,
+      retailFomoVeto,
+      supplyDryupBull,
+      stealthAccumulation,
+      tieBreakerPriorityScore,
+      hasUnadjustedBar,
+      recalDspiV3: dspiV4,
+      recalBb20V3: z50Safe,
+      recalHybridPullbackV3: supplyDryupBull || stealthAccumulation,
     }
   }
   return out
@@ -1248,10 +1899,10 @@ export const qmvRegimeRibbonDivIndicator: IndicatorTemplate<QmvRegimeDivPt, numb
   },
 }
 
-// ─── 5. QMV_BLACKBOX_PROXY v3 (Recalibrated BB v3) ───────────────────────────
+// ─── 5. QMV_BLACKBOX_PROXY -> Sumi Native BB v4.1 (Physical T+2) ─────────────
 export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> = {
   name: 'QMV_BLACKBOX_PROXY',
-  shortName: 'QMV BB Proxy v3 (Recal OHLCV)',
+  shortName: 'Sumi Native BB v4.1 (Physical T+2)',
   series: 'normal',
   precision: 1,
   calcParams: [],
@@ -1260,27 +1911,62 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     { key: 'tma20', title: 'TMA20: ', type: 'line', styles: () => ({ color: '#2962FF', size: 1.35 }) },
     { key: 'tma50', title: 'TMA50: ', type: 'line', styles: () => ({ color: canvasAmberColor(), size: 1.25 }) },
   ],
-  calc: (dataList) => computeQmvBlackboxProxyV2(dataList, 1.15),
+  calc: (dataList, indicator) => {
+    const symHint = (indicator?.extendData as { ticker?: string } | undefined)?.ticker
+    return computeQmvBlackboxProxyV2(dataList, 1.15, symHint)
+  },
   createTooltipDataSource: ({ indicator, crosshair }) => {
     const idx = crosshair.dataIndex ?? indicator.result.length - 1
     const pt = indicator.result[idx]
     const fmt = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '—')
-    const fmtDspi = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '—')
+    const fmt2 = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '—')
+    const fmtSigned = (v?: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '—'
     const legends: TooltipLegend[] = [
       { title: 'TMC: ', value: fmt(pt?.tmc) },
       { title: 'TMA20: ', value: fmt(pt?.tma20) },
       { title: 'TMA50: ', value: fmt(pt?.tma50) },
-      { title: 'Recal BB20 v3: ', value: fmt(pt?.recalBb20V3 ?? pt?.z50Safe) },
-      { title: 'DSPI v3: ', value: fmtDspi(pt?.recalDspiV3) },
-      { title: 'Pullback v3: ', value: pt?.recalHybridPullbackV3 ? '✓' : '—' },
-      { title: 'Xếp hạng: ', value: `${pt?.stars ?? 0}★` },
+      { title: 'EM03 / EM05: ', value: `${fmtSigned(pt?.em03)} / ${fmtSigned(pt?.em05)}` },
+      { title: 'DSPI v4: ', value: fmt2(pt?.dspiV4 ?? pt?.recalDspiV3) },
+      {
+        title: 'MPICP / FOMO: ',
+        value: pt?.retailFomoVeto
+          ? `⚠ FOMO Veto (${fmt(pt.mpicpV4)} ≥ 82)`
+          : `${fmt(pt?.mpicpV4)} (OK)`,
+      },
+      { title: 'Ưu tiên Slot: ', value: `${fmt(pt?.tieBreakerPriorityScore)}/100` },
     ]
     return {
-      name: 'QMV Blackbox Proxy v3 (Recal OHLCV 1D)',
+      name: 'Sumi Native BB v4.1 (Physical T+2)',
       calcParamsText: '',
       legends,
       features: (indicator.styles as { tooltip?: { features?: never[] } } | null)?.tooltip?.features ?? [],
     }
+  },
+  draw: ({ ctx, bounding, indicator }) => {
+    const last = indicator.result[indicator.result.length - 1]
+    const fomo = Boolean(last?.retailFomoVeto)
+    const label = fomo
+      ? '⚠ FOMO Veto (MPICP ≥ 82) · Sumi Native BB v4.1'
+      : '⚡ Sumi Native BB v4.1 (Physical T+2)'
+    ctx.save()
+    ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+    const tw = ctx.measureText(label).width
+    const bw = tw + 12
+    const bx = Math.max(6, bounding.width - bw - 8)
+    const by = 5
+    ctx.fillStyle = fomo ? 'rgba(242, 54, 69, 0.18)' : 'rgba(41, 98, 255, 0.16)'
+    ctx.strokeStyle = fomo ? '#F23645' : '#2962FF'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.roundRect(bx, by, bw, 17, 3)
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = fomo ? '#F23645' : '#5B8DEF'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(label, bx + 6, by + 8.5)
+    ctx.restore()
+    return false
   },
 }
 

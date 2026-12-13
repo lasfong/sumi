@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 
+use sumi_core::indicators::{
+    NATIVE_BB_V41_ALPHA_DEMAND, compute_sumi_native_bb_v41_with_benchmark,
+};
+use sumi_core::model::Candle;
 use sumi_core::scanner::MarketExposureCeiling;
 use sumi_data::{Adjustment, BarQueryMode, Interval, SeriesKey, SymbolKey};
 use sumi_yumeko_bridge::{
     BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
-    ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, QmvRealChartSeriesDto,
-    ResearchExportVerificationDto, TopDownSymbolContextDto, YumekoBridgeStatus,
-    YumekoReadOnlyBridge, evaluate_kt01_gate_with_macro_and_pit_context,
+    ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, NativeBbV41ChartPointDto,
+    QmvRealChartSeriesDto, ResearchExportVerificationDto, TopDownSymbolContextDto,
+    YumekoBridgeStatus, YumekoReadOnlyBridge, evaluate_kt01_gate_with_macro_and_pit_context,
     export_kt01_verdict_to_disk, list_exported_verdicts,
 };
 use tauri::State;
@@ -46,17 +50,230 @@ pub async fn yumeko_get_topdown_context(
 }
 
 /// Loads real QMV Blackbox chart series (`QMV_STOCK_BB`, `QMV_ACTIVE_MONEY`, `QMV_FOREIGN_FLOW`)
-/// marked with explicit `sourceProvenance` (`"qmv_real"` vs `"local_proxy"`).
+/// marked with explicit `sourceProvenance` (`"qmv_real"` when Yumeko rows exist, or
+/// `"sumi_native_bb_v41"` hydrated from `1D splits + 1D unadjusted + HOSE:VNINDEX` otherwise).
 #[tauri::command]
 pub async fn yumeko_get_qmv_series(
+    state: State<'_, AppState>,
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<QmvRealChartSeriesDto> {
+    if ticker.trim().starts_with("MÃ ẨN") {
+        return Ok(QmvRealChartSeriesDto {
+            symbol: ticker,
+            as_of,
+            source_provenance: "blind_normalized".to_owned(),
+            is_provider_proprietary: false,
+            stock_bb: Vec::new(),
+            active_money: Vec::new(),
+            foreign_flow: Vec::new(),
+            native_bb_v41: Vec::new(),
+        });
+    }
+    let (effective_as_of, blind_unrevealed) = {
+        let rg = state.replay.lock().await;
+        if let Some(rt) = rg.as_ref()
+            && rt.controller.is_active()
+        {
+            if rt
+                .blind_drill
+                .as_ref()
+                .is_some_and(|b| b.enabled && !b.revealed)
+            {
+                (as_of, true)
+            } else if as_of
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                let idx = rt
+                    .controller
+                    .base_cursor_index
+                    .min(rt.base_bars.len().saturating_sub(1));
+                let ts_ms = rt
+                    .raw_base_bars
+                    .as_ref()
+                    .and_then(|raw| raw.get(idx))
+                    .or_else(|| rt.base_bars.get(idx))
+                    .map(|b| b.timestamp);
+                let inferred = ts_ms
+                    .and_then(|ms| {
+                        let vn_tz = chrono::FixedOffset::east_opt(7 * 3_600)?;
+                        chrono::TimeZone::timestamp_millis_opt(&vn_tz, ms).single()
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string());
+                (inferred, false)
+            } else {
+                (as_of, false)
+            }
+        } else {
+            (as_of, false)
+        }
+    };
+    if blind_unrevealed {
+        return Ok(QmvRealChartSeriesDto {
+            symbol: normalize_plain_symbol(&ticker),
+            as_of: effective_as_of,
+            source_provenance: "blind_normalized".to_owned(),
+            is_provider_proprietary: false,
+            stock_bb: Vec::new(),
+            active_money: Vec::new(),
+            foreign_flow: Vec::new(),
+            native_bb_v41: Vec::new(),
+        });
+    }
+
+    let store = state.market_store.clone();
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
-        bridge
-            .load_qmv_stock_series(&ticker, as_of.as_deref())
-            .map_err(|e| DesktopError::Internal(e.to_string()))
+        let mut dto = bridge
+            .load_qmv_stock_series(&ticker, effective_as_of.as_deref())
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+        if let Ok(sym_key) = SymbolKey::parse(&ticker) {
+            let cutoff_ms = effective_as_of
+                .as_deref()
+                .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
+            let mode = match cutoff_ms {
+                Some(cut) => BarQueryMode::Forward {
+                    before_ms: cut.saturating_add(1),
+                },
+                None => BarQueryMode::Init,
+            };
+            let mut adj_bars = store
+                .query_bars(
+                    &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
+                    mode,
+                    1_000,
+                )
+                .map(|p| p.bars)
+                .unwrap_or_default();
+            if let Ok(Some(dnse)) =
+                bridge.load_dnse_ohlcv_series(&sym_key.ticker(), effective_as_of.as_deref())
+                && !dnse.sumi_bars.is_empty()
+            {
+                if effective_as_of.is_some() {
+                    let first_ts = dnse.sumi_bars.first().unwrap().timestamp;
+                    let mut stitched: Vec<_> = adj_bars
+                        .into_iter()
+                        .filter(|b| b.timestamp < first_ts)
+                        .collect();
+                    stitched.extend(dnse.sumi_bars);
+                    if let Some(cut) = cutoff_ms {
+                        stitched.retain(|b| b.timestamp <= cut);
+                    }
+                    let start = stitched.len().saturating_sub(1_000);
+                    adj_bars = stitched[start..].to_vec();
+                } else if let Some(last_dnse) = dnse.sumi_bars.last()
+                    && adj_bars
+                        .last()
+                        .is_none_or(|b| last_dnse.timestamp > b.timestamp)
+                {
+                    let last_local = adj_bars.last().map_or(i64::MIN, |b| b.timestamp);
+                    adj_bars.extend(
+                        dnse.sumi_bars
+                            .into_iter()
+                            .filter(|b| b.timestamp > last_local),
+                    );
+                    let start = adj_bars.len().saturating_sub(1_000);
+                    if start > 0 {
+                        adj_bars.drain(..start);
+                    }
+                }
+            }
+
+            if !adj_bars.is_empty() {
+                let adj_candles: Vec<Candle> = adj_bars
+                    .iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect();
+                let unadj_candles: Vec<Candle> = store
+                    .query_bars(
+                        &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
+                        mode,
+                        1_000,
+                    )
+                    .map(|p| {
+                        p.bars
+                            .iter()
+                            .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                            .map(|b| b.to_core_candle(Interval::D1))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let vni_candles: Vec<Candle> = SymbolKey::new("HOSE", "VNINDEX")
+                    .ok()
+                    .and_then(|vk| {
+                        store
+                            .query_bars(
+                                &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                                mode,
+                                1_000,
+                            )
+                            .ok()
+                    })
+                    .map(|p| {
+                        p.bars
+                            .iter()
+                            .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                            .map(|b| b.to_core_candle(Interval::D1))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let nb = compute_sumi_native_bb_v41_with_benchmark(
+                    &adj_candles,
+                    (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
+                    (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+                    NATIVE_BB_V41_ALPHA_DEMAND,
+                );
+                let vn_tz = chrono::FixedOffset::east_opt(7 * 3_600);
+                dto.native_bb_v41 = nb
+                    .bars
+                    .into_iter()
+                    .map(|pt| {
+                        let ts_ms = pt.timestamp.saturating_mul(1_000);
+                        let date = vn_tz
+                            .and_then(|tz| {
+                                chrono::TimeZone::timestamp_millis_opt(&tz, ts_ms).single()
+                            })
+                            .map(|dt| dt.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| sumi_data::format_ymd_utc(ts_ms));
+                        NativeBbV41ChartPointDto {
+                            date,
+                            timestamp_ms: ts_ms,
+                            has_unadjusted_bar: pt.has_unadjusted_bar,
+                            tmc: pt.tmc,
+                            tsc: pt.tsc,
+                            tma20: pt.tma20,
+                            tma50: pt.tma50,
+                            bb_status: pt.bb_status.code().to_owned(),
+                            em_03: pt.em_03,
+                            em_05: pt.em_05,
+                            z50_em_03: pt.z50_em_03,
+                            z50_em_05: pt.z50_em_05,
+                            z50_em_20: pt.z50_em_20,
+                            dspi_v4: pt.dspi_v4,
+                            mpicp_v4: pt.mpicp_v4,
+                            rs20_vs_vnindex_pct: pt.rs20_vs_vnindex_pct,
+                            supply_dryup_bull: pt.supply_dryup_bull,
+                            stealth_accumulation: pt.stealth_accumulation,
+                            t_plus_absorption: pt.t_plus_absorption,
+                            retail_fomo_veto: pt.retail_fomo_veto,
+                            signed_stars: pt.signed_stars,
+                            tie_breaker_priority_score: pt.tie_breaker_priority_score,
+                        }
+                    })
+                    .collect();
+                if (!dto.is_provider_proprietary || dto.stock_bb.is_empty())
+                    && !dto.native_bb_v41.is_empty()
+                {
+                    dto.source_provenance = "sumi_native_bb_v41".to_owned();
+                }
+            }
+        }
+        Ok(dto)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?

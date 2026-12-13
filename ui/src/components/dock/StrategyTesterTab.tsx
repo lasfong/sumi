@@ -90,28 +90,49 @@ function MonteCarloFanChart({ envelopes, initialCash }: { envelopes: QuantileEnv
   )
 }
 
-const QMV_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
-  { key: 'qmv_s1', label: '★ S1 QMV — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
-  { key: 'qmv_s2', label: '★ S2 QMV — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)' },
-  { key: 'qmv_s3', label: '★ S3 QMV — Xu Hướng Mây Ichimoku V7 (6-18-36)' },
-  { key: 'qmv_s4', label: '★ S4 QMV — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
-  { key: 'qmv_s5', label: '★ S5 QMV — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
-  { key: 'qmv_s6', label: '★ S6 QMV — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)' },
-  { key: 'qmv_s7', label: '★ S7 QMV — Mua Chỉnh Sóng Đẹp Tụt Dải BB(15, 2) Lần 2' },
-  { key: 'qmv_s8', label: '★ S8 QMV — Vượt Nền & Retest Đổi Vai Kháng Cự → Hỗ Trợ (2A2)' },
-  { key: 'pa_s9_medio', label: '◆ S9 Medio PA — Đón Kết Thúc Sóng Hồi (CHoCH) Tại Keylevel Vàng' },
-  { key: 'pa_s10_tam_hop', label: '◆ S10 Tam Hợp — Medio Keylevel × VPA Cạn Cung × Nukida 123BO' },
-  { key: 'pa_s11_two_way', label: '◆ S11 Phái Sinh/Crypto — Medio Đa Khung × Nukida 123BO 2 Chiều (T+0)' },
-  { key: 'custom', label: '✦ Tự thiết kế Quy tắc Tín hiệu (135 Tín hiệu QMV × PA)' },
+const SUMI_V4_PRIMARY_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
+  {
+    key: 'sumi_v4_pa_vp_vpa',
+    label:
+      '★ Sumi v4 Chủ Lực (1D) — PA Flip-Zone ≤2 Chạm × Volume Profile 60d × VPA Tiết Cung (Native BB v4.1)',
+  },
+  {
+    key: 'qmv_s8',
+    label: '★ QMV S8 Chuẩn (1D) — Vượt Nền & Retest Đổi Vai Kháng Cự → Hỗ Trợ (2A-2)',
+  },
+  {
+    key: 'pa_s11_two_way',
+    label: '◆ S11 Phái Sinh (VN30F1! T+0) — Đa Khung 2 Chiều',
+  },
 ]
 
-const BASELINE_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
-  { key: 'sma_ema', label: 'Tham chiếu: SMA/EMA Trend Cross' },
-  { key: 'rsi_mean_rev', label: 'Tham chiếu: RSI Mean Reversion' },
-  { key: 'macd', label: 'Tham chiếu: MACD Momentum' },
-  { key: 'bb_squeeze', label: 'Tham chiếu: Bollinger Squeeze Breakout' },
-  { key: 'donchian_atr', label: 'Tham chiếu: Donchian ATR Breakout' },
-  { key: 'rsi_bb', label: 'Tham chiếu: RSI + BB Confluence' },
+const SUMI_V4_REFERENCE_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
+  {
+    key: 'qmv_s3',
+    label:
+      '◇ Tham chiếu Ichimoku — Kumo & Vá Bẫy Gấu Kijun (Đạt 2010–24 PF 2.03 | Trễ sóng Holdout 25–26)',
+  },
+  {
+    key: 'custom',
+    label: '✦ Tự thiết kế Quy tắc Phễu 2 Tầng (136 Tín hiệu)',
+  },
+]
+
+const ARCHIVED_LEGACY_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
+  { key: 'qmv_s1', label: 'Lưu trữ S1 QMV — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
+  { key: 'qmv_s2', label: 'Lưu trữ S2 QMV — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)' },
+  { key: 'qmv_s4', label: 'Lưu trữ S4 QMV — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
+  { key: 'qmv_s5', label: 'Lưu trữ S5 QMV — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
+  { key: 'qmv_s6', label: 'Lưu trữ S6 QMV — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)' },
+  { key: 'qmv_s7', label: 'Lưu trữ S7 QMV — Mua Chỉnh Sóng Đẹp Tụt Dải BB(15, 2) Lần 2' },
+  { key: 'pa_s9_medio', label: 'Lưu trữ S9 Medio PA — Đón Kết Thúc Sóng Hồi (CHoCH) Tại Keylevel' },
+  { key: 'pa_s10_tam_hop', label: 'Lưu trữ S10 Tam Hợp — Medio Keylevel × VPA × Nukida 123BO' },
+  { key: 'sma_ema', label: 'Đối chứng cơ sở: SMA/EMA Trend Cross' },
+  { key: 'rsi_mean_rev', label: 'Đối chứng cơ sở: RSI Mean Reversion' },
+  { key: 'macd', label: 'Đối chứng cơ sở: MACD Momentum' },
+  { key: 'bb_squeeze', label: 'Đối chứng cơ sở: Bollinger Squeeze Breakout' },
+  { key: 'donchian_atr', label: 'Đối chứng cơ sở: Donchian ATR Breakout' },
+  { key: 'rsi_bb', label: 'Đối chứng cơ sở: RSI + BB Confluence' },
 ]
 
 const QMV_PORTFOLIO_GROUPS: Array<{ value: string; label: string }> = [
@@ -321,7 +342,9 @@ export const StrategyTesterTab: React.FC = () => {
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
 
-  const [preset, setPreset] = useState<StrategyPresetSlug>(() => agentBacktestSync?.preset ?? 'qmv_s1')
+  const [preset, setPreset] = useState<StrategyPresetSlug>(
+    () => agentBacktestSync?.preset ?? 'sumi_v4_pa_vp_vpa',
+  )
   const [direction, setDirection] = useState<'long' | 'short' | 'both'>('long')
   const [signalCatalog, setSignalCatalog] = useState<SignalCatalogItemDto[]>([])
 
@@ -464,7 +487,7 @@ export const StrategyTesterTab: React.FC = () => {
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
 
-  const [stopLossPct, setStopLossPct] = useState('8.0')
+  const [stopLossPct, setStopLossPct] = useState('6.0')
   const [takeProfitPct, setTakeProfitPct] = useState('')
   const [initialCash, setInitialCash] = useState('500000000')
   const [minHold, setMinHold] = useState('2')
@@ -494,7 +517,8 @@ export const StrategyTesterTab: React.FC = () => {
     !isVn30f &&
     (upperTicker.startsWith('HOSE:') || upperTicker.startsWith('HNX:') || upperTicker.startsWith('UPCOM:'))
   const isVn = isVnStock || isVn30f
-  const isQmvPreset = preset.startsWith('qmv_') || preset.startsWith('pa_')
+  const isSumiV4Primary = preset === 'sumi_v4_pa_vp_vpa'
+  const isQmvPreset = isSumiV4Primary || preset.startsWith('qmv_') || preset.startsWith('pa_')
 
   useEffect(() => {
     if (isVn30f) {
@@ -584,19 +608,19 @@ export const StrategyTesterTab: React.FC = () => {
       qmvFlowHighZone: Number(qmvFlowHighZone) || 75,
       qmvMinPillars: Number(qmvMinPillars) || 3,
       qmvUseVnindexGate: isQmvPreset ? qmvUseVnindexGate : false,
-      supportStopLookback: isQmvPreset && useSupportStop ? supWin : null,
+      supportStopLookback: !isSumiV4Primary && isQmvPreset && useSupportStop ? supWin : null,
       qmvWaveTrailing23: isQmvPreset ? qmvWaveTrailing23 : false,
-      maxPyramiding: Math.max(1, Math.min(5, Number(maxPyramiding) || 1)),
+      maxPyramiding: isSumiV4Primary ? 1 : Math.max(1, Math.min(5, Number(maxPyramiding) || 1)),
       scaleOutPct: scaleOutEnabled ? Math.max(10, Math.min(90, Number(scaleOutPct) || 50)) : null,
       tp1Pct: scaleOutEnabled ? Math.max(0.5, Number(tp1Pct) || 10) : null,
       trailingStopAtrMult: trailingStopMode === 'atr' ? 2.0 : null,
       trailingMaPeriod: trailingStopMode === 'ma20' ? 20 : null,
       trailingKijunPeriod: trailingStopMode === 'kijun18' ? 18 : null,
       useBarMagnifier,
-      minPretradeRr: isQmvPreset && enforceMinRrGate ? 1.0 : null,
-      setupTimeStopBars: isQmvPreset && setupTimeStopEnabled ? 4 : null,
-      cutHalfRescueOnSupportBreak: isQmvPreset && cutHalfRescueEnabled,
-      medioKeylevelTrailing: isQmvPreset && medioKeylevelTrail,
+      minPretradeRr: !isSumiV4Primary && isQmvPreset && enforceMinRrGate ? 1.0 : null,
+      setupTimeStopBars: isQmvPreset && setupTimeStopEnabled ? (isSumiV4Primary ? 5 : 4) : null,
+      cutHalfRescueOnSupportBreak: !isSumiV4Primary && isQmvPreset && cutHalfRescueEnabled,
+      medioKeylevelTrailing: !isSumiV4Primary && isQmvPreset && medioKeylevelTrail,
       autoBreakevenAt1r: autoBreakeven1R || isVn30f,
       enforceMax2ZoneTouches,
       skipAfter3barDirectionalRun: skipAfter3BarDirectionalRun,
@@ -826,25 +850,39 @@ export const StrategyTesterTab: React.FC = () => {
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
         <select
-          aria-label="Playbook Chiến lược QMV"
+          aria-label="Playbook Chiến lược Sumi v4 & QMV"
           value={preset}
-          onChange={(e) => setPreset(e.target.value as StrategyPresetSlug)}
-          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[235px] shrink-0"
+          onChange={(e) => {
+            const next = e.target.value as StrategyPresetSlug
+            setPreset(next)
+            if (next === 'sumi_v4_pa_vp_vpa') {
+              setStopLossPct('6.0')
+              setTakeProfitPct('')
+            }
+          }}
+          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[270px] shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-input)',
             color: 'var(--tv-text-primary)',
             border: '1px solid var(--tv-border)',
           }}
         >
-          <optgroup label="6 Họ Chiến Lược QMV Cốt Lõi">
-            {QMV_PRESETS.map((p) => (
+          <optgroup label="Trụ cột Chủ lực Sumi v4 (Đã kiểm chứng 7/7 Cổng 2010–2026)">
+            {SUMI_V4_PRIMARY_PRESETS.map((p) => (
               <option key={p.key} value={p.key}>
                 {p.label}
               </option>
             ))}
           </optgroup>
-          <optgroup label="Chiến Lược Định Lượng Tham Chiếu">
-            {BASELINE_PRESETS.map((p) => (
+          <optgroup label="Tham chiếu Chuyên biệt & Tự thiết kế">
+            {SUMI_V4_REFERENCE_PRESETS.map((p) => (
+              <option key={p.key} value={p.key}>
+                {p.label}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="Lưu trữ / Đối chứng Lịch sử (Không khuyến nghị giao dịch chính)">
+            {ARCHIVED_LEGACY_PRESETS.map((p) => (
               <option key={p.key} value={p.key}>
                 {p.label}
               </option>
@@ -1109,7 +1147,28 @@ export const StrategyTesterTab: React.FC = () => {
 
           {/* Playbook WFO Tối ưu */}
           <div className="flex flex-wrap items-center gap-1.5 pb-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-            <span className="font-semibold text-[#2962FF]">Playbook WFO Tối ưu:</span>
+            <span className="font-semibold text-[#2962FF]">Playbook Đã Kiểm Chứng:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('sumi_v4_pa_vp_vpa')
+                setQmvUseVnindexGate(true)
+                setQmvWaveTrailing23(true)
+                setStopLossPct('6.0')
+                setTakeProfitPct('')
+                setPortfolioTarget('QMV:DT1')
+                setPortfolioWeighting('active_leaders')
+              }}
+              className="px-2 py-0.5 rounded border cursor-pointer font-semibold"
+              style={{
+                backgroundColor: 'rgba(8, 153, 129, 0.14)',
+                borderColor: 'rgba(8, 153, 129, 0.45)',
+                color: '#089981',
+              }}
+              title="Đạt 7/7 Cổng 2010–2026 (Holdout 2025–2026: PF 1.772 · MaxDD 6.62% · Receipt 5fe529d2...)"
+            >
+              ★ Sumi v4 Chủ Lực (7/7 Cổng · PF 1.77)
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1127,9 +1186,9 @@ export const StrategyTesterTab: React.FC = () => {
               }}
               className="px-2 py-0.5 rounded border cursor-pointer"
               style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-              title="WFO OOS QMV30: +34.6% · MC ProbProfit 65.0% · VaR95 DD chỉ -7.7%"
+              title="Tham chiếu Ichimoku: Pre-Holdout 2010–2024 PF 2.03 · Trễ sóng trong thị trường đi ngang Holdout 2025–2026 (PF 0.753)"
             >
-              QMV30 VaR Thấp (S3 · Ichi 3-6-18)
+              ◇ Tham chiếu Ichimoku (Đạt 2010–24 | Trễ sóng 25–26)
             </button>
             <button
               type="button"

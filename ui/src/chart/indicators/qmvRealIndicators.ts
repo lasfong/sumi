@@ -1,13 +1,16 @@
 /**
- * Authentic Yumeko QMV Blackbox Real-Data Indicators (`Wave 2`):
- *   - `QMV_STOCK_BB`     (`TMC`, `TMA20`, `TMA50`, `DSPI` — green `QMV Blackbox (Thật)` badge,
- *                         transparent amber `Fallback: OHLCV Proxy` badge when Yumeko DB lacks rows)
+ * Authentic Yumeko QMV Blackbox Real-Data Indicators (`Wave 2` + `Sumi v4.0` Native BB v4.1 Fallback):
+ *   - `QMV_STOCK_BB`     (`TMC`, `TMA20`, `TMA50`, `DSPI` — green `✓ QMV Blackbox (Thật)` badge when Yumeko DB
+ *                         has `qmv_real` rows, upgrading to `⚡ Sumi Native BB v4.1 (Physical T+2)` otherwise)
  *   - `QMV_ACTIVE_MONEY` (Real *Cáo (Shark)*, *Sói (Wolf)*, *Thỏ (Sheep)* active money flow)
  *   - `QMV_FOREIGN_FLOW` (Real foreign institutional net value histogram `BuyValue - SellValue`)
  */
 import type { IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
 import type { QmvRealChartSeriesDto } from '../../types/market'
-import { computeQmvBlackboxProxyV2 } from './qmvPaUnifiedIndicators'
+import {
+  computeQmvBlackboxProxyV2,
+  registerBackendNativeBbV41Lookup,
+} from './qmvPaUnifiedIndicators'
 
 const qmvSeriesBySymbol = new Map<string, QmvRealChartSeriesDto>()
 
@@ -37,11 +40,15 @@ export function clearQmvRealSeriesCache(): void {
   qmvSeriesBySymbol.clear()
 }
 
+registerBackendNativeBbV41Lookup((ticker) => getQmvRealSeriesCache(ticker)?.nativeBbV41)
+
+type BadgeTone = 'real' | 'native_v41' | 'fomo_veto' | 'missing'
+
 function drawProvenanceBadge(
   ctx: CanvasRenderingContext2D,
   boundingWidth: number,
   label: string,
-  isReal: boolean,
+  tone: BadgeTone,
 ): void {
   ctx.save()
   ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
@@ -49,14 +56,31 @@ function drawProvenanceBadge(
   const bw = tw + 12
   const bx = Math.max(6, boundingWidth - bw - 8)
   const by = 5
-  ctx.fillStyle = isReal ? 'rgba(8, 153, 129, 0.18)' : 'rgba(251, 192, 45, 0.18)'
-  ctx.strokeStyle = isReal ? '#089981' : '#FBC02D'
+  const bg =
+    tone === 'real'
+      ? 'rgba(8, 153, 129, 0.18)'
+      : tone === 'fomo_veto'
+        ? 'rgba(242, 54, 69, 0.18)'
+        : tone === 'native_v41'
+          ? 'rgba(41, 98, 255, 0.16)'
+          : 'rgba(251, 192, 45, 0.18)'
+  const stroke =
+    tone === 'real'
+      ? '#089981'
+      : tone === 'fomo_veto'
+        ? '#F23645'
+        : tone === 'native_v41'
+          ? '#2962FF'
+          : '#FBC02D'
+  const fg = tone === 'native_v41' ? '#5B8DEF' : stroke
+  ctx.fillStyle = bg
+  ctx.strokeStyle = stroke
   ctx.lineWidth = 1
   ctx.beginPath()
   ctx.roundRect(bx, by, bw, 17, 3)
   ctx.fill()
   ctx.stroke()
-  ctx.fillStyle = isReal ? '#089981' : '#FBC02D'
+  ctx.fillStyle = fg
   ctx.textBaseline = 'middle'
   ctx.fillText(label, bx + 6, by + 8.5)
   ctx.restore()
@@ -67,6 +91,12 @@ export interface QmvStockBbChartPt {
   tma20?: number
   tma50?: number
   dspi?: number
+  em03?: number
+  em05?: number
+  dspiV4?: number
+  mpicpV4?: number
+  retailFomoVeto?: boolean
+  tieBreakerPriorityScore?: number
   isReal?: number
 }
 
@@ -96,17 +126,25 @@ export const qmvStockBbIndicator: IndicatorTemplate<QmvStockBbChartPt> = {
           tma20: pt.tma20 ?? undefined,
           tma50: pt.tma50 ?? undefined,
           dspi: pt.dspi ?? undefined,
+          mpicpV4: pt.mpicpAll ?? undefined,
+          retailFomoVeto: typeof pt.mpicpAll === 'number' ? pt.mpicpAll >= 82 : false,
           isReal: 1,
         }
       })
     }
-    // Transparent OHLCV Proxy v2 fallback (`alpha = 1.15`, damped `Z50_Safe` — never claims `qmv_real`!)
-    const proxy = computeQmvBlackboxProxyV2(dataList, 1.15)
-    return proxy.map((pt) => ({
+    // Transparent Sumi Native BB v4.1 (Physical T+2) fallback (`1D splits + 1D unadjusted + VNINDEX RS20`, never claims `qmv_real`!)
+    const nativeV41 = computeQmvBlackboxProxyV2(dataList, 1.15, symHint || undefined)
+    return nativeV41.map((pt) => ({
       tmc: pt.tmc,
       tma20: pt.tma20,
       tma50: pt.tma50,
       dspi: pt.dspiScaled,
+      em03: pt.em03,
+      em05: pt.em05,
+      dspiV4: pt.dspiV4,
+      mpicpV4: pt.mpicpV4,
+      retailFomoVeto: pt.retailFomoVeto,
+      tieBreakerPriorityScore: pt.tieBreakerPriorityScore,
       isReal: 0,
     }))
   },
@@ -115,14 +153,31 @@ export const qmvStockBbIndicator: IndicatorTemplate<QmvStockBbChartPt> = {
     const pt = idx !== undefined ? indicator.result[idx] : indicator.result[indicator.result.length - 1]
     const isReal = pt?.isReal === 1
     const fmt = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '—')
-    const legends: TooltipLegend[] = [
-      { title: 'TMC: ', value: fmt(pt?.tmc) },
-      { title: 'TMA20: ', value: fmt(pt?.tma20) },
-      { title: 'TMA50: ', value: fmt(pt?.tma50) },
-      { title: 'DSPI: ', value: fmt(pt?.dspi) },
-    ]
+    const fmt2 = (v?: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '—')
+    const fmtSigned = (v?: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '—'
+    const legends: TooltipLegend[] = isReal
+      ? [
+          { title: 'TMC: ', value: fmt(pt?.tmc) },
+          { title: 'TMA20: ', value: fmt(pt?.tma20) },
+          { title: 'TMA50: ', value: fmt(pt?.tma50) },
+          { title: 'DSPI: ', value: fmt(pt?.dspi) },
+        ]
+      : [
+          { title: 'TMC: ', value: fmt(pt?.tmc) },
+          { title: 'TMA20: ', value: fmt(pt?.tma20) },
+          { title: 'TMA50: ', value: fmt(pt?.tma50) },
+          { title: 'EM03 / EM05: ', value: `${fmtSigned(pt?.em03)} / ${fmtSigned(pt?.em05)}` },
+          { title: 'DSPI v4: ', value: fmt2(pt?.dspiV4) },
+          {
+            title: 'FOMO Guard: ',
+            value: pt?.retailFomoVeto
+              ? `⚠ FOMO Veto (MPICP ${fmt(pt.mpicpV4)} ≥ 82)`
+              : `MPICP ${fmt(pt?.mpicpV4)} (OK)`,
+          },
+        ]
     return {
-      name: isReal ? 'QMV Blackbox (Thật)' : 'QMV BB [Fallback: OHLCV Proxy]',
+      name: isReal ? 'QMV Blackbox (Thật)' : 'Sumi Native BB v4.1 (Physical T+2)',
       calcParamsText: '',
       legends,
       features: (indicator.styles as { tooltip?: { features?: never[] } } | null)?.tooltip?.features ?? [],
@@ -131,12 +186,23 @@ export const qmvStockBbIndicator: IndicatorTemplate<QmvStockBbChartPt> = {
   draw: ({ ctx, bounding, indicator }) => {
     const last = indicator.result[indicator.result.length - 1]
     const isReal = last?.isReal === 1
-    drawProvenanceBadge(
-      ctx,
-      bounding.width,
-      isReal ? '✓ QMV Blackbox (Thật)' : '⚠ Fallback: OHLCV Proxy',
-      isReal,
-    )
+    if (isReal) {
+      drawProvenanceBadge(ctx, bounding.width, '✓ QMV Blackbox (Thật)', 'real')
+    } else if (last?.retailFomoVeto) {
+      drawProvenanceBadge(
+        ctx,
+        bounding.width,
+        '⚠ FOMO Veto (MPICP ≥ 82) · Sumi Native BB v4.1 (Physical T+2)',
+        'fomo_veto',
+      )
+    } else {
+      drawProvenanceBadge(
+        ctx,
+        bounding.width,
+        '⚡ Sumi Native BB v4.1 (Physical T+2)',
+        'native_v41',
+      )
+    }
     return false
   },
 }
@@ -184,7 +250,7 @@ export const qmvActiveMoneyIndicator: IndicatorTemplate<QmvActiveMoneyChartPt> =
       ctx,
       bounding.width,
       hasReal ? '✓ QMV Cáo–Sói–Thỏ (Thật)' : 'Chưa có dữ liệu Active Money từ Yumeko',
-      hasReal,
+      hasReal ? 'real' : 'missing',
     )
     return false
   },
@@ -239,7 +305,7 @@ export const qmvForeignFlowIndicator: IndicatorTemplate<QmvForeignFlowChartPt> =
       ctx,
       bounding.width,
       hasReal ? '✓ QMV Khối ngoại (Thật)' : 'Chưa có dữ liệu Khối ngoại từ Yumeko',
-      hasReal,
+      hasReal ? 'real' : 'missing',
     )
     return false
   },

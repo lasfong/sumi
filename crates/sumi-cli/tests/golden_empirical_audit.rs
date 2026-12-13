@@ -385,7 +385,7 @@ fn golden_03_s2_no_premature_rsi70_exit_and_fpt_10yr_positive_pf() {
             "sumi_strategy_fit_ranker must evaluate >= 1,500 daily bars, got {bars_eval}"
         );
         let rows = ranker["rankings"].as_array().expect("rankings array");
-        assert_eq!(rows.len(), 11, "Must rank all 11 QMV/PA playbooks");
+        assert_eq!(rows.len(), 12, "Must rank all 12 QMV/PA playbooks");
 
         let top = &rows[0];
         let top_ret = top["returnPct"].as_f64().unwrap_or(0.0);
@@ -1415,7 +1415,7 @@ fn golden_07_v321_calibration_unadjusted_hybrid_concentrated_dt3_gate_and_sha256
 /// 5. Verifies `"Một Bộ Não Duy Nhất: Backtest == Live"` parity across `9-Ball` Top-Down Radar & `KT01`.
 #[test]
 fn golden_08_v330_u6_pit_bctc_fpt_self_heal_single_brain_and_t1_armed_order_sheet_invariants() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.5.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.0");
 
     // 1. Verify bundled WFO & Ablation evidence JSON invariants (`docs/qa/evidence_vn_2010_2026/*`)
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

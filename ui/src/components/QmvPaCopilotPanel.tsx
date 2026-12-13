@@ -79,12 +79,13 @@ export const QmvPaCopilotPanel: React.FC = () => {
     diag?.actionStance === 'STAND_ASIDE_OR_REDUCE' || diag?.actionStance === 'AVOID'
   const isShortS11 = Boolean(diag?.actionStance?.includes('SHORT'))
 
-  const handleEnableTamHopOverlays = () => {
+  const handleEnableSumiV4Overlays = () => {
     const specs = [
       { name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-      { name: 'PA_NUKIDA_123BO', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-      { name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+      { name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+      { name: 'VRVP', paneId: 'candle_pane', isMain: true, calcParams: [32], visible: true },
       { name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
+      { name: 'QMV_STOCK_BB', paneId: 'pane_qmv_stock_bb', isMain: false, calcParams: [], visible: true },
     ]
     let added = 0
     for (const sp of specs) {
@@ -96,8 +97,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
     pushToast(
       'success',
       added > 0
-        ? `Đã bật ${added} lớp phủ Tam Hợp (Medio Keylevel + Nukida 123BO + VPA SMA5)`
-        : 'Bộ lớp phủ Tam Hợp đã hiển thị sẵn trên biểu đồ',
+        ? `Đã bật ${added} Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)`
+        : 'Bộ Lớp Phủ Sumi v4 đã hiển thị sẵn trên biểu đồ',
     )
   }
 
@@ -193,7 +194,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
           <div className="flex items-center gap-1.5 min-w-0">
             <Compass className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-cyan-text)' }} />
             <span className="font-semibold text-[11.5px] truncate">
-              Tam Hợp Co-Pilot ({isBlind ? replay?.blindDrill?.aliasCode ?? 'MÃ ẨN' : data?.ticker ?? activePane.ticker})
+              Sumi v4 Co-Pilot · Phễu 2 Bước ({isBlind ? replay?.blindDrill?.aliasCode ?? 'MÃ ẨN' : data?.ticker ?? activePane.ticker})
             </span>
           </div>
           <button
@@ -248,35 +249,42 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 backgroundColor:
                   data.blackboxProvenance === 'qmv_real'
                     ? 'rgba(8, 153, 129, 0.18)'
-                    : data.blackboxProvenance === 'local_proxy_haircut50'
-                      ? 'rgba(251, 192, 45, 0.18)'
-                      : 'rgba(41, 98, 255, 0.14)',
+                    : data.blackboxProvenance === 'sumi_native_bb_v41'
+                      ? 'rgba(41, 98, 255, 0.16)'
+                      : data.blackboxProvenance === 'local_proxy_haircut50'
+                        ? 'rgba(251, 192, 45, 0.18)'
+                        : 'rgba(41, 98, 255, 0.14)',
                 color:
                   data.blackboxProvenance === 'qmv_real'
                     ? '#089981'
-                    : data.blackboxProvenance === 'local_proxy_haircut50'
-                      ? 'var(--tv-warn-text)'
-                      : 'var(--tv-cyan-text)',
+                    : data.blackboxProvenance === 'sumi_native_bb_v41'
+                      ? '#60A5FA'
+                      : data.blackboxProvenance === 'local_proxy_haircut50'
+                        ? 'var(--tv-warn-text)'
+                        : 'var(--tv-cyan-text)',
               }}
-              title={data.blackboxWarningVi ?? 'Nguồn dữ liệu dòng tiền Hộp đen QMV'}
+              title={data.blackboxWarningVi ?? 'Nguồn dữ liệu dòng tiền Hộp đen QMV / Sumi Native BB v4.1'}
             >
               {data.blackboxProvenance === 'qmv_real'
                 ? '🟢 QMV Thật (Yumeko)'
-                : data.blackboxProvenance === 'local_proxy_haircut50'
-                  ? '🟠 Proxy Giảm 50% (UPCOM / Trụ ATC)'
-                  : '🔵 Proxy Chuẩn Hóa Ngành'}
+                : data.blackboxProvenance === 'sumi_native_bb_v41'
+                  ? '⚡ Sumi Native BB v4.1 (Physical T+2)'
+                  : data.blackboxProvenance === 'local_proxy_haircut50'
+                    ? '🟠 Proxy Giảm 50% (UPCOM / Trụ ATC)'
+                    : '🔵 Proxy Chuẩn Hóa Ngành'}
             </span>
           </div>
         )}
 
-        <div className="grid grid-cols-2 gap-1 pt-0.5">
+        <div className="space-y-1 pt-0.5">
           <button
             type="button"
-            onClick={handleEnableTamHopOverlays}
-            className="flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer min-w-0"
+            onClick={handleEnableSumiV4Overlays}
+            title="Bật bộ lớp phủ Sumi v4 chuẩn: Medio Flip-Zone + Vùng 3 Chạm QMV + Volume Profile 60d + VPA SMA5 + Native BB v4.1"
+            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer min-w-0"
           >
             <Layers className="w-3 h-3 shrink-0" />
-            <span className="truncate">Bật Lớp Phủ PA+VPA</span>
+            <span className="truncate">Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)</span>
           </button>
           <button
             type="button"
@@ -287,9 +295,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 ? 'Cổng Chặn Cứng (Hard Structural Veto) đang kích hoạt — cấm mở vị thế Mua mới!'
                 : isShortS11
                   ? 'Mở phiếu tính vị thế SHORT phái sinh S11 (SL trên Entry, TP dưới Entry)'
-                  : 'Mở phiếu kế hoạch lệnh chia 3 lô 1/3 chuẩn QMV'
+                  : 'Mở phiếu kế hoạch lệnh chia lô chuẩn QMV'
             }
-            className="flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[9.5px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
+            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[9.5px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
             style={
               isHardVeto
                 ? {
@@ -343,6 +351,170 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
       {diag && (
         <>
+          {/* 0. Sumi v4 3-Second Two-Question QMV Diagnosis (`Câu 1: Có Tiền Vào Không?` + `Câu 2: Bất Thường Giá & KL Ở Đâu?`) */}
+          {diag.sumiV4TwoStep && (
+            <div
+              className="p-2 rounded space-y-2"
+              style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+            >
+              {/* Câu 1 */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-[#60A5FA]">
+                    Câu 1 · Tầng 1 — Có Tiền Vào Không?
+                  </span>
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                    style={{
+                      backgroundColor: diag.sumiV4TwoStep.tier1OverallPass
+                        ? 'rgba(8, 153, 129, 0.2)'
+                        : 'rgba(242, 54, 69, 0.18)',
+                      color: diag.sumiV4TwoStep.tier1OverallPass ? '#089981' : '#F23645',
+                    }}
+                  >
+                    {diag.sumiV4TwoStep.tier1OverallPass ? '✓ ĐẠT TẦNG 1' : '✕ CHƯA ĐẠT TẦNG 1'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Native BB v4.1:</span>
+                  <span
+                    className="text-right font-bold"
+                    style={{
+                      color:
+                        diag.sumiV4TwoStep.nativeBbStatus === 'TienKhoe'
+                          ? '#089981'
+                          : diag.sumiV4TwoStep.nativeBbStatus === 'TienDuyTri'
+                            ? '#5B8DEF'
+                            : diag.sumiV4TwoStep.nativeBbStatus === 'TienBaoHoa'
+                              ? 'var(--tv-warn-text)'
+                              : '#F23645',
+                    }}
+                  >
+                    {diag.sumiV4TwoStep.nativeBbStatusLabelVi}
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>EM03 / RS20 vs VNI:</span>
+                  <span className="text-right font-semibold">
+                    {diag.sumiV4TwoStep.em03 >= 0 ? '+' : ''}
+                    {diag.sumiV4TwoStep.em03.toFixed(2)} ·{' '}
+                    {diag.sumiV4TwoStep.rs20VsVnindexPct >= 0 ? '+' : ''}
+                    {diag.sumiV4TwoStep.rs20VsVnindexPct.toFixed(1)}%
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Điểm Ưu Tiên Slot:</span>
+                  <span className="text-right font-bold" style={{ color: 'var(--tv-cyan-text)' }}>
+                    {diag.sumiV4TwoStep.tieBreakerPriorityScore.toFixed(0)} / 100
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Chu kỳ &amp; SMA50:</span>
+                  <span className="text-right font-medium">
+                    Nút {diag.qmvCycle.nodeNumber}/8 ({diag.sumiV4TwoStep.cycleNode0To3 ? '0..3 ✓' : '4..8 ⚠'}) ·{' '}
+                    {diag.sumiV4TwoStep.aboveSma50 ? 'Trên SMA50 ✓' : 'Dưới SMA50 ✕'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {diag.sumiV4TwoStep.retailFomoVeto ? (
+                    <span className="px-1.5 py-0 rounded text-[9px] font-bold bg-[#F23645] text-white">
+                      ⚠ Khóa FOMO Nhỏ Lẻ (MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} ≥ 82)
+                    </span>
+                  ) : (
+                    <span
+                      className="px-1.5 py-0 rounded text-[9px] font-semibold"
+                      style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: '#089981' }}
+                    >
+                      MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} &lt; 82 (An toàn FOMO)
+                    </span>
+                  )}
+                  {diag.sumiV4TwoStep.stealthAccumulation && (
+                    <span
+                      className="px-1.5 py-0 rounded text-[9px] font-bold"
+                      style={{ backgroundColor: 'rgba(59, 130, 246, 0.18)', color: '#60A5FA' }}
+                    >
+                      Gom Ngầm Nền Hẹp
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Câu 2 */}
+              <div className="space-y-1 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-[#089981]">
+                    Câu 2 · Tầng 2 — Bất Thường Giá &amp; KL Ở Đâu?
+                  </span>
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                    style={{
+                      backgroundColor:
+                        diag.sumiV4TwoStep.legARetestReady || diag.sumiV4TwoStep.legBBreakoutReady
+                          ? 'rgba(8, 153, 129, 0.2)'
+                          : diag.sumiV4TwoStep.vpaClimaxWarning || diag.sumiV4TwoStep.veto3dayOrRr
+                            ? 'rgba(242, 54, 69, 0.18)'
+                            : 'rgba(251, 192, 45, 0.16)',
+                      color:
+                        diag.sumiV4TwoStep.legARetestReady || diag.sumiV4TwoStep.legBBreakoutReady
+                          ? '#089981'
+                          : diag.sumiV4TwoStep.vpaClimaxWarning || diag.sumiV4TwoStep.veto3dayOrRr
+                            ? '#F23645'
+                            : 'var(--tv-warn-text)',
+                    }}
+                  >
+                    {diag.sumiV4TwoStep.legARetestReady
+                      ? '★ CHÂN A: RETEST 2A-2'
+                      : diag.sumiV4TwoStep.legBBreakoutReady
+                        ? '★ CHÂN B: BREAKOUT LVN'
+                        : diag.sumiV4TwoStep.veto3dayOrRr
+                          ? '⚠ KHÓA R:R / KÉO NÓNG 3P'
+                          : '◇ QUAN SÁT VÙNG GIÁ'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>Flip-Zone / Hỗ trợ:</span>
+                  <span className="text-right font-semibold">
+                    {fmtPrice(diag.sumiV4TwoStep.flipZoneLevel, isBlind)} · Chạm{' '}
+                    <span
+                      style={{
+                        color: diag.sumiV4TwoStep.thirdTouchWeakened ? '#F23645' : '#089981',
+                      }}
+                    >
+                      {diag.sumiV4TwoStep.flipZoneTouches} lần
+                      {diag.sumiV4TwoStep.thirdTouchWeakened ? ' (≥3 suy yếu!)' : ' (≤2 tươi)'}
+                    </span>
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>VP 60d (POC / VAH):</span>
+                  <span className="text-right">
+                    {diag.sumiV4TwoStep.vp60Valid
+                      ? `${fmtPrice(diag.sumiV4TwoStep.vp60Poc, isBlind)} / ${fmtPrice(diag.sumiV4TwoStep.vp60Vah, isBlind)}`
+                      : '—'}
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>HVN Cản Trên &amp; R:R:</span>
+                  <span
+                    className="text-right font-semibold"
+                    style={{
+                      color:
+                        diag.sumiV4TwoStep.vp60NextHvnAbove === null ||
+                        (diag.sumiV4TwoStep.vp60CausalRr ?? 0) >= 1.2
+                          ? '#089981'
+                          : '#F23645',
+                    }}
+                  >
+                    {diag.sumiV4TwoStep.vp60NextHvnAbove !== null
+                      ? `${fmtPrice(diag.sumiV4TwoStep.vp60NextHvnAbove, isBlind)} (${diag.sumiV4TwoStep.vp60CausalRr !== null ? `${diag.sumiV4TwoStep.vp60CausalRr.toFixed(2)}R` : '—'})`
+                      : 'Thoáng cản (Open Air)'}
+                  </span>
+                  <span style={{ color: 'var(--tv-text-secondary)' }}>VPA &amp; Vùng VP60:</span>
+                  <span className="text-right font-medium">
+                    {diag.sumiV4TwoStep.vpaTietCung2a2
+                      ? 'Tiết cung 2A-2 ✓'
+                      : diag.sumiV4TwoStep.vpaBreakout23
+                        ? 'Breakout 2/3 ✓'
+                        : diag.sumiV4TwoStep.vpaClimaxWarning
+                          ? '⚠ Climax / Đỉnh'
+                          : diag.qmvVpa.vpaState}{' '}
+                    · {diag.sumiV4TwoStep.vp60InLvnOrOpenAir ? 'LVN/OpenAir' : 'Trong VA'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 1. Unified Stance & Fox Advocate Warnings */}
           <div
             className="p-2 rounded space-y-1.5"
