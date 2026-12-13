@@ -1,30 +1,28 @@
-# Cẩm Nang 1: Quy Trình 15 Phút Mỗi Ngày Cùng Sumi (`Sáng – Trong Phiên – Chiều – Cuối Tuần`)
+# Cẩm Nang 1: Quy Trình 15 Phút Mỗi Ngày Cùng Sumi v4.0 (`Sáng – Trong Phiên – Chiều – Cuối Tuần`)
 
-Bạn không cần ngồi dán mắt vào bảng điện suốt 5 tiếng mỗi ngày hay tự mày mò hàng chục chỉ báo phức tạp. Trong hệ sinh thái đôi của bạn, **`Yumeko`** lo việc chọn doanh nghiệp & quản trị gia sản theo Tuần/Tháng, còn **`Sumi`** là **Huấn Luyện Viên Thực Chiến & Người Gác Cổng Kỷ Luật** mỗi ngày chỉ tốn của bạn **10 – 15 phút**.
+Bạn không cần ngồi dán mắt vào bảng điện suốt 5 tiếng mỗi ngày hay tự chỉnh thông số hàng chục chỉ báo phức tạp. Trong hệ sinh thái đôi của bạn, **`Yumeko`** lo việc chọn doanh nghiệp & quản trị gia sản theo Tuần/Tháng, còn **`Sumi v4.0`** là **Huấn Luyện Viên Thực Chiến & Người Gác Cổng Kỷ Luật** vận hành theo **Phễu 2 Bước QMV** mỗi ngày chỉ tốn **10 – 15 phút**.
 
 ## 1. Buổi Sáng `08:40` (Trước Phiên ATO — `3 phút`)
-Mở `Sumi.app` ở chế độ mặc định **`🧭 Đồng Hành Hàng Ngày`**, nhìn thẻ **`🔥 Checklist Hôm Nay`** bên cột trái và làm đúng 3 bước:
-1. **Xem Đèn Giao Thông Vĩ Mô (`9 Quả Bóng` — 30 giây):**
-   - Nếu Sumi báo **`0/3` hoặc Đỏ `"Đổi gác"`**: Khóa tay không mua mới, ưu tiên giữ tiền mặt phòng thủ.
-   - Nếu Sumi báo **`1/3` (Thăm dò), `2/3` (Thân sóng) hoặc `3/3` (Đại sóng)**: Bạn được phép cầm tối đa tương ứng `5`, `7`, hoặc `10` mã cổ phiếu dẫn dắt.
+Mở `Sumi.app` ở chế độ **`🧭 Đồng Hành Hàng Ngày`** (hoặc tab `Screener` / `Danh Mục Thật`), kiểm tra nhanh 3 bước:
+1. **Xem Đồng Hồ Hộp Số Vốn Thị Trường (`0 / 2 / 4 / 6 Slot × 12.5% NAV`) & `9 Quả Bóng` (`30 giây`):**
+   - Nếu `VNINDEX < SMA50` (**`0 Slot`**) hoặc Báo động Đỏ **`"Đổi gác"`**: Khóa tay tuyệt đối không mở mua mới, không bắt dao rơi, không trung bình giá xuống.
+   - Nếu Hộp số mở **`2`, `4`, hoặc `6 Slot`**: Bạn chỉ được nắm giữ tối đa đúng bấy nhiêu mã dẫn dắt `DT1/DT2` (`12.5% NAV/slot`, không đòn bẩy).
 2. **Soi Khiên Bảo Vệ Danh Mục Thật (`2 phút`):**
-   - Bấm thẻ **`💼 Danh Mục Thật`** để xem các mã bạn đang thực sự nắm giữ (đồng bộ tự động từ tài khoản thật).
-   - Kiểm tra xem có mã nào đang nằm sát hoặc thủng đường **Cắt lỗ `Keylevel`** (vạch đỏ đứt nét trên biểu đồ bên phải) hay chạm vùng chốt lời một nửa (`>= +28%`) không.
+   - Mở **`💼 Danh Mục Thật`** xem có mã nào thủng mốc **Cắt lỗ cứng `-6%`**, quá hạn **`Time-Stop T+5`**, gãy **`SMA50`** (với `50%` hàng lõi đang nuôi sóng), hay chạm mốc chốt lời một nửa (**`>= +24%`**) không.
 3. **Cam Kết Tránh Tật Xấu Số 1 (`30 giây`):**
-   - Đọc dòng nhắc *Top 1 căn bệnh lịch sử 2021–2026* của riêng bạn (ví dụ: không đua lệnh xanh `M02` xa nền `SMA20 > +5.5%`) và bấm tích **`✓ Cam kết kỷ luật hôm nay`**.
+   - Đọc dòng nhắc *Top 1 căn bệnh lịch sử* của riêng bạn (ví dụ: không mua khi Hộp số `0 Slot`, không cưa chân bàn dưới `SMA50`) và bấm tích **`✓ Cam kết kỷ luật hôm nay`**.
 
 ## 2. Trong Giờ Giao Dịch `09:00 – 14:45` (`Chế Độ Tĩnh Tâm — 0 phút`)
-- Sumi tự động chuyển sang **Chế Độ Tĩnh Tâm Chống Nhiễu Bảng Điện** để bạn tập trung làm công việc chính.
-- Bạn **chỉ mở Sumi trong phiên** khi thuộc 1 trong 2 trường hợp:
-  1. Sumi phát thông báo khẩn vì mã thật trong danh mục của bạn chạm mốc bảo vệ vốn (`SL / Cắt 1/2`) hoặc thị trường chung nổ báo động Đỏ `"Đổi gác"`.
-  2. Bạn định bấm nút Mua một mã mới -> Gõ hỏi thẳng vào khung chat `Sumi Agent`: *"Tôi định mua mã FPT giá 132 hôm nay được không?"* để **Người Gác Cổng Ký Ức (`Pre-Trade Deja-Vu Guard`)** kiểm tra xem bạn có đang vô tình lặp lại vết xe đổ giai đoạn `2021–2026` hay vượt trần `20% NAV/mã` không.
+- Sumi giữ **Chế Độ Tĩnh Tâm Chống Nhiễu Bảng Điện** để bạn tập trung làm công việc chính.
+- Bạn **chỉ mở Sumi trong phiên** khi:
+  1. Mã đang cầm chạm mốc bảo vệ vốn (`SL -6% / SMA50`) hoặc thị trường gãy sang `0 Slot / Đổi gác`.
+  2. Bạn định đặt lệnh mua mã mới -> Bấm vào mã xem **`Co-Pilot 2 Câu Hỏi` (`3 giây`)** + bật **`Lớp Phủ Sumi v4`** (hoặc hỏi `Sumi Agent` để **`Pre-Trade Deja-Vu Guard`** gác cổng chống mua sai quy tắc).
 
 ## 3. Sau Giờ Đóng Cửa `15:10` (Sau Phiên ATC — `5 đến 7 phút`)
-1. **Đồng bộ chốt phiên & Phản tư 1 Chạm (`5 giây`):**
-   - Nếu hôm nay bạn có khớp lệnh Mua/Bán mới, Sumi hiện đúng **1 câu trắc nghiệm bấm nút** (*`[A. Đúng kế hoạch]` · `[B. Hơi vội sợ lỡ tàu]` · `[C. Cảm tính / Tin đồn]`*). Bạn không phải viết bất kỳ dòng nhật ký dài nào!
-2. **Luyện 1 Ván Phòng Tập Mù `Dojo Replay` (`5 phút`):**
-   - Bấm nút **`🥋 Đánh Lại Lệnh Cũ Trong Dojo`** để luyện lại đúng 1 tình huống sai lầm thực tế trong quá khứ của chính bạn với tên mã bị che ẩn.
-   - Hoàn thành đủ Checklist sáng + chiều sẽ cộng **+1 ngày** vào **`Chuỗi Ngày Kỷ Luật 🔥` (`Discipline Streak`)**.
+1. **Lọc Phễu 2 Bước `Sumi v4` cho ngày mai (`2 phút`):**
+   - Vào **`Screener`** bấm preset **`Phễu 2 Bước Sumi v4`**, sắp xếp theo **`Điểm Ưu Tiên Vốn (BB v4.1 0–100)`** để chọn ứng viên đạt *Bước 1 (Tiền Khỏe/Duy Trì, trên `SMA50`, không `FOMO Veto`)* và *Bước 2 (Retest `Flip-Zone / Rolling VP60` chạm `<= 2` cạn cung `2A-2` hoặc Breakout `LVN`, `R:R >= 1.2`)*.
+2. **Phản tư 1 Chạm (`5 giây`) & Luyện 1 Ván `Dojo Replay` (`5 phút`):**
+   - Tích phản tư 1 chạm nếu hôm nay có khớp lệnh, rồi bấm **`🥋 Đánh Lại Lệnh Cũ Trong Dojo`** (che tên mã) để nối dài **`Chuỗi Ngày Kỷ Luật 🔥` (`Discipline Streak`)**.
 
 ## 4. Tối Chủ Nhật `20:00` (Tổng Kết Tuần — `10 phút`)
-- Xem bản tóm tắt kỷ luật tuần của `Sumi Agent`: tỷ lệ tuân thủ quy tắc, sức khỏe từng mã trong danh mục thật kết hợp dữ liệu cơ bản từ `Yumeko`, và chọn sẵn `3 – 5` mã dẫn dắt vào danh sách canh mua tại nền cho tuần mới.
+- Xem lại các lệnh trong tuần trên `Danh Mục Thật & Gương Sai Lầm`, chạy `Strategy Tester` (`sumi_v4_pa_vp_vpa`) trên `3 – 5` mã đầu bảng `BB v4.1` để chuẩn bị kịch bản cho tuần mới.

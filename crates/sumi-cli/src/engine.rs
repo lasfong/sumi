@@ -816,6 +816,53 @@ pub fn run_backtest_headless(
     cfg.sanitize();
 
     let candles: Vec<Candle> = bars.iter().map(|b| b.to_core_candle(iv)).collect();
+    if cfg.enforce_vn_microstructure && iv == Interval::D1 {
+        let max_ts = candles.last().map(|c| c.timestamp);
+        if let Ok(vni_sym) = SymbolKey::new("HOSE", "VNINDEX")
+            && let Ok(vni_res) = store.query_bars(
+                &SeriesKey::new(&vni_sym, Interval::D1, Adjustment::Splits),
+                BarQueryMode::Init,
+                8_000,
+            )
+        {
+            let vni_candles: Vec<Candle> = vni_res
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .filter(|c| max_ts.is_none_or(|mx| c.timestamp <= mx))
+                .collect();
+            if vni_candles.len() >= 60 {
+                let regimes = sumi_core::scanner::compute_regime_series(&vni_candles);
+                let mut ok_days = std::collections::BTreeSet::new();
+                for (c, reg) in vni_candles.iter().zip(regimes) {
+                    if reg != sumi_core::scanner::MarketRegime::Downtrend
+                        && reg != sumi_core::scanner::MarketRegime::InsufficientHistory
+                    {
+                        ok_days.insert(c.timestamp.div_euclid(86_400));
+                    }
+                }
+                cfg.benchmark_non_downtrend_days = Some(std::sync::Arc::new(ok_days));
+            }
+            if !vni_candles.is_empty() {
+                cfg.benchmark_candles = Some(std::sync::Arc::new(vni_candles));
+            }
+        }
+        if let Ok(unadj_res) = store.query_bars(
+            &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+            BarQueryMode::Init,
+            8_000,
+        ) {
+            let unadj_candles: Vec<Candle> = unadj_res
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .filter(|c| max_ts.is_none_or(|mx| c.timestamp <= mx))
+                .collect();
+            if !unadj_candles.is_empty() {
+                cfg.raw_unadjusted_candles = Some(std::sync::Arc::new(unadj_candles));
+            }
+        }
+    }
     let report = run_backtest_with_options(
         sym.ticker(),
         tf,

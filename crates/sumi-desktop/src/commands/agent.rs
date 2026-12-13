@@ -337,12 +337,12 @@ pub async fn agent_chat_turn_cmd(
                     "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
                         ("DEFENSE_S8", "STAND_ASIDE")
                     }
-                    "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "S10" }, "WAIT_LIMIT"),
+                    "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "SUMI_V4" }, "WAIT_LIMIT"),
                     "SHORT_TRIGGER_S11" | "WATCH_SHORT_S11" => ("S11", "SHORT"),
                     "FINGER_REVERSAL_LONG_S11" => ("S11", "LONG"),
                     "BOTTOM_PROBE_S2_1_3" => ("S2", "LONG"),
-                    "ACCUMULATE_1_3" => ("S9", "LONG"),
-                    _ => (if is_t0 { "S11" } else { "S10" }, "LONG"),
+                    "ACCUMULATE_1_3" => ("SUMI_V4", "LONG"),
+                    _ => (if is_t0 { "S11" } else { "SUMI_V4" }, "LONG"),
                 };
                 let ctx = OfflineAdvisorContext {
                     display_symbol: disp.clone(),

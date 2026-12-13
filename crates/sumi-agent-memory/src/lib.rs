@@ -428,7 +428,11 @@ impl SumiAgentMemoryStore {
         // Materialize byte-stable CONSTITUTION.md, guides & embedded canonical skills
         fs::write(brain_dir.join("CONSTITUTION.md"), EMBEDDED_CONSTITUTION_MD)?;
         let profile_path = brain_dir.join("TRADER_PROFILE.md");
-        if !profile_path.is_file() {
+        let should_write_profile = match fs::read_to_string(&profile_path) {
+            Ok(existing) => !existing.contains("Sumi v4.0"),
+            Err(_) => true,
+        };
+        if should_write_profile {
             fs::write(&profile_path, EMBEDDED_TRADER_PROFILE_MD)?;
         }
         for (fname, body) in EMBEDDED_STEERING_DOCS {

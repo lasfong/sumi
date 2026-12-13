@@ -723,6 +723,8 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           setActiveTicker(targetTicker, targetSlotId)
         }
         const presetMap: Record<string, StrategyPresetSlug> = {
+          SUMI_V4: 'sumi_v4_pa_vp_vpa',
+          sumi_v4_pa_vp_vpa: 'sumi_v4_pa_vp_vpa',
           S1: 'qmv_s1',
           S2: 'qmv_s2',
           S3: 'qmv_s3',
@@ -736,7 +738,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           S10: 'pa_s10_tam_hop',
           S11: 'pa_s11_two_way',
         }
-        const preset: StrategyPresetSlug = presetMap[chip.playbookId] ?? 'pa_s10_tam_hop'
+        const preset: StrategyPresetSlug = presetMap[chip.playbookId] ?? 'sumi_v4_pa_vp_vpa'
         const bt = await api.runStrategyBacktest({
           ticker: targetTicker,
           interval: targetInterval,

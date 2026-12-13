@@ -30,7 +30,7 @@ use sumi_core::dojo::{
 };
 use sumi_core::fox_dna::{
     apply_live_cand_q_gates_to_diagnosis, compute_fox_dna_profile_for_symbol,
-    evaluate_live_u6_pit_bctc_gate_with_context, evaluate_qmv_pa_unified_diagnosis_for_symbol,
+    evaluate_live_u6_pit_bctc_gate_with_context, evaluate_qmv_pa_unified_diagnosis_with_unadjusted,
     infer_live_equity_money_tier,
 };
 use sumi_core::journal::{
@@ -250,6 +250,77 @@ pub fn load_causal_candles(
 
     let candles = bars.iter().map(|b| b.to_core_candle(iv)).collect();
     (candles, unadj_close)
+}
+
+fn load_causal_unadjusted_d1_from_store(
+    store: Option<&SqliteMarketStore>,
+    sym: &SymbolKey,
+    as_of: Option<&str>,
+    max_timestamp_sec: Option<i64>,
+    max_bars: usize,
+) -> Option<std::sync::Arc<Vec<Candle>>> {
+    let st = store?;
+    let cutoff_ms = as_of.and_then(vn_as_of_end_of_day_ms);
+    let query_mode = match cutoff_ms {
+        Some(cut) => BarQueryMode::Forward {
+            before_ms: cut.saturating_add(1),
+        },
+        None => BarQueryMode::Init,
+    };
+    let mut bars = st
+        .query_bars(
+            &SeriesKey::new(sym, Interval::D1, Adjustment::Unadjusted),
+            query_mode,
+            max_bars.max(8_000),
+        )
+        .ok()?
+        .bars;
+    if let Some(cut) = cutoff_ms {
+        bars.retain(|b| b.timestamp <= cut);
+    }
+    if bars.len() > max_bars {
+        bars = bars.split_off(bars.len() - max_bars);
+    }
+    let candles: Vec<Candle> = bars
+        .iter()
+        .map(|b| b.to_core_candle(Interval::D1))
+        .filter(|c| max_timestamp_sec.is_none_or(|mx| c.timestamp <= mx))
+        .collect();
+    (!candles.is_empty()).then(|| std::sync::Arc::new(candles))
+}
+
+fn load_causal_vnindex_d1_from_store(
+    store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
+    max_timestamp_sec: Option<i64>,
+) -> Option<std::sync::Arc<Vec<Candle>>> {
+    let st = store?;
+    let vni_sym = SymbolKey::new("HOSE", "VNINDEX").ok()?;
+    let (mut vni, _) = load_causal_candles(Some(st), &vni_sym, "1D", as_of, 8_000);
+    if let Some(mx) = max_timestamp_sec {
+        vni.retain(|c| c.timestamp <= mx);
+    }
+    (!vni.is_empty()).then(|| std::sync::Arc::new(vni))
+}
+
+fn attach_vn_daily_context_from_store(
+    store: Option<&SqliteMarketStore>,
+    sym: &SymbolKey,
+    tf: Timeframe,
+    candles: &[Candle],
+    as_of: Option<&str>,
+    cfg: &mut BacktestConfig,
+) {
+    if !cfg.enforce_vn_microstructure {
+        return;
+    }
+    let max_ts = candles.last().map(|c| c.timestamp);
+    cfg.benchmark_non_downtrend_days = load_vnindex_non_downtrend_days_from_store(store, as_of);
+    if tf == Timeframe::D1 {
+        cfg.benchmark_candles = load_causal_vnindex_d1_from_store(store, as_of, max_ts);
+        cfg.raw_unadjusted_candles =
+            load_causal_unadjusted_d1_from_store(store, sym, as_of, max_ts, 8_000);
+    }
 }
 
 /// Computes causal `HOSE:VNINDEX` non-downtrend UTC day indices (`timestamp.div_euclid(86_400)`)
@@ -667,9 +738,22 @@ pub fn build_advisor_context_and_diagnosis(
         lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier)
     };
 
-    let mut diag = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+    let raw_unadj_d1 = if !blind_mode && !is_deriv_t0 && interval_str.eq_ignore_ascii_case("1D") {
+        load_causal_unadjusted_d1_from_store(
+            store.as_ref(),
+            &sym,
+            as_of,
+            candles.last().map(|c| c.timestamp),
+            1_500,
+        )
+    } else {
+        None
+    };
+
+    let mut diag = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
         (!blind_mode).then_some(sym.symbol.as_str()),
         &candles,
+        raw_unadj_d1.as_deref().map(Vec::as_slice),
         (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
         unadj_close,
         if blind_mode { 0.0 } else { limit_pct },
@@ -1150,8 +1234,14 @@ pub fn run_autonomous_dojo_sparring(
             );
             bt_cfg.risk.min_pretrade_rr = Some(1.05);
             bt_cfg.risk.setup_time_stop_bars = Some(4);
-            bt_cfg.benchmark_non_downtrend_days =
-                load_vnindex_non_downtrend_days_from_store(Some(&store), None);
+            attach_vn_daily_context_from_store(
+                Some(&store),
+                &sym,
+                Timeframe::D1,
+                window,
+                None,
+                &mut bt_cfg,
+            );
 
             let bt_res = run_backtest_with_options(
                 sym.ticker(),
@@ -1804,12 +1894,13 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         .and_then(Interval::to_core_timeframe)
         .unwrap_or(Timeframe::D1);
 
-    let agent_preset = parse_preset_flexible(agent_playbook_opt.unwrap_or("S10"));
+    let agent_preset = parse_preset_flexible(agent_playbook_opt.unwrap_or("SUMI_V4"));
     let mut agent_cfg = BacktestConfig::for_qmv_playbook(agent_preset, 500_000_000.0);
-    agent_cfg.risk.min_pretrade_rr = Some(1.05);
-    agent_cfg.risk.setup_time_stop_bars = Some(4);
-    agent_cfg.benchmark_non_downtrend_days =
-        load_vnindex_non_downtrend_days_from_store(Some(&store), as_of);
+    if agent_preset != StrategyPresetKind::SumiV4PaFlipzoneVp {
+        agent_cfg.risk.min_pretrade_rr = Some(1.05);
+        agent_cfg.risk.setup_time_stop_bars = Some(4);
+    }
+    attach_vn_daily_context_from_store(Some(&store), &sym, tf, &candles, as_of, &mut agent_cfg);
 
     let agent_run = run_backtest_with_options(
         sym.ticker(),
@@ -1937,11 +2028,12 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         )
     } else {
         let user_preset = parse_preset_flexible(user_playbook_opt.unwrap_or("S4"));
-        let user_cfg = BacktestConfig {
+        let mut user_cfg = BacktestConfig {
             preset: user_preset,
             initial_cash: 500_000_000.0,
             ..BacktestConfig::default()
         };
+        attach_vn_daily_context_from_store(Some(&store), &sym, tf, &candles, as_of, &mut user_cfg);
         let user_run = run_backtest_with_options(
             sym.ticker(),
             tf,
@@ -2491,9 +2583,10 @@ pub fn dispatch_agent_mcp_tool(
                     "HNX" => 0.10,
                     _ => 0.07,
                 };
-                if let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+                if let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
                     Some(&rc.symbol),
                     &rc.candles,
+                    (!rc.raw_candles.is_empty()).then_some(rc.raw_candles.as_slice()),
                     (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
                     rc.unadj,
                     lim_pct,
@@ -2602,10 +2695,33 @@ pub fn dispatch_agent_mcp_tool(
                 load_vnindex_non_downtrend_days_from_store(Some(&store), as_of)
             };
 
+            let vnindex_d1 = if is_deriv_t0 || tf != Timeframe::D1 {
+                None
+            } else {
+                load_causal_vnindex_d1_from_store(
+                    Some(&store),
+                    as_of,
+                    candles.last().map(|c| c.timestamp),
+                )
+            };
+            let raw_unadj_d1 = if is_deriv_t0 || tf != Timeframe::D1 {
+                None
+            } else {
+                load_causal_unadjusted_d1_from_store(
+                    Some(&store),
+                    &sym,
+                    as_of,
+                    candles.last().map(|c| c.timestamp),
+                    8_000,
+                )
+            };
+
             let mut ranked = Vec::new();
             for pb in StrategyPresetKind::QMV_PLAYBOOKS {
                 let mut cfg = BacktestConfig::for_qmv_playbook(pb, 500_000_000.0);
                 cfg.benchmark_non_downtrend_days = vnindex_ok_days.clone();
+                cfg.benchmark_candles = vnindex_d1.clone();
+                cfg.raw_unadjusted_candles = raw_unadj_d1.clone();
                 if is_deriv_t0 {
                     cfg.lot_step = 1.0;
                     cfg.tax_sell_bps = 0.0;
@@ -2824,8 +2940,14 @@ pub fn dispatch_agent_mcp_tool(
             } else {
                 let preset = parse_preset_flexible(pb_str);
                 let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
-                cfg.benchmark_non_downtrend_days =
-                    load_vnindex_non_downtrend_days_from_store(Some(&store), None);
+                attach_vn_daily_context_from_store(
+                    Some(&store),
+                    &sym,
+                    Timeframe::D1,
+                    &candles,
+                    None,
+                    &mut cfg,
+                );
                 let res = run_backtest_with_options(
                     sym.ticker(),
                     Timeframe::D1,
@@ -2865,7 +2987,7 @@ pub fn dispatch_agent_mcp_tool(
             let pb_str = args
                 .get("playbook")
                 .and_then(Value::as_str)
-                .unwrap_or("S10");
+                .unwrap_or("SUMI_V4");
             let folds = args
                 .get("folds")
                 .and_then(Value::as_u64)
@@ -2880,8 +3002,14 @@ pub fn dispatch_agent_mcp_tool(
 
             let preset = parse_preset_flexible(pb_str);
             let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
-            cfg.benchmark_non_downtrend_days =
-                load_vnindex_non_downtrend_days_from_store(Some(&store), None);
+            attach_vn_daily_context_from_store(
+                Some(&store),
+                &sym,
+                Timeframe::D1,
+                &candles,
+                None,
+                &mut cfg,
+            );
             let wf = run_walk_forward_validation(
                 sym.ticker(),
                 Timeframe::D1,

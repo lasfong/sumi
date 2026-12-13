@@ -483,7 +483,7 @@ pub fn compute_fox_dna_profile_for_symbol(
             expected_r_at_optimal: 0.35,
             best_respecting_ma: 20,
             best_oscillator: "RSI(14)".to_owned(),
-            recommended_playbooks: vec!["S1".to_owned(), "S9".to_owned(), "S10".to_owned()],
+            recommended_playbooks: vec!["SUMI_V4".to_owned(), "S8".to_owned(), "S10".to_owned()],
             sector_code,
             money_tier_code: resolved_tier.map(|t| t.code().to_owned()),
         };
@@ -742,9 +742,9 @@ pub fn compute_fox_dna_profile_for_symbol(
         FoxBehavioralClass::TraDaPennyUnder10k => vec!["AVOID_PENNY_DT3".to_owned()],
         FoxBehavioralClass::Dt1InstitutionalLeader => {
             vec![
-                "S3".to_owned(),
-                "S10".to_owned(),
+                "SUMI_V4".to_owned(),
                 "S8".to_owned(),
+                "S10".to_owned(),
                 "S1".to_owned(),
                 "S2".to_owned(),
             ]
@@ -755,17 +755,17 @@ pub fn compute_fox_dna_profile_for_symbol(
         FoxBehavioralClass::Dt2SwingMidcap => {
             if bull_trap_t3_rate_pct >= 48.0 {
                 vec![
+                    "SUMI_V4".to_owned(),
                     "S8".to_owned(),
-                    "S3".to_owned(),
                     "S10".to_owned(),
                     "S7".to_owned(),
                 ]
             } else {
                 vec![
+                    "SUMI_V4".to_owned(),
+                    "S8".to_owned(),
                     "S10".to_owned(),
                     "S5".to_owned(),
-                    "S3".to_owned(),
-                    "S1".to_owned(),
                 ]
             }
         }
