@@ -14,12 +14,15 @@ use serde::{Deserialize, Serialize};
 use crate::backtest::PitFundamentalObs;
 use crate::data::{Timeframe, aggregate_ohlcv, days_from_civil};
 use crate::indicators::moving_averages::{compute_ema_slices, compute_sma_slices};
+use crate::indicators::native_bb_v4::{
+    NATIVE_BB_V41_ALPHA_DEMAND, compute_sumi_native_bb_v41_with_benchmark,
+};
 use crate::indicators::oscillators::{compute_atr, compute_macd_slices, compute_rsi_slices};
 use crate::indicators::pa_medio::{
     MedioStructureBarPoint, MedioTrendState, compute_pa_medio_structure,
 };
 use crate::indicators::pa_nukida::{Nukida123BoBarPoint, NukidaDirection, compute_pa_nukida_123bo};
-use crate::indicators::patterns::compute_qmv_vn_candles;
+use crate::indicators::patterns::{CandleGeometry, compute_qmv_vn_candles};
 use crate::indicators::proxy_bb::{
     QmvBlackboxBarV2, QmvProxyReliabilityTier, compute_qmv_blackbox_v2_for_symbol,
 };
@@ -27,6 +30,7 @@ use crate::indicators::qmv_cycle::{QmvCycleBarPoint, QmvCycleNode, compute_qmv_s
 use crate::indicators::qmv_regime_div::{QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
 use crate::indicators::qmv_vpa::{QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
 use crate::indicators::qmv_zones::{QmvZoneBarPoint, compute_qmv_zone_3touch};
+use crate::indicators::volume_profile::compute_causal_rolling_vp60_at;
 use crate::model::Candle;
 use crate::scanner::qmv_breadth::MarketExposureCeiling;
 use crate::scanner::qmv_universe::{
@@ -136,6 +140,230 @@ fn is_index_or_derivatives_symbol(symbol_opt: Option<&str>) -> bool {
         || sym.starts_with("VN100F")
 }
 
+/// Per-bar causal behavioral DNA snapshot (`Sumi v4` $O(N)$ rolling stock profiler).
+///
+/// Guaranteed `100%` free of static 2026 `lookup_qmv_profile` or `empirical_stock_dna_v1.jsonl`
+/// lookahead: every field at bar `t` is computed strictly from bars `<= t`, and `bull_trap_t3_rate_pct`
+/// counts only prior 20-bar breakouts `k` whose `T+3` settlement bar has already closed (`k + 3 <= t`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalStockDnaBarPoint {
+    pub bar_index: usize,
+    pub timestamp: i64,
+    /// `true` when 30-bar rolling volume/wick painting (`Bo cung / Quay tay`) is detected at `<= t`.
+    pub is_bo_cung: bool,
+    /// 30-bar rolling volume coefficient of variation (`std / mean`).
+    pub volume_cv_30: f64,
+    /// 500-day rolling upside beta (`VNINDEX` daily return `> +0.05%`) aligned by UTC civil day (`<= t`).
+    pub upside_beta: f64,
+    /// 500-day rolling downside beta (`VNINDEX` daily return `< -0.05%`) aligned by UTC civil day (`<= t`).
+    pub downside_beta: f64,
+    /// Number of completed 20-bar breakouts `k` with `k + 3 <= t`.
+    pub breakout_sample_count: usize,
+    /// Percentage of completed 20-bar breakouts (`k + 3 <= t`) where `Close[k + 3] >= Close[k]`.
+    pub true_breakout_t3_rate_pct: f64,
+    /// Percentage of completed 20-bar breakouts (`k + 3 <= t`) failing below `Close[k]` at `T+3`.
+    pub bull_trap_t3_rate_pct: f64,
+}
+
+impl Default for CausalStockDnaBarPoint {
+    fn default() -> Self {
+        Self {
+            bar_index: 0,
+            timestamp: 0,
+            is_bo_cung: false,
+            volume_cv_30: 1.0,
+            upside_beta: 1.0,
+            downside_beta: 1.0,
+            breakout_sample_count: 0,
+            true_breakout_t3_rate_pct: 50.0,
+            bull_trap_t3_rate_pct: 50.0,
+        }
+    }
+}
+
+/// Computes `CausalStockDnaBarPoint` for every bar `0..candles.len()` in strict $O(N)$ linear time
+/// (`30-Cut Bit-Exact` prefix-invariant, zero static 2026 lookup).
+#[must_use]
+pub fn compute_causal_stock_dna_series(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    vnindex_candles: Option<&[Candle]>,
+) -> Vec<CausalStockDnaBarPoint> {
+    let n = candles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let idx_or_deriv = is_index_or_derivatives_symbol(symbol_opt);
+
+    // 1. Prefix sums for 30-bar rolling `Bo cung` volume/wick painting (`O(1)` per bar, exact prefix invariance)
+    let mut p_vol = vec![0.0_f64; n + 1];
+    let mut p_vol2 = vec![0.0_f64; n + 1];
+    let mut p_sym = vec![0_usize; n + 1];
+    let mut p_peg = vec![0_usize; n + 1];
+
+    for t in 0..n {
+        let c = &candles[t];
+        let v = if c.volume.is_finite() {
+            c.volume.max(0.0)
+        } else {
+            0.0
+        };
+        let rng = (c.high - c.low).max(1.0e-9);
+        let body = (c.close - c.open).abs();
+        let sym_wick = usize::from(
+            body / rng < 0.25
+                && ((c.high - c.body_top()) - (c.body_bottom() - c.low)).abs() / rng < 0.20,
+        );
+        let pegged = if t >= 1 {
+            let prev_c = candles[t - 1].close.max(1.0e-9);
+            let chg_pct = ((c.close - prev_c).abs() / prev_c) * 100.0;
+            usize::from(chg_pct <= 0.28)
+        } else {
+            0
+        };
+        p_vol[t + 1] = p_vol[t] + v;
+        p_vol2[t + 1] = p_vol2[t] + v * v;
+        p_sym[t + 1] = p_sym[t] + sym_wick;
+        p_peg[t + 1] = p_peg[t] + pegged;
+    }
+
+    // 2. Prefix sums for 500-bar rolling asymmetric Upside/Downside Beta vs VNINDEX aligned by UTC civil day
+    let mut p_up_num = vec![0.0_f64; n + 1];
+    let mut p_up_den = vec![0.0_f64; n + 1];
+    let mut p_dn_num = vec![0.0_f64; n + 1];
+    let mut p_dn_den = vec![0.0_f64; n + 1];
+
+    if let Some(bench) = vnindex_candles.filter(|b| !b.is_empty()) {
+        let mut bench_by_day: HashMap<i64, f64> = HashMap::with_capacity(bench.len());
+        for b in bench {
+            if b.close.is_finite() && b.close > 0.0 {
+                bench_by_day.insert(candle_utc_civil_day(b.timestamp), b.close);
+            }
+        }
+        let mut last_aligned: Option<(i64, f64, f64)> = None;
+        for t in 0..n {
+            let mut u_num = 0.0_f64;
+            let mut u_den = 0.0_f64;
+            let mut d_num = 0.0_f64;
+            let mut d_den = 0.0_f64;
+
+            let c = &candles[t];
+            if c.close.is_finite() && c.close > 0.0 {
+                let day = candle_utc_civil_day(c.timestamp);
+                if let Some(&b_close) = bench_by_day.get(&day) {
+                    if let Some((d0, s0, b0)) = last_aligned
+                        && day > d0
+                        && day - d0 <= 12
+                        && s0 > 0.0
+                        && b0 > 0.0
+                    {
+                        let rs = (c.close - s0) / s0;
+                        let rb = (b_close - b0) / b0;
+                        if rb > 0.0005 {
+                            u_num = rs * rb;
+                            u_den = rb * rb;
+                        } else if rb < -0.0005 {
+                            d_num = rs * rb;
+                            d_den = rb * rb;
+                        }
+                    }
+                    last_aligned = Some((day, c.close, b_close));
+                }
+            }
+            p_up_num[t + 1] = p_up_num[t] + u_num;
+            p_up_den[t + 1] = p_up_den[t] + u_den;
+            p_dn_num[t + 1] = p_dn_num[t] + d_num;
+            p_dn_den[t + 1] = p_dn_den[t] + d_den;
+        }
+    }
+
+    // 3. Causal 20-bar breakout flags (`is_bo[k]` depends strictly on `candles[k-20..=k]`)
+    let mut is_bo = vec![false; n];
+    for k in 20..n {
+        let hi20 = candles[k - 20..k]
+            .iter()
+            .fold(f64::NEG_INFINITY, |a, b| a.max(b.high));
+        if hi20.is_finite() && candles[k].close > hi20 && candles[k - 1].close <= hi20 {
+            is_bo[k] = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut bo_total = 0_usize;
+    let mut bo_true_t3 = 0_usize;
+
+    for t in 0..n {
+        // Strictly observe breakout `k` ONLY once `k + 3 <= t` (`k = t - 3`)!
+        if t >= 23 {
+            let k = t - 3;
+            if is_bo[k] {
+                bo_total += 1;
+                if candles[t].close >= candles[k].close {
+                    bo_true_t3 += 1;
+                }
+            }
+        }
+
+        let (is_bo_cung, volume_cv_30) = if t >= 29 {
+            let w0 = t - 29;
+            let sum_v = p_vol[t + 1] - p_vol[w0];
+            let mean = sum_v / 30.0;
+            if mean <= 1.0 {
+                (false, 1.0)
+            } else {
+                let sum_v2 = p_vol2[t + 1] - p_vol2[w0];
+                let var = ((sum_v2 / 30.0) - mean * mean).max(0.0);
+                let cv = var.sqrt() / mean;
+                let sym_cnt = p_sym[t + 1] - p_sym[w0];
+                let peg_cnt = p_peg[t + 1] - p_peg[w0 + 1];
+                let bc = !idx_or_deriv
+                    && (cv < 0.08
+                        || (cv < 0.18 && (peg_cnt >= 10 || sym_cnt >= 6))
+                        || (cv < 0.24 && sym_cnt >= 10));
+                (bc, cv)
+            }
+        } else {
+            (false, 1.0)
+        };
+
+        let beta_w0 = (t + 1).saturating_sub(500);
+        let up_den = p_up_den[t + 1] - p_up_den[beta_w0];
+        let dn_den = p_dn_den[t + 1] - p_dn_den[beta_w0];
+        let upside_beta = if up_den > 1.0e-9 {
+            ((p_up_num[t + 1] - p_up_num[beta_w0]) / up_den).clamp(0.1, 3.5)
+        } else {
+            1.0
+        };
+        let downside_beta = if dn_den > 1.0e-9 {
+            ((p_dn_num[t + 1] - p_dn_num[beta_w0]) / dn_den).clamp(0.1, 3.5)
+        } else {
+            1.0
+        };
+
+        let true_breakout_t3_rate_pct = if bo_total > 0 {
+            (100.0 * (bo_true_t3 as f64) / (bo_total as f64)).clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        let bull_trap_t3_rate_pct = 100.0 - true_breakout_t3_rate_pct;
+
+        out.push(CausalStockDnaBarPoint {
+            bar_index: t,
+            timestamp: candles[t].timestamp,
+            is_bo_cung,
+            volume_cv_30,
+            upside_beta,
+            downside_beta,
+            breakout_sample_count: bo_total,
+            true_breakout_t3_rate_pct,
+            bull_trap_t3_rate_pct,
+        });
+    }
+
+    out
+}
+
 /// Detects artificial `Bo cung / Quay tay` volume-painting (`CV_30(Volume) < 0.18` combined with
 /// pegged closes or symmetric painted wicks).
 #[must_use]
@@ -223,7 +451,11 @@ pub fn compute_fox_dna_profile_for_symbol(
     venue_limit_pct: f64,
     known_money_tier: Option<QmvMoneyTier>,
 ) -> FoxDnaProfile {
-    let qmv_prof = symbol_opt.and_then(lookup_qmv_profile);
+    let qmv_prof = if known_money_tier.is_some() {
+        None
+    } else {
+        symbol_opt.and_then(lookup_qmv_profile)
+    };
     let resolved_tier = known_money_tier.or_else(|| qmv_prof.map(|p| p.money_tier));
     let sector_code = qmv_prof.map(|p| p.sector.code().to_owned());
 
@@ -432,13 +664,19 @@ pub fn compute_fox_dna_profile_for_symbol(
         20
     };
 
-    // Best Oscillator (`RSI(14)` vs `MACD` vs `CCI(14)`)
-    let rsi = compute_rsi_slices(&closes, 14);
+    // Best Oscillator (`RSI(7) Pullback on SMA50` vs `MACD` vs `CCI(14)`)
+    let rsi7 = compute_rsi_slices(&closes, 7);
     let macd = compute_macd_slices(&closes, 12, 26, 9);
     let mut rsi_hits = 0_usize;
     let mut macd_hits = 0_usize;
-    for t in 30..n.saturating_sub(5) {
-        if rsi[t].is_some_and(|r| r <= 32.0) && candles[t + 5].close > candles[t].close {
+    for t in 50..n.saturating_sub(5) {
+        if ma50[t].is_some_and(|m| candles[t].close >= m)
+            && rsi7[t - 1].is_some_and(|r0| (45.0..=62.0).contains(&r0))
+            && rsi7[t]
+                .zip(rsi7[t - 1])
+                .is_some_and(|(r1, r0)| r1 >= r0 + 1.5 && r1 <= 68.0)
+            && candles[t + 5].close > candles[t].close
+        {
             rsi_hits += 1;
         }
         if macd.histogram[t].is_some_and(|h| h > 0.0)
@@ -453,7 +691,7 @@ pub fn compute_fox_dna_profile_for_symbol(
     } else if bull_trap_t3_rate_pct >= 55.0 {
         "CCI(14)+SMA5".to_owned()
     } else {
-        "RSI(14)".to_owned()
+        "RSI(7) Pullback".to_owned()
     };
 
     let avg_turnover = candles[n - 20..]
@@ -599,6 +837,53 @@ pub struct LiveU3TechnicalGateEvaluation {
     pub u3_veto_reason_vi: Option<String>,
 }
 
+/// Two-question `Sumi v4` Co-Pilot diagnostic summary (`Tầng 1: Tiền Vào` & `Tầng 2: Bất thường Giá – Lượng`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiV4TwoStepSummary {
+    // Question 1: Tier 1 — Does the stock have Money Inflow?
+    pub native_bb_status: String,
+    pub native_bb_status_label_vi: String,
+    pub has_unadjusted_bar: bool,
+    pub tmc: f64,
+    pub tsc: f64,
+    pub tma20: f64,
+    pub tma50: f64,
+    pub em_03: f64,
+    pub em_05: f64,
+    pub dspi_v4: f64,
+    pub mpicp_v4: f64,
+    pub rs20_vs_vnindex_pct: f64,
+    pub tie_breaker_priority_score: f64,
+    pub retail_fomo_veto: bool,
+    pub supply_dryup_bull: bool,
+    pub t_plus_absorption: bool,
+    pub stealth_accumulation: bool,
+    pub sma50: Option<f64>,
+    pub above_sma50: bool,
+    pub cycle_node_0_to_3: bool,
+    pub tier1_flow_gate_pass: bool,
+    pub tier1_overall_pass: bool,
+    // Question 2: Tier 2 — Where is the Price–Volume anomaly?
+    pub flip_zone_level: Option<f64>,
+    pub flip_zone_touches: u8,
+    pub third_touch_weakened: bool,
+    pub vp60_valid: bool,
+    pub vp60_poc: Option<f64>,
+    pub vp60_vah: Option<f64>,
+    pub vp60_val: Option<f64>,
+    pub vp60_in_lvn_or_open_air: bool,
+    pub vp60_next_hvn_above: Option<f64>,
+    pub vp60_prior_touches_20d: u8,
+    pub vp60_causal_rr: Option<f64>,
+    pub vpa_tiet_cung_2a2: bool,
+    pub vpa_breakout_2_3: bool,
+    pub vpa_climax_warning: bool,
+    pub leg_a_retest_ready: bool,
+    pub leg_b_breakout_ready: bool,
+    pub veto_3day_or_rr: bool,
+}
+
 /// Complete latest-bar snapshot across all 07 Stock-Level Indicators (`5 QMV + 2 PA`) + `Fox DNA`
 /// powering the `QMV/PA Chart Co-Pilot` & `sumi_symbol_6step_diagnosis` MCP tool (`< 6 KB`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -623,6 +908,8 @@ pub struct QmvPaUnifiedDiagnosis {
     pub pit_bctc_gate: Option<LivePitBctcGateEvaluation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub u3_technical_gate: Option<LiveU3TechnicalGateEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sumi_v4_two_step: Option<SumiV4TwoStepSummary>,
 }
 
 /// Computes causal Weekly `EMA(200)` proximity and 120-bar drawdown for `S2` Safe Bottom validation.
@@ -701,6 +988,32 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
     known_money_tier: Option<QmvMoneyTier>,
     is_derivatives_t0: bool,
 ) -> Option<QmvPaUnifiedDiagnosis> {
+    evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+        symbol_opt,
+        candles,
+        None,
+        vnindex_candles,
+        unadjusted_close_vnd,
+        venue_limit_pct,
+        known_money_tier,
+        is_derivatives_t0,
+    )
+}
+
+/// Evaluates the full Unified `QMV × Medio × Nukida` Diagnosis + `Sumi v4` 2-Step Summary
+/// joining `1D splits` (`candles`), optional `1D unadjusted` (`raw_unadjusted_candles`), and `HOSE:VNINDEX`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    vnindex_candles: Option<&[Candle]>,
+    unadjusted_close_vnd: Option<f64>,
+    venue_limit_pct: f64,
+    known_money_tier: Option<QmvMoneyTier>,
+    is_derivatives_t0: bool,
+) -> Option<QmvPaUnifiedDiagnosis> {
     if candles.is_empty() {
         return None;
     }
@@ -713,11 +1026,17 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         compute_qmv_blackbox_v2_for_symbol(symbol_opt, candles, venue_limit_pct);
     let medio_all = compute_pa_medio_structure(candles);
     let nukida_all = compute_pa_nukida_123bo(candles);
+    let eff_unadj_close = unadjusted_close_vnd.or_else(|| {
+        raw_unadjusted_candles
+            .and_then(|u| u.last())
+            .map(|c| c.close)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    });
     let mut fox_dna = compute_fox_dna_profile_for_symbol(
         symbol_opt,
         candles,
         vnindex_candles,
-        unadjusted_close_vnd,
+        eff_unadj_close,
         venue_limit_pct,
         known_money_tier,
     );
@@ -734,6 +1053,18 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
                 vec!["S11".to_owned(), "S9".to_owned(), "S10".to_owned()];
         }
     }
+
+    let sumi_v4_two_step = Some(build_sumi_v4_two_step_summary(
+        candles,
+        raw_unadjusted_candles,
+        vnindex_candles,
+        &vpa_all,
+        &zones_all[last_idx],
+        &cycle_all[last_idx],
+        &reg_all,
+        &medio_all[last_idx],
+        fox_dna.is_bo_cung_manipulated,
+    ));
 
     let mut diag = QmvPaUnifiedDiagnosis {
         bar_count: candles.len(),
@@ -752,6 +1083,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         fox_advocate_warnings: Vec::new(),
         pit_bctc_gate: None,
         u3_technical_gate: None,
+        sumi_v4_two_step,
     };
     recompute_diagnosis_after_blackbox_override(
         &mut diag,
@@ -761,6 +1093,206 @@ pub fn evaluate_qmv_pa_unified_diagnosis_for_symbol(
         false,
     );
     Some(diag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sumi_v4_two_step_summary(
+    candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    vnindex_candles: Option<&[Candle]>,
+    vpa_all: &[QmvVpaBarPoint],
+    zone: &QmvZoneBarPoint,
+    cycle: &QmvCycleBarPoint,
+    reg_all: &[QmvRegimeDivBarPoint],
+    medio: &MedioStructureBarPoint,
+    is_bo_cung: bool,
+) -> SumiV4TwoStepSummary {
+    let n = candles.len();
+    let t = n - 1;
+    let c = &candles[t];
+    let nb = compute_sumi_native_bb_v41_with_benchmark(
+        candles,
+        raw_unadjusted_candles,
+        vnindex_candles,
+        NATIVE_BB_V41_ALPHA_DEMAND,
+    );
+    let bb = nb.bars.get(t).copied().unwrap_or_default();
+    let closes: Vec<f64> = candles.iter().map(|b| b.close).collect();
+    let sma50 = compute_sma_slices(&closes, 50).get(t).copied().flatten();
+    let atr = compute_atr(candles, 14)
+        .get(t)
+        .copied()
+        .flatten()
+        .unwrap_or_else(|| (c.high - c.low).max(c.close * 0.015))
+        .max(1.0e-9);
+    let above_sma50 = sma50.is_some_and(|m| c.close >= m * 0.995);
+    let cycle_node_0_to_3 = matches!(
+        cycle.node,
+        QmvCycleNode::Node0Accumulation
+            | QmvCycleNode::Node1BreakoutStageD
+            | QmvCycleNode::Node2Reaccum
+            | QmvCycleNode::Node3MarkupAcceleration
+    );
+    let tier1_flow_gate_pass = bb.passes_tier1_flow_gate();
+    let tier1_overall_pass =
+        tier1_flow_gate_pass && above_sma50 && cycle_node_0_to_3 && !is_bo_cung;
+
+    let vp = compute_causal_rolling_vp60_at(candles, t);
+    let vpa = vpa_all[t];
+    let prev_vpa = if t > 0 { vpa_all[t - 1] } else { vpa };
+
+    let rvol5_at = |idx: usize| -> f64 {
+        if idx >= 4 {
+            let sum5: f64 = candles[idx - 4..=idx]
+                .iter()
+                .map(|b| {
+                    if b.volume.is_finite() {
+                        b.volume.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            if sum5 > 1.0e-9 {
+                let v = if candles[idx].volume.is_finite() {
+                    candles[idx].volume.max(0.0)
+                } else {
+                    0.0
+                };
+                return v / (sum5 / 5.0);
+            }
+        }
+        1.0
+    };
+    let rvol5 = rvol5_at(t);
+    let rvol5_prev = if t > 0 { rvol5_at(t - 1) } else { 1.0 };
+
+    let medio_flip_touch = (1..=2).contains(&medio.keylevel_touches)
+        && medio
+            .flip_zone_level
+            .is_some_and(|fz| c.low <= fz + 0.40 * atr && c.close >= fz * 0.995);
+    let qmv_sup_touch = (1..=2).contains(&zone.support_touches)
+        && !zone.third_touch_alert
+        && zone
+            .support_zone_upper
+            .is_some_and(|su| c.low <= su + 0.35 * atr && c.close >= su * 0.99);
+    let vp_shelf_support = !vp.valid
+        || (vp.prior_vah_poc_touches_20d <= 2
+            && c.close >= vp.val_price * 0.985
+            && c.low <= vp.vah_price.max(vp.poc_price) + 0.70 * atr);
+    let dry_supply = prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
+        || vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
+        || bb.supply_dryup_bull
+        || rvol5_prev <= 0.75;
+    let geom = CandleGeometry::from_candle(c);
+    let demand_return = vpa.vpa_state == QmvVpaRegimeState::HealthyAbsorption
+        || vpa.spring
+        || vpa.kill_red
+        || (geom.close_location >= 0.65 && rvol5 >= 1.05);
+    let prev_close = if t > 0 { candles[t - 1].close } else { c.open };
+
+    let leg_a_retest_ready = above_sma50
+        && cycle_node_0_to_3
+        && (medio_flip_touch || qmv_sup_touch)
+        && vp_shelf_support
+        && dry_supply
+        && demand_return
+        && c.close > c.open
+        && c.close > prev_close;
+
+    let leg_b_breakout_ready = above_sma50
+        && cycle_node_0_to_3
+        && zone.breakout_body_2_3
+        && rvol5 >= 1.25
+        && vp.in_lvn_or_open_air
+        && c.close > c.open;
+
+    let stop_anchor = medio
+        .flip_zone_level
+        .or(zone.support_zone_mid)
+        .unwrap_or(c.low)
+        - 0.5 * atr;
+    let risk = (c.close - stop_anchor).max(0.8 * atr);
+    let vp60_causal_rr = vp.next_hvn_above.map(|hvn| (hvn - c.close).max(0.0) / risk);
+
+    let mut veto_3day_or_rr = false;
+    if t >= 3 {
+        let three_up = c.close > candles[t - 1].close
+            && candles[t - 1].close > candles[t - 2].close
+            && candles[t - 2].close > candles[t - 3].close;
+        let run_span = c.high - candles[t - 3].close.min(candles[t - 2].low);
+        let near_hvn = vp
+            .next_hvn_above
+            .is_some_and(|hvn| hvn <= c.close + 0.85 * atr);
+        if three_up && run_span >= 2.0 * atr && near_hvn && !zone.breakout_body_2_3 {
+            veto_3day_or_rr = true;
+        }
+    }
+    if vp60_causal_rr.is_some_and(|rr| rr < 1.2) {
+        veto_3day_or_rr = true;
+    }
+
+    let recent_2of3_bear_div =
+        (t.saturating_sub(2)..=t).any(|k| reg_all[k].majority_2of3_regular_bear_div);
+    let extended_stalling = sma50.is_some_and(|m50| {
+        c.close >= m50 * 1.20
+            && (vpa.vpa_state == QmvVpaRegimeState::StallingHighVol || vpa.kill_green)
+            && c.close < c.open
+    });
+    let vpa_climax_warning = vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
+        || extended_stalling
+        || (recent_2of3_bear_div && bb.em_05 < 0.0);
+
+    let flip_zone_level = medio.flip_zone_level.or(zone.support_zone_upper);
+    let flip_zone_touches = if medio.flip_zone_level.is_some() && medio.keylevel_touches > 0 {
+        medio.keylevel_touches
+    } else {
+        zone.support_touches
+    };
+    let third_touch_weakened =
+        zone.third_touch_alert || flip_zone_touches >= 3 || vp.prior_vah_poc_touches_20d >= 3;
+
+    SumiV4TwoStepSummary {
+        native_bb_status: bb.bb_status.code().to_owned(),
+        native_bb_status_label_vi: bb.bb_status.label_vi().to_owned(),
+        has_unadjusted_bar: bb.has_unadjusted_bar,
+        tmc: bb.tmc,
+        tsc: bb.tsc,
+        tma20: bb.tma20,
+        tma50: bb.tma50,
+        em_03: bb.em_03,
+        em_05: bb.em_05,
+        dspi_v4: bb.dspi_v4,
+        mpicp_v4: bb.mpicp_v4,
+        rs20_vs_vnindex_pct: bb.rs20_vs_vnindex_pct,
+        tie_breaker_priority_score: bb.tie_breaker_priority_score,
+        retail_fomo_veto: bb.retail_fomo_veto,
+        supply_dryup_bull: bb.supply_dryup_bull,
+        t_plus_absorption: bb.t_plus_absorption,
+        stealth_accumulation: bb.stealth_accumulation,
+        sma50,
+        above_sma50,
+        cycle_node_0_to_3,
+        tier1_flow_gate_pass,
+        tier1_overall_pass,
+        flip_zone_level,
+        flip_zone_touches,
+        third_touch_weakened,
+        vp60_valid: vp.valid,
+        vp60_poc: vp.valid.then_some(vp.poc_price),
+        vp60_vah: vp.valid.then_some(vp.vah_price),
+        vp60_val: vp.valid.then_some(vp.val_price),
+        vp60_in_lvn_or_open_air: vp.in_lvn_or_open_air,
+        vp60_next_hvn_above: vp.next_hvn_above,
+        vp60_prior_touches_20d: vp.prior_vah_poc_touches_20d,
+        vp60_causal_rr,
+        vpa_tiet_cung_2a2: dry_supply,
+        vpa_breakout_2_3: zone.breakout_body_2_3 && rvol5 >= 1.25,
+        vpa_climax_warning,
+        leg_a_retest_ready,
+        leg_b_breakout_ready,
+        veto_3day_or_rr,
+    }
 }
 
 /// Re-evaluates `action_stance`, `action_label_vi`, and `fox_advocate_warnings` using the Unified
@@ -1868,5 +2400,126 @@ mod v331_parity_tests {
         );
         assert_eq!(diag_dt1.action_stance, "STAND_ASIDE_OR_REDUCE");
         assert!(diag_dt1.action_label_vi.contains("0/3"));
+    }
+
+    #[test]
+    fn test_causal_stock_dna_series_zero_lookahead_and_no_static_2026_leak() {
+        let n = 120_usize;
+        let mut vni = Vec::with_capacity(n);
+        let mut base_candles = Vec::with_capacity(n);
+        let mut px = 20_000.0_f64;
+
+        for i in 0..n {
+            let ts = (17_000_i64 + i as i64) * 86_400;
+            let v_px = 1_000.0 + (i as f64) * 2.5 + ((i as f64) * 0.2).sin() * 9.0;
+            vni.push(Candle {
+                timestamp: ts,
+                date_label: format!("V{i:03}"),
+                open: v_px * 0.997,
+                high: v_px * 1.008,
+                low: v_px * 0.992,
+                close: v_px,
+                volume: 500_000_000.0,
+            });
+
+            if i == 80 {
+                px = 23_500.0;
+            } else if (85..105).contains(&i) {
+                // Tight 20-bar consolidation box `[23_600 .. 24_100]` so bar 105 is an unmistakable 20-bar high breakout!
+                px = 23_800.0 + ((i % 4) as f64) * 50.0;
+            } else if i == 105 {
+                px = 26_000.0;
+            } else {
+                px *= 1.0 + 0.001 + ((i as f64) * 0.31).sin() * 0.012;
+            }
+            let vol = if i == 80 || i == 105 {
+                2_200_000.0
+            } else {
+                850_000.0 + ((i % 9) as f64) * 70_000.0
+            };
+            base_candles.push(Candle {
+                timestamp: ts,
+                date_label: format!("S{i:03}"),
+                open: px * 0.985,
+                high: px * 1.012,
+                low: px * 0.980,
+                close: px,
+                volume: vol,
+            });
+        }
+
+        // Branch A: bars 106..=108 rally +12% (successful breakout at k=105)
+        let mut rally_future = base_candles.clone();
+        for bar in &mut rally_future[106..=110] {
+            bar.close *= 1.12;
+            bar.high = bar.close * 1.01;
+        }
+        // Branch B: bars 106..=108 crash -18% (severe T+3 bull-trap at k=105!)
+        let mut crash_future = base_candles.clone();
+        for bar in &mut crash_future[106..=110] {
+            bar.close *= 0.82;
+            bar.low = bar.close * 0.99;
+        }
+
+        let dna_rally =
+            compute_causal_stock_dna_series(Some("HOSE:FPT"), &rally_future, Some(&vni));
+        let dna_crash =
+            compute_causal_stock_dna_series(Some("HOSE:FPT"), &crash_future, Some(&vni));
+
+        // At `t = 105`, bars `106..=110` are strictly in the future, so the ENTIRE `CausalStockDnaBarPoint` MUST match bit-for-bit!
+        assert_eq!(
+            dna_rally[105], dna_crash[105],
+            "Zero-lookahead violation at t=105: future bars 106..110 leaked into bar 105!"
+        );
+        // At `t = 105, 106, 107` (`k + 3 = 108 > t`), breakout `k = 105` MUST NOT be counted in breakout/trap stats yet!
+        for t_check in [105_usize, 106, 107] {
+            assert_eq!(
+                dna_rally[t_check].breakout_sample_count, dna_crash[t_check].breakout_sample_count,
+                "Breakout k=105 counted prematurely at t={t_check} before k+3=108!"
+            );
+            assert_eq!(
+                dna_rally[t_check].bull_trap_t3_rate_pct.to_bits(),
+                dna_crash[t_check].bull_trap_t3_rate_pct.to_bits(),
+                "Bull-trap T+3 rate leaked k=105 outcome at t={t_check} before k+3=108!"
+            );
+        }
+        // Once `t = 108` (`k + 3 <= t`), the resolved T+3 outcome is causally visible and diverges between branches!
+        assert!(
+            dna_crash[108].bull_trap_t3_rate_pct > dna_rally[108].bull_trap_t3_rate_pct,
+            "At t=108 (k+3 <= t), crash branch trap rate ({}) must exceed rally branch ({})",
+            dna_crash[108].bull_trap_t3_rate_pct,
+            dna_rally[108].bull_trap_t3_rate_pct
+        );
+
+        // 30-Cut prefix bit-exactness on `compute_causal_stock_dna_series`
+        for cut in 0..30 {
+            let t_cut = 25 + (cut * (n - 26)) / 29;
+            let sub = compute_causal_stock_dna_series(
+                Some("HOSE:FPT"),
+                &crash_future[..=t_cut],
+                Some(&vni[..=t_cut]),
+            );
+            assert_eq!(
+                sub[t_cut], dna_crash[t_cut],
+                "DNA prefix mismatch at cut {t_cut}"
+            );
+        }
+
+        // Verify zero static 2026 `lookup_qmv_profile` leak when historical PIT `known_money_tier` is supplied:
+        // In static 2026 snapshot `HOSE:FPT` is `DT1` / `"TECH"`, so passing historical `Some(QmvMoneyTier::Dt2)`
+        // MUST emit `"DT2"` and `None` sector_code (zero static 2026 lookup!).
+        let prof_hist_dt2 = compute_fox_dna_profile_for_symbol(
+            Some("HOSE:FPT"),
+            &base_candles[..90],
+            Some(&vni[..90]),
+            Some(25_000.0),
+            0.07,
+            Some(QmvMoneyTier::Dt2),
+        );
+        assert_eq!(prof_hist_dt2.money_tier_code.as_deref(), Some("DT2"));
+        assert_eq!(
+            prof_hist_dt2.sector_code, None,
+            "Historical PIT evaluation must NOT leak static 2026 lookup_qmv_profile sector_code"
+        );
     }
 }

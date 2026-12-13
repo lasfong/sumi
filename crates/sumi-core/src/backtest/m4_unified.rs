@@ -1025,9 +1025,12 @@ pub fn run_qmv_pa_ablation_study(
     let mut full_cfg = base_cfg.clone();
     full_cfg.params.ablation_stack_stage = 0;
     full_cfg.params.qmv_use_vnindex_gate = true;
-    full_cfg.risk.min_pretrade_rr = full_cfg.risk.min_pretrade_rr.or(Some(1.0));
+    full_cfg.params.v4_use_vp_rr_and_exhaustion_veto = true;
+    if full_cfg.preset != super::strategy::StrategyPresetKind::SumiV4PaFlipzoneVp {
+        full_cfg.risk.min_pretrade_rr = full_cfg.risk.min_pretrade_rr.or(Some(1.0));
+        full_cfg.risk.medio_keylevel_trailing = true;
+    }
     full_cfg.risk.qmv_wave_trailing_2_3 = true;
-    full_cfg.risk.medio_keylevel_trailing = true;
     full_cfg.risk.setup_time_stop_bars = full_cfg.risk.setup_time_stop_bars.or(Some(4));
 
     let mut no_vnindex = full_cfg.clone();
@@ -1036,6 +1039,7 @@ pub fn run_qmv_pa_ablation_study(
 
     let mut no_rr_gate = full_cfg.clone();
     no_rr_gate.risk.min_pretrade_rr = None;
+    no_rr_gate.params.v4_use_vp_rr_and_exhaustion_veto = false;
 
     let mut no_hybrid_trail = full_cfg.clone();
     no_hybrid_trail.risk.qmv_wave_trailing_2_3 = false;
@@ -1111,6 +1115,7 @@ pub fn run_qmv_pa_ablation_study(
     naked_base.params.enforce_max_2_zone_touches = false;
     naked_base.params.skip_after_3bar_directional_run = false;
     naked_base.params.s11_relax_htf_bias_on_sweep = false;
+    naked_base.params.v4_use_vp_rr_and_exhaustion_veto = false;
     naked_base.risk.min_pretrade_rr = None;
     naked_base.risk.qmv_wave_trailing_2_3 = false;
     naked_base.risk.medio_keylevel_trailing = false;

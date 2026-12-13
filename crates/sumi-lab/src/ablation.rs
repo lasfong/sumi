@@ -135,6 +135,9 @@ pub struct VariantEvalSummary {
     pub avg_active_slots: f64,
     #[serde(default)]
     pub max_active_slots: usize,
+    /// Exact mean `((equity - cash) / equity) * 100.0` across all `equity_curve` days (`[0.0, 100.0]`).
+    #[serde(default)]
+    pub avg_deployed_equity_nav_pct: f64,
     #[serde(skip)]
     pub bar_returns: Vec<f64>,
     #[serde(skip)]
@@ -163,6 +166,7 @@ impl Default for VariantEvalSummary {
             slot_rejected_trades: 0,
             avg_active_slots: 0.0,
             max_active_slots: 0,
+            avg_deployed_equity_nav_pct: 0.0,
             bar_returns: Vec::new(),
             equity_curve: Vec::new(),
         }
@@ -411,6 +415,23 @@ where
 }
 
 impl VariantEvalSummary {
+    #[inline]
+    #[must_use]
+    pub fn compute_deployed_equity_pct_from_curve(curve: &[BacktestEquityPoint]) -> f64 {
+        if curve.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        let mut cnt = 0_usize;
+        for pt in curve {
+            if pt.equity.is_finite() && pt.equity > 0.0 && pt.cash.is_finite() {
+                sum += ((pt.equity - pt.cash) / pt.equity).clamp(0.0, 1.0) * 100.0;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 { sum / (cnt as f64) } else { 0.0 }
+    }
+
     #[inline]
     fn max_dd_pct_safe(&self) -> f64 {
         if self.max_drawdown_pct.is_finite() {

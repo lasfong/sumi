@@ -4350,7 +4350,7 @@ fn random_30_cut_points_strict_causal_prefix_invariance_across_all_18_presets() 
             }
         })
         .collect();
-    assert_eq!(preset_configs.len(), 18);
+    assert_eq!(preset_configs.len(), StrategyPresetKind::ALL.len());
 
     let full_runs: Vec<BacktestRunResult> = preset_configs
         .iter()
@@ -4597,4 +4597,98 @@ fn mui_a_ablation_sequential_rule_stack_across_all_s1_to_s11_and_opt_in_dials_ca
     );
     assert_eq!(cut_s11.equity_curve.len(), cut_idx + 1);
     assert!(full_s11.tearsheet.final_equity.is_finite());
+}
+
+#[test]
+fn sumi_v4_pa_vp_vpa_playbook_config_sweep_and_prefix_causality() {
+    let mut cfg =
+        BacktestConfig::for_qmv_playbook(StrategyPresetKind::SumiV4PaFlipzoneVp, 500_000_000.0);
+    assert!((cfg.params.v4_dry_rvol_max - 0.75).abs() < 1e-12);
+    assert!((cfg.params.v4_bo_rvol_min - 1.25).abs() < 1e-12);
+    assert!(cfg.params.v4_use_vp_rr_and_exhaustion_veto);
+    assert_eq!(cfg.risk.max_pyramiding, 1);
+    assert!(!cfg.risk.cut_half_rescue_on_support_break);
+    assert_eq!(cfg.risk.stop_loss_pct, Some(6.0));
+    assert_eq!(cfg.risk.trailing_ma_period, Some(50));
+    assert!(cfg.risk.qmv_wave_trailing_2_3);
+    assert!(cfg.risk.hybrid_core_trend_half);
+    assert_eq!(cfg.risk.setup_time_stop_bars, Some(5));
+    assert_eq!(cfg.risk.min_pretrade_rr, None);
+
+    let grid = build_preset_sweep_configs(&cfg);
+    assert_eq!(grid.len(), 12);
+
+    let base_ts = 1_700_000_000_i64;
+    let mut adj = Vec::with_capacity(140);
+    let mut unadj = Vec::with_capacity(140);
+    let mut vni = Vec::with_capacity(140);
+    for i in 0..140_i64 {
+        let ts = base_ts + i * 86_400;
+        let p = 30_000.0 + (i as f64) * 180.0 + ((i % 7) as f64 - 3.0) * 260.0;
+        let vol = if i % 6 == 4 {
+            320_000.0
+        } else {
+            1_150_000.0 + (i % 5) as f64 * 180_000.0
+        };
+        adj.push(Candle {
+            timestamp: ts,
+            date_label: format!("D{i:03}"),
+            open: p - 140.0,
+            high: p + 320.0,
+            low: p - 240.0,
+            close: p,
+            volume: vol,
+        });
+        // Nominal unadjusted pre-split price (2x nominal before day 70)
+        let split_mult = if i < 70 { 2.0 } else { 1.0 };
+        unadj.push(Candle {
+            timestamp: ts,
+            date_label: format!("D{i:03}"),
+            open: (p - 140.0) * split_mult,
+            high: (p + 320.0) * split_mult,
+            low: (p - 240.0) * split_mult,
+            close: p * split_mult,
+            volume: vol / split_mult,
+        });
+        let vp = 1_200.0 + (i as f64) * 2.2;
+        vni.push(Candle {
+            timestamp: ts,
+            date_label: format!("D{i:03}"),
+            open: vp - 3.0,
+            high: vp + 6.0,
+            low: vp - 5.0,
+            close: vp,
+            volume: 650_000_000.0,
+        });
+    }
+
+    cfg.enforce_qmv_tier_domain_gate = false;
+    cfg.raw_unadjusted_candles = Some(std::sync::Arc::new(unadj));
+    cfg.benchmark_candles = Some(std::sync::Arc::new(vni));
+
+    let full_res = run_backtest_with_options(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &adj,
+        &cfg,
+        BacktestRunOptions::default(),
+    );
+    assert_eq!(full_res.equity_curve.len(), adj.len());
+
+    for &t_cut in &[65_usize, 92, 125] {
+        let cut_res = run_backtest_with_options(
+            "HOSE:FPT",
+            Timeframe::D1,
+            &adj[..=t_cut],
+            &cfg,
+            BacktestRunOptions::default(),
+        );
+        for t in 0..=t_cut {
+            assert_eq!(
+                cut_res.equity_curve[t].equity.to_bits(),
+                full_res.equity_curve[t].equity.to_bits(),
+                "SumiV4PaFlipzoneVp prefix causality mismatch at bar {t} (t_cut={t_cut})"
+            );
+        }
+    }
 }

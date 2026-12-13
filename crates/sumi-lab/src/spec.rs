@@ -107,6 +107,15 @@ pub struct HypothesisSection {
     pub custom_confluence_gate_min_score: Option<f64>,
     #[serde(default)]
     pub disable_preset_signal_exit: Option<bool>,
+    /// Optional portfolio concurrent slot cap (`5..=8`, default `8`) for conservative drawdown control.
+    #[serde(default)]
+    pub max_active_slots: Option<usize>,
+    /// Optional per-slot NAV allocation percentage (`2.0..=100.0`, e.g. `12.5` so `6 × 12.5% = 75%` equity + `25%` cash buffer).
+    #[serde(default)]
+    pub slot_nav_pct: Option<f64>,
+    /// When `true`, causally throttles max concurrent slots using prior-day 20-bar `VNINDEX` realized annualized volatility.
+    #[serde(default)]
+    pub vnindex_vol_slot_scaling: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -454,6 +463,9 @@ impl ExperimentSpecV1 {
             }
             "RSI_BB" | "RSI_BOLLINGER_CONFLUENCE" | "RSIBOLLINGERCONFLUENCE" => {
                 StrategyPresetKind::RsiBollingerConfluence
+            }
+            "SUMI_V4" | "SUMI_V4_PA_VP_VPA" | "CAND_V4_1_PA_FLIPZONE_VP" | "SUMIV4PAFLIPZONEVP" => {
+                StrategyPresetKind::SumiV4PaFlipzoneVp
             }
             "S1" | "QMV_SUPPORT_VPA" => StrategyPresetKind::QmvSupportVpa,
             "S2" | "QMV_SAFE_BOTTOM_DIV" => StrategyPresetKind::QmvSafeBottomDiv,

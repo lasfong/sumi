@@ -4,6 +4,7 @@ use crate::data::{
     DataSourcePreset, MAX_SUPPORTED_EPOCH_SECS, MIN_SUPPORTED_EPOCH_SECS, civil_from_days,
     days_from_civil, weekday_from_days,
 };
+use crate::model::Candle;
 use crate::trading::OrderSide;
 
 const TICK_EPS: f64 = 1.0e-9;
@@ -629,6 +630,228 @@ pub fn compute_daily_price_band(
     compute_daily_price_band_with_resolved_unit(venue, reference_price, resolved_unit)
 }
 
+/// Adjusted-scale daily price band anchored to the historical nominal `1D unadjusted` reference close in VND.
+///
+/// Eliminates split-induced tick distortion on deep-split stocks whose `1D splits` historical price
+/// dropped below `10,000 VND` or `1,000 VND` while their real nominal board price on that session was
+/// e.g. `35,000 VND` (`50 VND` tick on HOSE).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UnadjustedAnchoredBand {
+    /// Daily band projected proportionally onto the `1D splits` (adjusted) price scale.
+    pub adjusted_band: DailyPriceBand,
+    /// Statutory daily band on the real nominal `1D unadjusted` VND board (`ResolvedVnPriceUnit::RawVnd`).
+    pub nominal_vnd_band: DailyPriceBand,
+    /// Ratio `adj_prev_close / nominal_vnd_band.reference_price` mapping nominal VND -> adjusted quote unit.
+    pub vnd_to_adjusted_scale: f64,
+}
+
+/// Infers the series-wide quote unit scale (`1_000.0` for `kVND` series where `max_close < 500.0`
+/// or initial close `< 50.0`, `1.0` for `RawVnd` series where `max_close >= 500.0` and initial close `>= 50.0`).
+///
+/// Evaluated strictly at the series level rather than per-bar so genuine distressed `RawVnd` stocks
+/// whose nominal price fell from `>= 10,000 VND` down to `100..490 VND` (e.g. `AVF, PSG, C32`) never
+/// suffer a `1,000x` jump, while synthetic `kVND` series starting at `10..45 kVND` remain uniformly `1_000.0`.
+#[inline]
+#[must_use]
+pub fn infer_series_quote_scale(candles: &[Candle]) -> f64 {
+    let mut max_close = 0.0_f64;
+    let mut first_valid_close = 0.0_f64;
+    for c in candles {
+        if c.close.is_finite() && c.close > 0.0 {
+            if first_valid_close == 0.0 {
+                first_valid_close = c.close;
+            }
+            if c.close > max_close {
+                max_close = c.close;
+            }
+        }
+    }
+    if max_close > 0.0 && (max_close < 500.0 || first_valid_close < 50.0) {
+        1_000.0
+    } else {
+        1.0
+    }
+}
+
+/// Resolves the statutory nominal VND reference close for session `i`, automatically scaling down
+/// `unadj_prev_close_vnd` on `ex-split` / stock-dividend sessions where the overnight corporate-action
+/// factor `(unadj[i] / unadj[i-1]) / (adj[i] / adj[i-1])` diverges by `> 12%` (note that session `i`'s
+/// market return cancels out algebraically in the ratio, ensuring `0` intraday return lookahead).
+#[inline]
+#[must_use]
+pub fn resolve_ex_split_unadjusted_ref_vnd(
+    adj_prev_close: f64,
+    adj_cur_close: Option<f64>,
+    unadj_prev_close_vnd: f64,
+    unadj_cur_close_vnd: Option<f64>,
+) -> f64 {
+    if let (Some(adj_cur), Some(unadj_cur)) = (adj_cur_close, unadj_cur_close_vnd)
+        && adj_prev_close.is_finite()
+        && adj_prev_close > 0.0
+        && adj_cur.is_finite()
+        && adj_cur > 0.0
+        && unadj_prev_close_vnd.is_finite()
+        && unadj_prev_close_vnd > 0.0
+        && unadj_cur.is_finite()
+        && unadj_cur > 0.0
+    {
+        let unadj_ratio = unadj_cur / unadj_prev_close_vnd;
+        let adj_ratio = adj_cur / adj_prev_close;
+        if adj_ratio > 1.0e-9 {
+            let corp_action_factor = unadj_ratio / adj_ratio;
+            if corp_action_factor.is_finite()
+                && corp_action_factor > 0.0
+                && (corp_action_factor - 1.0).abs() > 0.12
+            {
+                return unadj_prev_close_vnd * corp_action_factor;
+            }
+        }
+    }
+    unadj_prev_close_vnd
+}
+
+/// Causally aligns each bar of `adjusted_candles` (`1D splits`) to its historical nominal `1D unadjusted`
+/// close in **full VND** by UTC trading day (`timestamp.div_euclid(86_400)`), using a series-level quote
+/// scale (`0` per-bar `< 500.0` heuristic jumps on sub-500 VND `RawVnd` stocks).
+///
+/// When an odd historical day is missing from `raw_unadjusted_candles`, falls back smoothly to
+/// `adj_bar.close * series_quote_scale` (`1_000.0` for `kVND` series, `1.0` for `RawVnd` series) —
+/// never invoking per-bar `VnPriceUnit::Auto` on split-shrunk prices `< 5,000 VND`.
+#[must_use]
+pub fn align_unadjusted_closes_vnd(
+    adjusted_candles: &[Candle],
+    raw_unadjusted_candles: &[Candle],
+    series_is_kvnd_quote: bool,
+) -> Vec<f64> {
+    let series_quote_scale = if series_is_kvnd_quote { 1_000.0 } else { 1.0 };
+    let raw_unadj_scale = if raw_unadjusted_candles.is_empty() {
+        series_quote_scale
+    } else {
+        infer_series_quote_scale(raw_unadjusted_candles)
+    };
+    let mut unadj_by_day = std::collections::HashMap::with_capacity(raw_unadjusted_candles.len());
+    for rc in raw_unadjusted_candles {
+        if rc.close.is_finite() && rc.close > 0.0 {
+            let day = rc.timestamp.div_euclid(86_400);
+            unadj_by_day.insert(day, rc.close * raw_unadj_scale);
+        }
+    }
+
+    let mut out = Vec::with_capacity(adjusted_candles.len());
+    for ac in adjusted_candles {
+        let day = ac.timestamp.div_euclid(86_400);
+        let fallback_vnd = if ac.close.is_finite() && ac.close > 0.0 {
+            ac.close * series_quote_scale
+        } else {
+            0.0
+        };
+        let vnd = unadj_by_day
+            .get(&day)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(fallback_vnd);
+        out.push(vnd);
+    }
+    out
+}
+
+/// Computes the statutory daily price band in real nominal VND (`10/50/100 VND` HOSE, `100 VND` HNX/UPCOM)
+/// from `unadj_prev_close_vnd` and projects its ceiling, floor, and tick proportionally onto `adj_prev_close`.
+#[must_use]
+pub fn compute_unadjusted_anchored_daily_band(
+    venue: ExchangeVenue,
+    adj_prev_close: f64,
+    unadj_prev_close_vnd: f64,
+) -> Option<UnadjustedAnchoredBand> {
+    if !venue.is_vn_cash_equity()
+        || !adj_prev_close.is_finite()
+        || adj_prev_close <= 0.0
+        || !unadj_prev_close_vnd.is_finite()
+        || unadj_prev_close_vnd <= 0.0
+    {
+        return None;
+    }
+    let nominal_vnd_band = compute_daily_price_band_with_resolved_unit(
+        venue,
+        unadj_prev_close_vnd,
+        ResolvedVnPriceUnit::RawVnd,
+    )?;
+    if nominal_vnd_band.reference_price <= 0.0 {
+        return None;
+    }
+    let vnd_to_adjusted_scale = adj_prev_close / nominal_vnd_band.reference_price;
+    if !vnd_to_adjusted_scale.is_finite() || vnd_to_adjusted_scale <= 0.0 {
+        return None;
+    }
+    let adjusted_band = DailyPriceBand {
+        venue,
+        reference_price: adj_prev_close,
+        band_pct: nominal_vnd_band.band_pct,
+        floor_price: nominal_vnd_band.floor_price * vnd_to_adjusted_scale,
+        ceiling_price: nominal_vnd_band.ceiling_price * vnd_to_adjusted_scale,
+        tick_at_ref: nominal_vnd_band.tick_at_ref * vnd_to_adjusted_scale,
+    };
+    Some(UnadjustedAnchoredBand {
+        adjusted_band,
+        nominal_vnd_band,
+        vnd_to_adjusted_scale,
+    })
+}
+
+/// Quantizes `raw_exec_adj` (an execution price on the `1D splits` series) using the real historical
+/// nominal VND tick ladder (`10 / 50 / 100 VND` on HOSE; `100 VND` on HNX/UPCOM) and clamps strictly
+/// to `[floor_price, ceiling_price]`.
+#[inline]
+#[must_use]
+pub fn quantize_adjusted_exec_price_from_unadjusted(
+    raw_exec_adj: f64,
+    side: OrderSide,
+    anchored: UnadjustedAnchoredBand,
+) -> f64 {
+    if !raw_exec_adj.is_finite() || raw_exec_adj <= 0.0 || anchored.vnd_to_adjusted_scale <= 0.0 {
+        return raw_exec_adj;
+    }
+    let raw_vnd = raw_exec_adj / anchored.vnd_to_adjusted_scale;
+    let venue = anchored.nominal_vnd_band.venue;
+    let mut q_vnd = match side {
+        OrderSide::Buy => round_up_to_tick(raw_vnd, venue, ResolvedVnPriceUnit::RawVnd),
+        OrderSide::Sell => round_down_to_tick(raw_vnd, venue, ResolvedVnPriceUnit::RawVnd),
+    };
+    if q_vnd <= 0.0 {
+        q_vnd = raw_vnd;
+    }
+    q_vnd = q_vnd.clamp(
+        anchored.nominal_vnd_band.floor_price,
+        anchored.nominal_vnd_band.ceiling_price,
+    );
+    (q_vnd * anchored.vnd_to_adjusted_scale).clamp(
+        anchored.adjusted_band.floor_price,
+        anchored.adjusted_band.ceiling_price,
+    )
+}
+
+/// Canonical white-ask ceiling lock check (`trắng bên bán` or `volume <= 0` halted session).
+#[inline]
+#[must_use]
+pub fn is_session_locked_ceiling_no_ask(candle: &Candle, band: DailyPriceBand) -> bool {
+    if !candle.volume.is_finite() || candle.volume <= 0.0 {
+        return true;
+    }
+    let tol = (band.tick_at_ref * 0.05).max(1.0e-6);
+    band.is_locked_ceiling(candle.close, candle.high) && candle.low >= band.ceiling_price - tol
+}
+
+/// Canonical white-bid floor lock check (`trắng bên mua` or `volume <= 0` halted session).
+#[inline]
+#[must_use]
+pub fn is_session_locked_floor_no_bid(candle: &Candle, band: DailyPriceBand) -> bool {
+    if !candle.volume.is_finite() || candle.volume <= 0.0 {
+        return true;
+    }
+    let tol = (band.tick_at_ref * 0.05).max(1.0e-6);
+    band.is_locked_floor(candle.close, candle.low) && candle.high <= band.floor_price + tol
+}
+
 /// Floors `raw_quantity` down to an integer multiple of `venue.board_lot()`.
 #[inline]
 #[must_use]
@@ -1192,5 +1415,69 @@ pub fn us_nyse_regular_close_tod_utc(days_since_epoch: i64) -> i64 {
         19 * 3_600 + 59 * 60 + 59
     } else {
         20 * 3_600 + 59 * 60 + 59
+    }
+}
+
+#[cfg(test)]
+mod v411_unadjusted_scale_tests {
+    use super::*;
+
+    #[test]
+    fn test_series_level_raw_vnd_down_to_350_no_1000x_jump_and_ex_split_tick_step() {
+        // (1) Distressed RawVnd stock falling smoothly from 12,000 VND down to 350 VND (`AVF / PSG` archetype):
+        // Series-level scale MUST stay uniformly `1.0` with zero `1,000x` jump when crossing `< 500 VND`.
+        let prices = [
+            12_000.0, 8_500.0, 3_200.0, 950.0, 510.0, 480.0, 390.0, 350.0,
+        ];
+        let raw_candles: Vec<Candle> = prices
+            .iter()
+            .enumerate()
+            .map(|(idx, &px)| Candle {
+                timestamp: (17_000_i64 + idx as i64) * 86_400,
+                date_label: format!("D{idx:02}"),
+                open: px * 1.01,
+                high: px * 1.03,
+                low: px * 0.98,
+                close: px,
+                volume: 250_000.0,
+            })
+            .collect();
+
+        assert_eq!(infer_series_quote_scale(&raw_candles), 1.0);
+        let aligned = align_unadjusted_closes_vnd(&raw_candles, &raw_candles, false);
+        assert_eq!(aligned.len(), prices.len());
+        for (got, &expected) in aligned.iter().zip(prices.iter()) {
+            assert!(
+                (got - expected).abs() < 1.0e-9,
+                "Expected exact nominal {expected} VND without 1,000x jump, got {got}"
+            );
+        }
+
+        let nb = crate::indicators::compute_sumi_native_bb_v41(&raw_candles, Some(&raw_candles));
+        let last_turnover = nb.bars.last().unwrap().physical_turnover_vnd;
+        // At 350 VND × 250,000 shares, turnover is ~87.5M VND (NOT 87.5B VND from a 1,000x jump!)
+        assert!(
+            (80_000_000.0..=95_000_000.0).contains(&last_turnover),
+            "Sub-500 VND bar turnover jumped unexpectedly: {last_turnover}"
+        );
+
+        // (2) Ex-split day tick ladder resolution (`2:1` split from `14,000 VND` -> `7,000 VND` ref):
+        // Pre-split `14,000 VND` had a `50 VND` HOSE tick; on ex-split morning, nominal reference drops to
+        // `7,000 VND` (`< 10,000 VND`), which statutorily uses the `10 VND` HOSE tick!
+        // Note: session `i` closed `+2%` higher (`7,140 VND` unadj, `7,140` adj vs `7,000` adj_prev);
+        // the `+2%` intraday move cancels out in `(7140/14000) / (7140/7000) = 0.5`.
+        let eff_ref =
+            resolve_ex_split_unadjusted_ref_vnd(7_000.0, Some(7_140.0), 14_000.0, Some(7_140.0));
+        assert!(
+            (eff_ref - 7_000.0).abs() < 1.0e-6,
+            "Expected ex-split nominal ref 7,000 VND, got {eff_ref}"
+        );
+        let band =
+            compute_unadjusted_anchored_daily_band(ExchangeVenue::Hose, 7_000.0, eff_ref).unwrap();
+        assert!(
+            (band.nominal_vnd_band.tick_at_ref - 10.0).abs() < 1.0e-9,
+            "Ex-split 7,000 VND ref on HOSE must use 10 VND tick (not 50 VND pre-split tick), got {}",
+            band.nominal_vnd_band.tick_at_ref
+        );
     }
 }

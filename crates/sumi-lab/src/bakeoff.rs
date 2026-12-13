@@ -4,9 +4,12 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sumi_core::backtest::SplitMix64;
 use sumi_core::indicators::{
-    QmvStarMomentum, compute_bollinger_slices, compute_cci, compute_macd_slices,
-    compute_qmv_blackbox_v2, compute_rsi_slices, compute_sma_slices,
+    NATIVE_BB_V41_ALPHA_DEMAND, QmvCycleNode, QmvStarMomentum, QmvVpaRegimeState,
+    compute_bollinger_slices, compute_cci, compute_macd_slices, compute_qmv_blackbox_v2,
+    compute_qmv_merged_vpa, compute_qmv_smart_money_cycle, compute_rsi_slices, compute_sma_slices,
+    compute_sumi_native_bb_v41_with_benchmark,
 };
 use sumi_core::scanner::QmvMoneyTier;
 use sumi_data::Interval;
@@ -121,6 +124,8 @@ pub struct BakeoffSpecResultRow {
     pub slot_rejected_trades: usize,
     pub avg_active_slots: f64,
     pub max_active_slots: usize,
+    #[serde(default)]
+    pub avg_deployed_equity_nav_pct: f64,
     pub realized_net_profit: f64,
     pub total_return_pct: f64,
     pub cagr_pct: f64,
@@ -182,6 +187,50 @@ pub struct BakeoffSpecResultRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankIcHorizonStat {
+    pub signal_name: String,
+    pub horizon_days: usize,
+    pub num_cross_section_days: usize,
+    pub total_obs: usize,
+    pub mean_rank_ic: f64,
+    pub std_rank_ic: f64,
+    pub t_stat: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TietCungSignSample {
+    pub date_label: String,
+    pub close: f64,
+    pub raw_dm_step: f64,
+    pub raw_ds_step: f64,
+    pub em_03: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeBbV41ValidationReport {
+    pub window: [String; 2],
+    pub total_symbols_evaluated: usize,
+    pub total_pit_dt12_symbol_days: usize,
+    pub unadjusted_matched_pit_days: usize,
+    pub unadjusted_coverage_pct: f64,
+    pub fpt_30_cut_bit_exact_passed: bool,
+    pub fpt_30_cuts_tested: usize,
+    pub fpt_tiet_cung_up_sessions: usize,
+    pub fpt_tiet_cung_dm_pos_ds_neg_count: usize,
+    pub fpt_tiet_cung_em03_pos_count: usize,
+    pub fpt_tiet_cung_samples: Vec<TietCungSignSample>,
+    pub sma50_retest_total_setups: usize,
+    pub sma50_retest_retained_tier1: usize,
+    pub sma50_retest_retention_pct: f64,
+    pub continuous_correlations: Vec<ContinuousCorrelationPair>,
+    /// Conditional Cross-Sectional `RankIC(T+5, T+10, T+20)` on trend-aligned stocks (`Close >= SMA50 & Cycle Node 0..3 & !retail_fomo_veto`).
+    #[serde(default)]
+    pub conditional_trend_rank_ic_stats: Vec<RankIcHorizonStat>,
+    /// Unconditional Cross-Sectional `RankIC(T+5, T+10, T+20)` across all PIT `DT1 + DT2` stock-days.
+    pub rank_ic_stats: Vec<RankIcHorizonStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BakeoffSuiteReport {
     pub db_path: String,
     pub dataset_sha256: String,
@@ -192,6 +241,8 @@ pub struct BakeoffSuiteReport {
     pub neutral_benchmarks: Vec<NeutralBenchmarkRow>,
     pub spec_results: Vec<BakeoffSpecResultRow>,
     pub overlap_audit: Option<ProxyBbOverlapAuditReport>,
+    #[serde(default)]
+    pub native_bb_v41_audit: Option<NativeBbV41ValidationReport>,
 }
 
 const CANONICAL_5FOLD_OOS_WINDOWS: [(&str, &str); 5] = [
@@ -436,6 +487,7 @@ pub fn cmd_bakeoff(
             slot_rejected_trades: best.slot_rejected_trades,
             avg_active_slots: best.avg_active_slots,
             max_active_slots: best.max_active_slots,
+            avg_deployed_equity_nav_pct: best.avg_deployed_equity_nav_pct,
             realized_net_profit: best.realized_net_profit,
             total_return_pct: best.total_return_pct,
             cagr_pct: best.cagr_pct,
@@ -490,15 +542,23 @@ pub fn cmd_bakeoff(
         });
     }
 
-    let overlap_audit = if cfg.run_overlap_audit {
-        Some(compute_proxy_bb_overlap_audit(
-            &uni,
-            &cfg.discovery_window,
-            disc_start_sec,
-            disc_end_sec,
-        ))
+    let (overlap_audit, native_bb_v41_audit) = if cfg.run_overlap_audit {
+        (
+            Some(compute_proxy_bb_overlap_audit(
+                &uni,
+                &cfg.discovery_window,
+                disc_start_sec,
+                disc_end_sec,
+            )),
+            Some(compute_native_bb_v41_validation_audit(
+                &uni,
+                &cfg.discovery_window,
+                disc_start_sec,
+                disc_end_sec,
+            )),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let suite = BakeoffSuiteReport {
@@ -511,6 +571,7 @@ pub fn cmd_bakeoff(
         neutral_benchmarks,
         spec_results,
         overlap_audit,
+        native_bb_v41_audit,
     };
 
     if let Some(ref out_path) = cfg.out_json {
@@ -580,18 +641,11 @@ fn compute_optional_ablation(
         full_mask,
         require_edge,
         |mask| {
-            let empty_named = BTreeMap::new();
-            let (vals, named): (&[f64], &BTreeMap<String, f64>) =
-                if mask == 0 && plugin_arc.is_some() {
-                    (&[], &empty_named)
-                } else {
-                    (&rep_cand.values, &rep_cand.named)
-                };
             uni.evaluate_variant(
                 loaded,
                 plugin_arc.as_deref(),
-                vals,
-                named,
+                &rep_cand.values,
+                &rep_cand.named,
                 mask,
                 disc_start_sec,
                 disc_end_sec,
@@ -1080,5 +1134,531 @@ fn compute_proxy_bb_overlap_audit(
         total_pit_dt12_symbol_days: total_days,
         continuous_correlations,
         discrete_signal_overlaps,
+    }
+}
+
+/// Pure read-only Phase 2 empirical validation of `Sumi Native BB v4.1` on `2010–2024` (`< 2025-01-01`).
+/// Opens `sumi_market.db` strictly read-only (`0-byte` mutation, `0` ledger writes, `0` Holdout reads).
+pub fn cmd_validate_native_bb_v41(
+    db_override: Option<&Path>,
+    threads_override: Option<usize>,
+) -> LabResult<NativeBbV41ValidationReport> {
+    if let Some(n_threads) = threads_override
+        && n_threads > 0
+    {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build_global();
+    }
+    let db_path = resolve_market_db_path(db_override);
+    let vault = LabDataVault::open_cash_discovery(&db_path, Some(SEALED_EQUITY_HOLDOUT_START_MS))?;
+    let ds = vault.load_vn_cash_dataset(Interval::D1)?;
+    let uni = PreparedEquityUniverse::build(ds, Interval::D1, true);
+    let window = ["2010-01-01".to_owned(), "2024-12-31".to_owned()];
+    let disc_start_sec = parse_ymd_start_ms(&window[0])?.div_euclid(1_000);
+    let disc_end_sec = parse_ymd_end_inclusive_ms(&window[1])?
+        .min(vault.holdout_start_ms() - 1)
+        .div_euclid(1_000);
+    Ok(compute_native_bb_v41_validation_audit(
+        &uni,
+        &window,
+        disc_start_sec,
+        disc_end_sec,
+    ))
+}
+
+fn spearman_rank_corr(pairs: &[(f64, f64)]) -> Option<f64> {
+    let n = pairs.len();
+    if n < 10 {
+        return None;
+    }
+    fn mid_ranks(vals: impl Iterator<Item = f64>, n: usize) -> Vec<f64> {
+        let mut idx_val: Vec<(usize, f64)> = vals.enumerate().collect();
+        idx_val.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut ranks = vec![0.0_f64; n];
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && (idx_val[j].1 - idx_val[i].1).abs() <= 1.0e-12 {
+                j += 1;
+            }
+            let avg_rank = 0.5 * ((i + j - 1) as f64) + 1.0;
+            for k in i..j {
+                ranks[idx_val[k].0] = avg_rank;
+            }
+            i = j;
+        }
+        ranks
+    }
+    let rx = mid_ranks(pairs.iter().map(|p| p.0), n);
+    let ry = mid_ranks(pairs.iter().map(|p| p.1), n);
+    let mut acc = RunningCorr::default();
+    for (&x, &y) in rx.iter().zip(ry.iter()) {
+        acc.push(x, y);
+    }
+    Some(acc.pearson())
+}
+
+#[derive(Default)]
+struct PerSymbolNativeBbAcc {
+    active_days: usize,
+    unadj_matched_days: usize,
+    retest_total: usize,
+    retest_retained: usize,
+    corrs: [[RunningCorr; 5]; 6],
+    // (day, signal_idx 0..3, horizon_idx 0..3, score, fwd_ret)
+    cond_ic_rows: Vec<(i64, u8, u8, f64, f64)>,
+    ic_rows: Vec<(i64, u8, u8, f64, f64)>,
+}
+
+pub fn compute_native_bb_v41_validation_audit(
+    uni: &PreparedEquityUniverse,
+    window: &[String; 2],
+    disc_start_sec: i64,
+    disc_end_sec: i64,
+) -> NativeBbV41ValidationReport {
+    let bb_names = [
+        "NativeBB_EM03",
+        "NativeBB_SupplyDryUpBull",
+        "NativeBB_StealthAccumulation",
+        "NativeBB_DSPI_v4",
+        "NativeBB_MPICP_v4",
+        "NativeBB_TieBreakerScore",
+    ];
+    let cl_names = [
+        "RSI_14",
+        "Bollinger_20_2_ZScore",
+        "MACD_12_26_9_NormHistPct",
+        "CCI_14",
+        "RVOL_20",
+    ];
+
+    let vni_opt = (!uni.vnindex_candles.is_empty()).then_some(uni.vnindex_candles.as_slice());
+
+    // 1. 30-Cut Bit-Exact Prefix & FPT Tiết cung tăng giá sign check on HOSE:FPT (< 2025-01-01)
+    let mut fpt_30_cut_bit_exact_passed = false;
+    let mut fpt_30_cuts_tested = 0_usize;
+    let mut fpt_tiet_cung_up_sessions = 0_usize;
+    let mut fpt_tiet_cung_dm_pos_ds_neg_count = 0_usize;
+    let mut fpt_tiet_cung_em03_pos_count = 0_usize;
+    let mut fpt_tiet_cung_samples = Vec::new();
+
+    if let Some(fpt_sym) = uni
+        .symbols
+        .iter()
+        .find(|s| s.company_symbol == "FPT")
+        .or_else(|| uni.symbols.iter().max_by_key(|s| s.adjusted_candles.len()))
+    {
+        let adj = &fpt_sym.adjusted_candles;
+        let unadj_opt = (!fpt_sym.raw_unadjusted_candles.is_empty())
+            .then_some(fpt_sym.raw_unadjusted_candles.as_slice());
+        let full = compute_sumi_native_bb_v41_with_benchmark(
+            adj,
+            unadj_opt,
+            vni_opt,
+            NATIVE_BB_V41_ALPHA_DEMAND,
+        );
+
+        // Test 30 random cuts on up to 600 bars of FPT (including causal VNINDEX RS(20) prefix!)
+        let slice_len = adj.len().min(600);
+        if slice_len >= 40 {
+            let sub_adj = &adj[..slice_len];
+            let last_d = sub_adj[slice_len - 1].timestamp.div_euclid(86_400);
+            let sub_unadj = unadj_opt.map(|u| {
+                let k = u.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_d);
+                &u[..k]
+            });
+            let sub_vni = vni_opt.map(|v| {
+                let k = v.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_d);
+                &v[..k]
+            });
+            let sub_full = compute_sumi_native_bb_v41_with_benchmark(
+                sub_adj,
+                sub_unadj,
+                sub_vni,
+                NATIVE_BB_V41_ALPHA_DEMAND,
+            );
+            let mut rng = SplitMix64::new(0x2026_0410_BB41);
+            let mut cuts = std::collections::BTreeSet::new();
+            while cuts.len() < 30.min(slice_len - 6) {
+                let c = 5 + ((rng.next_u64() as usize) % (slice_len - 6));
+                cuts.insert(c);
+            }
+            let mut all_ok = true;
+            for &tc in &cuts {
+                let p_adj = &sub_adj[..=tc];
+                let cd = p_adj[tc].timestamp.div_euclid(86_400);
+                let p_unadj = sub_unadj.map(|u| {
+                    let k = u.partition_point(|c| c.timestamp.div_euclid(86_400) <= cd);
+                    &u[..k]
+                });
+                let p_vni = sub_vni.map(|v| {
+                    let k = v.partition_point(|c| c.timestamp.div_euclid(86_400) <= cd);
+                    &v[..k]
+                });
+                let p_out = compute_sumi_native_bb_v41_with_benchmark(
+                    p_adj,
+                    p_unadj,
+                    p_vni,
+                    NATIVE_BB_V41_ALPHA_DEMAND,
+                );
+                if p_out.bars.len() != tc + 1 {
+                    all_ok = false;
+                    break;
+                }
+                for k in 0..=tc {
+                    let a = &p_out.bars[k];
+                    let b = &sub_full.bars[k];
+                    if a.raw_dm_step.to_bits() != b.raw_dm_step.to_bits()
+                        || a.raw_ds_step.to_bits() != b.raw_ds_step.to_bits()
+                        || a.tmc.to_bits() != b.tmc.to_bits()
+                        || a.tsc.to_bits() != b.tsc.to_bits()
+                        || a.em_03.to_bits() != b.em_03.to_bits()
+                        || a.z50_em_05.to_bits() != b.z50_em_05.to_bits()
+                        || a.dspi_v4.to_bits() != b.dspi_v4.to_bits()
+                        || a.mpicp_v4.to_bits() != b.mpicp_v4.to_bits()
+                        || a.rs20_vs_vnindex_pct.to_bits() != b.rs20_vs_vnindex_pct.to_bits()
+                        || a.tie_breaker_priority_score.to_bits()
+                            != b.tie_breaker_priority_score.to_bits()
+                        || a.supply_dryup_bull != b.supply_dryup_bull
+                        || a.stealth_accumulation != b.stealth_accumulation
+                        || a.retail_fomo_veto != b.retail_fomo_veto
+                        || a.signed_stars != b.signed_stars
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            fpt_30_cut_bit_exact_passed = all_ok;
+            fpt_30_cuts_tested = cuts.len();
+        }
+
+        // FPT Tiết cung tăng giá sign audit (`Close > PrevClose`, upper-1/3 close, `delta_vol_t2 < -0.15`, `norm_vol_50 <= 0.85` in uptrend `Close >= SMA50`)
+        for t in 50..adj.len().min(full.bars.len()) {
+            let c = &adj[t];
+            if c.timestamp < disc_start_sec || c.timestamp > disc_end_sec {
+                continue;
+            }
+            let hl = (c.high - c.low).max(1.0e-9);
+            let pos = (c.close - c.low) / hl;
+            let bp = &full.bars[t];
+            let m50_ok = fpt_sym
+                .sma50
+                .get(t)
+                .copied()
+                .flatten()
+                .is_some_and(|m| c.close >= m);
+            if m50_ok
+                && c.close > adj[t - 1].close
+                && pos >= 2.0 / 3.0
+                && bp.delta_vol_t2 < -0.15
+                && bp.norm_vol_50 <= 0.85
+            {
+                fpt_tiet_cung_up_sessions += 1;
+                if bp.raw_dm_step > 0.0 && bp.raw_ds_step < 0.0 {
+                    fpt_tiet_cung_dm_pos_ds_neg_count += 1;
+                }
+                if bp.em_03 > 0.0 {
+                    fpt_tiet_cung_em03_pos_count += 1;
+                }
+                if fpt_tiet_cung_samples.len() < 5 {
+                    fpt_tiet_cung_samples.push(TietCungSignSample {
+                        date_label: c.date_label.clone(),
+                        close: c.close,
+                        raw_dm_step: bp.raw_dm_step,
+                        raw_ds_step: bp.raw_ds_step,
+                        em_03: bp.em_03,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Full PIT DT1/DT2 Universe Scan (`2010–2024`, `< 2025-01-01`)
+    let horizons = [5_usize, 10, 20];
+    let per_sym: Vec<PerSymbolNativeBbAcc> = uni
+        .symbols
+        .par_iter()
+        .map(|sym| {
+            let candles = &sym.adjusted_candles;
+            let n = candles.len();
+            if n < 60 {
+                return PerSymbolNativeBbAcc::default();
+            }
+            let unadj_opt = (!sym.raw_unadjusted_candles.is_empty())
+                .then_some(sym.raw_unadjusted_candles.as_slice());
+            let nb = compute_sumi_native_bb_v41_with_benchmark(
+                candles,
+                unadj_opt,
+                vni_opt,
+                NATIVE_BB_V41_ALPHA_DEMAND,
+            );
+            let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+            let vols: Vec<f64> = candles.iter().map(|c| c.volume).collect();
+            let sma20 = compute_sma_slices(&closes, 20);
+            let rsi14 = compute_rsi_slices(&closes, 14);
+            let macd = compute_macd_slices(&closes, 12, 26, 9);
+            let bb20 = compute_bollinger_slices(&closes, 20, 2.0);
+            let cci14 = compute_cci(candles, 14);
+            let vol_sma20 = compute_sma_slices(&vols, 20);
+            let vpa = compute_qmv_merged_vpa(candles, 0.07);
+            let cyc = compute_qmv_smart_money_cycle(candles);
+
+            let mut acc = PerSymbolNativeBbAcc::default();
+            for t in 50..n.min(nb.bars.len()) {
+                let c = &candles[t];
+                let ts = c.timestamp;
+                if ts < disc_start_sec || ts > disc_end_sec {
+                    continue;
+                }
+                if !matches!(sym.pit_tiers[t], QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) {
+                    continue;
+                }
+                acc.active_days += 1;
+                let bp = &nb.bars[t];
+                if bp.has_unadjusted_bar {
+                    acc.unadj_matched_days += 1;
+                }
+
+                let bb_z_val = match (bb20.middle[t], bb20.upper[t]) {
+                    (Some(mid), Some(up)) if (up - mid).abs() > 1.0e-9 => {
+                        let std1 = (up - mid) / 2.0;
+                        Some((c.close - mid) / std1)
+                    }
+                    _ => None,
+                };
+                let norm_hist = macd
+                    .histogram
+                    .get(t)
+                    .copied()
+                    .flatten()
+                    .map(|h| (h / c.close.max(1.0)) * 100.0);
+                let rvol = vol_sma20
+                    .get(t)
+                    .copied()
+                    .flatten()
+                    .filter(|&v| v > 1.0e-6)
+                    .map(|v| c.volume / v);
+
+                let bb_vals = [
+                    bp.em_03,
+                    if bp.supply_dryup_bull { 1.0 } else { 0.0 },
+                    if bp.stealth_accumulation { 1.0 } else { 0.0 },
+                    bp.dspi_v4,
+                    bp.mpicp_v4,
+                    bp.tie_breaker_priority_score,
+                ];
+                let cl_vals = [rsi14[t], bb_z_val, norm_hist, cci14[t], rvol];
+                for (bi, &bv) in bb_vals.iter().enumerate() {
+                    for (ci, cv_opt) in cl_vals.iter().enumerate() {
+                        if let Some(cv) = *cv_opt {
+                            acc.corrs[bi][ci].push(bv, cv);
+                        }
+                    }
+                }
+
+                // SMA(50) Retest retention check (`Node 0..3`, `Close >= SMA50`, dry pullback / SMA20 retest + green recovery)
+                let m50_ok = sym
+                    .sma50
+                    .get(t)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|m| c.close >= m);
+                let cycle_ok = matches!(
+                    cyc[t].node,
+                    QmvCycleNode::Node0Accumulation
+                        | QmvCycleNode::Node1BreakoutStageD
+                        | QmvCycleNode::Node2Reaccum
+                        | QmvCycleNode::Node3MarkupAcceleration
+                );
+                let retest_touch = sma20[t]
+                    .is_some_and(|m20| c.low <= m20 * 1.01 && c.close >= m20 * 0.99)
+                    && (vpa[t - 1].vpa_state == QmvVpaRegimeState::TietCung2A2
+                        || vpa[t].vpa_state == QmvVpaRegimeState::TietCung2A2
+                        || vpa[t].kill_red
+                        || bp.norm_vol_50 <= 0.85)
+                    && c.close > candles[t - 1].close
+                    && c.close > c.open;
+                if m50_ok && cycle_ok && retest_touch {
+                    acc.retest_total += 1;
+                    if bp.passes_tier1_flow_gate() {
+                        acc.retest_retained += 1;
+                    }
+                }
+
+                // Cross-sectional RankIC observations (strictly `< 2025-01-01` for `t + h`!):
+                // Records BOTH (1) Conditional Trend-Aligned (`Close >= SMA50 & Cycle Node 0..3 & !FOMO`)
+                // and (2) Unconditional PIT DT1+DT2 cross-sections using 100% physically QMV-aligned signals.
+                if c.close > 0.0 {
+                    let day = ts.div_euclid(86_400);
+                    let is_cond_trend = m50_ok && cycle_ok && !bp.retail_fomo_veto;
+                    let sigs = [
+                        bp.tie_breaker_priority_score,
+                        bp.dspi_v4,
+                        bp.em_05 - 0.50 * bp.ds_03,
+                    ];
+                    for (hi, &h) in horizons.iter().enumerate() {
+                        if t + h < n && candles[t + h].timestamp <= disc_end_sec {
+                            let fwd = (candles[t + h].close - c.close) / c.close;
+                            if fwd.is_finite() {
+                                for (si, &sv) in sigs.iter().enumerate() {
+                                    if sv.is_finite() {
+                                        if is_cond_trend {
+                                            acc.cond_ic_rows
+                                                .push((day, si as u8, hi as u8, sv, fwd));
+                                        }
+                                        acc.ic_rows.push((day, si as u8, hi as u8, sv, fwd));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            acc
+        })
+        .collect();
+
+    let mut total_syms = 0_usize;
+    let mut total_days = 0_usize;
+    let mut unadj_matched_days = 0_usize;
+    let mut retest_total = 0_usize;
+    let mut retest_retained = 0_usize;
+    let mut merged_corrs = [[RunningCorr::default(); 5]; 6];
+    let mut cond_ic_buckets: BTreeMap<(u8, u8, i64), Vec<(f64, f64)>> = BTreeMap::new();
+    let mut ic_buckets: BTreeMap<(u8, u8, i64), Vec<(f64, f64)>> = BTreeMap::new();
+
+    for s in per_sym {
+        if s.active_days > 0 {
+            total_syms += 1;
+            total_days += s.active_days;
+            unadj_matched_days += s.unadj_matched_days;
+            retest_total += s.retest_total;
+            retest_retained += s.retest_retained;
+            for (m_row, s_row) in merged_corrs.iter_mut().zip(s.corrs.iter()) {
+                for (m_cell, s_cell) in m_row.iter_mut().zip(s_row.iter()) {
+                    m_cell.merge(*s_cell);
+                }
+            }
+            for (day, si, hi, sv, fwd) in s.cond_ic_rows {
+                cond_ic_buckets
+                    .entry((si, hi, day))
+                    .or_default()
+                    .push((sv, fwd));
+            }
+            for (day, si, hi, sv, fwd) in s.ic_rows {
+                ic_buckets.entry((si, hi, day)).or_default().push((sv, fwd));
+            }
+        }
+    }
+
+    let mut continuous_correlations = Vec::with_capacity(30);
+    for (bi, b_name) in bb_names.iter().enumerate() {
+        for (ci, c_name) in cl_names.iter().enumerate() {
+            let rc = merged_corrs[bi][ci];
+            continuous_correlations.push(ContinuousCorrelationPair {
+                proxy_bb_metric: (*b_name).to_owned(),
+                classical_metric: (*c_name).to_owned(),
+                sample_bars: rc.n,
+                pearson_r: rc.pearson(),
+            });
+        }
+    }
+
+    let sig_labels = [
+        "NativeBB_TieBreakerScore",
+        "NativeBB_DSPI_v4",
+        "NativeBB_EM05_Plus_SupplyContraction",
+    ];
+    type DailyIcBuckets = BTreeMap<(u8, u8, i64), Vec<(f64, f64)>>;
+    let summarize_ic_buckets = |buckets: &DailyIcBuckets, min_pairs: usize| {
+        let mut out = Vec::new();
+        for (si, s_lbl) in sig_labels.iter().enumerate() {
+            for (hi, &h) in horizons.iter().enumerate() {
+                let mut daily_ics = Vec::new();
+                let mut total_obs = 0_usize;
+                for ((k_si, k_hi, _day), pairs) in buckets {
+                    if *k_si == si as u8
+                        && *k_hi == hi as u8
+                        && pairs.len() >= min_pairs
+                        && let Some(ic) = spearman_rank_corr(pairs)
+                    {
+                        daily_ics.push(ic);
+                        total_obs += pairs.len();
+                    }
+                }
+                let nd = daily_ics.len();
+                let mean_ic = if nd > 0 {
+                    daily_ics.iter().sum::<f64>() / (nd as f64)
+                } else {
+                    0.0
+                };
+                let var_ic = if nd > 1 {
+                    daily_ics
+                        .iter()
+                        .map(|&x| {
+                            let d = x - mean_ic;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / ((nd - 1) as f64)
+                } else {
+                    0.0
+                };
+                let std_ic = var_ic.max(0.0).sqrt();
+                let t_stat = if nd > 1 && std_ic > 1.0e-12 {
+                    mean_ic / (std_ic / (nd as f64).sqrt())
+                } else {
+                    0.0
+                };
+                out.push(RankIcHorizonStat {
+                    signal_name: (*s_lbl).to_owned(),
+                    horizon_days: h,
+                    num_cross_section_days: nd,
+                    total_obs,
+                    mean_rank_ic: mean_ic,
+                    std_rank_ic: std_ic,
+                    t_stat,
+                });
+            }
+        }
+        out
+    };
+    let conditional_trend_rank_ic_stats = summarize_ic_buckets(&cond_ic_buckets, 10);
+    let rank_ic_stats = summarize_ic_buckets(&ic_buckets, 15);
+
+    let unadjusted_coverage_pct = if total_days > 0 {
+        (100.0 * (unadj_matched_days as f64)) / (total_days as f64)
+    } else {
+        0.0
+    };
+    let sma50_retest_retention_pct = if retest_total > 0 {
+        (100.0 * (retest_retained as f64)) / (retest_total as f64)
+    } else {
+        100.0
+    };
+
+    NativeBbV41ValidationReport {
+        window: window.clone(),
+        total_symbols_evaluated: total_syms,
+        total_pit_dt12_symbol_days: total_days,
+        unadjusted_matched_pit_days: unadj_matched_days,
+        unadjusted_coverage_pct,
+        fpt_30_cut_bit_exact_passed,
+        fpt_30_cuts_tested,
+        fpt_tiet_cung_up_sessions,
+        fpt_tiet_cung_dm_pos_ds_neg_count,
+        fpt_tiet_cung_em03_pos_count,
+        fpt_tiet_cung_samples,
+        sma50_retest_total_setups: retest_total,
+        sma50_retest_retained_tier1: retest_retained,
+        sma50_retest_retention_pct,
+        continuous_correlations,
+        conditional_trend_rank_ic_stats,
+        rank_ic_stats,
     }
 }

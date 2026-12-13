@@ -63,6 +63,30 @@ pub struct QmvRegimeDivBarPoint {
     pub hidden_bull_div: bool,
     pub hidden_bear_div: bool,
     pub macd_three_bottom_bull_div: bool,
+    /// Number of oscillators in `{RSI(14), CCI(14), MACD(12,26,9)}` agreeing on confirmed (`left=3, right=3`) regular bearish divergence (`0..=3`).
+    #[serde(default)]
+    pub consensus_regular_bear_votes: u8,
+    /// Number of oscillators in `{RSI(14), CCI(14), MACD(12,26,9)}` agreeing on confirmed (`left=3, right=3`) regular bullish divergence (`0..=3`).
+    #[serde(default)]
+    pub consensus_regular_bull_votes: u8,
+    /// Number of oscillators in `{RSI(14), CCI(14), MACD(12,26,9)}` agreeing on confirmed (`left=3, right=3`) hidden bullish divergence (`0..=3`).
+    #[serde(default)]
+    pub consensus_hidden_bull_votes: u8,
+    /// Number of oscillators in `{RSI(14), CCI(14), MACD(12,26,9)}` agreeing on confirmed (`left=3, right=3`) hidden bearish divergence (`0..=3`).
+    #[serde(default)]
+    pub consensus_hidden_bear_votes: u8,
+    /// `Sumi v4` Majority Consensus (`>= 2/3` of `{RSI14, CCI14, MACD}`, confirmed pivot `left=3, right=3` + close trigger break) Regular Bearish Divergence.
+    #[serde(default)]
+    pub majority_2of3_regular_bear_div: bool,
+    /// `Sumi v4` Majority Consensus (`>= 2/3` of `{RSI14, CCI14, MACD}`, confirmed pivot `left=3, right=3` + close trigger break) Regular Bullish Divergence.
+    #[serde(default)]
+    pub majority_2of3_regular_bull_div: bool,
+    /// `Sumi v4` Majority Consensus (`>= 2/3` of `{RSI14, CCI14, MACD}`, confirmed pivot `left=3, right=3` + close trigger break) Hidden Bullish Divergence.
+    #[serde(default)]
+    pub majority_2of3_hidden_bull_div: bool,
+    /// `Sumi v4` Majority Consensus (`>= 2/3` of `{RSI14, CCI14, MACD}`, confirmed pivot `left=3, right=3` + close trigger break) Hidden Bearish Divergence.
+    #[serde(default)]
+    pub majority_2of3_hidden_bear_div: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +95,16 @@ struct OscPivot {
     price_ext: f64,
     trigger_bar_bound: f64,
     rsi: f64,
+    macd_hist: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ConsensusPivot3 {
+    idx: usize,
+    price_ext: f64,
+    trigger_bar_bound: f64,
+    rsi14: f64,
+    cci14: f64,
     macd_hist: f64,
 }
 
@@ -123,6 +157,13 @@ pub fn compute_qmv_regime_ribbon_div(candles: &[Candle]) -> Vec<QmvRegimeDivBarP
     // Fixed-size O(1) causal pivot buffers (`[OscPivot; 4]`) confirmed with `right = 2` bars
     let mut low_pivots: Vec<OscPivot> = Vec::with_capacity(4);
     let mut high_pivots: Vec<OscPivot> = Vec::with_capacity(4);
+    // `Sumi v4` confirmed `left = 3, right = 3` pivot buffers (`p = t - 3`) for `>= 2/3` Majority Consensus Divergence
+    let mut low_pivots_3: Vec<ConsensusPivot3> = Vec::with_capacity(4);
+    let mut high_pivots_3: Vec<ConsensusPivot3> = Vec::with_capacity(4);
+    let mut last_fired_reg_bull_p2: Option<usize> = None;
+    let mut last_fired_hid_bull_p2: Option<usize> = None;
+    let mut last_fired_reg_bear_p2: Option<usize> = None;
+    let mut last_fired_hid_bear_p2: Option<usize> = None;
     let mut last_bb_pierce_idx: Option<usize> = None;
 
     let mut out = Vec::with_capacity(n);
@@ -296,6 +337,133 @@ pub fn compute_qmv_regime_ribbon_div(candles: &[Candle]) -> Vec<QmvRegimeDivBarP
             }
         }
 
+        // `Sumi v4` Majority Consensus (`>= 2/3` of `{RSI(14), CCI(14), MACD(12,26,9)}`)
+        // Strictly causal `left = 3, right = 3` pivot confirmation (`p = t - 3`, `candles[t-6..=t]`)
+        // plus bar-close trigger break beyond pivot candle bound!
+        if t >= 6 {
+            let p = t - 3;
+            let win = &candles[p - 3..=p + 3];
+            if win
+                .iter()
+                .all(|b| b.high.is_finite() && b.low.is_finite() && b.high >= b.low)
+                && let (Some(r_p), Some(cci_p), Some(mh_p)) = (rsi[p], cci[p], macd.histogram[p])
+                && r_p.is_finite()
+                && cci_p.is_finite()
+                && mh_p.is_finite()
+            {
+                let cp = &candles[p];
+                let is_lo3 = cp.low < candles[p - 1].low
+                    && cp.low < candles[p - 2].low
+                    && cp.low < candles[p - 3].low
+                    && cp.low <= candles[p + 1].low
+                    && cp.low <= candles[p + 2].low
+                    && cp.low < candles[p + 3].low;
+                if is_lo3 {
+                    if low_pivots_3.len() == 4 {
+                        low_pivots_3.remove(0);
+                    }
+                    low_pivots_3.push(ConsensusPivot3 {
+                        idx: p,
+                        price_ext: cp.low,
+                        trigger_bar_bound: cp.high,
+                        rsi14: r_p,
+                        cci14: cci_p,
+                        macd_hist: mh_p,
+                    });
+                }
+
+                let is_hi3 = cp.high > candles[p - 1].high
+                    && cp.high > candles[p - 2].high
+                    && cp.high > candles[p - 3].high
+                    && cp.high >= candles[p + 1].high
+                    && cp.high >= candles[p + 2].high
+                    && cp.high > candles[p + 3].high;
+                if is_hi3 {
+                    if high_pivots_3.len() == 4 {
+                        high_pivots_3.remove(0);
+                    }
+                    high_pivots_3.push(ConsensusPivot3 {
+                        idx: p,
+                        price_ext: cp.high,
+                        trigger_bar_bound: cp.low,
+                        rsi14: r_p,
+                        cci14: cci_p,
+                        macd_hist: mh_p,
+                    });
+                }
+            }
+        }
+
+        let mut consensus_regular_bull_votes = 0_u8;
+        let mut consensus_hidden_bull_votes = 0_u8;
+        let mut majority_2of3_regular_bull_div = false;
+        let mut majority_2of3_hidden_bull_div = false;
+        if low_pivots_3.len() >= 2 {
+            let p1 = low_pivots_3[low_pivots_3.len() - 2];
+            let p2 = low_pivots_3[low_pivots_3.len() - 1];
+            let sep = p2.idx.saturating_sub(p1.idx);
+            if (5..=60).contains(&sep)
+                && t >= p2.idx + 3
+                && t <= p2.idx + 10
+                && c.close > p2.trigger_bar_bound
+            {
+                if p2.price_ext < p1.price_ext {
+                    let v_rsi = u8::from(p2.rsi14 > p1.rsi14 + 1.0);
+                    let v_cci = u8::from(p2.cci14 > p1.cci14 + 5.0);
+                    let v_macd = u8::from(p2.macd_hist > p1.macd_hist);
+                    consensus_regular_bull_votes = v_rsi + v_cci + v_macd;
+                    if consensus_regular_bull_votes >= 2 && last_fired_reg_bull_p2 != Some(p2.idx) {
+                        majority_2of3_regular_bull_div = true;
+                        last_fired_reg_bull_p2 = Some(p2.idx);
+                    }
+                } else if p2.price_ext > p1.price_ext {
+                    let v_rsi = u8::from(p2.rsi14 < p1.rsi14 - 1.0);
+                    let v_cci = u8::from(p2.cci14 < p1.cci14 - 5.0);
+                    let v_macd = u8::from(p2.macd_hist < p1.macd_hist);
+                    consensus_hidden_bull_votes = v_rsi + v_cci + v_macd;
+                    if consensus_hidden_bull_votes >= 2 && last_fired_hid_bull_p2 != Some(p2.idx) {
+                        majority_2of3_hidden_bull_div = true;
+                        last_fired_hid_bull_p2 = Some(p2.idx);
+                    }
+                }
+            }
+        }
+
+        let mut consensus_regular_bear_votes = 0_u8;
+        let mut consensus_hidden_bear_votes = 0_u8;
+        let mut majority_2of3_regular_bear_div = false;
+        let mut majority_2of3_hidden_bear_div = false;
+        if high_pivots_3.len() >= 2 {
+            let p1 = high_pivots_3[high_pivots_3.len() - 2];
+            let p2 = high_pivots_3[high_pivots_3.len() - 1];
+            let sep = p2.idx.saturating_sub(p1.idx);
+            if (5..=60).contains(&sep)
+                && t >= p2.idx + 3
+                && t <= p2.idx + 10
+                && c.close < p2.trigger_bar_bound
+            {
+                if p2.price_ext > p1.price_ext {
+                    let v_rsi = u8::from(p2.rsi14 < p1.rsi14 - 1.0);
+                    let v_cci = u8::from(p2.cci14 < p1.cci14 - 5.0);
+                    let v_macd = u8::from(p2.macd_hist < p1.macd_hist);
+                    consensus_regular_bear_votes = v_rsi + v_cci + v_macd;
+                    if consensus_regular_bear_votes >= 2 && last_fired_reg_bear_p2 != Some(p2.idx) {
+                        majority_2of3_regular_bear_div = true;
+                        last_fired_reg_bear_p2 = Some(p2.idx);
+                    }
+                } else if p2.price_ext < p1.price_ext {
+                    let v_rsi = u8::from(p2.rsi14 > p1.rsi14 + 1.0);
+                    let v_cci = u8::from(p2.cci14 > p1.cci14 + 5.0);
+                    let v_macd = u8::from(p2.macd_hist > p1.macd_hist);
+                    consensus_hidden_bear_votes = v_rsi + v_cci + v_macd;
+                    if consensus_hidden_bear_votes >= 2 && last_fired_hid_bear_p2 != Some(p2.idx) {
+                        majority_2of3_hidden_bear_div = true;
+                        last_fired_hid_bear_p2 = Some(p2.idx);
+                    }
+                }
+            }
+        }
+
         out.push(QmvRegimeDivBarPoint {
             bar_index: t,
             timestamp: c.timestamp,
@@ -315,6 +483,14 @@ pub fn compute_qmv_regime_ribbon_div(candles: &[Candle]) -> Vec<QmvRegimeDivBarP
             hidden_bull_div,
             hidden_bear_div,
             macd_three_bottom_bull_div,
+            consensus_regular_bear_votes,
+            consensus_regular_bull_votes,
+            consensus_hidden_bull_votes,
+            consensus_hidden_bear_votes,
+            majority_2of3_regular_bear_div,
+            majority_2of3_regular_bull_div,
+            majority_2of3_hidden_bull_div,
+            majority_2of3_hidden_bear_div,
         });
     }
 

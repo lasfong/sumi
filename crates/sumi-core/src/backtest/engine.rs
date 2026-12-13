@@ -1,23 +1,28 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::data::{DataSourcePreset, Timeframe, WatchlistFeedEntry, aggregate_ohlcv};
+use crate::fox_dna::{CausalStockDnaBarPoint, compute_causal_stock_dna_series};
 use crate::indicators::{
-    BollingerOutput, CandleGeometry, IchimokuConfig, IchimokuOutput, MacdOutput,
-    MedioStructureBarPoint, MedioTrendState, Nukida123BoBarPoint, QmvBbStatus, QmvBlackboxSeriesV2,
-    QmvCycleBarPoint, QmvCycleNode, QmvMarketMode, QmvRegimeDivBarPoint, QmvStarMomentum,
-    QmvVnCandleClass, QmvVpaBarPoint, QmvVpaRegimeState, QmvZoneBarPoint, SeriesBlockIndex,
-    classify_qmv_vn_candle, compute_atr, compute_bollinger_slices, compute_ema_slices,
+    BollingerOutput, CandleGeometry, CausalRollingVp60Point, IchimokuConfig, IchimokuOutput,
+    MacdOutput, MedioStructureBarPoint, MedioTrendState, NATIVE_BB_V41_ALPHA_DEMAND,
+    NativeBbV41Series, Nukida123BoBarPoint, QmvBbStatus, QmvBlackboxSeriesV2, QmvCycleBarPoint,
+    QmvCycleNode, QmvMarketMode, QmvRegimeDivBarPoint, QmvStarMomentum, QmvVnCandleClass,
+    QmvVpaBarPoint, QmvVpaRegimeState, QmvZoneBarPoint, SeriesBlockIndex, classify_qmv_vn_candle,
+    compute_atr, compute_bollinger_slices, compute_causal_rolling_vp60_series, compute_ema_slices,
     compute_ichimoku, compute_macd_slices, compute_pa_medio_structure, compute_pa_nukida_123bo,
     compute_qmv_blackbox_v2, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
     compute_qmv_smart_money_cycle, compute_qmv_zone_3touch, compute_rsi_slices, compute_sma_slices,
-    donchian_midpoint_series,
+    compute_sumi_native_bb_v41_with_benchmark, donchian_midpoint_series,
 };
 use crate::journal::{
-    DailyPriceBand, ExchangeVenue, VnPriceUnit, compute_daily_price_band, round_down_to_tick,
-    round_up_to_tick,
+    DailyPriceBand, ExchangeVenue, UnadjustedAnchoredBand, VnPriceUnit,
+    align_unadjusted_closes_vnd, compute_daily_price_band, compute_unadjusted_anchored_daily_band,
+    infer_series_quote_scale, is_session_locked_ceiling_no_ask, is_session_locked_floor_no_bid,
+    quantize_adjusted_exec_price_from_unadjusted, resolve_ex_split_unadjusted_ref_vnd,
+    round_down_to_tick, round_up_to_tick,
 };
 use crate::model::Candle;
 use crate::scanner::{
@@ -466,6 +471,7 @@ impl ActivePositionState {
 pub(crate) struct PrecomputedFeatures {
     pub(crate) venue: ExchangeVenue,
     pub(crate) tier_domain_blocked_long: bool,
+    pub(crate) unadjusted_closes_vnd: Option<Arc<Vec<f64>>>,
     sma_fast: Vec<Option<f64>>,
     ema_slow: Vec<Option<f64>>,
     sma_20: Vec<Option<f64>>,
@@ -497,6 +503,11 @@ pub(crate) struct PrecomputedFeatures {
     qmv_blackbox_v2: Option<QmvBlackboxSeriesV2>,
     qmv_cycle: Vec<QmvCycleBarPoint>,
     weekly_ema_200: Vec<Option<f64>>,
+    rolling_vp60: Vec<CausalRollingVp60Point>,
+    native_bb_v41: Option<NativeBbV41Series>,
+    causal_stock_dna: Vec<CausalStockDnaBarPoint>,
+    rvol_sma5_v4: Vec<f64>,
+    vni_sma50_day_state: BTreeMap<i64, (bool, bool)>,
 }
 
 impl PrecomputedFeatures {
@@ -693,6 +704,7 @@ impl PrecomputedFeatures {
                     StrategyPresetKind::PaMedioPullbackChoch
                         | StrategyPresetKind::UnifiedTamHop123Bo
                         | StrategyPresetKind::PaTwoWayDerivatives
+                        | StrategyPresetKind::SumiV4PaFlipzoneVp
                 ));
         let pa_medio = if need_pa {
             compute_pa_medio_structure(candles)
@@ -726,11 +738,12 @@ impl PrecomputedFeatures {
         } else {
             Vec::new()
         };
-        let qmv_blackbox_v2 = if len > 0 && is_qmv {
-            Some(compute_qmv_blackbox_v2(candles, 1.15))
-        } else {
-            None
-        };
+        let qmv_blackbox_v2 =
+            if len > 0 && is_qmv && config.preset != StrategyPresetKind::SumiV4PaFlipzoneVp {
+                Some(compute_qmv_blackbox_v2(candles, 1.15))
+            } else {
+                None
+            };
         let qmv_cycle = if len > 0 && is_qmv {
             compute_qmv_smart_money_cycle(candles)
         } else {
@@ -742,9 +755,88 @@ impl PrecomputedFeatures {
             Vec::new()
         };
 
+        let is_v4_flip_vp = len > 0 && config.preset == StrategyPresetKind::SumiV4PaFlipzoneVp;
+        let last_day = candles
+            .last()
+            .map_or(i64::MIN, |c| c.timestamp.div_euclid(86_400));
+        let unadj_causal = config.raw_unadjusted_candles.as_deref().map(|u| {
+            let end = u.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_day);
+            &u[..end]
+        });
+        let vni_causal = config.benchmark_candles.as_deref().map(|v| {
+            let end = v.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_day);
+            &v[..end]
+        });
+        let unadjusted_closes_vnd = unadj_causal.filter(|u| !u.is_empty()).map(|u| {
+            Arc::new(align_unadjusted_closes_vnd(
+                candles,
+                u,
+                infer_series_quote_scale(candles) >= 500.0,
+            ))
+        });
+
+        let (rolling_vp60, native_bb_v41, causal_stock_dna, rvol_sma5_v4, vni_sma50_day_state) =
+            if is_v4_flip_vp {
+                let mut rvol5 = vec![1.0_f64; len];
+                for t in 4..len {
+                    let sum5: f64 = candles[t - 4..=t]
+                        .iter()
+                        .map(|b| {
+                            if b.volume.is_finite() {
+                                b.volume.max(0.0)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .sum();
+                    if sum5 > 1.0e-9 {
+                        let v = if candles[t].volume.is_finite() {
+                            candles[t].volume.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        rvol5[t] = v / (sum5 / 5.0);
+                    }
+                }
+                let mut vni_map = BTreeMap::new();
+                if let Some(vni) = vni_causal.filter(|v| !v.is_empty()) {
+                    let vni_closes: Vec<f64> = vni.iter().map(|c| c.close).collect();
+                    let vni_sma50 = compute_sma_slices(&vni_closes, 50);
+                    for (idx, c) in vni.iter().enumerate() {
+                        let day = c.timestamp.div_euclid(86_400);
+                        let above_m50 = vni_sma50[idx].is_none_or(|m50| c.close >= m50);
+                        let bear_bd = if let Some(m50) = vni_sma50[idx] {
+                            let prev_below = idx > 0
+                                && vni_sma50[idx - 1]
+                                    .is_some_and(|m50_p| vni[idx - 1].close < m50_p);
+                            (c.close < m50 && prev_below)
+                                || (c.close < m50 * 0.985 && c.close < c.open)
+                        } else {
+                            false
+                        };
+                        vni_map.insert(day, (above_m50, bear_bd));
+                    }
+                }
+                (
+                    compute_causal_rolling_vp60_series(candles),
+                    Some(compute_sumi_native_bb_v41_with_benchmark(
+                        candles,
+                        unadj_causal,
+                        vni_causal,
+                        NATIVE_BB_V41_ALPHA_DEMAND,
+                    )),
+                    compute_causal_stock_dna_series(None, candles, vni_causal),
+                    rvol5,
+                    vni_map,
+                )
+            } else {
+                (Vec::new(), None, Vec::new(), Vec::new(), BTreeMap::new())
+            };
+
         Self {
             venue: ExchangeVenue::Hose,
             tier_domain_blocked_long: false,
+            unadjusted_closes_vnd,
             sma_fast,
             ema_slow,
             sma_20,
@@ -776,6 +868,11 @@ impl PrecomputedFeatures {
             qmv_blackbox_v2,
             qmv_cycle,
             weekly_ema_200,
+            rolling_vp60,
+            native_bb_v41,
+            causal_stock_dna,
+            rvol_sma5_v4,
+            vni_sma50_day_state,
         }
     }
 }
@@ -867,6 +964,7 @@ pub struct HeadlessPrecomputedContext {
     pub symbol: String,
     pub venue: ExchangeVenue,
     pub shared_catalog: Arc<PrecomputedCatalogMatrix>,
+    pub unadjusted_closes_vnd: Option<Arc<Vec<f64>>>,
 }
 
 impl HeadlessPrecomputedContext {
@@ -882,7 +980,27 @@ impl HeadlessPrecomputedContext {
             symbol,
             venue,
             shared_catalog: Arc::new(PrecomputedCatalogMatrix::compute(causal_candles)),
+            unadjusted_closes_vnd: None,
         }
+    }
+
+    /// Builds a headless context anchoring daily tick steps (`10/50/100 VND`) and ceiling/floor bands
+    /// to historical nominal `1D unadjusted` closes (with causal day-aligned fallback when an odd day
+    /// is missing from `raw_unadjusted_candles`).
+    #[must_use]
+    pub fn build_with_unadjusted(
+        symbol: impl Into<String>,
+        causal_candles: &[Candle],
+        raw_unadjusted_candles: &[Candle],
+        series_is_kvnd_quote: bool,
+    ) -> Self {
+        let mut ctx = Self::build(symbol, causal_candles);
+        ctx.unadjusted_closes_vnd = Some(Arc::new(align_unadjusted_closes_vnd(
+            causal_candles,
+            raw_unadjusted_candles,
+            series_is_kvnd_quote,
+        )));
+        ctx
     }
 
     #[must_use]
@@ -949,6 +1067,9 @@ impl HeadlessPrecomputedContext {
             Some(Arc::clone(&self.shared_catalog)),
         );
         features.venue = self.venue;
+        if self.unadjusted_closes_vnd.is_some() {
+            features.unadjusted_closes_vnd = self.unadjusted_closes_vnd.clone();
+        }
         // Fix 1: Never consult the static 2026 `lookup_qmv_profile` money-tier gate when historical
         // Point-in-Time (`PIT DT1/DT2`) day gating (`benchmark_non_downtrend_days`) is active or
         // when `enforce_qmv_tier_domain_gate` is disabled, eliminating reverse survivorship bias!
@@ -1010,7 +1131,19 @@ impl HeadlessPrecomputedContext {
             } else {
                 pos.entry_price
             };
-            let exec_price = apply_slippage(raw_px, exit_side, clean_cfg.slippage_bps);
+            let last_band = causal_daily_band(
+                &features,
+                full_causal_candles,
+                last_idx,
+                clean_cfg.enforce_vn_microstructure,
+            );
+            let exec_price = quantize_vn_exec_price(
+                apply_slippage(raw_px, exit_side, clean_cfg.slippage_bps),
+                exit_side,
+                features.venue,
+                last_band,
+                clean_cfg.enforce_vn_microstructure,
+            );
             pos.observe_price(raw_px);
             pos.observe_price(exec_price);
             close_position_into_trade(
@@ -1915,7 +2048,19 @@ pub fn run_pit_episodes_backtest(
             } else {
                 pos.entry_price
             };
-            let exec_price = apply_slippage(raw_px, exit_side, clean_cfg.slippage_bps);
+            let last_band = causal_daily_band(
+                &features,
+                causal_candles,
+                last_active_idx,
+                clean_cfg.enforce_vn_microstructure,
+            );
+            let exec_price = quantize_vn_exec_price(
+                apply_slippage(raw_px, exit_side, clean_cfg.slippage_bps),
+                exit_side,
+                features.venue,
+                last_band,
+                clean_cfg.enforce_vn_microstructure,
+            );
             pos.observe_price(raw_px);
             pos.observe_price(exec_price);
             close_position_into_trade(
@@ -2336,10 +2481,9 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
         let out_bar_idx = if use_absolute_indices { i } else { i - start };
         let valid_open = candle.open.is_finite() && candle.open > 0.0;
         let valid_close = candle.close.is_finite() && candle.close > 0.0;
-        let vn_band =
-            causal_daily_band(features.venue, candles, i, config.enforce_vn_microstructure);
+        let vn_band = causal_daily_band(features, candles, i, config.enforce_vn_microstructure);
         let locked_floor_no_bid =
-            vn_band.is_some_and(|b| is_session_locked_floor_no_bid(candle, b));
+            vn_band.is_some_and(|b| is_session_locked_floor_no_bid(candle, b.band));
 
         // STEP A: Execute pending close-of-bar signal from `i - 1` at `Open[i]` (`BT-TIME-001`).
         if let Some(order) = pending_order.take() {
@@ -3083,9 +3227,16 @@ pub(crate) fn simulate_window_with_carry_and_magnifier(
                         );
                         pos.scaled_out_tp1 = true;
                         pos.wave_2_3_swing_stop = None;
+                        let core_floor = if config.preset == StrategyPresetKind::SumiV4PaFlipzoneVp
+                            && !config.risk.suppress_signal_exits
+                        {
+                            pos.entry_price * 1.008
+                        } else {
+                            pos.entry_price
+                        };
                         pos.trailing_stop = Some(
                             pos.trailing_stop
-                                .map_or(pos.entry_price, |prev| prev.max(pos.entry_price)),
+                                .map_or(core_floor, |prev| prev.max(core_floor)),
                         );
                         current_unlocked = (current_unlocked - part_qty).max(0.0);
                     }
@@ -3318,13 +3469,20 @@ fn effective_pit_min_hold_bars(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SessionVnBand {
+    band: DailyPriceBand,
+    anchored: Option<UnadjustedAnchoredBand>,
+}
+
 #[inline]
 fn causal_daily_band(
-    venue: ExchangeVenue,
+    features: &PrecomputedFeatures,
     candles: &[Candle],
     i: usize,
     enforce_vn: bool,
-) -> Option<DailyPriceBand> {
+) -> Option<SessionVnBand> {
+    let venue = features.venue;
     if !enforce_vn || !venue.is_vn_cash_equity() || i == 0 {
         return None;
     }
@@ -3332,25 +3490,32 @@ fn causal_daily_band(
     if !prev_close.is_finite() || prev_close <= 0.0 {
         return None;
     }
-    compute_daily_price_band(venue, prev_close, VnPriceUnit::Auto)
-}
-
-#[inline]
-fn is_session_locked_ceiling_no_ask(candle: &Candle, band: DailyPriceBand) -> bool {
-    if !candle.volume.is_finite() || candle.volume <= 0.0 {
-        return true;
+    if let Some(ref u_vec) = features.unadjusted_closes_vnd
+        && let Some(raw_unadj_prev_vnd) = u_vec
+            .get(i - 1)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let eff_unadj_ref_vnd = resolve_ex_split_unadjusted_ref_vnd(
+            prev_close,
+            candles.get(i).map(|c| c.close),
+            raw_unadj_prev_vnd,
+            u_vec.get(i).copied(),
+        );
+        if let Some(anc) =
+            compute_unadjusted_anchored_daily_band(venue, prev_close, eff_unadj_ref_vnd)
+        {
+            return Some(SessionVnBand {
+                band: anc.adjusted_band,
+                anchored: Some(anc),
+            });
+        }
     }
-    let tol = (band.tick_at_ref * 0.05).max(1.0e-6);
-    band.is_locked_ceiling(candle.close, candle.high) && candle.low >= band.ceiling_price - tol
-}
-
-#[inline]
-fn is_session_locked_floor_no_bid(candle: &Candle, band: DailyPriceBand) -> bool {
-    if !candle.volume.is_finite() || candle.volume <= 0.0 {
-        return true;
-    }
-    let tol = (band.tick_at_ref * 0.05).max(1.0e-6);
-    band.is_locked_floor(candle.close, candle.low) && candle.high <= band.floor_price + tol
+    let band = compute_daily_price_band(venue, prev_close, VnPriceUnit::Auto)?;
+    Some(SessionVnBand {
+        band,
+        anchored: None,
+    })
 }
 
 #[inline]
@@ -3358,11 +3523,14 @@ fn quantize_vn_exec_price(
     raw_exec: f64,
     side: OrderSide,
     venue: ExchangeVenue,
-    band_opt: Option<DailyPriceBand>,
+    band_opt: Option<SessionVnBand>,
     enforce_vn: bool,
 ) -> f64 {
     if !enforce_vn || !venue.is_vn_cash_equity() || !raw_exec.is_finite() || raw_exec <= 0.0 {
         return raw_exec;
+    }
+    if let Some(anc) = band_opt.and_then(|s| s.anchored) {
+        return quantize_adjusted_exec_price_from_unadjusted(raw_exec, side, anc);
     }
     let unit = VnPriceUnit::Auto.resolve_for_venue(venue, raw_exec);
     let mut px = match side {
@@ -3372,8 +3540,8 @@ fn quantize_vn_exec_price(
     if px <= 0.0 {
         px = raw_exec;
     }
-    if let Some(band) = band_opt {
-        px = px.clamp(band.floor_price, band.ceiling_price);
+    if let Some(s) = band_opt {
+        px = px.clamp(s.band.floor_price, s.band.ceiling_price);
     }
     px
 }
@@ -3389,7 +3557,7 @@ fn try_open_position_at_open(
     candles: &[Candle],
     candle: &Candle,
     limit_price_override: Option<f64>,
-    vn_band: Option<DailyPriceBand>,
+    vn_band: Option<SessionVnBand>,
     config: &BacktestConfig,
     features: &PrecomputedFeatures,
     cash: &mut f64,
@@ -3409,11 +3577,18 @@ fn try_open_position_at_open(
         return;
     }
 
+    if side == PositionSide::Long
+        && let Some(ref fill_days) = config.pit_fill_open_days
+        && !fill_days.contains(&candle.timestamp.div_euclid(86_400))
+    {
+        return;
+    }
+
     // Vietnam Market Microstructure Rule 1: Block Buy fills on locked-ceiling sessions (`trắng bên bán`)!
     if config.enforce_vn_microstructure
         && features.venue.is_vn_cash_equity()
         && side == PositionSide::Long
-        && vn_band.is_some_and(|b| is_session_locked_ceiling_no_ask(candle, b))
+        && vn_band.is_some_and(|b| is_session_locked_ceiling_no_ask(candle, b.band))
     {
         unexecuted_signals.push(UnexecutedSignal {
             signal_bar_index: signal_bar,
@@ -3699,6 +3874,7 @@ fn try_open_position_at_open(
                         | StrategyPresetKind::QmvMultiGateConfluence
                         | StrategyPresetKind::QmvTrendPullbackBb15
                         | StrategyPresetKind::QmvBreakoutRetest2A2
+                        | StrategyPresetKind::SumiV4PaFlipzoneVp
                 ) {
                     return if risk_d <= exec_price * 0.095 {
                         Some(2.2 * risk_d)
@@ -3788,7 +3964,7 @@ fn try_scale_in_position_at_open(
     timeframe: Timeframe,
     candles: &[Candle],
     candle: &Candle,
-    vn_band: Option<DailyPriceBand>,
+    vn_band: Option<SessionVnBand>,
     config: &BacktestConfig,
     features: &PrecomputedFeatures,
     cash: &mut f64,
@@ -3804,7 +3980,7 @@ fn try_scale_in_position_at_open(
     if config.enforce_vn_microstructure
         && features.venue.is_vn_cash_equity()
         && side == PositionSide::Long
-        && vn_band.is_some_and(|b| is_session_locked_ceiling_no_ask(candle, b))
+        && vn_band.is_some_and(|b| is_session_locked_ceiling_no_ask(candle, b.band))
     {
         unexecuted_signals.push(UnexecutedSignal {
             signal_bar_index: signal_bar_local,
@@ -3990,6 +4166,19 @@ fn ratchet_trailing_stop_post_close(
     if candle.low.is_finite() {
         pos.lowest_since_entry = pos.lowest_since_entry.min(candle.low);
     }
+    let is_v4_hybrid = config.preset == StrategyPresetKind::SumiV4PaFlipzoneVp
+        && !config.risk.suppress_signal_exits;
+    if is_v4_hybrid
+        && pos.side == PositionSide::Long
+        && bar_idx > pos.entry_bar_abs
+        && pos.highest_since_entry >= pos.entry_price * 1.12
+    {
+        let be_cushion = pos.entry_price * 1.006;
+        pos.fixed_stop_loss = Some(
+            pos.fixed_stop_loss
+                .map_or(be_cushion, |prev| prev.max(be_cushion)),
+        );
+    }
     let atr_opt = features
         .atr
         .get(bar_idx)
@@ -4013,12 +4202,16 @@ fn ratchet_trailing_stop_post_close(
     }
 
     // QMV `KT01T3` `2/3`-Wave Profit-Locking Stop: once unrealized profit wave from `entry_price`
-    // reaches a true parabolic impulse (`>= max(6.0 * ATR, 28% of entry)`), lock at least `2/3`
-    // of the realized wave gain (`entry_price + 2/3 * (highest_since_entry - entry_price)`).
+    // reaches a true parabolic impulse (`>= 24%` on Sumi v4, or `>= max(6.0 * ATR, 28% of entry)`),
+    // lock at least `2/3` of the realized wave gain (`entry_price + 2/3 * (highest_since_entry - entry_price)`).
     if config.risk.qmv_wave_trailing_2_3 && pos.side == PositionSide::Long {
-        let min_profit_wave = atr_opt
-            .map(|a| (6.0 * a).max(pos.entry_price * 0.28))
-            .unwrap_or(pos.entry_price * 0.28);
+        let min_profit_wave = if is_v4_hybrid {
+            pos.entry_price * 0.24
+        } else {
+            atr_opt
+                .map(|a| (6.0 * a).max(pos.entry_price * 0.28))
+                .unwrap_or(pos.entry_price * 0.28)
+        };
         let profit_span = pos.highest_since_entry - pos.entry_price;
         if profit_span >= min_profit_wave {
             let cand_2_3 = (pos.entry_price + (2.0 / 3.0) * profit_span).max(1.0e-8);
@@ -4040,7 +4233,7 @@ fn ratchet_trailing_stop_post_close(
 
     // Wave 5 Post-Close MA Trailing Stop (strictly causal: computed after `Close[bar_idx]`, protects `bar_idx + 1`).
     // Under `hybrid_core_trend_half`, `SMA(50)` arms only after the position has banked its `50%` Swing-Trim
-    // (`scaled_out_tp1`) or cleared a `+15%` trend cushion above breakeven so Day-0 entries near `SMA(50)`
+    // (`scaled_out_tp1`) or cleared a `+14%/+15%` trend cushion above breakeven so Day-0 entries near `SMA(50)`
     // are never wicked out by normal `-1%` pullbacks!
     if config.risk.trailing_ma_period.is_some()
         && let Some(ma_val) = features
@@ -4050,10 +4243,15 @@ fn ratchet_trailing_stop_post_close(
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0)
     {
+        let (peak_mult, ma_floor_mult) = if is_v4_hybrid {
+            (1.14, 1.006)
+        } else {
+            (1.15, 1.01)
+        };
         let allow_ma_ratchet = !config.risk.hybrid_core_trend_half
             || pos.scaled_out_tp1
-            || (pos.highest_since_entry >= pos.entry_price * 1.15
-                && ma_val >= pos.entry_price * 1.01);
+            || (pos.highest_since_entry >= pos.entry_price * peak_mult
+                && ma_val >= pos.entry_price * ma_floor_mult);
         match pos.side {
             PositionSide::Long if allow_ma_ratchet && candle.close > ma_val => {
                 pos.trailing_stop = Some(pos.trailing_stop.map_or(ma_val, |prev| prev.max(ma_val)));
@@ -4398,6 +4596,15 @@ fn evaluate_close_of_bar_order(
         let has_unlocked_exit = unlocked_at_next > 1.0e-9;
 
         if has_unlocked_exit {
+            if let Some(ref pit_days) = config.pit_active_tier_days
+                && !pit_days.contains(&candles[i].timestamp.div_euclid(86_400))
+            {
+                return Some(PendingStrategyOrder::Exit {
+                    signal_bar: i,
+                    reason: BacktestExitReason::UniverseRemoval,
+                });
+            }
+
             if !config.risk.suppress_signal_exits {
                 // 1. Check opposite reversal signal first when `LongShort` is active AND venue permits the new side (`BUG-008`).
                 let opposite_entry = match pos.side {
@@ -4485,14 +4692,21 @@ fn evaluate_close_of_bar_order(
                 }
             }
 
-            // Milestone M4: QMV `T+3/T+4` Setup Time-Stop (`TEST-QMV-RR-AND-TIMESTOP`):
+            // Milestone M4: QMV `T+3/T+5` Setup Time-Stop (`TEST-QMV-RR-AND-TIMESTOP`):
             // If setup fails to advance meaningfully after `setup_time_stop_bars`, exit stagnant capital!
             if let Some(ts_bars) = config.risk.setup_time_stop_bars
                 && bars_held_at_next_open >= ts_bars
             {
                 let c_close = candles[i].close;
-                let stalled =
-                    pos.side.sign() * (c_close - pos.entry_price) <= pos.entry_price * 0.002;
+                let stalled = if config.preset == StrategyPresetKind::SumiV4PaFlipzoneVp
+                    && !config.risk.suppress_signal_exits
+                {
+                    pos.highest_since_entry < pos.entry_price * 1.04
+                        && (c_close - pos.entry_price) <= pos.entry_price * 0.002
+                        && c_close < candles[i].open
+                } else {
+                    pos.side.sign() * (c_close - pos.entry_price) <= pos.entry_price * 0.002
+                };
                 if stalled {
                     return Some(PendingStrategyOrder::Exit {
                         signal_bar: i,
@@ -4699,6 +4913,9 @@ fn evaluate_preset_signals_at_bar(
             let Some(ref matrix) = features.catalog_matrix else {
                 return (false, false, false, false);
             };
+            if p.qmv_use_vnindex_gate && !qmv_vnindex_gate_ok(candles, i, config) {
+                return (false, false, false, false);
+            }
             evaluate_custom_rules_at_bar(&config.custom_rules, matrix, i)
         }
         StrategyPresetKind::QmvSupportVpa => {
@@ -5354,10 +5571,14 @@ fn evaluate_preset_signals_at_bar(
                         .is_some_and(|su| candles[i].low <= su + 0.35 * atr)
             } else {
                 zone.support_touches >= 2
+                    && zone
+                        .support_zone_upper
+                        .is_some_and(|su| candles[i].low <= su + 0.35 * atr)
             };
             let max2_ok = !p.enforce_max_2_zone_touches
                 || zone_touches_ok_for_retest(candles, features, i, atr);
             let breakout_2_3 = m50_ok
+                && cycle_ok
                 && zone.breakout_body_2_3
                 && rvol5 >= p.qmv_rvol_confirm
                 && close > candles[i].open;
@@ -5586,6 +5807,170 @@ fn evaluate_preset_signals_at_bar(
                 (bear || medio_dn, bull || medio_up)
             };
             (bull, bear, l_exit, s_exit)
+        }
+        StrategyPresetKind::SumiV4PaFlipzoneVp => {
+            if i < 55 {
+                return (false, false, false, false);
+            }
+            let c = &candles[i];
+            if features.venue.is_vn_cash_equity()
+                && features
+                    .causal_stock_dna
+                    .get(i)
+                    .is_some_and(|d| d.is_bo_cung)
+            {
+                return (false, false, false, false);
+            }
+            let Some(m50) = features.sma_50.get(i).copied().flatten() else {
+                return (false, false, false, false);
+            };
+            let Some(bb) = features.native_bb_v41.as_ref().and_then(|s| s.bars.get(i)) else {
+                return (false, false, false, false);
+            };
+
+            let m50_ok = close >= m50 * 0.995;
+            let cy = features.qmv_cycle.get(i).copied().unwrap_or_default();
+            let cycle_ok = matches!(
+                cy.node,
+                QmvCycleNode::Node0Accumulation
+                    | QmvCycleNode::Node1BreakoutStageD
+                    | QmvCycleNode::Node2Reaccum
+                    | QmvCycleNode::Node3MarkupAcceleration
+            );
+            let bb_tier1_ok = bb.passes_tier1_flow_gate();
+            let vpa = features.qmv_vpa.get(i).copied().unwrap_or_default();
+            let prev_vpa = features.qmv_vpa.get(i - 1).copied().unwrap_or_default();
+            let zone = features.qmv_zones.get(i).copied().unwrap_or_default();
+            let mp = features.pa_medio.get(i);
+            let vp = features.rolling_vp60.get(i).copied().unwrap_or_default();
+            let atr = features
+                .atr
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| (c.high - c.low).max(close * 0.015))
+                .max(1.0e-9);
+            let rvol5 = features.rvol_sma5_v4.get(i).copied().unwrap_or(1.0);
+            let rvol5_prev = features.rvol_sma5_v4.get(i - 1).copied().unwrap_or(1.0);
+
+            // Leg A: Structural Flip-Zone / Support <= 2 touches × Rolling VP60 VA Shelf (<= 2 prior 20d touches) × VPA Dry-Up
+            let medio_flip_touch = mp.is_some_and(|m| {
+                (1..=2).contains(&m.keylevel_touches)
+                    && m.flip_zone_level
+                        .is_some_and(|fz| c.low <= fz + 0.40 * atr && close >= fz * 0.995)
+            });
+            let qmv_sup_touch = (1..=2).contains(&zone.support_touches)
+                && !zone.third_touch_alert
+                && zone
+                    .support_zone_upper
+                    .is_some_and(|su| c.low <= su + 0.35 * atr && close >= su * 0.99);
+            let vp_shelf_support = !vp.valid
+                || (vp.prior_vah_poc_touches_20d <= 2
+                    && close >= vp.val_price * 0.985
+                    && c.low <= vp.vah_price.max(vp.poc_price) + 0.70 * atr);
+            let dry_supply = prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
+                || vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
+                || bb.supply_dryup_bull
+                || rvol5_prev <= p.v4_dry_rvol_max;
+            let geom = CandleGeometry::from_candle(c);
+            let demand_return = vpa.vpa_state == QmvVpaRegimeState::HealthyAbsorption
+                || vpa.spring
+                || vpa.kill_red
+                || (geom.close_location >= 0.65 && rvol5 >= 1.05);
+            let leg_a_core = (medio_flip_touch || qmv_sup_touch)
+                && demand_return
+                && close > c.open
+                && close > prev_close;
+            let leg_a_retest = m50_ok && cycle_ok && vp_shelf_support && dry_supply && leg_a_core;
+
+            // Leg B: Structural Breakout >= 2/3 body (`RVOL_SMA5 >= bo_rvol_min`) opening into Rolling VP60 LVN / Open Air
+            let raw_bo_2_3 = zone.breakout_body_2_3;
+            let leg_b_core = raw_bo_2_3 && close > c.open;
+            let leg_b_breakout = m50_ok
+                && cycle_ok
+                && raw_bo_2_3
+                && rvol5 >= p.v4_bo_rvol_min
+                && vp.in_lvn_or_open_air
+                && close > c.open;
+
+            // R2: 3-Day Exhausted Run Veto (`>= 2.0 * ATR14` near overhead HVN) & Causal R:R >= 1.2 against overhead 60d HVN > Close * 1.015
+            let mut veto_3day_or_rr = false;
+            if p.v4_use_vp_rr_and_exhaustion_veto && i >= 3 {
+                let three_up = close > prev_close
+                    && prev_close > candles[i - 2].close
+                    && candles[i - 2].close > candles[i - 3].close;
+                let run_span = c.high - candles[i - 3].close.min(candles[i - 2].low);
+                let near_hvn = vp
+                    .next_hvn_above
+                    .is_some_and(|hvn| hvn <= close + 0.85 * atr);
+                if three_up && run_span >= 2.0 * atr && near_hvn && !raw_bo_2_3 {
+                    veto_3day_or_rr = true;
+                }
+                if let Some(hvn) = vp.next_hvn_above {
+                    let stop_anchor = mp
+                        .and_then(|m| m.flip_zone_level)
+                        .or(zone.support_zone_mid)
+                        .unwrap_or(c.low)
+                        - 0.5 * atr;
+                    let risk = (close - stop_anchor).max(0.8 * atr);
+                    let reward = (hvn - close).max(0.0);
+                    if reward / risk < 1.2 {
+                        veto_3day_or_rr = true;
+                    }
+                }
+            }
+
+            let day = c.timestamp.div_euclid(86_400);
+            let (vni_above_sma50, vni_bear_breakdown) = if !p.qmv_use_vnindex_gate {
+                (true, false)
+            } else if let Some(&(above_m50, bear_bd)) = features.vni_sma50_day_state.get(&day) {
+                (above_m50, bear_bd)
+            } else {
+                (qmv_vnindex_gate_ok(candles, i, config), false)
+            };
+
+            let bull = match stage {
+                1 => leg_a_core || leg_b_core,
+                2 => {
+                    m50_ok
+                        && cycle_ok
+                        && ((leg_a_core && vp_shelf_support)
+                            || (leg_b_core && vp.in_lvn_or_open_air))
+                }
+                _ => {
+                    vni_above_sma50
+                        && bb_tier1_ok
+                        && !veto_3day_or_rr
+                        && (leg_a_retest || leg_b_breakout)
+                }
+            };
+
+            let box67_breakdown = matches!(
+                cy.node,
+                QmvCycleNode::Node6Breakdown | QmvCycleNode::Node7Redistrib
+            );
+            let vni_bear_defense = vni_bear_breakdown && close < c.open;
+            let xmas_climax = vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax;
+            let extended_stalling = close >= m50 * 1.20
+                && (vpa.vpa_state == QmvVpaRegimeState::StallingHighVol || vpa.kill_green)
+                && close < c.open;
+            let recent_2of3_bear_div = (i.saturating_sub(2)..=i).any(|k| {
+                features
+                    .qmv_regime_div
+                    .get(k)
+                    .is_some_and(|r| r.majority_2of3_regular_bear_div)
+            });
+            let consensus_div_outflow = recent_2of3_bear_div && bb.em_05 < 0.0;
+            let m50_prev = features.sma_50.get(i - 1).copied().flatten().unwrap_or(m50);
+            let m50_broken =
+                (close < m50 && prev_close < m50_prev) || (close < m50 * 0.975 && close < c.open);
+            let long_exit = box67_breakdown
+                || xmas_climax
+                || extended_stalling
+                || consensus_div_outflow
+                || vni_bear_defense
+                || m50_broken;
+            (bull, false, long_exit, false)
         }
     };
     if p.skip_after_3bar_directional_run {

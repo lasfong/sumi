@@ -246,6 +246,10 @@ fn build_qmv_base_config(
         enforce_qmv_tier_domain_gate: false,
         min_entry_avg_vol_20: 10_000.0,
         benchmark_non_downtrend_days: None,
+        pit_active_tier_days: None,
+        pit_fill_open_days: None,
+        raw_unadjusted_candles: None,
+        benchmark_candles: None,
     };
     cfg.sanitize();
     cfg

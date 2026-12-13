@@ -7,7 +7,7 @@ use sumi_lab::sandbox::SandboxRegistry;
 use sumi_lab::vault::resolve_market_db_path;
 use sumi_lab::{
     BakeoffConfig, cmd_ablate, cmd_bakeoff, cmd_ledger, cmd_promote, cmd_register, cmd_run,
-    cmd_unseal_holdout, cmd_verify_cli, collect_spec_paths_from_dir,
+    cmd_unseal_holdout, cmd_validate_native_bb_v41, cmd_verify_cli, collect_spec_paths_from_dir,
 };
 
 fn main() -> ExitCode {
@@ -268,11 +268,12 @@ fn dispatch(args: &[String], json_out: bool) -> LabResult<()> {
                     println!("\n[2] KẾT QUẢ ĐỐI SÁNH ({} SPECS):", rep.spec_results.len());
                     for r in &rep.spec_results {
                         println!(
-                            "  • {:<34} [{}] | Port(N={:<4} Rej={:<4} CAGR={:+6.2}% SR={:5.2} DD={:5.1}%) | Trade(N={:<5} WR={:4.1}% Avg={:+5.2}% PF={:4.2}) | OOS_CAGR={:+6.2}% | Gate={}",
+                            "  • {:<34} [{}] | Port(N={:<4} Rej={:<4} Dep={:4.1}% CAGR={:+6.2}% SR={:5.2} DD={:5.1}%) | Trade(N={:<5} WR={:4.1}% Avg={:+5.2}% PF={:4.2}) | OOS_CAGR={:+6.2}% | Gate={}",
                             r.lineage_id,
                             r.exit_mode.as_str(),
                             r.portfolio_num_trades,
                             r.slot_rejected_trades,
+                            r.avg_deployed_equity_nav_pct,
                             r.cagr_pct,
                             r.sharpe_ratio,
                             r.max_drawdown_pct,
@@ -354,6 +355,17 @@ fn dispatch(args: &[String], json_out: bool) -> LabResult<()> {
                     rep.contaminated_holdout
                 );
             }
+        }
+        "validate-native-bb" => {
+            let db_opt = flag_value(rest, "--db").map(PathBuf::from);
+            let threads = match flag_value(rest, "--threads") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    sumi_lab::error::LabError::InvalidSpec(format!("invalid --threads `{raw}`"))
+                })?),
+                None => None,
+            };
+            let rep = cmd_validate_native_bb_v41(db_opt.as_deref(), threads)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         "promote" => {
             let bundle = required_flag_path(rest, "--bundle")?;

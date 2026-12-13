@@ -56,10 +56,13 @@ pub enum StrategyPresetKind {
     UnifiedTamHop123Bo,
     /// S11: Thuần Price Action Đa Khung Đánh 2 Chiều `T+0` (`Medio Keylevel + Nukida 123BO Long & Short`).
     PaTwoWayDerivatives,
+    /// Sumi v4 Primary Equity Pillar (`7/7` Gates `2010–2026`): `PA Flip-Zone <= 2 touches × Causal Rolling VP60 × VPA 2A-2 / LVN` (`Native BB v4.1`).
+    SumiV4PaFlipzoneVp,
 }
 
 impl StrategyPresetKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
+        Self::SumiV4PaFlipzoneVp,
         Self::SmaEmaTrendCross,
         Self::RsiMeanReversion,
         Self::MacdMomentum,
@@ -80,8 +83,9 @@ impl StrategyPresetKind {
         Self::PaTwoWayDerivatives,
     ];
 
-    /// The 11 canonical Unified QMV × Medio × Nukida playbooks (`S1..S11`).
-    pub const QMV_PLAYBOOKS: [Self; 11] = [
+    /// The 12 canonical Unified QMV × Medio × Nukida & Sumi v4 playbooks (`SumiV4PaFlipzoneVp` + `S1..S11`).
+    pub const QMV_PLAYBOOKS: [Self; 12] = [
+        Self::SumiV4PaFlipzoneVp,
         Self::QmvSupportVpa,
         Self::QmvSafeBottomDiv,
         Self::QmvIchimokuV7,
@@ -137,6 +141,7 @@ impl StrategyPresetKind {
             Self::PaMedioPullbackChoch => "S9 · Medio Keylevel CHoCH",
             Self::UnifiedTamHop123Bo => "S10 · Tam Hợp QMV×PA 123BO",
             Self::PaTwoWayDerivatives => "S11 · PA 2 Chiều VN30F/T+0",
+            Self::SumiV4PaFlipzoneVp => "Sumi v4 · PA Flip-Zone×VP60×VPA",
         }
     }
 
@@ -169,6 +174,9 @@ impl StrategyPresetKind {
             }
             Self::PaTwoWayDerivatives => {
                 "S11 · Thuần PA Medio × Nukida 123BO Đánh 2 Chiều T+0 (VN30F/Crypto)"
+            }
+            Self::SumiV4PaFlipzoneVp => {
+                "Sumi v4 Chủ Lực · PA Flip-Zone ≤2 Chạm × Rolling VP60 × VPA Tiết Cung (Native BB v4.1)"
             }
         }
     }
@@ -224,6 +232,9 @@ impl StrategyPresetKind {
             }
             Self::PaTwoWayDerivatives => {
                 "Medio Keylevel + Nukida 123BO Long & Short 2 chiều T+0 -> Dời Hòa vốn ở +1R"
+            }
+            Self::SumiV4PaFlipzoneVp => {
+                "Native BB v4.1 Tiền vào + Flip-Zone ≤2 chạm × Rolling VP60 × VPA 2A-2/LVN -> R:R>=1.2 & Nuôi sóng 2/3"
             }
         }
     }
@@ -396,6 +407,27 @@ pub struct StrategyParams {
     /// Internal rule-stacking stage selector for Sequential Ablation (`0` = full standard evaluation, `1` = naked core trigger, `2` = +structure/zone filter).
     #[serde(default)]
     pub ablation_stack_stage: u8,
+    /// `Sumi v4` (`SumiV4PaFlipzoneVp`) prior-bar relative volume dry-up ceiling (`cand_v411_1_pa_flipzone_vp` sealed `0.75`).
+    #[serde(default = "default_v4_dry_rvol_max")]
+    pub v4_dry_rvol_max: f64,
+    /// `Sumi v4` (`SumiV4PaFlipzoneVp`) LVN / Open-Air `2/3` breakout relative volume floor (`cand_v411_1_pa_flipzone_vp` sealed `1.25`).
+    #[serde(default = "default_v4_bo_rvol_min")]
+    pub v4_bo_rvol_min: f64,
+    /// `Sumi v4` (`SumiV4PaFlipzoneVp`) `R2` Causal Rolling VP60 HVN `R:R >= 1.2` & 3-day `>= 2.0 * ATR14` exhaustion veto (`true`).
+    #[serde(default = "default_v4_use_rr_veto")]
+    pub v4_use_vp_rr_and_exhaustion_veto: bool,
+}
+
+const fn default_v4_dry_rvol_max() -> f64 {
+    0.75
+}
+
+const fn default_v4_bo_rvol_min() -> f64 {
+    1.25
+}
+
+const fn default_v4_use_rr_veto() -> bool {
+    true
 }
 
 impl Default for StrategyParams {
@@ -438,6 +470,9 @@ impl Default for StrategyParams {
             skip_after_3bar_directional_run: false,
             s11_relax_htf_bias_on_sweep: false,
             ablation_stack_stage: 0,
+            v4_dry_rvol_max: 0.75,
+            v4_bo_rvol_min: 1.25,
+            v4_use_vp_rr_and_exhaustion_veto: true,
         }
     }
 }
@@ -532,6 +567,14 @@ impl StrategyParams {
         self.qmv_flow_high_zone = self.qmv_flow_high_zone.clamp(52.0, 95.0);
         self.qmv_min_pillars = self.qmv_min_pillars.clamp(2, 4);
         self.ablation_stack_stage = self.ablation_stack_stage.min(2);
+        if !self.v4_dry_rvol_max.is_finite() {
+            self.v4_dry_rvol_max = 0.75;
+        }
+        self.v4_dry_rvol_max = self.v4_dry_rvol_max.clamp(0.50, 1.00);
+        if !self.v4_bo_rvol_min.is_finite() {
+            self.v4_bo_rvol_min = 1.25;
+        }
+        self.v4_bo_rvol_min = self.v4_bo_rvol_min.clamp(1.05, 1.80);
     }
 
     #[must_use]
@@ -644,6 +687,16 @@ impl StrategyParams {
                     "SL HỗTrợ+2/3"
                 } else {
                     "FixedSL"
+                }
+            ),
+            StrategyPresetKind::SumiV4PaFlipzoneVp => format!(
+                "FlipVP60·Dry<={:.2}·BO>={:.2}·RR={}",
+                self.v4_dry_rvol_max,
+                self.v4_bo_rvol_min,
+                if self.v4_use_vp_rr_and_exhaustion_veto {
+                    "ON"
+                } else {
+                    "OFF"
                 }
             ),
             StrategyPresetKind::QmvTrendPullbackBb15 => {
@@ -1508,10 +1561,24 @@ pub struct BacktestConfig {
     /// Optional shared set of UTC day indices (`timestamp.div_euclid(86_400)`) where `VNINDEX` is NOT in `Downtrend`.
     #[serde(skip)]
     pub benchmark_non_downtrend_days: Option<Arc<BTreeSet<i64>>>,
+    /// Optional shared set of UTC day indices (`timestamp.div_euclid(86_400)`) where the symbol belongs to the
+    /// active `PIT` money-tier scope (`DT1/DT2`); leaving this set triggers `UniverseRemoval` at the next open.
+    #[serde(skip)]
+    pub pit_active_tier_days: Option<Arc<BTreeSet<i64>>>,
+    /// Optional shared set of UTC day indices (`timestamp.div_euclid(86_400)`) eligible to fill an open buy order
+    /// (`PIT` money-tier scope + `PIT BCTC` solvency at `Open[fill_bar]`).
+    #[serde(skip)]
+    pub pit_fill_open_days: Option<Arc<BTreeSet<i64>>>,
     /// `v3.2.1` Hard Money-Tier Domain Gate (`§5.1.5`): blocks automated Long entries on `DT3` speculative tickers
     /// and restricts `S2 Safe Bottom` strictly to `DT1` institutional leaders when `lookup_qmv_profile` resolves.
     #[serde(default)]
     pub enforce_qmv_tier_domain_gate: bool,
+    /// Optional raw `1D unadjusted` candles (`#[serde(skip)]`) supplying authentic nominal VND turnover to `Sumi Native BB v4.1` and daily tick/band quantization.
+    #[serde(skip)]
+    pub raw_unadjusted_candles: Option<Arc<Vec<crate::model::Candle>>>,
+    /// Optional `HOSE:VNINDEX` benchmark candles (`#[serde(skip)]`) supplying causal `VNINDEX >= SMA50` & `RS(20)` to `SumiV4PaFlipzoneVp`.
+    #[serde(skip)]
+    pub benchmark_candles: Option<Arc<Vec<crate::model::Candle>>>,
 }
 
 impl Default for BacktestConfig {
@@ -1533,7 +1600,11 @@ impl Default for BacktestConfig {
             enforce_vn_microstructure: false,
             min_entry_avg_vol_20: 0.0,
             benchmark_non_downtrend_days: None,
+            pit_active_tier_days: None,
+            pit_fill_open_days: None,
             enforce_qmv_tier_domain_gate: false,
+            raw_unadjusted_candles: None,
+            benchmark_candles: None,
         }
     }
 }
@@ -1662,6 +1733,20 @@ impl BacktestConfig {
                 cfg.risk.support_stop_lookback = Some(20);
                 cfg.risk.trailing_ma_period = Some(50);
                 cfg.risk.hybrid_core_trend_half = true;
+            }
+            StrategyPresetKind::SumiV4PaFlipzoneVp => {
+                cfg.params.v4_dry_rvol_max = 0.75;
+                cfg.params.v4_bo_rvol_min = 1.25;
+                cfg.params.v4_use_vp_rr_and_exhaustion_veto = true;
+                cfg.risk.stop_loss_pct = Some(6.0);
+                cfg.risk.max_pyramiding = 1;
+                cfg.risk.cut_half_rescue_on_support_break = false;
+                cfg.risk.trailing_ma_period = Some(50);
+                cfg.risk.qmv_wave_trailing_2_3 = true;
+                cfg.risk.hybrid_core_trend_half = true;
+                cfg.risk.setup_time_stop_bars = Some(5);
+                cfg.risk.min_pretrade_rr = None;
+                cfg.risk.medio_keylevel_trailing = false;
             }
             StrategyPresetKind::QmvTrendPullbackBb15 => {
                 cfg.risk.stop_loss_pct = Some(8.0);
@@ -2050,6 +2135,30 @@ pub fn build_preset_sweep_configs(base: &BacktestConfig) -> Vec<(String, Backtes
                         cfg.risk.max_holding_bars = None;
                         cfg.sanitize();
                         out.push((format!("{}·RV{rv:.2}", cfg.param_summary()), cfg));
+                    }
+                }
+            }
+        }
+        StrategyPresetKind::SumiV4PaFlipzoneVp => {
+            for &dry_rv in &[0.72_f64, 0.75] {
+                for &bo_rv in &[1.20_f64, 1.25] {
+                    for &sl in &[6.0_f64, 7.0, 8.0] {
+                        let mut cfg = clean_base.clone();
+                        cfg.params.v4_dry_rvol_max = dry_rv;
+                        cfg.params.v4_bo_rvol_min = bo_rv;
+                        cfg.risk.stop_loss_pct = Some(sl);
+                        cfg.risk.take_profit_pct = None;
+                        cfg.risk.max_holding_bars = None;
+                        cfg.risk.max_pyramiding = 1;
+                        cfg.risk.cut_half_rescue_on_support_break = false;
+                        cfg.risk.trailing_ma_period = Some(50);
+                        cfg.risk.qmv_wave_trailing_2_3 = true;
+                        cfg.risk.hybrid_core_trend_half = true;
+                        cfg.risk.setup_time_stop_bars = Some(5);
+                        cfg.risk.min_pretrade_rr = None;
+                        cfg.risk.medio_keylevel_trailing = false;
+                        cfg.sanitize();
+                        out.push((format!("{}·SL{sl:.1}", cfg.param_summary()), cfg));
                     }
                 }
             }

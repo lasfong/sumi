@@ -678,6 +678,17 @@ pub enum QmvBbStatus {
 impl QmvBbStatus {
     #[inline]
     #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::TienKhoe => "TienKhoe",
+            Self::TienDuyTri => "TienDuyTri",
+            Self::TienBaoHoa => "TienBaoHoa",
+            Self::TienYeu => "TienYeu",
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn label_vi(self) -> &'static str {
         match self {
             Self::TienDuyTri => "Tiền Duy Trì",

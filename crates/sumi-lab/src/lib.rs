@@ -45,8 +45,9 @@ use crate::vault::{
     holdout_seal, parse_ymd_end_inclusive_ms, parse_ymd_start_ms, resolve_market_db_path,
 };
 pub use bakeoff::{
-    BakeoffConfig, BakeoffSpecResultRow, BakeoffSuiteReport, NeutralBenchmarkRow,
-    ProxyBbOverlapAuditReport, cmd_bakeoff, collect_spec_paths_from_dir,
+    BakeoffConfig, BakeoffSpecResultRow, BakeoffSuiteReport, NativeBbV41ValidationReport,
+    NeutralBenchmarkRow, ProxyBbOverlapAuditReport, RankIcHorizonStat, TietCungSignSample,
+    cmd_bakeoff, cmd_validate_native_bb_v41, collect_spec_paths_from_dir,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

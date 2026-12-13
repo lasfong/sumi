@@ -349,3 +349,107 @@ pub fn compute_volume_profile(
         bins,
     })
 }
+
+/// Strictly causal 60-session Rolling Volume Profile snapshot computed over `[t-60 .. t-1]` (`32` bins, `70%` VA).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalRollingVp60Point {
+    pub valid: bool,
+    pub poc_price: f64,
+    pub vah_price: f64,
+    pub val_price: f64,
+    /// `true` when `Close[t]` sits inside an `LVN` bin (`<= 65%` average bin volume) or breaks above 60d `VAH`.
+    pub in_lvn_or_open_air: bool,
+    /// Nearest `HVN / POC` bin midpoint strictly above `Close[t] * 1.015` (`None` when open air above all 60d HVNs).
+    pub next_hvn_above: Option<f64>,
+    /// Number of prior distinct pullback episodes into `[POC, VAH]` over `[t-20 .. t-1]`.
+    pub prior_vah_poc_touches_20d: u8,
+}
+
+impl Default for CausalRollingVp60Point {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            poc_price: 0.0,
+            vah_price: 0.0,
+            val_price: 0.0,
+            in_lvn_or_open_air: true,
+            next_hvn_above: None,
+            prior_vah_poc_touches_20d: 0,
+        }
+    }
+}
+
+/// Evaluates [`CausalRollingVp60Point`] at bar `t` strictly over prior bars `[t-60 .. t-1]` (`0` lookahead into bar `t`).
+#[must_use]
+pub fn compute_causal_rolling_vp60_at(candles: &[Candle], t: usize) -> CausalRollingVp60Point {
+    if t < 30 || t >= candles.len() {
+        return CausalRollingVp60Point::default();
+    }
+    let cfg = VolumeProfileConfig {
+        row_count: 32,
+        value_area_pct: 0.70,
+    };
+    let w0 = t.saturating_sub(60);
+    let Some(vp) = compute_volume_profile(&candles[w0..t], cfg) else {
+        return CausalRollingVp60Point::default();
+    };
+    let c = &candles[t];
+    let avg_bin_vol = (vp.total_volume / 32.0).max(1.0e-9);
+    let mut in_lvn = c.close > vp.vah_price;
+    let mut next_hvn: Option<f64> = None;
+
+    for b in &vp.bins {
+        if c.close >= b.price_low
+            && c.close <= b.price_high
+            && (b.is_lvn || b.total_volume <= 0.65 * avg_bin_vol)
+        {
+            in_lvn = true;
+        }
+        if b.price_mid > c.close * 1.015 && (b.is_hvn || b.total_volume >= 1.40 * avg_bin_vol) {
+            next_hvn = Some(match next_hvn {
+                Some(cur) => cur.min(b.price_mid),
+                None => b.price_mid,
+            });
+        }
+    }
+
+    let look0 = t.saturating_sub(20);
+    let zone_hi = vp.vah_price.max(vp.poc_price);
+    let zone_lo = vp.poc_price.min(vp.vah_price) * 0.99;
+    let mut touches = 0_u8;
+    let mut in_touch = false;
+    for b in &candles[look0..t] {
+        let touched = b.low <= zone_hi && b.high >= zone_lo;
+        if touched && !in_touch {
+            touches = touches.saturating_add(1);
+            in_touch = true;
+        } else if !touched && b.low > zone_hi {
+            in_touch = false;
+        }
+    }
+
+    CausalRollingVp60Point {
+        valid: true,
+        poc_price: vp.poc_price,
+        vah_price: vp.vah_price,
+        val_price: vp.val_price,
+        in_lvn_or_open_air: in_lvn,
+        next_hvn_above: next_hvn,
+        prior_vah_poc_touches_20d: touches,
+    }
+}
+
+/// Evaluates [`CausalRollingVp60Point`] for every bar `0..candles.len()` (`30-Cut Bit-Exact` prefix-invariant).
+#[must_use]
+pub fn compute_causal_rolling_vp60_series(candles: &[Candle]) -> Vec<CausalRollingVp60Point> {
+    let n = candles.len();
+    let mut out = vec![CausalRollingVp60Point::default(); n];
+    if n < 30 {
+        return out;
+    }
+    for (t, slot) in out.iter_mut().enumerate().skip(30) {
+        *slot = compute_causal_rolling_vp60_at(candles, t);
+    }
+    out
+}

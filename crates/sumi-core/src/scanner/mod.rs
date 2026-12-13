@@ -29,12 +29,13 @@ pub use breadth::{
 pub use catalog::{
     CONFLUENCE_DATA_FIDELITY_PROXY, CONFLUENCE_WARMUP_BARS, CausalConfluenceReport,
     CompactSignalPoint, ConfluenceBias, ConfluenceWeightProfile, PrecomputedCatalogMatrix,
-    SIGNAL_AVAILABILITY_EVENT_BAR_CLOSE, SIGNAL_CATALOG, SignalAttributionFactor,
+    QmvSignalRole, SIGNAL_AVAILABILITY_EVENT_BAR_CLOSE, SIGNAL_CATALOG, SignalAttributionFactor,
     SignalCatalogEntry, SignalCategory, SignalEvaluation, SignalOutputType, SignalParamSpec,
     SignalQuality, SignalStatus, TechnicalHealthBreakdown, catalog_entry_index,
-    evaluate_causal_confluence, evaluate_signal_catalog_at_bar, explain_historical_signal,
-    filter_signal_catalog, find_catalog_entry, find_catalog_entry_for_scan_kind,
-    is_bidirectional_bool_signal, is_qmv_screener_signal,
+    classify_qmv_signal_role, evaluate_causal_confluence, evaluate_signal_catalog_at_bar,
+    explain_historical_signal, filter_signal_catalog, find_catalog_entry,
+    find_catalog_entry_for_scan_kind, is_bidirectional_bool_signal, is_qmv_screener_signal,
+    try_classify_qmv_signal_role,
 };
 pub use engine::{
     DEFAULT_BLIND_PRACTICE_LOOKBACK_BARS, INSTITUTIONAL_BLIND_PRACTICE_PRE_ROLL_BARS,

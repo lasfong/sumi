@@ -168,6 +168,218 @@ impl SignalStatus {
     }
 }
 
+/// Functional 2-step funnel role of every [`SIGNAL_CATALOG`] entry in the `Sumi v4` Minimalist Architecture:
+/// - [`Self::Tier1FlowContext`]: Money-In / Regime / Smart-Money Cycle context filter (never confused with a 1-bar breakout trigger).
+/// - [`Self::Tier2EntryTrigger`]: Price-Volume timing trigger for cash-equity `1D` long entries once Tier-1 context passes.
+/// - [`Self::Tier2ExitWarning`]: Climax, distribution, breakdown, or bearish divergence risk/trim warning.
+/// - [`Self::DerivativesOnlyS11`]: High-frequency `T+0` two-way intraday Price Action (`Medio CHoCH/Fibo`, `Nukida 123BO`) reserved strictly for `S11` (`VN30F1!`).
+/// - [`Self::DeprecatedAntiPattern`]: Empirically refuted `1D` VN equity anti-patterns (e.g., `RSI < 30` knife-catching, `RSI > 70` winner-clipping, `BB(15,2)` 2nd-dip, or isolated single-oscillator bottom divergence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmvSignalRole {
+    Tier1FlowContext,
+    Tier2EntryTrigger,
+    Tier2ExitWarning,
+    DerivativesOnlyS11,
+    DeprecatedAntiPattern,
+}
+
+impl QmvSignalRole {
+    pub const ALL: [Self; 5] = [
+        Self::Tier1FlowContext,
+        Self::Tier2EntryTrigger,
+        Self::Tier2ExitWarning,
+        Self::DerivativesOnlyS11,
+        Self::DeprecatedAntiPattern,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Tier1FlowContext => "tier1_flow_context",
+            Self::Tier2EntryTrigger => "tier2_entry_trigger",
+            Self::Tier2ExitWarning => "tier2_exit_warning",
+            Self::DerivativesOnlyS11 => "derivatives_only_s11",
+            Self::DeprecatedAntiPattern => "deprecated_anti_pattern",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn label_vi(self) -> &'static str {
+        match self {
+            Self::Tier1FlowContext => "Tầng 1 · Bối cảnh Dòng tiền & Chu kỳ",
+            Self::Tier2EntryTrigger => "Tầng 2 · Điểm vào Giá – Khối lượng",
+            Self::Tier2ExitWarning => "Tầng 2 · Cảnh báo Đỉnh & Thoát lệnh",
+            Self::DerivativesOnlyS11 => "Phái sinh T+0 · Riêng S11 (VN30F1!)",
+            Self::DeprecatedAntiPattern => "Khuyến cáo Tránh · Phản mẫu Cơ sở 1D",
+        }
+    }
+}
+
+/// Exact exhaustive mapping for all `136` [`SIGNAL_CATALOG`] IDs (`Some(role)` for every catalog ID, `None` only for unknown IDs).
+#[must_use]
+pub fn try_classify_qmv_signal_role(id: &str) -> Option<QmvSignalRole> {
+    let role = match id {
+        // 1. Tier1FlowContext (29 entries)
+        "health.technical_composite"
+        | "health.score"
+        | "health.favorable"
+        | "health.unfavorable"
+        | "regime.market_state"
+        | "regime.uptrend"
+        | "regime.downtrend"
+        | "regime.sideways"
+        | "regime.pullback"
+        | "regime.recovery"
+        | "ichimoku.tk_kumo_alignment"
+        | "ichimoku.score"
+        | "ichimoku.bullish"
+        | "qmv.ichimoku_v7_score"
+        | "qmv.ichimoku_v7_bullish"
+        | "flow.cvd_ohlcv_impulse"
+        | "technical.adx_strong_trend"
+        | "bb.direction_rising"
+        | "bb.regime_positive"
+        | "bb.confluence_bullish"
+        | "bb.turn_up"
+        | "qmv.flow_turn_up_t_plus"
+        | "qmv.flow_turn_up_t_plus2"
+        | "qmv.flow_turn_up_swing"
+        | "qmv.flow_below_30_duy_tri"
+        | "qmv.money_in_streak_2d"
+        | "qmv.reversal_up_t_plus"
+        | "qmv.v2.blackbox_star_4plus"
+        | "qmv.v2.cycle_box2_accumulation" => QmvSignalRole::Tier1FlowContext,
+
+        // 2. DerivativesOnlyS11 (5 entries)
+        "pa.medio_pullback_end_choch"
+        | "pa.medio_golden_fibo_confluence"
+        | "pa.medio_false_break_trap"
+        | "pa.nukida_123bo_bull_trigger"
+        | "pa.nukida_123bo_bear_trigger" => QmvSignalRole::DerivativesOnlyS11,
+
+        // 3. DeprecatedAntiPattern (13 entries)
+        "technical.rsi_oversold_cross"
+        | "technical.rsi_overbought_cross"
+        | "tech.rsi_level_cross"
+        | "technical.stoch_bull_cross"
+        | "technical.stoch_bear_cross"
+        | "technical.cci_oversold_cross"
+        | "technical.mfi_oversold_cross"
+        | "qmv.v2.regime_bb15_second_dip"
+        | "divergence.rsi_hidden_or_classic"
+        | "divergence.rsi_regular_bullish"
+        | "divergence.macd_regular_bullish"
+        | "divergence.stoch_regular_bullish"
+        | "divergence.cci_regular_bullish" => QmvSignalRole::DeprecatedAntiPattern,
+
+        // 4. Tier2ExitWarning (43 entries)
+        "technical.macd_bear_cross"
+        | "technical.sma_ema_death_cross"
+        | "vsa.climax_up"
+        | "volume.climax_up"
+        | "volume.climax_down"
+        | "pattern.bearish_engulfing"
+        | "pattern.shooting_star"
+        | "pattern.evening_star"
+        | "pattern.dark_cloud_cover"
+        | "pattern.tweezer_top"
+        | "pattern.inside_bar_breakout_down"
+        | "pattern.any_bearish"
+        | "regime.new_low"
+        | "sr.near_resistance"
+        | "vsa.weak_demand"
+        | "vsa.upthrust"
+        | "vsa.strong_supply_at_resistance"
+        | "ichimoku.bearish"
+        | "ichimoku.tk_cross_bearish"
+        | "ichimoku.kumo_breakout_bearish"
+        | "divergence.confirmed_pivot_high"
+        | "divergence.rsi_regular_bearish"
+        | "divergence.rsi_hidden_bearish"
+        | "divergence.macd_regular_bearish"
+        | "divergence.macd_hidden_bearish"
+        | "divergence.stoch_regular_bearish"
+        | "divergence.stoch_hidden_bearish"
+        | "divergence.cci_regular_bearish"
+        | "divergence.cci_hidden_bearish"
+        | "bb.direction_falling"
+        | "bb.regime_negative"
+        | "bb.confluence_bearish"
+        | "bb.turn_down"
+        | "technical.di_bear_cross"
+        | "technical.supertrend_flip_bear"
+        | "technical.psar_flip_bear"
+        | "qmv.ichimoku_v7_bearish"
+        | "qmv.new_low_50"
+        | "qmv.flow_turn_down_70_80"
+        | "qmv.flow_above_70_bao_hoa"
+        | "qmv.v2.vpa_christmas_tree_warn"
+        | "qmv.v2.zone_touch_3_confluence"
+        | "qmv.v2.cycle_box7_distribution" => QmvSignalRole::Tier2ExitWarning,
+
+        // 5. Tier2EntryTrigger (46 entries)
+        "technical.macd_bull_cross"
+        | "technical.sma_ema_golden_cross"
+        | "pattern.bollinger_squeeze_breakout"
+        | "volume.spike_2x"
+        | "vsa.stopping_volume"
+        | "sr.prior_20b_breakout"
+        | "structure.swing_bos"
+        | "volume.relative_volume"
+        | "volume.spike"
+        | "pattern.bullish_engulfing"
+        | "pattern.hammer"
+        | "pattern.morning_star"
+        | "pattern.piercing_line"
+        | "pattern.tweezer_bottom"
+        | "pattern.inside_bar_breakout_up"
+        | "pattern.any_bullish"
+        | "tech.macd_signal_cross"
+        | "tech.macd_zero_cross"
+        | "tech.ema_cross"
+        | "tech.swing_break"
+        | "tech.composite"
+        | "regime.new_high"
+        | "sr.near_support"
+        | "structure.candle_score"
+        | "vsa.strong_demand"
+        | "vsa.spring"
+        | "vsa.strong_demand_at_support"
+        | "ichimoku.tk_cross_bullish"
+        | "ichimoku.kumo_breakout_bullish"
+        | "divergence.confirmed_pivot_low"
+        | "divergence.rsi_hidden_bullish"
+        | "divergence.macd_hidden_bullish"
+        | "divergence.stoch_hidden_bullish"
+        | "divergence.cci_hidden_bullish"
+        | "technical.di_bull_cross"
+        | "technical.supertrend_flip_bull"
+        | "technical.psar_flip_bull"
+        | "technical.keltner_upper_breakout"
+        | "qmv.ichimoku_v7_kumo_break_up"
+        | "qmv.ichimoku_v7_tk_cross_up"
+        | "qmv.new_high_50"
+        | "qmv.congestion_zone"
+        | "qmv.vsa_withholding_supply"
+        | "qmv.vsa_support_dry_up"
+        | "qmv.v2.vpa_effort_result_bull"
+        | "TIER3.RECAL_HYBRID_PULLBACK_V3" => QmvSignalRole::Tier2EntryTrigger,
+
+        _ => return None,
+    };
+    Some(role)
+}
+
+/// Classifies any [`SIGNAL_CATALOG`] ID into its [`QmvSignalRole`] (defaults unknown custom IDs to [`QmvSignalRole::Tier2EntryTrigger`]).
+#[inline]
+#[must_use]
+pub fn classify_qmv_signal_role(id: &str) -> QmvSignalRole {
+    try_classify_qmv_signal_role(id).unwrap_or(QmvSignalRole::Tier2EntryTrigger)
+}
+
 /// Causal data-validity gate (including incomplete tail-bar suppression).
 ///
 /// Whenever `quality != SignalQuality::Valid`, [`SignalEvaluation::bool_value`] and
@@ -231,6 +443,13 @@ pub struct SignalCatalogEntry {
 }
 
 impl SignalCatalogEntry {
+    /// Returns the explicit `Sumi v4` 2-tier funnel role assigned to this catalog entry.
+    #[inline]
+    #[must_use]
+    pub fn qmv_role(&self) -> QmvSignalRole {
+        classify_qmv_signal_role(self.id)
+    }
+
     /// Deterministic `SplitMix64` digest over `(id, version, params)` mirroring `compute_canonical_params_hash`.
     #[must_use]
     pub fn params_digest(&self) -> u64 {
@@ -6889,5 +7108,102 @@ impl PrecomputedCatalogMatrix {
             ConfluenceWeightProfile::TrendFocused => &self.counts_trend_focused,
         };
         vec.get(bar_index).copied().unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod v4_role_and_consensus_div_tests {
+    use super::*;
+    use crate::indicators::compute_qmv_regime_ribbon_div;
+    use crate::model::Candle;
+
+    #[test]
+    fn test_majority_2_of_3_divergence_and_136_catalog_role_mapping() {
+        // (1) Exhaustive 136-signal QmvSignalRole verification (zero unmapped IDs, zero dropped IDs)
+        assert_eq!(
+            SIGNAL_CATALOG.len(),
+            136,
+            "SIGNAL_CATALOG must preserve all 136 backward-compatible signal entries"
+        );
+        let mut counts = [0_usize; 5];
+        for entry in SIGNAL_CATALOG {
+            let role = try_classify_qmv_signal_role(entry.id).unwrap_or_else(|| {
+                panic!(
+                    "Unclassified SIGNAL_CATALOG entry `{}` in try_classify_qmv_signal_role",
+                    entry.id
+                )
+            });
+            assert_eq!(entry.qmv_role(), role);
+            match role {
+                QmvSignalRole::Tier1FlowContext => counts[0] += 1,
+                QmvSignalRole::Tier2EntryTrigger => counts[1] += 1,
+                QmvSignalRole::Tier2ExitWarning => counts[2] += 1,
+                QmvSignalRole::DerivativesOnlyS11 => counts[3] += 1,
+                QmvSignalRole::DeprecatedAntiPattern => counts[4] += 1,
+            }
+        }
+        assert_eq!(counts.iter().sum::<usize>(), 136);
+        assert_eq!(
+            counts,
+            [29, 46, 43, 5, 13],
+            "Exact Sumi v4.1.1 QmvSignalRole bucket counts must match [29, 46, 43, 5, 13]"
+        );
+        assert_eq!(
+            try_classify_qmv_signal_role("qmv.v2.zone_touch_3_confluence"),
+            Some(QmvSignalRole::Tier2ExitWarning)
+        );
+
+        // (2) Majority `>= 2/3` Consensus Bearish Divergence (`left=3, right=3` on `{RSI14, CCI14, MACD(12,26,9)}`)
+        // Build a 95-bar series with:
+        // - Peak #1 around bar 55 (`high = 132.0`, sharp surge driving RSI14, CCI14 & MACD to high peak)
+        // - Pullback bars 56..69 (`close ~ 115..120`) cooling oscillators
+        // - Peak #2 at bar 76 (`high = 135.5 > 132.0`, slower grind so RSI14, CCI14 & MACD make lower highs!)
+        // - Right-side 3 bars (`77, 78, 79`) declining and breaking below `low[76]` at `t = 79`!
+        let mut candles = Vec::with_capacity(90);
+        for i in 0..90_usize {
+            let close = match i {
+                0..=44 => 100.0 + (i as f64) * 0.25,
+                45..=55 => 111.25 + ((i - 44) as f64) * 1.85, // fast impulse -> Peak #1 = 131.6 at i=55
+                56..=65 => 131.6 - ((i - 55) as f64) * 1.45,  // pullback to 117.1 at i=65
+                66..=76 => 117.1 + ((i - 65) as f64) * 1.55, // slower second push -> Peak #2 = 134.15 at i=76 (> 131.6!)
+                77 => 132.4,
+                78 => 131.0,
+                79 => 128.5, // `t = 76 + 3 = 79`: 3rd right bar confirms `left=3, right=3` pivot at 76 and closes < low[76]!
+                _ => 127.0 - ((i - 79) as f64) * 0.4,
+            };
+            let high = close + if i == 55 || i == 76 { 1.4 } else { 0.8 };
+            let low = close - 1.1;
+            let open = if i >= 77 { close + 0.9 } else { close - 0.6 };
+            candles.push(Candle {
+                timestamp: (18_000_i64 + i as i64) * 86_400,
+                date_label: format!("M{i:03}"),
+                open,
+                high,
+                low,
+                close,
+                volume: 1_000_000.0,
+            });
+        }
+
+        let full_div = compute_qmv_regime_ribbon_div(&candles);
+
+        // Before `right = 3` bars have closed (`t = 76, 77, 78`), Peak #2 at 76 CANNOT look ahead to fire!
+        for early_t in [76_usize, 77, 78] {
+            let sub_div = compute_qmv_regime_ribbon_div(&candles[..=early_t]);
+            assert_eq!(sub_div[early_t], full_div[early_t]);
+            assert!(
+                !full_div[early_t].majority_2of3_regular_bear_div,
+                "Majority 3-3 divergence must NOT fire before right=3 confirmation (fired early at t={early_t})"
+            );
+        }
+
+        // At `t = 79` (`76 + 3`, 3 right bars confirmed & close < pivot low), `>= 2/3` consensus MUST fire!
+        assert!(
+            full_div[79].consensus_regular_bear_votes >= 2
+                && full_div[79].majority_2of3_regular_bear_div,
+            "Expected >= 2/3 consensus regular bearish divergence at t=79, got votes={} flag={}",
+            full_div[79].consensus_regular_bear_votes,
+            full_div[79].majority_2of3_regular_bear_div
+        );
     }
 }

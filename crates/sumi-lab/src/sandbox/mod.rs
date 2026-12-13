@@ -1,5 +1,6 @@
 pub mod audit_suite;
 pub mod pa_touch_decay_3day;
+pub mod v4_minimalist;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,6 +43,19 @@ impl Default for SandboxBarSignal {
     }
 }
 
+/// Optional per-bar causal sleeve ownership & profit-cushioned trailing exit metadata
+/// for multi-pillar portfolios and profit-cushioned trailing pillars (verified bit-exact by Gate 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SandboxSleeveBarMeta {
+    /// 1-based sleeve ID (`1..=8`) claiming any `long_entry` fired on this bar (`0` = default single pillar).
+    pub entry_sleeve_id: u8,
+    /// Bitmask (`1 << (sleeve_id - 1)`) of sleeves firing an unconditional structural `long_exit` on this bar.
+    pub unconditional_exit_mask: u8,
+    /// Bitmask (`1 << (sleeve_id - 1)`) of sleeves firing a profit-cushioned trailing exit (armed once
+    /// the live `OpenLot` reaches `peak_px >= entry_px * 1.08`) on this bar.
+    pub cushioned_exit_mask: u8,
+}
+
 /// Series output across `0..candles.len()` emitted by [`SandboxHypothesis::evaluate_series`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SandboxSignalSeries {
@@ -73,6 +87,54 @@ pub trait SandboxHypothesis: Send + Sync {
         active_rule_mask: u64,
         dials: &[f64],
     ) -> SandboxSignalSeries;
+
+    /// Evaluates a causal candle slice with optional day-aligned `1D unadjusted` candles (for
+    /// `Sumi Native BB v4.1` dual conservation) and causal `VNINDEX` benchmark candles (for
+    /// `CausalStockDna` rolling beta and `SidewaysBox` breakout gating).
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_series_with_unadjusted(
+        &self,
+        symbol: &str,
+        timeframe: Timeframe,
+        candles: &[Candle],
+        _raw_unadjusted_candles: Option<&[Candle]>,
+        _vnindex_candles: Option<&[Candle]>,
+        shared_catalog: Option<&PrecomputedCatalogMatrix>,
+        active_rule_mask: u64,
+        dials: &[f64],
+    ) -> SandboxSignalSeries {
+        self.evaluate_series(
+            symbol,
+            timeframe,
+            candles,
+            shared_catalog,
+            active_rule_mask,
+            dials,
+        )
+    }
+
+    /// Optional per-bar causal sleeve ownership & cushioned-exit metadata aligned `1:1` with `candles`.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_sleeve_meta_with_unadjusted(
+        &self,
+        _symbol: &str,
+        _timeframe: Timeframe,
+        _candles: &[Candle],
+        _raw_unadjusted_candles: Option<&[Candle]>,
+        _vnindex_candles: Option<&[Candle]>,
+        _shared_catalog: Option<&PrecomputedCatalogMatrix>,
+        _active_rule_mask: u64,
+        _dials: &[f64],
+    ) -> Option<Vec<SandboxSleeveBarMeta>> {
+        None
+    }
+
+    /// Optional multi-pillar independent sub-masks (`e.g. [0b01, 0b10]`) so each active pillar
+    /// simulates its own uncorrupted per-symbol campaign stream (`0` phantom lockouts from
+    /// slot-rejected sibling entries) before portfolio allocation merges them under `!duplicate_company`.
+    fn independent_sleeve_masks(&self, _active_rule_mask: u64) -> Option<Vec<u64>> {
+        None
+    }
 
     /// Optional canonical dial ordering so `[dials]` in `.toml` binds deterministically by name.
     fn dial_names(&self) -> &[&'static str] {
@@ -118,6 +180,12 @@ impl SandboxRegistry {
         reg.register(Arc::new(audit_suite::AblateS8Retest2A2Plugin));
         reg.register(Arc::new(audit_suite::AblateS9MedioChochPlugin));
         reg.register(Arc::new(audit_suite::AblateS10TamHopPlugin));
+        reg.register(Arc::new(v4_minimalist::NativeBbV41Tier1FilterPlugin));
+        reg.register(Arc::new(v4_minimalist::CandV41PaFlipzoneVpPlugin));
+        reg.register(Arc::new(v4_minimalist::CandV42PureIchimokuPlugin));
+        reg.register(Arc::new(v4_minimalist::CandV43ClassicalPullbackPlugin));
+        reg.register(Arc::new(v4_minimalist::PortfolioV412PaIchimokuPlugin));
+        reg.register(Arc::new(v4_minimalist::PortfolioV4123FullTrioPlugin));
         reg
     }
 
@@ -145,16 +213,55 @@ pub fn verify_30_cut_causal_prefix(
     dials: &[f64],
     seed: u64,
 ) -> LabResult<usize> {
+    verify_30_cut_causal_prefix_with_unadjusted(
+        plugin,
+        symbol,
+        timeframe,
+        candles,
+        None,
+        None,
+        active_rule_mask,
+        dials,
+        seed,
+    )
+}
+
+/// Gate 0 **30-Random-Cut Bit-Exact Causal Prefix Test** also slicing optional `raw_unadjusted_candles`
+/// and `vnindex_candles` causally by UTC day `<= candles[t_cut].timestamp.div_euclid(86_400)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_30_cut_causal_prefix_with_unadjusted(
+    plugin: &dyn SandboxHypothesis,
+    symbol: &str,
+    timeframe: Timeframe,
+    candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    vnindex_candles: Option<&[Candle]>,
+    active_rule_mask: u64,
+    dials: &[f64],
+    seed: u64,
+) -> LabResult<usize> {
     let n = candles.len();
     if n < 8 {
         return Ok(0);
     }
 
+    let last_day = candles[n - 1].timestamp.div_euclid(86_400);
+    let full_unadj = raw_unadjusted_candles.map(|u| {
+        let end = u.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_day);
+        &u[..end]
+    });
+    let full_vni = vnindex_candles.map(|v| {
+        let end = v.partition_point(|c| c.timestamp.div_euclid(86_400) <= last_day);
+        &v[..end]
+    });
+
     let full_catalog = PrecomputedCatalogMatrix::compute(candles);
-    let full_out = plugin.evaluate_series(
+    let full_out = plugin.evaluate_series_with_unadjusted(
         symbol,
         timeframe,
         candles,
+        full_unadj,
+        full_vni,
         Some(&full_catalog),
         active_rule_mask,
         dials,
@@ -167,6 +274,30 @@ pub fn verify_30_cut_causal_prefix(
             detail: format!(
                 "output length {} did not match candle count {n}",
                 full_out.bars.len()
+            ),
+        });
+    }
+
+    let full_meta = plugin.evaluate_sleeve_meta_with_unadjusted(
+        symbol,
+        timeframe,
+        candles,
+        full_unadj,
+        full_vni,
+        Some(&full_catalog),
+        active_rule_mask,
+        dials,
+    );
+    if let Some(ref fm) = full_meta
+        && fm.len() != n
+    {
+        return Err(LabError::Gate0CausalLookaheadViolation {
+            plugin_id: plugin.plugin_id().to_owned(),
+            cut_index: n - 1,
+            bar_index: 0,
+            detail: format!(
+                "sleeve_meta length {} did not match candle count {n}",
+                fm.len()
             ),
         });
     }
@@ -194,16 +325,39 @@ pub fn verify_30_cut_causal_prefix(
 
     for t_cut in cuts {
         let prefix_slice = &candles[..=t_cut];
+        let cut_day = candles[t_cut].timestamp.div_euclid(86_400);
+        let prefix_unadj = full_unadj.map(|u| {
+            let end = u.partition_point(|c| c.timestamp.div_euclid(86_400) <= cut_day);
+            &u[..end]
+        });
+        let prefix_vni = full_vni.map(|v| {
+            let end = v.partition_point(|c| c.timestamp.div_euclid(86_400) <= cut_day);
+            &v[..end]
+        });
         let prefix_catalog = PrecomputedCatalogMatrix::compute(prefix_slice);
-        let prefix_out = plugin.evaluate_series(
+        let prefix_out = plugin.evaluate_series_with_unadjusted(
             symbol,
             timeframe,
             prefix_slice,
+            prefix_unadj,
+            prefix_vni,
             Some(&prefix_catalog),
             active_rule_mask,
             dials,
         );
-        if prefix_out.bars.len() != t_cut + 1 {
+        let prefix_meta = plugin.evaluate_sleeve_meta_with_unadjusted(
+            symbol,
+            timeframe,
+            prefix_slice,
+            prefix_unadj,
+            prefix_vni,
+            Some(&prefix_catalog),
+            active_rule_mask,
+            dials,
+        );
+        if prefix_out.bars.len() != t_cut + 1
+            || prefix_meta.as_ref().is_some_and(|pm| pm.len() != t_cut + 1)
+        {
             return Err(LabError::Gate0CausalLookaheadViolation {
                 plugin_id: plugin.plugin_id().to_owned(),
                 cut_index: t_cut,
@@ -225,7 +379,12 @@ pub fn verify_30_cut_causal_prefix(
             let same_floats = a.size_multiplier.to_bits() == b.size_multiplier.to_bits()
                 && a.tp_scale_multiplier.to_bits() == b.tp_scale_multiplier.to_bits()
                 && a.diagnostic_score.to_bits() == b.diagnostic_score.to_bits();
-            if !same_bools || !same_floats {
+            let same_meta = match (&prefix_meta, &full_meta) {
+                (Some(pm), Some(fm)) => pm[k] == fm[k],
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_bools || !same_floats || !same_meta {
                 return Err(LabError::Gate0CausalLookaheadViolation {
                     plugin_id: plugin.plugin_id().to_owned(),
                     cut_index: t_cut,

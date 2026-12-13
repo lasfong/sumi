@@ -11,6 +11,7 @@ pub mod extended;
 pub mod ichimoku;
 pub mod market_profile;
 pub mod moving_averages;
+pub mod native_bb_v4;
 pub mod oscillators;
 pub mod pa_medio;
 pub mod pa_nukida;
@@ -70,6 +71,11 @@ pub use moving_averages::{
     EmaIndicator, SmaIndicator, compute_ema, compute_ema_optional_slice, compute_ema_slices,
     compute_sma, compute_sma_slices,
 };
+pub use native_bb_v4::{
+    NATIVE_BB_V41_ALPHA_DEMAND, NATIVE_BB_V41_FOMO_VETO_MPICP, NATIVE_BB_V41_METHODOLOGY_VERSION,
+    NativeBbV41BarPoint, NativeBbV41Series, compute_sumi_native_bb_v41,
+    compute_sumi_native_bb_v41_with_alpha, compute_sumi_native_bb_v41_with_benchmark,
+};
 pub use oscillators::{
     AtrIndicator, MACD_REFERENCE_LEVELS, MacdIndicator, MacdOutput, RSI_FIXED_BOUNDS_HINT,
     RSI_REFERENCE_LEVELS, RsiIndicator, compute_atr, compute_macd, compute_macd_slices,
@@ -112,8 +118,9 @@ pub use relative_strength::{
     compute_rebased_comparison_series, compute_relative_strength,
 };
 pub use volume_profile::{
-    MAX_VOLUME_PROFILE_ROWS, MIN_VOLUME_PROFILE_ROWS, VolumeProfileBin, VolumeProfileConfig,
-    VolumeProfileResult, compute_volume_profile, intrabar_buy_fraction,
+    CausalRollingVp60Point, MAX_VOLUME_PROFILE_ROWS, MIN_VOLUME_PROFILE_ROWS, VolumeProfileBin,
+    VolumeProfileConfig, VolumeProfileResult, compute_causal_rolling_vp60_at,
+    compute_causal_rolling_vp60_series, compute_volume_profile, intrabar_buy_fraction,
 };
 pub use vwap::{
     VwapAnchorMode, VwapBandsOutput, compute_anchored_vwap, compute_session_vwap,

@@ -2294,3 +2294,595 @@ sealed_holdout_window = ["2025-01-01", "2026-12-31"]
         assert_eq!(crate::vault::resolve_market_db_path(None), expected_primary);
     }
 }
+
+// ============================================================================
+// Sumi v4 Mandatory Test #1:
+// `test_unified_unadjusted_tick_execution_zero_drift_between_sandbox_and_declarative`
+// ============================================================================
+#[test]
+fn test_unified_unadjusted_tick_execution_zero_drift_between_sandbox_and_declarative() {
+    use sumi_core::backtest::{SignalClause, SignalPredicate, evaluate_signal_clause_at};
+
+    struct MirrorMacdCrossSandboxPlugin;
+    impl SandboxHypothesis for MirrorMacdCrossSandboxPlugin {
+        fn plugin_id(&self) -> &'static str {
+            "mirror_macd_cross_unadj_parity"
+        }
+        fn description_vi(&self) -> &'static str {
+            "Phản chiếu chính xác mệnh đề technical.macd_bull_cross để kiểm chứng |ΔCAGR| < 0.01% giữa Sandbox và Declarative trên cổ phiếu chia tách sâu (< 5,000 VND 1D splits vs > 35,000 VND 1D unadjusted)"
+        }
+        fn rule_components(&self) -> &[&'static str] {
+            &["R1_MACD_CROSS"]
+        }
+        fn dial_names(&self) -> &[&'static str] {
+            &[]
+        }
+        fn evaluate_series(
+            &self,
+            _symbol: &str,
+            _timeframe: Timeframe,
+            candles: &[Candle],
+            shared_catalog: Option<&PrecomputedCatalogMatrix>,
+            active_rule_mask: u64,
+            _dials: &[f64],
+        ) -> SandboxSignalSeries {
+            let clause = SignalClause {
+                catalog_id: "technical.macd_bull_cross".to_owned(),
+                predicate: SignalPredicate::BoolIs(true),
+                direction_filter: None,
+            };
+            let owned_mat;
+            let mat = match shared_catalog {
+                Some(m) => m,
+                None => {
+                    owned_mat = PrecomputedCatalogMatrix::compute(candles);
+                    &owned_mat
+                }
+            };
+            let enabled = (active_rule_mask & 1) != 0;
+            let bars = (0..candles.len())
+                .map(|i| SandboxBarSignal {
+                    long_entry: enabled && evaluate_signal_clause_at(&clause, mat, i),
+                    short_entry: false,
+                    long_exit: false,
+                    short_exit: false,
+                    size_multiplier: 1.0,
+                    tp_scale_multiplier: 1.0,
+                    diagnostic_score: 50.0,
+                })
+                .collect();
+            SandboxSignalSeries { bars }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("deep_split_parity.db");
+    let num_days = 320_usize;
+    let base_day = days_from_civil(2022, 1, 3);
+
+    // Build a deep-split HOSE stock (`HOSE:FPT`) whose `1D splits` price is `2,400..4,300 VND` (`< 5,000 VND`),
+    // while its actual historical `1D unadjusted` price is `15x` higher (`36,000..64,500 VND` -> 50/100 VND tick!).
+    let mut rng = SplitMix64::new(0xD33B_5917_2024_F970);
+    let mut vni_bars = Vec::with_capacity(num_days);
+    let mut split_bars = Vec::with_capacity(num_days);
+    let mut unadj_bars = Vec::with_capacity(num_days);
+    let mut adj_px = 2_800.0_f64;
+    let split_factor = 15.0_f64;
+    let mut cal_off = 0_i64;
+
+    while split_bars.len() < num_days {
+        let d = base_day + cal_off;
+        cal_off += 1;
+        let dow = (d + 4).rem_euclid(7);
+        if dow == 0 || dow == 6 {
+            continue;
+        }
+        let i = split_bars.len();
+        let ts_ms = d * 86_400_000;
+        let v_px = 1_100.0 + (i as f64) * 0.9;
+        vni_bars.push(OhlcvBar {
+            timestamp: ts_ms,
+            open: v_px * 0.998,
+            high: v_px * 1.006,
+            low: v_px * 0.994,
+            close: v_px,
+            volume: 600_000_000.0,
+            turnover: v_px * 1_000.0 * 600_000_000.0,
+        });
+
+        let u = ((rng.next_u64() >> 11) as f64) / ((1_u64 << 53) as f64) - 0.48;
+        let wave = ((i as f64) * 0.14).sin() * 0.024;
+        let ret = (wave + u * 0.016).clamp(-0.055, 0.058);
+        let open = adj_px;
+        let close = (open * (1.0 + ret)).clamp(2_200.0, 4_600.0);
+        let high = open.max(close) * 1.012;
+        let low = open.min(close) * 0.988;
+        adj_px = close;
+        let unadj_vol = 1_500_000.0;
+        let adj_vol = unadj_vol * split_factor;
+
+        split_bars.push(OhlcvBar {
+            timestamp: ts_ms,
+            open,
+            high,
+            low,
+            close,
+            volume: adj_vol,
+            turnover: close * adj_vol,
+        });
+        unadj_bars.push(OhlcvBar {
+            timestamp: ts_ms,
+            open: open * split_factor,
+            high: high * split_factor,
+            low: low * split_factor,
+            close: close * split_factor,
+            volume: unadj_vol,
+            turnover: (close * split_factor) * unadj_vol,
+        });
+    }
+
+    {
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let vni_key = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits),
+                &vni_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_key, Interval::D1, Adjustment::Unadjusted),
+                &vni_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+        let fpt_key = SymbolKey::new("HOSE", "FPT").unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_key, Interval::D1, Adjustment::Splits),
+                &split_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_key, Interval::D1, Adjustment::Unadjusted),
+                &unadj_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+    }
+
+    let vault = LabDataVault::open_cash_discovery(&db_path, None).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, false);
+
+    let mut reg = SandboxRegistry::with_builtins();
+    reg.register(Arc::new(MirrorMacdCrossSandboxPlugin));
+    let pl = reg.get("mirror_macd_cross_unadj_parity").unwrap();
+
+    let sandbox_toml = r#"
+schema_version = 1
+lineage_id = "test_sandbox_unadj_parity"
+family_slug = "test_unadj_parity"
+title_vi = "Sandbox Unadjusted Tick Parity"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Phase 1 Parity Test"
+economic_rationale_vi = "Kiểm chứng khớp lệnh 1D unadjusted giữa Sandbox và Declarative."
+baseline_preset = "B0"
+sandbox_plugin = "mirror_macd_cross_unadj_parity"
+exit_mode = "canonical_single_lot"
+use_vnindex_gate = true
+
+[universe]
+track = "vn_cash_equities"
+timeframe = "1D"
+pit_tier_scope = "PIT_DT1_DT2"
+discovery_wfo_window = ["2022-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#;
+
+    let decl_toml = r#"
+schema_version = 1
+lineage_id = "test_decl_unadj_parity"
+family_slug = "test_unadj_parity"
+title_vi = "Declarative Unadjusted Tick Parity"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Phase 1 Parity Test"
+economic_rationale_vi = "Kiểm chứng khớp lệnh 1D unadjusted giữa Sandbox và Declarative."
+baseline_preset = "B0"
+custom_signal_clauses = ["technical.macd_bull_cross"]
+exit_mode = "canonical_single_lot"
+use_vnindex_gate = true
+
+[universe]
+track = "vn_cash_equities"
+timeframe = "1D"
+pit_tier_scope = "PIT_DT1_DT2"
+discovery_wfo_window = ["2022-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#;
+
+    let loaded_sb = crate::spec::ExperimentSpecV1::parse_str(sandbox_toml, &[]).unwrap();
+    let loaded_dc = crate::spec::ExperimentSpecV1::parse_str(decl_toml, &[]).unwrap();
+    let start_sec = days_from_civil(2022, 1, 1) * 86_400;
+    let end_sec = days_from_civil(2024, 12, 31) * 86_400;
+
+    let eval_sb = uni.evaluate_variant(
+        &loaded_sb,
+        Some(pl.as_ref()),
+        &[],
+        &std::collections::BTreeMap::new(),
+        1,
+        start_sec,
+        end_sec,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        10.0,
+    );
+    let eval_dc = uni.evaluate_variant(
+        &loaded_dc,
+        None,
+        &[],
+        &std::collections::BTreeMap::new(),
+        1,
+        start_sec,
+        end_sec,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        10.0,
+    );
+
+    assert!(
+        eval_sb.num_trades >= 3,
+        "Expected >= 3 executed trades on deep-split stock, got {}",
+        eval_sb.num_trades
+    );
+    assert_eq!(
+        eval_sb.num_trades, eval_dc.num_trades,
+        "Sandbox ({}) and Declarative ({}) trade counts must match identically",
+        eval_sb.num_trades, eval_dc.num_trades
+    );
+    let cagr_drift = (eval_sb.cagr_pct - eval_dc.cagr_pct).abs();
+    assert!(
+        cagr_drift < 0.01,
+        "Expected |ΔCAGR| < 0.01% between Sandbox ({:.6}%) and Declarative ({:.6}%), got {:.6}%",
+        eval_sb.cagr_pct,
+        eval_dc.cagr_pct,
+        cagr_drift
+    );
+}
+
+// ============================================================================
+// Sumi v4 Mandatory Test #6:
+// `test_portfolio_allocator_priority_tie_breaker_and_zero_byte_sqlite_mutation`
+// ============================================================================
+#[test]
+fn test_portfolio_allocator_priority_tie_breaker_and_zero_byte_sqlite_mutation() {
+    struct PriorityTieBreakTestPlugin;
+    impl SandboxHypothesis for PriorityTieBreakTestPlugin {
+        fn plugin_id(&self) -> &'static str {
+            "priority_tie_break_test_plugin"
+        }
+        fn description_vi(&self) -> &'static str {
+            "Phát tín hiệu đồng thời cho AAA (PIT rank #1, score=25), BBB (PIT rank #2, score=NaN->0), CCC (PIT rank #3, score=92) để kiểm định Tie-Breaker"
+        }
+        fn rule_components(&self) -> &[&'static str] {
+            &["R1"]
+        }
+        fn dial_names(&self) -> &[&'static str] {
+            &[]
+        }
+        fn evaluate_series(
+            &self,
+            symbol: &str,
+            _timeframe: Timeframe,
+            candles: &[Candle],
+            _shared_catalog: Option<&PrecomputedCatalogMatrix>,
+            _active_rule_mask: u64,
+            _dials: &[f64],
+        ) -> SandboxSignalSeries {
+            let score = match symbol {
+                "CCC" | "HOSE:CCC" => 92.0,
+                "AAA" | "HOSE:AAA" => 25.0,
+                _ => f64::NAN, // must sanitize to 0.0 without panicking!
+            };
+            let bars = (0..candles.len())
+                .map(|i| SandboxBarSignal {
+                    long_entry: i == 180,
+                    short_entry: false,
+                    long_exit: i == 190,
+                    short_exit: false,
+                    size_multiplier: 1.0,
+                    tp_scale_multiplier: 1.0,
+                    diagnostic_score: score,
+                })
+                .collect();
+            SandboxSignalSeries { bars }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("tie_breaker_readonly.db");
+    let n_bars = 240_usize;
+    let vni = build_synthetic_equity_candles((2022, 6, 1), n_bars, 101);
+    // Give AAA the largest VND turnover (PIT rank #1), BBB middle turnover (PIT rank #2), CCC smallest turnover (PIT rank #3, still > 30B VND/day -> PIT DT1/DT2),
+    // and distinct deterministic gains on bars 181..=191 (`CCC` +16%, `AAA` +2%) so the funded ticker is unmistakable!
+    let mut aaa = build_synthetic_equity_candles((2022, 6, 1), n_bars, 202);
+    let mut bbb = build_synthetic_equity_candles((2022, 6, 1), n_bars, 303);
+    let mut ccc = build_synthetic_equity_candles((2022, 6, 1), n_bars, 404);
+    for c in &mut aaa {
+        c.open *= 1_000.0;
+        c.high *= 1_000.0;
+        c.low *= 1_000.0;
+        c.close *= 1_000.0;
+        c.volume = 5_000_000.0; // ~140B VND/day -> PIT Rank #1
+    }
+    for c in &mut bbb {
+        c.open *= 1_000.0;
+        c.high *= 1_000.0;
+        c.low *= 1_000.0;
+        c.close *= 1_000.0;
+        c.volume = 2_500_000.0; // ~70B VND/day -> PIT Rank #2
+    }
+    for c in &mut ccc {
+        c.open *= 1_000.0;
+        c.high *= 1_000.0;
+        c.low *= 1_000.0;
+        c.close *= 1_000.0;
+        c.volume = 1_200_000.0; // ~33B VND/day -> PIT Rank #3
+    }
+    let base_ccc = ccc[180].close;
+    let base_aaa = aaa[180].close;
+    for i in 181..=191 {
+        let step = (i - 180) as f64;
+        ccc[i].open = base_ccc * (1.0 + 0.015 * (step - 1.0));
+        ccc[i].close = base_ccc * (1.0 + 0.015 * step);
+        ccc[i].high = ccc[i].close * 1.005;
+        ccc[i].low = ccc[i].open * 0.995;
+
+        aaa[i].open = base_aaa * (1.0 + 0.002 * (step - 1.0));
+        aaa[i].close = base_aaa * (1.0 + 0.002 * step);
+        aaa[i].high = aaa[i].close * 1.004;
+        aaa[i].low = aaa[i].open * 0.996;
+    }
+
+    seed_checkpointed_test_sqlite(
+        &db_path,
+        &[
+            ("HOSE", "VNINDEX", vni),
+            ("HOSE", "AAA", aaa),
+            ("HOSE", "BBB", bbb),
+            ("HOSE", "CCC", ccc),
+        ],
+        false,
+    );
+
+    let bytes_before = fs::read(&db_path).unwrap();
+    let sha_before = sha256_hex(&bytes_before);
+
+    let vault =
+        LabDataVault::open_cash_discovery(&db_path, Some(SEALED_EQUITY_HOLDOUT_START_MS)).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, false);
+
+    let mut reg = SandboxRegistry::with_builtins();
+    reg.register(Arc::new(PriorityTieBreakTestPlugin));
+    let pl = reg.get("priority_tie_break_test_plugin").unwrap();
+
+    let spec_1slot = r#"
+schema_version = 1
+lineage_id = "test_tie_breaker_1slot"
+family_slug = "test_tie_breaker"
+title_vi = "1-Slot Priority Tie-Breaker"
+role = "standalone_benchmark"
+
+[hypothesis]
+inspired_by_source = "Phase 1 Tie-Breaker Test"
+economic_rationale_vi = "Kiểm chứng ưu tiên signal_priority_score DESC trước pit_rank_at_entry ASC."
+baseline_preset = "B0"
+sandbox_plugin = "priority_tie_break_test_plugin"
+exit_mode = "native_playbook"
+use_vnindex_gate = false
+max_active_slots = 1
+slot_nav_pct = 50.0
+
+[universe]
+track = "vn_cash_equities"
+timeframe = "1D"
+pit_tier_scope = "PIT_DT1_DT2"
+discovery_wfo_window = ["2023-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+"#;
+    let loaded = crate::spec::ExperimentSpecV1::parse_str(spec_1slot, &[]).unwrap();
+    let eval = uni.evaluate_variant(
+        &loaded,
+        Some(pl.as_ref()),
+        &[],
+        &std::collections::BTreeMap::new(),
+        1,
+        days_from_civil(2023, 1, 1) * 86_400,
+        days_from_civil(2024, 12, 31) * 86_400,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        5.0,
+    );
+
+    // 3 stocks signaled on bar 70, `max_active_slots = 1` -> exactly 1 funded (`CCC`, score=92, +15% trade on 50% NAV -> > +6% portfolio return) and 2 rejected!
+    assert_eq!(eval.trade_level.num_signal_trades, 3);
+    assert_eq!(eval.num_trades, 1);
+    assert_eq!(eval.slot_rejected_trades, 2);
+    assert_eq!(eval.max_active_slots, 1);
+    assert!(
+        eval.total_return_pct > 5.0,
+        "Expected CCC (score=92.0, portfolio return > +5%) to beat AAA (PIT rank #1, score=25.0, portfolio return < +1.5%), got {:.2}%",
+        eval.total_return_pct
+    );
+
+    // (2) Verify 0-byte & bit-exact SHA-256 immutability on the test SQLite database (and zero WAL/SHM sidecars!)
+    let bytes_after = fs::read(&db_path).unwrap();
+    let sha_after = sha256_hex(&bytes_after);
+    assert_eq!(bytes_before.len(), bytes_after.len());
+    assert_eq!(
+        sha_before, sha_after,
+        "SQLite bytes mutated during read-only evaluation!"
+    );
+    assert!(!tmp.path().join("tie_breaker_readonly.db-wal").exists());
+    assert!(!tmp.path().join("tie_breaker_readonly.db-shm").exists());
+
+    // (3) If active `sumi_market.db` and `research/quant-lab` ledger exist, verify bit-exact SHA-256 immutability
+    // BEFORE and AFTER opening `prod_db` directly through `LabDataVault::open_cash_discovery` & `0` HoldoutUnsealed events!
+    fn sha256_file_streamed(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut f = fs::File::open(path).unwrap();
+        let mut hasher = Sha256::new();
+        let mut buf = [0_u8; 65_536];
+        loop {
+            let n = f.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    let prod_db = sumi_data::paths::sumi_data_dir().join("sumi_market.db");
+    if prod_db.is_file() && std::env::var_os("SUMI_DATA_DIR").is_none() {
+        let meta_before = fs::metadata(&prod_db).unwrap();
+        assert_eq!(
+            meta_before.len(),
+            464_125_952,
+            "host sumi_market.db byte size must remain 464,125,952"
+        );
+        let sha_prod_before = sha256_file_streamed(&prod_db);
+        // Exercise read-only zero-mutation SQLite open directly on `prod_db` (strictly `< 2025-01-01` discovery boundary)
+        let ro_conn = sumi_data::open_sqlite_readonly_zero_mutation(&prod_db, 5_000).unwrap();
+        let vni_cnt: i64 = ro_conn
+            .query_row(
+                "SELECT COUNT(*) FROM bars WHERE symbol = 'VNINDEX' AND interval = '1D' AND timestamp_ms < 1735689600000",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(vni_cnt > 3_000);
+        drop(ro_conn);
+        let meta_after = fs::metadata(&prod_db).unwrap();
+        let sha_prod_after = sha256_file_streamed(&prod_db);
+        assert_eq!(meta_before.len(), meta_after.len());
+        assert_eq!(
+            sha_prod_before, sha_prod_after,
+            "host sumi_market.db SHA-256 mutated during read-only inspection!"
+        );
+    }
+    let quant_lab_dir = Path::new("/Users/mizuhara/workspace/research/quant-lab");
+    if quant_lab_dir.join("ledger/research_ledger.jsonl").is_file() {
+        let summary = cmd_ledger(Some(quant_lab_dir), None, None).unwrap();
+        assert!(
+            summary.chain_valid,
+            "Quant Lab SHA-256 ledger chain must be valid"
+        );
+        let contaminated_count = summary
+            .entries
+            .iter()
+            .filter(|e| e.payload.contaminated_holdout)
+            .count();
+        assert_eq!(
+            contaminated_count, 0,
+            "Quant Lab research_ledger.jsonl MUST have 0 contaminated_holdout == true events"
+        );
+    }
+}
+
+#[test]
+fn test_v411_multi_sleeve_30_cut_prefix_and_uncompressed_slot_deployed_nav_pct() {
+    // (1) Verify Gate 0 30-cut causal prefix invariance (including `SandboxSleeveBarMeta`) across all Sumi v4.1.1 plugins
+    let n = 140_usize;
+    let mut candles = Vec::with_capacity(n);
+    let mut vni = Vec::with_capacity(n);
+    let mut px = 22_000.0_f64;
+    let mut vpx = 1_100.0_f64;
+    for i in 0..n {
+        let ts = (17_500_i64 + i as i64) * 86_400;
+        px *= 1.003 + ((i as f64) * 0.23).sin() * 0.014;
+        vpx *= 1.001 + ((i as f64) * 0.11).cos() * 0.006;
+        candles.push(Candle {
+            timestamp: ts,
+            date_label: format!("S{i:03}"),
+            open: px * 0.994,
+            high: px * 1.012,
+            low: px * 0.986,
+            close: px,
+            volume: 800_000.0 + ((i % 5) as f64) * 90_000.0,
+        });
+        vni.push(Candle {
+            timestamp: ts,
+            date_label: format!("V{i:03}"),
+            open: vpx * 0.997,
+            high: vpx * 1.005,
+            low: vpx * 0.994,
+            close: vpx,
+            volume: 450_000_000.0,
+        });
+    }
+
+    let reg = SandboxRegistry::with_builtins();
+    for (id, mask, dials) in [
+        ("native_bb_v41_tier1_filter", 1_u64, &[0.75, 1.25][..]),
+        ("cand_v4_1_pa_flipzone_vp", 7_u64, &[0.75, 1.25][..]),
+        ("cand_v4_2_pure_ichimoku", 3_u64, &[1.0, 1.20][..]),
+        ("cand_v4_3_classical_pullback", 3_u64, &[7.0, 0.0][..]),
+        ("portfolio_v4_12_pa_ichimoku", 3_u64, &[1.0, 0.75][..]),
+        ("portfolio_v4_123_full_trio", 7_u64, &[1.0, 0.0][..]),
+    ] {
+        let pl = reg.get(id).expect("registered v4 plugin");
+        let cuts = crate::sandbox::verify_30_cut_causal_prefix_with_unadjusted(
+            pl.as_ref(),
+            "HOSE:FPT",
+            sumi_core::data::Timeframe::D1,
+            &candles,
+            Some(&candles),
+            Some(&vni),
+            mask,
+            dials,
+            0x2026_0411,
+        )
+        .unwrap();
+        assert_eq!(cuts, 30, "Expected 30 verified causal cuts on {id}");
+    }
+
+    // (2) Verify `compute_deployed_equity_pct_from_curve` reflects exact `12.5%` single-slot allocation (`0` 7.2/RV20 compression)
+    let curve = vec![
+        sumi_core::backtest::BacktestEquityPoint {
+            bar_index: 0,
+            timestamp: 1_700_000_000,
+            equity: 1_000_000_000.0,
+            cash: 875_000_000.0,
+            drawdown_abs: 0.0,
+            underwater_pct: 0.0,
+            position_qty: 1.0,
+        },
+        sumi_core::backtest::BacktestEquityPoint {
+            bar_index: 1,
+            timestamp: 1_700_086_400,
+            equity: 1_000_000_000.0,
+            cash: 750_000_000.0,
+            drawdown_abs: 0.0,
+            underwater_pct: 0.0,
+            position_qty: 2.0,
+        },
+    ];
+    let dep = crate::ablation::VariantEvalSummary::compute_deployed_equity_pct_from_curve(&curve);
+    assert!(
+        (dep - 18.75).abs() < 1.0e-9,
+        "Expected exact 18.75% average deployed equity NAV pct (12.5% & 25.0%), got {dep}"
+    );
+}
