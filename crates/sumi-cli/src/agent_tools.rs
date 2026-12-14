@@ -85,9 +85,12 @@ pub fn parse_symbol_key_flexible(raw: &str) -> Result<SymbolKey, String> {
 
 pub fn parse_preset_flexible(raw: &str) -> StrategyPresetKind {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "sumi_v4" | "sumi_v4_pa_vp_vpa" | "cand_v4_1_pa_flipzone_vp" | "sumiv4paflipzonevp" => {
-            StrategyPresetKind::SumiV4PaFlipzoneVp
-        }
+        "sumi_v4"
+        | "m2_m3"
+        | "sumi_v4_m2_m3"
+        | "sumi_v4_pa_vp_vpa"
+        | "cand_v4_1_pa_flipzone_vp"
+        | "sumiv4paflipzonevp" => StrategyPresetKind::SumiV4PaFlipzoneVp,
         "s1" | "qmv_s1" | "qmvsupportvpa" => StrategyPresetKind::QmvSupportVpa,
         "s2" | "qmv_s2" | "qmvsafebottomdiv" => StrategyPresetKind::QmvSafeBottomDiv,
         "s3" | "qmv_s3" | "qmvichimokuv7" => StrategyPresetKind::QmvIchimokuV7,
@@ -106,7 +109,7 @@ pub fn parse_preset_flexible(raw: &str) -> StrategyPresetKind {
         "macd" | "macdmomentum" => StrategyPresetKind::MacdMomentum,
         "bb_squeeze" | "bollingersqueezebreakout" => StrategyPresetKind::BollingerSqueezeBreakout,
         "donchian_atr" | "donchianatrbreakout" => StrategyPresetKind::DonchianAtrBreakout,
-        _ => StrategyPresetKind::UnifiedTamHop123Bo,
+        _ => StrategyPresetKind::SumiV4PaFlipzoneVp,
     }
 }
 
@@ -718,7 +721,7 @@ pub fn build_advisor_context_and_diagnosis(
 ) -> Result<(Value, OfflineAdvisorContext), String> {
     let sym = parse_symbol_key_flexible(ticker_raw)?;
     let store = open_market_store(market_db_override);
-    let (candles, unadj_close) =
+    let (mut candles, unadj_close) =
         load_causal_candles(store.as_ref(), &sym, interval_str, as_of, 1_000);
     if candles.len() < 15 {
         return Err(format!(
@@ -727,10 +730,29 @@ pub fn build_advisor_context_and_diagnosis(
             sym.ticker()
         ));
     }
-    let bench_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
-    let (bench_candles, _) = load_causal_candles(store.as_ref(), &bench_sym, "1D", as_of, 1_000);
     let (_, limit_pct, is_deriv_t0) = venue_for_symbol(&sym);
     let blind_mode = blind_alias.is_some();
+    if blind_mode {
+        let base_p = candles
+            .first()
+            .map(|c| if c.open > 0.0 { c.open } else { c.close })
+            .unwrap_or(100.0)
+            .max(1.0e-9);
+        let scale = 100.0 / base_p;
+        for (idx, c) in candles.iter_mut().enumerate() {
+            c.open *= scale;
+            c.high *= scale;
+            c.low *= scale;
+            c.close *= scale;
+            c.date_label = format!("B{idx:04}");
+        }
+    }
+    let bench_candles = if blind_mode {
+        Vec::new()
+    } else {
+        let bench_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        load_causal_candles(store.as_ref(), &bench_sym, "1D", as_of, 1_000).0
+    };
 
     let known_tier = if blind_mode || is_deriv_t0 {
         None
@@ -755,7 +777,7 @@ pub fn build_advisor_context_and_diagnosis(
         &candles,
         raw_unadj_d1.as_deref().map(Vec::as_slice),
         (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
-        unadj_close,
+        if blind_mode { None } else { unadj_close },
         if blind_mode { 0.0 } else { limit_pct },
         known_tier,
         is_deriv_t0,
@@ -776,6 +798,8 @@ pub fn build_advisor_context_and_diagnosis(
     // Corporate safety, Beneish M-Score & Authentic Yumeko `qmv_real` Blackbox upgrade (masked in `blind_mode`!)
     let mut blackbox_provenance = if blind_mode {
         "blind_normalized".to_owned()
+    } else if !is_deriv_t0 && diag.sumi_v4_signature.is_some() {
+        "sumi_native_bb_v41".to_owned()
     } else {
         diag.blackbox_proxy_reliability
             .provenance_code_when_proxy()
@@ -946,55 +970,85 @@ pub fn build_advisor_context_and_diagnosis(
     };
 
     let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
-    let (entry_px, sl_px, tp1_px, tp2_px) = if let Some(bo) = diag.pa_nukida.active_123bo {
-        let one_r = bo.one_r.max(last_px * 0.015).min(last_px * 0.075);
-        if rec_side == "SHORT" {
-            (
-                bo.touch_line,
-                bo.stop_loss.min(bo.touch_line * 1.075),
-                (bo.touch_line - swing_r * one_r).max(0.1),
-                (bo.touch_line - (swing_r + 1.0) * one_r).max(0.1),
-            )
-        } else {
-            (
-                bo.touch_line,
-                bo.stop_loss.max(bo.touch_line * 0.925),
-                bo.touch_line + swing_r * one_r,
-                bo.touch_line + (swing_r + 1.0) * one_r,
-            )
-        }
-    } else {
-        let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.96);
-        if rec_side == "SHORT" {
-            let sl = kl.max(last_px * 1.02).min(last_px * 1.075);
-            let r = (sl - last_px).max(last_px * 0.01);
-            (
-                last_px,
-                sl,
-                (last_px - swing_r * r).max(0.1),
-                (last_px - (swing_r + 1.0) * r).max(0.1),
-            )
-        } else {
-            // Bottleneck #6 Fix: Guarantee `eff_sl < entry_ref` even when `WAIT_LIMIT` places `entry_ref = kl` in `[0.90, 0.9065] * last_px`!
-            let entry_ref = if rec_side == "WAIT_LIMIT" && kl < last_px && kl > last_px * 0.90 {
-                kl
+    let (entry_px, sl_px, tp1_px, tp2_px) =
+        if is_deriv_t0 && let Some(bo) = diag.pa_nukida.active_123bo {
+            let one_r = bo.one_r.max(last_px * 0.015).min(last_px * 0.075);
+            if rec_side == "SHORT" {
+                (
+                    bo.touch_line,
+                    bo.stop_loss.min(bo.touch_line * 1.075),
+                    (bo.touch_line - swing_r * one_r).max(0.1),
+                    (bo.touch_line - (swing_r + 1.0) * one_r).max(0.1),
+                )
+            } else {
+                (
+                    bo.touch_line,
+                    bo.stop_loss.max(bo.touch_line * 0.925),
+                    bo.touch_line + swing_r * one_r,
+                    bo.touch_line + (swing_r + 1.0) * one_r,
+                )
+            }
+        } else if !is_deriv_t0 && let Some(ref sig) = diag.sumi_v4_signature {
+            let fz = sig
+                .flip_zone_price
+                .or(diag.pa_medio.imp_keylevel)
+                .unwrap_or(last_px * 0.96);
+            let entry_ref = if sig.buy_signal.is_actionable_entry() && sig.recommended_entry > 0.0 {
+                sig.recommended_entry
+            } else if rec_side == "WAIT_LIMIT" && fz < last_px && fz > last_px * 0.90 {
+                fz
+            } else if sig.recommended_entry > 0.0 {
+                sig.recommended_entry
             } else {
                 last_px
             };
-            let eff_sl = if entry_ref < last_px {
-                (entry_ref * 0.95).clamp(entry_ref * 0.925, entry_ref * 0.975)
+            let raw_sl = sig
+                .recommended_stop_loss
+                .unwrap_or_else(|| (fz * 0.985).min(entry_ref * 0.955));
+            let eff_sl = if raw_sl < entry_ref && raw_sl >= entry_ref * 0.90 {
+                raw_sl
             } else {
-                kl.min(entry_ref * 0.965).max(entry_ref * 0.925)
+                (entry_ref * 0.95).clamp(entry_ref * 0.92, entry_ref * 0.98)
             };
             let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
-            (
-                entry_ref,
-                eff_sl,
-                entry_ref + swing_r * r,
-                entry_ref + (swing_r + 1.0) * r,
-            )
-        }
-    };
+            let tp1 = sig
+                .recommended_target_hvn
+                .filter(|&h| h > entry_ref + 0.5 * r)
+                .unwrap_or(entry_ref + swing_r * r);
+            let tp2 = (tp1 + r).max(entry_ref + (swing_r + 1.0) * r);
+            (entry_ref, eff_sl, tp1, tp2)
+        } else {
+            let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.96);
+            if rec_side == "SHORT" {
+                let sl = kl.max(last_px * 1.02).min(last_px * 1.075);
+                let r = (sl - last_px).max(last_px * 0.01);
+                (
+                    last_px,
+                    sl,
+                    (last_px - swing_r * r).max(0.1),
+                    (last_px - (swing_r + 1.0) * r).max(0.1),
+                )
+            } else {
+                // Bottleneck #6 Fix: Guarantee `eff_sl < entry_ref` even when `WAIT_LIMIT` places `entry_ref = kl` in `[0.90, 0.9065] * last_px`!
+                let entry_ref = if rec_side == "WAIT_LIMIT" && kl < last_px && kl > last_px * 0.90 {
+                    kl
+                } else {
+                    last_px
+                };
+                let eff_sl = if entry_ref < last_px {
+                    (entry_ref * 0.95).clamp(entry_ref * 0.925, entry_ref * 0.975)
+                } else {
+                    kl.min(entry_ref * 0.965).max(entry_ref * 0.925)
+                };
+                let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
+                (
+                    entry_ref,
+                    eff_sl,
+                    entry_ref + swing_r * r,
+                    entry_ref + (swing_r + 1.0) * r,
+                )
+            }
+        };
 
     let risk_dist = (entry_px - sl_px).abs().max(1e-6);
     let causal_rr = ((tp1_px - entry_px).abs() / risk_dist).max(0.1);
@@ -1009,7 +1063,7 @@ pub fn build_advisor_context_and_diagnosis(
             .recommended_playbooks
             .first()
             .cloned()
-            .unwrap_or_else(|| "S10".to_owned())
+            .unwrap_or_else(|| "SUMI_V4".to_owned())
     };
 
     let nukida_summary = diag.pa_nukida.active_123bo.map(|bo| {
@@ -1023,6 +1077,22 @@ pub fn build_advisor_context_and_diagnosis(
             bo.direction, finger_lbl, bo.touch_line, bo.stop_loss, diag.pa_nukida.room_to_opp_r
         )
     });
+    let advisor_trigger_summary = if is_deriv_t0 {
+        nukida_summary.clone()
+    } else {
+        diag.sumi_v4_signature.as_ref().map(|sig| {
+            format!(
+                "{} · Ưu tiên {:.0}/100{}",
+                sig.buy_signal.label_with_qmv_equiv_vi(),
+                sig.priority_score,
+                if sig.vp60_valid && sig.vp60_next_hvn_above.is_none() {
+                    " · Thoáng cản (Open Air)"
+                } else {
+                    ""
+                }
+            )
+        })
+    };
 
     let exp_label = if blind_mode {
         "Khóa Ẩn Danh Phòng Thi Mù".to_owned()
@@ -1047,16 +1117,35 @@ pub fn build_advisor_context_and_diagnosis(
         blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
         vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
         medio_trend_label: format!("{:?}", diag.pa_medio.trend),
-        medio_keylevel: diag.pa_medio.imp_keylevel,
+        medio_keylevel: if is_deriv_t0 {
+            diag.pa_medio.imp_keylevel
+        } else {
+            diag.sumi_v4_signature
+                .as_ref()
+                .and_then(|s| s.flip_zone_price)
+                .or(diag.pa_medio.imp_keylevel)
+        },
         medio_diamond: diag.pa_medio.diamond_confluence,
         medio_no_mans_land: diag.pa_medio.in_no_mans_land,
         medio_paradox_th4: diag.pa_medio.late_trend_paradox_warning,
-        nukida_active_summary: nukida_summary.clone(),
-        nukida_touch_line: diag.pa_nukida.active_123bo.map(|b| b.touch_line),
-        nukida_score_pct: ((diag.pa_nukida.internal_factor_bits.count_ones()
-            + diag.pa_nukida.external_factor_bits.count_ones()) as f64
-            / 13.0)
-            * 100.0,
+        nukida_active_summary: advisor_trigger_summary,
+        nukida_touch_line: if is_deriv_t0 {
+            diag.pa_nukida.active_123bo.map(|b| b.touch_line)
+        } else {
+            diag.sumi_v4_signature
+                .as_ref()
+                .and_then(|s| s.flip_zone_price.or(s.vp60_vah))
+        },
+        nukida_score_pct: if is_deriv_t0 {
+            ((diag.pa_nukida.internal_factor_bits.count_ones()
+                + diag.pa_nukida.external_factor_bits.count_ones()) as f64
+                / 13.0)
+                * 100.0
+        } else {
+            diag.sumi_v4_signature
+                .as_ref()
+                .map_or(50.0, |s| s.priority_score)
+        },
         recommended_playbook: rec_pb.clone(),
         recommended_side: rec_side.clone(),
         entry_price: entry_px,
@@ -1111,6 +1200,7 @@ pub fn build_advisor_context_and_diagnosis(
             "wickSweepPenalty": diag.pa_nukida.wick_sweep_penalty,
             "counterTrendFingerAllowed": diag.pa_nukida.counter_trend_finger_allowed,
         },
+        "sumiV4Signature": diag.sumi_v4_signature,
         "recommendedSetup": {
             "playbook": rec_pb,
             "side": rec_side,
@@ -1171,7 +1261,7 @@ pub fn run_autonomous_dojo_sparring(
 ) -> Result<AutonomousDojoSparringReport, String> {
     let store = open_market_store(market_db_override)
         .ok_or_else(|| "Không mở được sumi_market.db để chạy Dojo Sparring".to_owned())?;
-    let theme = DojoScenarioTheme::from_slug(theme_slug.unwrap_or("unified_tam_hop_123bo"));
+    let theme = DojoScenarioTheme::from_slug(theme_slug.unwrap_or("pa_medio_pullback_choch"));
     let count = scenario_count.clamp(1, 15);
 
     let candidates: Vec<String> = if let Some(tk) = ticker_filter.filter(|s| !s.trim().is_empty()) {
@@ -1229,11 +1319,9 @@ pub fn run_autonomous_dojo_sparring(
             // Simulate strictly on the Dojo window `[0 ..= forward_end]` starting trades only `>= cut_idx`
             let window = &candles[..=forward_end];
             let mut bt_cfg = BacktestConfig::for_qmv_playbook(
-                StrategyPresetKind::UnifiedTamHop123Bo,
+                StrategyPresetKind::SumiV4PaFlipzoneVp,
                 500_000_000.0,
             );
-            bt_cfg.risk.min_pretrade_rr = Some(1.05);
-            bt_cfg.risk.setup_time_stop_bars = Some(4);
             attach_vn_daily_context_from_store(
                 Some(&store),
                 &sym,
@@ -1315,7 +1403,7 @@ pub fn run_autonomous_dojo_sparring(
                     symbol: sym.ticker(),
                     interval: "1D".to_owned(),
                     decision_date: cut_date.clone(),
-                    strategy_id: "S10".to_owned(),
+                    strategy_id: "SUMI_V4".to_owned(),
                     stance: if dojo_trades.is_empty() {
                         "WATCH".to_owned()
                     } else {
@@ -1519,7 +1607,7 @@ pub fn run_autonomous_dojo_sparring(
                 real_ticker: sym.ticker(),
                 theme: theme.slug().to_owned(),
                 cut_date,
-                playbook_used: "S10 (Tam Hợp)".to_owned(),
+                playbook_used: "SUMI_V4 (Flip-Zone × VP60)".to_owned(),
                 trade_count: dojo_trades.len(),
                 net_r_multiple: net_r,
                 discipline_score_100: scorecard.total_score_100,
@@ -2363,6 +2451,33 @@ pub fn dispatch_agent_mcp_tool(
                 (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
                 cutoff_sec,
             );
+            let mut pit_dt12_total = 0usize;
+            let mut pit_dt12_above_sma50 = 0usize;
+            for o in &owned {
+                if matches!(o.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && o.candles.len() >= 50
+                {
+                    pit_dt12_total += 1;
+                    let sma50 = o.candles[o.candles.len() - 50..]
+                        .iter()
+                        .map(|c| c.close)
+                        .sum::<f64>()
+                        / 50.0;
+                    if o.candles.last().is_some_and(|c| c.close >= sma50) {
+                        pit_dt12_above_sma50 += 1;
+                    }
+                }
+            }
+            let pit_breadth_sma50_pct = if pit_dt12_total > 0 {
+                Some((pit_dt12_above_sma50 as f64 / pit_dt12_total as f64) * 100.0)
+            } else if !owned.is_empty() {
+                Some(breadth.bbs50_pct)
+            } else {
+                None
+            };
+            let market_slot_gearbox = sumi_core::indicators::compute_causal_market_slot_gearbox(
+                (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+                pit_breadth_sma50_pct,
+            );
             json!({
                 "advisoryOnly": true,
                 "asOf": as_of,
@@ -2374,6 +2489,7 @@ pub fn dispatch_agent_mcp_tool(
                 "bbs20Pct": breadth.bbs20_pct,
                 "bbs50Pct": breadth.bbs50_pct,
                 "bbs200Pct": breadth.bbs200_pct,
+                "marketSlotGearbox": market_slot_gearbox,
                 "leadingBallId": nine_ball.leading_ball_id,
                 "dt3OverheatWarning": nine_ball.dt3_overheat_warning,
                 "guardChangeRedAlert": nine_ball.guard_change_red_alert,
@@ -2456,6 +2572,28 @@ pub fn dispatch_agent_mcp_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_uppercase();
+            let preset_or_rules = args
+                .get("preset_or_rules")
+                .and_then(Value::as_str)
+                .unwrap_or("sumi_v4")
+                .trim();
+            let rule_norm = preset_or_rules.to_ascii_lowercase();
+            let explicit_catalog_ids: Vec<usize> = preset_or_rules
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|tok| {
+                    let norm_tok = if tok.eq_ignore_ascii_case("sumi_v4.tier1_flow_gate_pass") {
+                        "sumi_v4.tier1_flow_gate"
+                    } else {
+                        tok
+                    };
+                    sumi_core::scanner::SIGNAL_CATALOG.iter().position(|e| {
+                        e.id.eq_ignore_ascii_case(norm_tok)
+                            || e.ast_alias.eq_ignore_ascii_case(norm_tok)
+                    })
+                })
+                .collect();
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -2619,22 +2757,103 @@ pub fn dispatch_agent_mcp_tool(
                     let c60 = rc.candles[n_c.saturating_sub(61)].close.max(1e-6);
                     let rs20 = ((c_now - c20) / c20) - vni_r20;
                     let rs60 = ((c_now - c60) / c60) - vni_r60;
-                    if !matches!(
+                    let vetoed = matches!(
                         diag.action_stance.as_str(),
                         "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM"
-                    ) && (diag.qmv_blackbox.stars >= 3
-                        || diag.pa_nukida.active_123bo.is_some()
-                        || diag.pa_medio.pullback_ended_trigger)
-                        && (rs60 >= -0.02 || rs20 >= 0.0)
-                    {
+                    );
+                    let sig_opt = diag.sumi_v4_signature.as_ref();
+                    let rule_matched = if !explicit_catalog_ids.is_empty() {
+                        let last_i = rc.candles.len() - 1;
+                        let mut lazy_mat: Option<sumi_core::scanner::PrecomputedCatalogMatrix> =
+                            None;
+                        explicit_catalog_ids.iter().all(|&cid| {
+                            let entry = &sumi_core::scanner::SIGNAL_CATALOG[cid];
+                            if entry.id.starts_with("sumi_v4.") {
+                                if rc.candles.len() < entry.warmup_bars {
+                                    return false;
+                                }
+                                let Some(s) = sig_opt else {
+                                    return false;
+                                };
+                                return match entry.id {
+                                    "sumi_v4.tier1_flow_gate" => s.tier1_overall_pass,
+                                    "sumi_v4.native_bb_supply_dryup" => s.supply_dryup_bull,
+                                    "sumi_v4.native_bb_stealth_accum" => s.stealth_accumulation,
+                                    "sumi_v4.m2_breakout_2_3_lvn" => {
+                                        s.buy_signal
+                                            == sumi_core::indicators::SumiV4BuySignalKind::TriggerM2BreakoutLvn
+                                    }
+                                    "sumi_v4.m3_flipzone_retest_2a2" => {
+                                        s.buy_signal
+                                            == sumi_core::indicators::SumiV4BuySignalKind::TriggerM3FlipRetest
+                                    }
+                                    "sumi_v4.retail_fomo_veto_82" => s.retail_fomo_veto,
+                                    _ => false,
+                                };
+                            }
+                            let mat = lazy_mat.get_or_insert_with(|| {
+                                sumi_core::scanner::PrecomputedCatalogMatrix::compute(&rc.candles)
+                            });
+                            mat.point_at(cid, last_i)
+                                .is_some_and(|p| p.quality.is_valid() && p.bool_value == Some(true))
+                        })
+                    } else {
+                        match rule_norm.as_str() {
+                            "m2" | "breakout_lvn" => sig_opt.is_some_and(|s| {
+                                s.buy_signal
+                                    == sumi_core::indicators::SumiV4BuySignalKind::TriggerM2BreakoutLvn
+                            }),
+                            "m3" | "flip_retest" => sig_opt.is_some_and(|s| {
+                                s.buy_signal
+                                    == sumi_core::indicators::SumiV4BuySignalKind::TriggerM3FlipRetest
+                            }),
+                            "m1" | "watch_m1" => sig_opt.is_some_and(|s| {
+                                s.buy_signal
+                                    == sumi_core::indicators::SumiV4BuySignalKind::WatchM1Support
+                            }),
+                            "m2_m3" | "actionable" => {
+                                sig_opt.is_some_and(|s| s.buy_signal.is_actionable_entry())
+                            }
+                            "tier1" | "flow" => sig_opt.is_some_and(|s| s.tier1_overall_pass),
+                            "dryup" | "2a2" => {
+                                sig_opt.is_some_and(|s| s.supply_dryup_bull && s.tier1_overall_pass)
+                            }
+                            "stealth" => sig_opt
+                                .is_some_and(|s| s.stealth_accumulation && s.tier1_overall_pass),
+                            _ => {
+                                !vetoed
+                                    && sig_opt.is_some_and(|s| {
+                                        s.buy_signal.is_actionable_entry()
+                                            || (s.tier1_overall_pass
+                                                && (s.buy_signal
+                                                    == sumi_core::indicators::SumiV4BuySignalKind::WatchM1Support
+                                                    || diag.pa_medio.pullback_ended_trigger
+                                                    || diag.qmv_blackbox.stars >= 3))
+                                    })
+                                    && (rs60 >= -0.02 || rs20 >= 0.0)
+                            }
+                        }
+                    };
+                    if rule_matched {
                         let dt1_bonus = if eff_tier == QmvMoneyTier::Dt1 {
                             10.0
                         } else {
                             0.0
                         };
                         let rs_bonus = (rs60 * 50.0 + rs20 * 35.0).clamp(-10.0, 30.0);
-                        let score = f64::from(diag.qmv_blackbox.stars) * 18.0
-                            + diag.pa_nukida.win_prob_est * 30.0
+                        let trigger_bonus = sig_opt.map_or(0.0, |s| {
+                            if s.buy_signal.is_actionable_entry() {
+                                35.0
+                            } else if s.tier1_overall_pass {
+                                12.0
+                            } else {
+                                0.0
+                            }
+                        });
+                        let prio = sig_opt.map_or(50.0, |s| s.priority_score);
+                        let score = trigger_bonus
+                            + prio * 0.55
+                            + f64::from(diag.qmv_blackbox.stars) * 6.0
                             + dt1_bonus
                             + rs_bonus;
                         hits.push((
@@ -2646,8 +2865,13 @@ pub fn dispatch_agent_mcp_tool(
                                 "stars": diag.qmv_blackbox.stars,
                                 "rs60Pct": (rs60 * 100.0 * 10.0).round() / 10.0,
                                 "stance": diag.action_stance,
+                                "buySignal": sig_opt.map(|s| s.buy_signal),
+                                "qmvSignalEquiv": sig_opt.and_then(|s| s.qmv_webapp_signal_equiv),
+                                "priorityScore": (prio * 10.0).round() / 10.0,
+                                "flipZone": sig_opt.and_then(|s| s.flip_zone_price),
+                                "targetHvn": sig_opt.and_then(|s| s.recommended_target_hvn),
+                                "causalRr": sig_opt.and_then(|s| s.causal_rr_to_hvn).map(|r| (r * 100.0).round() / 100.0),
                                 "medioKeylevel": diag.pa_medio.imp_keylevel,
-                                "has123Bo": diag.pa_nukida.active_123bo.is_some(),
                                 "optimalR": diag.fox_dna.optimal_fixed_r,
                             }),
                         ));
@@ -2659,6 +2883,7 @@ pub fn dispatch_agent_mcp_tool(
             json!({
                 "asOf": as_of,
                 "ballFilter": ball_filter,
+                "presetOrRules": preset_or_rules,
                 "matchedCount": top.len(),
                 "candidates": top,
             })
@@ -2780,12 +3005,12 @@ pub fn dispatch_agent_mcp_tool(
                 .or_else(|| args.get("ticker"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Thiếu tham số `symbol`".to_owned())?;
+            let sym = parse_symbol_key_flexible(sym_raw)?;
+            let (venue, _, is_deriv_t0) = venue_for_symbol(&sym);
             let strategy_id = args
                 .get("strategy_id")
                 .and_then(Value::as_str)
-                .unwrap_or("S10");
-            let sym = parse_symbol_key_flexible(sym_raw)?;
-            let (venue, _, is_deriv_t0) = venue_for_symbol(&sym);
+                .unwrap_or(if is_deriv_t0 { "S11" } else { "SUMI_V4" });
             let side_str = args
                 .get("side")
                 .and_then(Value::as_str)
@@ -2892,7 +3117,7 @@ pub fn dispatch_agent_mcp_tool(
                 .get("playbook")
                 .or_else(|| args.get("playbook_or_rules"))
                 .and_then(Value::as_str)
-                .unwrap_or("S10");
+                .unwrap_or("SUMI_V4");
             let iv = args.get("interval").and_then(Value::as_str).unwrap_or("1D");
             let six_part = args
                 .get("six_part_inventory")
@@ -3430,7 +3655,7 @@ pub fn dispatch_agent_mcp_tool(
                         strategy_id: args
                             .get("strategy_id")
                             .and_then(Value::as_str)
-                            .unwrap_or("S10")
+                            .unwrap_or("SUMI_V4")
                             .to_owned(),
                         stance: args
                             .get("stance")
@@ -3443,7 +3668,7 @@ pub fn dispatch_agent_mcp_tool(
                         thesis_summary: args
                             .get("thesis_summary")
                             .and_then(Value::as_str)
-                            .unwrap_or("Luận điểm Tam Hợp")
+                            .unwrap_or("Luận điểm Phễu 2 Bước Sumi v4 (M2/M3)")
                             .to_owned(),
                         fox_advocate: args
                             .get("fox_advocate")

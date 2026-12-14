@@ -17,7 +17,7 @@ use sumi_core::backtest::{
     QmvRealDailyObs,
 };
 use sumi_core::fox_dna::{
-    apply_live_cand_q_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_for_symbol,
+    apply_live_cand_q_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_with_unadjusted,
 };
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
@@ -655,9 +655,10 @@ impl SumiAgentMemoryStore {
                 "HNX" => 0.10,
                 _ => 0.07,
             };
-            let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+            let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
                 Some(item.symbol.as_str()),
                 &item.candles,
+                (!item.raw_candles.is_empty()).then_some(item.raw_candles.as_slice()),
                 Some(vni_candles.as_slice()),
                 item.raw_px,
                 lim_pct,
@@ -667,10 +668,7 @@ impl SumiAgentMemoryStore {
                 continue;
             };
 
-            let mut prov = diag
-                .blackbox_proxy_reliability
-                .provenance_code_when_proxy()
-                .to_owned();
+            let mut prov = "sumi_native_bb_v41".to_owned();
             if bridge_avail
                 && qmv_real_syms.contains(&sym_upper)
                 && let Ok(td) = bridge.load_topdown_context(&item.symbol, Some(&effective_ymd))
@@ -806,16 +804,33 @@ impl SumiAgentMemoryStore {
                 continue;
             }
 
-            // Non-veto (`9-Ball >= 1/3`): strictly enforce Limit Touch-Line (`<= +0.5%` or Nukida Touch-Line) & SL <= 7.5%
+            // Non-veto (`9-Ball >= 1/3`): strictly seal Sumi v4 Signature (`M2 / M3 / Flip-Zone`) levels & SL <= 7.5%
             let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.6, 2.2);
-            let (entry_px, sl_px, tp1_px) = if let Some(bo) = diag.pa_nukida.active_123bo {
-                let lim = bo.touch_line.min(last_px * 1.005);
-                let sl = bo.stop_loss.max(lim * 0.925).min(lim * 0.98);
+            let is_wait = diag.action_stance == "WAIT_AT_KEYLEVEL";
+            let (entry_px, sl_px, tp1_px) = if let Some(ref sig) = diag.sumi_v4_signature {
+                let fz = sig
+                    .flip_zone_price
+                    .or(diag.pa_medio.imp_keylevel)
+                    .unwrap_or(last_px * 0.955);
+                let lim = if is_wait && fz < last_px && fz > last_px * 0.90 {
+                    fz
+                } else {
+                    sig.recommended_entry.min(last_px * 1.003)
+                };
+                let raw_sl = if is_wait && lim < last_px {
+                    lim * 0.95
+                } else {
+                    sig.recommended_stop_loss.unwrap_or(fz.min(lim * 0.965))
+                };
+                let sl = raw_sl.max(lim * 0.925).min(lim * 0.985);
                 let r = (lim - sl).max(lim * 0.015);
-                (lim, sl, lim + swing_r * r)
+                let tp1 = sig
+                    .recommended_target_hvn
+                    .filter(|&hvn| hvn >= lim + 1.2 * r)
+                    .unwrap_or(lim + swing_r * r);
+                (lim, sl, tp1)
             } else {
                 let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.955);
-                let is_wait = diag.action_stance == "WAIT_AT_KEYLEVEL";
                 let lim = if is_wait && kl < last_px && kl > last_px * 0.91 {
                     kl
                 } else {
@@ -830,19 +845,15 @@ impl SumiAgentMemoryStore {
                 (lim, sl, lim + swing_r * r)
             };
 
-            let verdict_kind = if diag.action_stance == "WAIT_AT_KEYLEVEL" {
+            let verdict_kind = if is_wait {
                 "WAIT_LIMIT"
             } else {
                 "ACTIONABLE_LONG"
             };
             let strat_id = if diag.action_stance == "BOTTOM_PROBE_S2_1_3" {
                 "S2"
-            } else if diag.pa_nukida.active_123bo.is_some() {
-                "S10"
-            } else if diag.qmv_regime_div.ichimoku_v7_bear_trap_buy {
-                "S3"
             } else {
-                "S5"
+                "SUMI_V4"
             };
             let sha = compute_forward_entry_sha256(
                 mode_clean,
@@ -856,13 +867,18 @@ impl SumiAgentMemoryStore {
                 Some(sl_px),
                 Some(tp1_px),
             );
-            let rank_score = f64::from(diag.qmv_blackbox.stars) * 18.0
-                + diag.pa_nukida.win_prob_est * 35.0
-                + if diag.pa_medio.diamond_confluence {
-                    12.0
+            let sig_prio = diag
+                .sumi_v4_signature
+                .as_ref()
+                .map_or(50.0, |s| s.priority_score);
+            let m2_m3_bonus = diag.sumi_v4_signature.as_ref().map_or(0.0, |s| {
+                if s.buy_signal.is_actionable_entry() {
+                    25.0
                 } else {
                     0.0
-                };
+                }
+            });
+            let rank_score = sig_prio + m2_m3_bonus + f64::from(diag.qmv_blackbox.stars) * 6.0;
             let dto = ForwardShadowEntryDto {
                 entry_id: format!("fsc_{mode_clean}_{effective_ymd}_{}_scanner", item.symbol),
                 seal_mode: mode_clean.to_owned(),
@@ -1012,14 +1028,22 @@ impl SumiAgentMemoryStore {
         let matched_vni = vni_bars.last().is_some_and(|vb| {
             vb.timestamp.div_euclid(86_400_000) == sym_last.timestamp.div_euclid(86_400_000)
         });
-        let raw_px = market_store
+        let unadj_candles: Vec<Candle> = market_store
             .query_bars(
                 &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
                 qmode,
-                1,
+                400,
             )
             .ok()
-            .and_then(|p| p.bars.last().map(|b| b.close));
+            .map(|p| {
+                p.bars
+                    .iter()
+                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_px = unadj_candles.last().map(|b| b.close);
 
         let candles: Vec<Candle> = bars
             .iter()
@@ -1031,28 +1055,27 @@ impl SumiAgentMemoryStore {
             .collect();
         let prof = lookup_qmv_profile(&sym.symbol);
         let known_tier = prof.map(|p| p.money_tier);
+        let is_deriv = sym.symbol.starts_with("VN30F");
         let lim_pct = match sym.exchange.as_str() {
             "UPCOM" => 0.15,
-            "HNX" => 0.10,
+            "HNX" if !is_deriv => 0.10,
             _ => 0.07,
         };
-        let mut diag = evaluate_qmv_pa_unified_diagnosis_for_symbol(
+        let mut diag = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
             Some(sym.symbol.as_str()),
             &candles,
+            (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
             (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
             raw_px,
             lim_pct,
             known_tier,
-            false,
+            is_deriv,
         )
         .ok_or_else(|| {
             crate::AgentMemoryError::Validation("Không tính được chẩn đoán mã".to_owned())
         })?;
 
-        let mut prov = diag
-            .blackbox_proxy_reliability
-            .provenance_code_when_proxy()
-            .to_owned();
+        let mut prov = "sumi_native_bb_v41".to_owned();
         let bridge = YumekoReadOnlyBridge::discover_default();
         if bridge.is_available()
             && let Ok(td) = bridge.load_topdown_context(&sym.symbol, Some(&seal_ymd))
@@ -1071,7 +1094,7 @@ impl SumiAgentMemoryStore {
             );
             prov = "qmv_real".to_owned();
             sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
-                &mut diag, &candles, true, false, true,
+                &mut diag, &candles, true, is_deriv, true,
             );
         }
 
@@ -1079,7 +1102,6 @@ impl SumiAgentMemoryStore {
         let (ceiling_code, guard_alert, exp_ceil, vni_up, bbs20, idx_breadth_div) =
             self.compute_nine_ball_at_ymd(market_store, &seal_ymd);
         let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
-        let is_deriv = sym.symbol.starts_with("VN30F");
         if !is_deriv && sym.exchange != "INDEX" {
             let pit_populated = market_store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
             let pit_obs: Vec<PitFundamentalObs> = market_store
@@ -1125,11 +1147,30 @@ impl SumiAgentMemoryStore {
         } else {
             let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.955);
             let is_wait = diag.action_stance == "WAIT_AT_KEYLEVEL";
-            let (lim, sl, tp1) = if let Some(bo) = diag.pa_nukida.active_123bo {
+            let (lim, sl, tp1) = if is_deriv && let Some(bo) = diag.pa_nukida.active_123bo {
                 let l = bo.touch_line.min(last_px * 1.005);
                 let s = bo.stop_loss.max(l * 0.925).min(l * 0.98);
                 let r = (l - s).max(l * 0.015);
                 (l, s, l + swing_r * r)
+            } else if !is_deriv && let Some(ref sig) = diag.sumi_v4_signature {
+                let fz = sig.flip_zone_price.unwrap_or(kl);
+                let l = if is_wait && fz < last_px && fz > last_px * 0.90 {
+                    fz
+                } else {
+                    sig.recommended_entry.min(last_px * 1.003)
+                };
+                let raw_sl = if is_wait && l < last_px {
+                    l * 0.95
+                } else {
+                    sig.recommended_stop_loss.unwrap_or(fz.min(l * 0.965))
+                };
+                let s = raw_sl.max(l * 0.925).min(l * 0.985);
+                let r = (l - s).max(l * 0.015);
+                let tp1 = sig
+                    .recommended_target_hvn
+                    .filter(|&hvn| hvn >= l + 1.2 * r)
+                    .unwrap_or(l + swing_r * r);
+                (l, s, tp1)
             } else {
                 let l = if is_wait && kl < last_px && kl > last_px * 0.90 {
                     kl
@@ -1184,8 +1225,12 @@ impl SumiAgentMemoryStore {
             source_actor: actor_clean.to_owned(),
             strategy_id: if is_veto {
                 "HARD_VETO".to_owned()
+            } else if is_deriv {
+                "S11".to_owned()
+            } else if diag.action_stance == "BOTTOM_PROBE_S2_1_3" {
+                "S2".to_owned()
             } else {
-                "S10".to_owned()
+                "SUMI_V4".to_owned()
             },
             verdict_kind: verdict_kind.to_owned(),
             order_type: order_type.to_owned(),

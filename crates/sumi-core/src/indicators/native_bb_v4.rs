@@ -273,6 +273,16 @@ pub fn compute_sumi_native_bb_v41_with_alpha(
     )
 }
 
+#[inline]
+fn infer_causal_initial_quote_scale(candles: &[Candle]) -> f64 {
+    for c in candles {
+        if c.close.is_finite() && c.close > 0.0 {
+            return if c.close < 500.0 { 1_000.0 } else { 1.0 };
+        }
+    }
+    1.0
+}
+
 /// Evaluates `Sumi Native BB v4.1` with optional `VNINDEX` benchmark series for causal `RS(20)` integration
 /// (`100%` `30-Cut Bit-Exact` prefix-invariant: benchmark lookups strictly query UTC days `<= day(t)`).
 #[must_use]
@@ -298,9 +308,9 @@ pub fn compute_sumi_native_bb_v41_with_benchmark(
         };
     }
 
-    // Series-level quote scale (`max_close < 500.0 => 1_000.0`, else `1.0`) eliminating per-bar `< 500` jumps
-    // on authentic sub-500 VND penny stocks (`AVF`, `PSG`, `C32`).
-    let fallback_quote_scale = crate::journal::infer_series_quote_scale(adjusted_candles);
+    // Strictly causal initial quote scale (`first_valid_close < 500.0 => 1_000.0`, else `1.0`) — zero peek into future bars
+    // (`TEST-CAUSAL-001` bit-exact under future bar poisoning) while preserving VND scale on sub-500 penny/kVND feeds.
+    let fallback_quote_scale = infer_causal_initial_quote_scale(adjusted_candles);
 
     let mut vni_day_closes: Vec<(i64, f64)> = Vec::new();
     if let Some(vni) = vnindex_candles {
@@ -330,7 +340,7 @@ pub fn compute_sumi_native_bb_v41_with_benchmark(
 
     let mut unadj_by_day: HashMap<i64, (f64, f64)> = HashMap::new();
     if let Some(unadj) = raw_unadjusted_candles {
-        let u_scale = crate::journal::infer_series_quote_scale(unadj);
+        let u_scale = infer_causal_initial_quote_scale(unadj);
         unadj_by_day.reserve(unadj.len());
         for rc in unadj {
             if rc.close.is_finite() && rc.close > 0.0 && rc.volume.is_finite() && rc.volume >= 0.0 {

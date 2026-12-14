@@ -340,16 +340,11 @@ fn eval_cand_v4_1_bar(
         true
     };
 
-    // Leg A: Structural Flip-Zone / Support <= 2 touches × Rolling VP(60d, 32 bins) VA Shelf (<= 2 prior 20d touches) × VPA Dry-Up
+    // Leg A (`M3` — QMV HP4-4 Điểm mua 3 / Webapp Signal 3): Medio 2-Bar Confirmed Flip-Zone <= 2 touches × Rolling VP(60d, 32 bins) VA Shelf (<= 2 prior 20d touches) × VPA Dry-Up
     let medio_flip_touch = (1..=2).contains(&mp.keylevel_touches)
         && mp
             .flip_zone_level
             .is_some_and(|fz| c.low <= fz + 0.40 * atr && c.close >= fz * 0.995);
-    let qmv_sup_touch = (1..=2).contains(&zone.support_touches)
-        && !zone.third_touch_alert
-        && zone
-            .support_zone_upper
-            .is_some_and(|su| c.low <= su + 0.35 * atr && c.close >= su * 0.99);
     let vp_shelf_support = !vp.valid
         || (vp.prior_vah_poc_touches_20d <= 2
             && c.close >= vp.val_price * 0.985
@@ -367,7 +362,7 @@ fn eval_cand_v4_1_bar(
 
     let leg_a_retest = m50_ok
         && cycle_ok
-        && (medio_flip_touch || qmv_sup_touch)
+        && medio_flip_touch
         && vp_shelf_support
         && dry_supply
         && demand_return

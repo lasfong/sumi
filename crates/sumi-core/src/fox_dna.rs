@@ -30,6 +30,10 @@ use crate::indicators::qmv_cycle::{QmvCycleBarPoint, QmvCycleNode, compute_qmv_s
 use crate::indicators::qmv_regime_div::{QmvRegimeDivBarPoint, compute_qmv_regime_ribbon_div};
 use crate::indicators::qmv_vpa::{QmvVpaBarPoint, QmvVpaRegimeState, compute_qmv_merged_vpa};
 use crate::indicators::qmv_zones::{QmvZoneBarPoint, compute_qmv_zone_3touch};
+use crate::indicators::sumi_v4_signature::{
+    SumiV4BbProvenance, SumiV4BuySignalKind, SumiV4ExitSignalKind, SumiV4PricePlane,
+    SumiV4SignatureBarPoint, compute_sumi_v4_signature_last_bar_from_precomputed,
+};
 use crate::indicators::volume_profile::compute_causal_rolling_vp60_at;
 use crate::model::Candle;
 use crate::scanner::qmv_breadth::MarketExposureCeiling;
@@ -744,7 +748,7 @@ pub fn compute_fox_dna_profile_for_symbol(
             vec![
                 "SUMI_V4".to_owned(),
                 "S8".to_owned(),
-                "S10".to_owned(),
+                "S3".to_owned(),
                 "S1".to_owned(),
                 "S2".to_owned(),
             ]
@@ -757,15 +761,15 @@ pub fn compute_fox_dna_profile_for_symbol(
                 vec![
                     "SUMI_V4".to_owned(),
                     "S8".to_owned(),
-                    "S10".to_owned(),
+                    "S3".to_owned(),
                     "S7".to_owned(),
                 ]
             } else {
                 vec![
                     "SUMI_V4".to_owned(),
                     "S8".to_owned(),
-                    "S10".to_owned(),
                     "S5".to_owned(),
+                    "S3".to_owned(),
                 ]
             }
         }
@@ -910,6 +914,8 @@ pub struct QmvPaUnifiedDiagnosis {
     pub u3_technical_gate: Option<LiveU3TechnicalGateEvaluation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sumi_v4_two_step: Option<SumiV4TwoStepSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sumi_v4_signature: Option<SumiV4SignatureBarPoint>,
 }
 
 /// Computes causal Weekly `EMA(200)` proximity and 120-bar drawdown for `S2` Safe Bottom validation.
@@ -1054,6 +1060,39 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
         }
     }
 
+    let atr14_all = compute_atr(candles, 14);
+    let inferred_plane = if symbol_opt.is_none()
+        && venue_limit_pct == 0.0
+        && raw_unadjusted_candles.is_none()
+        && vnindex_candles.is_none()
+        && candles
+            .first()
+            .is_some_and(|b| (b.open - 100.0).abs() < 25.0 && b.close < 1_000.0)
+    {
+        SumiV4PricePlane::Blind100
+    } else {
+        SumiV4PricePlane::SplitsVnd
+    };
+    let sumi_v4_signature = if is_derivatives_t0 {
+        None
+    } else {
+        compute_sumi_v4_signature_last_bar_from_precomputed(
+            symbol_opt,
+            candles,
+            raw_unadjusted_candles,
+            vnindex_candles,
+            inferred_plane,
+            &medio_all,
+            &zones_all,
+            &vpa_all,
+            &cycle_all,
+            &reg_all,
+            &atr14_all,
+            None,
+            Some(fox_dna.is_bo_cung_manipulated),
+            None,
+        )
+    };
     let sumi_v4_two_step = Some(build_sumi_v4_two_step_summary(
         candles,
         raw_unadjusted_candles,
@@ -1084,6 +1123,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
         pit_bctc_gate: None,
         u3_technical_gate: None,
         sumi_v4_two_step,
+        sumi_v4_signature,
     };
     recompute_diagnosis_after_blackbox_override(
         &mut diag,
@@ -1171,11 +1211,6 @@ fn build_sumi_v4_two_step_summary(
         && medio
             .flip_zone_level
             .is_some_and(|fz| c.low <= fz + 0.40 * atr && c.close >= fz * 0.995);
-    let qmv_sup_touch = (1..=2).contains(&zone.support_touches)
-        && !zone.third_touch_alert
-        && zone
-            .support_zone_upper
-            .is_some_and(|su| c.low <= su + 0.35 * atr && c.close >= su * 0.99);
     let vp_shelf_support = !vp.valid
         || (vp.prior_vah_poc_touches_20d <= 2
             && c.close >= vp.val_price * 0.985
@@ -1191,16 +1226,18 @@ fn build_sumi_v4_two_step_summary(
         || (geom.close_location >= 0.65 && rvol5 >= 1.05);
     let prev_close = if t > 0 { candles[t - 1].close } else { c.open };
 
-    let leg_a_retest_ready = above_sma50
+    let leg_a_retest_ready = t >= 55
+        && above_sma50
         && cycle_node_0_to_3
-        && (medio_flip_touch || qmv_sup_touch)
+        && medio_flip_touch
         && vp_shelf_support
         && dry_supply
         && demand_return
         && c.close > c.open
         && c.close > prev_close;
 
-    let leg_b_breakout_ready = above_sma50
+    let leg_b_breakout_ready = t >= 55
+        && above_sma50
         && cycle_node_0_to_3
         && zone.breakout_body_2_3
         && rvol5 >= 1.25
@@ -1243,14 +1280,13 @@ fn build_sumi_v4_two_step_summary(
         || extended_stalling
         || (recent_2of3_bear_div && bb.em_05 < 0.0);
 
-    let flip_zone_level = medio.flip_zone_level.or(zone.support_zone_upper);
-    let flip_zone_touches = if medio.flip_zone_level.is_some() && medio.keylevel_touches > 0 {
+    let flip_zone_level = medio.flip_zone_level;
+    let flip_zone_touches = if medio.flip_zone_level.is_some() {
         medio.keylevel_touches
     } else {
-        zone.support_touches
+        0
     };
-    let third_touch_weakened =
-        zone.third_touch_alert || flip_zone_touches >= 3 || vp.prior_vah_poc_touches_20d >= 3;
+    let third_touch_weakened = flip_zone_touches >= 3 || vp.prior_vah_poc_touches_20d >= 3;
 
     SumiV4TwoStepSummary {
         native_bb_status: bb.bb_status.code().to_owned(),
@@ -1308,6 +1344,37 @@ pub fn recompute_diagnosis_after_blackbox_override(
     is_derivatives_t0: bool,
     has_qmv_real_override: bool,
 ) {
+    if has_qmv_real_override
+        && diag.qmv_blackbox.has_co_scaled_qmv_real_tma
+        && let Some(ref mut sig) = diag.sumi_v4_signature
+        && sig.price_plane != SumiV4PricePlane::Blind100
+    {
+        sig.bb_provenance = SumiV4BbProvenance::QmvReal;
+        sig.tmc = diag.qmv_blackbox.tmc;
+        sig.tma20 = diag.qmv_blackbox.tma20;
+        sig.tma50 = diag.qmv_blackbox.tma50;
+        sig.bb_status = diag.qmv_blackbox.bb_status;
+        sig.dspi_v4 = diag.qmv_blackbox.dspi;
+        if diag.qmv_blackbox.has_qmv_real_mpicp {
+            sig.mpicp_v4 = diag.qmv_blackbox.mpicp;
+        }
+        sig.retail_fomo_veto = sig.retail_fomo_veto || sig.mpicp_v4 >= 82.0;
+        sig.tier1_flow_pass = matches!(
+            sig.bb_status,
+            crate::indicators::QmvBbStatus::TienKhoe | crate::indicators::QmvBbStatus::TienDuyTri
+        ) && sig.em_03 >= -0.05
+            && !sig.retail_fomo_veto;
+        let vni_ok =
+            sig.veto_reason != Some(crate::indicators::SumiV4VetoReason::VnindexBelowSma50);
+        let m50_ok = sig.sma50.is_some_and(|m| diag.last_close >= m * 0.995);
+        let cy_ok = sig.cycle_node <= 3;
+        sig.tier1_overall_pass = !diag.fox_dna.is_bo_cung_manipulated
+            && vni_ok
+            && m50_ok
+            && cy_ok
+            && sig.tier1_flow_pass;
+    }
+
     let last_px = diag.last_close;
     let qmv_vpa = diag.qmv_vpa;
     let qmv_zones = diag.qmv_zones;
@@ -1316,6 +1383,7 @@ pub fn recompute_diagnosis_after_blackbox_override(
     let qmv_blackbox = diag.qmv_blackbox;
     let pa_medio = diag.pa_medio;
     let pa_nukida = diag.pa_nukida;
+    let v4_sig = diag.sumi_v4_signature.clone();
 
     let in_bear_cycle = matches!(
         qmv_cycle.node,
@@ -1323,17 +1391,27 @@ pub fn recompute_diagnosis_after_blackbox_override(
             | QmvCycleNode::Node7Redistrib
             | QmvCycleNode::Node8MarkdownPanic
     );
-    let flow_strong = qmv_blackbox.stars >= 4
+    let flow_strong = v4_sig
+        .as_ref()
+        .is_some_and(|s| s.tier1_flow_pass && !s.retail_fomo_veto)
+        || qmv_blackbox.stars >= 4
         || (!has_qmv_real_override
             && diag.blackbox_proxy_reliability == QmvProxyReliabilityTier::DistortedAtcPillar
             && qmv_blackbox.stars >= 3
             && qmv_blackbox.tmc > qmv_blackbox.tma20
             && qmv_blackbox.z50_safe_t20 >= 50.0);
 
-    // Conflict #2 Fix (VN Master-Servant): When QMV Cycle is already in confirmed Stage-D / Markup
-    // (`Node 1/2/3`) with strong institutional flow, a slightly lagging Medio `imp_keylevel` (`<= 2.5%` overhead)
-    // permits an early `1/3` probe rather than a blind hard veto.
-    let medio_stage_d_override = !is_derivatives_t0
+    // Conflict #2 Fix (VN Master-Servant) & Sumi v4.2 Unification:
+    // On cash-equity `1D` (`!is_derivatives_t0`), an active `Sumi v4` M2/M3 trigger or Tier-1 pass
+    // (`Close >= SMA50 * 0.995`, `Node 0..3`, `VNINDEX >= SMA50`, `BB v4.1 Tier-1 PASS`) must NEVER
+    // be hard-vetoed by an older lagging Medio macro `Downtrend` keylevel (Medio requires 2 bars to
+    // flip trend after a Box-0 / Stage-D M2 breakout).
+    let v4_stage_d_or_m2_m3_override = !is_derivatives_t0
+        && !in_bear_cycle
+        && v4_sig
+            .as_ref()
+            .is_some_and(|s| s.buy_signal.is_actionable_entry() || s.tier1_overall_pass);
+    let medio_stage_d_override = (!is_derivatives_t0
         && !in_bear_cycle
         && matches!(
             qmv_cycle.node,
@@ -1344,7 +1422,8 @@ pub fn recompute_diagnosis_after_blackbox_override(
         && flow_strong
         && pa_medio
             .imp_keylevel
-            .is_some_and(|kl| last_px >= kl * 0.975);
+            .is_some_and(|kl| last_px >= kl * 0.975))
+        || v4_stage_d_or_m2_m3_override;
     let medio_downtrend_veto =
         pa_medio.trend == MedioTrendState::Downtrend && !medio_stage_d_override;
 
@@ -1359,14 +1438,21 @@ pub fn recompute_diagnosis_after_blackbox_override(
     let valid_s2_bottom = s2_tier_eligible
         && is_valid_s2_safe_bottom_at_last_bar(candles, &qmv_cycle, &qmv_regime_div, &qmv_vpa);
 
-    // Conflict #5 Fix: Setup-specific structural Reward:Risk instead of 55-bar box floor choke!
+    // Conflict #5 Fix: Setup-specific structural Reward:Risk (VP60 HVN R:R >= 1.2 on cash equities, Nukida/Zone on T+0)
     let nukida_rr_ok = pa_nukida.active_123bo.is_some() && pa_nukida.room_to_opp_r >= 1.15;
     let choch_rr_ok = pa_medio.pullback_ended_trigger
         && pa_medio
             .borrowed_tight_sl
             .is_some_and(|sl| last_px > sl * 1.005);
     let zone_rr_ok = qmv_zones.causal_rr_ratio.unwrap_or(1.5) >= 1.0;
-    let any_rr_ok = nukida_rr_ok || choch_rr_ok || zone_rr_ok;
+    let v4_hvn_rr_ok = v4_sig
+        .as_ref()
+        .is_none_or(|s| s.causal_rr_to_hvn.is_none_or(|rr| rr >= 1.2));
+    let any_rr_ok = if is_derivatives_t0 {
+        nukida_rr_ok || choch_rr_ok || zone_rr_ok
+    } else {
+        v4_hvn_rr_ok
+    };
 
     let mut warnings = Vec::new();
     if diag.fox_dna.is_bo_cung_manipulated {
@@ -1402,13 +1488,22 @@ pub fn recompute_diagnosis_after_blackbox_override(
         }
     } else if medio_stage_d_override && pa_medio.trend == MedioTrendState::Downtrend {
         warnings.push(
-            "QMV Chu kỳ Pha D & Dòng tiền đã xác nhận mạnh trong khi Keylevel cũ Medio còn sát phía trên (≤2.5%) — chỉ thăm dò tối đa Lô 1 (1/3)."
+            "QMV Chu kỳ Pha D & Dòng tiền đã xác nhận mạnh trong khi Keylevel cũ Medio còn sát phía trên (≤2.5%) — chỉ thăm dò tối đa nửa Slot."
                 .to_owned(),
         );
     }
+    if !is_derivatives_t0
+        && let Some(ref s) = v4_sig
+        && s.retail_fomo_veto
+    {
+        warnings.push(format!(
+            "Khóa FOMO nhỏ lẻ (Native BB v4.1 MPICP = {:.0} ≥ 82) — tuyệt đối không mua đuổi đỉnh hưng phấn!",
+            s.mpicp_v4
+        ));
+    }
     if pa_medio.in_no_mans_land {
         warnings.push(
-            "Giá đang kéo rướn sát cản trên (No-Man's Land Medio) — cấm mua đuổi khi xa Keylevel."
+            "Giá đang kéo rướn sát cản trên (No-Man's Land Medio) — cấm mua đuổi khi xa Flip-Zone / Keylevel."
                 .to_owned(),
         );
     }
@@ -1424,16 +1519,23 @@ pub fn recompute_diagnosis_after_blackbox_override(
                 .to_owned(),
         );
     }
-    if pa_nukida.wick_sweep_penalty {
+    if is_derivatives_t0 && pa_nukida.wick_sweep_penalty {
         warnings.push(
-            "Cảnh báo Quét Râu Dài qua Đường Chạm (Nukida Bài 09) — làm giảm xác suất mẫu hình 123BO."
+            "Cảnh báo Quét Râu Dài qua Đường Chạm (Nukida Bài 09) — làm giảm xác suất mẫu hình 123BO (T+0 S11)."
                 .to_owned(),
         );
     }
     if !any_rr_ok {
-        warnings.push(format!(
-            "Tỷ lệ R:R nhân quả hiện tại ({:.2}) < 1.0 — chưa mở vị thế mới.",
+        let rr_obs = if is_derivatives_t0 {
             qmv_zones.causal_rr_ratio.unwrap_or(0.0)
+        } else {
+            v4_sig
+                .as_ref()
+                .and_then(|s| s.causal_rr_to_hvn)
+                .unwrap_or(0.0)
+        };
+        warnings.push(format!(
+            "Tỷ lệ R:R nhân quả trước tường cản HVN ({rr_obs:.2}) < 1.2 — khóa mở vị thế mua mới."
         ));
     }
     if qmv_cycle.node == QmvCycleNode::Node7Redistrib {
@@ -1444,7 +1546,7 @@ pub fn recompute_diagnosis_after_blackbox_override(
     }
     if diag.fox_dna.bull_trap_t3_rate_pct >= 55.0 {
         warnings.push(format!(
-            "Hồ sơ Fox DNA: Tỷ lệ xịt Breakout T+3 cao ({:.0}%) — ưu tiên mua Retest S8 hoặc Ichimoku S3.",
+            "Hồ sơ Fox DNA: Tỷ lệ xịt Breakout T+3 cao ({:.0}%) — ưu tiên mua M3 Retest Flip-Zone Tiết cung (Sumi v4 / S8).",
             diag.fox_dna.bull_trap_t3_rate_pct
         ));
     }
@@ -1493,52 +1595,99 @@ pub fn recompute_diagnosis_after_blackbox_override(
             "AVOID",
             "Đứng Ngoài · Chặn Cứng Tầng Đầu Cơ DT3 / Trà Đá (Chỉ Đánh DT1+DT2)",
         )
-    } else if qmv_cycle.node == QmvCycleNode::Node5DistributionBox
-        || qmv_vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
-    {
-        (
-            "DEFENSIVE_TRIM",
-            "Cảnh Báo Phân Phối / Cây Thông Noel — Hạ Tỷ Trọng Bảo Vệ Lãi",
-        )
-    } else if pa_nukida
-        .active_123bo
-        .is_some_and(|b| b.direction == NukidaDirection::Long)
-        && !pa_nukida.wick_sweep_penalty
-        && (qmv_vpa.rvol_sma5.unwrap_or(0.0) >= 1.1 || pa_nukida.is_finger_pattern)
-        && (nukida_rr_ok || zone_rr_ok)
-    {
-        if pa_nukida.is_finger_pattern {
+    } else if is_derivatives_t0 {
+        if qmv_cycle.node == QmvCycleNode::Node5DistributionBox
+            || qmv_vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
+        {
             (
-                "STRONG_TRIGGER",
-                "Kích Hoạt Điểm Nổ Ngón Tay 123BO (Xác Suất Cao + Room-to-Left Đạt)",
+                "DEFENSIVE_TRIM",
+                "Cảnh Báo Phân Phối / Cây Thông Noel — Hạ Tỷ Trọng Bảo Vệ Lãi",
+            )
+        } else if pa_nukida
+            .active_123bo
+            .is_some_and(|b| b.direction == NukidaDirection::Long)
+            && !pa_nukida.wick_sweep_penalty
+            && (qmv_vpa.rvol_sma5.unwrap_or(0.0) >= 1.1 || pa_nukida.is_finger_pattern)
+            && (nukida_rr_ok || zone_rr_ok)
+        {
+            if pa_nukida.is_finger_pattern {
+                (
+                    "STRONG_TRIGGER",
+                    "Kích Hoạt Điểm Nổ Ngón Tay 123BO (S11 T+0 · Room-to-Left Đạt)",
+                )
+            } else {
+                (
+                    "STRONG_TRIGGER",
+                    "Kích Hoạt LONG S11 (T+0 · Medio Uptrend + 123BO + VPA SMA5)",
+                )
+            }
+        } else if pa_medio.pullback_ended_trigger && (choch_rr_ok || zone_rr_ok) {
+            (
+                "BUY_PULLBACK_END",
+                "Kích Hoạt CHoCH Kết Thúc Sóng Hồi Thuận Xu Hướng Medio (T+0)",
             )
         } else {
             (
-                "STRONG_TRIGGER",
-                "Kích Hoạt Điểm Nổ Tam Hợp (123BO + VPA SMA5 + R:R Đạt)",
+                "WAIT_AT_KEYLEVEL",
+                "Kiên Nhẫn Chờ Giá Hồi Về Keylevel / Hình Thành 123BO (S11 T+0)",
             )
         }
-    } else if pa_medio.pullback_ended_trigger && (choch_rr_ok || zone_rr_ok) {
+    } else if qmv_cycle.node == QmvCycleNode::Node5DistributionBox
+        || qmv_vpa.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax
+        || v4_sig.as_ref().is_some_and(|s| {
+            matches!(
+                s.exit_signal,
+                SumiV4ExitSignalKind::ChristmasTreeClimax
+                    | SumiV4ExitSignalKind::ExtendedStallingHighVol
+                    | SumiV4ExitSignalKind::ConsensusBearDivOutflow
+            )
+        })
+    {
         (
-            "BUY_PULLBACK_END",
-            "Mở Lô 1/3 · Kết Thúc Sóng Hồi CHoCH Thuận Xu Hướng Medio",
+            "DEFENSIVE_TRIM",
+            "Cảnh Báo Phân Phối / Cây Thông Noel / Phân Kỳ Tiền Ra — Hạ Tỷ Trọng Bảo Vệ Lãi",
         )
-    } else if pa_medio.diamond_confluence && qmv_vpa.spring {
+    } else if v4_sig
+        .as_ref()
+        .is_some_and(|s| s.buy_signal == SumiV4BuySignalKind::TriggerM2BreakoutLvn)
+    {
         (
-            "DIAMOND_SPRING",
-            "Điểm Mua Kim Cương (Đỉnh Cũ == Fibo 0.5–0.618 + Spring)",
+            "STRONG_TRIGGER",
+            "Kích Hoạt Điểm Mua M2 · Vượt Cản Mở Vào LVN (Tương ứng QMV Signal 4 · 1 Slot 12.5% NAV)",
         )
-    } else if flow_strong && !pa_medio.in_no_mans_land && zone_rr_ok {
+    } else if v4_sig
+        .as_ref()
+        .is_some_and(|s| s.buy_signal == SumiV4BuySignalKind::TriggerM3FlipRetest)
+    {
         (
-            "ACCUMULATE_1_3",
-            "Thăm Dò Lô 1 (1/3) · Dòng Tiền Khỏe & Nền Hỗ Trợ Đạt R:R",
+            "STRONG_TRIGGER",
+            "Kích Hoạt Điểm Mua M3 · Retest Flip-Zone Tiết Cung 2A-2 (Tương ứng QMV Signal 3 · Mở Mới / Bồi Lệnh)",
+        )
+    } else if v4_sig
+        .as_ref()
+        .is_some_and(|s| s.buy_signal == SumiV4BuySignalKind::WatchM1Support)
+    {
+        (
+            "WAIT_AT_KEYLEVEL",
+            "Quan Sát Vùng Nền Tham Chiếu M1 · Chạm Đáy Hộp 20d (Tương ứng QMV Signal 1–2 · Không Nổ Full-Slot Tự Động)",
         )
     } else if qmv_blackbox.bear_signal.is_some() || qmv_vpa.kill_green {
-        ("DEFENSIVE_TRIM", "Hạ Tỷ Trọng / Chặn Lãi Bảo Vệ Thành Quả")
+        (
+            "DEFENSIVE_TRIM",
+            "Hạ Tỷ Trọng / Chặn Lãi Bảo Vệ Thành Quả (Bảo Vệ Mốc 2/3 Sóng & SMA50)",
+        )
+    } else if v4_sig.as_ref().is_some_and(|s| s.tier1_overall_pass)
+        && !pa_medio.in_no_mans_land
+        && v4_hvn_rr_ok
+    {
+        (
+            "WAIT_AT_KEYLEVEL",
+            "Đạt Tầng 1 Tiền Vào (BB v4.1) · Kiên Nhẫn Chờ M3 Retest Flip-Zone Tiết Cung Hoặc M2 Breakout LVN",
+        )
     } else {
         (
             "WAIT_AT_KEYLEVEL",
-            "Kiên Nhẫn Chờ Giá Hồi Về Keylevel / Hình Thành 123BO",
+            "Kiên Nhẫn Chờ Phễu 2 Bước Sumi v4 (M2 Breakout LVN / M3 Retest Flip-Zone Tiết Cung)",
         )
     };
 

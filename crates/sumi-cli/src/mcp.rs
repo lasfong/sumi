@@ -2500,4 +2500,229 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn v42_mcp_unification_sumi_v4_signature_gearbox_screener_and_s11_t0_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_v42_mcp.db");
+        let data_dir = tmp.path().join("v42_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 2)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        for (ex, tk, base_px) in [
+            ("HOSE", "FPT", 120_000.0),
+            ("HOSE", "SYNTH", 68_000.0),
+            ("HOSE", "VNINDEX", 1_260.0),
+            ("HNX", "VN30F1!", 1_325.0),
+        ] {
+            let sym = SymbolKey::new(ex, tk).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    ex,
+                    tk,
+                    tk == "VNINDEX",
+                ))
+                .unwrap();
+            let bars: Vec<OhlcvBar> = (0..180_i64)
+                .map(|i| {
+                    let drift = (i as f64) * (base_px * 0.0018);
+                    let wave = ((i as f64) * 0.28).sin() * (base_px * 0.012);
+                    let p = base_px + drift + wave;
+                    let vol = 2_200_000.0 + ((i % 7) as f64) * 350_000.0;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        p * 0.996,
+                        p * 1.012,
+                        p * 0.991,
+                        p,
+                        vol,
+                    )
+                })
+                .collect();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&sym, Interval::D1, adj),
+                        &bars,
+                        "seed",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 1a. Cash equity 1D `sumi_symbol_6step_diagnosis` on `HOSE:SYNTH` (standalone Native BB v4.1)
+        let synth_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":909,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HOSE:SYNTH","interval":"1D"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let synth_resp: Value = serde_json::from_str(&synth_raw).unwrap();
+        assert_eq!(synth_resp["result"]["isError"], false);
+        let synth_json: Value =
+            serde_json::from_str(synth_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(synth_json["blackboxProvenance"], "sumi_native_bb_v41");
+        assert_eq!(
+            synth_json["sumiV4Signature"]["bbProvenance"],
+            "sumi_native_bb_v41"
+        );
+
+        // 1b. Cash equity 1D `sumi_symbol_6step_diagnosis` on `HOSE:FPT` -> `qmv_real` (if Yumeko DB present) or `sumi_native_bb_v41`
+        let diag_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":910,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HOSE:FPT","interval":"1D"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let diag_resp: Value = serde_json::from_str(&diag_raw).unwrap();
+        assert_eq!(diag_resp["result"]["isError"], false);
+        let diag_txt = diag_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(diag_txt.len() <= MAX_AGENT_MCP_BYTES);
+        let diag_json: Value = serde_json::from_str(diag_txt).unwrap();
+        let prov = diag_json["blackboxProvenance"].as_str().unwrap();
+        assert!(
+            matches!(prov, "qmv_real" | "sumi_native_bb_v41"),
+            "Unexpected provenance `{prov}`: {diag_json}"
+        );
+        assert!(
+            diag_json["sumiV4Signature"].is_object(),
+            "Expected sumiV4Signature object on cash equity 1D: {diag_json}"
+        );
+        assert_eq!(diag_json["sumiV4Signature"]["bbProvenance"], prov);
+        assert_ne!(
+            diag_json["recommendedSetup"]["playbook"], "S10",
+            "Cash equity 1D must never fall back to legacy S10: {diag_json}"
+        );
+
+        // 2. Blind alias `sumi_symbol_6step_diagnosis` -> `blind_100` & `rs20Pct == null`
+        let blind_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":911,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HOSE:FPT","interval":"1D","blind_alias":"MÃ ẨN #07"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let blind_resp: Value = serde_json::from_str(&blind_raw).unwrap();
+        let blind_json: Value =
+            serde_json::from_str(blind_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(blind_json["symbol"], "MÃ ẨN #07");
+        assert_eq!(blind_json["blackboxProvenance"], "blind_normalized");
+        assert_eq!(blind_json["sumiV4Signature"]["pricePlane"], "blind_100");
+        assert_eq!(
+            blind_json["sumiV4Signature"]["bbProvenance"],
+            "blind_normalized"
+        );
+        assert_eq!(
+            blind_json["sumiV4Signature"]["rs20VsVnindexPct"]
+                .as_f64()
+                .unwrap(),
+            0.0
+        );
+
+        // 3. Derivatives `HNX:VN30F1!` -> keeps `S11` & `sumiV4Signature == null`
+        let deriv_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":912,"method":"tools/call","params":{"name":"sumi_symbol_6step_diagnosis","arguments":{"symbol":"HNX:VN30F1!","interval":"1D"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let deriv_resp: Value = serde_json::from_str(&deriv_raw).unwrap();
+        let deriv_json: Value =
+            serde_json::from_str(deriv_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(deriv_json["recommendedSetup"]["playbook"], "S11");
+        assert!(deriv_json["sumiV4Signature"].is_null());
+
+        // 4. `sumi_market_topdown_radar` -> `marketSlotGearbox`
+        let radar_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":913,"method":"tools/call","params":{"name":"sumi_market_topdown_radar","arguments":{}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let radar_resp: Value = serde_json::from_str(&radar_raw).unwrap();
+        let radar_txt = radar_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(radar_txt.len() <= MAX_AGENT_MCP_BYTES);
+        let radar_json: Value = serde_json::from_str(radar_txt).unwrap();
+        let slots = radar_json["marketSlotGearbox"]["maxSlots"]
+            .as_u64()
+            .unwrap();
+        assert!([0, 2, 4, 6].contains(&slots));
+
+        // 5. `sumi_screener_scan` honors `preset_or_rules` (canonical catalog ID, legacy `_pass` alias & short preset)
+        for rule_arg in [
+            "sumi_v4.tier1_flow_gate",
+            "sumi_v4.tier1_flow_gate_pass",
+            "sumi_v4.m2_breakout_2_3_lvn",
+        ] {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 914,
+                "method": "tools/call",
+                "params": {
+                    "name": "sumi_screener_scan",
+                    "arguments": { "preset_or_rules": rule_arg, "limit": 5 }
+                }
+            });
+            let scan_raw =
+                handle_jsonrpc_line(&req.to_string(), Some(&db_path), Some(&data_dir)).unwrap();
+            let scan_resp: Value = serde_json::from_str(&scan_raw).unwrap();
+            assert_eq!(scan_resp["result"]["isError"], false);
+            let scan_txt = scan_resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(scan_txt.len() <= MAX_AGENT_MCP_BYTES);
+            let scan_json: Value = serde_json::from_str(scan_txt).unwrap();
+            assert_eq!(scan_json["presetOrRules"], rule_arg);
+        }
+
+        // 6. `sumi_backtest_run` & `sumi_propose_trade_plan_overlay` default to `SUMI_V4` on cash equity, `S11` on `VN30F1!`
+        let bt_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":915,"method":"tools/call","params":{"name":"sumi_backtest_run","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let bt_json: Value = serde_json::from_str(
+            serde_json::from_str::<Value>(&bt_raw).unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bt_json["playbook"], "SUMI_V4");
+
+        let plan_fpt_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":916,"method":"tools/call","params":{"name":"sumi_propose_trade_plan_overlay","arguments":{"symbol":"HOSE:FPT"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let plan_fpt_json: Value = serde_json::from_str(
+            serde_json::from_str::<Value>(&plan_fpt_raw).unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_fpt_json["actionChip"]["playbookId"], "SUMI_V4");
+
+        let plan_f1_raw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":917,"method":"tools/call","params":{"name":"sumi_propose_trade_plan_overlay","arguments":{"symbol":"HNX:VN30F1!"}}}"#,
+            Some(&db_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let plan_f1_json: Value = serde_json::from_str(
+            serde_json::from_str::<Value>(&plan_f1_raw).unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_f1_json["actionChip"]["playbookId"], "S11");
+    }
 }

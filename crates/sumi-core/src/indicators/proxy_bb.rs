@@ -766,6 +766,10 @@ pub struct QmvBlackboxBarV2 {
     pub star_momentum: QmvStarMomentum,
     pub bull_signal: Option<QmvBullSignal>,
     pub bear_signal: Option<QmvBearSignal>,
+    #[serde(default, skip_serializing)]
+    pub has_co_scaled_qmv_real_tma: bool,
+    #[serde(default, skip_serializing)]
+    pub has_qmv_real_mpicp: bool,
 }
 
 /// Complete causal `QMV_BLACKBOX_PROXY` v2 series output (`O(N)`).
@@ -1081,6 +1085,8 @@ pub fn compute_qmv_blackbox_v2(candles: &[Candle], demand_asymmetry: f64) -> Qmv
             star_momentum,
             bull_signal,
             bear_signal,
+            has_co_scaled_qmv_real_tma: false,
+            has_qmv_real_mpicp: false,
         });
     }
 
@@ -1243,16 +1249,19 @@ pub fn override_blackbox_bar_with_qmv_real(
     money_in_today: bool,
     reversal_up_t_plus: bool,
 ) {
-    if let Some(v) = tmc.filter(|x| x.is_finite()) {
-        bar.tmc = v;
-    }
-    if let Some(v) = tma20.filter(|x| x.is_finite()) {
-        bar.tma20 = v;
-    }
-    if let Some(v) = tma50.filter(|x| x.is_finite()) {
-        bar.tma50 = v;
-    }
-    if tmc.is_some() && tma20.is_some() && tma50.is_some() {
+    let co_scaled = match (
+        tmc.filter(|x| x.is_finite()),
+        tma20.filter(|x| x.is_finite()),
+        tma50.filter(|x| x.is_finite()),
+    ) {
+        (Some(v_tmc), Some(v_t20), Some(v_t50)) => Some((v_tmc, v_t20, v_t50)),
+        _ => None,
+    };
+    if let Some((v_tmc, v_t20, v_t50)) = co_scaled {
+        bar.has_co_scaled_qmv_real_tma = true;
+        bar.tmc = v_tmc;
+        bar.tma20 = v_t20;
+        bar.tma50 = v_t50;
         bar.bb_status = if bar.tmc > bar.tma20 && bar.tma20 > bar.tma50 {
             QmvBbStatus::TienKhoe
         } else if bar.tmc >= bar.tma20 && bar.tma20 <= bar.tma50 {
@@ -1262,6 +1271,16 @@ pub fn override_blackbox_bar_with_qmv_real(
         } else {
             QmvBbStatus::TienYeu
         };
+    } else {
+        if let Some(v) = tmc.filter(|x| x.is_finite()) {
+            bar.tmc = v;
+        }
+        if let Some(v) = tma20.filter(|x| x.is_finite()) {
+            bar.tma20 = v;
+        }
+        if let Some(v) = tma50.filter(|x| x.is_finite()) {
+            bar.tma50 = v;
+        }
     }
     if let Some(d) = dspi.filter(|x| x.is_finite()) {
         // Yumeko DSPI can be in `[-100, 100]` or `[-1, 1]`; normalize cleanly
@@ -1271,6 +1290,7 @@ pub fn override_blackbox_bar_with_qmv_real(
     }
     if let Some(m) = mpicp_all.filter(|x| x.is_finite()) {
         bar.mpicp = m.clamp(0.0, 100.0);
+        bar.has_qmv_real_mpicp = true;
     }
     if reversal_up_t_plus {
         bar.uon_len_t_plus = true;

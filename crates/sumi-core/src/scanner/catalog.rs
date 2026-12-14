@@ -15,14 +15,15 @@ use crate::indicators::{
     IchimokuOutput, KeltnerOutput, MacdOutput, MedioStructureBarPoint, MedioTrendState,
     Nukida123BoBarPoint, NukidaDirection, ProxyBBSeriesOutput, PsarOutput, QmvBlackboxSeriesV2,
     QmvCycleBarPoint, QmvCycleNode, QmvRegimeDivBarPoint, QmvStarMomentum, QmvVpaBarPoint,
-    QmvVpaRegimeState, QmvZoneBarPoint, StochasticOutput, SuperTrendOutput, compute_adx,
-    compute_atr, compute_bar_volume_delta, compute_bollinger_slices,
-    compute_candlestick_patterns_and_scores, compute_cci, compute_cvd, compute_ema_slices,
-    compute_ichimoku, compute_keltner_channels, compute_macd_slices, compute_mfi,
-    compute_pa_medio_structure, compute_pa_nukida_123bo, compute_proxy_bb_series, compute_psar,
-    compute_qmv_blackbox_v2, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
+    QmvVpaRegimeState, QmvZoneBarPoint, StochasticOutput, SumiV4BuySignalKind, SumiV4PricePlane,
+    SumiV4SignatureBarPoint, SuperTrendOutput, compute_adx, compute_atr, compute_bar_volume_delta,
+    compute_bollinger_slices, compute_candlestick_patterns_and_scores, compute_cci, compute_cvd,
+    compute_ema_slices, compute_ichimoku, compute_keltner_channels, compute_macd_slices,
+    compute_mfi, compute_pa_medio_structure, compute_pa_nukida_123bo, compute_proxy_bb_series,
+    compute_psar, compute_qmv_blackbox_v2, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
     compute_qmv_smart_money_cycle, compute_qmv_zone_3touch, compute_rsi_slices, compute_sma_slices,
-    compute_stochastic, compute_supertrend, donchian_midpoint_series,
+    compute_stochastic, compute_sumi_v4_signature_from_precomputed, compute_supertrend,
+    donchian_midpoint_series,
 };
 use crate::model::Candle;
 
@@ -218,11 +219,11 @@ impl QmvSignalRole {
     }
 }
 
-/// Exact exhaustive mapping for all `136` [`SIGNAL_CATALOG`] IDs (`Some(role)` for every catalog ID, `None` only for unknown IDs).
+/// Exact exhaustive mapping for all `142` [`SIGNAL_CATALOG`] IDs (`Some(role)` for every catalog ID, `None` only for unknown IDs).
 #[must_use]
 pub fn try_classify_qmv_signal_role(id: &str) -> Option<QmvSignalRole> {
     let role = match id {
-        // 1. Tier1FlowContext (29 entries)
+        // 1. Tier1FlowContext (32 entries: 29 legacy + 3 Sumi v4 Native BB v4.1)
         "health.technical_composite"
         | "health.score"
         | "health.favorable"
@@ -251,7 +252,10 @@ pub fn try_classify_qmv_signal_role(id: &str) -> Option<QmvSignalRole> {
         | "qmv.money_in_streak_2d"
         | "qmv.reversal_up_t_plus"
         | "qmv.v2.blackbox_star_4plus"
-        | "qmv.v2.cycle_box2_accumulation" => QmvSignalRole::Tier1FlowContext,
+        | "qmv.v2.cycle_box2_accumulation"
+        | "sumi_v4.tier1_flow_gate"
+        | "sumi_v4.native_bb_supply_dryup"
+        | "sumi_v4.native_bb_stealth_accum" => QmvSignalRole::Tier1FlowContext,
 
         // 2. DerivativesOnlyS11 (5 entries)
         "pa.medio_pullback_end_choch"
@@ -318,7 +322,8 @@ pub fn try_classify_qmv_signal_role(id: &str) -> Option<QmvSignalRole> {
         | "qmv.flow_above_70_bao_hoa"
         | "qmv.v2.vpa_christmas_tree_warn"
         | "qmv.v2.zone_touch_3_confluence"
-        | "qmv.v2.cycle_box7_distribution" => QmvSignalRole::Tier2ExitWarning,
+        | "qmv.v2.cycle_box7_distribution"
+        | "sumi_v4.retail_fomo_veto_82" => QmvSignalRole::Tier2ExitWarning,
 
         // 5. Tier2EntryTrigger (46 entries)
         "technical.macd_bull_cross"
@@ -366,7 +371,9 @@ pub fn try_classify_qmv_signal_role(id: &str) -> Option<QmvSignalRole> {
         | "qmv.vsa_withholding_supply"
         | "qmv.vsa_support_dry_up"
         | "qmv.v2.vpa_effort_result_bull"
-        | "TIER3.RECAL_HYBRID_PULLBACK_V3" => QmvSignalRole::Tier2EntryTrigger,
+        | "TIER3.RECAL_HYBRID_PULLBACK_V3"
+        | "sumi_v4.m2_breakout_2_3_lvn"
+        | "sumi_v4.m3_flipzone_retest_2a2" => QmvSignalRole::Tier2EntryTrigger,
 
         _ => return None,
     };
@@ -1022,8 +1029,8 @@ macro_rules! sig_entry {
     };
 }
 
-/// Canonical `135`-entry Explainable Signal Catalog (`101` baseline + `22` QMV V7 + `12` v3.2 QMV×Medio×Nukida signals).
-pub static SIGNAL_CATALOG: [SignalCatalogEntry; 136] = [
+/// Canonical `142`-entry Explainable Signal Catalog (`136` backward-compatible entries + `6` `Sumi v4.2` signature signals).
+pub static SIGNAL_CATALOG: [SignalCatalogEntry; 142] = [
     // =========================================================================
     // [0..17] Preserved R15/R16 Canonical Entries (`0` Breaking ID Changes)
     // =========================================================================
@@ -3106,6 +3113,99 @@ pub static SIGNAL_CATALOG: [SignalCatalogEntry; 136] = [
         None,
         PARAMS_EMPTY
     ),
+    // =========================================================================
+    // [136..142] Sumi v4.2 Signature Funnel & M2/M3 Buy-Point Signals (`6` entries)
+    // =========================================================================
+    sig_entry!(
+        "sumi_v4.tier1_flow_gate",
+        "SUMI_V4_TIER1_FLOW",
+        "Sumi v4 Step-1 Money-In Gate (Native BB v4.1 + SMA50 + Node 0..3 + !FOMO)",
+        "Sumi v4 Bước 1 — Cổng Tiền Vào Chuẩn (BB v4.1 + Trên SMA50 + Nút 0..3 + MPICP < 82)",
+        "Causal Sumi v4 Tier-1 AND Gate: !is_bo_cung, Close >= 0.995*SMA50, Smart Money Cycle Node 0..3, (TienKhoe | TienDuyTri), EM03 >= -0.05, and MPICP < 82.",
+        Flow,
+        Bool,
+        Active,
+        50,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "sumi_v4.native_bb_supply_dryup",
+        "SUMI_V4_BB_DRYUP",
+        "Sumi Native BB v4.1 Physical T+2 Supply Dry-Up",
+        "Sumi Native BB v4.1 — Tiết Cung Tăng Giá Vật Lý T+2 (dS < 0 & EM03 >= 0)",
+        "Physical T+2 Money-Box detects shrinking share supply (dS < 0) paired with resilient positive Excess Money (EM03 >= 0).",
+        Flow,
+        Bool,
+        Active,
+        25,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "sumi_v4.native_bb_stealth_accum",
+        "SUMI_V4_BB_STEALTH",
+        "Sumi Native BB v4.1 Tight-Base Stealth Accumulation",
+        "Sumi Native BB v4.1 — Gom Ngầm Nền Hẹp (Biên Nén 20d + EM10 > 0)",
+        "Quiet institutional accumulation inside a compressed 20-session price range with positive EM10 and subdued supply.",
+        Flow,
+        Bool,
+        Active,
+        30,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "sumi_v4.m2_breakout_2_3_lvn",
+        "SUMI_V4_M2_BREAKOUT_LVN",
+        "Sumi v4 M2 Buy Point — 2/3 Body Breakout into VP60 LVN / Open Air (QMV Signal 4)",
+        "Sumi v4 Điểm Mua M2 — Vượt Cản ≥2/3 Thân Mở Vào LVN / Thoáng Cản (QMV Signal 4)",
+        "Gate-7 verified M2 trigger (QMV HP4-4 Buy Point 2 / Webapp Signal 4): Step-1 PASS + >= 2/3 body 55d breakout + RVOL_SMA5 >= 1.25 + Rolling VP60 LVN/Open Air + Causal R:R >= 1.2.",
+        Structure,
+        Bool,
+        Active,
+        55,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "sumi_v4.m3_flipzone_retest_2a2",
+        "SUMI_V4_M3_FLIP_RETEST",
+        "Sumi v4 M3 Buy Point — Medio 2-Bar Flip-Zone Retest <=2 Touches + 2A-2 Dry-Up (QMV Signal 3)",
+        "Sumi v4 Điểm Mua M3 — Retest Flip-Zone Medio ≤2 Chạm + Tiết Cung 2A-2 (QMV Signal 3)",
+        "Gate-7 verified M3 trigger (QMV HP4-4 Buy Point 3 / Webapp Signal 3): Step-1 PASS + Medio 2-Bar Confirmed Flip-Zone touch #1..=#2 on Rolling VP60 shelf + 2A-2 dry-up + demand return + Causal R:R >= 1.2.",
+        SupportResistance,
+        Bool,
+        Active,
+        55,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
+    sig_entry!(
+        "sumi_v4.retail_fomo_veto_82",
+        "SUMI_V4_FOMO_VETO_82",
+        "Sumi Native BB v4.1 Retail FOMO Exhaustion Veto (MPICP >= 82)",
+        "Sumi Native BB v4.1 — Khóa Chống Đu Đỉnh Nhỏ Lẻ FOMO (MPICP ≥ 82)",
+        "Short-term crowding / retail euphoria warning (MPICP_v4 >= 82.0) hard-vetoing fresh trend entries.",
+        Flow,
+        Bool,
+        Active,
+        25,
+        0,
+        false,
+        None,
+        PARAMS_EMPTY
+    ),
 ];
 
 /// Returns `true` if `id` belongs to the streamlined QMV V7 / KT01 Screener catalog
@@ -3547,6 +3647,7 @@ struct ConfluenceSeriesBundle {
     qmv_regime_div: Vec<QmvRegimeDivBarPoint>,
     pa_medio: Vec<MedioStructureBarPoint>,
     pa_nukida: Vec<Nukida123BoBarPoint>,
+    sumi_v4_sig: Vec<SumiV4SignatureBarPoint>,
 }
 
 impl ConfluenceSeriesBundle {
@@ -3612,6 +3713,20 @@ impl ConfluenceSeriesBundle {
         let qmv_regime_div = compute_qmv_regime_ribbon_div(candles);
         let pa_medio = compute_pa_medio_structure(candles);
         let pa_nukida = compute_pa_nukida_123bo(candles);
+        let sumi_v4_sig = compute_sumi_v4_signature_from_precomputed(
+            None,
+            candles,
+            None,
+            None,
+            SumiV4PricePlane::SplitsVnd,
+            &pa_medio,
+            &qmv_zones,
+            &qmv_vpa,
+            &qmv_cycle,
+            &qmv_regime_div,
+            &atr_14,
+            None,
+        );
 
         Self {
             sma_20,
@@ -3648,6 +3763,7 @@ impl ConfluenceSeriesBundle {
             qmv_regime_div,
             pa_medio,
             pa_nukida,
+            sumi_v4_sig,
         }
     }
 }
@@ -6436,6 +6552,83 @@ fn evaluate_compact_entry_at(
                 direction: fired.then_some(SignalDirection::Bullish),
             }
         }
+        "sumi_v4.tier1_flow_gate"
+        | "sumi_v4.native_bb_supply_dryup"
+        | "sumi_v4.native_bb_stealth_accum"
+        | "sumi_v4.m2_breakout_2_3_lvn"
+        | "sumi_v4.m3_flipzone_retest_2a2"
+        | "sumi_v4.retail_fomo_veto_82" => {
+            if !c.volume.is_finite() || c.volume < 0.0 {
+                return CompactSignalPoint::non_valid(SignalQuality::InvalidVolume);
+            }
+            if bundle
+                .proxy_bb
+                .points
+                .get(t)
+                .is_some_and(|p| !p.is_bar_valid || p.horizon(BBHorizon::T20).is_zero_activity)
+            {
+                return CompactSignalPoint::non_valid(SignalQuality::ZeroBaseline);
+            }
+            let Some(sig) = bundle.sumi_v4_sig.get(t) else {
+                return CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory);
+            };
+            match entry.id {
+                "sumi_v4.tier1_flow_gate" => {
+                    let fired = sig.tier1_overall_pass;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.priority_score),
+                        direction: fired.then_some(SignalDirection::Bullish),
+                    }
+                }
+                "sumi_v4.native_bb_supply_dryup" => {
+                    let fired = sig.supply_dryup_bull;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.em_03),
+                        direction: fired.then_some(SignalDirection::Bullish),
+                    }
+                }
+                "sumi_v4.native_bb_stealth_accum" => {
+                    let fired = sig.stealth_accumulation;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.priority_score),
+                        direction: fired.then_some(SignalDirection::Bullish),
+                    }
+                }
+                "sumi_v4.m2_breakout_2_3_lvn" => {
+                    let fired = sig.buy_signal == SumiV4BuySignalKind::TriggerM2BreakoutLvn;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.causal_rr_to_hvn.unwrap_or(sig.priority_score)),
+                        direction: fired.then_some(SignalDirection::Bullish),
+                    }
+                }
+                "sumi_v4.m3_flipzone_retest_2a2" => {
+                    let fired = sig.buy_signal == SumiV4BuySignalKind::TriggerM3FlipRetest;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.flip_zone_price.unwrap_or(sig.recommended_entry)),
+                        direction: fired.then_some(SignalDirection::Bullish),
+                    }
+                }
+                _ => {
+                    let fired = sig.retail_fomo_veto;
+                    CompactSignalPoint {
+                        quality: SignalQuality::Valid,
+                        bool_value: Some(fired),
+                        float_value: Some(sig.mpicp_v4),
+                        direction: fired.then_some(SignalDirection::Bearish),
+                    }
+                }
+            }
+        }
         _ => CompactSignalPoint::non_valid(SignalQuality::InsufficientHistory),
     }
 }
@@ -7119,11 +7312,31 @@ mod v4_role_and_consensus_div_tests {
 
     #[test]
     fn test_majority_2_of_3_divergence_and_136_catalog_role_mapping() {
-        // (1) Exhaustive 136-signal QmvSignalRole verification (zero unmapped IDs, zero dropped IDs)
+        // (1) Exhaustive 142-signal QmvSignalRole verification (`136` backward-compatible IDs + `6` additive `sumi_v4.*`)
         assert_eq!(
             SIGNAL_CATALOG.len(),
-            136,
-            "SIGNAL_CATALOG must preserve all 136 backward-compatible signal entries"
+            142,
+            "SIGNAL_CATALOG must preserve all 136 legacy entries plus 6 additive sumi_v4.* entries (142 total)"
+        );
+        assert!(
+            SIGNAL_CATALOG[..136]
+                .iter()
+                .all(|e| !e.id.starts_with("sumi_v4.")),
+            "First 136 SIGNAL_CATALOG slots must remain 100% backward-compatible"
+        );
+        assert_eq!(
+            SIGNAL_CATALOG[136..]
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![
+                "sumi_v4.tier1_flow_gate",
+                "sumi_v4.native_bb_supply_dryup",
+                "sumi_v4.native_bb_stealth_accum",
+                "sumi_v4.m2_breakout_2_3_lvn",
+                "sumi_v4.m3_flipzone_retest_2a2",
+                "sumi_v4.retail_fomo_veto_82",
+            ]
         );
         let mut counts = [0_usize; 5];
         for entry in SIGNAL_CATALOG {
@@ -7142,11 +7355,11 @@ mod v4_role_and_consensus_div_tests {
                 QmvSignalRole::DeprecatedAntiPattern => counts[4] += 1,
             }
         }
-        assert_eq!(counts.iter().sum::<usize>(), 136);
+        assert_eq!(counts.iter().sum::<usize>(), 142);
         assert_eq!(
             counts,
-            [29, 46, 43, 5, 13],
-            "Exact Sumi v4.1.1 QmvSignalRole bucket counts must match [29, 46, 43, 5, 13]"
+            [32, 48, 44, 5, 13],
+            "Exact Sumi v4.2 QmvSignalRole bucket counts must match [32, 48, 44, 5, 13]"
         );
         assert_eq!(
             try_classify_qmv_signal_role("qmv.v2.zone_touch_3_confluence"),

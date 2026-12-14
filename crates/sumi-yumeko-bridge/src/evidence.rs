@@ -599,6 +599,51 @@ pub fn evaluate_kt01_gate_with_macro_and_pit_context(
             .raw_qmv_signals
             .insert("u3_rs_gate".to_owned(), val);
     }
+    {
+        let pit_vni_for_sig: Option<Vec<Candle>> = vnindex_bars.map(|v_raw| {
+            v_raw
+                .iter()
+                .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                .collect()
+        });
+        let venue_lim = match exchange.as_str() {
+            "UPCOM" => 0.15,
+            "HNX" if !sym.starts_with("VN30F") => 0.10,
+            _ => 0.07,
+        };
+        let mut real_map = std::collections::HashMap::new();
+        if let Some(bb) = qmv_bb
+            && let Some(last_c) = candles_d1.last()
+        {
+            real_map.insert(
+                sumi_core::indicators::utc_civil_day_any_ts(last_c.timestamp),
+                sumi_core::indicators::QmvRealDayOverride {
+                    tmc: bb.tmc,
+                    tma20: bb.tma20,
+                    tma50: bb.tma50,
+                    dspi: bb.dspi,
+                    mpicp_all: bb.mpicp_all,
+                },
+            );
+        }
+        let sig_series = sumi_core::indicators::compute_sumi_v4_signature_series(
+            Some(sym.as_str()),
+            &candles_d1,
+            None,
+            pit_vni_for_sig.as_deref(),
+            sumi_core::indicators::SumiV4PricePlane::SplitsVnd,
+            venue_lim,
+            (!real_map.is_empty()).then_some(&real_map),
+        );
+        if let Some(last_sig) = sig_series.last()
+            && let Ok(sig_val) = serde_json::to_value(last_sig)
+        {
+            evidence_bundle
+                .raw_qmv_signals
+                .insert("sumi_v4_signature".to_owned(), sig_val);
+        }
+    }
 
     let qmv_blackbox_snapshot = qmv_bb.and_then(|b| serde_json::to_value(b).ok());
     let generated_at_utc = Utc::now().to_rfc3339();

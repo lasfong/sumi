@@ -22,6 +22,7 @@ pub mod qmv_regime_div;
 pub mod qmv_vpa;
 pub mod qmv_zones;
 pub mod relative_strength;
+pub mod sumi_v4_signature;
 pub mod volume_profile;
 pub mod vwap;
 
@@ -116,6 +117,14 @@ pub use qmv_zones::{QmvBoxSlopeKind, QmvZoneBarPoint, clip_panic_wicks, compute_
 pub use relative_strength::{
     MAX_BENCHMARK_CARRY_SECONDS, RS_REFERENCE_LEVELS, RelativeStrengthOutput,
     compute_rebased_comparison_series, compute_relative_strength,
+};
+pub use sumi_v4_signature::{
+    MarketSlotGearboxSnapshot, QmvRealDayOverride, SUMI_V4_BO_RVOL_MIN, SUMI_V4_DRY_RVOL_MAX,
+    SUMI_V4_MIN_CAUSAL_RR_TO_HVN, SUMI_V4_SLOT_NAV_PCT, SumiV4BbProvenance, SumiV4BuySignalKind,
+    SumiV4ExitSignalKind, SumiV4PricePlane, SumiV4SignatureBarPoint, SumiV4VetoReason,
+    compute_causal_market_slot_gearbox, compute_sumi_v4_signature_from_precomputed,
+    compute_sumi_v4_signature_last_bar_from_precomputed, compute_sumi_v4_signature_series,
+    format_market_slot_gearbox_reason_vi, utc_civil_day_any_ts,
 };
 pub use volume_profile::{
     CausalRollingVp60Point, MAX_VOLUME_PROFILE_ROWS, MIN_VOLUME_PROFILE_ROWS, VolumeProfileBin,

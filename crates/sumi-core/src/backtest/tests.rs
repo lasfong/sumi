@@ -4692,3 +4692,131 @@ fn sumi_v4_pa_vp_vpa_playbook_config_sweep_and_prefix_causality() {
         }
     }
 }
+
+#[test]
+fn sumi_v4_m2_m3_signature_backtest_parity_and_m1_watch_never_opens_trade() {
+    use crate::indicators::{
+        SumiV4BuySignalKind, SumiV4PricePlane, compute_sumi_v4_signature_series,
+    };
+
+    // 1. Build a 90-bar series containing a 20d flat box bottom touch (`WatchM1Support`) below resistance:
+    //    `WatchM1Support` MUST be flagged as a reference observation and MUST NEVER open a Full-Slot trade!
+    let base_ts = 1_705_000_000_i64;
+    let mut flat_box = Vec::with_capacity(90);
+    let mut vni = Vec::with_capacity(90);
+    for i in 0..90_i64 {
+        let ts = base_ts + i * 86_400;
+        let vp = 1_210.0 + (i as f64) * 1.5;
+        vni.push(Candle {
+            timestamp: ts,
+            date_label: format!("V{i:03}"),
+            open: vp - 2.0,
+            high: vp + 4.0,
+            low: vp - 3.0,
+            close: vp,
+            volume: 600_000_000.0,
+        });
+        let close = match i {
+            0..=55 => 24_700.0 + ((i as f64) * 0.52).sin() * 550.0,
+            56..=59 => 24_900.0 - ((i - 56) as f64) * 180.0,
+            60 => 24_160.0, // Touch #1 of 20d box floor (~24_000)
+            61..=71 => 24_750.0 + (((i - 61) as f64) * 0.6).sin() * 420.0,
+            72 => 24_380.0,
+            73 => 24_190.0, // Touch #2 of 20d box floor with bullish bounce (`WatchM1Support`)
+            _ => 24_650.0 + (((i - 74) as f64) * 0.4).sin() * 250.0,
+        };
+        let open = if i == 73 {
+            24_040.0
+        } else {
+            close - ((i % 3) as f64 - 1.0) * 85.0
+        };
+        let low = if i == 60 || i == 73 {
+            24_000.0
+        } else {
+            open.min(close).max(24_280.0) - 90.0
+        };
+        let high = open.max(close) + 120.0;
+        let vol_mult = [0.62, 1.45, 0.88, 1.92, 0.74, 1.31, 0.55, 1.78, 1.08][(i as usize) % 9];
+        flat_box.push(Candle {
+            timestamp: ts,
+            date_label: format!("B{i:03}"),
+            open,
+            high,
+            low,
+            close,
+            volume: 1_400_000.0 * vol_mult,
+        });
+    }
+
+    let sigs_flat = compute_sumi_v4_signature_series(
+        Some("HOSE:FPT"),
+        &flat_box,
+        None,
+        Some(&vni),
+        SumiV4PricePlane::SplitsVnd,
+        0.07,
+        None,
+    );
+    assert!(
+        sigs_flat
+            .iter()
+            .any(|s| s.buy_signal == SumiV4BuySignalKind::WatchM1Support),
+        "Expected WatchM1Support to be detected on 20d horizontal box floor Touch #2"
+    );
+    assert!(
+        sigs_flat
+            .iter()
+            .filter(|s| s.buy_signal == SumiV4BuySignalKind::WatchM1Support)
+            .all(|s| !s.buy_signal.is_actionable_entry() && s.qmv_webapp_signal_equiv == Some(2))
+    );
+
+    let mut cfg =
+        BacktestConfig::for_qmv_playbook(StrategyPresetKind::SumiV4PaFlipzoneVp, 500_000_000.0);
+    cfg.enforce_qmv_tier_domain_gate = false;
+    cfg.benchmark_candles = Some(std::sync::Arc::new(vni.clone()));
+    let bt_flat = run_backtest_with_options(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &flat_box,
+        &cfg,
+        BacktestRunOptions::default(),
+    );
+    assert_eq!(
+        bt_flat.trades.len(),
+        0,
+        "WatchM1Support MUST NEVER trigger an automatic Full-Slot buy in SumiV4PaFlipzoneVp"
+    );
+
+    // 2. Verify every trade opened by `SumiV4PaFlipzoneVp` on VN30 preset data comes strictly from `M2` or `M3`
+    let feed = crate::data::load_preset_dataset(DataSourcePreset::Vn30Basket, 360, Some("FPT"));
+    let mut cfg_fpt =
+        BacktestConfig::for_qmv_playbook(StrategyPresetKind::SumiV4PaFlipzoneVp, 500_000_000.0);
+    cfg_fpt.enforce_qmv_tier_domain_gate = false;
+    cfg_fpt.params.qmv_use_vnindex_gate = false;
+    let sigs_fpt = compute_sumi_v4_signature_series(
+        Some("HOSE:FPT"),
+        &feed.candles,
+        None,
+        None,
+        SumiV4PricePlane::SplitsVnd,
+        0.07,
+        None,
+    );
+    let bt_fpt = run_backtest_with_options(
+        "HOSE:FPT",
+        Timeframe::D1,
+        &feed.candles,
+        &cfg_fpt,
+        BacktestRunOptions::default(),
+    );
+    for tr in &bt_fpt.trades {
+        let sig_bar = tr.entry_bar_index.saturating_sub(1);
+        assert!(
+            sigs_fpt[sig_bar].buy_signal.is_actionable_entry(),
+            "Backtest trade opened at bar {} without M2/M3 actionable buy_signal at signal bar {}: got {:?}",
+            tr.entry_bar_index,
+            sig_bar,
+            sigs_fpt[sig_bar].buy_signal
+        );
+    }
+}

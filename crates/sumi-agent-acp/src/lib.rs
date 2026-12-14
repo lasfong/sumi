@@ -2385,13 +2385,21 @@ pub fn synthesize_offline_advisor_reply(
     } else if ctx.recommended_side == "STAND_ASIDE" {
         "🛑 ĐỨNG NGOÀI / CANH HỒI HẠ TỶ TRỌNG (CỔNG CHẶN CỨNG HỘP 6–7–8 / DOWNTREND MEDIO)"
     } else if ctx.recommended_side == "WAIT_LIMIT" {
-        "⏳ KIÊN NHẪN KÊ LIMIT TẠI KEYLEVEL / ĐƯỜNG CHẠM (KHÔNG MUA ĐUỔI GIÁ THỊ TRƯỜNG)"
-    } else if ctx.medio_no_mans_land || ctx.causal_rr <= 1.0 {
-        "⏳ QUAN SÁT CHỜ VỀ VÙNG ĐẶC BIỆT (CHƯA ĐẠT CỔNG R:R > 1.0)"
+        if ctx.is_derivatives_t0 {
+            "⏳ KIÊN NHẪN KÊ LIMIT TẠI KEYLEVEL / ĐƯỜNG CHẠM (KHÔNG MUA ĐUỔI GIÁ THỊ TRƯỜNG)"
+        } else {
+            "⏳ QUAN SÁT CHỜ ĐẠT PHỄU 2 BƯỚC SUMI V4 (M3 RETEST FLIP-ZONE TIẾT CUNG / M2 BREAKOUT LVN)"
+        }
+    } else if ctx.medio_no_mans_land
+        || ctx.causal_rr < if ctx.is_derivatives_t0 { 1.0 } else { 1.2 }
+    {
+        "⏳ QUAN SÁT CHỜ VỀ FLIP-ZONE / KỆ ĐỠ VP60 (CHƯA ĐẠT CỔNG R:R NHÂN QUẢ)"
     } else if ctx.recommended_side == "SHORT" {
         "📉 KỊCH BẢN SHORT CÓ ĐIỀU KIỆN (T+0 PHÁI SINH · S11)"
+    } else if ctx.is_derivatives_t0 {
+        "📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (T+0 PHÁI SINH · S11)"
     } else {
-        "📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)"
+        "📈 KỊCH BẢN LONG CHUẨN PHỄU 2 BƯỚC SUMI V4 (M2 BREAKOUT LVN / M3 RETEST FLIP-ZONE)"
     };
 
     let safety_line = if ctx.blind_drill_unrevealed {
@@ -2418,14 +2426,18 @@ pub fn synthesize_offline_advisor_reply(
     let keylevel_txt = ctx
         .medio_keylevel
         .map_or_else(|| "Đang kiến tạo".to_owned(), |v| format!("{v:.2}"));
-    let nukida_txt = ctx.nukida_active_summary.clone().unwrap_or_else(|| {
-        "Chưa nén xong 123BO mới — ưu tiên kê chờ phản ứng tại Keylevel".to_owned()
+    let trigger_txt = ctx.nukida_active_summary.clone().unwrap_or_else(|| {
+        if ctx.is_derivatives_t0 {
+            "Chưa nén xong 123BO mới — ưu tiên kê chờ phản ứng tại Keylevel".to_owned()
+        } else {
+            "Chưa nổ M2 (Breakout LVN ↔ QMV Signal 4) hoặc M3 (Retest Flip-Zone Tiết cung ↔ QMV Signal 3)".to_owned()
+        }
     });
 
     let tranche_note = if ctx.is_derivatives_t0 {
         "Đi vốn `T+0`: Rủi ro `1.0% NAV` trên `1R`, tự động dời `SL` về `Breakeven` ngay khi chạm `+1.0R`, hủy lệnh `Limit` nếu giá chạy bỏ xa `>= 1.5R`."
     } else {
-        "Đi vốn Cơ sở `T+2.5`: Chia **3 lô `1/3 – 1/3 – 1/3`** làm tròn bội số `100` cổ phiếu. Nếu thủng mức phòng thủ đầu tiên khi giữ 2 lô, kích hoạt **`Cắt 1/2` bán ngay lô đã khả dụng**; kích hoạt `Time-Stop T+3` nếu hàng về không bứt thoát."
+        "Đi vốn Cơ sở `T+2.5` theo **Hộp số Thị trường (`0 / 2 / 4 / 6 Slot × 12.5% NAV`, bội số `100` CP)**: Giải ngân **`1 Full Slot (12.5% NAV)`** tại điểm xác nhận **`M2` hoặc `M3`** (nếu vào nửa slot tại `M2` thì chỉ bồi lệnh tại `M3` khi có đệm lãi; tuyệt đối không nổ Full-Slot tự động tại nền `M1`). Quản trị thoát lệnh: `SL -6%` (dời hòa vốn `+0.6%` khi lãi `>= +12%`), `Time-Stop >= T+5` nếu chưa đạt `+4%` quay đỏ về vốn, chốt `50%` ở `2/3` sóng khi `>= +24%` và nuôi `50% Core` bám `SMA50`."
     };
 
     let fox_devil = if ctx.medio_paradox_th4 {
@@ -2464,16 +2476,65 @@ pub fn synthesize_offline_advisor_reply(
         )
     };
 
+    let section2_md = if ctx.is_derivatives_t0 {
+        format!(
+            "#### 2. Chẩn đoán Phái sinh `S11 (T+0 · Medio × Nukida 123BO)`\n\
+- **Chu kỳ & Dòng tiền QMV:** `{node}` | Hộp đen: **`{stars}★ ({mom})`** | VPA: `{vpa}`.\n\
+- **Cấu trúc Medio:** `{mtrend}` | `Keylevel quan trọng`: **`{kl}`** {dia}{nml}.\n\
+- **Mẫu hình Nukida `123BO`:** {trig} *(Điểm hội tụ 13 yếu tố: `{nscore:.0}%`)*.",
+            node = ctx.cycle_node_label,
+            stars = ctx.blackbox_stars,
+            mom = ctx.blackbox_momentum,
+            vpa = ctx.vpa_state_label,
+            mtrend = ctx.medio_trend_label,
+            kl = keylevel_txt,
+            dia = if ctx.medio_diamond {
+                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ == Fibo 0.5–0.618)**"
+            } else {
+                ""
+            },
+            nml = if ctx.medio_no_mans_land {
+                "· ⚠️ **Đang ở Lưng chừng (No-Man's Land)**"
+            } else {
+                ""
+            },
+            trig = trigger_txt,
+            nscore = ctx.nukida_score_pct,
+        )
+    } else {
+        format!(
+            "#### 2. Chẩn đoán Phễu 2 Bước `Sumi v4 (BB v4.1 × Medio Flip-Zone × Rolling VP60)`\n\
+- **Bước 1 (Tiền Vào & Chu Kỳ):** `{node}` | Dòng tiền BB v4.1 / QMV: **`{stars}★ ({mom})`** · Ưu tiên Slot: **`{prio:.0}/100`** | VPA: `{vpa}`.\n\
+- **Bước 2 (Cấu trúc Flip-Zone & Kệ VP60):** `{mtrend}` | `Flip-Zone / Keylevel`: **`{kl}`** {dia}{nml}.\n\
+- **Điểm Mua Chuẩn Hóa (`M2 / M3`):** {trig}.",
+            node = ctx.cycle_node_label,
+            stars = ctx.blackbox_stars,
+            mom = ctx.blackbox_momentum,
+            prio = ctx.nukida_score_pct,
+            vpa = ctx.vpa_state_label,
+            mtrend = ctx.medio_trend_label,
+            kl = keylevel_txt,
+            dia = if ctx.medio_diamond {
+                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ == Fibo 0.5–0.618)**"
+            } else {
+                ""
+            },
+            nml = if ctx.medio_no_mans_land {
+                "· ⚠️ **Đang ở Lưng chừng (No-Man's Land)**"
+            } else {
+                ""
+            },
+            trig = trigger_txt,
+        )
+    };
+
     let md = format!(
         "### {stance_vi}\n\
 **Đối tượng:** `{sym}` · Khung `{iv}` · Mốc `{as_of}` *(advisory_only = true)*\n\n\
-#### 1. Bối cảnh Thượng nguồn & Hồ sơ Hành vi\n\
-- **Nhiệt kế Tổng vốn:** `{ceil}` {guard}\n\
+#### 1. Bối cảnh Thượng nguồn & Hộp Số Vốn\n\
+- **Hộp số Thị trường & Nhiệt kế Vốn:** `{ceil}` {guard}\n\
 {safety_line}\n\n\
-#### 2. Chẩn đoán Tam Hợp `QMV × Medio × Nukida`\n\
-- **Chu kỳ & Dòng tiền QMV:** `{node}` | Hộp đen: **`{stars}★ ({mom})`** | VPA: `{vpa}`.\n\
-- **Cấu trúc Medio:** `{mtrend}` | `Keylevel quan trọng`: **`{kl}`** {dia}{nml}.\n\
-- **Mẫu hình Nukida `123BO`:** {nukida} *(Điểm hội tụ 13 yếu tố: `{nscore:.0}%`)*.\n\n\
+{section2_md}\n\n\
 {section3_md}\n\n\
 > **🦊 Phản biện Cáo (`Fox Devil's Advocate`):** {fox_devil}\n\
 *(Trả lời cho truy vấn: \"{q}\")*",
@@ -2486,24 +2547,7 @@ pub fn synthesize_offline_advisor_reply(
         } else {
             ""
         },
-        node = ctx.cycle_node_label,
-        stars = ctx.blackbox_stars,
-        mom = ctx.blackbox_momentum,
-        vpa = ctx.vpa_state_label,
-        mtrend = ctx.medio_trend_label,
-        kl = keylevel_txt,
-        dia = if ctx.medio_diamond {
-            "· 💎 **Hợp lưu Kim cương (Đỉnh cũ == Fibo 0.5–0.618)**"
-        } else {
-            ""
-        },
-        nml = if ctx.medio_no_mans_land {
-            "· ⚠️ **Đang ở Lưng chừng (No-Man's Land)**"
-        } else {
-            ""
-        },
-        nukida = nukida_txt,
-        nscore = ctx.nukida_score_pct,
+        section2_md = section2_md,
         section3_md = section3_md,
         q = user_question.chars().take(90).collect::<String>(),
     );
@@ -2512,10 +2556,15 @@ pub fn synthesize_offline_advisor_reply(
         chip_id: "chip_draw_setup".to_owned(),
         kind: "draw_setup_on_chart".to_owned(),
         label_vi: if is_stand_aside {
-            "📐 Vẽ Mốc Phòng Thủ Keylevel Lên Chart".to_owned()
-        } else {
+            "📐 Vẽ Mốc Phòng Thủ Flip-Zone / Keylevel Lên Chart".to_owned()
+        } else if ctx.is_derivatives_t0 {
             format!(
                 "📐 Vẽ Keylevel + 123BO + R:R ({}) Lên Chart",
+                ctx.recommended_playbook
+            )
+        } else {
+            format!(
+                "📐 Vẽ Flip-Zone + Target HVN + R:R ({}) Lên Chart",
                 ctx.recommended_playbook
             )
         },
@@ -2546,7 +2595,7 @@ pub fn synthesize_offline_advisor_reply(
                     "🧮 Mở Phiếu Tính Hợp Đồng 1% NAV (T+0)".to_owned()
                 }
             } else {
-                "🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100".to_owned()
+                "🧮 Mở Phiếu Lệnh Sumi v4 (1 Slot 12.5% NAV · Lô 100)".to_owned()
             },
             ticker: ctx.display_symbol.clone(),
             interval: ctx.interval.clone(),
@@ -3176,5 +3225,66 @@ for raw in sys.stdin:
             ProvisionalStreamStep::Emit(_)
         ));
         assert!(ol.finalize_turn(&StopReason::EndTurn, now_ms).is_none());
+    }
+
+    #[test]
+    fn test_offline_advisor_sumi_v4_cash_equity_vs_s11_derivatives_isolation() {
+        let eq_ctx = OfflineAdvisorContext {
+            display_symbol: "HOSE:FPT".to_owned(),
+            interval: "1D".to_owned(),
+            as_of_label: "2026-12-10".to_owned(),
+            blind_drill_unrevealed: false,
+            is_derivatives_t0: false,
+            exposure_ceiling_label: "4/6 Slot (50% NAV) · Trần 2/3".to_owned(),
+            guard_change_cash_alert: false,
+            corporate_safe: true,
+            beneish_label: "Safe (-2.41)".to_owned(),
+            fox_tier_label: "DT1 Trụ Dẫn Sóng".to_owned(),
+            optimal_fixed_r: 2.0,
+            cycle_node_label: "Node2Reaccum".to_owned(),
+            blackbox_stars: 4,
+            blackbox_momentum: "Tiền Khỏe · EM03 +0.24".to_owned(),
+            vpa_state_label: "Tiết cung 2A-2".to_owned(),
+            medio_trend_label: "Uptrend".to_owned(),
+            medio_keylevel: Some(132_000.0),
+            medio_diamond: true,
+            medio_no_mans_land: false,
+            medio_paradox_th4: false,
+            nukida_active_summary: Some(
+                "M3 · Retest Tiết Cung (Medio Flip-Zone ≤2 chạm + 2A-2 · Tương ứng QMV Signal 3)"
+                    .to_owned(),
+            ),
+            nukida_touch_line: Some(132_500.0),
+            nukida_score_pct: 84.0,
+            recommended_playbook: "SUMI_V4".to_owned(),
+            recommended_side: "LONG".to_owned(),
+            entry_price: 133_000.0,
+            stop_loss: 128_500.0,
+            target_tp1: 141_500.0,
+            target_tp2: 146_000.0,
+            causal_rr: 1.89,
+        };
+        let (eq_md, eq_chips) = synthesize_offline_advisor_reply("Đánh giá điểm mua FPT?", &eq_ctx);
+        assert!(eq_md.contains("Sumi v4"));
+        assert!(eq_md.contains("12.5% NAV"));
+        assert!(eq_md.contains("M3 · Retest Tiết Cung"));
+        assert!(!eq_md.contains("123BO"));
+        assert!(!eq_md.contains("S10"));
+        assert!(!eq_md.contains("3 lô `1/3"));
+        assert!(
+            eq_chips
+                .iter()
+                .all(|c| !c.label_vi.contains("123BO") && c.playbook_id == "SUMI_V4")
+        );
+
+        let mut deriv_ctx = eq_ctx;
+        deriv_ctx.display_symbol = "HNX:VN30F1!".to_owned();
+        deriv_ctx.is_derivatives_t0 = true;
+        deriv_ctx.recommended_playbook = "S11".to_owned();
+        deriv_ctx.nukida_active_summary = Some("Long 123BO · Touch 1310.00".to_owned());
+        let (d_md, d_chips) =
+            synthesize_offline_advisor_reply("Kịch bản VN30F1! hôm nay?", &deriv_ctx);
+        assert!(d_md.contains("123BO") && d_md.contains("S11"));
+        assert!(d_chips.iter().any(|c| c.playbook_id == "S11"));
     }
 }
