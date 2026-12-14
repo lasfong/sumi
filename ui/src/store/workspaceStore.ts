@@ -2112,7 +2112,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 500, syncPitBctc) => {
+  syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 1500, syncPitBctc) => {
     if (get().syncingEod) return
     const effectiveSyncPitBctc =
       syncPitBctc !== undefined ? Boolean(syncPitBctc) : get().eodSyncIncludePitBctc

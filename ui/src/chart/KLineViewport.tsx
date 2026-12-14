@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Maximize2, Minimize2 } from 'lucide-react'
 import { dispose, init } from 'klinecharts'
@@ -384,6 +385,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const yumekoSeriesVersion = useWorkspaceStore((s) => s.yumekoSeriesVersion)
   const fundamentalsVersion = useWorkspaceStore((s) => s.fundamentalsVersion)
   const [paneQmvNonce, setPaneQmvNonce] = useState(0)
+  const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
   const compareTickers = useWorkspaceStore((s) => s.compareTickersBySlot[pane.slotId])
   const compareVersion = useWorkspaceStore((s) => s.compareVersion)
   const removeCompareTicker = useWorkspaceStore((s) => s.removeCompareTicker)
@@ -1375,6 +1377,36 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     tradePlannerDraft,
   ])
 
+  // 5a1a. Listen for background `1D Unadjusted` tail-desync self-heal (`Upg-2`, 4-Grid ticker-isolated)
+  useEffect(() => {
+    if (!api.isTauriRuntime() || !pane.ticker) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    const expectedTicker = pane.ticker.trim().toUpperCase()
+    void listen<{ ticker?: string; healedSplitsBars?: number }>(
+      'sumi://unadjusted-synced',
+      (ev) => {
+        if (disposed) return
+        const evTicker = ev.payload?.ticker?.trim().toUpperCase()
+        if (!evTicker || evTicker !== expectedTicker) return
+        setUnadjSyncedNonce((v) => v + 1)
+        if ((ev.payload?.healedSplitsBars ?? 0) > 0 && !replayActiveRef.current) {
+          chartRef.current?.resetData()
+        }
+      },
+    ).then((fn) => {
+      if (disposed) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [pane.ticker])
+
   // 5a1b. Hydrate QMV / Sumi v4 Signature 1D cache per pane ticker (supports 4-Grid multi-symbol isolation & Replay cut)
   useEffect(() => {
     const needsQmvSeries = pane.indicators.some(
@@ -1416,6 +1448,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
     eodSyncCompletedNonce,
+    unadjSyncedNonce,
   ])
 
   // 5a2. Ensure fundamentals cache is hydrated whenever any `FIN_*` indicator is active on this pane (Wave 4)

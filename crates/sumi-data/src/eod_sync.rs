@@ -43,9 +43,9 @@ pub struct EodSyncConfig {
     pub scope: String,
     /// Optional explicit tickers when `scope == "WATCHLIST"`.
     pub explicit_tickers: Option<Vec<String>>,
-    /// Maximum active equities to synchronize (default `500`, covering the full active VN cash universe).
+    /// Maximum active equities to synchronize (default `1,500`, covering the full active VN cash universe).
     pub max_symbols: usize,
-    /// Historical bars per series fetched during EOD sync (default `120` for overlap corporate-action splicing).
+    /// Historical bars per series fetched during EOD sync (default `200` for overlap corporate-action splicing & PIT valuation).
     pub num_bars: usize,
     /// Batch size per concurrent TradingView fetch chunk (default `24`).
     pub batch_chunk_size: usize,
@@ -53,6 +53,9 @@ pub struct EodSyncConfig {
     pub include_pit_bctc_check: bool,
     /// Also query upstream VNDirect/Vietcap for newly disclosed quarterly statements in `[cur_year - 1, cur_year]`.
     pub sync_pit_bctc_online: bool,
+    /// Refresh the full listed Vietnam catalog (`list_vn_universe_symbols`) before resolving active equities.
+    #[serde(default)]
+    pub refresh_universe_catalog: bool,
 }
 
 impl Default for EodSyncConfig {
@@ -60,11 +63,12 @@ impl Default for EodSyncConfig {
         Self {
             scope: "ALL_VN".to_owned(),
             explicit_tickers: None,
-            max_symbols: 500,
-            num_bars: 120,
+            max_symbols: 1_500,
+            num_bars: 200,
             batch_chunk_size: 24,
             include_pit_bctc_check: true,
             sync_pit_bctc_online: false,
+            refresh_universe_catalog: false,
         }
     }
 }
@@ -400,12 +404,17 @@ where
     let (expected_session_date, expected_session_ms) =
         latest_expected_vn_trading_session_ms(now_ms);
 
-    // 1. Master Clock First: `HOSE:VNINDEX`, `HOSE:VN30`, `HNX:HNXINDEX` (`Adjustment::Splits`)
-    let master_indices: Vec<SymbolKey> =
-        [("HOSE", "VNINDEX"), ("HOSE", "VN30"), ("HNX", "HNXINDEX")]
-            .into_iter()
-            .filter_map(|(ex, sym)| SymbolKey::new(ex, sym).ok())
-            .collect();
+    // 1. Master Clock First: `HOSE:VNINDEX`, `HOSE:VN30`, `HNX:HNXINDEX`, `HNX:VN30F1!` (`Adjustment::Splits`,
+    //    plus symmetric `Adjustment::Unadjusted` mirror for `HNX:VN30F1!`).
+    let master_indices: Vec<SymbolKey> = [
+        ("HOSE", "VNINDEX"),
+        ("HOSE", "VN30"),
+        ("HNX", "HNXINDEX"),
+        ("HNX", "VN30F1!"),
+    ]
+    .into_iter()
+    .filter_map(|(ex, sym)| SymbolKey::new(ex, sym).ok())
+    .collect();
 
     on_progress(EodSyncProgress {
         scope: eff_scope.clone(),
@@ -430,6 +439,58 @@ where
         .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
 
     let store = service.store().clone();
+    if let Some((vn30f_key, vn30f_bars)) = master_batch
+        .successful
+        .iter()
+        .find(|(k, b)| k.symbol.eq_ignore_ascii_case("VN30F1!") && !b.is_empty())
+    {
+        let unadj_vn30f_key = SeriesKey::new(vn30f_key, Interval::D1, Adjustment::Unadjusted);
+        let bars_clone = vn30f_bars.clone();
+        let st_mirror = store.clone();
+        let uk_clone = unadj_vn30f_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            st_mirror.upsert_bars(&uk_clone, &bars_clone, "tradingview", None)
+        })
+        .await;
+        service
+            .ram_cache()
+            .merge_bars(&unadj_vn30f_key, vn30f_bars, None);
+    }
+
+    // 1B. Refresh Vietnam listed symbol catalog when explicitly requested or when local VN symbols < 1,100
+    let need_catalog_refresh = if cfg.refresh_universe_catalog {
+        true
+    } else {
+        tokio::task::spawn_blocking({
+            let st = store.clone();
+            move || {
+                st.search_local_symbols("", None, 3_000)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|h| matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM"))
+                            .count()
+                            < 1_100
+                    })
+                    .unwrap_or(false)
+            }
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if need_catalog_refresh {
+        match service.provider().list_vn_universe_symbols().await {
+            Ok(discovered) if !discovered.is_empty() => {
+                let st_cat = store.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || st_cat.upsert_symbols_bulk(&discovered))
+                        .await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "optional VN universe catalog refresh skipped during EOD sync");
+            }
+        }
+    }
     let (vni_latest_ms, vn30_latest_ms) = tokio::task::spawn_blocking({
         let st = store.clone();
         move || {
@@ -494,7 +555,9 @@ where
                 let u_meta = st
                     .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted))?
                     .map(|m| m.latest_ms);
+                let is_newly_discovered_catalog_sym = s_meta.is_none() && u_meta.is_none();
                 let is_active = is_explicit_watchlist
+                    || is_newly_discovered_catalog_sym
                     || s_meta.is_some_and(|t| t >= active_floor_ms)
                     || u_meta.is_some_and(|t| t >= active_floor_ms);
                 if !is_active {
@@ -512,7 +575,13 @@ where
                 let in_qmv60 = sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
                     .iter()
                     .any(|q| q.eq_ignore_ascii_case(&sk.symbol));
-                let prio = if in_qmv60 { 0 } else { 1 };
+                let prio = if in_qmv60 {
+                    0
+                } else if is_newly_discovered_catalog_sym {
+                    2
+                } else {
+                    1
+                };
                 let latest_ms = s_meta.or(u_meta).unwrap_or(0);
                 ranked.push(RankedEq {
                     sk,
@@ -904,11 +973,12 @@ mod tests {
             &EodSyncConfig {
                 scope: "ALL_VN".to_owned(),
                 explicit_tickers: None,
-                max_symbols: 500,
+                max_symbols: 1_500,
                 num_bars: 60,
                 batch_chunk_size: 25,
                 include_pit_bctc_check: false,
                 sync_pit_bctc_online: false,
+                refresh_universe_catalog: false,
             },
             |p| progress_phases.push(p.phase),
         )
@@ -983,11 +1053,12 @@ mod tests {
             &EodSyncConfig {
                 scope: "PIT_DT1_DT2".to_owned(),
                 explicit_tickers: None,
-                max_symbols: 500,
+                max_symbols: 1_500,
                 num_bars: 40,
                 batch_chunk_size: 20,
                 include_pit_bctc_check: false,
                 sync_pit_bctc_online: false,
+                refresh_universe_catalog: false,
             },
             |_| {},
         )
@@ -1000,5 +1071,179 @@ mod tests {
         );
         assert_eq!(rep.splits_synced_symbols, 1);
         assert_eq!(rep.unadjusted_synced_symbols, 1);
+    }
+
+    #[tokio::test]
+    async fn eod_sync_defaults_to_1500_symbols_200_bars_and_mirrors_vn30f1_unadjusted() {
+        let def = EodSyncConfig::default();
+        assert_eq!(def.max_symbols, 1_500);
+        assert_eq!(def.num_bars, 200);
+        assert!(!def.refresh_universe_catalog);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("eod_vn30f1.db")).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (_, expected_ms) = latest_expected_vn_trading_session_ms(now_ms);
+        let provider = Arc::new(MockEodProvider {
+            calls: Mutex::new(Vec::new()),
+            latest_ts_ms: expected_ms,
+        });
+        let svc =
+            MarketDataService::new(Arc::clone(&provider), store.clone(), CachePolicy::default());
+        let rep = run_vn_eod_sync_pipeline(
+            &svc,
+            &EodSyncConfig {
+                include_pit_bctc_check: false,
+                ..EodSyncConfig::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(rep.master_clock_synced);
+
+        let vn30f = SymbolKey::new("HNX", "VN30F1!").unwrap();
+        let splits_bars = store
+            .query_bars(
+                &SeriesKey::new(&vn30f, Interval::D1, Adjustment::Splits),
+                crate::types::BarQueryMode::Init,
+                10,
+            )
+            .unwrap()
+            .bars;
+        let unadj_bars = store
+            .query_bars(
+                &SeriesKey::new(&vn30f, Interval::D1, Adjustment::Unadjusted),
+                crate::types::BarQueryMode::Init,
+                10,
+            )
+            .unwrap()
+            .bars;
+        assert_eq!(splits_bars.len(), 2);
+        assert_eq!(
+            splits_bars, unadj_bars,
+            "HNX:VN30F1! must mirror Splits bars symmetrically to Unadjusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn eod_sync_refresh_catalog_hydrates_newly_discovered_ipo_symbols_without_prior_meta() {
+        struct CatalogMockProvider {
+            inner: MockEodProvider,
+            catalog: Vec<ResolvedSymbol>,
+        }
+
+        #[async_trait]
+        impl MarketDataProvider for CatalogMockProvider {
+            async fn search_symbols(
+                &self,
+                q: &str,
+                ex: Option<&str>,
+                lim: usize,
+            ) -> Result<Vec<SymbolSearchResult>> {
+                self.inner.search_symbols(q, ex, lim).await
+            }
+
+            async fn resolve_symbol(&self, symbol: &SymbolKey) -> Result<ResolvedSymbol> {
+                self.inner.resolve_symbol(symbol).await
+            }
+
+            async fn fetch_history(
+                &self,
+                series: &SeriesKey,
+                num_bars: usize,
+                from_ms: Option<i64>,
+            ) -> Result<HistoryFetchOutput> {
+                self.inner.fetch_history(series, num_bars, from_ms).await
+            }
+
+            async fn fetch_history_batch(
+                &self,
+                symbols: &[SymbolKey],
+                interval: Interval,
+                adjustment: Adjustment,
+                num_bars: usize,
+            ) -> BatchBarsResult {
+                self.inner
+                    .fetch_history_batch(symbols, interval, adjustment, num_bars)
+                    .await
+            }
+
+            async fn subscribe_bars(&self, key: SeriesKey) -> Result<BarSubscription> {
+                self.inner.subscribe_bars(key).await
+            }
+
+            async fn subscribe_quotes(&self, symbols: Vec<SymbolKey>) -> Result<QuoteSubscription> {
+                self.inner.subscribe_quotes(symbols).await
+            }
+
+            async fn list_vn_universe_symbols(&self) -> Result<Vec<ResolvedSymbol>> {
+                Ok(self.catalog.clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("eod_refresh_cat.db")).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (_, expected_ms) = latest_expected_vn_trading_session_ms(now_ms);
+
+        // Seed 1 dead 2012 shell (`D99`) so we prove dead shells stay skipped while newly discovered IPOs sync!
+        let dead_sk = SymbolKey::new("HOSE", "D99").unwrap();
+        store
+            .bulk_import_series_and_symbols(
+                &[(
+                    SeriesKey::new(&dead_sk, Interval::D1, Adjustment::Splits),
+                    vec![OhlcvBar::new(
+                        1_340_000_000_000,
+                        5_000.0,
+                        5_100.0,
+                        4_900.0,
+                        5_000.0,
+                        20_000.0,
+                    )],
+                    "cafef_adjusted".to_owned(),
+                )],
+                &[ResolvedSymbol::from_cafef_vn_ticker("HOSE", "D99", false)],
+                true,
+            )
+            .unwrap();
+
+        let provider = Arc::new(CatalogMockProvider {
+            inner: MockEodProvider {
+                calls: Mutex::new(Vec::new()),
+                latest_ts_ms: expected_ms,
+            },
+            catalog: vec![
+                ResolvedSymbol::from_cafef_vn_ticker("HOSE", "NAB", false),
+                ResolvedSymbol::from_cafef_vn_ticker("HOSE", "MCM", false),
+                ResolvedSymbol::from_cafef_vn_ticker("HOSE", "FUEVFVND", false), // ETF -> must stay excluded!
+            ],
+        });
+        let svc = MarketDataService::new(provider, store.clone(), CachePolicy::default());
+        let rep = run_vn_eod_sync_pipeline(
+            &svc,
+            &EodSyncConfig {
+                include_pit_bctc_check: false,
+                refresh_universe_catalog: true,
+                ..EodSyncConfig::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rep.candidate_equities, 2,
+            "NAB and MCM must be synced while D99 and ETF are excluded"
+        );
+        assert_eq!(rep.splits_synced_symbols, 2);
+        assert_eq!(rep.unadjusted_synced_symbols, 2);
+        let nab = SymbolKey::new("HOSE", "NAB").unwrap();
+        assert!(
+            store
+                .series_meta(&SeriesKey::new(&nab, Interval::D1, Adjustment::Unadjusted))
+                .unwrap()
+                .is_some()
+        );
     }
 }

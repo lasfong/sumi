@@ -69,8 +69,9 @@ pub use pit_bctc_importer::{
     splice_and_enrich_incremental_pit_bctc, sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
 };
 pub use prewarm::{
-    DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, default_priority_prewarm_tickers,
-    prewarm_priority_universe,
+    DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, bars_per_vn_day,
+    default_priority_prewarm_tickers, expected_vn_session_last_bar_ms, is_vn_series_fresh_at,
+    prewarm_priority_universe, prewarm_priority_universe_at,
 };
 pub use provider::{BarSubscription, MarketDataProvider, QuoteSubscription};
 pub use ram_cache::{RamCacheStats, SeriesRamCache};

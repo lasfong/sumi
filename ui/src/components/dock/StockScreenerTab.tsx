@@ -435,7 +435,7 @@ export const StockScreenerTab: React.FC = () => {
         categoryFilter: categoryFilter !== 'all' && selectedSignals.length === 0 ? categoryFilter : undefined,
         regimeFilter: regimeFilter || undefined,
         searchQuery: searchQuery.trim() || undefined,
-        maxSymbols: 500,
+        maxSymbols: 1500,
         minRsi: parseOptNum(minRsi),
         maxRsi: parseOptNum(maxRsi),
         minRvol: parseOptNum(minRvol),
@@ -1134,7 +1134,7 @@ export const StockScreenerTab: React.FC = () => {
                   type="button"
                   disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
                   onClick={() => {
-                    void syncUniverseEod(exchangeFilter, 500).then(() => runScan())
+                    void syncUniverseEod(exchangeFilter, 1500).then(() => runScan())
                   }}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border cursor-pointer disabled:opacity-50"
                   style={{

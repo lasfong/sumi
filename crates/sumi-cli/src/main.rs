@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //!   sumi mcp | --mcp-serve
-//!   sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 120] [--max-symbols 500] [--sync-bctc] [--offline] [--db <path>] [--json]
+//!   sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 200] [--max-symbols 1500] [--sync-bctc] [--refresh-catalog] [--with-derivatives-intraday] [--offline] [--db <path>] [--use-repo-cache] [--json]
 //!   sumi bridge status [--json]
 //!   sumi sync [--status | --now [--folder <dir>] | --export <path> | --import <path>] [--json]
 //!   sumi kt01 --symbol HOSE:FPT [--as-of YYYY-MM-DD] [--export] [--json]
@@ -380,6 +380,7 @@ fn run_breadth_cmd(args: &[String]) -> ExitCode {
 
 fn run_prewarm_cmd(args: &[String]) -> ExitCode {
     let offline = has_flag(args, &["--offline"]);
+    let want_json = has_flag(args, &["--json"]);
     let max_tickers =
         flag_val(args, &["--max-tickers", "--limit"]).and_then(|s| s.parse::<usize>().ok());
     let min_bars = flag_val(args, &["--min-bars"])
@@ -387,10 +388,10 @@ fn run_prewarm_cmd(args: &[String]) -> ExitCode {
         .unwrap_or(300);
     let iv_str = flag_val(args, &["--intervals"]).unwrap_or_else(|| "5m,15m,30m,1h,1W".to_owned());
 
-    let db_path = std::env::var("SUMI_MARKET_DB")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sumi_data::sumi_data_dir().join("sumi_market.db"));
+    let db_path = resolve_cli_market_db_path(args);
+    if !want_json {
+        eprintln!("  [db] {}", db_path.display());
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -456,41 +457,45 @@ fn run_prewarm_cmd(args: &[String]) -> ExitCode {
 }
 
 fn default_cli_market_db_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("SUMI_MARKET_DB")
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
+    sumi_cli::engine::default_market_db_path()
+}
+
+fn resolve_cli_market_db_path(args: &[String]) -> PathBuf {
+    if let Some(explicit) = flag_val(args, &["--db"]) {
+        return PathBuf::from(explicit);
     }
-    let repo_cache = PathBuf::from("data/cache/sumi_market.db");
-    if repo_cache.exists() {
-        return repo_cache;
+    if has_flag(args, &["--use-repo-cache"]) {
+        return PathBuf::from("data/cache/sumi_market.db");
     }
-    sumi_data::sumi_data_dir().join("sumi_market.db")
+    default_cli_market_db_path()
 }
 
 fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
     if has_flag(args, &["--help", "-h"]) {
         println!(
-            "Usage: sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 120] [--max-symbols 500] [--sync-bctc] [--offline] [--db <path>] [--cash 1000000000] [--json]"
+            "Usage: sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 200] [--max-symbols 1500] [--sync-bctc] [--refresh-catalog] [--with-derivatives-intraday] [--offline] [--db <path>] [--use-repo-cache] [--cash 1000000000] [--json]"
         );
         return ExitCode::SUCCESS;
     }
     let want_json = has_flag(args, &["--json"]);
     let offline_only = has_flag(args, &["--offline"]);
     let sync_bctc = has_flag(args, &["--sync-bctc"]);
+    let refresh_catalog = has_flag(args, &["--refresh-catalog"]);
+    let with_deriv_intraday = has_flag(args, &["--with-derivatives-intraday"]);
     let scope = flag_val(args, &["--scope"]).unwrap_or_else(|| "ALL_VN".to_owned());
     let bars_per_symbol = flag_val(args, &["--bars"])
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(120);
+        .unwrap_or(200);
     let max_symbols = flag_val(args, &["--max-symbols"])
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(500);
+        .unwrap_or(1_500);
     let cash = flag_val(args, &["--cash"])
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(1_000_000_000.0);
-    let db_path = flag_val(args, &["--db"])
-        .map(PathBuf::from)
-        .unwrap_or_else(default_cli_market_db_path);
+    let db_path = resolve_cli_market_db_path(args);
+    if !want_json {
+        eprintln!("  [db] {}", db_path.display());
+    }
 
     let store = match sumi_data::SqliteMarketStore::open(&db_path) {
         Ok(s) => s,
@@ -500,7 +505,7 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         }
     };
 
-    let sync_report = if offline_only {
+    let (sync_report, deriv_intraday_report) = if offline_only {
         let healed = store.heal_post_dividend_spliced_series().unwrap_or(0);
         let hydrated = sumi_data::maybe_auto_hydrate_bundled_pit_bctc(&store).unwrap_or(0);
         let pit_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
@@ -526,23 +531,26 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
                     .last()
                     .map(|b| sumi_data::format_ymd_utc(b.timestamp))
             });
-        sumi_data::EodSyncReport {
-            scope,
-            expected_session_date: exp_ymd,
-            vnindex_latest_date: vni_ymd,
-            vn30_latest_date: None,
-            master_clock_synced: false,
-            candidate_equities: store.stats().map(|s| s.total_symbols).unwrap_or(0),
-            splits_synced_symbols: 0,
-            splits_bars_written: 0,
-            unadjusted_synced_symbols: 0,
-            unadjusted_bars_written: 0,
-            failed_symbols: 0,
-            healed_post_dividend_bars: healed,
-            pit_bctc_rows_upserted: hydrated,
-            total_pit_bctc_rows: pit_rows,
-            elapsed_ms: 0,
-        }
+        (
+            sumi_data::EodSyncReport {
+                scope,
+                expected_session_date: exp_ymd,
+                vnindex_latest_date: vni_ymd,
+                vn30_latest_date: None,
+                master_clock_synced: false,
+                candidate_equities: store.stats().map(|s| s.total_symbols).unwrap_or(0),
+                splits_synced_symbols: 0,
+                splits_bars_written: 0,
+                unadjusted_synced_symbols: 0,
+                unadjusted_bars_written: 0,
+                failed_symbols: 0,
+                healed_post_dividend_bars: healed,
+                pit_bctc_rows_upserted: hydrated,
+                total_pit_bctc_rows: pit_rows,
+                elapsed_ms: 0,
+            },
+            None,
+        )
     } else {
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -568,10 +576,11 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             max_symbols,
             include_pit_bctc_check: true,
             sync_pit_bctc_online: sync_bctc,
+            refresh_universe_catalog: refresh_catalog,
             ..sumi_data::EodSyncConfig::default()
         };
         match rt.block_on(async move {
-            sumi_data::run_vn_eod_sync_pipeline(&svc, &eod_cfg, |prog| {
+            let rep = sumi_data::run_vn_eod_sync_pipeline(&svc, &eod_cfg, |prog| {
                 if !want_json {
                     eprintln!(
                         "  [sync-eod:{}] {}/{} ({} bars) — {}",
@@ -583,9 +592,29 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
                     );
                 }
             })
-            .await
+            .await?;
+            let deriv_rep = if with_deriv_intraday {
+                if !want_json {
+                    eprintln!("  [sync-eod:derivatives_intraday] HNX:VN30F1! (4h, 1h, 15m, 5m)");
+                }
+                let d_cfg = sumi_data::PrewarmConfig {
+                    tickers: vec!["HNX:VN30F1!".to_owned()],
+                    intervals: vec![
+                        sumi_data::Interval::H4,
+                        sumi_data::Interval::H1,
+                        sumi_data::Interval::M15,
+                        sumi_data::Interval::M5,
+                    ],
+                    min_bars_per_series: 3_000,
+                    adjustment: sumi_data::Adjustment::Splits,
+                };
+                Some(sumi_data::prewarm_priority_universe(&svc, &d_cfg).await?)
+            } else {
+                None
+            };
+            Ok::<_, sumi_data::DataError>((rep, deriv_rep))
         }) {
-            Ok(rep) => rep,
+            Ok(pair) => pair,
             Err(err) => {
                 eprintln!("EOD sync error: {err}");
                 return ExitCode::FAILURE;
@@ -612,6 +641,7 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
     if want_json {
         let payload = serde_json::json!({
             "eodSync": sync_report,
+            "derivativesIntradayPrewarm": deriv_intraday_report,
             "liveAsOfDate": live_sim_opt.as_ref().map(|r| &r.end_date),
             "nineBallCeiling": live_sim_opt.as_ref().map(|r| &r.latest_nine_ball_ceiling),
             "guardChangeAlert": live_sim_opt.as_ref().map(|r| r.latest_guard_change_alert),
@@ -651,6 +681,16 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             sync_report.pit_bctc_rows_upserted,
             sync_report.elapsed_ms
         );
+        if let Some(ref d_rep) = deriv_intraday_report {
+            println!(
+                "  VN30F1! Intraday:     Requested={} | Warm={} | Fetched={} | CachedBars={} | Failed={}",
+                d_rep.requested_series,
+                d_rep.already_warm_series,
+                d_rep.fetched_series,
+                d_rep.total_bars_cached,
+                d_rep.failed_series
+            );
+        }
         if let Some(ref rep) = live_sim_opt {
             print_armed_t1_order_sheet(rep);
         }
@@ -702,7 +742,7 @@ fn parse_use_yumeko_qmv_real_flag(args: &[String]) -> Option<bool> {
 fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
     if has_flag(args, &["--help", "-h"]) {
         println!(
-            "Usage: sumi sync-pit-bctc [--csv <path>] [--recompute-csv <path>] [--upgrade-db] [--seed-db <path>] [--db <path>] [--out-csv <path>] [--from-year 2005] [--to-year 2026] [--no-gap-fill] [--json]"
+            "Usage: sumi sync-pit-bctc [--csv <path>] [--recompute-csv <path>] [--upgrade-db] [--seed-db <path>] [--db <path>] [--use-repo-cache] [--out-csv <path>] [--from-year 2005] [--to-year 2026] [--no-gap-fill] [--json]"
         );
         return ExitCode::SUCCESS;
     }
@@ -711,9 +751,10 @@ fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
     let recompute_csv_in = flag_val(args, &["--recompute-csv"]).map(PathBuf::from);
     let seed_db_in = flag_val(args, &["--seed-db"]).map(PathBuf::from);
     let want_upgrade_db = has_flag(args, &["--upgrade-db"]) || seed_db_in.is_some();
-    let db_path = flag_val(args, &["--db"])
-        .map(PathBuf::from)
-        .unwrap_or_else(default_cli_market_db_path);
+    let db_path = resolve_cli_market_db_path(args);
+    if !want_json {
+        eprintln!("  [db] {}", db_path.display());
+    }
 
     let out_csv = flag_val(args, &["--out-csv"])
         .map(PathBuf::from)
@@ -913,7 +954,12 @@ fn run_autonomous_sim_cmd(args: &[String]) -> ExitCode {
     let want_baseline = has_flag(args, &["--baseline"]);
     let want_wfo = has_flag(args, &["--wfo"]);
     let want_json = has_flag(args, &["--json"]);
-    let db_override = flag_val(args, &["--db"]).map(PathBuf::from);
+    let db_override =
+        if flag_val(args, &["--db"]).is_some() || has_flag(args, &["--use-repo-cache"]) {
+            Some(resolve_cli_market_db_path(args))
+        } else {
+            None
+        };
     let out_dir = flag_val(args, &["--out-dir"]).map(PathBuf::from);
     let cash = flag_val(args, &["--cash"])
         .and_then(|s| s.parse::<f64>().ok())
@@ -1486,8 +1532,9 @@ fn print_help() {
            sumi mcp | --mcp-serve [--readonly]                   Start JSON-RPC 2.0 stdio MCP server (24 tools)\n\
            sumi sync-portfolio [--full] [--no-backfill]          Sync Read-Only Doraemi real portfolio & 2021–2026\n\
                                [--offline] [--db <path>] [--json] trade history + Dual-Plane mistake forensics\n\
-           sumi sync-eod [--scope ALL_VN|QMV60] [--bars 120]     Sync 15:05 EOD close (VNINDEX Master Clock + Splits +\n\
-                         [--max-symbols 500] [--sync-bctc]       Unadjusted + PIT BCTC check) & print T+1 Order Sheet\n\
+           sumi sync-eod [--scope ALL_VN|QMV60] [--bars 200]     Sync 15:05 EOD close (VNINDEX+VN30F1! Master Clock +\n\
+                         [--max-symbols 1500] [--sync-bctc]      Splits + Unadjusted + PIT BCTC check) & T+1 Order Sheet\n\
+                         [--refresh-catalog] [--with-derivatives-intraday] [--use-repo-cache]\n\
            sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\
                               [--out-csv <path>] [--json]        Vietcap IQ + CafeF), freeze CSV+SHA256 & hydrate SQLite\n\
            sumi autonomous-sim [--baseline | --wfo]              Run 1-account VND multi-cycle simulator (2010 -> 2026)\n\
@@ -1507,4 +1554,31 @@ fn print_help() {
            sumi prewarm [--intervals 5m,15m,30m,1h,1W] [--offline] Pre-warm multi-timeframe priority universe",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod cli_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_market_db_path_defaults_to_engine_canonical_and_supports_use_repo_cache() {
+        let default_p = resolve_cli_market_db_path(&[]);
+        assert_eq!(default_p, sumi_cli::engine::default_market_db_path());
+
+        let repo_args = vec!["--use-repo-cache".to_owned()];
+        assert_eq!(
+            resolve_cli_market_db_path(&repo_args),
+            PathBuf::from("data/cache/sumi_market.db")
+        );
+
+        let explicit_args = vec![
+            "--use-repo-cache".to_owned(),
+            "--db".to_owned(),
+            "/tmp/custom_sumi_test.db".to_owned(),
+        ];
+        assert_eq!(
+            resolve_cli_market_db_path(&explicit_args),
+            PathBuf::from("/tmp/custom_sumi_test.db")
+        );
+    }
 }

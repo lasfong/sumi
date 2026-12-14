@@ -18,9 +18,13 @@ use sumi_data::{
     about = "Sumi v2.0 Market Data CLI (TradingView pure-Rust feed + SQLite Cache-First + CafeF Importer)"
 )]
 struct Cli {
-    /// Path to local SQLite cache database.
-    #[arg(long, default_value = "data/cache/sumi_market.db", global = true)]
-    db: PathBuf,
+    /// Path to local SQLite cache database (defaults to `SUMI_MARKET_DB` or `<SUMI_DATA_DIR>/sumi_market.db`).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    /// Use repository seed cache (`data/cache/sumi_market.db`) when `--db` is not specified.
+    #[arg(long, default_value_t = false, global = true)]
+    use_repo_cache: bool,
 
     /// Force 100% offline operation using only local SQLite cache.
     #[arg(long, default_value_t = false, global = true)]
@@ -154,12 +158,38 @@ fn format_ms_utc(ms: i64) -> String {
     )
 }
 
+fn resolve_default_db_path(explicit: Option<PathBuf>, use_repo_cache: bool) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if use_repo_cache {
+        return PathBuf::from("data/cache/sumi_market.db");
+    }
+    if let Ok(env_db) = std::env::var("SUMI_MARKET_DB")
+        && !env_db.trim().is_empty()
+    {
+        return PathBuf::from(env_db.trim());
+    }
+    let canonical = sumi_data::sumi_data_dir().join("sumi_market.db");
+    if canonical.is_file() {
+        return canonical;
+    }
+    for legacy in sumi_data::legacy_sumi_app_data_dirs() {
+        let p = legacy.join("sumi_market.db");
+        if p.is_file() {
+            return p;
+        }
+    }
+    canonical
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_tracing(&cli.log_level);
 
-    let store = SqliteMarketStore::open(&cli.db)?;
+    let db_path = resolve_default_db_path(cli.db, cli.use_repo_cache);
+    let store = SqliteMarketStore::open(&db_path)?;
     let feed = Arc::new(TradingViewFeed::new(TradingViewConfig::default()));
     let service = MarketDataService::new(
         feed,
@@ -188,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!(
                     "Imported CafeF archives into {} in {} ms",
-                    cli.db.display(),
+                    db_path.display(),
                     summary.elapsed_ms
                 );
                 println!("  Files:            {}", summary.files_processed.join(", "));

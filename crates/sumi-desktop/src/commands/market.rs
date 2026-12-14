@@ -10,8 +10,8 @@ use sumi_data::{
     parse_expression, prewarm_priority_universe, yumeko_data_dir,
 };
 use sumi_yumeko_bridge::{ValuationQuarterDto, YumekoReadOnlyBridge};
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, State};
 use tracing::{debug, warn};
 
 use crate::error::{DesktopError, DesktopResult};
@@ -751,9 +751,21 @@ pub async fn resolve_symbol(
     })
 }
 
+fn is_vn_cash_equity(sym: &SymbolKey) -> bool {
+    if !matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM") {
+        return false;
+    }
+    let s = sym.symbol.to_ascii_uppercase();
+    !ResolvedSymbol::is_vn_market_index_symbol(&s)
+        && !s.starts_with("VN30")
+        && !s.ends_with("F1!")
+        && !sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn get_bars(
+    app: AppHandle,
     state: State<'_, AppState>,
     ticker: String,
     interval: String,
@@ -1058,28 +1070,150 @@ pub async fn get_bars(
         page.bars.retain(|b| b.timestamp <= cut_ms);
     }
 
-    // Non-blocking Stale-While-Revalidate: skip background live ticks while PIT `as_of_date` is locked!
-    if needs_revalidation && !state.is_offline() && pit_as_of.is_none() {
+    // Non-blocking Stale-While-Revalidate + On-Demand `1D Unadjusted` Tail-Desync Self-Heal (`Upg-2`):
+    // Skip background live network ticks when offline, during Replay (returned above), or while PIT `as_of_date` is locked!
+    let is_init_d1_live = matches!(query_mode, BarQueryMode::Init)
+        && iv == Interval::D1
+        && !state.is_offline()
+        && pit_as_of.is_none();
+    let splits_latest_ms = page.bars.last().map(|b| b.timestamp);
+    let tail_has_live_gap = is_init_d1_live
+        && matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+        && page.bars.len() >= 2
+        && sumi_data::count_missing_vn_sessions(
+            page.bars[page.bars.len() - 2].timestamp,
+            page.bars[page.bars.len() - 1].timestamp,
+        ) >= 2
+        && state
+            .market_store
+            .series_meta(&series)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.source == "tradingview_live");
+    let unadj_series = SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted);
+    let unadj_needs_sync =
+        is_init_d1_live && is_vn_cash_equity(&sym) && adj == Adjustment::Splits && {
+            let u_meta = state.market_store.series_meta(&unadj_series).ok().flatten();
+            match (u_meta, splits_latest_ms) {
+                (None, _) => true,
+                (Some(m), Some(s_ts)) => m.latest_ms < s_ts,
+                (Some(_), None) => needs_revalidation,
+            }
+        };
+
+    if (needs_revalidation || tail_has_live_gap || unadj_needs_sync)
+        && !state.is_offline()
+        && pit_as_of.is_none()
+    {
         let bg_svc = svc.clone();
         let bg_series = series.clone();
+        let bg_unadj_series = unadj_series.clone();
         let bg_tx = state.bar_updates_tx.clone();
+        let bg_store = state.market_store.clone();
+        let bg_screener_cache = std::sync::Arc::clone(&state.screener_cache);
+        let bg_app = app.clone();
         let ticker_norm = sym.ticker();
         let iv_str = iv.as_str().to_owned();
+        let do_primary_swr = needs_revalidation || tail_has_live_gap;
+        let primary_swr_limit = if tail_has_live_gap {
+            page_limit.max(200)
+        } else {
+            page_limit
+        };
+        let is_direct_unadj_d1 =
+            iv == Interval::D1 && adj == Adjustment::Unadjusted && is_vn_cash_equity(&sym);
+
         tokio::spawn(async move {
-            match bg_svc.revalidate_series(&bg_series, page_limit).await {
-                Ok(delta_bars) => {
-                    for bar in delta_bars {
-                        let _ = bg_tx.send(LiveBarPayload {
-                            ticker: ticker_norm.clone(),
-                            interval: iv_str.clone(),
-                            bar,
-                            is_update: true,
-                        });
+            let mut splits_advanced = false;
+            let mut gap_healed = false;
+            if do_primary_swr {
+                match bg_svc
+                    .revalidate_series(&bg_series, primary_swr_limit)
+                    .await
+                {
+                    Ok(delta_bars) => {
+                        if tail_has_live_gap {
+                            gap_healed = true;
+                        }
+                        if !delta_bars.is_empty() {
+                            splits_advanced = true;
+                        }
+                        for bar in delta_bars {
+                            let _ = bg_tx.send(LiveBarPayload {
+                                ticker: ticker_norm.clone(),
+                                interval: iv_str.clone(),
+                                bar,
+                                is_update: true,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        debug!(series = %bg_series, error = %err, "background SWR revalidation skipped");
                     }
                 }
-                Err(err) => {
-                    debug!(series = %bg_series, error = %err, "background SWR revalidation skipped");
+            }
+
+            let should_sync_unadj = unadj_needs_sync
+                || ((splits_advanced || gap_healed)
+                    && iv == Interval::D1
+                    && adj == Adjustment::Splits
+                    && is_vn_cash_equity(&bg_series.symbol_key()));
+
+            if should_sync_unadj {
+                match bg_svc.revalidate_series(&bg_unadj_series, 200).await {
+                    Ok(_) => {
+                        let st_heal = bg_store.clone();
+                        let mut healed = tokio::task::spawn_blocking(move || {
+                            st_heal.heal_post_dividend_spliced_series().unwrap_or(0)
+                        })
+                        .await
+                        .unwrap_or(0);
+                        if gap_healed {
+                            healed = healed.max(1);
+                        }
+                        if healed > 0 {
+                            bg_svc.invalidate_ram_cache();
+                        }
+                        if let Ok(mut guard) = bg_screener_cache.write() {
+                            guard.invalidate_single_symbol_preserving_breadth(
+                                &bg_unadj_series.symbol_key(),
+                            );
+                        }
+                        let _ = bg_app.emit(
+                            "sumi://unadjusted-synced",
+                            serde_json::json!({
+                                "ticker": ticker_norm,
+                                "healedSplitsBars": healed,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        debug!(series = %bg_unadj_series, error = %err, "background Unadjusted tail-desync heal skipped");
+                    }
                 }
+            } else if do_primary_swr && (is_direct_unadj_d1 || gap_healed) {
+                let st_heal = bg_store.clone();
+                let mut healed = tokio::task::spawn_blocking(move || {
+                    st_heal.heal_post_dividend_spliced_series().unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
+                if gap_healed {
+                    healed = healed.max(1);
+                }
+                if healed > 0 {
+                    bg_svc.invalidate_ram_cache();
+                }
+                if let Ok(mut guard) = bg_screener_cache.write() {
+                    guard.invalidate_single_symbol_preserving_breadth(&bg_series.symbol_key());
+                }
+                let _ = bg_app.emit(
+                    "sumi://unadjusted-synced",
+                    serde_json::json!({
+                        "ticker": ticker_norm,
+                        "healedSplitsBars": healed,
+                    }),
+                );
             }
         });
     }
@@ -1121,6 +1255,7 @@ pub async fn get_bars(
 
 #[tauri::command]
 pub async fn subscribe_bars(
+    app: AppHandle,
     state: State<'_, AppState>,
     stream_id: String,
     ticker: String,
@@ -1157,6 +1292,20 @@ pub async fn subscribe_bars(
         .unwrap_or(Adjustment::Splits);
     let series = SeriesKey::new(&sym, iv, adj);
     let svc = state.active_market_service();
+
+    let is_vn_d1_equity = iv == Interval::D1 && is_vn_cash_equity(&sym);
+    let mut last_synced_unadj_day_ms = if is_vn_d1_equity {
+        state
+            .market_store
+            .series_meta(&SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted))
+            .ok()
+            .flatten()
+            .map_or(0, |m| m.latest_ms)
+    } else {
+        i64::MAX
+    };
+    let sym_for_unadj = sym.clone();
+    let app_for_stream = app.clone();
 
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let ticker_norm = sym.ticker();
@@ -1231,6 +1380,28 @@ pub async fn subscribe_bars(
                     }
                     maybe_ev = bar_sub.recv() => {
                         let Some(ev) = maybe_ev else { break; };
+                        if is_vn_d1_equity && ev.bar.timestamp > last_synced_unadj_day_ms {
+                            last_synced_unadj_day_ms = ev.bar.timestamp;
+                            let bg_svc = svc.clone();
+                            let unadj_key = SeriesKey::new(
+                                &sym_for_unadj,
+                                Interval::D1,
+                                Adjustment::Unadjusted,
+                            );
+                            let tk_emit = ticker_norm.clone();
+                            let bg_app = app_for_stream.clone();
+                            tokio::spawn(async move {
+                                if bg_svc.revalidate_series(&unadj_key, 5).await.is_ok() {
+                                    let _ = bg_app.emit(
+                                        "sumi://unadjusted-synced",
+                                        serde_json::json!({
+                                            "ticker": tk_emit,
+                                            "healedSplitsBars": 0_usize,
+                                        }),
+                                    );
+                                }
+                            });
+                        }
                         let payload = LiveBarPayload {
                             ticker: ticker_norm.clone(),
                             interval: iv_str.clone(),
@@ -1657,17 +1828,18 @@ pub async fn sync_universe_eod(
     }
 
     let scope_upper = scope.trim().to_ascii_uppercase();
-    let cap = max_symbols.unwrap_or(500).clamp(1, 2_000);
+    let cap = max_symbols.unwrap_or(1_500).clamp(1, 2_500);
     let svc = state.active_market_service();
 
     let cfg = sumi_data::EodSyncConfig {
         scope: scope_upper.clone(),
         explicit_tickers: tickers,
         max_symbols: cap,
-        num_bars: 120,
+        num_bars: 200,
         batch_chunk_size: 24,
         include_pit_bctc_check: true,
         sync_pit_bctc_online: sync_pit_bctc.unwrap_or(false),
+        refresh_universe_catalog: false,
     };
 
     let scope_prog = scope_upper.clone();

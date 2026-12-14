@@ -1040,7 +1040,7 @@ export const AutonomousInspectorTab: React.FC = () => {
           <button
             type="button"
             disabled={syncingEod || offlineMode}
-            onClick={() => void syncUniverseEod('ALL_VN', 500, eodSyncIncludePitBctc)}
+            onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
             title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
             className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
           >

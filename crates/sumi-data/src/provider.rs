@@ -183,4 +183,10 @@ pub trait MarketDataProvider: Send + Sync {
 
     /// Subscribes to live real-time quote snapshots for one or more symbols.
     async fn subscribe_quotes(&self, symbols: Vec<SymbolKey>) -> Result<QuoteSubscription>;
+
+    /// Bulk-lists the full Vietnam listed catalog (`HOSE`, `HNX`, `UPCOM`, indices & futures).
+    /// Defaults to an empty list on mock/offline test doubles.
+    async fn list_vn_universe_symbols(&self) -> Result<Vec<ResolvedSymbol>> {
+        Ok(Vec::new())
+    }
 }

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import {
   Activity,
   AlertTriangle,
@@ -43,6 +44,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const [data, setData] = useState<QmvPaCopilotResponseDto | null>(null)
   const [loading, setLoading] = useState(false)
   const [sealing, setSealing] = useState(false)
+  const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
   const requestSeqRef = useRef(0)
 
   const refresh = useCallback(async () => {
@@ -70,8 +72,35 @@ export const QmvPaCopilotPanel: React.FC = () => {
   }, [activePane?.ticker, activePane?.interval, yumekoAsOf, replay?.active, pushToast])
 
   useEffect(() => {
+    if (!api.isTauriRuntime() || !activePane?.ticker) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    const expectedTicker = activePane.ticker.trim().toUpperCase()
+    void listen<{ ticker?: string; healedSplitsBars?: number }>(
+      'sumi://unadjusted-synced',
+      (ev) => {
+        if (disposed) return
+        const evTicker = ev.payload?.ticker?.trim().toUpperCase()
+        if (evTicker && evTicker === expectedTicker) {
+          setUnadjSyncedNonce((v) => v + 1)
+        }
+      },
+    ).then((fn) => {
+      if (disposed) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [activePane?.ticker])
+
+  useEffect(() => {
     void refresh()
-  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed, eodSyncCompletedNonce])
+  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed, eodSyncCompletedNonce, unadjSyncedNonce])
 
   const diag = data?.diagnosis ?? null
   const isBlind = Boolean(

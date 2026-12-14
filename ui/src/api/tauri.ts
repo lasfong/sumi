@@ -330,7 +330,7 @@ export async function syncUniverseEod(
     return await invoke<SyncProgressPayload>('sync_universe_eod', {
       scope: opts.scope ?? 'ALL_VN',
       tickers: opts.tickers ?? null,
-      maxSymbols: opts.maxSymbols ?? 500,
+      maxSymbols: opts.maxSymbols ?? 1500,
       syncPitBctc: opts.syncPitBctc ?? false,
       onProgress: channel,
     })

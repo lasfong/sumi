@@ -361,7 +361,7 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
                 if !cached.bars.is_empty() {
                     let (needs_revalidation, has_older) = match meta {
                         Some(series_meta) => {
-                            let recently_synced = series_meta.source.starts_with("tradingview")
+                            let recently_synced = series_meta.source == "tradingview"
                                 && now_ms.saturating_sub(series_meta.updated_at_ms)
                                     < self.policy.resync_cooldown_ms;
                             let is_stale = !recently_synced
@@ -470,27 +470,32 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let prev_latest_ms = meta.as_ref().map(|m| m.latest_ms);
 
-        let (fetch_bars, from_ms) = match meta {
-            None => (limit.max(self.policy.cold_fetch_min_bars), None),
-            Some(ref m) => {
-                if m.bar_count < limit && !m.reached_start {
-                    (limit.max(self.policy.cold_fetch_min_bars), None)
-                } else {
-                    let missing_est = ((now_ms.saturating_sub(m.latest_ms))
-                        / key.interval.duration_ms().max(1))
-                        as usize;
-                    let count = (missing_est + 10).clamp(MIN_GAP_FILL_BARS, MAX_GAP_FILL_BARS);
-                    let from_anchor = m.latest_ms.saturating_sub(key.interval.duration_ms());
-                    (count, Some(from_anchor))
-                }
-            }
+        let is_full_backfill = match meta {
+            None => true,
+            Some(ref m) => m.bar_count < limit && !m.reached_start,
+        };
+        let (fetch_bars, from_ms) = if is_full_backfill {
+            (limit.max(self.policy.cold_fetch_min_bars), None)
+        } else {
+            let m = meta.as_ref().unwrap();
+            let missing_est =
+                ((now_ms.saturating_sub(m.latest_ms)) / key.interval.duration_ms().max(1)) as usize;
+            let count = (missing_est + 10)
+                .max(limit)
+                .clamp(MIN_GAP_FILL_BARS, MAX_GAP_FILL_BARS);
+            // When `count <= 5_000` (single WS request), omit `from_ms` so TradingView returns
+            // the full `count`-bar window (`e.g. 200` clean TradingView bars for `Upg-2`/`Upg-4`
+            // corporate-action overlap & interior `tradingview_live` gap healing).
+            let from_opt =
+                (count > 5_000).then(|| m.latest_ms.saturating_sub(key.interval.duration_ms()));
+            (count, from_opt)
         };
 
         let fetched = self
             .provider
             .fetch_history(key, fetch_bars, from_ms)
             .await?;
-        let reached_start = if from_ms.is_none() {
+        let reached_start = if is_full_backfill {
             Some(fetched.reached_start_of_history)
         } else {
             None
@@ -1698,5 +1703,67 @@ mod tests {
             "Jan + Feb + Mar 2025 => 3 monthly bars"
         );
         assert!((mn1_page.bars.last().unwrap().close - d1_bars.last().unwrap().close).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn revalidate_series_fetches_full_200_bar_overlap_and_heals_interior_tradingview_live_gap()
+     {
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        let sym = SymbolKey::new("HOSE", "BID").unwrap();
+        let splits_key = SeriesKey::new(&sym, Interval::D1, Adjustment::Splits);
+        let unadj_key = SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted);
+
+        let now_day_ms = (chrono::Utc::now().timestamp_millis() / 86_400_000) * 86_400_000;
+        let full_250: Vec<OhlcvBar> = (0..250_i64)
+            .map(|i| {
+                let ts = now_day_ms - (249 - i) * 86_400_000;
+                let p = 24_000.0 + (i as f64) * 10.0;
+                OhlcvBar::new(ts, p - 50.0, p + 100.0, p - 100.0, p, 2_000_000.0)
+            })
+            .collect();
+
+        // Simulate real `HOSE:BID` state: 242 `cafef_adjusted` bars ending 8 days ago, a 7-day hole,
+        // and a single live WS tick (`tradingview_live`) at `now_day_ms`, while `Unadjusted` stops 8 days ago!
+        store
+            .upsert_bars(&splits_key, &full_250[..242], "cafef_adjusted", Some(false))
+            .unwrap();
+        store
+            .upsert_bar(&splits_key, &full_250[249], "tradingview_live")
+            .unwrap();
+        store
+            .upsert_bars(&unadj_key, &full_250[..242], "cafef_raw", Some(false))
+            .unwrap();
+
+        let provider = Arc::new(MockProvider::new(full_250.clone()));
+        let svc = MarketDataService::new(provider, store.clone(), CachePolicy::default());
+
+        // Revalidating 200 bars MUST fill all 7 missing interior days (`242..249`) AND upgrade `200`
+        // `Unadjusted` bars to `"tradingview"` without clobbering `reached_start == false`!
+        let _ = svc.revalidate_series(&splits_key, 200).await.unwrap();
+        let _ = svc.revalidate_series(&unadj_key, 200).await.unwrap();
+
+        let healed_splits = store
+            .query_bars(&splits_key, BarQueryMode::Init, 250)
+            .unwrap();
+        assert_eq!(
+            healed_splits.bars.len(),
+            250,
+            "All 7 interior missing days before tradingview_live must be filled"
+        );
+        let unadj_tv = store
+            .query_sourced_daily_valuation_bars(&unadj_key, None, 200)
+            .unwrap();
+        assert_eq!(unadj_tv.len(), 200);
+        assert!(
+            unadj_tv.iter().all(|b| b.source == "tradingview"),
+            "All 200 recent Unadjusted bars must be upgraded to clean tradingview source"
+        );
+        assert!(
+            !store
+                .series_meta(&unadj_key)
+                .unwrap()
+                .unwrap()
+                .reached_start
+        );
     }
 }

@@ -312,9 +312,9 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     expect(holdDraft?.stopLoss).toBe(holdOrd.rawStopLossVnd)
     expect(holdDraft?.takeProfit).toBe(holdOrd.rawTargetPriceVnd)
 
-    // 1-Click 15:05 EOD sync bumps eodSyncCompletedNonce with maxSymbols=500
+    // 1-Click 15:05 EOD sync bumps eodSyncCompletedNonce with maxSymbols=1500
     const beforeNonce = useWorkspaceStore.getState().eodSyncCompletedNonce
-    await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 500)
+    await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 1500)
     expect(useWorkspaceStore.getState().eodSyncCompletedNonce).toBe(beforeNonce + 1)
   })
 
@@ -389,7 +389,7 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     // 3) Safe incremental BCTC sync toggle in EOD sync pipeline
     useWorkspaceStore.getState().setEodSyncIncludePitBctc(true)
     expect(useWorkspaceStore.getState().eodSyncIncludePitBctc).toBe(true)
-    await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 500)
+    await useWorkspaceStore.getState().syncUniverseEod('ALL_VN', 1500)
     useWorkspaceStore.getState().setEodSyncIncludePitBctc(false)
 
     // 4) Mid-campaign 2:1 split RAW overlay coordinates (`entryScale = 2.0`, `exitScale = 1.0`):

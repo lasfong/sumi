@@ -780,6 +780,10 @@ impl MarketDataProvider for TradingViewFeed {
 
         Ok(QuoteSubscription::new(symbols, btx, cancel, task))
     }
+
+    async fn list_vn_universe_symbols(&self) -> Result<Vec<ResolvedSymbol>> {
+        TradingViewFeed::list_vn_universe_symbols(self).await
+    }
 }
 
 // =============================================================================

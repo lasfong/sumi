@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Sumi Supercharts v4.3 — Pure-Rust Local EOD & Derivatives Intraday Sync (`15:25 ICT`, Mon–Fri)
+  - Zero LLM / `agy acp` calls (100% Google Antigravity ToS compliant)
+  - Zero VPS / R2 / cloud calls (writes solely to local `~/.local/share/sumi/sumi_market.db`)
+
+  Operator installation:
+    sed "s|__HOME__|$HOME|g" scripts/vn.qmv.sumi.eod-sync.plist.example \
+      > "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist"
+    launchctl unload "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist" 2>/dev/null || true
+    launchctl load "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist"
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>vn.qmv.sumi.eod-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/sumi</string>
+    <string>sync-eod</string>
+    <string>--scope</string>
+    <string>ALL_VN</string>
+    <string>--max-symbols</string>
+    <string>1500</string>
+    <string>--bars</string>
+    <string>200</string>
+    <string>--with-derivatives-intraday</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TZ</key>
+    <string>Asia/Ho_Chi_Minh</string>
+  </dict>
+
+  <!-- Monday (1) through Friday (5) at 15:25 ICT -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Weekday</key>
+      <integer>1</integer>
+      <key>Hour</key>
+      <integer>15</integer>
+      <key>Minute</key>
+      <integer>25</integer>
+    </dict>
+    <dict>
+      <key>Weekday</key>
+      <integer>2</integer>
+      <key>Hour</key>
+      <integer>15</integer>
+      <key>Minute</key>
+      <integer>25</integer>
+    </dict>
+    <dict>
+      <key>Weekday</key>
+      <integer>3</integer>
+      <key>Hour</key>
+      <integer>15</integer>
+      <key>Minute</key>
+      <integer>25</integer>
+    </dict>
+    <dict>
+      <key>Weekday</key>
+      <integer>4</integer>
+      <key>Hour</key>
+      <integer>15</integer>
+      <key>Minute</key>
+      <integer>25</integer>
+    </dict>
+    <dict>
+      <key>Weekday</key>
+      <integer>5</integer>
+      <key>Hour</key>
+      <integer>15</integer>
+      <key>Minute</key>
+      <integer>25</integer>
+    </dict>
+  </array>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/share/sumi/logs/eod-sync.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/share/sumi/logs/eod-sync.stderr.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>

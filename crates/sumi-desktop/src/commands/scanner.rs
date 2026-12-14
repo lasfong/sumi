@@ -387,6 +387,7 @@ fn classify_hourly_timing(h1_candles: &[Candle]) -> Option<String> {
 }
 
 const SCREENER_CACHE_TTL: Duration = Duration::from_secs(60);
+const PRESERVED_BREADTH_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Clone, Copy)]
 struct CompactCatalogPoint {
@@ -469,16 +470,39 @@ pub(crate) fn cached_pit_breadth_above_sma50_pct(
             u.replay_cutoff_ms == replay_cutoff_ms && u.created_at.elapsed() <= SCREENER_CACHE_TTL
         })
         .and_then(|u| u.pit_breadth_above_sma50_pct)
+        .or_else(|| {
+            cache
+                .preserved_pit_breadth
+                .get(&replay_cutoff_ms)
+                .filter(|(ts, _)| ts.elapsed() <= PRESERVED_BREADTH_TTL)
+                .map(|(_, val)| *val)
+        })
 }
 
 #[derive(Default)]
 pub struct ScreenerRuntimeCache {
     aux_maps: Option<Arc<CachedScreenerAuxMaps>>,
     universes: HashMap<String, Arc<CachedUniverseSnapshot>>,
+    preserved_pit_breadth: HashMap<Option<i64>, (Instant, f64)>,
 }
 
 impl ScreenerRuntimeCache {
     pub fn clear(&mut self) {
+        self.aux_maps = None;
+        self.universes.clear();
+        self.preserved_pit_breadth.clear();
+    }
+
+    /// Refreshes single-symbol screener caches after an on-demand `1D Unadjusted` tail-desync heal
+    /// without wiping the market-wide `pit_breadth_above_sma50_pct` backing the `SUMI_V4_FLOW_PULSE`
+    /// Slot Gearbox HUD Pill (`Upg-2`).
+    pub fn invalidate_single_symbol_preserving_breadth(&mut self, _sym: &SymbolKey) {
+        for u in self.universes.values() {
+            if let Some(b) = u.pit_breadth_above_sma50_pct {
+                self.preserved_pit_breadth
+                    .insert(u.replay_cutoff_ms, (u.created_at, b));
+            }
+        }
         self.aux_maps = None;
         self.universes.clear();
     }
@@ -1287,7 +1311,7 @@ pub async fn run_stock_screener(
     input: StockScreenerInput,
 ) -> DesktopResult<StockScreenerResponse> {
     let store = state.market_store.clone();
-    let max_symbols = input.max_symbols.unwrap_or(500).clamp(10, 1000);
+    let max_symbols = input.max_symbols.unwrap_or(1_500).clamp(10, 2_500);
     let ex_upper = input.exchange_filter.trim().to_ascii_uppercase();
     let q_upper = input
         .search_query
@@ -1657,6 +1681,10 @@ pub async fn run_stock_screener(
                     replay_cutoff_ms,
                 ));
                 if let Ok(mut g) = screener_cache_arc.write() {
+                    if let Some(b) = built.pit_breadth_above_sma50_pct {
+                        g.preserved_pit_breadth
+                            .insert(replay_cutoff_ms, (built.created_at, b));
+                    }
                     if g.universes.len() >= 6 {
                         g.universes.clear();
                     }
@@ -2483,5 +2511,28 @@ mod tests {
             .collect();
         let (slots_0_vni, _, _) = compute_causal_market_slot_gearbox(Some(&vni_bear), Some(70.0));
         assert_eq!(slots_0_vni, 0);
+    }
+
+    #[test]
+    fn single_symbol_unadjusted_heal_preserves_pit_breadth_for_slot_gearbox_hud_pill() {
+        let mut cache = ScreenerRuntimeCache::default();
+        let snap = build_universe_snapshot(Vec::new(), None, false, 100, 200, 1, None);
+        let expected_breadth = snap.pit_breadth_above_sma50_pct;
+        assert!(expected_breadth.is_some());
+        cache
+            .universes
+            .insert("ALL_VN::__LATEST__".to_owned(), Arc::new(snap));
+
+        let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
+        cache.invalidate_single_symbol_preserving_breadth(&fpt);
+        assert!(cache.universes.is_empty());
+        assert_eq!(
+            cached_pit_breadth_above_sma50_pct(&cache, None),
+            expected_breadth,
+            "HUD Pill slot gearbox breadth must survive single-symbol Unadjusted tail-desync heal"
+        );
+
+        cache.clear();
+        assert_eq!(cached_pit_breadth_above_sma50_pct(&cache, None), None);
     }
 }

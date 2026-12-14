@@ -1212,7 +1212,7 @@ export const TopHeader: React.FC = () => {
                     <button
                       type="button"
                       disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
-                      onClick={() => void syncUniverseEod('ALL_VN', 500, eodSyncIncludePitBctc)}
+                      onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
                       className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
                       title="Đồng bộ chốt phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Unadjusted Raw VND) + tự lành GDKHQ & làm mới Tờ Lệnh Sáng T+1"
                     >

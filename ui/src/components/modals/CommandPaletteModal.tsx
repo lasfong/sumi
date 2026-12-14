@@ -270,7 +270,7 @@ export const CommandPaletteModal: React.FC = () => {
         keywords: 'sync eod 1505 chot phien to lenh sang t+1 cap nhat du lieu nen',
         run: () => {
           close()
-          void syncUniverseEod('ALL_VN', 500)
+          void syncUniverseEod('ALL_VN', 1500)
         },
       },
       {
