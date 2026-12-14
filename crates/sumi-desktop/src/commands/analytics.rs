@@ -1457,6 +1457,12 @@ pub struct QmvPaCopilotResponseDto {
     pub blackbox_provenance: String,
     #[serde(default)]
     pub blackbox_warning_vi: Option<String>,
+    #[serde(default)]
+    pub tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
+    #[serde(default)]
+    pub corporate_safety: Option<sumi_yumeko_bridge::CorporateSafetyAuditDto>,
+    #[serde(default)]
+    pub minority_leakage_pct: Option<f64>,
     pub diagnosis: Option<sumi_core::fox_dna::QmvPaUnifiedDiagnosis>,
 }
 
@@ -1597,6 +1603,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 rep_known_sector,
                 is_replay_t0,
             );
+            let mut rep_tactical_phase = None;
+            let mut rep_corporate_safety = None;
+            let mut rep_minority_leakage_pct = None;
             if !blind_masked
                 && !is_replay_t0
                 && let Ok(rep_sym) = SymbolKey::parse(&disp_ticker)
@@ -1663,9 +1672,13 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     )
                     .ok()
                     .and_then(|p| p.bars.last().map(|b| b.close));
-                let pit_obs: Vec<PitFundamentalObs> = store
-                    .query_pit_quarterly_fundamentals_at(&rep_sym.symbol, cut_ms)
-                    .unwrap_or_default()
+                let pit_rows = store
+                    .query_enriched_pit_quarterly_fundamentals_at(&rep_sym.symbol, cut_ms)
+                    .unwrap_or_default();
+                let pit_refs: Vec<&sumi_data::EnrichedPitQuarterRow> = pit_rows.iter().collect();
+                let (local_leakage, _) =
+                    sumi_data::compute_clamped_ttm_minority_leakage_pct(&pit_refs);
+                let pit_obs: Vec<PitFundamentalObs> = pit_rows
                     .into_iter()
                     .map(|r| PitFundamentalObs {
                         fiscal_year: r.fiscal_year,
@@ -1679,12 +1692,28 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     })
                     .collect();
                 let rep_ymd = sumi_data::format_ymd_utc(d1_before_ms.saturating_sub(1));
+                let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+                if bridge.is_available() {
+                    rep_corporate_safety = bridge
+                        .evaluate_corporate_safety_gate(&rep_sym.symbol, Some(&rep_ymd))
+                        .ok();
+                }
+                rep_minority_leakage_pct = rep_corporate_safety
+                    .as_ref()
+                    .and_then(|s| s.minority_leakage_pct)
+                    .or(local_leakage);
+                if let Some(ref mut cs) = rep_corporate_safety
+                    && cs.minority_leakage_pct.is_none()
+                {
+                    cs.minority_leakage_pct = local_leakage;
+                }
                 let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
-                let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
-                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
+                let ((nb_code, _, _, vni_up, bbs20, idx_breadth_div), tp_opt) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
                         Some(&store),
                         Some(&rep_ymd),
                     );
+                rep_tactical_phase = tp_opt;
                 let ceil_enum = match nb_code.as_str() {
                     "0/3" => Some(MarketExposureCeiling::CashZero),
                     "1/3" => Some(MarketExposureCeiling::OneThird),
@@ -1741,6 +1770,21 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 stale_sessions_behind_vnindex: 0,
                 blackbox_provenance: prov,
                 blackbox_warning_vi: warn_vi,
+                tactical_phase: if blind_masked {
+                    None
+                } else {
+                    rep_tactical_phase
+                },
+                corporate_safety: if blind_masked {
+                    None
+                } else {
+                    rep_corporate_safety
+                },
+                minority_leakage_pct: if blind_masked {
+                    None
+                } else {
+                    rep_minority_leakage_pct
+                },
                 diagnosis,
             })
         })
@@ -1771,6 +1815,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
             stale_sessions_behind_vnindex: 0,
             blackbox_provenance: "sumi_native_bb_v41".to_owned(),
             blackbox_warning_vi: None,
+            tactical_phase: None,
+            corporate_safety: None,
+            minority_leakage_pct: None,
             diagnosis,
         });
     }
@@ -1884,8 +1931,11 @@ pub async fn compute_qmv_pa_copilot_cmd(
             "UPCOM" => 0.15,
             _ => 0.0,
         };
+        let std_blind_locked = std::env::var("SUMI_BLIND_LOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
         let cut_sec_opt = cutoff_ms.map(|ms| ms.div_euclid(1_000));
-        let (known_tier, known_sector) = if is_deriv_t0 {
+        let (known_tier, known_sector) = if is_deriv_t0 || std_blind_locked {
             (None, None)
         } else {
             let (pt, _) = tier_cache.resolve_pit_tier_fast(
@@ -1900,12 +1950,20 @@ pub async fn compute_qmv_pa_copilot_cmd(
         };
 
         let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
-            Some(sym.symbol.as_str()),
+            (!std_blind_locked).then_some(sym.symbol.as_str()),
             &candles,
-            (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
-            vni_candles.as_deref(),
-            unadj_close,
-            venue_limit,
+            if std_blind_locked || unadj_candles.is_empty() {
+                None
+            } else {
+                Some(unadj_candles.as_slice())
+            },
+            if std_blind_locked {
+                None
+            } else {
+                vni_candles.as_deref()
+            },
+            if std_blind_locked { None } else { unadj_close },
+            if std_blind_locked { 0.0 } else { venue_limit },
             known_tier,
             known_sector,
             is_deriv_t0,
@@ -1927,10 +1985,15 @@ pub async fn compute_qmv_pa_copilot_cmd(
 
         let mut blackbox_provenance = "sumi_native_bb_v41".to_owned();
         let mut blackbox_warning_vi: Option<String> = None;
+        let mut tactical_phase = None;
+        let mut corporate_safety = None;
+        let mut minority_leakage_pct = None;
 
         // Upgrade `qmv_blackbox` to authentic Yumeko `qmv_real` whenever available, then apply
         // Chặng 3B Single-Brain `CAND_K` Gates (`U6 PIT BCTC IAS-33` + `U3 RS / Anti-Chase`)!
-        if !is_deriv_t0 {
+        if std_blind_locked {
+            blackbox_provenance = "blind_normalized".to_owned();
+        } else if !is_deriv_t0 {
             let pit_as_of = as_of_date
                 .as_deref()
                 .map(str::trim)
@@ -1966,12 +2029,32 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
                 && let Some(diag) = diagnosis.as_mut()
             {
+                if bridge.is_available()
+                    && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
+                {
+                    corporate_safety = bridge
+                        .evaluate_corporate_safety_gate(&sym.symbol, pit_as_of)
+                        .ok();
+                }
                 let eff_cut_ms = cutoff_ms
                     .or_else(|| bars.last().map(|b| b.timestamp))
                     .unwrap_or(i64::MAX / 4);
-                let pit_obs: Vec<PitFundamentalObs> = store
-                    .query_pit_quarterly_fundamentals_at(&sym.symbol, eff_cut_ms)
-                    .unwrap_or_default()
+                let pit_rows = store
+                    .query_enriched_pit_quarterly_fundamentals_at(&sym.symbol, eff_cut_ms)
+                    .unwrap_or_default();
+                let pit_refs: Vec<&sumi_data::EnrichedPitQuarterRow> = pit_rows.iter().collect();
+                let (local_leakage, _) =
+                    sumi_data::compute_clamped_ttm_minority_leakage_pct(&pit_refs);
+                minority_leakage_pct = corporate_safety
+                    .as_ref()
+                    .and_then(|s| s.minority_leakage_pct)
+                    .or(local_leakage);
+                if let Some(ref mut cs) = corporate_safety
+                    && cs.minority_leakage_pct.is_none()
+                {
+                    cs.minority_leakage_pct = local_leakage;
+                }
+                let pit_obs: Vec<PitFundamentalObs> = pit_rows
                     .into_iter()
                     .map(|r| PitFundamentalObs {
                         fiscal_year: r.fiscal_year,
@@ -2010,11 +2093,12 @@ pub async fn compute_qmv_pa_copilot_cmd(
                         .filter(|v: &Vec<Candle>| v.len() >= 25)
                 };
                 let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
-                let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
-                    sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
+                let ((nb_code, _, _, vni_up, bbs20, idx_breadth_div), tp_opt) =
+                    sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
                         Some(&store),
                         pit_as_of,
                     );
+                tactical_phase = tp_opt;
                 let ceil_enum = match nb_code.as_str() {
                     "0/3" => Some(MarketExposureCeiling::CashZero),
                     "1/3" => Some(MarketExposureCeiling::OneThird),
@@ -2041,6 +2125,16 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     );
                 }
             }
+        } else {
+            let pit_as_of = as_of_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+            tactical_phase = sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
+                Some(&store),
+                pit_as_of,
+            )
+            .1;
         }
 
         if stale_sessions_behind_vnindex > 1
@@ -2055,13 +2149,36 @@ pub async fn compute_qmv_pa_copilot_cmd(
         }
 
         Ok(QmvPaCopilotResponseDto {
-            ticker: norm_ticker,
+            ticker: if std_blind_locked {
+                "BLIND:LOCKED".to_owned()
+            } else {
+                norm_ticker
+            },
             interval: iv_str,
-            blind_masked: false,
+            blind_masked: std_blind_locked,
             replay_locked: cutoff_ms.is_some(),
-            stale_sessions_behind_vnindex,
+            stale_sessions_behind_vnindex: if std_blind_locked {
+                0
+            } else {
+                stale_sessions_behind_vnindex
+            },
             blackbox_provenance,
             blackbox_warning_vi,
+            tactical_phase: if std_blind_locked {
+                None
+            } else {
+                tactical_phase
+            },
+            corporate_safety: if std_blind_locked {
+                None
+            } else {
+                corporate_safety
+            },
+            minority_leakage_pct: if std_blind_locked {
+                None
+            } else {
+                minority_leakage_pct
+            },
             diagnosis,
         })
     })

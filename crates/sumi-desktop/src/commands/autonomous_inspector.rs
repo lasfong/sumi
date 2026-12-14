@@ -163,6 +163,8 @@ pub struct AutonomousArmedOrderDto {
     pub pit_roe_pct: Option<f64>,
     pub pit_eps_yoy_pct: Option<f64>,
     pub pit_dilution_pct: Option<f64>,
+    #[serde(default)]
+    pub rs20_vs_vnindex_pct: Option<f64>,
     pub rationale_vi: String,
 }
 
@@ -225,6 +227,8 @@ pub struct AutonomousInspectorBundleDto {
     pub journal: Vec<AutonomousJournalRowDto>,
     pub campaigns: Vec<AutonomousCampaignDto>,
     pub armed_next_session_orders: Vec<AutonomousArmedOrderDto>,
+    #[serde(default)]
+    pub tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
     pub wfo_report: Option<MultiCycleWalkForwardReport>,
     pub ablation_ladder: Option<AblationLadderReport>,
 }
@@ -628,11 +632,101 @@ pub fn build_inspector_bundle_from_report(
         campaign_dtos.sort_by_key(|c| c.campaign_id);
     }
 
+    let rep_as_of_opt = (!rep.end_date.trim().is_empty()).then_some(rep.end_date.trim());
+    let rep_bar_qmode = rep_as_of_opt
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms)
+        .map_or(BarQueryMode::Init, |cut_ms| BarQueryMode::Forward {
+            before_ms: cut_ms.saturating_add(1),
+        });
+    let vni_candles_for_tactical: Vec<sumi_core::model::Candle> = SymbolKey::new("HOSE", "VNINDEX")
+        .ok()
+        .and_then(|vk| {
+            market_store
+                .query_bars(
+                    &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                    rep_bar_qmode,
+                    240,
+                )
+                .ok()
+        })
+        .map(|p| {
+            p.bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect()
+        })
+        .unwrap_or_default();
+    let vni_ret20_opt: Option<f64> = (vni_candles_for_tactical.len() >= 21).then(|| {
+        let n = vni_candles_for_tactical.len();
+        let c1 = vni_candles_for_tactical[n - 1].close;
+        let c0 = vni_candles_for_tactical[n - 21].close.max(1.0e-6);
+        ((c1 - c0) / c0) * 100.0
+    });
+
     let armed_dtos: Vec<AutonomousArmedOrderDto> = rep
         .armed_next_session_orders
         .into_iter()
-        .map(convert_armed_order)
+        .map(|o| {
+            let mut dto = convert_armed_order(o);
+            if let Some(vni_r20) = vni_ret20_opt
+                && let Ok(sk) = SymbolKey::parse(&dto.ticker)
+                && let Ok(p) = market_store.query_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                    rep_bar_qmode,
+                    25,
+                )
+                && p.bars.len() >= 21
+            {
+                let m = p.bars.len();
+                let sc1 = p.bars[m - 1].close;
+                let sc0 = p.bars[m - 21].close.max(1.0e-6);
+                dto.rs20_vs_vnindex_pct = Some(((sc1 - sc0) / sc0) * 100.0 - vni_r20);
+            }
+            dto
+        })
         .collect();
+    let tactical_phase = sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
+        Some(market_store),
+        rep_as_of_opt,
+    )
+    .1
+    .or_else(|| {
+        let gearbox = sumi_core::indicators::compute_causal_market_slot_gearbox(
+            (!vni_candles_for_tactical.is_empty()).then_some(vni_candles_for_tactical.as_slice()),
+            Some(rep.latest_bbs50_pct),
+        );
+        let dt1_est = match rep.latest_nine_ball_ceiling.as_str() {
+            "3/3" => 66.0,
+            "2/3" => 52.0,
+            "1/3" => 40.0,
+            _ => 25.0,
+        };
+        let sent = if rep.latest_bbs20_pct <= 22.0 {
+            sumi_core::scanner::MarketSentimentState::ExtremePanicWashout
+        } else if rep.latest_bbs50_pct >= 62.0 {
+            sumi_core::scanner::MarketSentimentState::BroadExpansion
+        } else if rep.latest_bbs50_pct >= 45.0 {
+            sumi_core::scanner::MarketSentimentState::HealthyAccumulation
+        } else {
+            sumi_core::scanner::MarketSentimentState::BearishContraction
+        };
+        Some(
+            sumi_core::scanner::classify_market_tactical_phase_from_inputs(
+                sumi_core::scanner::TacticalMacroInputs {
+                    gearbox,
+                    bbs20_pct: rep.latest_bbs20_pct,
+                    bbs50_pct: rep.latest_bbs50_pct,
+                    bbs200_pct: rep.latest_bbs50_pct,
+                    bbs20_slope_5d: 0.0,
+                    dt1_inflow_pct: dt1_est,
+                    sentiment: sent,
+                    index_breadth_divergence: rep.latest_index_breadth_divergence,
+                    guard_change_red_alert: rep.latest_guard_change_alert,
+                    post_distribution_bull_trap: false,
+                },
+            ),
+        )
+    });
     let avail_t1 = if rep.available_cash_t1_vnd > 0.0 || rep.final_cash_vnd <= 0.0 {
         rep.available_cash_t1_vnd
     } else {
@@ -689,6 +783,7 @@ pub fn build_inspector_bundle_from_report(
         journal: journal_rows,
         campaigns: campaign_dtos,
         armed_next_session_orders: armed_dtos,
+        tactical_phase,
         wfo_report,
         ablation_ladder,
     }
@@ -836,6 +931,7 @@ fn convert_armed_order(o: ArmedNextSessionOrder) -> AutonomousArmedOrderDto {
         pit_roe_pct: o.pit_roe_pct,
         pit_eps_yoy_pct: o.pit_eps_yoy_pct,
         pit_dilution_pct: o.pit_dilution_pct,
+        rs20_vs_vnindex_pct: None,
         rationale_vi: o.rationale_vi,
     }
 }
@@ -915,9 +1011,13 @@ fn config_for_profile(
             enable_u7_index_breadth_divergence_defense: false,
             ..AutonomousSimConfig::default()
         },
-        _ => wfo_report
-            .map(|w| w.winning_config.clone())
-            .unwrap_or_default(),
+        _ => {
+            let mut c = wfo_report
+                .map(|w| w.winning_config.clone())
+                .unwrap_or_default();
+            c.allow_washout_s2_entries = false;
+            c
+        }
     };
     if extend_to_live_end {
         cfg.end_ymd = cfg.end_ymd.max((2099, 12, 31));
@@ -1001,6 +1101,16 @@ pub fn load_or_refresh_inspector_bundle_with_options(
             (Some(r), _)
                 if r.armed_next_session_orders.is_empty()
                     && r.campaigns.iter().any(|c| c.is_open) =>
+            {
+                true
+            }
+            (Some(r), _)
+                if !matches!(profile_key, "baseline_v321" | "cand_c_v321")
+                    && (r.config.allow_washout_s2_entries
+                        || r.campaigns.iter().any(|c| c.is_open && c.playbook == "S2")
+                        || r.armed_next_session_orders
+                            .iter()
+                            .any(|o| o.playbook == "S2")) =>
             {
                 true
             }

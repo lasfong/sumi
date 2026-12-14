@@ -351,6 +351,98 @@ export const QmvPaCopilotPanel: React.FC = () => {
           </div>
         )}
 
+        {!isBlind && data?.tacticalPhase && (
+          <div
+            className="px-1.5 py-1 rounded text-[9.5px] space-y-0.5"
+            style={{
+              backgroundColor:
+                data.tacticalPhase.phaseNumber === 5
+                  ? 'rgba(242, 54, 69, 0.14)'
+                  : data.tacticalPhase.phaseNumber === 4
+                    ? 'rgba(251, 192, 45, 0.14)'
+                    : data.tacticalPhase.phaseNumber === 3
+                      ? 'rgba(8, 153, 129, 0.14)'
+                      : 'rgba(41, 98, 255, 0.12)',
+              border: `1px solid ${
+                data.tacticalPhase.phaseNumber === 5
+                  ? 'rgba(242, 54, 69, 0.45)'
+                  : data.tacticalPhase.phaseNumber === 4
+                    ? 'rgba(180, 83, 9, 0.45)'
+                    : data.tacticalPhase.phaseNumber === 3
+                      ? 'rgba(8, 153, 129, 0.45)'
+                      : 'rgba(41, 98, 255, 0.4)'
+              }`,
+            }}
+            title={data.tacticalPhase.tacticalGuardrailsVi.join(' · ')}
+          >
+            <div className="font-bold">{data.tacticalPhase.phaseLabelVi}</div>
+            <div style={{ color: 'var(--tv-text-secondary)' }}>
+              {data.tacticalPhase.tacticalGuidanceVi}
+            </div>
+          </div>
+        )}
+
+        {!isBlind &&
+          (data?.corporateSafety ||
+            (data?.minorityLeakagePct != null && data.minorityLeakagePct >= 30)) && (
+            <div
+              className="px-1.5 py-1 rounded text-[9.5px] space-y-0.5 tabular-nums"
+              style={{
+                backgroundColor:
+                  data?.corporateSafety?.forensicTier === 'severe' ||
+                  data?.corporateSafety?.antiDelisting?.passed === false ||
+                  (data?.minorityLeakagePct ?? 0) >= 50
+                    ? 'rgba(242, 54, 69, 0.14)'
+                    : data?.corporateSafety?.forensicTier === 'watch' ||
+                        (data?.minorityLeakagePct ?? 0) >= 30
+                      ? 'rgba(251, 192, 45, 0.14)'
+                      : 'rgba(8, 153, 129, 0.1)',
+                border: '1px solid var(--tv-border)',
+              }}
+              title={
+                data?.corporateSafety?.antiDelisting?.failedReasons?.join(' · ') ||
+                'Gác cổng Pháp y BCTC Point-in-Time (Dechow F-Score · Altman Z″ · Rò rỉ CĐTS TTM)'
+              }
+            >
+              <div className="flex items-center justify-between gap-1 font-bold">
+                <span>Pháp y BCTC PIT:</span>
+                <span>
+                  {data?.corporateSafety?.forensicTier === 'exempt_financial'
+                    ? 'Miễn trừ TC (ICB 83/85/87)'
+                    : data?.corporateSafety?.forensicTier === 'severe'
+                      ? '🚨 Rủi ro Pháp y cao'
+                      : data?.corporateSafety?.forensicTier === 'watch' ||
+                          (data?.minorityLeakagePct ?? 0) >= 30
+                        ? '⚠ Theo dõi Pháp y'
+                        : '✓ Sạch Pháp y'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5" style={{ color: 'var(--tv-text-secondary)' }}>
+                {data?.corporateSafety?.dechowFScore != null && (
+                  <span>Dechow F: <b>{data.corporateSafety.dechowFScore.toFixed(2)}</b></span>
+                )}
+                {data?.corporateSafety?.altmanZDoublePrime != null && (
+                  <span>Altman Z″: <b>{data.corporateSafety.altmanZDoublePrime.toFixed(2)}</b></span>
+                )}
+                {(data?.minorityLeakagePct ?? data?.corporateSafety?.minorityLeakagePct) != null && (
+                  <span>
+                    Rò rỉ CĐTS:{' '}
+                    <b
+                      style={{
+                        color:
+                          ((data?.minorityLeakagePct ?? data?.corporateSafety?.minorityLeakagePct) ?? 0) >= 30
+                            ? '#F59E0B'
+                            : undefined,
+                      }}
+                    >
+                      {(data?.minorityLeakagePct ?? data?.corporateSafety?.minorityLeakagePct)?.toFixed(1)}%
+                    </b>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
         <div className="space-y-1 pt-0.5">
           <button
             type="button"

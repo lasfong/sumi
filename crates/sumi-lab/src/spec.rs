@@ -642,3 +642,62 @@ pub fn seed_from_hex(hex_sha: &str) -> u64 {
     }
     acc
 }
+
+#[cfg(test)]
+mod spec_v43_tests {
+    use super::*;
+
+    #[test]
+    fn parses_s11_vn30f1_intraday_spec_and_checks_live_deprecation_flags() {
+        assert!(StrategyPresetKind::QmvSafeBottomDiv.is_deprecated_for_live_capital());
+        assert!(!StrategyPresetKind::PaTwoWayDerivatives.is_deprecated_for_live_capital());
+        assert!(!StrategyPresetKind::SumiV4PaFlipzoneVp.is_deprecated_for_live_capital());
+
+        let fallback_toml = r#"
+schema_version = 1
+lineage_id = "cand_v43_s11_vn30f1_intraday_15m_1h"
+family_slug = "s11_vn30f1_two_way_pa"
+title_vi = "S11 Phái Sinh VN30F1! Đa Khung 15m -> 1h"
+role = "derivatives_s11"
+
+[hypothesis]
+inspired_by_source = "Sumi v4.3 Upg-3/Upg-6"
+economic_rationale_vi = "VN30F1! T+0 2 chiều kèm phí + thuế HĐTL và trượt giá 0.25-0.30 pt/chiều"
+baseline_preset = "S11"
+
+[universe]
+track = "vn_derivatives"
+timeframe = "15m"
+transfer_timeframe = "1h"
+discovery_wfo_window = ["2019-01-01", "2024-12-31"]
+sealed_holdout_window = ["2025-01-01", "2026-12-31"]
+
+[dials]
+fee_per_contract = [15000.0]
+slippage_points = [0.25, 0.30]
+risk_pct_per_trade = [0.75, 1.0]
+target_rr = [2.0, 2.5, 3.0]
+"#;
+        let research_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../research/quant-lab/specs/s11_derivatives/01_pa_s11_vn30f1_intraday.toml",
+        );
+        let loaded = if research_path.is_file() {
+            ExperimentSpecV1::load_from_path(&research_path, &[]).expect("parse research S11 TOML")
+        } else {
+            ExperimentSpecV1::parse_str(fallback_toml, &[]).expect("parse fallback S11 TOML")
+        };
+        assert_eq!(loaded.spec.role, ExperimentRole::DerivativesS11);
+        assert_eq!(loaded.spec.universe.track, UniverseTrack::VnDerivatives);
+        assert_eq!(loaded.spec.universe.timeframe, "15m");
+        assert_eq!(
+            loaded.spec.universe.transfer_timeframe.as_deref(),
+            Some("1h")
+        );
+        assert!(loaded.spec.universe.discovery_wfo_window[1].as_str() < "2025-01-01");
+        assert_eq!(
+            loaded.spec.resolve_core_preset(),
+            StrategyPresetKind::PaTwoWayDerivatives
+        );
+        assert!(loaded.total_cartesian_points >= 12);
+    }
+}

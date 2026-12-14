@@ -619,4 +619,21 @@ describe('Sumi v3.3 — 16-Year Visual Autonomous Trade Inspector & Rust==TS U2b
     useWorkspaceStore.getState().setUserActualCapitalVnd(null)
     await api.brokerResetAccount(buyOrd.ticker, '1D', 500_000_000)
   })
+
+  it('v4.3 UI surfaces render 1,500-symbol universe scope and S2 archival warning cleanly', async () => {
+    const React = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { StockScreenerTab } = await import('../components/dock/StockScreenerTab')
+    const { StrategyTesterTab } = await import('../components/dock/StrategyTesterTab')
+    const { AutonomousInspectorTab } = await import('../components/dock/AutonomousInspectorTab')
+
+    const screenerHtml = renderToStaticMarkup(React.createElement(StockScreenerTab))
+    expect(screenerHtml).toContain('Toàn TT VN (1,500 mã)')
+
+    const testerHtml = renderToStaticMarkup(React.createElement(StrategyTesterTab))
+    expect(testerHtml).toContain('15y PIT CAGR -2.28%')
+
+    const inspectorHtml = renderToStaticMarkup(React.createElement(AutonomousInspectorTab))
+    expect(inspectorHtml.length).toBeGreaterThan(200)
+  })
 })

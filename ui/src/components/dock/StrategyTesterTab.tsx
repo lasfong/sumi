@@ -120,7 +120,10 @@ const SUMI_V4_REFERENCE_PRESETS: Array<{ key: StrategyPresetSlug; label: string 
 
 const ARCHIVED_LEGACY_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
   { key: 'qmv_s1', label: 'Lưu trữ S1 QMV — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
-  { key: 'qmv_s2', label: 'Lưu trữ S2 QMV — Bắt Đáy An Toàn & Phân Kỳ Đáy (DT1/DT2)' },
+  {
+    key: 'qmv_s2',
+    label: '⛔ Lưu trữ đối chứng S2 — Bắt Đáy Phân Kỳ (15y PIT CAGR -2.28% · Ngừng cấp vốn thật)',
+  },
   { key: 'qmv_s4', label: 'Lưu trữ S4 QMV — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
   { key: 'qmv_s5', label: 'Lưu trữ S5 QMV — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
   { key: 'qmv_s6', label: 'Lưu trữ S6 QMV — Hợp Lưu Đa Trụ Cột QMV (Multi-Gate)' },
@@ -422,6 +425,27 @@ export const StrategyTesterTab: React.FC = () => {
   const [portfolioTarget, setPortfolioTarget] = useState<string>('QMV:QMV30')
   const [portfolioWeighting, setPortfolioWeighting] = useState<'equal' | 'inverse_vol' | 'active_leaders'>('active_leaders')
   const [portfolioResult, setPortfolioResult] = useState<PortfolioBacktestResponse | null>(null)
+  const [vn30f1M15BarCount, setVn30f1M15BarCount] = useState<number | null>(null)
+
+  useEffect(() => {
+    if (preset !== 'pa_s11_two_way') return
+    let cancelled = false
+    void api
+      .getBars({ ticker: 'HNX:VN30F1!', interval: '15m', mode: 'init', limit: 520 })
+      .then((res) => {
+        if (!cancelled) {
+          setVn30f1M15BarCount(Array.isArray(res?.bars) ? res.bars.length : 0)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setVn30f1M15BarCount(api.isTauriRuntime() ? 0 : null)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [preset])
 
   useEffect(() => {
     void api.getSignalCatalog().then(setSignalCatalog).catch(() => {})
@@ -1061,6 +1085,40 @@ export const StrategyTesterTab: React.FC = () => {
         </button>
       </div>
 
+      {preset === 'qmv_s2' && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold shrink-0"
+          style={{
+            backgroundColor: 'rgba(242, 54, 69, 0.16)',
+            borderBottom: '1px solid rgba(242, 54, 69, 0.5)',
+            color: '#F23645',
+          }}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            ⛔ PRESET LƯU TRỮ ĐỐI CHỨNG (NGỪNG CẤP VỐN THẬT): Kiểm định PIT 15 năm (2010–2024) cho thấy S2 Bắt Đáy Phân Kỳ có CAGR -2.28% sau phí thuế. Chỉ giữ lại để đối chứng nghiên cứu lịch sử!
+          </span>
+        </div>
+      )}
+
+      {preset === 'pa_s11_two_way' && vn30f1M15BarCount !== null && vn30f1M15BarCount < 500 && (
+        <div
+          role="status"
+          className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold shrink-0 tabular-nums"
+          style={{
+            backgroundColor: 'rgba(251, 192, 45, 0.14)',
+            borderBottom: '1px solid rgba(180, 83, 9, 0.45)',
+            color: 'var(--tv-warn-text)',
+          }}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            ⚠ Độ phủ HNX:VN30F1! (15m) hiện có {vn30f1M15BarCount} nến (&lt; 500 nến chuẩn kiểm định) — chạy <code>sumi sync-eod --with-derivatives-intraday</code> để tích lũy nối tiếp đủ mẫu thống kê.
+          </span>
+        </div>
+      )}
+
       {/* Floating Popover: Cấu hình & Playbook WFO (0px layout impact when closed) */}
       {showConfigPopover && (
         <div
@@ -1204,11 +1262,15 @@ export const StrategyTesterTab: React.FC = () => {
                 setPortfolioTarget('QMV:CORE10')
                 setPortfolioWeighting('inverse_vol')
               }}
-              className="px-2 py-0.5 rounded border cursor-pointer"
-              style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-              title="WFO OOS Yumeko Core 10: Win Rate 56.8% · PF 1.70 · Max DD -9.6% (Cấm áp dụng cho DT3/Trà đá!)"
+              className="px-2 py-0.5 rounded border cursor-pointer font-semibold"
+              style={{
+                backgroundColor: 'rgba(242, 54, 69, 0.14)',
+                borderColor: 'rgba(242, 54, 69, 0.5)',
+                color: '#F23645',
+              }}
+              title="ĐỐI CHỨNG LƯU TRỮ (NGỪNG CẤP VỐN THẬT): 15y PIT CAGR -2.28% trên rổ không thiên lệch sống sót · Chỉ giữ đối chứng lịch sử"
             >
-              Core10 Bắt Đáy (S2 · CCI14)
+              ⛔ Đối chứng lưu trữ S2 (15y PIT CAGR -2.28%)
             </button>
             <button
               type="button"

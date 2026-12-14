@@ -218,6 +218,10 @@ pub struct AutonomousSimConfig {
     /// `U7`: Causal narrow pillar-driven `Index-Breadth Divergence` defense (`VNINDEX >= SMA50` while `PIT DT1+DT2` `BBS50` / `median_rs20_pct` / `pct_beating_vni20` diverges, `Chặng 5B`).
     #[serde(default)]
     pub enable_u7_index_breadth_divergence_defense: bool,
+    /// `Upg-6` (`Sumi v4.3`): Controls whether extreme washout `S2` (`QmvSafeBottomDiv`, 15y PIT CAGR `-2.28%`)
+    /// can open live positions (`false` by default across all live profiles; `true` ONLY in archival `v321_*` benchmarks).
+    #[serde(default)]
+    pub allow_washout_s2_entries: bool,
     pub pit_quarter_config: PitQuarterConfig,
 }
 
@@ -246,6 +250,7 @@ impl Default for AutonomousSimConfig {
             enable_u4_slot_rotation_and_intraday_pit: true,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::QualityVetoPlusPureRankConviction,
             enable_u7_index_breadth_divergence_defense: true,
+            allow_washout_s2_entries: false,
             pit_quarter_config: PitQuarterConfig::default(),
         }
     }
@@ -268,6 +273,7 @@ impl AutonomousSimConfig {
             enable_u4_slot_rotation_and_intraday_pit: false,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             enable_u7_index_breadth_divergence_defense: false,
+            allow_washout_s2_entries: true,
             ..Self::default()
         }
     }
@@ -288,6 +294,7 @@ impl AutonomousSimConfig {
             enable_u4_slot_rotation_and_intraday_pit: false,
             u6_pit_fundamental_mode: PitFundamentalFilterMode::Off,
             enable_u7_index_breadth_divergence_defense: false,
+            allow_washout_s2_entries: true,
             ..Self::default()
         }
     }
@@ -1595,6 +1602,7 @@ impl AutonomousTraderSim {
         vni_idx: usize,
         is_legacy: bool,
         enable_u7: bool,
+        allow_washout_s2_entries: bool,
     ) -> DailyMacroSnapshot {
         let mut above20 = 0usize;
         let mut above50 = 0usize;
@@ -1856,7 +1864,8 @@ impl AutonomousTraderSim {
             }
         }
 
-        let washout_s2_open = !guard_change_alert && bbs20 <= 18.0 && bbs50 <= 28.0;
+        let washout_s2_open =
+            allow_washout_s2_entries && !guard_change_alert && bbs20 <= 18.0 && bbs50 <= 28.0;
 
         let mut group_heat = [0.0_f64; 3];
         for g in 0..3 {
@@ -4003,6 +4012,7 @@ impl AutonomousTraderSim {
                 vni_idx,
                 is_legacy,
                 eff_cfg.enable_u7_index_breadth_divergence_defense,
+                eff_cfg.allow_washout_s2_entries,
             );
             last_macro = macro_today;
 
@@ -6796,6 +6806,23 @@ mod tests {
         assert!(
             rep_evade.journal.is_empty(),
             "Suspended/evading shell > 280d past last BCTC period end MUST be hard-vetoed by U6!"
+        );
+    }
+
+    #[test]
+    fn live_default_config_disables_washout_s2_entries_while_archival_v321_retains_it() {
+        let live_cfg = AutonomousSimConfig::default();
+        assert!(
+            !live_cfg.allow_washout_s2_entries,
+            "Live AutonomousSimConfig::default() must disable S2 washout entries by default"
+        );
+        assert!(
+            AutonomousSimConfig::v321_baseline().allow_washout_s2_entries,
+            "Archival v321_baseline benchmark must preserve historical S2 flag"
+        );
+        assert!(
+            AutonomousSimConfig::v321_unified_cand_c().allow_washout_s2_entries,
+            "Archival v321_unified_cand_c benchmark must preserve historical S2 flag"
         );
     }
 }

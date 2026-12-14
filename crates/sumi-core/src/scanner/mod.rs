@@ -13,6 +13,7 @@ pub mod proxy_bb;
 pub mod qmv_9ball;
 pub mod qmv_breadth;
 pub mod qmv_universe;
+pub mod tactical_phase;
 #[cfg(test)]
 mod tests;
 pub mod universe;
@@ -65,6 +66,10 @@ pub use qmv_universe::{
     YUMEKO_CORE10_SYMBOLS, extract_icb_digits, fold_vn_ascii_lower,
     is_forensic_exempt_financial_icb, is_vn_exchange, lookup_qmv_profile, map_icb_to_qmv_sector,
     resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
+};
+pub use tactical_phase::{
+    MarketTacticalPhaseKind, MarketTacticalPhaseSnapshotV1, TacticalMacroInputs,
+    classify_market_tactical_phase, classify_market_tactical_phase_from_inputs,
 };
 pub use universe::{
     CoverageStatus, MemberStatus, SessionDate, UniverseCoverageReport, UniverseDefinition,

@@ -2927,5 +2927,58 @@ mod tests {
         );
         assert!(lv["pe"].as_f64().unwrap() > 0.0);
         assert!(lv["minorityLeakagePct"].as_f64().unwrap() > 0.0);
+
+        // 3. `sumi_market_topdown_radar` includes 5-phase `tacticalPhase` and stays <= 6,144 B
+        let radar_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 933,
+            "method": "tools/call",
+            "params": {
+                "name": "sumi_market_topdown_radar",
+                "arguments": {}
+            }
+        });
+        let radar_raw =
+            handle_jsonrpc_line(&radar_req.to_string(), Some(&db_path), Some(&data_dir)).unwrap();
+        assert!(
+            radar_raw.len() <= 6_144,
+            "sumi_market_topdown_radar JSON-RPC envelope must remain <= 6,144 B (got {})",
+            radar_raw.len()
+        );
+        let radar_env: Value = serde_json::from_str(&radar_raw).unwrap();
+        let radar_body: Value =
+            serde_json::from_str(radar_env["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let phase_num = radar_body["tacticalPhase"]["phaseNumber"].as_u64().unwrap();
+        assert!((1..=5).contains(&phase_num));
+
+        // 4. `sumi_strategy_fit_ranker` marks `S2` as `deprecatedForLiveCapital: true`, never picks `S2` as `bestPlaybook`, and stays <= 6,144 B
+        let rank_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 934,
+            "method": "tools/call",
+            "params": {
+                "name": "sumi_strategy_fit_ranker",
+                "arguments": { "symbol": "HOSE:FPT" }
+            }
+        });
+        let rank_raw =
+            handle_jsonrpc_line(&rank_req.to_string(), Some(&db_path), Some(&data_dir)).unwrap();
+        assert!(
+            rank_raw.len() <= 6_144,
+            "sumi_strategy_fit_ranker JSON-RPC envelope must remain <= 6,144 B (got {})",
+            rank_raw.len()
+        );
+        let rank_env: Value = serde_json::from_str(&rank_raw).unwrap();
+        let rank_body: Value =
+            serde_json::from_str(rank_env["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(rank_body["bestPlaybook"].as_str(), Some("S2"));
+        let rankings = rank_body["rankings"].as_array().unwrap();
+        let s2_entry = rankings
+            .iter()
+            .find(|r| r["playbook"].as_str() == Some("S2"))
+            .expect("S2 archival benchmark row in rankings");
+        assert_eq!(s2_entry["deprecatedForLiveCapital"].as_bool(), Some(true));
     }
 }

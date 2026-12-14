@@ -179,6 +179,7 @@ export const StockScreenerTab: React.FC = () => {
   const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('descending')
   const [liveStatus, setLiveStatus] = useState('')
   const [renderLimit, setRenderLimit] = useState(80)
+  const [phase4WeakRs20Override, setPhase4WeakRs20Override] = useState<boolean | null>(null)
   const requestSeqRef = useRef(0)
   const popoverRef = useRef<HTMLDivElement | null>(null)
   const popoverBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -456,6 +457,7 @@ export const StockScreenerTab: React.FC = () => {
         onlyV4FlipzoneDryup: v4PresetMode === 'flipzone_dryup',
         onlyNativeBbStealthAccum: v4PresetMode === 'stealth_accum',
         onlyNativeBbOutflowWarn: v4PresetMode === 'exit_warning',
+        lockPhase4WeakRs20: phase4WeakRs20Override,
       })
       if (seq !== requestSeqRef.current) return
       setResult(res)
@@ -493,6 +495,7 @@ export const StockScreenerTab: React.FC = () => {
     weeklyRegimeFilter,
     enableMtf1h,
     onlyMoneyInToday,
+    phase4WeakRs20Override,
     eodSyncCompletedNonce,
     replay?.active,
     replay?.cursorIndex,
@@ -638,7 +641,7 @@ export const StockScreenerTab: React.FC = () => {
           className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
         >
-          <option value="ALL_VN">Toàn TT VN (475 mã)</option>
+          <option value="ALL_VN">Toàn TT VN (1,500 mã)</option>
           <option value="PIT_DT1_DT2">★ Rổ PIT DT1+DT2 (CAND_K)</option>
           <option value="PIT_DT1">★ Rổ PIT DT1 (Trụ Tổ Chức)</option>
           <option value="QMV60">★ Rổ QMV60</option>
@@ -1265,6 +1268,72 @@ export const StockScreenerTab: React.FC = () => {
                 ? `Độ rộng ≥SMA50 ${result.pitBreadthAboveSma50Pct.toFixed(0)}%`
                 : (result.slotGearReasonVi ?? '')}
             </span>
+          </div>
+        )}
+        {result?.tacticalPhase && (
+          <div
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor:
+                result.tacticalPhase.phaseNumber === 5
+                  ? 'rgba(242, 54, 69, 0.14)'
+                  : result.tacticalPhase.phaseNumber === 4
+                    ? 'rgba(251, 192, 45, 0.14)'
+                    : result.tacticalPhase.phaseNumber === 3
+                      ? 'rgba(8, 153, 129, 0.14)'
+                      : 'rgba(41, 98, 255, 0.14)',
+              borderColor:
+                result.tacticalPhase.phaseNumber === 5
+                  ? 'rgba(242, 54, 69, 0.45)'
+                  : result.tacticalPhase.phaseNumber === 4
+                    ? 'rgba(180, 83, 9, 0.45)'
+                    : result.tacticalPhase.phaseNumber === 3
+                      ? 'rgba(8, 153, 129, 0.45)'
+                      : 'rgba(41, 98, 255, 0.45)',
+            }}
+            title={`${result.tacticalPhase.tacticalGuidanceVi}\n${result.tacticalPhase.tacticalGuardrailsVi.map((g) => `• ${g}`).join('\n')}`}
+          >
+            <span
+              className="font-bold"
+              style={{
+                color:
+                  result.tacticalPhase.phaseNumber === 5
+                    ? '#F23645'
+                    : result.tacticalPhase.phaseNumber === 4
+                      ? 'var(--tv-warn-text)'
+                      : result.tacticalPhase.phaseNumber === 3
+                        ? '#089981'
+                        : '#60A5FA',
+              }}
+            >
+              {result.tacticalPhase.phaseLabelVi}
+            </span>
+            {(result.tacticalPhase.lockWeakRs20Default || phase4WeakRs20Override !== null) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const current = phase4WeakRs20Override ?? result.tacticalPhase?.lockWeakRs20Default ?? false
+                  setPhase4WeakRs20Override(!current)
+                }}
+                className="px-1.5 py-0 rounded text-[9.5px] font-bold border cursor-pointer"
+                style={{
+                  backgroundColor: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                    ? 'rgba(251, 192, 45, 0.22)'
+                    : 'var(--tv-bg-panel)',
+                  borderColor: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                    ? 'rgba(180, 83, 9, 0.5)'
+                    : 'var(--tv-border)',
+                  color: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                    ? 'var(--tv-warn-text)'
+                    : 'var(--tv-text-secondary)',
+                }}
+                title="Bật/tắt minh bạch bộ lọc chiến thuật Pha 4: Khóa các mã yếu tụt lại sau chỉ số (RS20 < 0%)"
+              >
+                {(phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                  ? '🔒 Khóa RS20 < 0'
+                  : '🔓 Mở RS20 < 0'}
+              </button>
+            )}
           </div>
         )}
         {result?.marketBreadthBb &&
@@ -1908,7 +1977,9 @@ export const StockScreenerTab: React.FC = () => {
                     <td className="text-right text-[10.5px]">
                       <div className="inline-flex items-center gap-1 justify-end">
                         {row.pe != null || row.roe != null ? (
-                          <span>
+                          <span
+                            title={`Live P/E ${row.pe != null ? `${row.pe.toFixed(2)}x` : '—'} · P/B ${row.pb != null ? `${row.pb.toFixed(2)}x` : '—'} · Vốn hóa ${row.marketCapBn != null ? `${row.marketCapBn.toFixed(0)} tỷ` : '—'}`}
+                          >
                             <span>{row.pe != null ? `${row.pe.toFixed(1)}x` : '—'}</span>
                             <span style={{ color: 'var(--tv-text-muted)' }}> · </span>
                             <span style={{ color: (row.roe ?? 0) >= 15 ? 'var(--tv-up)' : 'var(--tv-text-secondary)' }}>
@@ -1917,6 +1988,45 @@ export const StockScreenerTab: React.FC = () => {
                           </span>
                         ) : (
                           <span>—</span>
+                        )}
+                        {row.valuationAnomalyFlag && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
+                            title="Cảnh báo dị biệt định giá PIT (Lỗ TTM, VCSH âm hoặc P/E < 1.8x / > 120x / P/B < 0.20x)"
+                          >
+                            ⚠ ĐG
+                          </span>
+                        )}
+                        {row.minorityLeakagePct != null && row.minorityLeakagePct >= 30 && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{
+                              backgroundColor:
+                                row.minorityLeakagePct >= 50
+                                  ? 'rgba(242, 54, 69, 0.2)'
+                                  : 'rgba(251, 192, 45, 0.18)',
+                              color: row.minorityLeakagePct >= 50 ? '#F23645' : 'var(--tv-warn-text)',
+                            }}
+                            title={`Cảnh báo rò rỉ lợi nhuận cổ đông thiểu số TTM = ${row.minorityLeakagePct.toFixed(1)}% (≥ 30%)`}
+                          >
+                            CĐTS {row.minorityLeakagePct.toFixed(0)}%
+                          </span>
+                        )}
+                        {(row.forensicTier === 'severe' || row.forensicTier === 'watch') && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{
+                              backgroundColor:
+                                row.forensicTier === 'severe'
+                                  ? 'rgba(242, 54, 69, 0.2)'
+                                  : 'rgba(251, 192, 45, 0.18)',
+                              color: row.forensicTier === 'severe' ? '#F23645' : 'var(--tv-warn-text)',
+                            }}
+                            title={`Pháp y BCTC (${row.forensicTier}): Dechow F=${row.dechowFScore != null ? row.dechowFScore.toFixed(2) : '—'} · Altman Z''=${row.altmanZDoublePrime != null ? row.altmanZDoublePrime.toFixed(2) : '—'}`}
+                          >
+                            {row.forensicTier === 'severe' ? 'PHÁP Y!' : 'F/Z″'}
+                          </span>
                         )}
                         {row.safetyPassed === false || row.beneishManipulatorRisk ? (
                           <span

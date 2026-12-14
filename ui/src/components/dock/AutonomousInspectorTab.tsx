@@ -600,6 +600,9 @@ export const AutonomousInspectorTab: React.FC = () => {
     () => bundle?.armedNextSessionOrders ?? [],
     [bundle],
   )
+  const [phase4WeakRs20Override, setPhase4WeakRs20Override] = useState<boolean | null>(null)
+  const effLockPhase4WeakRs20 =
+    phase4WeakRs20Override ?? Boolean(bundle?.tacticalPhase?.lockWeakRs20Default)
 
   const filteredArmedOrders = useMemo(() => {
     return armedOrders.filter((ord) => {
@@ -607,9 +610,25 @@ export const AutonomousInspectorTab: React.FC = () => {
       if (actionFilter !== 'ALL' && ord.actionKind !== actionFilter) return false
       if (tierFilter !== 'ALL' && ord.pitMoneyTier !== tierFilter) return false
       if (normalizedQuery && !ord.ticker.toUpperCase().includes(normalizedQuery)) return false
+      if (
+        effLockPhase4WeakRs20 &&
+        ord.side === 'BUY' &&
+        ord.actionKind === 'BUY_LO_1' &&
+        ord.rs20VsVnindexPct != null &&
+        ord.rs20VsVnindexPct < 0
+      ) {
+        return false
+      }
       return true
     })
-  }, [actionFilter, armedOrders, normalizedQuery, playbookFilter, tierFilter])
+  }, [
+    actionFilter,
+    armedOrders,
+    effLockPhase4WeakRs20,
+    normalizedQuery,
+    playbookFilter,
+    tierFilter,
+  ])
 
   const handleInspectArmedOrder = (ord: AutonomousArmedOrderDto) => {
     if (ord.campaignId !== null) {
@@ -1266,6 +1285,48 @@ export const AutonomousInspectorTab: React.FC = () => {
                     >
                       ⚠️ U7 KÉO TRỤ PHÂN KỲ
                     </span>
+                  )}
+                  {bundle?.tacticalPhase && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                      style={{
+                        backgroundColor:
+                          bundle.tacticalPhase.phaseNumber === 5
+                            ? 'rgba(239, 68, 68, 0.22)'
+                            : bundle.tacticalPhase.phaseNumber === 4
+                              ? 'rgba(245, 158, 11, 0.22)'
+                              : 'rgba(59, 130, 246, 0.18)',
+                        color:
+                          bundle.tacticalPhase.phaseNumber === 5
+                            ? '#FCA5A5'
+                            : bundle.tacticalPhase.phaseNumber === 4
+                              ? '#FBBF24'
+                              : '#93C5FD',
+                      }}
+                      title={bundle.tacticalPhase.tacticalGuidanceVi}
+                    >
+                      {bundle.tacticalPhase.phaseLabelVi}
+                    </span>
+                  )}
+                  {(bundle?.tacticalPhase?.lockWeakRs20Default ||
+                    phase4WeakRs20Override !== null) && (
+                    <button
+                      type="button"
+                      onClick={() => setPhase4WeakRs20Override(!effLockPhase4WeakRs20)}
+                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold border cursor-pointer"
+                      style={{
+                        backgroundColor: effLockPhase4WeakRs20
+                          ? 'rgba(245, 158, 11, 0.2)'
+                          : 'var(--tv-bg-panel)',
+                        borderColor: effLockPhase4WeakRs20
+                          ? 'rgba(245, 158, 11, 0.5)'
+                          : 'var(--tv-border)',
+                        color: effLockPhase4WeakRs20 ? '#FBBF24' : 'var(--tv-text-secondary)',
+                      }}
+                      title="Bật/tắt minh bạch khóa chiến thuật Pha 4: Ẩn các lệnh mở mua mới BUY_LO_1 có RS20 < 0% tụt lại sau VNINDEX"
+                    >
+                      {effLockPhase4WeakRs20 ? '🔒 Khóa BUY RS20 < 0' : '🔓 Mở BUY RS20 < 0'}
+                    </button>
                   )}
                   <span
                     className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"

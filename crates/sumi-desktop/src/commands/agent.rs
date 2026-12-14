@@ -367,7 +367,6 @@ pub async fn agent_chat_turn_cmd(
                     "WAIT_AT_KEYLEVEL" => (if is_t0 { "S11" } else { "SUMI_V4" }, "WAIT_LIMIT"),
                     "SHORT_TRIGGER_S11" | "WATCH_SHORT_S11" => ("S11", "SHORT"),
                     "FINGER_REVERSAL_LONG_S11" => ("S11", "LONG"),
-                    "BOTTOM_PROBE_S2_1_3" => ("S2", "LONG"),
                     "ACCUMULATE_1_3" => ("SUMI_V4", "LONG"),
                     _ => (if is_t0 { "S11" } else { "SUMI_V4" }, "LONG"),
                 };

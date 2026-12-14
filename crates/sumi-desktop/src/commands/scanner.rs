@@ -169,6 +169,9 @@ pub struct StockScreenerInput {
     pub only_native_bb_stealth_accum: Option<bool>,
     #[serde(default)]
     pub only_native_bb_outflow_warn: Option<bool>,
+    /// `Upg-6` (`Sumi v4.3`): Optional explicit Phase 4 weak-stock (`RS20 < 0%`) filter override.
+    #[serde(default)]
+    pub lock_phase4_weak_rs20: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,6 +293,8 @@ pub struct StockScreenerResponse {
     pub vnindex_rv20_pct: Option<f64>,
     pub pit_breadth_above_sma50_pct: Option<f64>,
     pub slot_gear_reason_vi: String,
+    #[serde(default)]
+    pub tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
 }
 
 #[tauri::command]
@@ -502,10 +507,12 @@ struct CachedUniverseSnapshot {
     vnindex_rv20_pct: Option<f64>,
     pit_breadth_above_sma50_pct: Option<f64>,
     slot_gear_reason_vi: String,
+    tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
 }
 
 /// Causal 4-Gear Market Slot Gearbox (`0 / 2 / 4 / 6 × 12.5% NAV`) delegating directly to
 /// `sumi_core::indicators::{compute_causal_market_slot_gearbox, format_market_slot_gearbox_reason_vi}`.
+#[cfg(test)]
 pub(crate) fn compute_causal_market_slot_gearbox(
     vni_candles: Option<&[Candle]>,
     pit_breadth_above_sma50_pct: Option<f64>,
@@ -843,8 +850,21 @@ fn build_universe_snapshot(
     } else {
         Some(market_breadth_bb.bbs50_pct)
     };
-    let (recommended_max_slots, vnindex_rv20_pct, slot_gear_reason_vi) =
-        compute_causal_market_slot_gearbox(vni_candles_opt, pit_breadth_above_sma50_pct);
+    let gearbox_snap = sumi_core::indicators::compute_causal_market_slot_gearbox(
+        vni_candles_opt,
+        pit_breadth_above_sma50_pct,
+    );
+    let recommended_max_slots = usize::from(gearbox_snap.max_slots);
+    let vnindex_rv20_pct = gearbox_snap.vnindex_rv20_pct;
+    let slot_gear_reason_vi =
+        sumi_core::indicators::format_market_slot_gearbox_reason_vi(&gearbox_snap);
+    let tactical_phase = (!blind_masked).then(|| {
+        sumi_core::scanner::classify_market_tactical_phase(
+            gearbox_snap,
+            &market_breadth_bb,
+            &nine_ball_rotation,
+        )
+    });
     let macro_ceiling = market_breadth_bb.exposure_ceiling;
     let vni_uptrend = market_breadth_bb.vnindex_uptrend;
     let bbs20_pct = market_breadth_bb.bbs20_pct;
@@ -1440,6 +1460,7 @@ fn build_universe_snapshot(
         vnindex_rv20_pct,
         pit_breadth_above_sma50_pct,
         slot_gear_reason_vi,
+        tactical_phase,
     }
 }
 
@@ -1495,7 +1516,10 @@ pub async fn run_stock_screener(
         }
         (cutoff, locked, blind_alias, blind_bars)
     };
-    let blind_masked = blind_masked_alias.is_some();
+    let blind_masked = blind_masked_alias.is_some()
+        || std::env::var("SUMI_BLIND_LOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let (expected_session_date, expected_session_ms) =
@@ -2020,6 +2044,17 @@ pub async fn run_stock_screener(
         let only_nbb_dryup = input.only_native_bb_supply_dryup.unwrap_or(false);
         let only_nbb_stealth = input.only_native_bb_stealth_accum.unwrap_or(false);
         let only_nbb_outflow = input.only_native_bb_outflow_warn.unwrap_or(false);
+        let lock_phase4_weak_rs20 = match input.lock_phase4_weak_rs20 {
+            Some(flag) => flag,
+            None => {
+                !blind_masked
+                    && universe_snap.entries.len() >= 25
+                    && universe_snap
+                        .tactical_phase
+                        .as_ref()
+                        .is_some_and(|tp| tp.lock_weak_rs20_default)
+            }
+        };
         let min_eps_yoy = input.min_eps_yoy.filter(|v| v.is_finite());
         let max_dilution_pct = input
             .max_dilution_pct
@@ -2161,6 +2196,9 @@ pub async fn run_stock_screener(
                 continue;
             }
             if only_nbb_outflow && !entry.v4_exit_warning_ready {
+                continue;
+            }
+            if lock_phase4_weak_rs20 && r.rs20_pct.is_some_and(|rs| rs < 0.0) {
                 continue;
             }
             if let Some(lo_eps) = min_eps_yoy
@@ -2398,6 +2436,11 @@ pub async fn run_stock_screener(
             vnindex_rv20_pct: universe_snap.vnindex_rv20_pct,
             pit_breadth_above_sma50_pct: universe_snap.pit_breadth_above_sma50_pct,
             slot_gear_reason_vi: universe_snap.slot_gear_reason_vi.clone(),
+            tactical_phase: if blind_masked {
+                None
+            } else {
+                universe_snap.tactical_phase.clone()
+            },
         })
     })
     .await
@@ -2716,5 +2759,46 @@ mod tests {
             resolve_screener_symbol_taxonomy("NEWBANK", None, Some(&persisted), None);
         assert_eq!(sg_b, QmvSectorGroup::Group1FinancialLeverage);
         assert_eq!(sec_b, QmvSector::Banking);
+
+        // Blind-masked universe snapshot MUST leak `None` for `tactical_phase`, `minority_leakage_pct`, and `forensic_tier`
+        let blind_bars: Vec<Candle> = (0..60_i64)
+            .map(|i| Candle {
+                timestamp: 1_735_689_600 + i * 86_400,
+                open: 100.0 + (i as f64) * 0.2,
+                high: 101.0 + (i as f64) * 0.2,
+                low: 99.0 + (i as f64) * 0.2,
+                close: 100.5 + (i as f64) * 0.2,
+                volume: 500_000.0,
+                date_label: String::new(),
+            })
+            .collect();
+        let blind_snap = build_universe_snapshot(
+            vec![UniverseSymbolSeriesItem {
+                sym_key: SymbolKey::parse("BLIND:DRILL_01").unwrap(),
+                description: "Blind Drill".to_owned(),
+                candles: blind_bars,
+                unadj_candles: Vec::new(),
+                splits_sourced: Vec::new(),
+                unadj_sourced: Vec::new(),
+                eff_sg: QmvSectorGroup::Group2OperatingCycle,
+                eff_sector: QmvSector::OtherCyclical,
+                eff_mt: QmvMoneyTier::Dt2,
+            }],
+            None,
+            true,
+            1,
+            0,
+            1,
+            None,
+        );
+        assert!(blind_snap.tactical_phase.is_none());
+        assert_eq!(blind_snap.entries.len(), 1);
+        assert!(
+            blind_snap.entries[0]
+                .base_row
+                .minority_leakage_pct
+                .is_none()
+        );
+        assert!(blind_snap.entries[0].base_row.forensic_tier.is_none());
     }
 }

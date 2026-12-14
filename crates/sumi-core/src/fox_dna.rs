@@ -517,7 +517,7 @@ pub fn compute_fox_dna_profile_with_taxonomy(
             expected_r_at_optimal: 0.35,
             best_respecting_ma: 20,
             best_oscillator: "RSI(14)".to_owned(),
-            recommended_playbooks: vec!["SUMI_V4".to_owned(), "S8".to_owned(), "S10".to_owned()],
+            recommended_playbooks: vec!["SUMI_V4".to_owned(), "S8".to_owned(), "S3".to_owned()],
             sector_code,
             money_tier_code: resolved_tier.map(|t| t.code().to_owned()),
         };
@@ -780,7 +780,6 @@ pub fn compute_fox_dna_profile_with_taxonomy(
                 "S8".to_owned(),
                 "S3".to_owned(),
                 "S1".to_owned(),
-                "S2".to_owned(),
             ]
         }
         FoxBehavioralClass::Dt3SpeculativeHighBeta => {
@@ -949,6 +948,7 @@ pub struct QmvPaUnifiedDiagnosis {
 }
 
 /// Computes causal Weekly `EMA(200)` proximity and 120-bar drawdown for `S2` Safe Bottom validation.
+#[allow(dead_code)]
 fn is_valid_s2_safe_bottom_at_last_bar(
     candles: &[Candle],
     qmv_cycle: &QmvCycleBarPoint,
@@ -1114,8 +1114,7 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
         ) {
             fox_dna.behavioral_class = FoxBehavioralClass::Dt1InstitutionalLeader;
             fox_dna.behavioral_label_vi = fox_dna.behavioral_class.label_vi().to_owned();
-            fox_dna.recommended_playbooks =
-                vec!["S11".to_owned(), "S9".to_owned(), "S10".to_owned()];
+            fox_dna.recommended_playbooks = vec!["S11".to_owned(), "S9".to_owned()];
         }
     }
 
@@ -1398,7 +1397,7 @@ fn build_sumi_v4_two_step_summary(
 /// instead of staying frozen at the `<= 3★` Proxy cap (Bottleneck #6 Fix).
 pub fn recompute_diagnosis_after_blackbox_override(
     diag: &mut QmvPaUnifiedDiagnosis,
-    candles: &[Candle],
+    _candles: &[Candle],
     symbol_known: bool,
     is_derivatives_t0: bool,
     has_qmv_real_override: bool,
@@ -1438,7 +1437,6 @@ pub fn recompute_diagnosis_after_blackbox_override(
     let qmv_vpa = diag.qmv_vpa;
     let qmv_zones = diag.qmv_zones;
     let qmv_cycle = diag.qmv_cycle;
-    let qmv_regime_div = diag.qmv_regime_div;
     let qmv_blackbox = diag.qmv_blackbox;
     let pa_medio = diag.pa_medio;
     let pa_nukida = diag.pa_nukida;
@@ -1492,10 +1490,6 @@ pub fn recompute_diagnosis_after_blackbox_override(
             diag.fox_dna.behavioral_class,
             FoxBehavioralClass::Dt3SpeculativeHighBeta | FoxBehavioralClass::TraDaPennyUnder10k
         );
-    let s2_tier_eligible = !symbol_known
-        || diag.fox_dna.behavioral_class == FoxBehavioralClass::Dt1InstitutionalLeader;
-    let valid_s2_bottom = s2_tier_eligible
-        && is_valid_s2_safe_bottom_at_last_bar(candles, &qmv_cycle, &qmv_regime_div, &qmv_vpa);
 
     // Conflict #5 Fix: Setup-specific structural Reward:Risk (VP60 HVN R:R >= 1.2 on cash equities, Nukida/Zone on T+0)
     let nukida_rr_ok = pa_nukida.active_123bo.is_some() && pa_nukida.room_to_opp_r >= 1.15;
@@ -1539,9 +1533,9 @@ pub fn recompute_diagnosis_after_blackbox_override(
                 "Cấu trúc giảm ({:?} / Medio {:?}) — trên tài sản T+0 chỉ ưu tiên canh SHORT theo S11 hoặc đảo chiều Ngón Tay >= 2.5R.",
                 qmv_cycle.node, pa_medio.trend
             ));
-        } else if !valid_s2_bottom {
+        } else {
             warnings.push(format!(
-                "CỔNG CHẶN CỨNG (Hard Structural Veto): Đang ở {:?} / Medio {:?} và CHƯA có tổ hợp bắt đáy S2 (Weekly EMA200 + Phân kỳ 3 đáy MACD/2 đáy RSI + Kill Nến Đỏ) — CẤM MUA MỚI!",
+                "CỔNG CHẶN CỨNG (Hard Structural Veto): Đang ở {:?} / Medio {:?} — ngừng cấp vốn thật cho bắt đáy S2, CẤM MUA MỚI!",
                 qmv_cycle.node, pa_medio.trend
             ));
         }
@@ -1638,11 +1632,6 @@ pub fn recompute_diagnosis_after_blackbox_override(
                     "Canh SHORT Theo S11 (T+0 · Dưới Keylevel Giảm Medio)",
                 )
             }
-        } else if valid_s2_bottom {
-            (
-                "BOTTOM_PROBE_S2_1_3",
-                "Thăm Dò Đáy An Toàn S2 (1/3 · Weekly EMA200 + Phân Kỳ + Kill Nến Đỏ)",
-            )
         } else {
             (
                 "STAND_ASIDE_OR_REDUCE",
@@ -2337,11 +2326,7 @@ pub fn apply_live_cand_q_gates_to_diagnosis(
 
     let is_buy_stance = matches!(
         diag.action_stance.as_str(),
-        "STRONG_TRIGGER"
-            | "BUY_PULLBACK_END"
-            | "DIAMOND_SPRING"
-            | "ACCUMULATE_1_3"
-            | "BOTTOM_PROBE_S2_1_3"
+        "STRONG_TRIGGER" | "BUY_PULLBACK_END" | "DIAMOND_SPRING" | "ACCUMULATE_1_3"
     );
 
     if !u6.u6_passed {
@@ -2363,10 +2348,7 @@ pub fn apply_live_cand_q_gates_to_diagnosis(
         {
             diag.fox_advocate_warnings.insert(0, reason.clone());
         }
-        let s2_washout_exempt = diag.action_stance == "BOTTOM_PROBE_S2_1_3"
-            && effective_tier == QmvMoneyTier::Dt1
-            && bbs20_pct.is_none_or(|b| b <= 14.0);
-        if is_buy_stance && !s2_washout_exempt {
+        if is_buy_stance {
             if macro_ceiling == Some(MarketExposureCeiling::CashZero) {
                 diag.action_stance = "STAND_ASIDE_OR_REDUCE".to_owned();
                 diag.action_label_vi =
@@ -2729,5 +2711,23 @@ mod v331_parity_tests {
             prof_hist_dt2.sector_code, None,
             "Historical PIT evaluation must NOT leak static 2026 lookup_qmv_profile sector_code"
         );
+
+        // Upg-6 (`Sumi v4.3`): `FoxDnaProfile` never recommends deprecated live `S2` or legacy `S10`
+        let prof_dt1 = compute_fox_dna_profile_with_taxonomy(
+            Some("HOSE:FPT"),
+            &base_candles[..90],
+            Some(&vni[..90]),
+            Some(95_000.0),
+            0.07,
+            Some(QmvMoneyTier::Dt1),
+            Some(QmvSector::TechnologyTelecom),
+        );
+        assert!(
+            !prof_dt1
+                .recommended_playbooks
+                .iter()
+                .any(|p| p == "S2" || p == "S10")
+        );
+        assert_eq!(prof_dt1.sector_code.as_deref(), Some("TECH_TELECOM"));
     }
 }

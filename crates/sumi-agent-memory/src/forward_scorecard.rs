@@ -857,11 +857,7 @@ impl SumiAgentMemoryStore {
             } else {
                 "ACTIONABLE_LONG"
             };
-            let strat_id = if diag.action_stance == "BOTTOM_PROBE_S2_1_3" {
-                "S2"
-            } else {
-                "SUMI_V4"
-            };
+            let strat_id = "SUMI_V4";
             let sha = compute_forward_entry_sha256(
                 mode_clean,
                 &effective_ymd,
@@ -1259,8 +1255,6 @@ impl SumiAgentMemoryStore {
                 "HARD_VETO".to_owned()
             } else if is_deriv {
                 "S11".to_owned()
-            } else if diag.action_stance == "BOTTOM_PROBE_S2_1_3" {
-                "S2".to_owned()
             } else {
                 "SUMI_V4".to_owned()
             },

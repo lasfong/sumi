@@ -2676,6 +2676,15 @@ pub fn evaluate_derivatives_variant(
     if let Some(&rr) = named_dials.get("target_rr") {
         cfg.target_rr = rr.clamp(1.2, 6.0);
     }
+    if let Some(&fee) = named_dials.get("fee_per_contract") {
+        cfg.fee_per_contract = fee.max(0.0);
+    }
+    if let Some(&retest) = named_dials.get("use_retest_limit_with_1_5r_cancel") {
+        cfg.use_retest_limit_with_1_5r_cancel = retest >= 0.5;
+    }
+    if let Some(&relax_sweep) = named_dials.get("s11_relax_htf_bias_on_sweep") {
+        cfg.s11_relax_htf_bias_on_sweep = relax_sweep >= 0.5;
+    }
     if let Some(slp) = slippage_points_override {
         cfg.slippage_points = slp;
     } else if let Some(&slp) = named_dials.get("slippage_points") {

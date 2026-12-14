@@ -383,7 +383,11 @@ type NineBallSnapTuple = (
     Option<f64>,
     Option<bool>,
 );
-type NineBallCacheMap = std::collections::HashMap<(String, u128, String), NineBallSnapTuple>;
+type NineBallAndTacticalEntry = (
+    NineBallSnapTuple,
+    Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
+);
+type NineBallCacheMap = std::collections::HashMap<(String, u128, String), NineBallAndTacticalEntry>;
 
 fn live_nine_ball_cache() -> &'static std::sync::Mutex<NineBallCacheMap> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<NineBallCacheMap>> =
@@ -410,21 +414,30 @@ pub fn evaluate_live_nine_ball_snapshot(
 pub fn evaluate_live_nine_ball_snapshot_v2(
     store: Option<&SqliteMarketStore>,
     as_of: Option<&str>,
+) -> NineBallSnapTuple {
+    evaluate_live_nine_ball_and_tactical_phase(store, as_of).0
+}
+
+/// `v4.3` cached evaluation returning both the 6-tuple `NineBallSnapTuple` and the causal
+/// 5-Phase `MarketTacticalPhaseSnapshotV1` from a single pass over `sumi_market.db`.
+#[must_use]
+pub fn evaluate_live_nine_ball_and_tactical_phase(
+    store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
 ) -> (
-    String,
-    bool,
-    String,
-    Option<bool>,
-    Option<f64>,
-    Option<bool>,
+    NineBallSnapTuple,
+    Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
 ) {
     let Some(st) = store else {
         return (
-            "2/3".to_owned(),
-            false,
-            "NEUTRAL".to_owned(),
-            None,
-            None,
+            (
+                "2/3".to_owned(),
+                false,
+                "NEUTRAL".to_owned(),
+                None,
+                None,
+                None,
+            ),
             None,
         );
     };
@@ -553,11 +566,14 @@ pub fn evaluate_live_nine_ball_snapshot_v2(
     }
     if owned.len() < 15 {
         return (
-            "2/3".to_owned(),
-            false,
-            "SPARSE_DB".to_owned(),
-            None,
-            None,
+            (
+                "2/3".to_owned(),
+                false,
+                "SPARSE_DB".to_owned(),
+                None,
+                None,
+                None,
+            ),
             None,
         );
     }
@@ -648,13 +664,42 @@ pub fn evaluate_live_nine_ball_snapshot_v2(
         (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
         cutoff_sec,
     );
+    let mut pit_dt12_total = 0usize;
+    let mut pit_dt12_above_sma50 = 0usize;
+    for o in &owned {
+        if matches!(o.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && o.candles.len() >= 50 {
+            pit_dt12_total += 1;
+            let sma50 = o.candles[o.candles.len() - 50..]
+                .iter()
+                .map(|c| c.close)
+                .sum::<f64>()
+                / 50.0;
+            if o.candles.last().is_some_and(|c| c.close >= sma50) {
+                pit_dt12_above_sma50 += 1;
+            }
+        }
+    }
+    let pit_breadth_sma50_pct = if pit_dt12_total > 0 {
+        Some((pit_dt12_above_sma50 as f64 / pit_dt12_total as f64) * 100.0)
+    } else {
+        Some(breadth.bbs50_pct)
+    };
+    let gearbox = sumi_core::indicators::compute_causal_market_slot_gearbox(
+        (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+        pit_breadth_sma50_pct,
+    );
+    let tactical =
+        sumi_core::scanner::classify_market_tactical_phase(gearbox, &breadth, &nine_ball);
     let out = (
-        breadth.exposure_ceiling.code().to_owned(),
-        nine_ball.guard_change_red_alert,
-        breadth.sentiment.code().to_owned(),
-        breadth.vnindex_uptrend,
-        Some(breadth.bbs20_pct),
-        Some(breadth.index_breadth_divergence),
+        (
+            breadth.exposure_ceiling.code().to_owned(),
+            nine_ball.guard_change_red_alert,
+            breadth.sentiment.code().to_owned(),
+            breadth.vnindex_uptrend,
+            Some(breadth.bbs20_pct),
+            Some(breadth.index_breadth_divergence),
+        ),
+        Some(tactical),
     );
     if mtime > 0
         && let Ok(mut guard) = live_nine_ball_cache().lock()
@@ -1089,8 +1134,6 @@ pub fn build_advisor_context_and_diagnosis(
     let causal_rr = ((tp1_px - entry_px).abs() / risk_dist).max(0.1);
     let rec_pb = if is_deriv_t0 {
         "S11".to_owned()
-    } else if diag.action_stance == "BOTTOM_PROBE_S2_1_3" {
-        "S2".to_owned()
     } else if vetoed_stand_aside {
         "DEFENSE_S8".to_owned()
     } else {
@@ -2533,6 +2576,11 @@ pub fn dispatch_agent_mcp_tool(
                 (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
                 pit_breadth_sma50_pct,
             );
+            let tactical_phase = sumi_core::scanner::classify_market_tactical_phase(
+                market_slot_gearbox,
+                &breadth,
+                &nine_ball,
+            );
             json!({
                 "advisoryOnly": true,
                 "asOf": as_of,
@@ -2545,6 +2593,7 @@ pub fn dispatch_agent_mcp_tool(
                 "bbs50Pct": breadth.bbs50_pct,
                 "bbs200Pct": breadth.bbs200_pct,
                 "marketSlotGearbox": market_slot_gearbox,
+                "tacticalPhase": tactical_phase,
                 "leadingBallId": nine_ball.leading_ball_id,
                 "dt3OverheatWarning": nine_ball.dt3_overheat_warning,
                 "guardChangeRedAlert": nine_ball.guard_change_red_alert,
@@ -3142,28 +3191,48 @@ pub fn dispatch_agent_mcp_tool(
                 let score = res.tearsheet.total_return_pct - res.tearsheet.max_drawdown_pct * 0.4
                     + pf_bonus
                     + res.tearsheet.win_rate_pct * 0.15;
-                ranked.push((
-                    score,
-                    json!({
-                        "playbook": playbook_short_code(pb),
-                        "label": pb.short_label(),
-                        "returnPct": (res.tearsheet.total_return_pct * 100.0).round() / 100.0,
-                        "maxDdPct": (res.tearsheet.max_drawdown_pct * 100.0).round() / 100.0,
-                        "winRatePct": (res.tearsheet.win_rate_pct * 10.0).round() / 10.0,
-                        "profitFactor": pf_clean,
-                        "trades": res.tearsheet.num_trades,
-                        "optimalFixedR": mfe.optimal_target_r,
-                    }),
-                ));
+                let is_deprecated = pb.is_deprecated_for_live_capital();
+                let mut row_obj = serde_json::Map::new();
+                row_obj.insert("playbook".to_owned(), json!(playbook_short_code(pb)));
+                row_obj.insert("label".to_owned(), json!(pb.short_label()));
+                row_obj.insert(
+                    "returnPct".to_owned(),
+                    json!((res.tearsheet.total_return_pct * 100.0).round() / 100.0),
+                );
+                row_obj.insert(
+                    "maxDdPct".to_owned(),
+                    json!((res.tearsheet.max_drawdown_pct * 100.0).round() / 100.0),
+                );
+                row_obj.insert(
+                    "winRatePct".to_owned(),
+                    json!((res.tearsheet.win_rate_pct * 10.0).round() / 10.0),
+                );
+                row_obj.insert("profitFactor".to_owned(), json!(pf_clean));
+                row_obj.insert("trades".to_owned(), json!(res.tearsheet.num_trades));
+                row_obj.insert("optimalFixedR".to_owned(), json!(mfe.optimal_target_r));
+                if is_deprecated {
+                    row_obj.insert("deprecatedForLiveCapital".to_owned(), json!(true));
+                }
+                ranked.push((score, Value::Object(row_obj)));
             }
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             let rows: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+            let best_live_playbook = rows
+                .iter()
+                .find(|r| {
+                    !r.get("deprecatedForLiveCapital")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .or_else(|| rows.first())
+                .and_then(|r| r.get("playbook"))
+                .cloned();
             json!({
                 "symbol": sym.ticker(),
                 "interval": iv,
                 "asOf": as_of,
                 "barsEvaluated": candles.len(),
-                "bestPlaybook": rows.first().and_then(|r| r.get("playbook")).cloned(),
+                "bestPlaybook": best_live_playbook,
                 "rankings": rows,
             })
         }

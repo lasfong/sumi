@@ -99,6 +99,14 @@ impl StrategyPresetKind {
         Self::PaTwoWayDerivatives,
     ];
 
+    /// Returns `true` when this preset is retained strictly as an archival benchmark and
+    /// retired from live capital deployment (`QmvSafeBottomDiv` / `qmv_s2`, 15y PIT CAGR `-2.28%`).
+    #[inline]
+    #[must_use]
+    pub const fn is_deprecated_for_live_capital(self) -> bool {
+        matches!(self, Self::QmvSafeBottomDiv)
+    }
+
     /// Returns `true` when this preset evaluates [`PrecomputedCatalogMatrix`] signals.
     #[inline]
     #[must_use]

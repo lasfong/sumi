@@ -1215,6 +1215,35 @@ export interface StockScreenerInput {
   onlyNativeBbSupplyDryup?: boolean | null
   onlyNativeBbStealthAccum?: boolean | null
   onlyNativeBbOutflowWarn?: boolean | null
+  lockPhase4WeakRs20?: boolean | null
+}
+
+export type MarketTacticalPhaseKindSlug =
+  | 'phase1_early_recovery'
+  | 'phase2_selective_expansion'
+  | 'phase3_broad_bull'
+  | 'phase4_narrow_pillar_sideway'
+  | 'phase5_distribution_downtrend'
+
+export interface MarketTacticalPhaseSnapshotDto {
+  phase: MarketTacticalPhaseKindSlug | string
+  phaseCode: string
+  phaseNumber: number
+  phaseLabelVi: string
+  gearboxMaxSlots: number
+  recommendedMaxSlots: number
+  slotNavPct: number
+  vniAboveSma50: boolean
+  pitBreadthAboveSma50Pct: number
+  dt1InflowPct: number
+  indexBreadthDivergence: boolean
+  guardChangeRedAlert: boolean
+  postDistributionBullTrap: boolean
+  lockWeakRs20Default: boolean
+  derivativesS11Stance: 'SHORT_T0' | 'LONG_T0' | 'SELECTIVE_T0' | string
+  priorityPlaybooks: string[]
+  tacticalGuidanceVi: string
+  tacticalGuardrailsVi: string[]
 }
 
 export interface QmvMarketBreadthBbDto {
@@ -1352,6 +1381,11 @@ export interface ScreenerRowDto {
   tier1FlowGatePass?: boolean
   v4BuySignalKind?: 'none' | 'watch_m1_support' | 'm2_breakout_lvn' | 'm3_flip_retest'
   v4CausalRr?: number | null
+  minorityLeakagePct?: number | null
+  valuationAnomalyFlag?: boolean
+  dechowFScore?: number | null
+  altmanZDoublePrime?: number | null
+  forensicTier?: 'clean' | 'watch' | 'severe' | 'exempt_financial' | string | null
 }
 
 export interface StockScreenerResponse {
@@ -1375,6 +1409,7 @@ export interface StockScreenerResponse {
   vnindexRv20Pct?: number | null
   pitBreadthAboveSma50Pct?: number | null
   slotGearReasonVi?: string | null
+  tacticalPhase?: MarketTacticalPhaseSnapshotDto | null
 }
 
 export interface ChartPaneConfig {
@@ -1658,6 +1693,10 @@ export interface CorporateSafetyAuditDto {
   periodsEvaluated: number
   antiDelisting: AntiDelistingGateDto
   beneish: BeneishMScoreDto
+  dechowFScore?: number | null
+  altmanZDoublePrime?: number | null
+  minorityLeakagePct?: number | null
+  forensicTier?: 'clean' | 'watch' | 'severe' | 'exempt_financial' | string
   allowInvesting: boolean
   allowSwingTrading: boolean
   allowPennySpeculation: boolean
@@ -1675,6 +1714,10 @@ export interface DivisionSymbolEntryDto {
   tmc: number | null
   dspi: number | null
   isTraDaUnder10k: boolean
+  icbCode?: string | null
+  icbName?: string | null
+  qmvSectorCode?: string | null
+  qmvIndustryFlowRank?: number | null
 }
 
 export interface CalibrationCandidateScoreDto {
@@ -2634,6 +2677,9 @@ export interface QmvPaCopilotResponseDto {
   staleSessionsBehindVnindex?: number
   blackboxProvenance?: 'qmv_real' | 'sumi_native_bb_v41' | 'local_proxy_calibrated' | 'local_proxy_haircut50' | 'local_proxy' | 'blind_normalized' | string
   blackboxWarningVi?: string | null
+  tacticalPhase?: MarketTacticalPhaseSnapshotDto | null
+  corporateSafety?: CorporateSafetyAuditDto | null
+  minorityLeakagePct?: number | null
   diagnosis: QmvPaUnifiedDiagnosisDto | null
 }
 
@@ -3227,6 +3273,7 @@ export interface AutonomousArmedOrderDto {
   pitRoePct: number | null
   pitEpsYoyPct: number | null
   pitDilutionPct: number | null
+  rs20VsVnindexPct?: number | null
   rationaleVi: string
 }
 
@@ -3280,6 +3327,7 @@ export interface AutonomousInspectorBundleDto {
   journal: AutonomousJournalRowDto[]
   campaigns: AutonomousCampaignDto[]
   armedNextSessionOrders?: AutonomousArmedOrderDto[]
+  tacticalPhase?: MarketTacticalPhaseSnapshotDto | null
   wfoReport: AutonomousMultiCycleWfoDto | null
   ablationLadder: AutonomousAblationLadderDto | null
 }
