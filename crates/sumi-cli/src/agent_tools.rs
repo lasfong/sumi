@@ -2629,12 +2629,16 @@ pub fn dispatch_agent_mcp_tool(
                 raw_candles: Vec<Candle>,
                 unadj: Option<f64>,
             }
-            let scan_qmode = match as_of.and_then(vn_as_of_end_of_day_ms) {
+            let scan_cut_ms = as_of.and_then(vn_as_of_end_of_day_ms);
+            let scan_qmode = match scan_cut_ms {
                 Some(cut) => BarQueryMode::Forward {
                     before_ms: cut.saturating_add(1),
                 },
                 None => BarQueryMode::Init,
             };
+            let all_pit_enriched = store
+                .load_all_enriched_pit_quarterly_fundamentals()
+                .unwrap_or_default();
             let mut raw_cands = Vec::new();
             for s in store
                 .search_local_symbols("", None, 2_500)
@@ -2856,37 +2860,111 @@ pub fn dispatch_agent_mcp_tool(
                             + f64::from(diag.qmv_blackbox.stars) * 6.0
                             + dt1_bonus
                             + rs_bonus;
-                        hits.push((
-                            score,
-                            json!({
-                                "ticker": rc.ticker,
-                                "tier": eff_tier.code(),
-                                "close": diag.last_close,
-                                "stars": diag.qmv_blackbox.stars,
-                                "rs60Pct": (rs60 * 100.0 * 10.0).round() / 10.0,
-                                "stance": diag.action_stance,
-                                "buySignal": sig_opt.map(|s| s.buy_signal),
-                                "qmvSignalEquiv": sig_opt.and_then(|s| s.qmv_webapp_signal_equiv),
-                                "priorityScore": (prio * 10.0).round() / 10.0,
-                                "flipZone": sig_opt.and_then(|s| s.flip_zone_price),
-                                "targetHvn": sig_opt.and_then(|s| s.recommended_target_hvn),
-                                "causalRr": sig_opt.and_then(|s| s.causal_rr_to_hvn).map(|r| (r * 100.0).round() / 100.0),
-                                "medioKeylevel": diag.pa_medio.imp_keylevel,
-                                "optimalR": diag.fox_dna.optimal_fixed_r,
-                            }),
-                        ));
+                        let eval_ts_ms =
+                            scan_cut_ms.unwrap_or_else(|| last_ts.saturating_mul(1_000));
+                        let sym_up = rc.symbol.to_ascii_uppercase();
+                        let pit_val = SymbolKey::parse(&rc.ticker)
+                            .ok()
+                            .zip(all_pit_enriched.get(&sym_up))
+                            .and_then(|(sk, q_rows)| {
+                                let sp_b = store
+                                    .query_sourced_daily_valuation_bars(
+                                        &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                                        Some(eval_ts_ms),
+                                        260,
+                                    )
+                                    .unwrap_or_default();
+                                let un_b = store
+                                    .query_sourced_daily_valuation_bars(
+                                        &SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted),
+                                        Some(eval_ts_ms),
+                                        260,
+                                    )
+                                    .unwrap_or_default();
+                                sumi_data::compute_pit_split_adjusted_live_valuation(
+                                    q_rows, &sp_b, &un_b, eval_ts_ms,
+                                )
+                            });
+                        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+                        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+                        let mut cand_map = serde_json::Map::new();
+                        cand_map.insert("ticker".to_owned(), json!(rc.ticker));
+                        cand_map.insert("tier".to_owned(), json!(eff_tier.code()));
+                        cand_map.insert("close".to_owned(), json!(round2(diag.last_close)));
+                        cand_map.insert("stars".to_owned(), json!(diag.qmv_blackbox.stars));
+                        cand_map.insert("rs60Pct".to_owned(), json!(round1(rs60 * 100.0)));
+                        cand_map.insert("stance".to_owned(), json!(diag.action_stance));
+                        if let Some(bs) = sig_opt.map(|s| s.buy_signal) {
+                            cand_map.insert("buySignal".to_owned(), json!(bs));
+                        }
+                        if let Some(eq) = sig_opt.and_then(|s| s.qmv_webapp_signal_equiv) {
+                            cand_map.insert("qmvSignalEquiv".to_owned(), json!(eq));
+                        }
+                        cand_map.insert("priorityScore".to_owned(), json!(round1(prio)));
+                        if let Some(fz) = sig_opt.and_then(|s| s.flip_zone_price) {
+                            cand_map.insert("flipZone".to_owned(), json!(round2(fz)));
+                        }
+                        if let Some(th) = sig_opt.and_then(|s| s.recommended_target_hvn) {
+                            cand_map.insert("targetHvn".to_owned(), json!(round2(th)));
+                        }
+                        if let Some(rr) = sig_opt.and_then(|s| s.causal_rr_to_hvn) {
+                            cand_map.insert("causalRr".to_owned(), json!(round2(rr)));
+                        }
+                        if let Some(kl) = diag.pa_medio.imp_keylevel {
+                            cand_map.insert("medioKeylevel".to_owned(), json!(round2(kl)));
+                        }
+                        cand_map.insert(
+                            "optimalR".to_owned(),
+                            json!(round2(diag.fox_dna.optimal_fixed_r)),
+                        );
+                        if let Some(ref pv) = pit_val {
+                            if let Some(pe) = pv.pe {
+                                cand_map.insert("pe".to_owned(), json!(round1(pe)));
+                            }
+                            if let Some(pb) = pv.pb {
+                                cand_map.insert("pb".to_owned(), json!(round2(pb)));
+                            }
+                            if let Some(mc) = pv.market_cap_bn {
+                                cand_map.insert("marketCapBn".to_owned(), json!(round1(mc)));
+                            }
+                            if let Some(ml) = pv.minority_leakage_pct {
+                                cand_map.insert("minorityLeakagePct".to_owned(), json!(round1(ml)));
+                            }
+                            if pv.valuation_anomaly_flag {
+                                cand_map.insert("valuationAnomalyFlag".to_owned(), json!(true));
+                            }
+                        }
+                        hits.push((score, Value::Object(cand_map)));
                     }
                 }
             }
             hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let total_matched_count = hits.len();
             let top: Vec<Value> = hits.into_iter().take(limit).map(|(_, v)| v).collect();
-            json!({
+            let mut out = json!({
                 "asOf": as_of,
                 "ballFilter": ball_filter,
                 "presetOrRules": preset_or_rules,
+                "totalMatchedCount": total_matched_count,
+                "returnedCount": top.len(),
                 "matchedCount": top.len(),
                 "candidates": top,
-            })
+            });
+            // Bound inner JSON string to <= 5,100 bytes so JSON-RPC 2.0 `\"` escaping (+750..850 B)
+            // always remains <= 5,950 <= 6,144 bytes without silent truncation!
+            while serde_json::to_string(&out).map_or(0, |s| s.len()) > 5_100 {
+                if let Some(arr) = out.get_mut("candidates").and_then(Value::as_array_mut)
+                    && arr.len() > 1
+                {
+                    arr.pop();
+                    let new_len = arr.len();
+                    out["returnedCount"] = json!(new_len);
+                    out["matchedCount"] = json!(new_len);
+                    continue;
+                }
+                break;
+            }
+            out
         }
 
         "sumi_strategy_fit_ranker" => {
@@ -3845,6 +3923,46 @@ pub fn dispatch_agent_mcp_tool(
                 pit_universe_populated,
                 sym_listed_span_sec,
             );
+            let enriched_pit_sym = store
+                .query_enriched_pit_quarterly_fundamentals_at(&target_sym.symbol, effective_cut_ms)
+                .unwrap_or_default();
+            let sym_splits_sourced = store
+                .query_sourced_daily_valuation_bars(
+                    &SeriesKey::new(&target_sym, Interval::D1, Adjustment::Splits),
+                    Some(effective_cut_ms),
+                    260,
+                )
+                .unwrap_or_default();
+            let sym_unadj_sourced = store
+                .query_sourced_daily_valuation_bars(
+                    &SeriesKey::new(&target_sym, Interval::D1, Adjustment::Unadjusted),
+                    Some(effective_cut_ms),
+                    260,
+                )
+                .unwrap_or_default();
+            let live_valuation_json = sumi_data::compute_pit_split_adjusted_live_valuation(
+                &enriched_pit_sym,
+                &sym_splits_sourced,
+                &sym_unadj_sourced,
+                effective_cut_ms,
+            )
+            .map(|lv| {
+                let r1 = |v: f64| (v * 10.0).round() / 10.0;
+                let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+                json!({
+                    "quarter": lv.quarter_label,
+                    "rawCloseVnd": lv.raw_close_vnd.round(),
+                    "postSplitFactor": r4(lv.post_split_factor),
+                    "pe": lv.pe.map(r1),
+                    "pb": lv.pb.map(r2),
+                    "marketCapBn": lv.market_cap_bn.map(r1),
+                    "minorityLeakagePct": lv.minority_leakage_pct.map(r1),
+                    "minorityLeakageTier": lv.minority_leakage_tier,
+                    "valuationAnomalyFlag": lv.valuation_anomaly_flag,
+                })
+            });
+
             let recent_quarters: Vec<Value> = pit_rows
                 .iter()
                 .rev()
@@ -4114,6 +4232,7 @@ pub fn dispatch_agent_mcp_tool(
                     "ticker": target_sym.ticker(),
                     "effectiveMoneyTier": eff_sym_tier.code(),
                     "u6Gate": u6_gate_val,
+                    "liveValuation": live_valuation_json,
                     "recentQuarters": recent_quarters,
                 },
                 "macroRegime": {
@@ -4131,13 +4250,13 @@ pub fn dispatch_agent_mcp_tool(
                 },
                 "armedNextSessionOrders": armed_orders_json,
             });
-            // Bound inner payload to <= 2,500 bytes so the full JSON-RPC 2.0 envelope (which carries
-            // both escaped `content[0].text` and `structuredContent`) never exceeds 6 KB (6,144 bytes)!
-            while serde_json::to_string(&out).map_or(0, |s| s.len()) > 2_500 {
+            // Bound inner payload to <= 3,600 bytes (~4,150 B << 6,144 B full JSON-RPC envelope)
+            // so `liveValuation` never drops any of the 4 `recentQuarters`!
+            while serde_json::to_string(&out).map_or(0, |s| s.len()) > 3_600 {
                 if let Some(arr) = out
                     .get_mut("armedNextSessionOrders")
                     .and_then(Value::as_array_mut)
-                    && arr.len() > 2
+                    && !arr.is_empty()
                 {
                     arr.pop();
                     continue;

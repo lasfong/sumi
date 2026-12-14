@@ -19,6 +19,7 @@ pub mod logging;
 pub mod paths;
 pub mod personal_gateway;
 pub mod pit_bctc_importer;
+pub mod pit_valuation;
 pub mod prewarm;
 pub mod provider;
 pub mod ram_cache;
@@ -67,6 +68,10 @@ pub use pit_bctc_importer::{
     compute_ias33_pit_metrics_for_symbol, import_pit_bctc_csv_to_store,
     merge_append_only_pit_csv_rows, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
     splice_and_enrich_incremental_pit_bctc, sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
+};
+pub use pit_valuation::{
+    PitLiveValuationSnapshot, SourcedDailyBar, compute_clamped_ttm_minority_leakage_pct,
+    compute_pit_split_adjusted_live_valuation,
 };
 pub use prewarm::{
     DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, bars_per_vn_day,

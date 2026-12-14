@@ -27,8 +27,9 @@ use sumi_core::scanner::{
     resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
 };
 use sumi_data::{
-    Adjustment, BarQueryMode, BarsRequest, FundamentalSnapshot, Interval, SeriesKey,
-    SqliteMarketStore, SymbolKey,
+    Adjustment, BarQueryMode, BarsRequest, EnrichedPitQuarterRow, FundamentalSnapshot, Interval,
+    SeriesKey, SourcedDailyBar, SqliteMarketStore, SymbolKey,
+    compute_pit_split_adjusted_live_valuation,
 };
 use sumi_yumeko_bridge::{
     BeneishZone, CorporateSafetyAuditDto, DivisionSymbolEntryDto, QmvScreenerSnapshotDto,
@@ -253,6 +254,10 @@ pub struct ScreenerRowDto {
     pub v4_buy_signal_kind: String,
     #[serde(default)]
     pub v4_causal_rr: Option<f64>,
+    #[serde(default)]
+    pub minority_leakage_pct: Option<f64>,
+    #[serde(default)]
+    pub valuation_anomaly_flag: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -422,6 +427,7 @@ struct CachedScreenerAuxMaps {
     local_funda_map: HashMap<String, FundamentalSnapshot>,
     raw_unadj_map: HashMap<String, f64>,
     pit_bctc_map: HashMap<String, Vec<PitFundamentalObs>>,
+    pit_enriched_map: HashMap<String, Vec<EnrichedPitQuarterRow>>,
     vni_candles: Vec<Candle>,
     yumeko_val_map: HashMap<String, ValuationQuarterDto>,
     yumeko_qmv_map: HashMap<String, QmvScreenerSnapshotDto>,
@@ -555,7 +561,7 @@ fn load_or_build_aux_maps(
     }
 
     let (
-        (local_funda_map, raw_unadj_map, pit_bctc_map, vni_candles),
+        (local_funda_map, raw_unadj_map, pit_bctc_map, pit_enriched_map, vni_candles),
         (yumeko_val_map, yumeko_qmv_map),
         yumeko_div_map,
         yumeko_safety_map,
@@ -565,14 +571,14 @@ fn load_or_build_aux_maps(
             let unadj = store
                 .load_vn_unadjusted_close_map(replay_cutoff_ms)
                 .unwrap_or_default();
-            let pit_raw = store
-                .load_all_pit_quarterly_fundamentals()
+            let pit_enriched = store
+                .load_all_enriched_pit_quarterly_fundamentals()
                 .unwrap_or_default();
             let mut pit_map: HashMap<String, Vec<PitFundamentalObs>> =
-                HashMap::with_capacity(pit_raw.len());
-            for (sym_k, rows) in pit_raw {
+                HashMap::with_capacity(pit_enriched.len());
+            for (sym_k, rows) in &pit_enriched {
                 let obs = rows
-                    .into_iter()
+                    .iter()
                     .map(|r| PitFundamentalObs {
                         fiscal_year: r.fiscal_year,
                         fiscal_quarter: r.fiscal_quarter,
@@ -584,7 +590,7 @@ fn load_or_build_aux_maps(
                         dilution_pct: r.dilution_pct,
                     })
                     .collect();
-                pit_map.insert(sym_k, obs);
+                pit_map.insert(sym_k.clone(), obs);
             }
             let vni_qmode = match replay_cutoff_ms {
                 Some(cut) => BarQueryMode::Forward {
@@ -611,7 +617,7 @@ fn load_or_build_aux_maps(
                         .collect()
                 })
                 .unwrap_or_default();
-            (funda, unadj, pit_map, vni_cs)
+            (funda, unadj, pit_map, pit_enriched, vni_cs)
         });
         let h_val_qmv = s.spawn(|| {
             let val = bridge
@@ -649,6 +655,7 @@ fn load_or_build_aux_maps(
         local_funda_map,
         raw_unadj_map,
         pit_bctc_map,
+        pit_enriched_map,
         vni_candles,
         yumeko_val_map,
         yumeko_qmv_map,
@@ -661,17 +668,19 @@ fn load_or_build_aux_maps(
     built
 }
 
-type UniverseSymbolSeriesTuple = (
-    SymbolKey,
-    String,
-    Vec<Candle>,
-    Vec<Candle>,
-    QmvSectorGroup,
-    QmvMoneyTier,
-);
+struct UniverseSymbolSeriesItem {
+    sym_key: SymbolKey,
+    description: String,
+    candles: Vec<Candle>,
+    unadj_candles: Vec<Candle>,
+    splits_sourced: Vec<SourcedDailyBar>,
+    unadj_sourced: Vec<SourcedDailyBar>,
+    eff_sg: QmvSectorGroup,
+    eff_mt: QmvMoneyTier,
+}
 
 fn build_universe_snapshot(
-    mut universe_series: Vec<UniverseSymbolSeriesTuple>,
+    mut universe_series: Vec<UniverseSymbolSeriesItem>,
     aux: Option<&CachedScreenerAuxMaps>,
     blind_masked: bool,
     market_mtime_ms: u64,
@@ -684,18 +693,18 @@ fn build_universe_snapshot(
     if !blind_masked && universe_series.len() >= 100 {
         let raw_anchors: Vec<Vec<Candle>> = universe_series
             .iter()
-            .map(|(sk, _, cs, unadj_cs, _, _)| {
-                if !unadj_cs.is_empty() {
-                    return unadj_cs.clone();
+            .map(|item| {
+                if !item.unadj_candles.is_empty() {
+                    return item.unadj_candles.clone();
                 }
-                let sym_up = sk.symbol.to_ascii_uppercase();
+                let sym_up = item.sym_key.symbol.to_ascii_uppercase();
                 let raw_px = aux.and_then(|a| {
                     a.raw_unadj_map
-                        .get(&sk.ticker())
+                        .get(&item.sym_key.ticker())
                         .or_else(|| a.raw_unadj_map.get(&sym_up))
                         .copied()
                 });
-                match (raw_px, cs.last()) {
+                match (raw_px, item.candles.last()) {
                     (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
                         open: rpx,
                         high: rpx,
@@ -710,17 +719,17 @@ fn build_universe_snapshot(
         let pit_feeds: Vec<PitUniverseFeedInput<'_>> = universe_series
             .iter()
             .zip(raw_anchors.iter())
-            .map(|((sk, _, cs, _, _, _), ra)| PitUniverseFeedInput {
-                symbol: sk.symbol.as_str(),
-                adjusted_candles: cs.as_slice(),
+            .map(|(item, ra)| PitUniverseFeedInput {
+                symbol: item.sym_key.symbol.as_str(),
+                adjusted_candles: item.candles.as_slice(),
                 raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
             })
             .collect();
         let dyn_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_feeds, cutoff_sec_opt);
-        for (sk, _, _, _, _, mt) in &mut universe_series {
-            let sym_up = sk.symbol.to_ascii_uppercase();
+        for item in &mut universe_series {
+            let sym_up = item.sym_key.symbol.to_ascii_uppercase();
             if let Some(&(dyn_mt, promoted)) = dyn_tiers.get(&sym_up) {
-                *mt = dyn_mt;
+                item.eff_mt = dyn_mt;
                 if promoted {
                     u4_promoted_map.insert(sym_up.clone(), true);
                 }
@@ -728,9 +737,9 @@ fn build_universe_snapshot(
             if let Some(raw_px) = aux.and_then(|a| a.raw_unadj_map.get(&sym_up).copied())
                 && raw_px > 0.0
                 && raw_px < 10_000.0
-                && matches!(*mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                && matches!(item.eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
             {
-                *mt = QmvMoneyTier::Dt3;
+                item.eff_mt = QmvMoneyTier::Dt3;
             }
         }
     }
@@ -740,8 +749,9 @@ fn build_universe_snapshot(
         .filter(|cs| !cs.is_empty());
     let mut pit_dt12_total = 0usize;
     let mut pit_dt12_above_sma50 = 0usize;
-    for (_, _, cs, _, _, mt) in &universe_series {
-        if matches!(*mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && cs.len() >= 50 {
+    for item in &universe_series {
+        let cs = &item.candles;
+        if matches!(item.eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && cs.len() >= 50 {
             pit_dt12_total += 1;
             let m50 = cs[cs.len() - 50..].iter().map(|c| c.close).sum::<f64>() / 50.0;
             if cs[cs.len() - 1].close >= m50 {
@@ -751,14 +761,14 @@ fn build_universe_snapshot(
     }
     let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = universe_series
         .iter()
-        .map(|(sk, _, cs, _, sg, mt)| {
-            let sym_up = sk.symbol.to_ascii_uppercase();
+        .map(|item| {
+            let sym_up = item.sym_key.symbol.to_ascii_uppercase();
             let raw_px = aux.and_then(|a| a.raw_unadj_map.get(&sym_up).copied());
             QmvUniverseSymbolFeed {
-                symbol: sk.symbol.as_str(),
-                sector_group: *sg,
-                money_tier: *mt,
-                candles: cs.as_slice(),
+                symbol: item.sym_key.symbol.as_str(),
+                sector_group: item.eff_sg,
+                money_tier: item.eff_mt,
+                candles: item.candles.as_slice(),
                 raw_unadjusted_close: raw_px,
             }
         })
@@ -793,7 +803,13 @@ fn build_universe_snapshot(
         for chunk in universe_series.chunks(chunk_size) {
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
-                for (sym_key, description, candles, unadj_candles, eff_sg, eff_mt) in chunk {
+                for item in chunk {
+                    let sym_key = &item.sym_key;
+                    let description = &item.description;
+                    let candles = &item.candles;
+                    let unadj_candles = &item.unadj_candles;
+                    let eff_sg = &item.eff_sg;
+                    let eff_mt = &item.eff_mt;
                     let last_idx = candles.len() - 1;
                     let ticker_str = sym_key.ticker();
                     let sym_up = sym_key.symbol.to_ascii_uppercase();
@@ -833,22 +849,52 @@ fn build_universe_snapshot(
                     let y_qmv = aux.and_then(|a| a.yumeko_qmv_map.get(&sym_up));
                     let raw_unadj_px = aux.and_then(|a| a.raw_unadj_map.get(&sym_up).copied());
 
-                    let pe = y_val
+                    let eval_ts_ms = replay_cutoff_ms
+                        .unwrap_or_else(|| scan_row.last_timestamp.saturating_mul(1_000));
+                    let pit_val = if blind_masked {
+                        None
+                    } else {
+                        aux.and_then(|a| a.pit_enriched_map.get(&sym_up))
+                            .and_then(|rows| {
+                                compute_pit_split_adjusted_live_valuation(
+                                    rows,
+                                    &item.splits_sourced,
+                                    &item.unadj_sourced,
+                                    eval_ts_ms,
+                                )
+                            })
+                    };
+
+                    let pe = pit_val
+                        .as_ref()
                         .and_then(|v| v.pe)
+                        .or_else(|| y_val.and_then(|v| v.pe))
                         .or_else(|| l_funda.and_then(|f| f.pe_ttm))
                         .filter(|v| v.is_finite() && *v > 0.0);
-                    let pb = y_val
+                    let pb = pit_val
+                        .as_ref()
                         .and_then(|v| v.pb)
+                        .or_else(|| y_val.and_then(|v| v.pb))
                         .or_else(|| l_funda.and_then(|f| f.pb))
                         .filter(|v| v.is_finite() && *v > 0.0);
                     let roe = y_val
                         .and_then(|v| v.roe)
+                        .or_else(|| pit_val.as_ref().and_then(|v| v.roe_pct))
                         .or_else(|| l_funda.and_then(|f| f.roe))
                         .filter(|v| v.is_finite());
-                    let market_cap_bn = l_funda
-                        .and_then(|f| f.market_cap_basic)
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .map(|v| v / 1_000_000_000.0);
+                    let market_cap_bn = pit_val
+                        .as_ref()
+                        .and_then(|v| v.market_cap_bn)
+                        .or_else(|| {
+                            l_funda
+                                .and_then(|f| f.market_cap_basic)
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .map(|v| v / 1_000_000_000.0)
+                        });
+                    let minority_leakage_pct =
+                        pit_val.as_ref().and_then(|v| v.minority_leakage_pct);
+                    let valuation_anomaly_flag =
+                        pit_val.as_ref().is_some_and(|v| v.valuation_anomaly_flag);
 
                     let p_tier =
                         QmvPriceTier::from_close_price(raw_unadj_px.unwrap_or(scan_row.last_close));
@@ -1259,6 +1305,8 @@ fn build_universe_snapshot(
                         tier1_flow_gate_pass,
                         v4_buy_signal_kind,
                         v4_causal_rr,
+                        minority_leakage_pct,
+                        valuation_anomaly_flag,
                     };
 
                     local.push(CachedSymbolScanEntry {
@@ -1661,14 +1709,22 @@ pub async fn run_stock_screener(
                     if unadj_candles.len() > 260 {
                         unadj_candles.drain(..unadj_candles.len() - 260);
                     }
-                    universe_series.push((
+                    let splits_sourced = store_stage1
+                        .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
+                        .unwrap_or_default();
+                    let unadj_sourced = store_stage1
+                        .query_sourced_daily_valuation_bars(&unadj_series, replay_cutoff_ms, 260)
+                        .unwrap_or_default();
+                    universe_series.push(UniverseSymbolSeriesItem {
                         sym_key,
                         description,
                         candles,
                         unadj_candles,
+                        splits_sourced,
+                        unadj_sourced,
                         eff_sg,
                         eff_mt,
-                    ));
+                    });
                 }
 
                 let built = Arc::new(build_universe_snapshot(
@@ -1713,14 +1769,16 @@ pub async fn run_stock_screener(
                 if b_candles.len() >= 25
                     && let Ok(sk) = SymbolKey::parse(&format!("BLIND:{alias}"))
                 {
-                    universe_series.push((
-                        sk,
-                        "Tình huống Luyện Mù (Đã khóa chống lộ đề)".to_owned(),
-                        b_candles,
-                        Vec::new(),
-                        QmvSectorGroup::Group2OperatingCycle,
-                        QmvMoneyTier::Dt2,
-                    ));
+                    universe_series.push(UniverseSymbolSeriesItem {
+                        sym_key: sk,
+                        description: "Tình huống Luyện Mù (Đã khóa chống lộ đề)".to_owned(),
+                        candles: b_candles,
+                        unadj_candles: Vec::new(),
+                        splits_sourced: Vec::new(),
+                        unadj_sourced: Vec::new(),
+                        eff_sg: QmvSectorGroup::Group2OperatingCycle,
+                        eff_mt: QmvMoneyTier::Dt2,
+                    });
                 }
             } else {
                 let bar_qmode = match replay_cutoff_ms {
@@ -1789,14 +1847,22 @@ pub async fn run_stock_screener(
                     if unadj_candles.len() > 260 {
                         unadj_candles.drain(..unadj_candles.len() - 260);
                     }
-                    universe_series.push((
+                    let splits_sourced = store_stage1
+                        .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
+                        .unwrap_or_default();
+                    let unadj_sourced = store_stage1
+                        .query_sourced_daily_valuation_bars(&unadj_series, replay_cutoff_ms, 260)
+                        .unwrap_or_default();
+                    universe_series.push(UniverseSymbolSeriesItem {
                         sym_key,
                         description,
                         candles,
                         unadj_candles,
+                        splits_sourced,
+                        unadj_sourced,
                         eff_sg,
                         eff_mt,
-                    ));
+                    });
                 }
             }
             Arc::new(build_universe_snapshot(

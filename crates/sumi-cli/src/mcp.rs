@@ -2725,4 +2725,207 @@ mod tests {
         .unwrap();
         assert_eq!(plan_f1_json["actionChip"]["playbookId"], "S11");
     }
+
+    #[test]
+    fn v43_upg4_mcp_screener_and_pit_bctc_live_valuation_respect_6144_envelope_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_v43_upg4.db");
+        let data_dir = tmp.path().join("v43_data");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let base_ms = NaiveDate::from_ymd_opt(2025, 1, 2)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        let vni_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        store
+            .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                "HOSE", "VNINDEX", true,
+            ))
+            .unwrap();
+        let vni_bars: Vec<OhlcvBar> = (0..180_i64)
+            .map(|i| {
+                let p = 1_240.0 + (i as f64) * 0.9;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 2.0,
+                    p + 4.0,
+                    p - 3.0,
+                    p,
+                    7.5e8,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&vni_sym, Interval::D1, Adjustment::Splits),
+                &vni_bars,
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+
+        let tickers = [
+            "FPT", "TCB", "VCB", "MBB", "ACB", "CTG", "BID", "SSI", "VND", "HPG", "MWG", "PNJ",
+            "DGC", "CTR", "FRT", "GMD",
+        ];
+        let mut enriched_rows = Vec::new();
+        for (idx, tk) in tickers.iter().enumerate() {
+            let sk = SymbolKey::new("HOSE", tk).unwrap();
+            store
+                .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                    "HOSE", tk, false,
+                ))
+                .unwrap();
+
+            // Simulate a 1.50x post-Q1 stock split on TCB; 1.0x on others
+            let split_mult = if *tk == "TCB" { 1.50 } else { 1.0 };
+            let mut splits_b = Vec::with_capacity(180);
+            let mut unadj_b = Vec::with_capacity(180);
+            for i in 0..180_i64 {
+                let ts = base_ms + i * 86_400_000;
+                let adj_px = 40_000.0 + (idx as f64) * 1_500.0 + (i as f64) * 180.0;
+                let vol = 3_500_000.0 * (0.8 + ((i % 5) as f64) * 0.15);
+                splits_b.push(OhlcvBar::new(
+                    ts,
+                    adj_px * 0.992,
+                    adj_px * 1.012,
+                    adj_px * 0.988,
+                    adj_px,
+                    vol * split_mult,
+                ));
+                let raw_px = if i < 110 { adj_px * split_mult } else { adj_px };
+                let raw_vol = if i < 110 { vol } else { vol * split_mult };
+                unadj_b.push(OhlcvBar::new(
+                    ts,
+                    raw_px * 0.992,
+                    raw_px * 1.012,
+                    raw_px * 0.988,
+                    raw_px,
+                    raw_vol,
+                ));
+            }
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                    &splits_b,
+                    "tradingview",
+                    Some(true),
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted),
+                    &unadj_b,
+                    "tradingview",
+                    Some(true),
+                )
+                .unwrap();
+
+            for fq in 1..=4_u8 {
+                let q_end = base_ms - ((5 - i64::from(fq)) * 45) * 86_400_000 + 20 * 86_400_000;
+                enriched_rows.push(sumi_data::EnrichedPitQuarterRow {
+                    exchange: "HOSE".to_owned(),
+                    symbol: (*tk).to_owned(),
+                    fiscal_year: if fq <= 3 { 2024 } else { 2025 },
+                    fiscal_quarter: if fq <= 3 { fq + 1 } else { 1 },
+                    fye_month: 12,
+                    period_end_ms: q_end,
+                    published_at_ms: Some(q_end + 30 * 86_400_000),
+                    public_visible_ts_ms: q_end + 45 * 86_400_000,
+                    equity_vnd: Some(25_000_000_000_000.0),
+                    charter_capital_vnd: Some(10_000_000_000_000.0),
+                    share_premium_vnd: Some(0.0),
+                    npat_parent_vnd: Some(1_100_000_000_000.0),
+                    npat_total_vnd: Some(1_250_000_000_000.0),
+                    eps_ttm: Some(4_500.0),
+                    eps_yoy_pct: Some(22.0),
+                    roe_pct: Some(19.5),
+                    net_profit_yoy_pct: Some(21.0),
+                    dilution_pct: Some(0.0),
+                    source: "vndirect_finfo_v4".to_owned(),
+                });
+            }
+        }
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(&enriched_rows, false, base_ms)
+            .unwrap();
+
+        // 1. `sumi_screener_scan` with `limit: 15` stays <= 6,144 B full JSON-RPC envelope & separates returnedCount vs totalMatchedCount
+        let scan_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 931,
+            "method": "tools/call",
+            "params": {
+                "name": "sumi_screener_scan",
+                "arguments": { "preset_or_rules": "sumi_v4.tier1_flow_gate", "limit": 15, "ball_filter": "DT1,DT2,DT3" }
+            }
+        });
+        let scan_raw =
+            handle_jsonrpc_line(&scan_req.to_string(), Some(&db_path), Some(&data_dir)).unwrap();
+        assert!(
+            scan_raw.len() <= 6_144,
+            "sumi_screener_scan JSON-RPC envelope must remain <= 6,144 B (got {})",
+            scan_raw.len()
+        );
+        let scan_env: Value = serde_json::from_str(&scan_raw).unwrap();
+        let scan_txt = scan_env["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(scan_txt.len() <= 5_100);
+        let scan_body: Value = serde_json::from_str(scan_txt).unwrap();
+        assert!(scan_body.get("truncatedForMcpBudget").is_none());
+        let cands = scan_body["candidates"].as_array().unwrap();
+        assert_eq!(
+            scan_body["returnedCount"].as_u64(),
+            Some(cands.len() as u64)
+        );
+        assert!(
+            scan_body["totalMatchedCount"].as_u64().unwrap() >= cands.len() as u64,
+            "totalMatchedCount must be >= returnedCount"
+        );
+        if let Some(first) = cands.first() {
+            assert!(first["pe"].as_f64().unwrap() > 0.0);
+            assert!(first["pb"].as_f64().unwrap() > 0.0);
+            assert!(first["marketCapBn"].as_f64().unwrap() > 0.0);
+        }
+
+        // 2. `sumi_pit_bctc_and_armed_orders` includes split-adjusted `liveValuation`, keeps all 4 `recentQuarters`, and stays <= 6,144 B
+        let bctc_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 932,
+            "method": "tools/call",
+            "params": {
+                "name": "sumi_pit_bctc_and_armed_orders",
+                "arguments": { "symbol": "HOSE:TCB", "max_orders": 6, "use_yumeko_qmv_real": false }
+            }
+        });
+        let bctc_raw =
+            handle_jsonrpc_line(&bctc_req.to_string(), Some(&db_path), Some(&data_dir)).unwrap();
+        assert!(
+            bctc_raw.len() <= 6_144,
+            "sumi_pit_bctc_and_armed_orders JSON-RPC envelope must remain <= 6,144 B (got {})",
+            bctc_raw.len()
+        );
+        let bctc_env: Value = serde_json::from_str(&bctc_raw).unwrap();
+        let bctc_body: Value =
+            serde_json::from_str(bctc_env["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            bctc_body["symbolPitBctc"]["recentQuarters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4,
+            "All 4 recentQuarters must be preserved under the 3,600 B inner budget"
+        );
+        let lv = &bctc_body["symbolPitBctc"]["liveValuation"];
+        assert!(
+            (lv["postSplitFactor"].as_f64().unwrap() - 1.50).abs() < 1e-3,
+            "TCB 1.50x post-Q1 split factor must be reflected in liveValuation, got {lv}"
+        );
+        assert!(lv["pe"].as_f64().unwrap() > 0.0);
+        assert!(lv["minorityLeakagePct"].as_f64().unwrap() > 0.0);
+    }
 }

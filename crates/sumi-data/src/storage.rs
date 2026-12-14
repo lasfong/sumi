@@ -2431,6 +2431,150 @@ impl SqliteMarketStore {
         Ok(map)
     }
 
+    /// Queries enriched Point-in-Time quarterly fundamental rows for a single `symbol` visible at
+    /// `public_visible_ts_ms <= as_of_ts_ms`, sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)`.
+    pub fn query_enriched_pit_quarterly_fundamentals_at(
+        &self,
+        symbol: &str,
+        as_of_ts_ms: i64,
+    ) -> Result<Vec<crate::pit_bctc_importer::EnrichedPitQuarterRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(Vec::new());
+        }
+        let col_or_null = |col: &str| -> Result<&'static str> {
+            let ok = table_has_column(&conn, "main", "symbol_pit_quarterly_fundamentals", col)?;
+            Ok(match (ok, col) {
+                (true, "fye_month") => "fye_month",
+                (true, "dilution_pct") => "dilution_pct",
+                (true, "equity_vnd") => "equity_vnd",
+                (true, "charter_capital_vnd") => "charter_capital_vnd",
+                (true, "share_premium_vnd") => "share_premium_vnd",
+                (true, "npat_parent_vnd") => "npat_parent_vnd",
+                (true, "npat_total_vnd") => "npat_total_vnd",
+                _ => "NULL",
+            })
+        };
+        let fye_expr = col_or_null("fye_month")?;
+        let dil_expr = col_or_null("dilution_pct")?;
+        let eq_expr = col_or_null("equity_vnd")?;
+        let cc_expr = col_or_null("charter_capital_vnd")?;
+        let sp_expr = col_or_null("share_premium_vnd")?;
+        let npp_expr = col_or_null("npat_parent_vnd")?;
+        let npt_expr = col_or_null("npat_total_vnd")?;
+        let sym = symbol
+            .trim()
+            .rsplit_once(':')
+            .map_or(symbol.trim(), |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        let sql = format!(
+            r#"
+            SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
+                   published_at_ms, public_visible_ts_ms,
+                   {eq_expr}, {cc_expr}, {sp_expr}, {npp_expr}, {npt_expr},
+                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source
+            FROM symbol_pit_quarterly_fundamentals
+            WHERE symbol = ?1 AND public_visible_ts_ms <= ?2
+            ORDER BY fiscal_year ASC, fiscal_quarter ASC, public_visible_ts_ms ASC
+            "#
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![sym, as_of_ts_ms])?;
+        while let Some(r) = rows.next()? {
+            let row_sym: String = r.get(1)?;
+            let fye_opt: Option<i32> = r.get(4)?;
+            let fye_month = fye_opt
+                .map(|v| v.clamp(1, 12) as u8)
+                .filter(|m| matches!(m, 3 | 6 | 9 | 12))
+                .unwrap_or_else(|| canonical_vn_fye_month(&row_sym));
+            out.push(crate::pit_bctc_importer::EnrichedPitQuarterRow {
+                exchange: r.get(0)?,
+                symbol: row_sym,
+                fiscal_year: r.get(2)?,
+                fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
+                fye_month,
+                period_end_ms: r.get(5)?,
+                published_at_ms: r.get(6)?,
+                public_visible_ts_ms: r.get(7)?,
+                equity_vnd: r.get(8)?,
+                charter_capital_vnd: r.get(9)?,
+                share_premium_vnd: r.get(10)?,
+                npat_parent_vnd: r.get(11)?,
+                npat_total_vnd: r.get(12)?,
+                eps_ttm: r.get(13)?,
+                eps_yoy_pct: r.get(14)?,
+                roe_pct: r.get(15)?,
+                net_profit_yoy_pct: r.get(16)?,
+                dilution_pct: r.get(17)?,
+                source: r.get(18)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Queries the latest `limit` bars `<= cutoff_ms` for `key` with their `source` provenance
+    /// (`"tradingview"`, `"cafef_adjusted"`, `"cafef_spliced"`, `"cafef_raw"`) in ascending time order
+    /// for `Upg-4` split-adjusted live valuation.
+    pub fn query_sourced_daily_valuation_bars(
+        &self,
+        key: &SeriesKey,
+        cutoff_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<crate::pit_valuation::SourcedDailyBar>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let cut = cutoff_ms.unwrap_or(i64::MAX);
+        let cap = limit.clamp(1, 10_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT timestamp_ms, close, volume, source
+            FROM bars
+            WHERE exchange = ?1
+              AND symbol = ?2
+              AND interval = ?3
+              AND adjustment = ?4
+              AND timestamp_ms <= ?5
+            ORDER BY timestamp_ms DESC
+            LIMIT ?6
+            "#,
+        )?;
+        let mut out: Vec<crate::pit_valuation::SourcedDailyBar> = stmt
+            .query_map(
+                params![
+                    &key.exchange,
+                    &key.symbol,
+                    key.interval.as_str(),
+                    key.adjustment.as_str(),
+                    cut,
+                    cap
+                ],
+                |r| {
+                    Ok(crate::pit_valuation::SourcedDailyBar {
+                        timestamp_ms: r.get(0)?,
+                        close: r.get(1)?,
+                        volume: r.get(2)?,
+                        source: r.get(3)?,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     /// Bulk-loads all Point-in-Time quarterly fundamental records grouped by uppercase `symbol`,
     /// sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)` per symbol for `AutonomousTraderSim`.
     pub fn load_all_pit_quarterly_fundamentals(
