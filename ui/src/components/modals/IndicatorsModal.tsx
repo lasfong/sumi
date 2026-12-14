@@ -92,6 +92,7 @@ export const IndicatorsModal: React.FC = () => {
     })
   }, [query, category])
 
+  const signatureItems = useMemo(() => filteredCatalog.filter((i) => i.tier === 'signature'), [filteredCatalog])
   const yumekoItems = useMemo(() => filteredCatalog.filter((i) => i.tier === 'yumeko'), [filteredCatalog])
   const coreItems = useMemo(() => filteredCatalog.filter((i) => i.tier === 'core'), [filteredCatalog])
   const auxItems = useMemo(() => filteredCatalog.filter((i) => i.tier === 'aux'), [filteredCatalog])
@@ -196,7 +197,7 @@ export const IndicatorsModal: React.FC = () => {
       >
         <div>
           <h2 id="indicators-modal-title" className="m-0 text-[15px] font-semibold">
-            Bộ Chỉ Báo Kỹ Thuật QMV ({INDICATOR_CATALOG.filter((i) => i.tier === 'yumeko').length} Yumeko Thật · {INDICATOR_CATALOG.filter((i) => i.tier === 'core').length} Cốt lõi · {INDICATOR_CATALOG.filter((i) => i.tier === 'aux').length} Phụ trợ)
+            Bộ Chỉ Báo Kỹ Thuật QMV ({INDICATOR_CATALOG.filter((i) => i.tier === 'signature').length} Đặc trưng v4 · {INDICATOR_CATALOG.filter((i) => i.tier === 'yumeko').length} Yumeko Thật · {INDICATOR_CATALOG.filter((i) => i.tier === 'core').length} Cốt lõi · {INDICATOR_CATALOG.filter((i) => i.tier === 'aux').length} Phụ trợ)
           </h2>
           <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
             Đang áp dụng cho khung {activePane.ticker} ({activePane.interval}) — Tham số chuẩn QMV V7 & KT01
@@ -259,6 +260,15 @@ export const IndicatorsModal: React.FC = () => {
           className="overflow-y-auto tv-scroll p-2 space-y-1"
           style={{ borderRight: '1px solid var(--tv-border)' }}
         >
+          {signatureItems.length > 0 && (
+            <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
+              <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#10B981]">
+                ★ Chỉ Báo Đặc Trưng Sumi v4 — Zero-Config ({signatureItems.length})
+              </div>
+              {signatureItems.map(renderCatalogRow)}
+            </div>
+          )}
+
           {yumekoItems.length > 0 && (
             <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
               <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#089981]">

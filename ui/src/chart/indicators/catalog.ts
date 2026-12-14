@@ -10,8 +10,8 @@ export interface IndicatorCatalogEntry {
     | 'Dao động'
     | 'Khối lượng'
     | 'Biến động'
-  /** `'core'` = 11 chỉ báo chuẩn QMV; `'aux'` = chỉ báo phụ trợ & cơ bản DN01; `'yumeko'` = 3 chỉ báo dữ liệu QMV Blackbox thật từ Yumeko. */
-  tier: 'core' | 'aux' | 'yumeko'
+  /** `'signature'` = 2 chỉ báo đặc trưng Zero-Config Sumi v4; `'core'` = 19 chỉ báo chuẩn QMV/PA; `'aux'` = chỉ báo phụ trợ & cơ bản DN01; `'yumeko'` = chỉ báo dữ liệu QMV Blackbox thật từ Yumeko. */
+  tier: 'signature' | 'core' | 'aux' | 'yumeko'
   isMain: boolean
   defaultParams: number[]
   paramLabels: string[]
@@ -23,7 +23,41 @@ export interface IndicatorCatalogEntry {
 }
 
 export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
-  // ─── 11 Chỉ Báo Chuẩn QMV Cốt Lõi (Mặc định mở) ──────────────────────────
+  // ─── 2 Chỉ Báo Đặc Trưng Zero-Config Sumi v4.2 (`SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE`) ──
+  {
+    name: 'SUMI_V4_PA_STRUCTURE',
+    titleVi: 'Sumi v4 · Cấu Trúc PA × VP60 × Điểm Mua QMV (M2/M3 · Zero-Config)',
+    category: 'QMV Cốt lõi',
+    tier: 'signature',
+    isMain: true,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: [
+      'SMA50 Đổi Màu 3 Chế Độ',
+      'Kệ VP60 (POC / VA70 / Cản HVN)',
+      'Medio Flip-Zone ≤2 Chạm & Nền M1',
+      'Điểm Mua M2 / M3 & Thước R:R Ngữ Cảnh',
+    ],
+    description:
+      'Lớp phủ đặc trưng Sumi v4 không tham số: SMA50 3 chế độ, kệ đỡ Rolling VP60 nhân quả, Medio Flip-Zone 2 nến (≤2 chạm) + nền tham chiếu M1, nhãn M2 Vượt Cản LVN (↔ QMV Signal 4) / M3 Retest Tiết Cung (↔ QMV Signal 3) và thước hành động R:R theo ngữ cảnh',
+  },
+  {
+    name: 'SUMI_V4_FLOW_PULSE',
+    titleVi: 'Sumi v4 · Dòng Tiền Hộp Đen × Hộp Số Vốn (Flow & Slot Pulse · Zero-Config)',
+    category: 'QMV Cốt lõi',
+    tier: 'signature',
+    isMain: false,
+    defaultParams: [],
+    paramLabels: [],
+    lineLabels: [
+      'Mây Hộp Tiền TMC vs TMA20 (4 Trạng Thái)',
+      'Đường Nền TMA50',
+      'Dải Xung Lượng EM03 × VPA & HUD Hộp Số Slot',
+    ],
+    description:
+      'Chỉ báo cửa sổ phụ đặc trưng Sumi v4 không tham số: mây Hộp tiền TMC vs TMA20 (QMV Thật hoặc Sumi Native BB v4.1 T+2), dải xung lượng EM03 × tiết cung 2A-2 / khóa FOMO MPICP ≥ 82 và HUD Hộp số Vốn Thị trường 0/2/4/6 Slot',
+  },
+  // ─── 11 Chỉ Báo Chuẩn QMV Cốt Lõi (Bảo toàn đầy đủ cho nghiên cứu chuyên sâu) ──────────────────
   {
     name: 'PA_MEDIO_KEYLEVEL',
     titleVi: 'Cấu Trúc & Keylevel Quan Trọng Medio (48 Bài)',

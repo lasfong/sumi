@@ -14,6 +14,7 @@ import {
   TrendingUp,
 } from 'lucide-react'
 import * as api from '../api/tauri'
+import { LEGACY_FRAGMENTED_V4_OVERLAY_NAMES } from '../chart/indicators/sumiV4SignatureIndicators'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { QmvPaCopilotResponseDto } from '../types/market'
 
@@ -31,6 +32,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
+  const removeIndicatorFromActivePane = useWorkspaceStore((s) => s.removeIndicatorFromActivePane)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
@@ -79,33 +81,69 @@ export const QmvPaCopilotPanel: React.FC = () => {
     diag?.actionStance === 'STAND_ASIDE_OR_REDUCE' || diag?.actionStance === 'AVOID'
   const isShortS11 = Boolean(diag?.actionStance?.includes('SHORT'))
 
+  const hasSumiV4PaStructure = activePane?.indicators.some(
+    (i) => i.name === 'SUMI_V4_PA_STRUCTURE',
+  )
+  const hasSumiV4FlowPulse = activePane?.indicators.some(
+    (i) => i.name === 'SUMI_V4_FLOW_PULSE',
+  )
+  const sumiV4DualActive = Boolean(hasSumiV4PaStructure && hasSumiV4FlowPulse)
+
   const handleEnableSumiV4Overlays = () => {
+    if (!activePane) return
+    if (sumiV4DualActive) {
+      for (const ind of activePane.indicators) {
+        if (ind.name === 'SUMI_V4_PA_STRUCTURE' || ind.name === 'SUMI_V4_FLOW_PULSE') {
+          removeIndicatorFromActivePane(ind.id)
+        }
+      }
+      pushToast('info', 'Đã tắt bộ đôi Lớp Phủ Đặc Trưng Sumi v4 (PA × VP60 + Flow Pulse)')
+      return
+    }
+
+    const legacySet = new Set<string>(LEGACY_FRAGMENTED_V4_OVERLAY_NAMES)
+    let removedLegacy = 0
+    for (const ind of activePane.indicators) {
+      if (legacySet.has(ind.name)) {
+        removeIndicatorFromActivePane(ind.id)
+        removedLegacy++
+      }
+    }
+
     const specs = [
-      { name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-      { name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-      { name: 'VRVP', paneId: 'candle_pane', isMain: true, calcParams: [32], visible: true },
-      { name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
-      { name: 'QMV_STOCK_BB', paneId: 'pane_qmv_stock_bb', isMain: false, calcParams: [], visible: true },
+      {
+        name: 'SUMI_V4_PA_STRUCTURE',
+        paneId: 'candle_pane',
+        isMain: true,
+        calcParams: [] as number[],
+        visible: true,
+      },
+      {
+        name: 'SUMI_V4_FLOW_PULSE',
+        paneId: 'pane_sumi_v4_flow',
+        isMain: false,
+        calcParams: [] as number[],
+        visible: true,
+      },
     ]
-    let added = 0
     for (const sp of specs) {
       if (!activePane.indicators.some((i) => i.name === sp.name)) {
         addIndicatorToActivePane(sp)
-        added++
       }
     }
     pushToast(
       'success',
-      added > 0
-        ? `Đã bật ${added} Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)`
-        : 'Bộ Lớp Phủ Sumi v4 đã hiển thị sẵn trên biểu đồ',
+      removedLegacy > 0
+        ? `Đã bật 2 Lớp Phủ Đặc Trưng Sumi v4 (PA × VP60 + Flow Pulse) & thu gọn ${removedLegacy} chỉ báo rời cũ`
+        : 'Đã bật 2 Lớp Phủ Đặc Trưng Sumi v4 (PA × VP60 + Flow Pulse · Zero-Config)',
     )
   }
 
   const handleSendToTradePlanner = () => {
     if (!diag || isHardVeto) return
     const bo = diag.paNukida.active123bo
-    if (isShortS11 || bo?.direction === 'short') {
+    const isDeriv = activePane.ticker.toUpperCase().includes('VN30F')
+    if (isShortS11 || (isDeriv && bo?.direction === 'short')) {
       const entry = bo?.direction === 'short' ? bo.touchLine : diag.lastClose
       const rawSl =
         bo?.direction === 'short'
@@ -130,9 +168,15 @@ export const QmvPaCopilotPanel: React.FC = () => {
       return
     }
 
-    const entry = bo ? bo.touchLine : diag.lastClose
+    const v4Sig = !isDeriv ? diag.sumiV4Signature : null
+    const entry = v4Sig
+      ? v4Sig.recommendedEntry
+      : isDeriv && bo
+        ? bo.touchLine
+        : diag.lastClose
     const rawSl =
-      bo?.stopLoss ??
+      v4Sig?.recommendedStopLoss ??
+      (isDeriv ? bo?.stopLoss : undefined) ??
       diag.paMedio.borrowedTightSl ??
       diag.paMedio.impKeylevel ??
       diag.qmvZones.supportZoneMid ??
@@ -143,11 +187,13 @@ export const QmvPaCopilotPanel: React.FC = () => {
     const oneR = Math.max(Math.abs(entry - sl), entry * 0.015)
     const swingR = Math.min(2.2, Math.max(1.5, diag.foxDna.optimalFixedR))
     const tp =
-      diag.qmvZones.resistanceZoneMid &&
-      diag.qmvZones.resistanceZoneMid > entry + 1.2 * oneR &&
-      diag.qmvZones.resistanceZoneMid <= entry + 3.0 * oneR
-        ? diag.qmvZones.resistanceZoneMid
-        : entry + swingR * oneR
+      v4Sig?.recommendedTargetHvn && v4Sig.recommendedTargetHvn >= entry + 1.2 * oneR
+        ? v4Sig.recommendedTargetHvn
+        : diag.qmvZones.resistanceZoneMid &&
+            diag.qmvZones.resistanceZoneMid > entry + 1.2 * oneR &&
+            diag.qmvZones.resistanceZoneMid <= entry + 3.0 * oneR
+          ? diag.qmvZones.resistanceZoneMid
+          : entry + swingR * oneR
     openTradePlanner({
       ticker: activePane.ticker,
       side: 'LONG',
@@ -280,11 +326,18 @@ export const QmvPaCopilotPanel: React.FC = () => {
           <button
             type="button"
             onClick={handleEnableSumiV4Overlays}
-            title="Bật bộ lớp phủ Sumi v4 chuẩn: Medio Flip-Zone + Vùng 3 Chạm QMV + Volume Profile 60d + VPA SMA5 + Native BB v4.1"
-            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer min-w-0"
+            title="Bật/tắt bộ đôi chỉ báo đặc trưng Zero-Config Sumi v4: SUMI_V4_PA_STRUCTURE (khung giá) + SUMI_V4_FLOW_PULSE (cửa sổ dòng tiền & Hộp số Slot), tự động thu gọn 5 chỉ báo rời cũ"
+            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold text-white border-0 cursor-pointer min-w-0"
+            style={{
+              backgroundColor: sumiV4DualActive ? '#089981' : '#2962FF',
+            }}
           >
             <Layers className="w-3 h-3 shrink-0" />
-            <span className="truncate">Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)</span>
+            <span className="truncate">
+              {sumiV4DualActive
+                ? '✓ Đang Bật Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)'
+                : 'Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)'}
+            </span>
           </button>
           <button
             type="button"
@@ -456,13 +509,17 @@ export const QmvPaCopilotPanel: React.FC = () => {
                             : 'var(--tv-warn-text)',
                     }}
                   >
-                    {diag.sumiV4TwoStep.legARetestReady
-                      ? '★ CHÂN A: RETEST 2A-2'
-                      : diag.sumiV4TwoStep.legBBreakoutReady
-                        ? '★ CHÂN B: BREAKOUT LVN'
-                        : diag.sumiV4TwoStep.veto3dayOrRr
-                          ? '⚠ KHÓA R:R / KÉO NÓNG 3P'
-                          : '◇ QUAN SÁT VÙNG GIÁ'}
+                    {diag.sumiV4Signature?.buySignal === 'trigger_m2_breakout_lvn' ||
+                    diag.sumiV4TwoStep.legBBreakoutReady
+                      ? '★ M2 · VƯỢT CẢN LVN (↔ QMV SIG 4)'
+                      : diag.sumiV4Signature?.buySignal === 'trigger_m3_flip_retest' ||
+                          diag.sumiV4TwoStep.legARetestReady
+                        ? '★ M3 · RETEST TIẾT CUNG (↔ QMV SIG 3)'
+                        : diag.sumiV4Signature?.buySignal === 'watch_m1_support'
+                          ? '◇ NỀN M1 · QUAN SÁT (↔ QMV SIG 1–2)'
+                          : diag.sumiV4TwoStep.veto3dayOrRr
+                            ? '⚠ KHÓA R:R / KÉO NÓNG 3P'
+                            : '◇ QUAN SÁT VÙNG GIÁ'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">

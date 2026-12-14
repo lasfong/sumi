@@ -1682,7 +1682,7 @@ export const StrategyTesterTab: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 font-semibold text-[#2962FF]">
                     <SlidersHorizontal className="w-3 h-3" />
-                    <span>Rule Engine (135 tín hiệu):</span>
+                    <span>Rule Engine ({catalogList.length || 142} tín hiệu):</span>
                   </span>
                   <input
                     aria-label="Tên chiến lược QMV tự thiết kế"

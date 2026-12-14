@@ -98,16 +98,13 @@ export function barDateKeyIctTs(timestampMs: number): string {
 }
 
 export function inferSeriesQuoteScaleTs(candles: KLineData[]): number {
-  let maxClose = 0
-  let firstValidClose = 0
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i].close
     if (Number.isFinite(c) && c > 0) {
-      if (firstValidClose === 0) firstValidClose = c
-      if (c > maxClose) maxClose = c
+      return c < 500 ? 1_000 : 1
     }
   }
-  return maxClose > 0 && (maxClose < 500 || firstValidClose < 50) ? 1_000 : 1
+  return 1
 }
 
 function medianOfSliceTs(arr: Float64Array, start: number, endInclusive: number): number {

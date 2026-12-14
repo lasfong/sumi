@@ -3,6 +3,7 @@ import { SUMI_BUILTIN_OVERRIDES, SUMI_CUSTOM_INDICATORS } from './customIndicato
 import { WAVE4_FUNDAMENTAL_INDICATORS } from './fundamentalIndicators'
 import { M2_UNIFIED_QMV_PA_INDICATORS } from './qmvPaUnifiedIndicators'
 import { YUMEKO_REAL_INDICATORS } from './qmvRealIndicators'
+import { SUMI_V4_SIGNATURE_INDICATORS } from './sumiV4SignatureIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
 
 let registered = false
@@ -11,6 +12,7 @@ export function registerAllCustomIndicators(): void {
   if (registered) return
   const existing = new Set(getSupportedIndicators())
   for (const tpl of [
+    ...SUMI_V4_SIGNATURE_INDICATORS,
     ...SUMI_CUSTOM_INDICATORS,
     ...M2_UNIFIED_QMV_PA_INDICATORS,
     ...YUMEKO_REAL_INDICATORS,

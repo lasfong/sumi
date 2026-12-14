@@ -305,6 +305,10 @@ pub struct QmvRealChartSeriesDto {
     pub foreign_flow: Vec<QmvForeignFlowPointDto>,
     #[serde(default)]
     pub native_bb_v41: Vec<NativeBbV41ChartPointDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_slot_gearbox: Option<sumi_core::indicators::MarketSlotGearboxSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sumi_v4_signature: Vec<sumi_core::indicators::SumiV4SignatureBarPoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -887,6 +891,8 @@ impl YumekoReadOnlyBridge {
                 active_money: Vec::new(),
                 foreign_flow: Vec::new(),
                 native_bb_v41: Vec::new(),
+                market_slot_gearbox: None,
+                sumi_v4_signature: Vec::new(),
             });
         }
 
@@ -1129,6 +1135,8 @@ impl YumekoReadOnlyBridge {
             active_money,
             foreign_flow,
             native_bb_v41: Vec::new(),
+            market_slot_gearbox: None,
+            sumi_v4_signature: Vec::new(),
         })
     }
 

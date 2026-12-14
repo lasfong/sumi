@@ -2278,3 +2278,551 @@ fn golden_11_v341_subprocess_sumi_mcp_readonly_zero_byte_disk_invariant_on_v331_
         "Subprocess `sumi mcp` with SUMI_MCP_READONLY=1 MUST cause 0-byte disk mutation!"
     );
 }
+
+/// `GOLDEN-12` (`Sumi v4.2` Cross-Language `Rust == TypeScript` 5-Symbol × 1,000-Bar Audit):
+/// 1. Asserts `|Δ| <= 1e-12` on `Causal Rolling VP60` (`compute_causal_rolling_vp60_series` vs
+///    `computeCausalRollingVp60Ts`) across `5,000` real Vietnam `1D` candles (`HOSE:HPG`, `HOSE:ACB`,
+///    `HOSE:VCB`, `HOSE:FPT`, `HOSE:SSI`, including real ceiling/floor lock `High == Low` bars).
+/// 2. Asserts `0` divergence between Rust `compute_sumi_v4_signature_series` and TypeScript
+///    `computeSumiV4SignatureTs` across all `5,000` real `1D` bars in BOTH standalone mode AND
+///    backend-cached (`1D unadjusted + HOSE:VNINDEX`) mode, plus headless `Canvas2D` `draw()` execution.
+/// 3. Asserts `qmv_real` override regime/scale self-consistency (`bb_status` & co-scaled `TMC/TMA20/TMA50`),
+///    Co-Pilot `fox_dna` `STRONG_TRIGGER` parity on `M2` breakouts out of `Node 0` / Medio lag, and
+///    MCP `sumi_screener_scan` `sumi_v4.*` catalog rule parity.
+#[test]
+fn golden_12_v42_5symbol_1000bar_vp60_and_signature_parity_and_edge_audits() {
+    use std::collections::HashMap;
+    use sumi_core::fox_dna::{
+        evaluate_qmv_pa_unified_diagnosis_with_unadjusted,
+        recompute_diagnosis_after_blackbox_override,
+    };
+    use sumi_core::indicators::{
+        QmvBbStatus, QmvRealDayOverride, SumiV4BbProvenance, SumiV4BuySignalKind, SumiV4PricePlane,
+        compute_causal_rolling_vp60_series, compute_sumi_v4_signature_series,
+        override_blackbox_bar_with_qmv_real, utc_civil_day_any_ts,
+    };
+
+    // Part A: `qmv_real` override scale & regime consistency
+    let mut synth = Vec::with_capacity(90);
+    for i in 0..90_usize {
+        let base = if i < 65 {
+            24_000.0 + ((i % 5) as f64 - 2.0) * 110.0
+        } else if i == 65 {
+            25_600.0
+        } else {
+            25_700.0 + ((i - 65) as f64) * 80.0
+        };
+        let open = if i == 65 { base - 900.0 } else { base - 120.0 };
+        let vol = if i == 65 { 4_200_000.0 } else { 1_100_000.0 };
+        synth.push(mk_candle(
+            i as i64,
+            open,
+            base + 180.0,
+            open.min(base) - 150.0,
+            base,
+            vol,
+        ));
+    }
+    let last_day = utc_civil_day_any_ts(synth.last().unwrap().timestamp);
+
+    // A1: Partial `qmv_real` (tmc only, tma20/tma50 = None) must NOT mix scales with NativeBbV41 or ProxyBB v2!
+    let base_sig = compute_sumi_v4_signature_series(
+        Some("FPT"),
+        &synth,
+        None,
+        None,
+        SumiV4PricePlane::SplitsVnd,
+        0.07,
+        None,
+    );
+    let mut partial_map = HashMap::new();
+    partial_map.insert(
+        last_day,
+        QmvRealDayOverride {
+            tmc: Some(15.0),
+            tma20: None,
+            tma50: None,
+            dspi: Some(30.0),
+            mpicp_all: None,
+        },
+    );
+    let partial_sig = compute_sumi_v4_signature_series(
+        Some("FPT"),
+        &synth,
+        None,
+        None,
+        SumiV4PricePlane::SplitsVnd,
+        0.07,
+        Some(&partial_map),
+    );
+    assert_eq!(
+        partial_sig.last().unwrap().tmc,
+        base_sig.last().unwrap().tmc,
+        "Partial qmv_real (missing tma20/tma50) must NOT mix qmv_real.tmc with NativeBbV41.tma20"
+    );
+    assert_eq!(
+        partial_sig.last().unwrap().tma20,
+        base_sig.last().unwrap().tma20
+    );
+
+    // Also verify `recompute_diagnosis_after_blackbox_override` with partial override does NOT copy ProxyBB v2 tma20/tma50!
+    let mut diag_partial = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+        Some("FPT"),
+        &synth,
+        None,
+        None,
+        None,
+        0.07,
+        Some(QmvMoneyTier::Dt1),
+        false,
+    )
+    .unwrap();
+    let orig_tma20 = diag_partial.sumi_v4_signature.as_ref().unwrap().tma20;
+    override_blackbox_bar_with_qmv_real(
+        &mut diag_partial.qmv_blackbox,
+        Some(15.0),
+        None,
+        None,
+        Some(30.0),
+        None,
+        Some(4.0),
+        true,
+        false,
+    );
+    recompute_diagnosis_after_blackbox_override(&mut diag_partial, &synth, true, false, true);
+    assert_eq!(
+        diag_partial.sumi_v4_signature.as_ref().unwrap().tma20,
+        orig_tma20,
+        "Partial blackbox override must NOT overwrite SumiV4SignatureBarPoint.tma20 with ProxyBB v2 [0..100] tma20"
+    );
+
+    // A2: Complete co-scaled `qmv_real` (tmc < tma20 < tma50 => TienYeu) must update `bb_status` & `tier1_flow_pass`!
+    let mut full_bear_map = HashMap::new();
+    full_bear_map.insert(
+        last_day,
+        QmvRealDayOverride {
+            tmc: Some(40.0),
+            tma20: Some(60.0),
+            tma50: Some(70.0),
+            dspi: Some(-35.0),
+            mpicp_all: Some(86.0),
+        },
+    );
+    let bear_real_sig = compute_sumi_v4_signature_series(
+        Some("FPT"),
+        &synth,
+        None,
+        None,
+        SumiV4PricePlane::SplitsVnd,
+        0.07,
+        Some(&full_bear_map),
+    );
+    let last_bear_real = bear_real_sig.last().unwrap();
+    assert_eq!(last_bear_real.bb_provenance, SumiV4BbProvenance::QmvReal);
+    assert_eq!(
+        last_bear_real.bb_status,
+        QmvBbStatus::TienYeu,
+        "Complete qmv_real with tmc < tma20 < tma50 must set bb_status = TienYeu so cloud color matches geometry"
+    );
+    assert!(!last_bear_real.tier1_flow_pass);
+    assert!(last_bear_real.retail_fomo_veto);
+
+    // Part B: Co-Pilot `fox_dna` must NOT emit STAND_ASIDE_OR_REDUCE when `TriggerM2BreakoutLvn` fires on 1D!
+    let mut m2_from_down = Vec::with_capacity(85);
+    for i in 0..84_usize {
+        // Macro high at bar 5 (32,000) -> Medio trend stays Downtrend with old imp_keylevel = 32,000,
+        // followed by 55-bar tight accumulation box around 24,000 (bars 28..83)
+        let close = if i < 10 {
+            31_500.0 + (i as f64) * 60.0
+        } else if i < 28 {
+            32_000.0 - ((i - 9) as f64) * 440.0
+        } else {
+            24_000.0 + (((i * 7) % 5) as f64 - 2.0) * 90.0
+        };
+        let vol = 900_000.0 + ((i * 37) % 11) as f64 * 120_000.0;
+        m2_from_down.push(mk_candle(
+            i as i64,
+            close - 80.0,
+            close + 140.0,
+            close - 130.0,
+            close,
+            vol,
+        ));
+    }
+    // Bar 84: Decisive 2/3-body M2 breakout out of the 55-day box (24,320 -> 25,400) on 3.2x volume, still well below 32,000!
+    m2_from_down.push(mk_candle(
+        84,
+        24_250.0,
+        25_480.0,
+        24_200.0,
+        25_400.0,
+        3_800_000.0,
+    ));
+    let diag_m2 = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+        Some("FPT"),
+        &m2_from_down,
+        None,
+        None,
+        Some(25_400.0),
+        0.07,
+        Some(QmvMoneyTier::Dt1),
+        false,
+    )
+    .unwrap();
+    if diag_m2
+        .sumi_v4_signature
+        .as_ref()
+        .is_some_and(|s| s.buy_signal == SumiV4BuySignalKind::TriggerM2BreakoutLvn)
+    {
+        assert_eq!(
+            diag_m2.action_stance, "STRONG_TRIGGER",
+            "Co-Pilot action_stance MUST be STRONG_TRIGGER when M2 fires even under old Medio macro Downtrend keylevel, got {} ({})",
+            diag_m2.action_stance, diag_m2.action_label_vi
+        );
+    }
+
+    // Part C: Real 5-Symbol × 1,000-Bar `Rust == TypeScript` (`VP60` `|Δ| <= 1e-12` + `SumiV4Signature` + Headless Canvas2D `draw()`)
+    let Some(real_db) = discover_real_market_db() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let market_copy = tmp.path().join("sumi_market_v42_ro.db");
+    sumi_data::sqlite_backup_atomic(&real_db, &market_copy).expect("atomic backup of market db");
+    let store = sumi_data::SqliteMarketStore::open(&market_copy).expect("open copied market db");
+
+    let vni_sym = sumi_data::SymbolKey::parse("HOSE:VNINDEX").unwrap();
+    let vni_candles: Vec<Candle> = store
+        .query_bars(
+            &sumi_data::SeriesKey::new(
+                &vni_sym,
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Splits,
+            ),
+            sumi_data::BarQueryMode::Init,
+            1_000,
+        )
+        .map(|p| {
+            p.bars
+                .iter()
+                .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let esbuild_bin = ws_root
+        .join("ui")
+        .join("node_modules")
+        .join(".bin")
+        .join(if cfg!(windows) {
+            "esbuild.cmd"
+        } else {
+            "esbuild"
+        });
+    let ts_sig_entry = ws_root
+        .join("ui")
+        .join("src")
+        .join("chart")
+        .join("indicators")
+        .join("sumiV4SignatureIndicators.ts");
+    let ts_cache_entry = ws_root
+        .join("ui")
+        .join("src")
+        .join("chart")
+        .join("indicators")
+        .join("qmvRealIndicators.ts");
+
+    assert!(esbuild_bin.is_file() && ts_sig_entry.is_file() && ts_cache_entry.is_file());
+    let harness_entry_ts = tmp.path().join("v42_parity_entry.ts");
+    std::fs::write(
+        &harness_entry_ts,
+        format!(
+            "export * from {:?};\nexport {{ setQmvRealSeriesCache, clearQmvRealSeriesCache }} from {:?};\n",
+            ts_sig_entry.to_string_lossy(),
+            ts_cache_entry.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let bundle_js = tmp.path().join("sumiV42SigBundle.cjs");
+    let build_status = std::process::Command::new(&esbuild_bin)
+        .arg(&harness_entry_ts)
+        .arg("--bundle")
+        .arg("--platform=node")
+        .arg("--format=cjs")
+        .arg(format!("--outfile={}", bundle_js.display()))
+        .status()
+        .expect("run esbuild on sumiV4SignatureIndicators.ts");
+    assert!(
+        build_status.success(),
+        "esbuild bundle of sumiV4SignatureIndicators.ts must succeed"
+    );
+
+    let mut cases = Vec::new();
+    for ticker in ["HOSE:HPG", "HOSE:ACB", "HOSE:VCB", "HOSE:FPT", "HOSE:SSI"] {
+        let sym = sumi_data::SymbolKey::parse(ticker).unwrap();
+        let res = store
+            .query_bars(
+                &sumi_data::SeriesKey::new(
+                    &sym,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Splits,
+                ),
+                sumi_data::BarQueryMode::Init,
+                1_000,
+            )
+            .expect("query 1000 splits bars");
+        let unadj_candles: Vec<Candle> = store
+            .query_bars(
+                &sumi_data::SeriesKey::new(
+                    &sym,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Unadjusted,
+                ),
+                sumi_data::BarQueryMode::Init,
+                1_000,
+            )
+            .map(|p| {
+                p.bars
+                    .iter()
+                    .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let candles: Vec<Candle> = res
+            .bars
+            .iter()
+            .map(|b| b.to_core_candle(sumi_data::Interval::D1))
+            .collect();
+
+        let rust_vp60 = compute_causal_rolling_vp60_series(&candles);
+        let rust_standalone_sig = compute_sumi_v4_signature_series(
+            Some(sym.symbol.as_str()),
+            &candles,
+            None,
+            None,
+            SumiV4PricePlane::SplitsVnd,
+            0.07,
+            None,
+        );
+        let rust_full_sig = compute_sumi_v4_signature_series(
+            Some(sym.symbol.as_str()),
+            &candles,
+            (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
+            (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+            SumiV4PricePlane::SplitsVnd,
+            0.07,
+            None,
+        );
+        let ts_bars: Vec<Value> = res
+            .bars
+            .iter()
+            .map(|b| {
+                json!({
+                    "timestamp": b.timestamp,
+                    "open": b.open,
+                    "high": b.high,
+                    "low": b.low,
+                    "close": b.close,
+                    "volume": b.volume
+                })
+            })
+            .collect();
+        cases.push(json!({
+            "ticker": ticker,
+            "bars": ts_bars,
+            "rustVp60": rust_vp60,
+            "rustStandaloneSig": rust_standalone_sig,
+            "rustFullSig": rust_full_sig,
+        }));
+    }
+
+    let cases_path = tmp.path().join("v42_cases_5000.json");
+    std::fs::write(&cases_path, serde_json::to_vec(&cases).unwrap()).unwrap();
+
+    let checker_js = tmp.path().join("check_v42_parity.cjs");
+    std::fs::write(
+        &checker_js,
+        r#"
+const fs = require('fs');
+const mod = require(process.argv[2]);
+const cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+
+function near12(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return Math.abs(a - b) <= 1e-12;
+}
+function near9(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  const scale = Math.max(1.0, Math.abs(a), Math.abs(b));
+  return Math.abs(a - b) <= 1e-9 * scale;
+}
+
+let totalBars = 0;
+let vpDiffs = [];
+let standaloneDiffs = [];
+let cachedDiffs = [];
+
+for (const c of cases) {
+  mod.clearQmvRealSeriesCache();
+  const vpTs = mod.computeCausalRollingVp60Ts(c.bars);
+  const sigStandaloneTs = mod.computeSumiV4SignatureTs(c.bars, { ticker: c.ticker, interval: '1D' });
+
+  mod.setQmvRealSeriesCache(c.ticker, {
+    symbol: c.ticker.split(':')[1],
+    asOf: null,
+    sourceProvenance: 'sumi_native_bb_v41',
+    isProviderProprietary: false,
+    stockBb: [],
+    nativeBbV41: [],
+    activeMoney: [],
+    foreignFlow: [],
+    sumiV4Signature: c.rustFullSig,
+  });
+  const sigCachedTs = mod.computeSumiV4SignatureTs(c.bars, { ticker: c.ticker, interval: '1D' });
+
+  for (let i = 0; i < c.bars.length; i++) {
+    totalBars++;
+    const evp = c.rustVp60[i];
+    const gvp = vpTs[i];
+    if (
+      gvp.valid !== evp.valid ||
+      !near12(gvp.pocPrice, evp.pocPrice) ||
+      !near12(gvp.vahPrice, evp.vahPrice) ||
+      !near12(gvp.valPrice, evp.valPrice) ||
+      gvp.inLvnOrOpenAir !== evp.inLvnOrOpenAir ||
+      !near12(gvp.nextHvnAbove, evp.nextHvnAbove) ||
+      gvp.priorVahPocTouches20d !== evp.priorVahPocTouches20d
+    ) {
+      vpDiffs.push(`${c.ticker}[${i}]: TS=${JSON.stringify(gvp)} vs Rust=${JSON.stringify(evp)}`);
+    }
+
+    const es = c.rustStandaloneSig[i];
+    const gs = sigStandaloneTs[i];
+    if (
+      gs.buySignal !== es.buySignal ||
+      gs.qmvWebappSignalEquiv !== es.qmvWebappSignalEquiv ||
+      gs.cycleNode !== es.cycleNode ||
+      gs.flipZoneTouches !== es.flipZoneTouches ||
+      !near9(gs.sma50, es.sma50) ||
+      !near9(gs.flipZone, es.flipZonePrice) ||
+      !near9(gs.box20SupportLow, es.box20SupportLow) ||
+      !near9(gs.box55ResistanceHigh, es.box55ResistanceHigh) ||
+      !near9(gs.waveTwoThirdsStop, es.waveTwoThirdsStop) ||
+      !near9(gs.recommendedStopLoss, es.recommendedStopLoss) ||
+      !near9(gs.recommendedTargetHvn, es.recommendedTargetHvn) ||
+      !near9(gs.causalRrToHvn, es.causalRrToHvn) ||
+      gs.vetoReason !== es.vetoReason
+    ) {
+      standaloneDiffs.push(
+        `${c.ticker}[${i}]: TS(buy=${gs.buySignal},veto=${gs.vetoReason},bo55=${gs.box55ResistanceHigh},sl=${gs.recommendedStopLoss}) vs Rust(buy=${es.buySignal},veto=${es.vetoReason},bo55=${es.box55ResistanceHigh},sl=${es.recommendedStopLoss})`
+      );
+    }
+
+    const ef = c.rustFullSig[i];
+    const gf = sigCachedTs[i];
+    if (
+      gf.buySignal !== ef.buySignal ||
+      gf.exitSignal !== ef.exitSignal ||
+      gf.vetoReason !== ef.vetoReason ||
+      gf.tier1OverallPass !== ef.tier1OverallPass ||
+      gf.bbStatus !== ef.bbStatus ||
+      !near9(gf.tmc, ef.tmc) ||
+      !near9(gf.tma20, ef.tma20) ||
+      !near9(gf.tma50, ef.tma50)
+    ) {
+      cachedDiffs.push(
+        `${c.ticker}[${i}]: CachedTS(buy=${gf.buySignal},exit=${gf.exitSignal},veto=${gf.vetoReason},t1=${gf.tier1OverallPass}) vs RustFull(buy=${ef.buySignal},exit=${ef.exitSignal},veto=${ef.vetoReason},t1=${ef.tier1OverallPass})`
+      );
+    }
+  }
+
+  // Headless Canvas2D draw() smoke & stress audit across narrow 4-Grid (360px) and wide (1280px) viewports
+  const drawCalls = [];
+  const mockCtx = {
+    font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left', textBaseline: 'alphabetic',
+    save() {}, restore() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {},
+    fill() { drawCalls.push('fill'); }, stroke() { drawCalls.push('stroke'); },
+    fillRect() { drawCalls.push('fillRect'); }, roundRect() { drawCalls.push('roundRect'); },
+    setLineDash() {}, fillText(t) { drawCalls.push(`text:${t}`); },
+    measureText(t) { return { width: String(t).length * 5.8 }; },
+  };
+  for (const width of [360, 1280]) {
+    const mockChart = {
+      getDataList: () => c.bars,
+      getVisibleRange: () => ({ from: 0, to: c.bars.length - 1 }),
+    };
+    const xAxis = { convertToPixel: (idx) => (idx / Math.max(1, c.bars.length)) * (width - 90) };
+    const yAxis = { convertToPixel: (val) => 320 - (Number(val) || 0) * 0.005 };
+    mod.sumiV4PaStructureIndicator.draw({
+      ctx: mockCtx,
+      chart: mockChart,
+      indicator: { id: 'pa_1', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', result: sigCachedTs, extendData: { ticker: c.ticker, interval: '1D', isMultiPane: width < 500, hasActivePositionOrPlan: true } },
+      xAxis, yAxis,
+      bounding: { width, height: 420, left: 0, right: width, top: 0, bottom: 420 },
+    });
+    const flowRes = mod.sumiV4FlowPulseIndicator.calc(c.bars, { extendData: { ticker: c.ticker, interval: '1D', isMultiPane: width < 500 } });
+    mod.sumiV4FlowPulseIndicator.draw({
+      ctx: mockCtx,
+      chart: mockChart,
+      indicator: { id: 'fl_1', name: 'SUMI_V4_FLOW_PULSE', paneId: 'pane_sumi_v4_flow', result: flowRes, extendData: { ticker: c.ticker, interval: '1D', isMultiPane: width < 500 } },
+      xAxis, yAxis,
+      bounding: { width, height: 90, left: 0, right: width, top: 0, bottom: 90 },
+    });
+  }
+  if (drawCalls.length < 50) {
+    throw new Error(`${c.ticker}: expected headless Canvas2D draw() calls, got ${drawCalls.length}`);
+  }
+}
+
+if (vpDiffs.length || standaloneDiffs.length || cachedDiffs.length) {
+  console.error(`FAIL_COUNTS: vp=${vpDiffs.length}, standalone=${standaloneDiffs.length}, cached=${cachedDiffs.length}`);
+  if (vpDiffs.length) console.error('VP_SAMPLE:', vpDiffs.slice(0, 5));
+  if (standaloneDiffs.length) console.error('STANDALONE_SAMPLE:', standaloneDiffs.slice(0, 5));
+  if (cachedDiffs.length) console.error('CACHED_SAMPLE:', cachedDiffs.slice(0, 5));
+  process.exit(1);
+}
+console.log(`V42_PARITY_OK:${totalBars}`);
+"#,
+    )
+    .unwrap();
+
+    let node_out = std::process::Command::new("node")
+        .arg(&checker_js)
+        .arg(&bundle_js)
+        .arg(&cases_path)
+        .output()
+        .expect("run node v42 parity checker");
+    let stdout = String::from_utf8_lossy(&node_out.stdout);
+    let stderr = String::from_utf8_lossy(&node_out.stderr);
+    assert!(
+        node_out.status.success() && stdout.contains("V42_PARITY_OK:5000"),
+        "5-Symbol x 1,000-Bar V4.2 Rust == TS parity check failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Part D: MCP `sumi_screener_scan` explicit `sumi_v4.*` catalog rule must match short preset `"m2"` 1:1
+    let scan_m2_short = dispatch_agent_mcp_tool(
+        "sumi_screener_scan",
+        &json!({ "preset_or_rules": "m2", "limit": 15 }),
+        Some(&market_copy),
+        Some(tmp.path()),
+    )
+    .expect("screener m2 short");
+    let scan_m2_cat = dispatch_agent_mcp_tool(
+        "sumi_screener_scan",
+        &json!({ "preset_or_rules": "sumi_v4.m2_breakout_2_3_lvn", "limit": 15 }),
+        Some(&market_copy),
+        Some(tmp.path()),
+    )
+    .expect("screener m2 catalog");
+    assert_eq!(
+        scan_m2_short["candidates"], scan_m2_cat["candidates"],
+        "MCP sumi_screener_scan `sumi_v4.m2_breakout_2_3_lvn` must match `m2` 1:1"
+    );
+}

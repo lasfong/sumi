@@ -12,10 +12,10 @@ use sumi_core::fox_dna::{
 };
 use sumi_core::indicators::{
     MedioTrendState, NATIVE_BB_V41_ALPHA_DEMAND, NukidaDirection, QmvBbStatus, QmvCycleNode,
-    QmvVpaRegimeState, compute_pa_medio_structure, compute_pa_nukida_123bo,
-    compute_qmv_blackbox_v2_for_symbol, compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div,
-    compute_qmv_smart_money_cycle, compute_qmv_zone_3touch,
-    compute_sumi_native_bb_v41_with_benchmark, override_blackbox_bar_with_qmv_real,
+    compute_pa_medio_structure, compute_pa_nukida_123bo, compute_qmv_blackbox_v2_for_symbol,
+    compute_qmv_merged_vpa, compute_qmv_regime_ribbon_div, compute_qmv_smart_money_cycle,
+    compute_qmv_zone_3touch, compute_sumi_native_bb_v41_with_benchmark,
+    override_blackbox_bar_with_qmv_real,
 };
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
@@ -249,6 +249,10 @@ pub struct ScreenerRowDto {
     pub native_bb_stealth_accum: bool,
     pub native_bb_fomo_veto: bool,
     pub tier1_flow_gate_pass: bool,
+    #[serde(default)]
+    pub v4_buy_signal_kind: String,
+    #[serde(default)]
+    pub v4_causal_rr: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -440,111 +444,31 @@ struct CachedUniverseSnapshot {
     slot_gear_reason_vi: String,
 }
 
-/// Causal 4-Gear Market Slot Gearbox (`0 / 2 / 4 / 6 × 12.5% NAV`) matching `sumi-lab` `cand_v411_1_pa_flipzone_vp`:
-/// evaluates `VNINDEX` vs `SMA20` & `SMA50`, 20-session annualized `RV20`, and `PIT DT1+DT2` `% >= SMA50`.
+/// Causal 4-Gear Market Slot Gearbox (`0 / 2 / 4 / 6 × 12.5% NAV`) delegating directly to
+/// `sumi_core::indicators::{compute_causal_market_slot_gearbox, format_market_slot_gearbox_reason_vi}`.
 pub(crate) fn compute_causal_market_slot_gearbox(
     vni_candles: Option<&[Candle]>,
     pit_breadth_above_sma50_pct: Option<f64>,
 ) -> (usize, Option<f64>, String) {
-    let Some(vni) = vni_candles.filter(|cs| cs.len() >= 21) else {
-        let breadth = pit_breadth_above_sma50_pct.unwrap_or(55.0);
-        let slots = if breadth < 44.0 {
-            0
-        } else if breadth < 53.0 {
-            2
-        } else if breadth < 62.0 {
-            4
-        } else {
-            6
-        };
-        return (
-            slots,
-            None,
-            format!("Chế độ độc lập ({slots} Slot × 12.5% NAV) · Độ rộng ≥SMA50: {breadth:.0}%"),
-        );
-    };
+    let snap = sumi_core::indicators::compute_causal_market_slot_gearbox(
+        vni_candles,
+        pit_breadth_above_sma50_pct,
+    );
+    let reason = sumi_core::indicators::format_market_slot_gearbox_reason_vi(&snap);
+    (usize::from(snap.max_slots), snap.vnindex_rv20_pct, reason)
+}
 
-    let n = vni.len();
-    let last_c = vni[n - 1].close;
-    let sma20 = vni[n - 20..].iter().map(|c| c.close).sum::<f64>() / 20.0;
-    let sma50_opt = (n >= 50).then(|| vni[n - 50..].iter().map(|c| c.close).sum::<f64>() / 50.0);
-    let above_sma20 = last_c >= sma20;
-    let above_sma50 = sma50_opt.is_none_or(|m50| last_c >= m50);
-
-    let mut rets = [0.0_f64; 20];
-    let mut valid_rets = 0usize;
-    for (slot, k) in ((n - 20)..n).enumerate() {
-        let p0 = vni[k - 1].close;
-        let p1 = vni[k].close;
-        if p0.is_finite() && p0 > 0.0 && p1.is_finite() && p1 > 0.0 {
-            rets[slot] = (p1 / p0).ln();
-            valid_rets += 1;
-        }
-    }
-    let rv20 = if valid_rets >= 15 {
-        let mean = rets.iter().sum::<f64>() / 20.0;
-        let var = rets
-            .iter()
-            .map(|r| {
-                let d = *r - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / 19.0;
-        Some(var.max(0.0).sqrt() * 252.0_f64.sqrt() * 100.0)
-    } else {
-        None
-    };
-
-    let rv = rv20.unwrap_or(14.0);
-    let breadth = pit_breadth_above_sma50_pct.unwrap_or(55.0);
-
-    if !above_sma50 || !above_sma20 || rv > 20.5 || breadth < 44.0 {
-        let mut lock_reasons = Vec::new();
-        if !above_sma50 {
-            lock_reasons.push("VNINDEX dưới SMA50".to_owned());
-        } else if !above_sma20 {
-            lock_reasons.push("VNINDEX dưới SMA20".to_owned());
-        }
-        if rv > 20.5 {
-            lock_reasons.push(format!("RV20 cao ({rv:.1}% > 20.5%)"));
-        }
-        if breadth < 44.0 {
-            lock_reasons.push(format!("Độ rộng ≥SMA50 yếu ({breadth:.0}% < 44%)"));
-        }
-        (
-            0,
-            rv20,
-            format!(
-                "Khóa mở mới (0 Slot): {} · Ưu tiên giữ tiền mặt & quản trị vị thế sẵn có",
-                lock_reasons.join(" · ")
-            ),
-        )
-    } else if rv > 16.5 || breadth < 53.0 {
-        (
-            2,
-            rv20,
-            format!(
-                "Thận trọng chọn lọc (2 Slot = 25% NAV): VNINDEX trên SMA20–50 · RV20 {rv:.1}% · Độ rộng ≥SMA50 {breadth:.0}%"
-            ),
-        )
-    } else if rv > 12.5 || breadth < 62.0 {
-        (
-            4,
-            rv20,
-            format!(
-                "Thuận xu hướng chuẩn (4 Slot = 50% NAV): VNINDEX trên SMA20–50 · RV20 {rv:.1}% · Độ rộng ≥SMA50 {breadth:.0}%"
-            ),
-        )
-    } else {
-        (
-            6,
-            rv20,
-            format!(
-                "Sóng khỏe toàn diện (6 Slot = 75% NAV): VNINDEX trên SMA20–50 · RV20 {rv:.1}% ≤ 12.5% · Độ rộng ≥SMA50 {breadth:.0}% ≥ 62%"
-            ),
-        )
-    }
+pub(crate) fn cached_pit_breadth_above_sma50_pct(
+    cache: &ScreenerRuntimeCache,
+    replay_cutoff_ms: Option<i64>,
+) -> Option<f64> {
+    cache
+        .universes
+        .values()
+        .find(|u| {
+            u.replay_cutoff_ms == replay_cutoff_ms && u.created_at.elapsed() <= SCREENER_CACHE_TTL
+        })
+        .and_then(|u| u.pit_breadth_above_sma50_pct)
 }
 
 #[derive(Default)]
@@ -927,7 +851,7 @@ fn build_universe_snapshot(
                         .filter(|v| v.is_finite());
                     let (bullish_signals, bearish_signals) = matrix.counts_at(last_idx, profile);
                     let matrix_regime_label = matrix.regime_at(last_idx).full_label().to_owned();
-                    let catalog_points: Box<[CompactCatalogPoint]> = (0..SIGNAL_CATALOG.len())
+                    let mut catalog_points: Box<[CompactCatalogPoint]> = (0..SIGNAL_CATALOG.len())
                         .map(|c_idx| {
                             if let Some(p) = matrix.point_at_with_profile(c_idx, last_idx, profile)
                             {
@@ -982,7 +906,8 @@ fn build_universe_snapshot(
                         .map_or("Ổn định", |b| b.star_momentum.label_vi())
                         .to_owned();
 
-                    let medio_last = compute_pa_medio_structure(candles).last().copied();
+                    let medio_series = compute_pa_medio_structure(candles);
+                    let medio_last = medio_series.last().copied();
                     let pa_medio_trend = match medio_last.map(|m| m.trend) {
                         Some(MedioTrendState::Uptrend) => "UP".to_owned(),
                         Some(MedioTrendState::Downtrend) => "DN".to_owned(),
@@ -1062,7 +987,8 @@ fn build_universe_snapshot(
                         )
                     };
                     let eff_roe = roe.or(pit_roe_pct);
-                    let cyc_node = compute_qmv_smart_money_cycle(candles)
+                    let cyc_series = compute_qmv_smart_money_cycle(candles);
+                    let cyc_node = cyc_series
                         .last()
                         .map_or(QmvCycleNode::Node1BreakoutStageD, |c| c.node);
                     let u3_ev = evaluate_live_u3_technical_gate_with_u7(
@@ -1115,54 +1041,117 @@ fn build_universe_snapshot(
                         && last_nbb.passes_tier1_flow_gate();
 
                     let qmv_vpa_series = compute_qmv_merged_vpa(candles, venue_lim);
-                    let last_vpa = qmv_vpa_series.get(last_idx).copied().unwrap_or_default();
-                    let prev_vpa = last_idx
-                        .checked_sub(1)
-                        .and_then(|pi| qmv_vpa_series.get(pi).copied())
-                        .unwrap_or_default();
-                    let last_zone = compute_qmv_zone_3touch(candles)
-                        .get(last_idx)
-                        .copied()
-                        .unwrap_or_default();
+                    let qmv_zone_series = compute_qmv_zone_3touch(candles);
                     let reg_div_series = compute_qmv_regime_ribbon_div(candles);
-                    let recent_2of3_bear_div = (last_idx.saturating_sub(2)..=last_idx).any(|k| {
-                        reg_div_series
-                            .get(k)
-                            .is_some_and(|r| r.majority_2of3_regular_bear_div)
-                    });
-                    let last_c = &candles[last_idx];
-                    let approx_atr = (last_c.high - last_c.low).max(last_c.close * 0.018);
-                    let flip_or_sup_12 = medio_last.as_ref().is_some_and(|m| {
-                        (1..=2).contains(&m.keylevel_touches)
-                            && m.flip_zone_level.is_some_and(|fz| {
-                                last_c.low <= fz + 0.45 * approx_atr && last_c.close >= fz * 0.995
-                            })
-                    }) || ((1..=2).contains(&last_zone.support_touches)
-                        && !last_zone.third_touch_alert
-                        && last_zone.support_zone_upper.is_some_and(|su| {
-                            last_c.low <= su + 0.40 * approx_atr && last_c.close >= su * 0.99
-                        }));
-                    let dry_vpa = last_nbb.supply_dryup_bull
-                        || last_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
-                        || prev_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2
-                        || last_vpa.vpa_state == QmvVpaRegimeState::CanCungExhaust
-                        || last_vpa.rvol_sma5.is_some_and(|rv| rv <= 0.85);
-                    let v4_flipzone_dryup_ready = tier1_flow_gate_pass
-                        && ((flip_or_sup_12 && dry_vpa)
-                            || last_nbb.supply_dryup_bull
-                            || last_vpa.vpa_state == QmvVpaRegimeState::TietCung2A2);
-                    let v4_exit_warning_ready = last_vpa.vpa_state
-                        == QmvVpaRegimeState::ChristmasTreeClimax
-                        || matches!(
-                            cyc_node,
-                            QmvCycleNode::Node6Breakdown | QmvCycleNode::Node7Redistrib
-                        )
-                        || (recent_2of3_bear_div && last_nbb.em_05 < 0.0)
-                        || (sma50_val_opt.is_some_and(|m50| last_c.close >= m50 * 1.20)
-                            && (last_vpa.vpa_state == QmvVpaRegimeState::StallingHighVol
-                                || last_vpa.kill_green)
-                            && last_c.close < last_c.open)
-                        || (last_nbb.bb_status == QmvBbStatus::TienBaoHoa && last_nbb.em_03 < 0.0);
+                    let atr14_series = sumi_core::indicators::compute_atr(candles, 14);
+                    let sig_plane = if blind_masked {
+                        sumi_core::indicators::SumiV4PricePlane::Blind100
+                    } else {
+                        sumi_core::indicators::SumiV4PricePlane::SplitsVnd
+                    };
+                    let mut real_ov_map = HashMap::new();
+                    if let Some(yq) = y_qmv
+                        && yq.tmc.is_some()
+                    {
+                        real_ov_map.insert(
+                            sumi_core::indicators::utc_civil_day_any_ts(
+                                candles[last_idx].timestamp,
+                            ),
+                            sumi_core::indicators::QmvRealDayOverride {
+                                tmc: yq.tmc,
+                                tma20: None,
+                                tma50: None,
+                                dspi: yq.dspi,
+                                mpicp_all: None,
+                            },
+                        );
+                    }
+                    let last_sig =
+                        sumi_core::indicators::compute_sumi_v4_signature_last_bar_from_precomputed(
+                            (!blind_masked).then_some(sym_key.symbol.as_str()),
+                            candles,
+                            unadj_opt,
+                            (!blind_masked).then_some(vni_candles_opt).flatten(),
+                            sig_plane,
+                            &medio_series,
+                            &qmv_zone_series,
+                            &qmv_vpa_series,
+                            &cyc_series,
+                            &reg_div_series,
+                            &atr14_series,
+                            Some(&native_bb_series),
+                            Some(bo_cung.is_bo_cung),
+                            (!real_ov_map.is_empty()).then_some(&real_ov_map),
+                        );
+                    if let Some(ref sig) = last_sig {
+                        for (c_idx, entry) in SIGNAL_CATALOG.iter().enumerate() {
+                            if !entry.id.starts_with("sumi_v4.") {
+                                continue;
+                            }
+                            if candles.len() < entry.warmup_bars {
+                                catalog_points[c_idx] = CompactCatalogPoint {
+                                    valid: false,
+                                    bool_value: None,
+                                    float_value: None,
+                                    dir_short: None,
+                                };
+                                continue;
+                            }
+                            let (fired, fv, dir) = match entry.id {
+                                "sumi_v4.tier1_flow_gate" => (
+                                    sig.tier1_overall_pass,
+                                    sig.priority_score,
+                                    SignalDirection::Bullish,
+                                ),
+                                "sumi_v4.native_bb_supply_dryup" => (
+                                    sig.supply_dryup_bull,
+                                    sig.em_03,
+                                    SignalDirection::Bullish,
+                                ),
+                                "sumi_v4.native_bb_stealth_accum" => (
+                                    sig.stealth_accumulation,
+                                    sig.priority_score,
+                                    SignalDirection::Bullish,
+                                ),
+                                "sumi_v4.m2_breakout_2_3_lvn" => (
+                                    sig.buy_signal
+                                        == sumi_core::indicators::SumiV4BuySignalKind::TriggerM2BreakoutLvn,
+                                    sig.causal_rr_to_hvn.unwrap_or(sig.priority_score),
+                                    SignalDirection::Bullish,
+                                ),
+                                "sumi_v4.m3_flipzone_retest_2a2" => (
+                                    sig.buy_signal
+                                        == sumi_core::indicators::SumiV4BuySignalKind::TriggerM3FlipRetest,
+                                    sig.flip_zone_price.unwrap_or(sig.recommended_entry),
+                                    SignalDirection::Bullish,
+                                ),
+                                _ => (
+                                    sig.retail_fomo_veto,
+                                    sig.mpicp_v4,
+                                    SignalDirection::Bearish,
+                                ),
+                            };
+                            catalog_points[c_idx] = CompactCatalogPoint {
+                                valid: true,
+                                bool_value: Some(fired),
+                                float_value: Some(fv),
+                                dir_short: fired.then(|| dir.short_label()),
+                            };
+                        }
+                    }
+                    let v4_flipzone_dryup_ready = last_sig
+                        .as_ref()
+                        .is_some_and(|s| s.buy_signal.is_actionable_entry());
+                    let v4_exit_warning_ready = last_sig.as_ref().is_some_and(|s| {
+                        s.exit_signal != sumi_core::indicators::SumiV4ExitSignalKind::None
+                    }) || (last_nbb.bb_status
+                        == QmvBbStatus::TienBaoHoa
+                        && last_nbb.em_03 < 0.0);
+                    let v4_buy_signal_kind = last_sig
+                        .as_ref()
+                        .map_or("none", |s| s.buy_signal.screener_code())
+                        .to_owned();
+                    let v4_causal_rr = last_sig.as_ref().and_then(|s| s.causal_rr_to_hvn);
 
                     let base_row = ScreenerRowDto {
                         ticker: ticker_str,
@@ -1244,6 +1233,8 @@ fn build_universe_snapshot(
                         native_bb_stealth_accum: last_nbb.stealth_accumulation,
                         native_bb_fomo_veto: last_nbb.retail_fomo_veto,
                         tier1_flow_gate_pass,
+                        v4_buy_signal_kind,
+                        v4_causal_rr,
                     };
 
                     local.push(CachedSymbolScanEntry {
@@ -2334,7 +2325,7 @@ mod tests {
     #[test]
     fn signal_catalog_exposes_all_136_signals_and_qmv_pa_core_filter() {
         let items = get_signal_catalog();
-        assert_eq!(items.len(), 136);
+        assert_eq!(items.len(), 142);
         assert!(items.iter().any(|i| !i.label_vi.is_empty()));
         assert!(
             items
@@ -2356,6 +2347,19 @@ mod tests {
                 .iter()
                 .any(|i| i.id == "pa.nukida_123bo_bull_trigger" && i.is_qmv_core)
         );
+        for v4_id in [
+            "sumi_v4.tier1_flow_gate",
+            "sumi_v4.native_bb_supply_dryup",
+            "sumi_v4.native_bb_stealth_accum",
+            "sumi_v4.m2_breakout_2_3_lvn",
+            "sumi_v4.m3_flipzone_retest_2a2",
+            "sumi_v4.retail_fomo_veto_82",
+        ] {
+            assert!(
+                items.iter().any(|i| i.id == v4_id && i.is_qmv_core),
+                "Expected additive Sumi v4.2 signal `{v4_id}` in catalog"
+            );
+        }
         assert!(
             items
                 .iter()
@@ -2402,7 +2406,7 @@ mod tests {
     #[test]
     fn sumi_v4_signal_roles_and_market_slot_gearbox_four_gears() {
         let items = get_signal_catalog();
-        assert_eq!(items.len(), 136);
+        assert_eq!(items.len(), 142);
         let valid_roles = [
             "tier1_flow_context",
             "tier2_entry_trigger",

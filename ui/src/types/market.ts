@@ -1350,6 +1350,8 @@ export interface ScreenerRowDto {
   nativeBbStealthAccum?: boolean
   nativeBbFomoVeto?: boolean
   tier1FlowGatePass?: boolean
+  v4BuySignalKind?: 'none' | 'watch_m1_support' | 'm2_breakout_lvn' | 'm3_flip_retest'
+  v4CausalRr?: number | null
 }
 
 export interface StockScreenerResponse {
@@ -1764,6 +1766,84 @@ export interface NativeBbV41ChartPointDto {
   tieBreakerPriorityScore: number
 }
 
+export interface MarketSlotGearboxSnapshotDto {
+  maxSlots: number
+  slotNavPct: number
+  maxEquityExposurePct: number
+  vniAboveSma20: boolean
+  vniAboveSma50: boolean
+  vnindexRv20Pct: number | null
+  pitBreadthAboveSma50Pct: number | null
+  breadthIsEstimated: boolean
+}
+
+export type SumiV4BuySignalKindDto =
+  | 'none'
+  | 'watch_m1_support'
+  | 'trigger_m2_breakout_lvn'
+  | 'trigger_m3_flip_retest'
+
+export type SumiV4ExitSignalKindDto =
+  | 'none'
+  | 'christmas_tree_climax'
+  | 'extended_stalling_high_vol'
+  | 'consensus_bear_div_outflow'
+  | 'vnindex_bear_defense'
+  | 'broken_sma50_or_node67'
+
+export type SumiV4VetoReasonDto =
+  | 'bo_cung_manipulated'
+  | 'vnindex_below_sma50'
+  | 'below_sma50_or_bear_cycle'
+  | 'weak_flow_or_outflow'
+  | 'retail_fomo_mpicp82'
+  | 'third_touch_weakened'
+  | 'three_day_exhaustion_near_hvn'
+  | 'causal_rr_below12'
+
+export interface SumiV4SignatureBarPointDto {
+  timestamp: number
+  pricePlane: 'splits_vnd' | 'unadjusted_vnd' | 'blind_100'
+  bbProvenance: 'qmv_real' | 'sumi_native_bb_v41' | 'blind_normalized'
+  bbStatus: 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu'
+  tmc: number
+  tma20: number
+  tma50: number
+  em03: number
+  em05: number
+  dspiV4: number
+  mpicpV4: number
+  rs20VsVnindexPct: number
+  priorityScore: number
+  supplyDryupBull: boolean
+  stealthAccumulation: boolean
+  retailFomoVeto: boolean
+  tier1FlowPass: boolean
+  tier1OverallPass: boolean
+  sma50: number | null
+  cycleNode: number
+  flipZonePrice: number | null
+  flipZoneTouches: number
+  box20SupportLow: number | null
+  box55ResistanceHigh: number | null
+  waveTwoThirdsStop: number | null
+  vp60Valid: boolean
+  vp60Val: number | null
+  vp60Poc: number | null
+  vp60Vah: number | null
+  vp60InLvnOrOpenAir: boolean
+  vp60NextHvnAbove: number | null
+  vp60PriorTouches20d: number
+  buySignal: SumiV4BuySignalKindDto
+  qmvWebappSignalEquiv: number | null
+  exitSignal: SumiV4ExitSignalKindDto
+  vetoReason: SumiV4VetoReasonDto | null
+  recommendedEntry: number
+  recommendedStopLoss: number | null
+  recommendedTargetHvn: number | null
+  causalRrToHvn: number | null
+}
+
 export interface QmvRealChartSeriesDto {
   symbol: string
   asOf: string | null
@@ -1773,6 +1853,8 @@ export interface QmvRealChartSeriesDto {
   activeMoney: QmvActiveMoneyPointDto[]
   foreignFlow: QmvForeignFlowPointDto[]
   nativeBbV41?: NativeBbV41ChartPointDto[]
+  marketSlotGearbox?: MarketSlotGearboxSnapshotDto | null
+  sumiV4Signature?: SumiV4SignatureBarPointDto[]
 }
 
 export type Kt01GateVerdict = 'PASS' | 'WATCH' | 'WAIT_PULLBACK' | 'REJECT'
@@ -2499,6 +2581,7 @@ export interface QmvPaUnifiedDiagnosisDto {
     u3VetoReasonVi: string | null
   } | null
   sumiV4TwoStep?: SumiV4TwoStepSummaryDto | null
+  sumiV4Signature?: SumiV4SignatureBarPointDto | null
 }
 
 export interface SumiV4TwoStepSummaryDto {

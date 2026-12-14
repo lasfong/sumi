@@ -310,29 +310,56 @@ pub async fn agent_chat_turn_cmd(
                 let disp = maybe_alias.unwrap_or_else(|| ticker_in.clone());
                 let last_px = diag.last_close;
                 let is_short = diag.action_stance.contains("SHORT");
-                let sl = if is_short {
-                    diag.pa_medio
-                        .imp_keylevel
-                        .unwrap_or(last_px * 1.035)
-                        .max(last_px * 1.02)
-                        .min(last_px * 1.075)
-                } else {
-                    diag.pa_medio
-                        .imp_keylevel
-                        .unwrap_or(last_px * 0.96)
-                        .min(last_px * 0.97)
-                        .max(last_px * 0.925)
-                };
-                let r = (last_px - sl).abs().max(last_px * 0.015);
                 let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
-                let (tp1, tp2) = if is_short {
-                    (
-                        (last_px - swing_r * r).max(1.0),
-                        (last_px - (swing_r + 1.0) * r).max(1.0),
-                    )
-                } else {
-                    (last_px + swing_r * r, last_px + (swing_r + 1.0) * r)
-                };
+                let (entry_px, sl, tp1, tp2) =
+                    if !is_t0 && let Some(ref sig) = diag.sumi_v4_signature {
+                        let e_px = if sig.recommended_entry > 0.0 {
+                            sig.recommended_entry
+                        } else {
+                            last_px
+                        };
+                        let raw_sl = sig
+                            .recommended_stop_loss
+                            .or(sig.flip_zone_price.map(|fz| fz * 0.985))
+                            .unwrap_or(e_px * 0.95);
+                        let eff_sl = if raw_sl < e_px && raw_sl >= e_px * 0.90 {
+                            raw_sl
+                        } else {
+                            (e_px * 0.95).clamp(e_px * 0.92, e_px * 0.98)
+                        };
+                        let r = (e_px - eff_sl).max(e_px * 0.015);
+                        let t1 = sig
+                            .recommended_target_hvn
+                            .filter(|&h| h > e_px + 0.5 * r)
+                            .unwrap_or(e_px + swing_r * r);
+                        let t2 = (t1 + r).max(e_px + (swing_r + 1.0) * r);
+                        (e_px, eff_sl, t1, t2)
+                    } else {
+                        let s_px = if is_short {
+                            diag.pa_medio
+                                .imp_keylevel
+                                .unwrap_or(last_px * 1.035)
+                                .max(last_px * 1.02)
+                                .min(last_px * 1.075)
+                        } else {
+                            diag.pa_medio
+                                .imp_keylevel
+                                .unwrap_or(last_px * 0.96)
+                                .min(last_px * 0.97)
+                                .max(last_px * 0.925)
+                        };
+                        let r = (last_px - s_px).abs().max(last_px * 0.015);
+                        let (t1, t2) = if is_short {
+                            (
+                                (last_px - swing_r * r).max(1.0),
+                                (last_px - (swing_r + 1.0) * r).max(1.0),
+                            )
+                        } else {
+                            (last_px + swing_r * r, last_px + (swing_r + 1.0) * r)
+                        };
+                        (last_px, s_px, t1, t2)
+                    };
+                let r_dist = (entry_px - sl).abs().max(entry_px * 0.015).max(1.0e-6);
                 let (rec_pb, rec_side) = match diag.action_stance.as_str() {
                     "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
                         ("DEFENSE_S8", "STAND_ASIDE")
@@ -361,29 +388,58 @@ pub async fn agent_chat_turn_cmd(
                     blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
                     vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
                     medio_trend_label: format!("{:?}", diag.pa_medio.trend),
-                    medio_keylevel: diag.pa_medio.imp_keylevel,
+                    medio_keylevel: if is_t0 {
+                        diag.pa_medio.imp_keylevel
+                    } else {
+                        diag.sumi_v4_signature
+                            .as_ref()
+                            .and_then(|s| s.flip_zone_price)
+                            .or(diag.pa_medio.imp_keylevel)
+                    },
                     medio_diamond: diag.pa_medio.diamond_confluence,
                     medio_no_mans_land: diag.pa_medio.in_no_mans_land,
                     medio_paradox_th4: diag.pa_medio.late_trend_paradox_warning,
-                    nukida_active_summary: diag.pa_nukida.active_123bo.map(|bo| {
-                        format!(
-                            "{:?} 123BO · Touch {:.2} · SL {:.2}",
-                            bo.direction, bo.touch_line, bo.stop_loss
-                        )
-                    }),
-                    nukida_touch_line: diag.pa_nukida.active_123bo.map(|b| b.touch_line),
-                    nukida_score_pct: ((diag.pa_nukida.internal_factor_bits.count_ones()
-                        + diag.pa_nukida.external_factor_bits.count_ones())
-                        as f64
-                        / 13.0)
-                        * 100.0,
+                    nukida_active_summary: if is_t0 {
+                        diag.pa_nukida.active_123bo.map(|bo| {
+                            format!(
+                                "{:?} 123BO · Touch {:.2} · SL {:.2}",
+                                bo.direction, bo.touch_line, bo.stop_loss
+                            )
+                        })
+                    } else {
+                        diag.sumi_v4_signature.as_ref().map(|s| {
+                            format!(
+                                "{} · Ưu tiên {:.0}/100",
+                                s.buy_signal.label_with_qmv_equiv_vi(),
+                                s.priority_score
+                            )
+                        })
+                    },
+                    nukida_touch_line: if is_t0 {
+                        diag.pa_nukida.active_123bo.map(|b| b.touch_line)
+                    } else {
+                        diag.sumi_v4_signature
+                            .as_ref()
+                            .and_then(|s| s.flip_zone_price.or(s.vp60_vah))
+                    },
+                    nukida_score_pct: if is_t0 {
+                        ((diag.pa_nukida.internal_factor_bits.count_ones()
+                            + diag.pa_nukida.external_factor_bits.count_ones())
+                            as f64
+                            / 13.0)
+                            * 100.0
+                    } else {
+                        diag.sumi_v4_signature
+                            .as_ref()
+                            .map_or(50.0, |s| s.priority_score)
+                    },
                     recommended_playbook: rec_pb.to_owned(),
                     recommended_side: rec_side.to_owned(),
-                    entry_price: last_px,
+                    entry_price: entry_px,
                     stop_loss: sl,
                     target_tp1: tp1,
                     target_tp2: tp2,
-                    causal_rr: ((tp1 - last_px).abs() / r).max(0.1),
+                    causal_rr: ((tp1 - entry_px).abs() / r_dist).max(0.1),
                 };
                 let steer = mem.select_context_steering(&disp, None, is_t0, blind);
                 let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();

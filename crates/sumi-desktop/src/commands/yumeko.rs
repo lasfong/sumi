@@ -68,6 +68,8 @@ pub async fn yumeko_get_qmv_series(
             active_money: Vec::new(),
             foreign_flow: Vec::new(),
             native_bb_v41: Vec::new(),
+            market_slot_gearbox: None,
+            sumi_v4_signature: Vec::new(),
         });
     }
     let (effective_as_of, blind_unrevealed) = {
@@ -81,11 +83,12 @@ pub async fn yumeko_get_qmv_series(
                 .is_some_and(|b| b.enabled && !b.revealed)
             {
                 (as_of, true)
-            } else if as_of
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
+            } else if normalize_plain_symbol(&rt.ticker) == normalize_plain_symbol(&ticker)
+                && as_of
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
             {
                 let idx = rt
                     .controller
@@ -121,10 +124,13 @@ pub async fn yumeko_get_qmv_series(
             active_money: Vec::new(),
             foreign_flow: Vec::new(),
             native_bb_v41: Vec::new(),
+            market_slot_gearbox: None,
+            sumi_v4_signature: Vec::new(),
         });
     }
 
     let store = state.market_store.clone();
+    let screener_cache = state.screener_cache.clone();
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
         let mut dto = bridge
@@ -270,6 +276,53 @@ pub async fn yumeko_get_qmv_series(
                     && !dto.native_bb_v41.is_empty()
                 {
                     dto.source_provenance = "sumi_native_bb_v41".to_owned();
+                }
+
+                let cached_breadth = screener_cache.read().ok().and_then(|g| {
+                    crate::commands::scanner::cached_pit_breadth_above_sma50_pct(&g, cutoff_ms)
+                });
+                dto.market_slot_gearbox =
+                    Some(sumi_core::indicators::compute_causal_market_slot_gearbox(
+                        (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+                        cached_breadth,
+                    ));
+
+                let up_sym = sym_key.symbol.to_ascii_uppercase();
+                let is_deriv = up_sym.starts_with("VN30F")
+                    || up_sym.ends_with("F1!")
+                    || matches!(sym_key.exchange.as_str(), "BINANCE" | "OKX" | "BYBIT");
+                if !is_deriv {
+                    let venue_lim = match sym_key.exchange.as_str() {
+                        "UPCOM" => 0.15,
+                        "HNX" => 0.10,
+                        _ => 0.07,
+                    };
+                    let mut qmv_real_overrides = std::collections::HashMap::new();
+                    if dto.is_provider_proprietary && !dto.stock_bb.is_empty() {
+                        for pt in &dto.stock_bb {
+                            if cutoff_ms.is_none_or(|cut| pt.timestamp_ms <= cut) {
+                                qmv_real_overrides.insert(
+                                    sumi_core::indicators::utc_civil_day_any_ts(pt.timestamp_ms),
+                                    sumi_core::indicators::QmvRealDayOverride {
+                                        tmc: pt.tmc,
+                                        tma20: pt.tma20,
+                                        tma50: pt.tma50,
+                                        dspi: pt.dspi,
+                                        mpicp_all: pt.mpicp_all,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    dto.sumi_v4_signature = sumi_core::indicators::compute_sumi_v4_signature_series(
+                        Some(sym_key.symbol.as_str()),
+                        &adj_candles,
+                        (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
+                        (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
+                        sumi_core::indicators::SumiV4PricePlane::SplitsVnd,
+                        venue_lim,
+                        (!qmv_real_overrides.is_empty()).then_some(&qmv_real_overrides),
+                    );
                 }
             }
         }

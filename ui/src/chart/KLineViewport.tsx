@@ -25,6 +25,7 @@ import {
   setVnindexBenchmarkBars,
 } from './indicators/customIndicators'
 import { COMPARE_COLORS, setCompareSeriesCache } from './indicators/fundamentalIndicators'
+import { setQmvRealSeriesCache } from './indicators/qmvRealIndicators'
 import { registerAllCustomIndicators } from './indicators/registerAll'
 import { buildAutonomousCampaignOverlayPlan } from './overlays/autonomousCampaignOverlayPlan'
 import { registerAllCustomOverlays } from './overlays/registerAll'
@@ -377,9 +378,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const replayResetNonce = useWorkspaceStore((s) => s.replayResetNonce)
   const replayStepEvent = useWorkspaceStore((s) => s.replayStepEvent)
   const broker = useWorkspaceStore((s) => s.broker)
+  const tradePlannerOpen = useWorkspaceStore((s) => s.tradePlannerOpen)
+  const tradePlannerDraft = useWorkspaceStore((s) => s.tradePlannerDraft)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const yumekoSeriesVersion = useWorkspaceStore((s) => s.yumekoSeriesVersion)
   const fundamentalsVersion = useWorkspaceStore((s) => s.fundamentalsVersion)
+  const [paneQmvNonce, setPaneQmvNonce] = useState(0)
   const compareTickers = useWorkspaceStore((s) => s.compareTickersBySlot[pane.slotId])
   const compareVersion = useWorkspaceStore((s) => s.compareVersion)
   const removeCompareTicker = useWorkspaceStore((s) => s.removeCompareTicker)
@@ -1231,7 +1235,43 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
 
+    const isBlindPane = Boolean(
+      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+    const paneBareSym = (pane.ticker.includes(':') ? pane.ticker.split(':').pop()! : pane.ticker)
+      .trim()
+      .toUpperCase()
+    const isHistoricalPitBeforeWorkspace = Boolean(
+      yumekoAsOf &&
+        realPortfolioOverview?.workspace?.asOf &&
+        yumekoAsOf < realPortfolioOverview.workspace.asOf,
+    )
+    const hasBrokerPosOrPendingOrder = Boolean(
+      broker &&
+        broker.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+        (Boolean(broker.openPosition) ||
+          broker.orders.some((o) => o.order.status === 'Pending')),
+    )
+    const hasRealHolding = Boolean(
+      !isBlindPane &&
+        !isHistoricalPitBeforeWorkspace &&
+        realPortfolioOverview?.shield.holdings.some(
+          (h) => h.symbol.toUpperCase() === paneBareSym && h.quantity > 0,
+        ),
+    )
+    const hasOpenTradePlan = Boolean(
+      tradePlannerOpen &&
+        tradePlannerDraft?.ticker &&
+        tradePlannerDraft.ticker.toUpperCase() === pane.ticker.toUpperCase(),
+    )
+    const hasActivePositionOrPlan =
+      hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
+    const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
+
     for (const spec of pane.indicators) {
+      const isSumiV4SigInd =
+        spec.name === 'SUMI_V4_PA_STRUCTURE' || spec.name === 'SUMI_V4_FLOW_PULSE'
       const isYumekoRealInd =
         spec.name === 'QMV_STOCK_BB' ||
         spec.name === 'QMV_BLACKBOX_PROXY' ||
@@ -1248,7 +1288,21 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           features: buildIndicatorTooltipFeatures(theme, spec.visible),
         },
       }
-      const extendData = isYumekoRealInd || isFinInd ? { ticker: pane.ticker } : undefined
+      const qmvRevKey = `${pane.ticker}:${yumekoSeriesVersion}:${paneQmvNonce}`
+      const sumiV4CalcRev = `${qmvRevKey}:${pane.interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
+      const extendData = isSumiV4SigInd
+        ? {
+            ticker: pane.ticker,
+            interval: pane.interval,
+            isMultiPane,
+            isBlindDrill: isBlindPane,
+            replayCursorMs,
+            hasActivePositionOrPlan,
+            calcRev: sumiV4CalcRev,
+          }
+        : isYumekoRealInd || isFinInd
+          ? { ticker: pane.ticker }
+          : undefined
       const signature = JSON.stringify({
         name: spec.name,
         calcParams: spec.calcParams,
@@ -1256,7 +1310,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         isMain: spec.isMain,
         styles: spec.styles ?? null,
         theme,
-        qmvVer: isYumekoRealInd ? `${pane.ticker}:${yumekoSeriesVersion}` : 0,
+        qmvVer: isYumekoRealInd || isSumiV4SigInd ? qmvRevKey : 0,
+        v4Ctx: isSumiV4SigInd
+          ? `${sumiV4CalcRev}:${isMultiPane ? 1 : 0}:${hasActivePositionOrPlan ? 1 : 0}`
+          : 0,
         fundaVer: isFinInd ? `${pane.ticker}:${fundamentalsVersion}` : 0,
       })
       const existing = activeMap.get(spec.id)
@@ -1297,7 +1354,69 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         activeMap.set(spec.id, { ...existing, signature })
       }
     }
-  }, [pane.indicators, pane.ticker, isMultiPane, theme, yumekoSeriesVersion, fundamentalsVersion])
+  }, [
+    pane.indicators,
+    pane.ticker,
+    pane.interval,
+    curAdj,
+    isMultiPane,
+    theme,
+    yumekoAsOf,
+    yumekoSeriesVersion,
+    paneQmvNonce,
+    fundamentalsVersion,
+    isThisPaneReplaying,
+    replay?.cutoffTimestampMs,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    broker,
+    realPortfolioOverview,
+    tradePlannerOpen,
+    tradePlannerDraft,
+  ])
+
+  // 5a1b. Hydrate QMV / Sumi v4 Signature 1D cache per pane ticker (supports 4-Grid multi-symbol isolation & Replay cut)
+  useEffect(() => {
+    const needsQmvSeries = pane.indicators.some(
+      (i) =>
+        i.name === 'SUMI_V4_PA_STRUCTURE' ||
+        i.name === 'SUMI_V4_FLOW_PULSE' ||
+        i.name === 'QMV_STOCK_BB' ||
+        i.name === 'QMV_BLACKBOX_PROXY' ||
+        i.name === 'QMV_ACTIVE_MONEY' ||
+        i.name === 'QMV_FOREIGN_FLOW',
+    )
+    const blindLocked = Boolean(
+      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+    if (!needsQmvSeries || !pane.ticker || blindLocked || !isVietnamTicker(pane.ticker)) {
+      return
+    }
+    let cancelled = false
+    void api
+      .yumekoGetQmvSeries(pane.ticker, yumekoAsOf)
+      .then((series) => {
+        if (cancelled) return
+        setQmvRealSeriesCache(pane.ticker, series)
+        setPaneQmvNonce((v) => v + 1)
+      })
+      .catch(() => {
+        // Offline / pure local OHLCV fallback already handled seamlessly by Sumi Native BB v4.1
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    pane.indicators,
+    pane.ticker,
+    yumekoAsOf,
+    isThisPaneReplaying,
+    replay?.cursorIndex,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    eodSyncCompletedNonce,
+  ])
 
   // 5a2. Ensure fundamentals cache is hydrated whenever any `FIN_*` indicator is active on this pane (Wave 4)
   useEffect(() => {

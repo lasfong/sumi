@@ -70,9 +70,9 @@ const SUMI_V4_TWO_STEP_PRESETS: Array<{
 }> = [
   {
     mode: 'flipzone_dryup',
-    label: '★ Sumi v4 Chuẩn: Tầng 1 Tiền Vào + Flip-Zone/Hỗ Trợ Cạn Cung',
+    label: '★ Sumi v4 Chuẩn: Điểm Mua M2 (Vượt Cản LVN · Sig 4) & M3 (Retest Tiết Cung · Sig 3)',
     title:
-      'Bước 1 đạt Cổng Dòng Tiền Sumi Native BB v4.1 (Tiền Khỏe/Duy Trì, EM03 ≥ -0.05, không FOMO ≥82, Node 0..3 trên SMA50) + Bước 2 Retest Flip-Zone/Hỗ trợ ≤2 chạm cạn cung 2A-2',
+      'Bước 1 đạt Cổng Dòng Tiền Sumi Native BB v4.1 (Tiền Khỏe/Duy Trì, EM03 ≥ -0.05, không FOMO ≥82, Node 0..3 trên SMA50) + Bước 2 kích hoạt M2 Vượt Cản LVN (↔ QMV Signal 4) hoặc M3 Retest Flip-Zone ≤2 chạm tiết cung 2A-2 (↔ QMV Signal 3) với R:R ≥ 1.2',
   },
   {
     mode: 'stealth_accum',
@@ -1777,6 +1777,33 @@ export const StockScreenerTab: React.FC = () => {
                                 : row.nativeBbStatus === 'TienBaoHoa'
                                   ? 'Bão hòa'
                                   : 'Yếu'}
+                          </span>
+                        )}
+                        {row.v4BuySignalKind === 'm2_breakout_lvn' && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-bold"
+                            style={{ backgroundColor: 'rgba(5, 150, 105, 0.22)', color: '#10B981' }}
+                            title={`★ M2 · Vượt Cản LVN (Tương ứng QMV Signal 4)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
+                          >
+                            M2
+                          </span>
+                        )}
+                        {row.v4BuySignalKind === 'm3_flip_retest' && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-bold"
+                            style={{ backgroundColor: 'rgba(2, 132, 199, 0.22)', color: '#38BDF8' }}
+                            title={`★ M3 · Retest Flip-Zone Tiết Cung 2A-2 (Tương ứng QMV Signal 3)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
+                          >
+                            M3
+                          </span>
+                        )}
+                        {row.v4BuySignalKind === 'watch_m1_support' && (
+                          <span
+                            className="px-1 py-0 rounded text-[8.5px] font-semibold"
+                            style={{ backgroundColor: 'rgba(148, 163, 184, 0.16)', color: '#94A3B8' }}
+                            title="◇ Nền M1 · Quan sát hộp đi ngang (Tương ứng QMV Signal 1–2)"
+                          >
+                            M1
                           </span>
                         )}
                         {row.nativeBbSupplyDryup && (
