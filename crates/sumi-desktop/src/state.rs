@@ -170,6 +170,8 @@ pub struct AppState {
     pub analog_cache_epoch: AtomicU64,
     /// Warm in-RAM cache for Yumeko auxiliary maps & pre-evaluated VN screener snapshots (`BUG-V32-010`).
     pub screener_cache: Arc<std::sync::RwLock<crate::commands::scanner::ScreenerRuntimeCache>>,
+    /// Sub-millisecond (`< 0.05 ms`) causal `PIT DT1/DT2/DT3 + U4` & `ICB` sector taxonomy cache (`Upg-5b`).
+    pub pit_tier_cache: Arc<sumi_data::PitUniverseTierCache>,
     /// Queued cold-start deep-link (`sumi://...`) held until React mounts and drains it (`W6-01`).
     pub pending_deeplink: std::sync::Mutex<Option<crate::deeplink::DeepLinkPayload>>,
     /// Flipped to `true` once the frontend attaches its `sumi:deeplink` listener and calls `take_pending_deeplink`.
@@ -334,6 +336,7 @@ impl AppState {
             screener_cache: Arc::new(std::sync::RwLock::new(
                 crate::commands::scanner::ScreenerRuntimeCache::default(),
             )),
+            pit_tier_cache: sumi_data::PitUniverseTierCache::global(),
             pending_deeplink: std::sync::Mutex::new(None),
             frontend_ready: AtomicBool::new(false),
             agent_acp_worker,

@@ -765,6 +765,22 @@ struct VndFinancialStatementRowDto {
 struct VndStockMetaDto {
     code: String,
     floor: Option<String>,
+    #[serde(
+        default,
+        alias = "industryCode",
+        alias = "icbCodeLv4",
+        alias = "icbCodeLv2",
+        alias = "icb_code"
+    )]
+    icb_code: Option<String>,
+    #[serde(
+        default,
+        alias = "industryName",
+        alias = "icbNameVi",
+        alias = "vietnameseName",
+        alias = "icb_name"
+    )]
+    icb_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -949,6 +965,7 @@ pub async fn sync_pit_bctc_online(
     )
     .await
     {
+        let mut icb_updates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
         for s in stocks_page.data {
             let sym = s.code.trim().to_ascii_uppercase();
             if is_etf_or_non_equity_code(&sym) {
@@ -957,9 +974,17 @@ pub async fn sync_pit_bctc_online(
             if let Some(fl) = s.floor {
                 let ex = normalize_exchange_alias(&fl);
                 if matches!(ex.as_str(), "HOSE" | "HNX" | "UPCOM") {
+                    if s.icb_code.as_ref().is_some_and(|c| !c.trim().is_empty())
+                        || s.icb_name.as_ref().is_some_and(|n| !n.trim().is_empty())
+                    {
+                        icb_updates.push((ex.clone(), sym.clone(), s.icb_code, s.icb_name));
+                    }
                     sym_to_ex.entry(sym).or_insert(ex);
                 }
             }
+        }
+        if !icb_updates.is_empty() {
+            let _ = store.enrich_vn_symbols_icb_metadata(&icb_updates);
         }
     }
 

@@ -370,6 +370,10 @@ pub(crate) fn synthesize_fallback_symbol(key: &SymbolKey) -> ResolvedSymbol {
         earnings_release_date: None,
         founded: None,
         business_description: None,
+        icb_code: None,
+        icb_name: None,
+        qmv_sector: None,
+        qmv_sector_group: None,
     }
 }
 
@@ -414,6 +418,10 @@ pub(crate) fn synthesize_expression_symbol(parsed: &ParsedExpression) -> Resolve
         earnings_release_date: None,
         founded: None,
         business_description: None,
+        icb_code: None,
+        icb_name: None,
+        qmv_sector: None,
+        qmv_sector_group: None,
     }
 }
 

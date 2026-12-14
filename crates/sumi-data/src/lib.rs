@@ -19,6 +19,7 @@ pub mod logging;
 pub mod paths;
 pub mod personal_gateway;
 pub mod pit_bctc_importer;
+pub mod pit_tier_cache;
 pub mod pit_valuation;
 pub mod prewarm;
 pub mod provider;
@@ -69,6 +70,7 @@ pub use pit_bctc_importer::{
     merge_append_only_pit_csv_rows, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
     splice_and_enrich_incremental_pit_bctc, sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
 };
+pub use pit_tier_cache::{PitUniverseTierCache, sector_group_for_sector, sqlite_family_mtime_ms};
 pub use pit_valuation::{
     PitLiveValuationSnapshot, SourcedDailyBar, compute_clamped_ttm_minority_leakage_pct,
     compute_pit_split_adjusted_live_valuation,

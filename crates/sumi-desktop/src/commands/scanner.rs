@@ -258,6 +258,12 @@ pub struct ScreenerRowDto {
     pub minority_leakage_pct: Option<f64>,
     #[serde(default)]
     pub valuation_anomaly_flag: bool,
+    #[serde(default)]
+    pub dechow_f_score: Option<f64>,
+    #[serde(default)]
+    pub altman_z_double_prime: Option<f64>,
+    #[serde(default)]
+    pub forensic_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -407,6 +413,7 @@ struct CachedSymbolScanEntry {
     sym_key: SymbolKey,
     description_upper: String,
     eff_sg: QmvSectorGroup,
+    eff_sector: QmvSector,
     eff_mt: QmvMoneyTier,
     p_tier: QmvPriceTier,
     d1_regime: MarketRegime,
@@ -418,6 +425,13 @@ struct CachedSymbolScanEntry {
     base_row: ScreenerRowDto,
 }
 
+type PersistedSymbolTaxonomyTuple = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 struct CachedScreenerAuxMaps {
     as_of_key: String,
     replay_cutoff_ms: Option<i64>,
@@ -426,6 +440,7 @@ struct CachedScreenerAuxMaps {
     created_at: Instant,
     local_funda_map: HashMap<String, FundamentalSnapshot>,
     raw_unadj_map: HashMap<String, f64>,
+    symbol_taxonomy_map: HashMap<String, PersistedSymbolTaxonomyTuple>,
     pit_bctc_map: HashMap<String, Vec<PitFundamentalObs>>,
     pit_enriched_map: HashMap<String, Vec<EnrichedPitQuarterRow>>,
     vni_candles: Vec<Candle>,
@@ -433,6 +448,44 @@ struct CachedScreenerAuxMaps {
     yumeko_qmv_map: HashMap<String, QmvScreenerSnapshotDto>,
     yumeko_div_map: HashMap<String, DivisionSymbolEntryDto>,
     yumeko_safety_map: HashMap<String, CorporateSafetyAuditDto>,
+}
+
+fn resolve_screener_symbol_taxonomy(
+    sym_up: &str,
+    prof_opt: Option<&sumi_core::scanner::QmvSymbolProfile>,
+    persisted_tax: Option<&PersistedSymbolTaxonomyTuple>,
+    div_opt: Option<&DivisionSymbolEntryDto>,
+) -> (QmvSectorGroup, QmvSector) {
+    if let Some(p) = prof_opt {
+        return (p.sector_group, p.sector);
+    }
+    if let Some((icb_code, icb_name, qmv_sec, qmv_sg)) = persisted_tax {
+        if let Some(sec) = qmv_sec.as_deref().and_then(QmvSector::parse_str) {
+            let sg = qmv_sg
+                .as_deref()
+                .and_then(QmvSectorGroup::parse_str)
+                .unwrap_or_else(|| sumi_data::sector_group_for_sector(sec));
+            return (sg, sec);
+        }
+        if let Some(pair) =
+            sumi_core::scanner::map_icb_to_qmv_sector(icb_code.as_deref(), icb_name.as_deref())
+        {
+            return pair;
+        }
+    }
+    if let Some(d) = div_opt {
+        if let Some(sec) = d.qmv_sector_code.as_deref().and_then(QmvSector::parse_str) {
+            let sg = QmvSectorGroup::parse_str(&d.sector_group_code)
+                .unwrap_or_else(|| sumi_data::sector_group_for_sector(sec));
+            return (sg, sec);
+        }
+        if let Some(pair) =
+            sumi_core::scanner::map_icb_to_qmv_sector(d.icb_code.as_deref(), d.icb_name.as_deref())
+        {
+            return pair;
+        }
+    }
+    resolve_vn_sector_and_group(sym_up)
 }
 
 struct CachedUniverseSnapshot {
@@ -561,7 +614,14 @@ fn load_or_build_aux_maps(
     }
 
     let (
-        (local_funda_map, raw_unadj_map, pit_bctc_map, pit_enriched_map, vni_candles),
+        (
+            local_funda_map,
+            raw_unadj_map,
+            symbol_taxonomy_map,
+            pit_bctc_map,
+            pit_enriched_map,
+            vni_candles,
+        ),
         (yumeko_val_map, yumeko_qmv_map),
         yumeko_div_map,
         yumeko_safety_map,
@@ -571,6 +631,7 @@ fn load_or_build_aux_maps(
             let unadj = store
                 .load_vn_unadjusted_close_map(replay_cutoff_ms)
                 .unwrap_or_default();
+            let sym_tax = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
             let pit_enriched = store
                 .load_all_enriched_pit_quarterly_fundamentals()
                 .unwrap_or_default();
@@ -617,7 +678,7 @@ fn load_or_build_aux_maps(
                         .collect()
                 })
                 .unwrap_or_default();
-            (funda, unadj, pit_map, pit_enriched, vni_cs)
+            (funda, unadj, sym_tax, pit_map, pit_enriched, vni_cs)
         });
         let h_val_qmv = s.spawn(|| {
             let val = bridge
@@ -654,6 +715,7 @@ fn load_or_build_aux_maps(
         created_at: Instant::now(),
         local_funda_map,
         raw_unadj_map,
+        symbol_taxonomy_map,
         pit_bctc_map,
         pit_enriched_map,
         vni_candles,
@@ -676,6 +738,7 @@ struct UniverseSymbolSeriesItem {
     splits_sourced: Vec<SourcedDailyBar>,
     unadj_sourced: Vec<SourcedDailyBar>,
     eff_sg: QmvSectorGroup,
+    eff_sector: QmvSector,
     eff_mt: QmvMoneyTier,
 }
 
@@ -809,6 +872,7 @@ fn build_universe_snapshot(
                     let candles = &item.candles;
                     let unadj_candles = &item.unadj_candles;
                     let eff_sg = &item.eff_sg;
+                    let eff_sector = &item.eff_sector;
                     let eff_mt = &item.eff_mt;
                     let last_idx = candles.len() - 1;
                     let ticker_str = sym_key.ticker();
@@ -943,7 +1007,6 @@ fn build_universe_snapshot(
                         .collect();
 
                     let prof = lookup_qmv_profile(&sym_key.symbol);
-                    let (_, fallback_sector) = resolve_vn_sector_and_group(&sym_key.symbol);
                     let pbb = sumi_core::scanner::compute_proxy_bb_series(candles);
                     let qmv_flow_z50_t05 = pbb.z50_at(last_idx, BBHorizon::T05);
                     let qmv_flow_z50_t20 = pbb.z50_at(last_idx, BBHorizon::T20);
@@ -994,28 +1057,54 @@ fn build_universe_snapshot(
                         })
                     });
 
-                    let (safety_passed, safety_summary, beneish_m_score, beneish_manipulator_risk) =
-                        if let Some(sf) = safety_opt {
-                            let sum = if !sf.anti_delisting.passed {
-                                sf.anti_delisting
-                                    .failed_reasons
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "Vi phạm Không được chết".to_owned())
-                            } else if sf.beneish.zone == BeneishZone::ManipulationRisk {
-                                "Cảnh báo M-Score > -1.78".to_owned()
-                            } else {
-                                "Đạt chuẩn an toàn".to_owned()
-                            };
-                            (
-                                Some(sf.anti_delisting.passed),
-                                Some(sum),
-                                sf.beneish.m_score,
-                                sf.beneish.zone == BeneishZone::ManipulationRisk,
-                            )
+                    let (
+                        safety_passed,
+                        safety_summary,
+                        beneish_m_score,
+                        beneish_manipulator_risk,
+                        dechow_f_score,
+                        altman_z_double_prime,
+                        forensic_tier,
+                    ) = if let Some(sf) = safety_opt {
+                        let sum = if !sf.anti_delisting.passed {
+                            sf.anti_delisting
+                                .failed_reasons
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "Vi phạm Không được chết".to_owned())
+                        } else if sf.beneish.zone == BeneishZone::ManipulationRisk {
+                            "Cảnh báo M-Score > -1.78".to_owned()
+                        } else if sf.forensic_tier == "severe" || sf.forensic_tier == "watch" {
+                            "Theo dõi Pháp y BCTC".to_owned()
                         } else {
-                            (None, None, None, false)
+                            "Đạt chuẩn an toàn".to_owned()
                         };
+                        (
+                            Some(sf.anti_delisting.passed),
+                            Some(sum),
+                            sf.beneish.m_score,
+                            sf.beneish.zone == BeneishZone::ManipulationRisk,
+                            sf.dechow_f_score,
+                            sf.altman_z_double_prime,
+                            Some(sf.forensic_tier.clone()),
+                        )
+                    } else {
+                        let fallback_tier = (!blind_masked).then(|| {
+                            if sumi_core::scanner::is_forensic_exempt_financial_icb(
+                                None,
+                                None,
+                                Some(*eff_sector),
+                                &sym_up,
+                            ) {
+                                "exempt_financial".to_owned()
+                            } else if minority_leakage_pct.is_some_and(|l| l >= 30.0) {
+                                "watch".to_owned()
+                            } else {
+                                "clean".to_owned()
+                            }
+                        });
+                        (None, None, None, false, None, None, fallback_tier)
+                    };
 
                     let mtf_w_d = is_bullish_or_pullback_regime(weekly_reg)
                         && is_bullish_or_pullback_regime(scan_row.regime);
@@ -1245,14 +1334,11 @@ fn build_universe_snapshot(
                         selected_signal_value: None,
                         last_timestamp_ms: scan_row.last_timestamp.saturating_mul(1_000),
                         qmv_sector_group: eff_sg.code().to_owned(),
-                        qmv_sector: prof
-                            .map_or_else(|| fallback_sector.code(), |p| p.sector.code())
-                            .to_owned(),
+                        qmv_sector: eff_sector.code().to_owned(),
                         qmv_sector_label: if blind_masked {
                             "Ẩn ngành (Luyện mù)".to_owned()
                         } else {
-                            prof.map_or_else(|| fallback_sector.label_vi(), |p| p.sector.label_vi())
-                                .to_owned()
+                            eff_sector.label_vi().to_owned()
                         },
                         money_tier: eff_mt.code().to_owned(),
                         in_qmv30: !blind_masked && prof.is_some_and(|p| p.in_qmv30),
@@ -1307,12 +1393,16 @@ fn build_universe_snapshot(
                         v4_causal_rr,
                         minority_leakage_pct,
                         valuation_anomaly_flag,
+                        dechow_f_score,
+                        altman_z_double_prime,
+                        forensic_tier,
                     };
 
                     local.push(CachedSymbolScanEntry {
                         sym_key: sym_key.clone(),
                         description_upper: description.to_ascii_uppercase(),
                         eff_sg: *eff_sg,
+                        eff_sector: *eff_sector,
                         eff_mt: *eff_mt,
                         p_tier,
                         d1_regime: scan_row.regime,
@@ -1464,7 +1554,9 @@ pub async fn run_stock_screener(
                         if h.market_type == "index"
                             || h.market_type == "futures"
                             || h.symbol.ends_with("F1!")
+                            || h.symbol.starts_with("VN30F")
                             || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+                            || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&h.symbol)
                         {
                             return false;
                         }
@@ -1667,14 +1759,13 @@ pub async fn run_stock_screener(
                     }
                     let sym_up = sym_key.symbol.to_ascii_uppercase();
                     let prof_opt = lookup_qmv_profile(&sym_up);
-                    let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
                     let div_opt = aux.yumeko_div_map.get(&sym_up);
-                    let eff_sg = prof_opt
-                        .map(|p| p.sector_group)
-                        .or_else(|| {
-                            div_opt.and_then(|d| QmvSectorGroup::parse_str(&d.sector_group_code))
-                        })
-                        .unwrap_or(fallback_sg);
+                    let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
+                        &sym_up,
+                        prof_opt,
+                        aux.symbol_taxonomy_map.get(&sym_up),
+                        div_opt,
+                    );
                     let mut eff_mt = prof_opt
                         .map(|p| p.money_tier)
                         .or_else(|| {
@@ -1723,6 +1814,7 @@ pub async fn run_stock_screener(
                         splits_sourced,
                         unadj_sourced,
                         eff_sg,
+                        eff_sector,
                         eff_mt,
                     });
                 }
@@ -1777,6 +1869,7 @@ pub async fn run_stock_screener(
                         splits_sourced: Vec::new(),
                         unadj_sourced: Vec::new(),
                         eff_sg: QmvSectorGroup::Group2OperatingCycle,
+                        eff_sector: QmvSector::OtherCyclical,
                         eff_mt: QmvMoneyTier::Dt2,
                     });
                 }
@@ -1806,14 +1899,15 @@ pub async fn run_stock_screener(
                     }
                     let sym_up = sym_key.symbol.to_ascii_uppercase();
                     let prof_opt = lookup_qmv_profile(&sym_up);
-                    let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
                     let div_opt = aux_opt.as_ref().and_then(|a| a.yumeko_div_map.get(&sym_up));
-                    let eff_sg = prof_opt
-                        .map(|p| p.sector_group)
-                        .or_else(|| {
-                            div_opt.and_then(|d| QmvSectorGroup::parse_str(&d.sector_group_code))
-                        })
-                        .unwrap_or(fallback_sg);
+                    let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
+                        &sym_up,
+                        prof_opt,
+                        aux_opt
+                            .as_ref()
+                            .and_then(|a| a.symbol_taxonomy_map.get(&sym_up)),
+                        div_opt,
+                    );
                     let mut eff_mt = prof_opt
                         .map(|p| p.money_tier)
                         .or_else(|| {
@@ -1861,6 +1955,7 @@ pub async fn run_stock_screener(
                         splits_sourced,
                         unadj_sourced,
                         eff_sg,
+                        eff_sector,
                         eff_mt,
                     });
                 }
@@ -1997,7 +2092,7 @@ pub async fn run_stock_screener(
                 continue;
             }
             if let Some(sec) = sector_target
-                && prof_opt.is_none_or(|p| p.sector != sec)
+                && entry.eff_sector != sec
             {
                 continue;
             }
@@ -2600,5 +2695,26 @@ mod tests {
 
         cache.clear();
         assert_eq!(cached_pit_breadth_above_sma50_pct(&cache, None), None);
+    }
+
+    #[test]
+    fn resolve_screener_symbol_taxonomy_maps_non_profile_symbols_for_stage2a_sector_filter() {
+        // `ACC` is outside `QMV_SYMBOL_PROFILES` (`lookup_qmv_profile("ACC") == None`)
+        assert!(lookup_qmv_profile("ACC").is_none());
+        let (sg, sec) = resolve_screener_symbol_taxonomy("ACC", None, None, None);
+        assert_eq!(sg, QmvSectorGroup::Group1FinancialLeverage);
+        assert_eq!(sec, QmvSector::ConstructionSteel);
+
+        // Persisted `ResolvedSymbol` ICB L4 (`8355`) overrides unknown ticker `NEWBANK`
+        let persisted = (
+            Some("8355".to_owned()),
+            Some("Ngân hàng".to_owned()),
+            None,
+            None,
+        );
+        let (sg_b, sec_b) =
+            resolve_screener_symbol_taxonomy("NEWBANK", None, Some(&persisted), None);
+        assert_eq!(sg_b, QmvSectorGroup::Group1FinancialLeverage);
+        assert_eq!(sec_b, QmvSector::Banking);
     }
 }

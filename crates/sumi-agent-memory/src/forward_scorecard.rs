@@ -16,15 +16,13 @@ use sumi_core::backtest::{
     AutonomousSimConfig, AutonomousSymbolInput, AutonomousTraderSim, PitFundamentalObs,
     QmvRealDailyObs,
 };
-use sumi_core::fox_dna::{
-    apply_live_cand_q_gates_to_diagnosis, evaluate_qmv_pa_unified_diagnosis_with_unadjusted,
-};
+use sumi_core::fox_dna::apply_live_cand_q_gates_to_diagnosis;
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
     MarketExposureCeiling, PitQuarterConfig, PitUniverseFeedInput, QmvMoneyTier, QmvSector,
     QmvSectorGroup, QmvUniverseSymbolFeed, compute_qmv_topdown_radar_with_vnindex,
-    lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
+    lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, SeriesKey, SqliteMarketStore, SymbolKey,
@@ -359,7 +357,8 @@ impl SumiAgentMemoryStore {
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            let (sg, sec) = resolve_vn_sector_and_group(&s.symbol);
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            let (sg, sec) = tier_cache.resolve_symbol_sector(Some(market_store), &s.symbol, None);
             let mut eff_tier = prof_opt.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             if let Some(rpx) = raw_px
                 && rpx > 0.0
@@ -655,16 +654,24 @@ impl SumiAgentMemoryStore {
                 "HNX" => 0.10,
                 _ => 0.07,
             };
-            let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
-                Some(item.symbol.as_str()),
-                &item.candles,
-                (!item.raw_candles.is_empty()).then_some(item.raw_candles.as_slice()),
-                Some(vni_candles.as_slice()),
-                item.raw_px,
-                lim_pct,
-                Some(item.tier),
-                false,
-            ) else {
+            let (_, item_sector) = sumi_data::PitUniverseTierCache::global().resolve_symbol_sector(
+                Some(market_store),
+                &item.symbol,
+                None,
+            );
+            let Some(mut diag) =
+                sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+                    Some(item.symbol.as_str()),
+                    &item.candles,
+                    (!item.raw_candles.is_empty()).then_some(item.raw_candles.as_slice()),
+                    Some(vni_candles.as_slice()),
+                    item.raw_px,
+                    lim_pct,
+                    Some(item.tier),
+                    Some(item_sector),
+                    false,
+                )
+            else {
                 continue;
             };
 
@@ -1053,15 +1060,39 @@ impl SumiAgentMemoryStore {
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
-        let prof = lookup_qmv_profile(&sym.symbol);
-        let known_tier = prof.map(|p| p.money_tier);
         let is_deriv = sym.symbol.starts_with("VN30F");
+        let tier_cache = sumi_data::PitUniverseTierCache::global();
+        let known_tier = if is_deriv {
+            None
+        } else {
+            let cut_sec = cutoff_ms.unwrap_or(sym_last.timestamp).div_euclid(1_000);
+            Some(
+                tier_cache
+                    .resolve_pit_tier_fast(
+                        Some(market_store),
+                        &sym.symbol,
+                        if as_of_date.is_some() {
+                            Some(cut_sec)
+                        } else {
+                            None
+                        },
+                        raw_px,
+                        lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier),
+                    )
+                    .0,
+            )
+        };
+        let known_sector = (!is_deriv).then(|| {
+            tier_cache
+                .resolve_symbol_sector(Some(market_store), &sym.symbol, None)
+                .1
+        });
         let lim_pct = match sym.exchange.as_str() {
             "UPCOM" => 0.15,
             "HNX" if !is_deriv => 0.10,
             _ => 0.07,
         };
-        let mut diag = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+        let mut diag = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
             Some(sym.symbol.as_str()),
             &candles,
             (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
@@ -1069,6 +1100,7 @@ impl SumiAgentMemoryStore {
             raw_px,
             lim_pct,
             known_tier,
+            known_sector,
             is_deriv,
         )
         .ok_or_else(|| {
@@ -1414,7 +1446,8 @@ impl SumiAgentMemoryStore {
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            let (sg, sec) = resolve_vn_sector_and_group(&s.symbol);
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            let (sg, sec) = tier_cache.resolve_symbol_sector(Some(market_store), &s.symbol, None);
             let mut eff_tier = prof_opt.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             if let Some(rpx) = raw_px
                 && rpx > 0.0

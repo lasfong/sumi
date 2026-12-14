@@ -10,7 +10,7 @@ use sumi_yumeko_bridge::{
     BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
     ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, NativeBbV41ChartPointDto,
     QmvRealChartSeriesDto, ResearchExportVerificationDto, TopDownSymbolContextDto,
-    YumekoBridgeStatus, YumekoReadOnlyBridge, evaluate_kt01_gate_with_macro_and_pit_context,
+    YumekoBridgeStatus, YumekoReadOnlyBridge, evaluate_kt01_gate_with_store_and_pit_context,
     export_kt01_verdict_to_disk, list_exported_verdicts,
 };
 use tauri::State;
@@ -569,7 +569,8 @@ pub async fn yumeko_export_kt01_verdict(
             _ => None,
         };
 
-        let verdict = evaluate_kt01_gate_with_macro_and_pit_context(
+        let verdict = evaluate_kt01_gate_with_store_and_pit_context(
+            Some(&store),
             &canonical_ticker,
             &daily_bars,
             hourly_bars.as_deref(),

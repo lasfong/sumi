@@ -26,7 +26,7 @@ use sumi_data::{
 };
 use sumi_yumeko_bridge::{
     ExportedVerdictReceipt, KT01GateVerdictV1, TopDownSymbolContextDto, YumekoReadOnlyBridge,
-    evaluate_kt01_gate_with_macro_and_pit_context, export_kt01_verdict_to_disk,
+    evaluate_kt01_gate_with_store_and_pit_context, export_kt01_verdict_to_disk,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,7 +324,8 @@ pub fn analyze_kt01_headless(
         _ => None,
     };
 
-    let verdict = evaluate_kt01_gate_with_macro_and_pit_context(
+    let verdict = evaluate_kt01_gate_with_store_and_pit_context(
+        store.as_ref(),
         &sym.ticker(),
         &daily_bars,
         hourly_bars.as_deref(),

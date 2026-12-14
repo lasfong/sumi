@@ -772,6 +772,15 @@ pub struct ResolvedSymbol {
     pub founded: Option<u16>,
     #[serde(default)]
     pub business_description: Option<String>,
+    /// `Upg-5`: Structural ICB Level 2–4 metadata persisted inside `symbols.metadata_json` (`0` SQLite DDL changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icb_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icb_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qmv_sector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qmv_sector_group: Option<String>,
 }
 
 impl ResolvedSymbol {
@@ -879,6 +888,10 @@ impl ResolvedSymbol {
                 .then_some(info.earnings_release_date),
             founded: (info.founded > 0).then_some(info.founded),
             business_description: non_empty(info.business_description.as_str()),
+            icb_code: None,
+            icb_name: None,
+            qmv_sector: None,
+            qmv_sector_group: None,
         }
     }
 
@@ -985,6 +998,10 @@ impl ResolvedSymbol {
             earnings_release_date: None,
             founded: None,
             business_description: None,
+            icb_code: None,
+            icb_name: None,
+            qmv_sector: None,
+            qmv_sector_group: None,
         }
     }
 

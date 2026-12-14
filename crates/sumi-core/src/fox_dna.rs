@@ -38,7 +38,7 @@ use crate::indicators::volume_profile::compute_causal_rolling_vp60_at;
 use crate::model::Candle;
 use crate::scanner::qmv_breadth::MarketExposureCeiling;
 use crate::scanner::qmv_universe::{
-    QmvMoneyTier, QmvSectorGroup, lookup_qmv_profile, resolve_vn_sector_and_group,
+    QmvMoneyTier, QmvSector, QmvSectorGroup, lookup_qmv_profile, resolve_vn_sector_and_group,
 };
 
 /// Behavioral personality archetype of an instrument (`Hồ sơ Tính nết Cáo — Fox DNA`).
@@ -455,13 +455,43 @@ pub fn compute_fox_dna_profile_for_symbol(
     venue_limit_pct: f64,
     known_money_tier: Option<QmvMoneyTier>,
 ) -> FoxDnaProfile {
+    compute_fox_dna_profile_with_taxonomy(
+        symbol_opt,
+        candles,
+        vnindex_candles,
+        unadjusted_close_vnd,
+        venue_limit_pct,
+        known_money_tier,
+        None,
+    )
+}
+
+/// Computes `FoxDnaProfile` with explicit Point-in-Time `known_money_tier` and structural `known_sector`
+/// (`Upg-5b`). When `symbol_opt.is_none()` (Blind Drill / `SUMI_BLIND_LOCK=1`), `sector_code` is strictly
+/// masked to `None` to prevent identity leakage.
+#[must_use]
+pub fn compute_fox_dna_profile_with_taxonomy(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    vnindex_candles: Option<&[Candle]>,
+    unadjusted_close_vnd: Option<f64>,
+    venue_limit_pct: f64,
+    known_money_tier: Option<QmvMoneyTier>,
+    known_sector: Option<QmvSector>,
+) -> FoxDnaProfile {
     let qmv_prof = if known_money_tier.is_some() {
         None
     } else {
         symbol_opt.and_then(lookup_qmv_profile)
     };
     let resolved_tier = known_money_tier.or_else(|| qmv_prof.map(|p| p.money_tier));
-    let sector_code = qmv_prof.map(|p| p.sector.code().to_owned());
+    let sector_code = if symbol_opt.is_none() {
+        None
+    } else if let Some(sec) = known_sector.filter(|s| *s != QmvSector::MarketIndex) {
+        Some(sec.code().to_owned())
+    } else {
+        qmv_prof.map(|p| p.sector.code().to_owned())
+    };
 
     let n = candles.len();
     if n < 25 {
@@ -1020,6 +1050,34 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
     known_money_tier: Option<QmvMoneyTier>,
     is_derivatives_t0: bool,
 ) -> Option<QmvPaUnifiedDiagnosis> {
+    evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+        symbol_opt,
+        candles,
+        raw_unadjusted_candles,
+        vnindex_candles,
+        unadjusted_close_vnd,
+        venue_limit_pct,
+        known_money_tier,
+        None,
+        is_derivatives_t0,
+    )
+}
+
+/// Evaluates the full Unified `QMV × Medio × Nukida` Diagnosis with explicit Point-in-Time
+/// `known_money_tier` and structural `known_sector` (`Upg-5b`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    vnindex_candles: Option<&[Candle]>,
+    unadjusted_close_vnd: Option<f64>,
+    venue_limit_pct: f64,
+    known_money_tier: Option<QmvMoneyTier>,
+    known_sector: Option<QmvSector>,
+    is_derivatives_t0: bool,
+) -> Option<QmvPaUnifiedDiagnosis> {
     if candles.is_empty() {
         return None;
     }
@@ -1038,13 +1096,14 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
             .map(|c| c.close)
             .filter(|v| v.is_finite() && *v > 0.0)
     });
-    let mut fox_dna = compute_fox_dna_profile_for_symbol(
+    let mut fox_dna = compute_fox_dna_profile_with_taxonomy(
         symbol_opt,
         candles,
         vnindex_candles,
         eff_unadj_close,
         venue_limit_pct,
         known_money_tier,
+        known_sector,
     );
     if is_derivatives_t0 {
         fox_dna.is_bo_cung_manipulated = false;

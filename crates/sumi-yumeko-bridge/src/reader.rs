@@ -2142,8 +2142,9 @@ fn fiscal_period_conservative_release_date(year: i32, quarter: i32) -> String {
         return format!("{:04}-03-31", year + 1);
     }
     let pe = fiscal_period_end_date(year, quarter);
+    let lag_days = if quarter == 2 { 60 } else { 45 };
     if let Ok(d) = NaiveDate::parse_from_str(&pe, "%Y-%m-%d")
-        && let Some(lagged) = d.checked_add_days(chrono::Days::new(45))
+        && let Some(lagged) = d.checked_add_days(chrono::Days::new(lag_days))
     {
         return lagged.format("%Y-%m-%d").to_string();
     }
@@ -3094,6 +3095,16 @@ mod tests {
             .map(|v| v.period.as_str())
             .collect();
         assert_eq!(periods_jun, vec!["Q1/2026", "Q4/2025"]);
+
+        // 4. Q2 semi-annual review statutory `+60d` parity (`2025-06-30 + 60d = 2025-08-29`) when `content_date` is NULL
+        assert_eq!(
+            fiscal_period_conservative_release_date(2025, 2),
+            "2025-08-29"
+        );
+        assert_eq!(
+            fiscal_period_conservative_release_date(2025, 3),
+            "2025-11-14"
+        );
     }
 
     #[test]

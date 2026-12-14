@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,14 @@ use crate::types::{
 };
 
 const SCHEMA_VERSION: i32 = 4;
+
+/// `(icb_code, icb_name, qmv_sector, qmv_sector_group)` persisted inside `symbols.metadata_json`.
+pub type PersistedSymbolTaxonomyTuple = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// Cached fundamental snapshot for an instrument (`fundamentals` table, Wave 4).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1685,12 +1694,43 @@ impl SqliteMarketStore {
     }
 
     /// Persists resolved instrument metadata for instant offline resolution & search.
+    ///
+    /// Preserves any existing structural ICB taxonomy fields (`icb_code, icb_name, qmv_sector, qmv_sector_group`)
+    /// inside `symbols.metadata_json` on `ON CONFLICT(exchange, symbol)` when TradingView re-resolves
+    /// metadata without ICB fields (`Upg-5`, `0` physical SQLite DDL changes).
     pub fn upsert_symbol(&self, resolved: &ResolvedSymbol) -> Result<()> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
-        let json = serde_json::to_string(resolved)?;
+        let mut merged = resolved.clone();
+        if (merged.icb_code.is_none()
+            || merged.icb_name.is_none()
+            || merged.qmv_sector.is_none()
+            || merged.qmv_sector_group.is_none())
+            && let Some(prev_json) = conn
+                .query_row(
+                    "SELECT metadata_json FROM symbols WHERE exchange = ?1 AND symbol = ?2",
+                    params![&resolved.exchange, &resolved.symbol],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            && let Ok(prev) = serde_json::from_str::<ResolvedSymbol>(&prev_json)
+        {
+            if merged.icb_code.is_none() {
+                merged.icb_code = prev.icb_code;
+            }
+            if merged.icb_name.is_none() {
+                merged.icb_name = prev.icb_name;
+            }
+            if merged.qmv_sector.is_none() {
+                merged.qmv_sector = prev.qmv_sector;
+            }
+            if merged.qmv_sector_group.is_none() {
+                merged.qmv_sector_group = prev.qmv_sector_group;
+            }
+        }
+        let json = serde_json::to_string(&merged)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             r#"
@@ -1708,18 +1748,18 @@ impl SqliteMarketStore {
                 updated_at_ms = excluded.updated_at_ms
             "#,
             params![
-                &resolved.exchange,
-                &resolved.symbol,
-                &resolved.ticker,
-                &resolved.description,
-                &resolved.market_type,
-                &resolved.currency,
+                &merged.exchange,
+                &merged.symbol,
+                &merged.ticker,
+                &merged.description,
+                &merged.market_type,
+                &merged.currency,
                 &json,
                 now_ms,
             ],
         )?;
-        if has_fundamental_fields(resolved) {
-            upsert_fundamental_from_resolved(&conn, resolved, now_ms)?;
+        if has_fundamental_fields(&merged) {
+            upsert_fundamental_from_resolved(&conn, &merged, now_ms)?;
         }
         Ok(())
     }
@@ -3139,6 +3179,8 @@ impl SqliteMarketStore {
 
     /// Bulk-upserts resolved symbols in a single transaction (used by `sync_vn_universe_catalog`
     /// to hydrate ~1,600+ HOSE/HNX/UPCOM instruments cleanly on Clean-Slate machines).
+    ///
+    /// Preserves any existing ICB taxonomy metadata inside `symbols.metadata_json` on conflict (`Upg-5`).
     pub fn upsert_symbols_bulk(&self, symbols: &[ResolvedSymbol]) -> Result<usize> {
         if symbols.is_empty() {
             return Ok(0);
@@ -3149,6 +3191,41 @@ impl SqliteMarketStore {
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tx = conn.transaction()?;
+        type SavedIcbTuple = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut existing_icb: HashMap<(String, String), SavedIcbTuple> = HashMap::new();
+        {
+            let mut q = tx.prepare("SELECT exchange, symbol, metadata_json FROM symbols")?;
+            let rows = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                if let Ok(prev) = serde_json::from_str::<ResolvedSymbol>(&row.2)
+                    && (prev.icb_code.is_some()
+                        || prev.icb_name.is_some()
+                        || prev.qmv_sector.is_some()
+                        || prev.qmv_sector_group.is_some())
+                {
+                    existing_icb.insert(
+                        (row.0, row.1),
+                        (
+                            prev.icb_code,
+                            prev.icb_name,
+                            prev.qmv_sector,
+                            prev.qmv_sector_group,
+                        ),
+                    );
+                }
+            }
+        }
         let mut written = 0_usize;
         {
             let mut stmt = tx.prepare_cached(
@@ -3166,25 +3243,171 @@ impl SqliteMarketStore {
                 "#,
             )?;
             for sym in symbols {
-                let meta_json = serde_json::to_string(sym)?;
+                let mut merged = sym.clone();
+                if let Some((ic, iname, qs, qsg)) =
+                    existing_icb.get(&(sym.exchange.clone(), sym.symbol.clone()))
+                {
+                    if merged.icb_code.is_none() {
+                        merged.icb_code.clone_from(ic);
+                    }
+                    if merged.icb_name.is_none() {
+                        merged.icb_name.clone_from(iname);
+                    }
+                    if merged.qmv_sector.is_none() {
+                        merged.qmv_sector.clone_from(qs);
+                    }
+                    if merged.qmv_sector_group.is_none() {
+                        merged.qmv_sector_group.clone_from(qsg);
+                    }
+                }
+                let meta_json = serde_json::to_string(&merged)?;
                 stmt.execute(params![
-                    &sym.exchange,
-                    &sym.symbol,
-                    &sym.ticker,
-                    &sym.description,
-                    &sym.market_type,
-                    &sym.currency,
+                    &merged.exchange,
+                    &merged.symbol,
+                    &merged.ticker,
+                    &merged.description,
+                    &merged.market_type,
+                    &merged.currency,
                     meta_json,
                     now_ms,
                 ])?;
-                if has_fundamental_fields(sym) {
-                    upsert_fundamental_from_resolved(&tx, sym, now_ms)?;
+                if has_fundamental_fields(&merged) {
+                    upsert_fundamental_from_resolved(&tx, &merged, now_ms)?;
                 }
                 written += 1;
             }
         }
         tx.commit()?;
         Ok(written)
+    }
+
+    /// Loads persisted ICB & QMV taxonomy (`symbol_upper -> (icb_code, icb_name, qmv_sector, qmv_sector_group)`)
+    /// from `symbols.metadata_json` for all HOSE/HNX/UPCOM instruments (`Upg-5`).
+    pub fn load_vn_symbol_taxonomy_map(
+        &self,
+    ) -> Result<HashMap<String, PersistedSymbolTaxonomyTuple>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let mut stmt = conn.prepare(
+            "SELECT symbol, metadata_json FROM symbols WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows.flatten() {
+            if let Ok(parsed) = serde_json::from_str::<ResolvedSymbol>(&row.1)
+                && (parsed.icb_code.is_some()
+                    || parsed.icb_name.is_some()
+                    || parsed.qmv_sector.is_some()
+                    || parsed.qmv_sector_group.is_some())
+            {
+                out.insert(
+                    row.0.trim().to_ascii_uppercase(),
+                    (
+                        parsed.icb_code,
+                        parsed.icb_name,
+                        parsed.qmv_sector,
+                        parsed.qmv_sector_group,
+                    ),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Enriches `symbols.metadata_json` for HOSE/HNX/UPCOM equities with structural ICB Level 2–4
+    /// codes, names, and mapped QMV sector taxonomy (`0` SQLite DDL changes).
+    pub fn enrich_vn_symbols_icb_metadata(
+        &self,
+        entries: &[(String, String, Option<String>, Option<String>)],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tx = conn.transaction()?;
+        let mut updated = 0_usize;
+        {
+            let mut sel = tx.prepare_cached(
+                "SELECT metadata_json FROM symbols WHERE exchange = ?1 AND symbol = ?2",
+            )?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE symbols SET metadata_json = ?1, updated_at_ms = ?2 WHERE exchange = ?3 AND symbol = ?4",
+            )?;
+            for (ex_raw, sym_raw, icb_code_opt, icb_name_opt) in entries {
+                let ex = crate::types::normalize_exchange_alias(ex_raw);
+                let sym = sym_raw.trim().to_ascii_uppercase();
+                if ex.is_empty()
+                    || sym.is_empty()
+                    || (icb_code_opt.is_none() && icb_name_opt.is_none())
+                {
+                    continue;
+                }
+                let mapped = sumi_core::scanner::map_icb_to_qmv_sector(
+                    icb_code_opt.as_deref(),
+                    icb_name_opt.as_deref(),
+                );
+                if let Some(meta_str) = sel
+                    .query_row(params![&ex, &sym], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    if let Ok(mut parsed) = serde_json::from_str::<ResolvedSymbol>(&meta_str) {
+                        if let Some(c) = icb_code_opt.as_ref().filter(|s| !s.trim().is_empty()) {
+                            parsed.icb_code = Some(c.trim().to_owned());
+                        }
+                        if let Some(n) = icb_name_opt.as_ref().filter(|s| !s.trim().is_empty()) {
+                            parsed.icb_name = Some(n.trim().to_owned());
+                        }
+                        if let Some((sg, sec)) = mapped {
+                            parsed.qmv_sector = Some(sec.code().to_owned());
+                            parsed.qmv_sector_group = Some(sg.code().to_owned());
+                        }
+                        let next_json = serde_json::to_string(&parsed)?;
+                        updated += upd.execute(params![next_json, now_ms, &ex, &sym])?;
+                    }
+                } else {
+                    let mut synth = ResolvedSymbol::from_cafef_vn_ticker(&ex, &sym, false);
+                    synth.icb_code = icb_code_opt
+                        .as_ref()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    synth.icb_name = icb_name_opt
+                        .as_ref()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    if let Some((sg, sec)) = mapped {
+                        synth.qmv_sector = Some(sec.code().to_owned());
+                        synth.qmv_sector_group = Some(sg.code().to_owned());
+                    }
+                    let next_json = serde_json::to_string(&synth)?;
+                    tx.execute(
+                        r#"
+                        INSERT INTO symbols (
+                            exchange, symbol, ticker, description, market_type, currency, metadata_json, updated_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        "#,
+                        params![
+                            &synth.exchange,
+                            &synth.symbol,
+                            &synth.ticker,
+                            &synth.description,
+                            &synth.market_type,
+                            &synth.currency,
+                            next_json,
+                            now_ms,
+                        ],
+                    )?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Computes EOD freshness across all cached Vietnam `1D` (`splits`) series relative to the
@@ -4761,5 +4984,62 @@ mod tests {
             bad_err.sqlite_error_code(),
             Some(rusqlite::ErrorCode::NotADatabase)
         );
+    }
+
+    #[test]
+    fn upsert_symbol_and_bulk_preserve_icb_taxonomy_with_zero_ddl_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("icb_preserve.db")).unwrap();
+
+        // 1. Verify `symbols` physical table retains exact 8 columns (`Yumeko GATE-ARCH-08` compatibility)
+        let cols: Vec<String> = {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(symbols)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            cols,
+            vec![
+                "exchange",
+                "symbol",
+                "ticker",
+                "description",
+                "market_type",
+                "currency",
+                "metadata_json",
+                "updated_at_ms",
+            ]
+        );
+
+        // 2. Enrich `HOSE:ACC` with ICB L4 `2357` -> `CONSTRUCTION_STEEL` (`GROUP_1`)
+        store
+            .enrich_vn_symbols_icb_metadata(&[(
+                "HOSE".to_owned(),
+                "ACC".to_owned(),
+                Some("2357".to_owned()),
+                Some("Thiết bị, vật liệu xây dựng".to_owned()),
+            )])
+            .unwrap();
+
+        // 3. Subsequent TradingView / CafeF `upsert_symbol` & `upsert_symbols_bulk` WITHOUT ICB fields MUST preserve ICB!
+        let tv_update = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "ACC", false);
+        assert!(tv_update.icb_code.is_none());
+        store.upsert_symbol(&tv_update).unwrap();
+        store.upsert_symbols_bulk(&[tv_update]).unwrap();
+
+        let (resolved, _) = store
+            .get_symbol(&SymbolKey::new("HOSE", "ACC").unwrap())
+            .unwrap()
+            .expect("ACC exists");
+        assert_eq!(resolved.icb_code.as_deref(), Some("2357"));
+        assert_eq!(
+            resolved.icb_name.as_deref(),
+            Some("Thiết bị, vật liệu xây dựng")
+        );
+        assert_eq!(resolved.qmv_sector.as_deref(), Some("CONSTRUCTION_STEEL"));
+        assert_eq!(resolved.qmv_sector_group.as_deref(), Some("GROUP_1"));
     }
 }

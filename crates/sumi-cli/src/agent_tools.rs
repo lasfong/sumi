@@ -29,8 +29,8 @@ use sumi_core::dojo::{
     find_dojo_scenario_cuts,
 };
 use sumi_core::fox_dna::{
-    apply_live_cand_q_gates_to_diagnosis, compute_fox_dna_profile_for_symbol,
-    evaluate_live_u6_pit_bctc_gate_with_context, evaluate_qmv_pa_unified_diagnosis_with_unadjusted,
+    apply_live_cand_q_gates_to_diagnosis, compute_fox_dna_profile_with_taxonomy,
+    evaluate_live_u6_pit_bctc_gate_with_context, evaluate_qmv_pa_unified_diagnosis_with_taxonomy,
     infer_live_equity_money_tier,
 };
 use sumi_core::journal::{
@@ -59,6 +59,13 @@ use crate::engine::default_market_db_path;
 
 /// Strict `< 6 KB` (`6,000` bytes) wire budget for every `Sumi Agent` MCP tool payload.
 pub const MAX_AGENT_MCP_BYTES: usize = 6_000;
+
+#[inline]
+fn is_blind_lock_active() -> bool {
+    std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
 
 // ============================================================================
 // Shared Helpers
@@ -554,7 +561,21 @@ pub fn evaluate_live_nine_ball_snapshot_v2(
             None,
         );
     }
-    if use_historical_pit && let Some(cut_s) = cutoff_sec {
+    let tier_cache = sumi_data::PitUniverseTierCache::global();
+    if let Some(dyn_tiers) = tier_cache.resolve_live_tiers_at(st, cutoff_sec) {
+        for o in &mut owned {
+            if let Some(&(t, _)) = dyn_tiers.get(&o.symbol.to_ascii_uppercase()) {
+                o.tier = t;
+            } else if use_historical_pit {
+                o.tier = QmvMoneyTier::Dt3;
+            }
+            if o.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                && matches!(o.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                o.tier = QmvMoneyTier::Dt3;
+            }
+        }
+    } else if use_historical_pit && let Some(cut_s) = cutoff_sec {
         let pit_feeds: Vec<PitUniverseFeedInput<'_>> = owned
             .iter()
             .map(|o| PitUniverseFeedInput {
@@ -754,10 +775,23 @@ pub fn build_advisor_context_and_diagnosis(
         load_causal_candles(store.as_ref(), &bench_sym, "1D", as_of, 1_000).0
     };
 
-    let known_tier = if blind_mode || is_deriv_t0 {
-        None
+    let blind_masked = blind_mode || is_blind_lock_active();
+    let tier_cache = sumi_data::PitUniverseTierCache::global();
+    let diag_cut_sec = as_of
+        .and_then(vn_as_of_end_of_day_ms)
+        .map(|ms| ms.div_euclid(1_000));
+    let (known_tier, known_sector) = if blind_masked || is_deriv_t0 {
+        (None, None)
     } else {
-        lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier)
+        let (pt, _) = tier_cache.resolve_pit_tier_fast(
+            store.as_ref(),
+            &sym.symbol,
+            diag_cut_sec,
+            unadj_close,
+            None,
+        );
+        let (_, sec) = tier_cache.resolve_symbol_sector(store.as_ref(), &sym.symbol, None);
+        (Some(pt), Some(sec))
     };
 
     let raw_unadj_d1 = if !blind_mode && !is_deriv_t0 && interval_str.eq_ignore_ascii_case("1D") {
@@ -772,14 +806,15 @@ pub fn build_advisor_context_and_diagnosis(
         None
     };
 
-    let mut diag = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
-        (!blind_mode).then_some(sym.symbol.as_str()),
+    let mut diag = evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+        (!blind_masked).then_some(sym.symbol.as_str()),
         &candles,
         raw_unadj_d1.as_deref().map(Vec::as_slice),
         (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
         if blind_mode { None } else { unadj_close },
         if blind_mode { 0.0 } else { limit_pct },
         known_tier,
+        known_sector,
         is_deriv_t0,
     )
     .ok_or_else(|| "Không thể tính chẩn đoán hợp nhất QMV/PA".to_owned())?;
@@ -2288,6 +2323,7 @@ pub fn dispatch_agent_mcp_tool(
                     || s.market_type == "index"
                     || s.symbol.starts_with("VN30F")
                     || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                    || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
                 {
                     continue;
                 }
@@ -2323,8 +2359,19 @@ pub fn dispatch_agent_mcp_tool(
                 };
                 let sym_up = s.symbol.to_ascii_uppercase();
                 let prof = lookup_qmv_profile(&sym_up);
-                let (fallback_grp, _) = resolve_vn_sector_and_group(&sym_up);
                 let div_opt = yumeko_div_map.get(&sym_up);
+                let div_hint = div_opt.map(|d| {
+                    (
+                        d.qmv_sector_code.as_deref(),
+                        d.icb_code.as_deref(),
+                        d.icb_name.as_deref(),
+                    )
+                });
+                let (grp, _) = sumi_data::PitUniverseTierCache::global().resolve_symbol_sector(
+                    Some(&store),
+                    &sym_up,
+                    div_hint,
+                );
                 let raw_px = unadj_map
                     .get(&s.ticker)
                     .or_else(|| unadj_map.get(&sym_up))
@@ -2333,12 +2380,6 @@ pub fn dispatch_agent_mcp_tool(
                     .or_else(|| div_opt.and_then(|d| d.close_vnd));
                 let last_split_px = page.bars.last().map(|b| b.close).unwrap_or(0.0);
                 let eff_px = raw_px.unwrap_or(last_split_px);
-                let grp = prof
-                    .map(|p| sector_group_for_qmv(p.sector))
-                    .or_else(|| {
-                        div_opt.and_then(|d| QmvSectorGroup::parse_str(&d.sector_group_code))
-                    })
-                    .unwrap_or(fallback_grp);
                 let mut tier = prof
                     .map(|p| p.money_tier)
                     .or_else(|| div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code)))
@@ -2376,7 +2417,21 @@ pub fn dispatch_agent_mcp_tool(
                     raw_candles: raw_candles_eff,
                 });
             }
-            if use_historical_pit && let Some(cut_s) = cutoff_sec {
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            if let Some(dyn_tiers) = tier_cache.resolve_live_tiers_at(&store, cutoff_sec) {
+                for o in &mut owned {
+                    if let Some(&(t, _)) = dyn_tiers.get(&o.symbol.to_ascii_uppercase()) {
+                        o.tier = t;
+                    } else if use_historical_pit {
+                        o.tier = QmvMoneyTier::Dt3;
+                    }
+                    if o.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                        && matches!(o.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                    {
+                        o.tier = QmvMoneyTier::Dt3;
+                    }
+                }
+            } else if use_historical_pit && let Some(cut_s) = cutoff_sec {
                 let pit_feeds: Vec<PitUniverseFeedInput<'_>> = owned
                     .iter()
                     .map(|o| PitUniverseFeedInput {
@@ -2531,30 +2586,49 @@ pub fn dispatch_agent_mcp_tool(
             let bench_sym = SymbolKey::new("HOSE", "VNINDEX").unwrap();
             let (bench, _) = load_causal_candles(store.as_ref(), &bench_sym, "1D", as_of, 1_000);
             let (_, limit_pct, is_deriv_t0) = venue_for_symbol(&sym);
-            let known_tier = if is_deriv_t0 {
-                None
+            let blind_locked = is_blind_lock_active();
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            let fox_cut_sec = as_of
+                .and_then(vn_as_of_end_of_day_ms)
+                .map(|ms| ms.div_euclid(1_000));
+            let (known_tier, known_sector) = if is_deriv_t0 || blind_locked {
+                (None, None)
             } else {
-                lookup_qmv_profile(&sym.symbol)
-                    .map(|p| p.money_tier)
-                    .or_else(|| {
-                        let bridge = YumekoReadOnlyBridge::discover_default();
-                        bridge
-                            .is_available()
-                            .then(|| bridge.read_division_daily_map(as_of).ok())
-                            .flatten()
-                            .and_then(|m| {
-                                m.get(&sym.symbol.to_ascii_uppercase())
-                                    .and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code))
-                            })
-                    })
+                let bridge = YumekoReadOnlyBridge::discover_default();
+                let div_entry = bridge
+                    .is_available()
+                    .then(|| bridge.read_division_daily_map(as_of).ok())
+                    .flatten()
+                    .and_then(|mut m| m.remove(&sym.symbol.to_ascii_uppercase()));
+                let div_tier = div_entry
+                    .as_ref()
+                    .and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code));
+                let div_hint = div_entry.as_ref().map(|d| {
+                    (
+                        d.qmv_sector_code.as_deref(),
+                        d.icb_code.as_deref(),
+                        d.icb_name.as_deref(),
+                    )
+                });
+                let (pt, _) = tier_cache.resolve_pit_tier_fast(
+                    store.as_ref(),
+                    &sym.symbol,
+                    fox_cut_sec,
+                    unadj,
+                    div_tier,
+                );
+                let (_, sec) =
+                    tier_cache.resolve_symbol_sector(store.as_ref(), &sym.symbol, div_hint);
+                (Some(pt), Some(sec))
             };
-            let dna = compute_fox_dna_profile_for_symbol(
-                Some(sym.symbol.as_str()),
+            let dna = compute_fox_dna_profile_with_taxonomy(
+                (!blind_locked).then_some(sym.symbol.as_str()),
                 &candles,
                 (!bench.is_empty()).then_some(bench.as_slice()),
                 unadj,
                 limit_pct,
                 known_tier,
+                known_sector,
             );
             let bo_cung = detect_bo_cung_manipulation(&candles);
             json!({
@@ -2648,6 +2722,7 @@ pub fn dispatch_agent_mcp_tool(
                     || s.market_type == "index"
                     || s.symbol.starts_with("VN30F")
                     || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                    || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
                 {
                     continue;
                 }
@@ -2681,23 +2756,37 @@ pub fn dispatch_agent_mcp_tool(
                 });
             }
 
-            let pit_feeds: Vec<PitUniverseFeedInput<'_>> = raw_cands
-                .iter()
-                .map(|rc| PitUniverseFeedInput {
-                    symbol: &rc.symbol,
-                    adjusted_candles: &rc.candles,
-                    raw_unadjusted_candles: (!rc.raw_candles.is_empty())
-                        .then_some(rc.raw_candles.as_slice()),
-                })
-                .collect();
-            let pit_table =
-                PitQuarterlyUniverseTable::build(&pit_feeds, PitQuarterConfig::default());
+            let scan_cut_sec = scan_cut_ms.map(|ms| ms.div_euclid(1_000));
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            let cached_live_tiers = tier_cache.resolve_live_tiers_at(&store, scan_cut_sec);
+            let fallback_live_tiers = if cached_live_tiers.is_none() {
+                let pit_feeds: Vec<PitUniverseFeedInput<'_>> = raw_cands
+                    .iter()
+                    .map(|rc| PitUniverseFeedInput {
+                        symbol: &rc.symbol,
+                        adjusted_candles: &rc.candles,
+                        raw_unadjusted_candles: (!rc.raw_candles.is_empty())
+                            .then_some(rc.raw_candles.as_slice()),
+                    })
+                    .collect();
+                Some(resolve_live_pit_dt1_dt2_tiers(&pit_feeds, scan_cut_sec))
+            } else {
+                None
+            };
+            let live_tiers_ref = cached_live_tiers
+                .as_deref()
+                .or(fallback_live_tiers.as_ref())
+                .unwrap();
 
             let mut hits = Vec::new();
             for rc in &raw_cands {
                 let last_ts = rc.candles.last().map_or(0, |b| b.timestamp);
-                let mut eff_tier = pit_table.tier_at(&rc.symbol, last_ts);
+                let sym_up = rc.symbol.to_ascii_uppercase();
+                let mut eff_tier = live_tiers_ref
+                    .get(&sym_up)
+                    .map_or(QmvMoneyTier::Dt3, |(t, _)| *t);
                 if eff_tier == QmvMoneyTier::Dt3
+                    && raw_cands.len() < 50
                     && as_of.is_none()
                     && let Some(p) = lookup_qmv_profile(&rc.symbol)
                     && matches!(p.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
@@ -2708,9 +2797,10 @@ pub fn dispatch_agent_mcp_tool(
                 if rc.unadj.is_some_and(|p| p > 0.0 && p < 10_000.0) {
                     eff_tier = QmvMoneyTier::Dt3;
                 }
+                let (grp, eff_sector) =
+                    tier_cache.resolve_symbol_sector(Some(&store), &rc.symbol, None);
                 if !ball_filter.is_empty() {
                     let tier_str = eff_tier.code();
-                    let (grp, _) = resolve_vn_sector_and_group(&rc.symbol);
                     if !ball_filter.contains(tier_str) && !ball_filter.contains(grp.code()) {
                         continue;
                     }
@@ -2725,7 +2815,7 @@ pub fn dispatch_agent_mcp_tool(
                     "HNX" => 0.10,
                     _ => 0.07,
                 };
-                if let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+                if let Some(mut diag) = evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
                     Some(&rc.symbol),
                     &rc.candles,
                     (!rc.raw_candles.is_empty()).then_some(rc.raw_candles.as_slice()),
@@ -2733,6 +2823,7 @@ pub fn dispatch_agent_mcp_tool(
                     rc.unadj,
                     lim_pct,
                     Some(eff_tier),
+                    Some(eff_sector),
                     false,
                 ) {
                     if let Some(real_q) = yumeko_qmv_map.get(&rc.symbol.to_ascii_uppercase()) {
@@ -3912,9 +4003,18 @@ pub fn dispatch_agent_mcp_tool(
                 )
                 .ok()
                 .and_then(|p| p.bars.last().map(|b| b.close));
-            let known_tier = lookup_qmv_profile(&target_sym.symbol).map(|p| p.money_tier);
-            let eff_sym_tier = infer_live_equity_money_tier(known_tier, &sym_candles, sym_raw_px);
-            let (sym_sg, _) = resolve_vn_sector_and_group(&target_sym.symbol);
+            let tier_cache = sumi_data::PitUniverseTierCache::global();
+            let (cached_tier, _) = tier_cache.resolve_pit_tier_fast(
+                Some(&store),
+                &target_sym.symbol,
+                as_of.map(|_| effective_cut_ms.div_euclid(1_000)),
+                sym_raw_px,
+                None,
+            );
+            let eff_sym_tier =
+                infer_live_equity_money_tier(Some(cached_tier), &sym_candles, sym_raw_px);
+            let (sym_sg, _) =
+                tier_cache.resolve_symbol_sector(Some(&store), &target_sym.symbol, None);
             let u6_gate = evaluate_live_u6_pit_bctc_gate_with_context(
                 &pit_obs_sym,
                 effective_cut_ms.div_euclid(1_000),

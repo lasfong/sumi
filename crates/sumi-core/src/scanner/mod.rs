@@ -62,8 +62,9 @@ pub use qmv_universe::{
     PitQuarterConfig, PitQuarterlyTierSnapshot, PitQuarterlyUniverseTable, PitSymbolTierEntry,
     PitUniverseFeedInput, QMV_DT1_SUMI_SYMBOLS, QMV_SYMBOL_PROFILES, QMV30_SYMBOLS, QMV60_SYMBOLS,
     QmvLiquidityTier, QmvMoneyTier, QmvPriceTier, QmvSector, QmvSectorGroup, QmvSymbolProfile,
-    YUMEKO_CORE10_SYMBOLS, is_vn_exchange, lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
-    resolve_vn_sector_and_group,
+    YUMEKO_CORE10_SYMBOLS, extract_icb_digits, fold_vn_ascii_lower,
+    is_forensic_exempt_financial_icb, is_vn_exchange, lookup_qmv_profile, map_icb_to_qmv_sector,
+    resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
 };
 pub use universe::{
     CoverageStatus, MemberStatus, SessionDate, UniverseCoverageReport, UniverseDefinition,

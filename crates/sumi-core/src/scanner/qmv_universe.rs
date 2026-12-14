@@ -10740,9 +10740,361 @@ pub fn is_vn_exchange(exchange: &str) -> bool {
     )
 }
 
-/// Resolves `(QmvSectorGroup, QmvSector)` for any Vietnamese equity symbol, including historical
-/// delisted or merged symbols (`OGC, PVX, KSS, KLS, DVD, JVC, HVG, FLC, ROS, SJS, EIB...`) from
-/// `2008–2025` that are outside the modern `QMV_SYMBOL_PROFILES` table.
+/// Folds any Vietnamese/English string into lowercase ASCII by converting Unicode uppercase to
+/// lowercase (`to_lowercase()`), mapping Vietnamese precomposed vowels and `đ/Đ -> d`, and
+/// stripping Unicode combining diacritical marks (`U+0300..=U+036F`).
+#[must_use]
+pub fn fold_vn_ascii_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        for lc in ch.to_lowercase() {
+            if ('\u{0300}'..='\u{036f}').contains(&lc) {
+                continue;
+            }
+            let mapped = match lc {
+                'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ'
+                | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+                'đ' => 'd',
+                'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => {
+                    'e'
+                }
+                'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+                'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ'
+                | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+                'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => {
+                    'u'
+                }
+                'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+                other => other,
+            };
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+/// Extracts a 2-to-4-digit leading ICB code from strings such as `"8355"`,
+/// `"9500 ↳ Cong nghe phan mem"`, or `"ICB 1757"`.
+#[must_use]
+pub fn extract_icb_digits(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let stripped = s
+        .strip_prefix("ICB")
+        .or_else(|| s.strip_prefix("icb"))
+        .map_or(s, str::trim);
+    let digits: String = stripped
+        .chars()
+        .skip_while(|c| c.is_whitespace() || *c == ':' || *c == '-')
+        .take_while(char::is_ascii_digit)
+        .take(4)
+        .collect();
+    (digits.len() >= 2).then_some(digits)
+}
+
+/// Maps ICB Level-2 (`8300`, `1700`) and Level-4 (`8355`, `1757`, `1737`) codes and/or Vietnamese
+/// ICB labels (`"9500 ↳ Cong nghe phan mem"`, `"1700 ↳ Thep"`, `"1700 ↳ Giay"`, `"Ngân hàng"`)
+/// deterministically into QMV's canonical `(QmvSectorGroup, QmvSector)` taxonomy (`Upg-5`).
+#[must_use]
+pub fn map_icb_to_qmv_sector(
+    icb_code: Option<&str>,
+    icb_label: Option<&str>,
+) -> Option<(QmvSectorGroup, QmvSector)> {
+    let digits = icb_code
+        .and_then(extract_icb_digits)
+        .or_else(|| icb_label.and_then(extract_icb_digits));
+    let folded_label = {
+        let mut buf = String::new();
+        if let Some(c) = icb_code {
+            buf.push_str(&fold_vn_ascii_lower(c));
+            buf.push(' ');
+        }
+        if let Some(l) = icb_label {
+            buf.push_str(&fold_vn_ascii_lower(l));
+        }
+        buf
+    };
+    let lbl = folded_label.trim();
+
+    if let Some(ref code) = digits {
+        let supersector = &code[..2];
+        let sub3 = (code.len() >= 3).then(|| &code[..3]);
+        match supersector {
+            "83" => return Some((QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking)),
+            "87" => {
+                if lbl.contains("bao hiem") {
+                    return Some((
+                        QmvSectorGroup::Group3Defensive,
+                        QmvSector::UtilitiesDefensive,
+                    ));
+                }
+                return Some((
+                    QmvSectorGroup::Group1FinancialLeverage,
+                    QmvSector::Brokerage,
+                ));
+            }
+            "85" => {
+                return Some((
+                    QmvSectorGroup::Group3Defensive,
+                    QmvSector::UtilitiesDefensive,
+                ));
+            }
+            "86" => {
+                if lbl.contains("khu cong nghiep")
+                    || lbl.contains("bds kcn")
+                    || lbl.contains("industrial")
+                {
+                    return Some((
+                        QmvSectorGroup::Group2OperatingCycle,
+                        QmvSector::IndustrialLogistics,
+                    ));
+                }
+                return Some((
+                    QmvSectorGroup::Group1FinancialLeverage,
+                    QmvSector::RealEstate,
+                ));
+            }
+            "23" => {
+                return Some((
+                    QmvSectorGroup::Group1FinancialLeverage,
+                    QmvSector::ConstructionSteel,
+                ));
+            }
+            "17" => {
+                let is_forestry_paper = matches!(sub3, Some("173"))
+                    || lbl.contains("giay")
+                    || lbl.contains("trong rung")
+                    || lbl.contains("lam san")
+                    || lbl.contains("khai thac go");
+                if is_forestry_paper {
+                    return Some((
+                        QmvSectorGroup::Group2OperatingCycle,
+                        QmvSector::OtherCyclical,
+                    ));
+                }
+                return Some((
+                    QmvSectorGroup::Group1FinancialLeverage,
+                    QmvSector::ConstructionSteel,
+                ));
+            }
+            "53" => return Some((QmvSectorGroup::Group2OperatingCycle, QmvSector::Retail)),
+            "95" | "65" => {
+                return Some((
+                    QmvSectorGroup::Group2OperatingCycle,
+                    QmvSector::TechnologyTelecom,
+                ));
+            }
+            "27" => {
+                return Some((
+                    QmvSectorGroup::Group2OperatingCycle,
+                    QmvSector::IndustrialLogistics,
+                ));
+            }
+            "05" | "13" => {
+                return Some((
+                    QmvSectorGroup::Group2OperatingCycle,
+                    QmvSector::OilGasChemicals,
+                ));
+            }
+            "35" => {
+                return Some((QmvSectorGroup::Group2OperatingCycle, QmvSector::ConsumerFnb));
+            }
+            "75" | "45" => {
+                return Some((
+                    QmvSectorGroup::Group3Defensive,
+                    QmvSector::UtilitiesDefensive,
+                ));
+            }
+            "33" | "37" | "55" | "57" => {
+                return Some((
+                    QmvSectorGroup::Group2OperatingCycle,
+                    QmvSector::OtherCyclical,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if lbl.is_empty() {
+        return None;
+    }
+    if lbl.contains("ngan hang") || lbl.contains("bank") {
+        Some((QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking))
+    } else if lbl.contains("chung khoan")
+        || lbl.contains("moi gioi")
+        || lbl.contains("quan ly tai san")
+    {
+        Some((
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::Brokerage,
+        ))
+    } else if lbl.contains("khu cong nghiep")
+        || lbl.contains("cang bien")
+        || lbl.contains("van tai")
+        || lbl.contains("logistics")
+        || lbl.contains("buu chinh")
+    {
+        Some((
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::IndustrialLogistics,
+        ))
+    } else if lbl.contains("bat dong san") || lbl.contains("bds") {
+        Some((
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::RealEstate,
+        ))
+    } else if lbl.contains("thep")
+        || lbl.contains("xay dung")
+        || lbl.contains("xay lap")
+        || lbl.contains("vat lieu")
+        || lbl.contains("xi mang")
+        || lbl.contains("khai khoang")
+        || lbl.contains("khai thac than")
+        || lbl.contains("kim loai")
+    {
+        Some((
+            QmvSectorGroup::Group1FinancialLeverage,
+            QmvSector::ConstructionSteel,
+        ))
+    } else if lbl.contains("ban le") || lbl.contains("ban buon") {
+        Some((QmvSectorGroup::Group2OperatingCycle, QmvSector::Retail))
+    } else if lbl.contains("cong nghe")
+        || lbl.contains("phan mem")
+        || lbl.contains("phan cung")
+        || lbl.contains("vien thong")
+        || lbl.contains("dien toan")
+    {
+        Some((
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::TechnologyTelecom,
+        ))
+    } else if lbl.contains("dau khi")
+        || lbl.contains("hoa chat")
+        || lbl.contains("phan bon")
+        || lbl.contains("nhua")
+        || lbl.contains("cao su")
+    {
+        Some((
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::OilGasChemicals,
+        ))
+    } else if lbl.contains("thuc pham")
+        || lbl.contains("thuy san")
+        || lbl.contains("nong san")
+        || lbl.contains("bia")
+        || lbl.contains("nuoc giai khat")
+        || lbl.contains("mia duong")
+    {
+        Some((QmvSectorGroup::Group2OperatingCycle, QmvSector::ConsumerFnb))
+    } else if lbl.contains("bao hiem")
+        || lbl.contains("duoc pham")
+        || lbl.contains("y te")
+        || lbl.contains("cung cap dien")
+        || lbl.contains("nuoc sach")
+        || lbl.contains("da tien ich")
+        || lbl.contains("phan phoi khi")
+    {
+        Some((
+            QmvSectorGroup::Group3Defensive,
+            QmvSector::UtilitiesDefensive,
+        ))
+    } else if lbl.contains("giay")
+        || lbl.contains("lam san")
+        || lbl.contains("quan ao")
+        || lbl.contains("det may")
+        || lbl.contains("da giay")
+        || lbl.contains("noi that")
+        || lbl.contains("gia dung")
+        || lbl.contains("thuoc la")
+        || lbl.contains("xuat ban")
+        || lbl.contains("truyen thong")
+        || lbl.contains("du lich")
+        || lbl.contains("khach san")
+        || lbl.contains("hang khong")
+        || lbl.contains("o to")
+    {
+        Some((
+            QmvSectorGroup::Group2OperatingCycle,
+            QmvSector::OtherCyclical,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a symbol belongs to Financial Supersectors `ICB 83 / 85 / 87`
+/// (Banks, Insurance, Brokerage & Financial Services), which are structurally exempt from
+/// non-financial working-capital forensic models (`Beneish M-Score`, `Dechow F-Score`, `Altman Z''`).
+#[must_use]
+pub fn is_forensic_exempt_financial_icb(
+    icb_code: Option<&str>,
+    icb_label: Option<&str>,
+    sector: Option<QmvSector>,
+    ticker_or_symbol: &str,
+) -> bool {
+    if let Some(digits) = icb_code
+        .and_then(extract_icb_digits)
+        .or_else(|| icb_label.and_then(extract_icb_digits))
+        && matches!(&digits[..2], "83" | "85" | "87")
+    {
+        return true;
+    }
+    let folded = {
+        let mut s = String::new();
+        if let Some(c) = icb_code {
+            s.push_str(&fold_vn_ascii_lower(c));
+            s.push(' ');
+        }
+        if let Some(l) = icb_label {
+            s.push_str(&fold_vn_ascii_lower(l));
+        }
+        s
+    };
+    if folded.contains("ngan hang")
+        || folded.contains("bao hiem")
+        || folded.contains("chung khoan")
+        || folded.contains("tai chinh dac thu")
+        || folded.contains("quan ly tai san")
+    {
+        return true;
+    }
+    if matches!(sector, Some(QmvSector::Banking | QmvSector::Brokerage)) {
+        return true;
+    }
+    let sym = ticker_or_symbol
+        .trim()
+        .rsplit_once(':')
+        .map_or(ticker_or_symbol.trim(), |(_, s)| s.trim())
+        .to_ascii_uppercase();
+    if let Some(prof) = lookup_qmv_profile(&sym)
+        && matches!(prof.sector, QmvSector::Banking | QmvSector::Brokerage)
+    {
+        return true;
+    }
+    matches!(
+        sym.as_str(),
+        "ABI"
+            | "AIC"
+            | "BHI"
+            | "BIC"
+            | "BLI"
+            | "BMI"
+            | "BVH"
+            | "MIG"
+            | "PGI"
+            | "PRE"
+            | "PTI"
+            | "PVI"
+            | "VNR"
+            | "SDF"
+    )
+}
+
+/// Resolves `(QmvSectorGroup, QmvSector)` for any Vietnamese equity symbol, including all `318 + 25`
+/// non-`QMV_SYMBOL_PROFILES` active & historical delisted/merged symbols (`2008–2026`), indices,
+/// derivatives (`VN30F*`), and domestic ETFs (`E1VFVN30`, `FUE*`).
 #[must_use]
 pub fn resolve_vn_sector_and_group(ticker_or_symbol: &str) -> (QmvSectorGroup, QmvSector) {
     if let Some(prof) = lookup_qmv_profile(ticker_or_symbol) {
@@ -10754,62 +11106,98 @@ pub fn resolve_vn_sector_and_group(ticker_or_symbol: &str) -> (QmvSectorGroup, Q
         None => trimmed,
     };
     let upper = raw_sym.to_ascii_uppercase();
+    if upper.starts_with("VN30F")
+        || upper == "E1VFVN30"
+        || upper.starts_with("FUE")
+        || upper.starts_with("FUC")
+        || upper.starts_with("VFMVF")
+    {
+        return (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex);
+    }
     match upper.as_str() {
-        "VNINDEX" | "HNXINDEX" | "UPCOMINDEX" | "VN30" | "HNX30" => {
+        "VNINDEX" | "HNXINDEX" | "UPCOMINDEX" | "VN30" | "HNX30" | "VN100" | "VNXALL" => {
             (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex)
         }
-        // Historical / classic Banking & Finance
+        // Banking & Finance (ICB 83)
         "EIB" | "PVF" | "HBB" | "MHB" | "PNB" | "NVB" | "KLB" | "PGB" | "SGB" | "VAB" | "BVB" => {
             (QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking)
         }
-        // Historical / classic Brokerage
+        // Brokerage & Investment Services (ICB 87)
         "KLS" | "BVS" | "SHS" | "VIG" | "WSS" | "ORS" | "HPC" | "AVS" | "SME" | "TAS" | "VDS"
-        | "CTS" | "BSI" | "FTS" | "SBS" | "IVS" | "TVS" => (
+        | "CTS" | "BSI" | "FTS" | "SBS" | "IVS" | "TVS" | "ART" | "CSI" | "HBS" | "IBC" | "SDF"
+        | "VUA" => (
             QmvSectorGroup::Group1FinancialLeverage,
             QmvSector::Brokerage,
         ),
-        // Historical / classic Real Estate
+        // Real Estate (ICB 86 residential & commercial)
         "OGC" | "HAG" | "ITA" | "FLC" | "SJS" | "QCG" | "SCR" | "DLG" | "HQC" | "TDH" | "NTL"
-        | "PPI" | "VPH" | "NBB" | "HAR" | "LDG" | "DRH" | "CEO" | "HDG" | "IJC" | "TIG" => (
+        | "PPI" | "VPH" | "NBB" | "HAR" | "LDG" | "DRH" | "CEO" | "HDG" | "IJC" | "TIG" | "BCI"
+        | "CLG" | "CRV" | "EFI" | "EIN" | "FDC" | "HD2" | "HPI" | "KAC" | "KHA" | "KSF" | "LEC"
+        | "PXA" | "SDI" | "SDU" | "SSH" | "STL" | "THD" | "TIX" | "TN1" | "VRC" | "VRG" => (
             QmvSectorGroup::Group1FinancialLeverage,
             QmvSector::RealEstate,
         ),
-        // Historical / classic Construction, Steel & Mining
+        // Construction, Building Materials, Steel & Mining (ICB 23, 175*, 177*)
         "ROS" | "KSS" | "KTB" | "PTK" | "BAM" | "BGM" | "VIS" | "HSG" | "NKG" | "TLH" | "SMC"
         | "POM" | "CII" | "VCG" | "HBC" | "CTD" | "FCN" | "LCG" | "C47" | "C32" | "KSB" | "HT1"
-        | "BCC" | "TTF" => (
+        | "BCC" | "TTF" | "ACC" | "AMC" | "AMY" | "ASD" | "ATB" | "B82" | "BAX" | "BT6" | "BTN"
+        | "BTS" | "C92" | "CEE" | "CLH" | "CLM" | "CMI" | "CMS" | "CST" | "CTA" | "CVT" | "CX8"
+        | "CYC" | "DID" | "DNP" | "DPS" | "DTC" | "DXV" | "HAN" | "HAS" | "HLC" | "HMC" | "HPM"
+        | "HPS" | "HU1" | "HU3" | "HUB" | "ICG" | "KDM" | "KHB" | "KHL" | "KKC" | "KMT" | "KPF"
+        | "KSA" | "KSH" | "KTT" | "L18" | "L43" | "L44" | "L61" | "LM8" | "MIC" | "MTA" | "NNC"
+        | "PPG" | "RCC" | "S55" | "S96" | "SCG" | "SD1" | "SD3" | "SD5" | "SDH" | "SDN" | "SDP"
+        | "SDT" | "SHG" | "SIC" | "SJC" | "SPI" | "SSM" | "TBX" | "TC6" | "TCS" | "TDN" | "TIS"
+        | "TKG" | "TKU" | "TLT" | "TMX" | "TND" | "TS3" | "TTB" | "TXM" | "V11" | "V12" | "V15"
+        | "V21" | "VC1" | "VC5" | "VC6" | "VC9" | "VCA" | "VCC" | "VE9" | "VMI" | "VPC" | "VSE"
+        | "VSI" | "VTA" | "X18" | "YBM" => (
             QmvSectorGroup::Group1FinancialLeverage,
             QmvSector::ConstructionSteel,
         ),
-        // Historical / classic Oil, Gas & Chemicals
+        // Oil, Gas, Chemicals, Fertilizers & Plastics (ICB 05, 13)
         "PVX" | "PVA" | "PVE" | "PVG" | "PVC" | "PGS" | "PGD" | "PLC" | "LAS" | "BFC" | "DRC"
-        | "CSM" | "SRC" | "HAI" => (
+        | "CSM" | "SRC" | "HAI" | "BRC" | "DAG" | "DGL" | "DTT" | "HSI" | "RDP" | "SBV" | "SFG"
+        | "SPC" | "TLP" | "TPP" | "VNP" | "VPS" => (
             QmvSectorGroup::Group2OperatingCycle,
             QmvSector::OilGasChemicals,
         ),
-        // Historical / classic Seafood, Agri & F&B
+        // Food & Beverage, Seafood, Agriculture & Sugar (ICB 35)
         "HVG" | "AVF" | "HNG" | "GTN" | "TAC" | "KDC" | "SBT" | "BHS" | "NHS" | "LSS" | "MPC"
-        | "FMC" | "IDI" | "CMX" | "ACL" => {
+        | "FMC" | "IDI" | "CMX" | "ACL" | "AAN" | "ABT" | "ANT" | "ATS" | "BBC" | "BCF" | "CAN"
+        | "CET" | "DAT" | "EPC" | "FDG" | "HAT" | "HHC" | "ICF" | "ILA" | "KDF" | "KGM" | "LAF"
+        | "MSC" | "S33" | "SCD" | "SEC" | "SGC" | "SGO" | "SJ1" | "SJF" | "SLS" | "SMB" | "SPD"
+        | "SSC" | "SSN" | "TFC" | "THB" | "THV" | "TS4" | "VCF" | "VDL" | "VNH" | "VOC" | "VTF" => {
             (QmvSectorGroup::Group2OperatingCycle, QmvSector::ConsumerFnb)
         }
-        // Historical / classic Shipping, Ports & Industrial Parks
-        "VSP" | "VOS" | "VIP" | "VST" | "VNA" | "PVT" | "DVP" | "TCL" | "SZL" | "D2D" | "TIP" => (
-            QmvSectorGroup::Group2OperatingCycle,
-            QmvSector::IndustrialLogistics,
-        ),
-        // Historical / classic Pharma, Healthcare & Power/Utilities
+        // Industrial Goods, Ports, Shipping, Logistics & Packaging (ICB 27 & Industrial Parks)
+        "VSP" | "VOS" | "VIP" | "VST" | "VNA" | "PVT" | "DVP" | "TCL" | "SZL" | "D2D" | "TIP"
+        | "ALC" | "AME" | "ARM" | "BBS" | "BPC" | "BXH" | "CAV" | "CCR" | "CDN" | "CJC" | "CTB"
+        | "CTT" | "DHP" | "DPC" | "DVV" | "DZM" | "GIC" | "HCT" | "HDO" | "HMH" | "HNE" | "HPB"
+        | "HRT" | "HSA" | "ILB" | "INC" | "MAC" | "MNC" | "SDC" | "SDG" | "SFI" | "SFN" | "SMA"
+        | "SPA" | "SPP" | "STG" | "SWC" | "TBD" | "THI" | "TOT" | "TRV" | "TSB" | "TTZ" | "VBC"
+        | "VCM" | "VEC" | "VEF" | "VNF" | "VNL" | "VNS" | "VNT" | "VPK" | "VSA" | "VSM" | "WCS" => {
+            (
+                QmvSectorGroup::Group2OperatingCycle,
+                QmvSector::IndustrialLogistics,
+            )
+        }
+        // Power, Water, Utilities, Pharma, Healthcare & Insurance (ICB 75, 45, 85)
         "DVD" | "JVC" | "DCL" | "IMP" | "TRA" | "DMC" | "PPC" | "VSH" | "TBC" | "BTP" | "PGV"
-        | "BMI" | "PVI" | "BIC" => (
+        | "BMI" | "PVI" | "BIC" | "BTW" | "CLW" | "CMW" | "DBT" | "DNC" | "DNM" | "DTE" | "EBA"
+        | "HND" | "PBC" | "SBA" | "SEB" | "SII" | "SP2" | "TIC" | "TMP" | "TTE" | "VDP" | "VNR"
+        | "VPD" => (
             QmvSectorGroup::Group3Defensive,
             QmvSector::UtilitiesDefensive,
         ),
-        "SAM" | "ELC" | "CMG" | "ITD" => (
+        // Technology & Telecommunications (ICB 95, 65)
+        "SAM" | "ELC" | "CMG" | "ITD" | "CKV" | "CMT" | "TLC" | "TST" | "VAT" | "VTC" => (
             QmvSectorGroup::Group2OperatingCycle,
             QmvSector::TechnologyTelecom,
         ),
-        "MWG" | "FRT" | "PET" | "HAX" | "SVC" => {
-            (QmvSectorGroup::Group2OperatingCycle, QmvSector::Retail)
-        }
+        // Retail & Wholesale Distribution (ICB 53)
+        "MWG" | "FRT" | "PET" | "HAX" | "SVC" | "ABR" | "AMD" | "AST" | "BSC" | "BTT" | "CEN"
+        | "CLX" | "DMX" | "GMA" | "HTC" | "KLF" | "PNG" | "SFC" | "SVT" | "THS" | "TMC" | "TNA"
+        | "TOP" | "VTJ" => (QmvSectorGroup::Group2OperatingCycle, QmvSector::Retail),
+        // Forestry/Paper (173*), Textiles/Household (37*), Media (55*), Travel (57*), Autos (33*) & Other Cyclical
         _ => (
             QmvSectorGroup::Group2OperatingCycle,
             QmvSector::OtherCyclical,
@@ -11704,5 +12092,112 @@ mod tests {
             "Post-split nominal < 10,000 VND stock before quarter boundary must demote to DT3"
         );
         assert_eq!(table.tier_at("GAP", ts_q3), QmvMoneyTier::Dt1);
+    }
+
+    #[test]
+    fn map_icb_to_qmv_sector_handles_l2_l4_codes_and_vietnamese_unicode_labels() {
+        assert_eq!(
+            map_icb_to_qmv_sector(Some("8355"), Some("Ngân hàng")),
+            Some((QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(None, Some("9500 ↳ Cong nghe phan mem")),
+            Some((
+                QmvSectorGroup::Group2OperatingCycle,
+                QmvSector::TechnologyTelecom
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(None, Some("1700 ↳ Thep")),
+            Some((
+                QmvSectorGroup::Group1FinancialLeverage,
+                QmvSector::ConstructionSteel
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(Some("1757"), None),
+            Some((
+                QmvSectorGroup::Group1FinancialLeverage,
+                QmvSector::ConstructionSteel
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(Some("1737"), Some("Giấy")),
+            Some((
+                QmvSectorGroup::Group2OperatingCycle,
+                QmvSector::OtherCyclical
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(None, Some("1700 ↳ Giay")),
+            Some((
+                QmvSectorGroup::Group2OperatingCycle,
+                QmvSector::OtherCyclical
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(Some("8600"), Some("Bất động sản Khu công nghiệp")),
+            Some((
+                QmvSectorGroup::Group2OperatingCycle,
+                QmvSector::IndustrialLogistics
+            ))
+        );
+        assert_eq!(
+            map_icb_to_qmv_sector(
+                None,
+                Some("8600 ↳ Cac cong ty Dau co va phat trien bat Dong san")
+            ),
+            Some((
+                QmvSectorGroup::Group1FinancialLeverage,
+                QmvSector::RealEstate
+            ))
+        );
+        assert!(is_forensic_exempt_financial_icb(
+            Some("8355"),
+            None,
+            None,
+            "ACB"
+        ));
+        assert!(is_forensic_exempt_financial_icb(
+            None,
+            Some("8500 ↳ Bao hiem nhan tho"),
+            None,
+            "BVH"
+        ));
+        assert!(is_forensic_exempt_financial_icb(
+            Some("8777"),
+            None,
+            None,
+            "SSI"
+        ));
+        assert!(!is_forensic_exempt_financial_icb(
+            Some("9500"),
+            Some("Công nghệ phần mềm"),
+            Some(QmvSector::TechnologyTelecom),
+            "FPT"
+        ));
+        // Non-QMV_SYMBOL_PROFILES coverage & ETF exclusion
+        assert_eq!(
+            resolve_vn_sector_and_group("HOSE:ACC"),
+            (
+                QmvSectorGroup::Group1FinancialLeverage,
+                QmvSector::ConstructionSteel
+            )
+        );
+        assert_eq!(
+            resolve_vn_sector_and_group("HNX:ART"),
+            (
+                QmvSectorGroup::Group1FinancialLeverage,
+                QmvSector::Brokerage
+            )
+        );
+        assert_eq!(
+            resolve_vn_sector_and_group("HOSE:E1VFVN30"),
+            (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex)
+        );
+        assert_eq!(
+            resolve_vn_sector_and_group("HOSE:FUEVFVND"),
+            (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex)
+        );
     }
 }

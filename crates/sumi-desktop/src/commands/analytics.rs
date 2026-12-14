@@ -5,6 +5,7 @@
 //! `patterns`, `breadth`, `planner`, `ledger`, `ladder`, `coaching`) for the React UI.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,6 @@ use sumi_core::scanner::{
     MarketExposureCeiling, NineBallRotationReport, PitUniverseFeedInput, QmvMarketBreadthBbReport,
     QmvMoneyTier, QmvSector, QmvSectorGroup, QmvUniverseSymbolFeed,
     compute_qmv_topdown_radar_with_vnindex, lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
-    resolve_vn_sector_and_group,
 };
 use sumi_core::trading::{
     DomLadderConfig, DomLadderSnapshot, OrderStatus, PositionSide, PracticeDecisionLog,
@@ -143,6 +143,7 @@ pub async fn get_market_breadth_and_rrg(
     let effective_cutoff_secs = replay_cutoff_secs.or(pit_cutoff_secs);
 
     let store = state.market_store.clone();
+    let tier_cache = Arc::clone(&state.pit_tier_cache);
     let scope_clone = scope_upper.clone();
     let as_of_clone = as_of_date.clone();
 
@@ -188,6 +189,7 @@ pub async fn get_market_breadth_and_rrg(
                 || s.symbol.ends_with("F1!")
                 || s.symbol.starts_with("VN30F")
                 || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
             {
                 continue;
             }
@@ -206,8 +208,7 @@ pub async fn get_market_breadth_and_rrg(
             }
             let sym_up = s.symbol.to_ascii_uppercase();
             let prof = lookup_qmv_profile(&sym_up);
-            let (fallback_sg, _) = resolve_vn_sector_and_group(&sym_up);
-            let sg = prof.map_or(fallback_sg, |p| p.sector_group);
+            let (sg, _) = tier_cache.resolve_symbol_sector(Some(&store), &sym_up, None);
             let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             let raw_px = unadj_map
                 .get(&s.ticker)
@@ -257,9 +258,21 @@ pub async fn get_market_breadth_and_rrg(
                     raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
                 })
                 .collect();
-            let dyn_tiers = resolve_live_pit_dt1_dt2_tiers(&pit_inputs, effective_cutoff_secs);
+            let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(&store, effective_cutoff_secs);
+            let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
+                Some(resolve_live_pit_dt1_dt2_tiers(
+                    &pit_inputs,
+                    effective_cutoff_secs,
+                ))
+            } else {
+                None
+            };
+            let dyn_tiers_ref = dyn_tiers_cached
+                .as_deref()
+                .or(dyn_tiers_owned.as_ref())
+                .unwrap();
             for f in &mut owned_all {
-                if let Some(&(t, _)) = dyn_tiers.get(&f.symbol.to_ascii_uppercase()) {
+                if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
                     f.money_tier = t;
                 }
                 if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
@@ -1487,6 +1500,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
     if let Some((disp_ticker, blind_masked, bars)) = replay_hit {
         let iv_str = iv.as_str().to_owned();
         let store = state.market_store.clone();
+        let tier_cache = Arc::clone(&state.pit_tier_cache);
         return tokio::task::spawn_blocking(move || {
             let candles: Vec<Candle> = bars.iter().map(|b| b.to_core_candle(iv)).collect();
             let vni_candles: Option<Vec<Candle>> = if blind_masked {
@@ -1555,17 +1569,34 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     })
                     .filter(|v: &Vec<Candle>| !v.is_empty())
             };
-            let mut diagnosis =
-                sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
-                    (!blind_masked).then_some(disp_ticker.as_str()),
-                    &candles,
-                    rep_unadj_candles.as_deref(),
-                    vni_candles.as_deref(),
+            let rep_cut_sec = bars.last().map(|b| b.timestamp.div_euclid(1_000));
+            let rep_raw_last = rep_unadj_candles
+                .as_ref()
+                .and_then(|v| v.last().map(|c| c.close));
+            let (rep_known_tier, rep_known_sector) = if blind_masked || is_replay_t0 {
+                (None, None)
+            } else {
+                let (pt, _) = tier_cache.resolve_pit_tier_fast(
+                    Some(&store),
+                    &disp_ticker,
+                    rep_cut_sec,
+                    rep_raw_last,
                     None,
-                    venue_limit,
-                    None,
-                    is_replay_t0,
                 );
+                let (_, sec) = tier_cache.resolve_symbol_sector(Some(&store), &disp_ticker, None);
+                (Some(pt), Some(sec))
+            };
+            let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+                (!blind_masked).then_some(disp_ticker.as_str()),
+                &candles,
+                rep_unadj_candles.as_deref(),
+                vni_candles.as_deref(),
+                rep_raw_last,
+                venue_limit,
+                rep_known_tier,
+                rep_known_sector,
+                is_replay_t0,
+            );
             if !blind_masked
                 && !is_replay_t0
                 && let Ok(rep_sym) = SymbolKey::parse(&disp_ticker)
@@ -1662,8 +1693,17 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     _ => None,
                 };
                 if !d1_candles.is_empty() {
-                    let known = lookup_qmv_profile(&rep_sym.symbol).map(|p| p.money_tier);
-                    let eff_tier = infer_live_equity_money_tier(known, &d1_candles, rep_unadj);
+                    let known = tier_cache
+                        .resolve_pit_tier_fast(
+                            Some(&store),
+                            &rep_sym.symbol,
+                            Some(d1_before_ms.saturating_sub(1).div_euclid(1_000)),
+                            rep_unadj,
+                            None,
+                        )
+                        .0;
+                    let eff_tier =
+                        infer_live_equity_money_tier(Some(known), &d1_candles, rep_unadj);
                     apply_live_cand_q_gates_to_diagnosis(
                         diag,
                         &rep_sym.symbol,
@@ -1738,6 +1778,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
     // 3. Standard symbol path (honoring optional `as_of_date` PIT lock)
     let sym = SymbolKey::parse(&ticker)?;
     let store = state.market_store.clone();
+    let tier_cache = Arc::clone(&state.pit_tier_cache);
     let norm_ticker = sym.ticker();
     let iv_str = iv.as_str().to_owned();
     let cutoff_ms = as_of_date
@@ -1843,11 +1884,22 @@ pub async fn compute_qmv_pa_copilot_cmd(
             "UPCOM" => 0.15,
             _ => 0.0,
         };
-        let known_tier = (!is_deriv_t0)
-            .then(|| lookup_qmv_profile(&sym.symbol).map(|p| p.money_tier))
-            .flatten();
+        let cut_sec_opt = cutoff_ms.map(|ms| ms.div_euclid(1_000));
+        let (known_tier, known_sector) = if is_deriv_t0 {
+            (None, None)
+        } else {
+            let (pt, _) = tier_cache.resolve_pit_tier_fast(
+                Some(&store),
+                &sym.symbol,
+                cut_sec_opt,
+                unadj_close,
+                None,
+            );
+            let (_, sec) = tier_cache.resolve_symbol_sector(Some(&store), &sym.symbol, None);
+            (Some(pt), Some(sec))
+        };
 
-        let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_unadjusted(
+        let mut diagnosis = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
             Some(sym.symbol.as_str()),
             &candles,
             (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
@@ -1855,6 +1907,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
             unadj_close,
             venue_limit,
             known_tier,
+            known_sector,
             is_deriv_t0,
         );
 

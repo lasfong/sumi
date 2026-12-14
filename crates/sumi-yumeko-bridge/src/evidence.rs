@@ -28,7 +28,7 @@ use sumi_core::model::Candle;
 use sumi_core::scanner::{
     ConfluenceWeightProfile, MarketExposureCeiling, MarketRegime, PrecomputedCatalogMatrix,
     QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal,
-    lookup_qmv_profile, resolve_vn_sector_and_group,
+    lookup_qmv_profile,
 };
 use sumi_data::{OhlcvBar, PitQuarterlyFundamentalRecord, sumi_data_dir, yumeko_data_dir};
 
@@ -140,6 +140,43 @@ pub fn evaluate_kt01_gate_with_pit_context(
 /// `9-Ball` macro ceiling, `BBS20` saturation (`>= 88%`), and `U7` narrow `Index-Breadth Divergence`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn evaluate_kt01_gate_with_macro_and_pit_context(
+    ticker: &str,
+    daily_bars: &[OhlcvBar],
+    hourly_bars: Option<&[OhlcvBar]>,
+    afc: Option<Kt01AfcSummary>,
+    topdown: Option<&TopDownSymbolContextDto>,
+    as_of_override: Option<&str>,
+    pit_records: Option<&[PitQuarterlyFundamentalRecord]>,
+    vnindex_bars: Option<&[OhlcvBar]>,
+    unadjusted_close_vnd: Option<f64>,
+    macro_ceiling: Option<MarketExposureCeiling>,
+    vni_uptrend: Option<bool>,
+    bbs20_pct: Option<f64>,
+    index_breadth_divergence: Option<bool>,
+) -> BridgeResult<KT01GateVerdictV1> {
+    evaluate_kt01_gate_with_store_and_pit_context(
+        None,
+        ticker,
+        daily_bars,
+        hourly_bars,
+        afc,
+        topdown,
+        as_of_override,
+        pit_records,
+        vnindex_bars,
+        unadjusted_close_vnd,
+        macro_ceiling,
+        vni_uptrend,
+        bbs20_pct,
+        index_breadth_divergence,
+    )
+}
+
+/// Evaluates `KT01` backed by [`sumi_data::PitUniverseTierCache`] (`< 0.05 ms` causal PIT tier &
+/// persisted ICB sector resolution, eliminating static 2026 `lookup_qmv_profile` leakage — `Upg-5b`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn evaluate_kt01_gate_with_store_and_pit_context(
+    market_store: Option<&sumi_data::SqliteMarketStore>,
     ticker: &str,
     daily_bars: &[OhlcvBar],
     hourly_bars: Option<&[OhlcvBar]>,
@@ -398,15 +435,22 @@ pub fn evaluate_kt01_gate_with_macro_and_pit_context(
     let (pit_fundamental_u6, u3_technical_gate) = if is_idx_or_fut {
         (None, None)
     } else {
-        let money_tier = infer_live_equity_money_tier(
-            lookup_qmv_profile(&sym).map(|p| p.money_tier),
-            &candles_d1,
+        let tier_cache = sumi_data::PitUniverseTierCache::global();
+        let last_ts_sec = last_bar.timestamp.div_euclid(1_000);
+        let kt01_cut_sec = as_of_override.map(|_| last_ts_sec);
+        let (cached_pit_tier, _) = tier_cache.resolve_pit_tier_fast(
+            market_store,
+            &sym,
+            kt01_cut_sec,
             unadjusted_close_vnd,
+            lookup_qmv_profile(&sym).map(|p| p.money_tier),
         );
+        let money_tier =
+            infer_live_equity_money_tier(Some(cached_pit_tier), &candles_d1, unadjusted_close_vnd);
         if money_tier == QmvMoneyTier::Dt3 {
             dt3_speculative_blocked = true;
         }
-        let (sector_group, _) = resolve_vn_sector_and_group(&sym);
+        let (sector_group, _) = tier_cache.resolve_symbol_sector(market_store, &sym, None);
 
         let listed_span_sec = candles_d1
             .first()
