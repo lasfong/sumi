@@ -588,6 +588,25 @@ fn sqlite_family_mtime_ms(db_path: &std::path::Path) -> u64 {
     latest
 }
 
+fn resolve_screener_phase4_weak_rs20_lock(
+    override_flag: Option<bool>,
+    blind_masked: bool,
+    universe_entry_count: usize,
+    tactical_phase: Option<&sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
+) -> bool {
+    if blind_masked {
+        return false;
+    }
+    let is_phase4_default_lock =
+        universe_entry_count >= 25 && tactical_phase.is_some_and(|tp| tp.lock_weak_rs20_default);
+    let in_tactical_phase4 =
+        tactical_phase.is_none_or(|tp| tp.phase_number == 4 || tp.lock_weak_rs20_default);
+    match override_flag {
+        Some(flag) => in_tactical_phase4 && flag,
+        None => is_phase4_default_lock,
+    }
+}
+
 fn normalize_vn_cache_scope(ex_upper: &str) -> Option<&'static str> {
     match ex_upper {
         "HOSE" => Some("HOSE"),
@@ -2044,17 +2063,12 @@ pub async fn run_stock_screener(
         let only_nbb_dryup = input.only_native_bb_supply_dryup.unwrap_or(false);
         let only_nbb_stealth = input.only_native_bb_stealth_accum.unwrap_or(false);
         let only_nbb_outflow = input.only_native_bb_outflow_warn.unwrap_or(false);
-        let lock_phase4_weak_rs20 = match input.lock_phase4_weak_rs20 {
-            Some(flag) => flag,
-            None => {
-                !blind_masked
-                    && universe_snap.entries.len() >= 25
-                    && universe_snap
-                        .tactical_phase
-                        .as_ref()
-                        .is_some_and(|tp| tp.lock_weak_rs20_default)
-            }
-        };
+        let lock_phase4_weak_rs20 = resolve_screener_phase4_weak_rs20_lock(
+            input.lock_phase4_weak_rs20,
+            blind_masked,
+            universe_snap.entries.len(),
+            universe_snap.tactical_phase.as_ref(),
+        );
         let min_eps_yoy = input.min_eps_yoy.filter(|v| v.is_finite());
         let max_dilution_pct = input
             .max_dilution_pct
@@ -2800,5 +2814,60 @@ mod tests {
                 .is_none()
         );
         assert!(blind_snap.entries[0].base_row.forensic_tier.is_none());
+
+        // `v4.3.1`: Stepping Bar Replay out of Phase 4 into Phase 2 must NEVER apply a stale `Some(true)` Phase-4 RS20 override!
+        let mk_tp = |kind: sumi_core::scanner::MarketTacticalPhaseKind| {
+            let num = kind.phase_number();
+            sumi_core::scanner::MarketTacticalPhaseSnapshotV1 {
+                phase: kind,
+                phase_code: kind.code().to_owned(),
+                phase_number: num,
+                phase_label_vi: kind.label_vi().to_owned(),
+                gearbox_max_slots: if num == 4 { 2 } else { 4 },
+                recommended_max_slots: if num == 4 { 2 } else { 4 },
+                slot_nav_pct: 12.5,
+                vni_above_sma50: true,
+                pit_breadth_above_sma50_pct: if num == 4 { 38.0 } else { 62.0 },
+                dt1_inflow_pct: 55.0,
+                index_breadth_divergence: num == 4,
+                guard_change_red_alert: false,
+                post_distribution_bull_trap: false,
+                lock_weak_rs20_default: num == 4,
+                derivatives_s11_stance: "SELECTIVE_T0".to_owned(),
+                priority_playbooks: vec!["sumi_v4_pa_vp_vpa".to_owned()],
+                tactical_guidance_vi: "test".to_owned(),
+                tactical_guardrails_vi: Vec::new(),
+            }
+        };
+        let tp4 = mk_tp(sumi_core::scanner::MarketTacticalPhaseKind::Phase4NarrowPillarSideway);
+        let tp2 = mk_tp(sumi_core::scanner::MarketTacticalPhaseKind::Phase2SelectiveExpansion);
+        assert!(resolve_screener_phase4_weak_rs20_lock(
+            None,
+            false,
+            120,
+            Some(&tp4)
+        ));
+        assert!(!resolve_screener_phase4_weak_rs20_lock(
+            Some(false),
+            false,
+            120,
+            Some(&tp4)
+        ));
+        assert!(resolve_screener_phase4_weak_rs20_lock(
+            Some(true),
+            false,
+            120,
+            Some(&tp4)
+        ));
+        assert!(
+            !resolve_screener_phase4_weak_rs20_lock(Some(true), false, 120, Some(&tp2)),
+            "Stale Some(true) override when Replay steps out of Phase 4 into Phase 2 must immediately resolve to false"
+        );
+        assert!(!resolve_screener_phase4_weak_rs20_lock(
+            Some(true),
+            true,
+            120,
+            Some(&tp4)
+        ));
     }
 }

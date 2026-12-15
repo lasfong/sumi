@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sumi_core::backtest::PitFundamentalObs;
 use sumi_core::data::Timeframe;
@@ -108,6 +108,41 @@ fn sector_group_for(sec: QmvSector) -> QmvSectorGroup {
     }
 }
 
+fn resolve_replay_frontier_close_secs(interval: Interval, open_ts: i64) -> i64 {
+    if interval.is_intraday() {
+        let span_secs = interval
+            .to_core_timeframe()
+            .map_or(60_i64, |tf| tf.seconds().max(1))
+            .saturating_sub(1);
+        open_ts.saturating_add(span_secs)
+    } else if interval == Interval::W1 {
+        (open_ts.div_euclid(86_400) + 7)
+            .saturating_mul(86_400)
+            .saturating_sub(1)
+    } else if interval == Interval::MN1 {
+        chrono::DateTime::from_timestamp(open_ts, 0)
+            .and_then(|dt| {
+                let (ny, nm) = if dt.month() == 12 {
+                    (dt.year() + 1, 1)
+                } else {
+                    (dt.year(), dt.month() + 1)
+                };
+                NaiveDate::from_ymd_opt(ny, nm, 1)
+            })
+            .and_then(|next_m1| next_m1.and_hms_opt(0, 0, 0))
+            .map(|ndt| ndt.and_utc().timestamp().saturating_sub(1))
+            .unwrap_or_else(|| {
+                (open_ts.div_euclid(86_400) + 30)
+                    .saturating_mul(86_400)
+                    .saturating_sub(1)
+            })
+    } else {
+        (open_ts.div_euclid(86_400) + 1)
+            .saturating_mul(86_400)
+            .saturating_sub(1)
+    }
+}
+
 /// Evaluates causal Market Breadth, 4-Quadrant RRG (vs `HOSE:VNINDEX`), and 11-Sector QMV Heatmap.
 /// Strictly honors active Bar Replay cutoff OR Yumeko PIT `as_of_date` (`DEF-001` zero future leak).
 #[tauri::command]
@@ -123,13 +158,17 @@ pub async fn get_market_breadth_and_rrg(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ALL_VN".to_owned());
 
-    // Resolve causal cutoff in seconds: active Replay cutoff takes highest precedence, then PIT `as_of_date`.
+    // Resolve causal cutoff in seconds: active Replay cutoff + PIT `as_of_date` (`min` when both exist).
     let replay_cutoff_secs: Option<i64> = {
         let rg = state.replay.lock().await;
         rg.as_ref().and_then(|rt| {
             rt.controller
                 .is_active()
-                .then(|| rt.controller.cutoff_timestamp(&rt.base_candles))
+                .then(|| {
+                    rt.controller
+                        .cutoff_timestamp(&rt.base_candles)
+                        .map(|open_ts| resolve_replay_frontier_close_secs(rt.interval, open_ts))
+                })
                 .flatten()
         })
     };
@@ -140,7 +179,10 @@ pub async fn get_market_breadth_and_rrg(
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .and_then(|d| d.and_hms_opt(23, 59, 59))
         .map(|dt| dt.and_utc().timestamp());
-    let effective_cutoff_secs = replay_cutoff_secs.or(pit_cutoff_secs);
+    let effective_cutoff_secs = match (replay_cutoff_secs, pit_cutoff_secs) {
+        (Some(r), Some(p)) => Some(r.min(p)),
+        (r, p) => r.or(p),
+    };
 
     let store = state.market_store.clone();
     let tier_cache = Arc::clone(&state.pit_tier_cache);
@@ -148,291 +190,322 @@ pub async fn get_market_breadth_and_rrg(
     let as_of_clone = as_of_date.clone();
 
     tokio::task::spawn_blocking(move || {
-        let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
-        let bench_bars = store
-            .query_bars(
-                &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
-                BarQueryMode::Init,
-                320,
-            )
-            .map(|p| p.bars)
-            .unwrap_or_default();
-        let bench_candles: Vec<Candle> = bench_bars
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
-
-        let ex_filter = match scope_clone.as_str() {
-            "HOSE" | "HNX" | "UPCOM" => Some(scope_clone.as_str()),
-            _ => None,
-        };
-        let symbols = store.search_local_symbols("", ex_filter, 2_500)?;
-        let cutoff_ms_opt = effective_cutoff_secs.map(|s| s.saturating_mul(1_000));
-        let unadj_map = store
-            .load_vn_unadjusted_close_map(cutoff_ms_opt)
-            .unwrap_or_default();
-
-        struct OwnedFeed {
-            ticker: String,
-            symbol: String,
-            exchange: String,
-            sector_group: QmvSectorGroup,
-            money_tier: QmvMoneyTier,
-            raw_px: Option<f64>,
-            candles: Vec<Candle>,
-        }
-
-        let mut owned_all = Vec::new();
-        for s in symbols {
-            if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
-                || s.market_type == "index"
-                || s.symbol.ends_with("F1!")
-                || s.symbol.starts_with("VN30F")
-                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
-                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
-            {
-                continue;
-            }
-            let Ok(key) = SymbolKey::parse(&s.ticker) else {
-                continue;
-            };
-            let Ok(page) = store.query_bars(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                BarQueryMode::Init,
-                220,
-            ) else {
-                continue;
-            };
-            if page.bars.len() < 30 {
-                continue;
-            }
-            let sym_up = s.symbol.to_ascii_uppercase();
-            let prof = lookup_qmv_profile(&sym_up);
-            let (sg, _) = tier_cache.resolve_symbol_sector(Some(&store), &sym_up, None);
-            let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
-            let raw_px = unadj_map
-                .get(&s.ticker)
-                .or_else(|| unadj_map.get(&sym_up))
-                .copied();
-            if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-                && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-            {
-                mt = QmvMoneyTier::Dt3;
-            }
-            let candles: Vec<Candle> = page
-                .bars
-                .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .collect();
-            owned_all.push(OwnedFeed {
-                ticker: s.ticker,
-                symbol: s.symbol,
-                exchange: s.exchange,
-                sector_group: sg,
-                money_tier: mt,
-                raw_px,
-                candles,
-            });
-        }
-
-        if owned_all.len() >= 100 {
-            let raw_anchors: Vec<Vec<Candle>> = owned_all
-                .iter()
-                .map(|f| match (f.raw_px, f.candles.last()) {
-                    (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
-                        open: rpx,
-                        high: rpx,
-                        low: rpx,
-                        close: rpx,
-                        ..last_c.clone()
-                    }],
-                    _ => Vec::new(),
-                })
-                .collect();
-            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
-                .iter()
-                .zip(raw_anchors.iter())
-                .map(|(f, ra)| PitUniverseFeedInput {
-                    symbol: &f.symbol,
-                    adjusted_candles: &f.candles,
-                    raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
-                })
-                .collect();
-            let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(&store, effective_cutoff_secs);
-            let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
-                Some(resolve_live_pit_dt1_dt2_tiers(
-                    &pit_inputs,
-                    effective_cutoff_secs,
-                ))
-            } else {
-                None
-            };
-            let dyn_tiers_ref = dyn_tiers_cached
-                .as_deref()
-                .or(dyn_tiers_owned.as_ref())
-                .unwrap();
-            for f in &mut owned_all {
-                if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
-                    f.money_tier = t;
-                }
-                if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-                    && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-                {
-                    f.money_tier = QmvMoneyTier::Dt3;
-                }
-            }
-        }
-
-        let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
-            .iter()
-            .map(|f| QmvUniverseSymbolFeed {
-                symbol: &f.symbol,
-                sector_group: f.sector_group,
-                money_tier: f.money_tier,
-                candles: &f.candles,
-                raw_unadjusted_close: f.raw_px,
-            })
-            .collect();
-        let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
-            &radar_feeds,
-            (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
+        compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            scope_clone,
+            as_of_clone,
             effective_cutoff_secs,
-        );
-        drop(radar_feeds);
-
-        let owned: Vec<OwnedFeed> = owned_all
-            .into_iter()
-            .filter(|f| {
-                let prof = lookup_qmv_profile(&f.symbol);
-                match scope_clone.as_str() {
-                    "PIT_DT1_DT2" => matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2),
-                    "PIT_DT1" | "DT1" => f.money_tier == QmvMoneyTier::Dt1,
-                    "DT2" => f.money_tier == QmvMoneyTier::Dt2,
-                    "DT3" => f.money_tier == QmvMoneyTier::Dt3,
-                    "QMV30" => prof.is_some_and(|p| p.in_qmv30),
-                    "QMV60" => prof.is_some_and(|p| p.in_qmv60),
-                    _ => true,
-                }
-            })
-            .collect();
-
-        let feeds: Vec<BreadthFeedInput<'_>> = owned
-            .iter()
-            .map(|f| BreadthFeedInput {
-                instrument_id: &f.ticker,
-                symbol: &f.symbol,
-                preset_label: &f.exchange,
-                timeframe: Timeframe::D1,
-                candles: &f.candles,
-                exclude_incomplete_tail: false,
-            })
-            .collect();
-
-        let snapshot = compute_market_breadth_and_rrg(
-            &feeds,
-            &bench_candles,
-            Timeframe::D1,
-            "VNINDEX",
-            effective_cutoff_secs,
-        );
-
-        // Aggregate 11 QMV Sectors Heatmap from causal breadth rotations
-        let mut by_sector: BTreeMap<String, (QmvSector, Vec<SectorHeatmapTileDto>)> =
-            BTreeMap::new();
-        for rot in &snapshot.rotations {
-            let prof = lookup_qmv_profile(&rot.symbol);
-            let sec = prof.map_or(QmvSector::OtherCyclical, |p| p.sector);
-            let code = sec.code().to_owned();
-            let tile = SectorHeatmapTileDto {
-                ticker: rot.instrument_id.clone(),
-                symbol: rot.symbol.clone(),
-                sector_code: code.clone(),
-                sector_label: sec.label_vi().to_owned(),
-                last_close: rot.last_close,
-                change_pct: rot.return_1bar_pct,
-                traded_value: rot.traded_value,
-                buy_flow_ratio_pct: rot.buy_flow_ratio_pct,
-                rs_ratio: rot.rs_ratio,
-                rs_momentum: rot.rs_momentum,
-                quadrant: rot.quadrant,
-                in_qmv30: prof.is_some_and(|p| p.in_qmv30),
-                in_qmv60: prof.is_some_and(|p| p.in_qmv60),
-            };
-            by_sector
-                .entry(code)
-                .or_insert_with(|| (sec, Vec::new()))
-                .1
-                .push(tile);
-        }
-
-        let mut sectors: Vec<SectorHeatmapGroupDto> = by_sector
-            .into_iter()
-            .map(|(code, (sec, mut tiles))| {
-                tiles.sort_by(|a, b| {
-                    b.traded_value
-                        .partial_cmp(&a.traded_value)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let stock_count = tiles.len();
-                let advancers = tiles.iter().filter(|t| t.change_pct > 0.05).count();
-                let decliners = tiles.iter().filter(|t| t.change_pct < -0.05).count();
-                let unchanged = stock_count.saturating_sub(advancers + decliners);
-                let total_val: f64 = tiles.iter().map(|t| t.traded_value.max(0.0)).sum();
-                let avg_change = if stock_count > 0 {
-                    tiles.iter().map(|t| t.change_pct).sum::<f64>() / stock_count as f64
-                } else {
-                    0.0
-                };
-                let weighted_change = if total_val > 1.0 {
-                    tiles
-                        .iter()
-                        .map(|t| t.change_pct * t.traded_value.max(0.0))
-                        .sum::<f64>()
-                        / total_val
-                } else {
-                    avg_change
-                };
-                let avg_flow = if stock_count > 0 {
-                    tiles.iter().map(|t| t.buy_flow_ratio_pct).sum::<f64>() / stock_count as f64
-                } else {
-                    50.0
-                };
-                SectorHeatmapGroupDto {
-                    sector_code: code,
-                    sector_label: sec.label_vi().to_owned(),
-                    sector_group_label: sector_group_for(sec).label_vi().to_owned(),
-                    stock_count,
-                    advancers,
-                    decliners,
-                    unchanged,
-                    avg_change_pct: avg_change,
-                    weighted_change_pct: weighted_change,
-                    total_traded_value: total_val,
-                    avg_buy_flow_pct: avg_flow,
-                    stocks: tiles,
-                }
-            })
-            .collect();
-
-        sectors.sort_by(|a, b| {
-            b.total_traded_value
-                .partial_cmp(&a.total_traded_value)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(MarketBreadthRrgResponse {
-            scope: scope_clone,
-            as_of_date: as_of_clone,
             replay_locked,
-            snapshot,
-            sectors,
-            market_breadth_bb: Some(market_breadth_bb),
-            nine_ball_rotation: Some(nine_ball_rotation),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+            started,
+        )
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+fn compute_market_breadth_rrg_inner(
+    store: &sumi_data::SqliteMarketStore,
+    tier_cache: &sumi_data::PitUniverseTierCache,
+    scope_clone: String,
+    as_of_clone: Option<String>,
+    effective_cutoff_secs: Option<i64>,
+    replay_locked: bool,
+    started: std::time::Instant,
+) -> DesktopResult<MarketBreadthRrgResponse> {
+    // Snap any mid-day intraday frontier (`Day D < 23:59:59Z`) down to the latest completed `1D`
+    // EOD frontier (`Day D-1 23:59:59Z`) so `query_bars`, `load_vn_unadjusted_close_map`,
+    // `PitUniverseTierCache`, `compute_qmv_topdown_radar_with_vnindex` (`causal_slice`), and
+    // `compute_market_breadth_and_rrg` (`causal_closed_prefix_len`) all evaluate the exact same
+    // completed daily session without leaking Day D's end-of-day close during morning Replay (`DEF-001`).
+    let d1_eod_cutoff_secs = effective_cutoff_secs.map(|fc| {
+        let completed_days = fc.saturating_add(1).div_euclid(86_400) - 1;
+        completed_days.saturating_mul(86_400).saturating_add(86_399)
+    });
+    let cutoff_ms_opt = d1_eod_cutoff_secs.map(|s| s.saturating_mul(1_000));
+    let bar_query_mode = cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
+        before_ms: cut.saturating_add(1),
+    });
+    let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
+    let bench_bars = store
+        .query_bars(
+            &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
+            bar_query_mode,
+            320,
+        )
+        .map(|p| p.bars)
+        .unwrap_or_default();
+    let bench_candles: Vec<Candle> = bench_bars
+        .iter()
+        .map(|b| b.to_core_candle(Interval::D1))
+        .collect();
+
+    let ex_filter = match scope_clone.as_str() {
+        "HOSE" | "HNX" | "UPCOM" => Some(scope_clone.as_str()),
+        _ => None,
+    };
+    let symbols = store.search_local_symbols("", ex_filter, 2_500)?;
+    let unadj_map = store
+        .load_vn_unadjusted_close_map(cutoff_ms_opt)
+        .unwrap_or_default();
+
+    struct OwnedFeed {
+        ticker: String,
+        symbol: String,
+        exchange: String,
+        sector_group: QmvSectorGroup,
+        money_tier: QmvMoneyTier,
+        raw_px: Option<f64>,
+        candles: Vec<Candle>,
+    }
+
+    let mut owned_all = Vec::new();
+    for s in symbols {
+        if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            || s.market_type == "index"
+            || s.symbol.ends_with("F1!")
+            || s.symbol.starts_with("VN30F")
+            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+            || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
+        {
+            continue;
+        }
+        let Ok(key) = SymbolKey::parse(&s.ticker) else {
+            continue;
+        };
+        let Ok(page) = store.query_bars(
+            &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+            bar_query_mode,
+            220,
+        ) else {
+            continue;
+        };
+        if page.bars.len() < 30 {
+            continue;
+        }
+        let sym_up = s.symbol.to_ascii_uppercase();
+        let prof = lookup_qmv_profile(&sym_up);
+        let (sg, _) = tier_cache.resolve_symbol_sector(Some(store), &sym_up, None);
+        let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
+        let raw_px = unadj_map
+            .get(&s.ticker)
+            .or_else(|| unadj_map.get(&sym_up))
+            .copied();
+        if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+            && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+        {
+            mt = QmvMoneyTier::Dt3;
+        }
+        let candles: Vec<Candle> = page
+            .bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+        owned_all.push(OwnedFeed {
+            ticker: s.ticker,
+            symbol: s.symbol,
+            exchange: s.exchange,
+            sector_group: sg,
+            money_tier: mt,
+            raw_px,
+            candles,
+        });
+    }
+
+    if owned_all.len() >= 100 {
+        let raw_anchors: Vec<Vec<Candle>> = owned_all
+            .iter()
+            .map(|f| match (f.raw_px, f.candles.last()) {
+                (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
+                    open: rpx,
+                    high: rpx,
+                    low: rpx,
+                    close: rpx,
+                    ..last_c.clone()
+                }],
+                _ => Vec::new(),
+            })
+            .collect();
+        let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
+            .iter()
+            .zip(raw_anchors.iter())
+            .map(|(f, ra)| PitUniverseFeedInput {
+                symbol: &f.symbol,
+                adjusted_candles: &f.candles,
+                raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
+            })
+            .collect();
+        let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(store, d1_eod_cutoff_secs);
+        let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
+            Some(resolve_live_pit_dt1_dt2_tiers(
+                &pit_inputs,
+                d1_eod_cutoff_secs,
+            ))
+        } else {
+            None
+        };
+        let dyn_tiers_ref = dyn_tiers_cached
+            .as_deref()
+            .or(dyn_tiers_owned.as_ref())
+            .unwrap();
+        for f in &mut owned_all {
+            if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
+                f.money_tier = t;
+            }
+            if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                f.money_tier = QmvMoneyTier::Dt3;
+            }
+        }
+    }
+
+    let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
+        .iter()
+        .map(|f| QmvUniverseSymbolFeed {
+            symbol: &f.symbol,
+            sector_group: f.sector_group,
+            money_tier: f.money_tier,
+            candles: &f.candles,
+            raw_unadjusted_close: f.raw_px,
+        })
+        .collect();
+    let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
+        &radar_feeds,
+        (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
+        d1_eod_cutoff_secs,
+    );
+    drop(radar_feeds);
+
+    let owned: Vec<OwnedFeed> = owned_all
+        .into_iter()
+        .filter(|f| {
+            let prof = lookup_qmv_profile(&f.symbol);
+            match scope_clone.as_str() {
+                "PIT_DT1_DT2" => matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2),
+                "PIT_DT1" | "DT1" => f.money_tier == QmvMoneyTier::Dt1,
+                "DT2" => f.money_tier == QmvMoneyTier::Dt2,
+                "DT3" => f.money_tier == QmvMoneyTier::Dt3,
+                "QMV30" => prof.is_some_and(|p| p.in_qmv30),
+                "QMV60" => prof.is_some_and(|p| p.in_qmv60),
+                _ => true,
+            }
+        })
+        .collect();
+
+    let feeds: Vec<BreadthFeedInput<'_>> = owned
+        .iter()
+        .map(|f| BreadthFeedInput {
+            instrument_id: &f.ticker,
+            symbol: &f.symbol,
+            preset_label: &f.exchange,
+            timeframe: Timeframe::D1,
+            candles: &f.candles,
+            exclude_incomplete_tail: false,
+        })
+        .collect();
+
+    let snapshot = compute_market_breadth_and_rrg(
+        &feeds,
+        &bench_candles,
+        Timeframe::D1,
+        "VNINDEX",
+        d1_eod_cutoff_secs,
+    );
+
+    // Aggregate 11 QMV Sectors Heatmap from causal breadth rotations
+    let mut by_sector: BTreeMap<String, (QmvSector, Vec<SectorHeatmapTileDto>)> = BTreeMap::new();
+    for rot in &snapshot.rotations {
+        let prof = lookup_qmv_profile(&rot.symbol);
+        let sec = prof.map_or(QmvSector::OtherCyclical, |p| p.sector);
+        let code = sec.code().to_owned();
+        let tile = SectorHeatmapTileDto {
+            ticker: rot.instrument_id.clone(),
+            symbol: rot.symbol.clone(),
+            sector_code: code.clone(),
+            sector_label: sec.label_vi().to_owned(),
+            last_close: rot.last_close,
+            change_pct: rot.return_1bar_pct,
+            traded_value: rot.traded_value,
+            buy_flow_ratio_pct: rot.buy_flow_ratio_pct,
+            rs_ratio: rot.rs_ratio,
+            rs_momentum: rot.rs_momentum,
+            quadrant: rot.quadrant,
+            in_qmv30: prof.is_some_and(|p| p.in_qmv30),
+            in_qmv60: prof.is_some_and(|p| p.in_qmv60),
+        };
+        by_sector
+            .entry(code)
+            .or_insert_with(|| (sec, Vec::new()))
+            .1
+            .push(tile);
+    }
+
+    let mut sectors: Vec<SectorHeatmapGroupDto> = by_sector
+        .into_iter()
+        .map(|(code, (sec, mut tiles))| {
+            tiles.sort_by(|a, b| {
+                b.traded_value
+                    .partial_cmp(&a.traded_value)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let stock_count = tiles.len();
+            let advancers = tiles.iter().filter(|t| t.change_pct > 0.05).count();
+            let decliners = tiles.iter().filter(|t| t.change_pct < -0.05).count();
+            let unchanged = stock_count.saturating_sub(advancers + decliners);
+            let total_val: f64 = tiles.iter().map(|t| t.traded_value.max(0.0)).sum();
+            let avg_change = if stock_count > 0 {
+                tiles.iter().map(|t| t.change_pct).sum::<f64>() / stock_count as f64
+            } else {
+                0.0
+            };
+            let weighted_change = if total_val > 1.0 {
+                tiles
+                    .iter()
+                    .map(|t| t.change_pct * t.traded_value.max(0.0))
+                    .sum::<f64>()
+                    / total_val
+            } else {
+                avg_change
+            };
+            let avg_flow = if stock_count > 0 {
+                tiles.iter().map(|t| t.buy_flow_ratio_pct).sum::<f64>() / stock_count as f64
+            } else {
+                50.0
+            };
+            SectorHeatmapGroupDto {
+                sector_code: code,
+                sector_label: sec.label_vi().to_owned(),
+                sector_group_label: sector_group_for(sec).label_vi().to_owned(),
+                stock_count,
+                advancers,
+                decliners,
+                unchanged,
+                avg_change_pct: avg_change,
+                weighted_change_pct: weighted_change,
+                total_traded_value: total_val,
+                avg_buy_flow_pct: avg_flow,
+                stocks: tiles,
+            }
+        })
+        .collect();
+
+    sectors.sort_by(|a, b| {
+        b.total_traded_value
+            .partial_cmp(&a.total_traded_value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(MarketBreadthRrgResponse {
+        scope: scope_clone,
+        as_of_date: as_of_clone,
+        replay_locked,
+        snapshot,
+        sectors,
+        market_breadth_bb: Some(market_breadth_bb),
+        nine_ball_rotation: Some(nine_ball_rotation),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 // ============================================================================
@@ -2310,6 +2383,195 @@ mod tests {
         assert!(
             res.settlement_timestamp_ms.is_none(),
             "Blind drill must never leak historical settlement_timestamp_ms while unrevealed"
+        );
+    }
+
+    #[test]
+    fn v431_rrg_queries_causal_forward_window_when_replay_or_as_of_rewinds_past_220_bars() {
+        let store = sumi_data::SqliteMarketStore::open_in_memory().unwrap();
+        let tier_cache = sumi_data::PitUniverseTierCache::new();
+
+        store
+            .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                "HOSE", "VNINDEX", true,
+            ))
+            .unwrap();
+        store
+            .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                "HOSE", "FPT", false,
+            ))
+            .unwrap();
+        store
+            .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                "HOSE", "HPG", false,
+            ))
+            .unwrap();
+
+        // Seed 420 daily bars (`bar[0] .. bar[419]`): a cutoff at `bar[140]` lies `279` bars behind
+        // the latest tail (`> 220` equity limit and near `320` VNINDEX limit), where `BarQueryMode::Init`
+        // previously returned 0 historical bars `<= cutoff`.
+        let base_ms = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
+        let mk_series = |base_px: f64, slope: f64| -> Vec<OhlcvBar> {
+            (0..420_i64)
+                .map(|i| {
+                    let px = base_px + (i as f64) * slope;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        px - 100.0,
+                        px + 250.0,
+                        px - 200.0,
+                        px,
+                        1_500_000.0 + (i as f64) * 5_000.0,
+                    )
+                })
+                .collect()
+        };
+
+        let vni_bars = mk_series(1_150.0, 0.45);
+        let fpt_bars = mk_series(85_000.0, 140.0);
+        let hpg_bars = mk_series(26_000.0, 22.0);
+
+        store
+            .upsert_bars(
+                &SeriesKey::new(
+                    &SymbolKey::new("HOSE", "VNINDEX").unwrap(),
+                    Interval::D1,
+                    Adjustment::Splits,
+                ),
+                &vni_bars,
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        for (sym, bars) in [("FPT", &fpt_bars), ("HPG", &hpg_bars)] {
+            let sk = SymbolKey::new("HOSE", sym).unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                    bars,
+                    "tradingview",
+                    None,
+                )
+                .unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted),
+                    bars,
+                    "tradingview",
+                    None,
+                )
+                .unwrap();
+        }
+
+        let hist_idx = 140_usize; // 279 bars before tail (`419 - 140 = 279 > 220`)!
+        let open_secs = vni_bars[hist_idx].timestamp / 1_000;
+        let eod_cutoff_secs = (open_secs.div_euclid(86_400) + 1) * 86_400 - 1;
+        let res = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "ALL_VN".to_owned(),
+            Some("2024-05-20".to_owned()),
+            Some(eod_cutoff_secs),
+            true,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+
+        assert!(res.replay_locked);
+        assert_eq!(res.snapshot.rotations.len(), 2);
+        assert!(
+            !res.sectors.is_empty(),
+            "Sector heatmap must populate during deep historical Replay (>220 bars back)"
+        );
+        let fpt_rot = res
+            .snapshot
+            .rotations
+            .iter()
+            .find(|r| r.symbol == "FPT")
+            .expect("FPT rotation present at historical cutoff");
+        assert!(
+            (fpt_rot.last_close - fpt_bars[hist_idx].close).abs() < 1e-6,
+            "1D Replay / PIT EOD cutoff must anchor to exact bar[140] ({}), got {}",
+            fpt_bars[hist_idx].close,
+            fpt_rot.last_close
+        );
+
+        // Mid-day intraday Replay (`03:59:59 UTC` on day 140) must preserve DEF-001 across ALL 1D
+        // consumers (`snapshot`, `market_breadth_bb`, `nine_ball_rotation`, `unadj_map`) by anchoring
+        // strictly to completed day 139 — even if day 140's EOD unadjusted close crashes to 1,000 VND!
+        store
+            .upsert_bars(
+                &SeriesKey::new(
+                    &SymbolKey::new("HOSE", "FPT").unwrap(),
+                    Interval::D1,
+                    Adjustment::Unadjusted,
+                ),
+                &[OhlcvBar::new(
+                    fpt_bars[hist_idx].timestamp,
+                    1_000.0,
+                    1_000.0,
+                    1_000.0,
+                    1_000.0,
+                    1_500_000.0,
+                )],
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        let intraday_cutoff_secs = open_secs + 4 * 3_600 - 1;
+        let res_intraday = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "PIT_DT1".to_owned(),
+            None,
+            Some(intraday_cutoff_secs),
+            true,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let fpt_intraday = res_intraday
+            .snapshot
+            .rotations
+            .iter()
+            .find(|r| r.symbol == "FPT")
+            .expect("FPT must remain DT1 and not leak day 140 EOD <10k raw_px crash during morning Replay");
+        assert!(
+            (fpt_intraday.last_close - fpt_bars[hist_idx - 1].close).abs() < 1e-6,
+            "Intraday Replay before 1D close must anchor to completed bar[139] ({}), got {}",
+            fpt_bars[hist_idx - 1].close,
+            fpt_intraday.last_close
+        );
+        assert_eq!(
+            res_intraday
+                .market_breadth_bb
+                .as_ref()
+                .and_then(|bb| bb.evaluated_timestamp),
+            Some(vni_bars[hist_idx - 1].timestamp / 1_000),
+            "market_breadth_bb must also anchor to completed bar[139], never leaking bar[140] EOD during intraday Replay"
+        );
+
+        // Weekly (`1W`) Replay starting Monday `02:00:00Z` covers through Sunday `23:59:59Z` (including Friday `1D`, excluding next Monday `1D`)!
+        let mon_02_utc = (vni_bars[140].timestamp / 1_000) + 7_200; // 2024-05-20T02:00:00Z (Monday)
+        let w1_close_secs = resolve_replay_frontier_close_secs(Interval::W1, mon_02_utc);
+        let res_w1 = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "ALL_VN".to_owned(),
+            None,
+            Some(w1_close_secs),
+            true,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let fpt_w1 = res_w1
+            .snapshot
+            .rotations
+            .iter()
+            .find(|r| r.symbol == "FPT")
+            .unwrap();
+        assert!(
+            (fpt_w1.last_close - fpt_bars[146].close).abs() < 1e-6,
+            "1W Replay on week starting bar[140] must include completed week through bar[146] without leaking bar[147]"
         );
     }
 }

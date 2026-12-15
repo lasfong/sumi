@@ -4,8 +4,18 @@ import { describe, expect, it } from 'vitest'
 import { webFallbackApi } from '../api/webFallback'
 import { computeSumiNativeBbV41Ts } from '../chart/indicators/qmvPaUnifiedIndicators'
 import { QmvPaCopilotPanel } from '../components/QmvPaCopilotPanel'
-import { StockScreenerTab } from '../components/dock/StockScreenerTab'
+import { AutonomousInspectorTab } from '../components/dock/AutonomousInspectorTab'
+import {
+  StockScreenerTab,
+  clearPhase4WeakRs20OverrideForRuleB5,
+  computeHasAnyActiveScreenerFilter,
+  isTacticalPhase4,
+  reconcilePhase4WeakRs20Override,
+  resolveEffectivePhase4WeakRs20Lock,
+  type ScreenerActiveFilterCheckInput,
+} from '../components/dock/StockScreenerTab'
 import { StrategyTesterTab } from '../components/dock/StrategyTesterTab'
+import type { MarketTacticalPhaseSnapshotDto } from '../types/market'
 import parityFixture from './fixtures/realOhlcvParityFixture.json'
 
 describe('Sumi v4.0.0 Phase 4 — Sumi Native BB v4.1, 2-Step Screener, Slot Gearbox & Primary Pillar UI', () => {
@@ -114,5 +124,108 @@ describe('Sumi v4.0.0 Phase 4 — Sumi Native BB v4.1, 2-Step Screener, Slot Gea
     const copilotHtml = renderToStaticMarkup(React.createElement(QmvPaCopilotPanel))
     expect(copilotHtml).toContain('Sumi v4 Co-Pilot · Phễu 2 Bước')
     expect(copilotHtml).toContain('Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)')
+  })
+
+  it('QMV Rule B5 clears Phase 4 RS20 < 0 lock, keeps clear button active while Phase 4 lock is on, and auto-resets override when leaving Phase 4', () => {
+    const mkPhase = (
+      phaseNumber: number,
+      phaseCode: string,
+      lockWeakRs20Default: boolean,
+    ): MarketTacticalPhaseSnapshotDto => ({
+      phase: phaseCode,
+      phaseCode,
+      phaseNumber,
+      phaseLabelVi: `Pha ${phaseNumber}`,
+      gearboxMaxSlots: phaseNumber === 4 ? 2 : 4,
+      recommendedMaxSlots: phaseNumber === 4 ? 2 : 4,
+      slotNavPct: 12.5,
+      vniAboveSma50: phaseNumber !== 5,
+      pitBreadthAboveSma50Pct: phaseNumber === 4 ? 38 : 62,
+      dt1InflowPct: 55,
+      indexBreadthDivergence: phaseNumber === 4,
+      guardChangeRedAlert: false,
+      postDistributionBullTrap: false,
+      lockWeakRs20Default,
+      derivativesS11Stance: 'SELECTIVE_T0',
+      priorityPlaybooks: ['sumi_v4_pa_vp_vpa'],
+      tacticalGuidanceVi: 'Test',
+      tacticalGuardrailsVi: [],
+    })
+
+    const phase4 = mkPhase(4, 'phase4_narrow_pillar_sideway', true)
+    const phase4Upper = mkPhase(4, 'PHASE_4_NARROW_PILLAR_SIDEWAY', true)
+    const phase2 = mkPhase(2, 'phase2_selective_expansion', false)
+    const phase5 = mkPhase(5, 'phase5_distribution_downtrend', false)
+
+    expect(isTacticalPhase4(phase4)).toBe(true)
+    expect(isTacticalPhase4(phase4Upper)).toBe(true)
+    expect(isTacticalPhase4(phase2)).toBe(false)
+    expect(isTacticalPhase4(phase5)).toBe(false)
+    expect(isTacticalPhase4(null)).toBe(false)
+
+    const clearedManualFilters: ScreenerActiveFilterCheckInput = {
+      defaultLiq50k: false,
+      hideBoCung: false,
+      onlySafeAntiDelisting: false,
+      onlyU6QualityPass: false,
+      onlyU3LeaderPass: false,
+      effLockPhase4WeakRs20: resolveEffectivePhase4WeakRs20Lock(null, phase4),
+      v4PresetMode: 'none',
+      moneyTierFilter: '',
+      selectedSignalsCount: 0,
+      sectorGroupFilter: '',
+      sectorFilter: '',
+      priceTierFilter: '',
+      regimeFilter: '',
+      minRsi: '',
+      maxRsi: '',
+      minRvol: '',
+      minChangePct: '',
+      macdFilter: 'all',
+      minHealthScore: '',
+      weeklyRegimeFilter: '',
+      enableMtf1h: false,
+      maxPe: '',
+      maxPb: '',
+      minRoe: '',
+      onlyMoneyInToday: false,
+      minQmvTmc: '',
+    }
+
+    // 1. Default Phase 4 (`override = null`) locks weak RS20 < 0 and MUST keep `hasAnyActiveFilter === true`
+    expect(clearedManualFilters.effLockPhase4WeakRs20).toBe(true)
+    expect(computeHasAnyActiveScreenerFilter(clearedManualFilters)).toBe(true)
+
+    // 2. Clicking QMV Rule B5 sets `phase4WeakRs20Override = false` in Phase 4 (or while `tacticalPhase` is still loading `null`),
+    //    turning `effLockPhase4WeakRs20` and `hasAnyActiveFilter` to `false`, while keeping `null` in non-Phase-4 regimes (avoiding double scans)!
+    expect(clearPhase4WeakRs20OverrideForRuleB5(phase4)).toBe(false)
+    expect(clearPhase4WeakRs20OverrideForRuleB5(null)).toBe(false)
+    expect(clearPhase4WeakRs20OverrideForRuleB5(phase2)).toBeNull()
+    expect(clearPhase4WeakRs20OverrideForRuleB5(phase5)).toBeNull()
+    let override: boolean | null = clearPhase4WeakRs20OverrideForRuleB5(phase4)
+    expect(reconcilePhase4WeakRs20Override(override, null)).toBe(false)
+    override = reconcilePhase4WeakRs20Override(override, phase4)
+    expect(override).toBe(false)
+    const afterRuleB5 = resolveEffectivePhase4WeakRs20Lock(override, phase4)
+    expect(afterRuleB5).toBe(false)
+    expect(
+      computeHasAnyActiveScreenerFilter({
+        ...clearedManualFilters,
+        effLockPhase4WeakRs20: afterRuleB5,
+      }),
+    ).toBe(false)
+
+    // 3. Leaving Phase 4 (`phase4 -> phase2` or `phase5`) automatically resets `override` (both `false` and `true`) back to `null`!
+    expect(reconcilePhase4WeakRs20Override(false, phase2)).toBeNull()
+    expect(reconcilePhase4WeakRs20Override(true, phase2)).toBeNull()
+    expect(reconcilePhase4WeakRs20Override(true, phase5)).toBeNull()
+    expect(resolveEffectivePhase4WeakRs20Lock(true, phase2)).toBe(false)
+
+    // 4. After auto-reset to `null`, re-entering Phase 4 later re-arms `lockWeakRs20Default = true` cleanly
+    const resetOverride = reconcilePhase4WeakRs20Override(false, phase2)
+    expect(resolveEffectivePhase4WeakRs20Lock(resetOverride, phase4)).toBe(true)
+
+    const inspectorHtml = renderToStaticMarkup(React.createElement(AutonomousInspectorTab))
+    expect(inspectorHtml.length).toBeGreaterThan(100)
   })
 })

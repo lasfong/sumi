@@ -17,6 +17,7 @@ import {
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type {
+  MarketTacticalPhaseSnapshotDto,
   ScreenerExchangeFilter,
   ScreenerRowDto,
   SignalCatalogItemDto,
@@ -44,6 +45,104 @@ type SumiV4QuickPresetMode =
   | 'stealth_accum'
   | 'tier1_only'
   | 'exit_warning'
+
+export interface ScreenerActiveFilterCheckInput {
+  defaultLiq50k: boolean
+  hideBoCung: boolean
+  onlySafeAntiDelisting: boolean
+  onlyU6QualityPass: boolean
+  onlyU3LeaderPass: boolean
+  effLockPhase4WeakRs20: boolean
+  v4PresetMode: SumiV4QuickPresetMode
+  moneyTierFilter: string
+  selectedSignalsCount: number
+  sectorGroupFilter: string
+  sectorFilter: string
+  priceTierFilter: string
+  regimeFilter: string
+  minRsi: string
+  maxRsi: string
+  minRvol: string
+  minChangePct: string
+  macdFilter: 'all' | 'positive' | 'negative'
+  minHealthScore: string
+  weeklyRegimeFilter: string
+  enableMtf1h: boolean
+  maxPe: string
+  maxPb: string
+  minRoe: string
+  onlyMoneyInToday: boolean
+  minQmvTmc: string
+}
+
+export function isTacticalPhase4(
+  tp: MarketTacticalPhaseSnapshotDto | null | undefined,
+): boolean {
+  if (!tp) return false
+  if (tp.phaseNumber === 4) return true
+  const code = String(tp.phaseCode || tp.phase || '')
+    .trim()
+    .toLowerCase()
+  return (
+    code === 'phase4_narrow_pillar_sideway' ||
+    code === 'phase_4_narrow_pillar_sideway'
+  )
+}
+
+export function reconcilePhase4WeakRs20Override(
+  override: boolean | null,
+  tp: MarketTacticalPhaseSnapshotDto | null | undefined,
+): boolean | null {
+  if (!tp) return override
+  return isTacticalPhase4(tp) ? override : null
+}
+
+export function resolveEffectivePhase4WeakRs20Lock(
+  override: boolean | null,
+  tp: MarketTacticalPhaseSnapshotDto | null | undefined,
+): boolean {
+  const reconciled = reconcilePhase4WeakRs20Override(override, tp)
+  return reconciled ?? Boolean(tp?.lockWeakRs20Default)
+}
+
+export function clearPhase4WeakRs20OverrideForRuleB5(
+  tp: MarketTacticalPhaseSnapshotDto | null | undefined,
+): boolean | null {
+  return !tp || isTacticalPhase4(tp) ? false : null
+}
+
+export function computeHasAnyActiveScreenerFilter(
+  s: ScreenerActiveFilterCheckInput,
+): boolean {
+  return Boolean(
+    s.defaultLiq50k ||
+      s.hideBoCung ||
+      s.onlySafeAntiDelisting ||
+      s.onlyU6QualityPass ||
+      s.onlyU3LeaderPass ||
+      s.effLockPhase4WeakRs20 ||
+      s.v4PresetMode !== 'none' ||
+      s.moneyTierFilter ||
+      s.selectedSignalsCount > 0 ||
+      s.sectorGroupFilter ||
+      s.sectorFilter ||
+      s.priceTierFilter ||
+      s.regimeFilter ||
+      s.minRsi.trim() ||
+      s.maxRsi.trim() ||
+      s.minRvol.trim() ||
+      s.minChangePct.trim() ||
+      s.macdFilter !== 'all' ||
+      s.minHealthScore.trim() ||
+      s.weeklyRegimeFilter ||
+      s.enableMtf1h ||
+      s.maxPe.trim() ||
+      s.maxPb.trim() ||
+      s.minRoe.trim() ||
+      s.onlyMoneyInToday ||
+      s.minQmvTmc.trim(),
+  )
+}
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
@@ -180,7 +279,27 @@ export const StockScreenerTab: React.FC = () => {
   const [liveStatus, setLiveStatus] = useState('')
   const [renderLimit, setRenderLimit] = useState(80)
   const [phase4WeakRs20Override, setPhase4WeakRs20Override] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (
+      result?.tacticalPhase &&
+      !isTacticalPhase4(result.tacticalPhase) &&
+      phase4WeakRs20Override !== null
+    ) {
+      setPhase4WeakRs20Override(null)
+    }
+  }, [phase4WeakRs20Override, result?.tacticalPhase])
+
+  const effectivePhase4Override = reconcilePhase4WeakRs20Override(
+    phase4WeakRs20Override,
+    result?.tacticalPhase,
+  )
+  const effLockPhase4WeakRs20 = resolveEffectivePhase4WeakRs20Lock(
+    phase4WeakRs20Override,
+    result?.tacticalPhase,
+  )
   const requestSeqRef = useRef(0)
+  const skipNextPhase4AutoResetScanRef = useRef(false)
+  const lastNonPhase4DepsKeyRef = useRef<string | null>(null)
   const popoverRef = useRef<HTMLDivElement | null>(null)
   const popoverBtnRef = useRef<HTMLButtonElement | null>(null)
 
@@ -281,41 +400,43 @@ export const StockScreenerTab: React.FC = () => {
     return Number.isFinite(n) ? n : null
   }
 
-  const hasAnyActiveFilter = Boolean(
-    defaultLiq50k ||
-      hideBoCung ||
-      onlySafeAntiDelisting ||
-      onlyU6QualityPass ||
-      onlyU3LeaderPass ||
-      v4PresetMode !== 'none' ||
-      moneyTierFilter ||
-      selectedSignals.length > 0 ||
-      sectorGroupFilter ||
-      sectorFilter ||
-      priceTierFilter ||
-      regimeFilter ||
-      minRsi.trim() ||
-      maxRsi.trim() ||
-      minRvol.trim() ||
-      minChangePct.trim() ||
-      macdFilter !== 'all' ||
-      minHealthScore.trim() ||
-      weeklyRegimeFilter ||
-      enableMtf1h ||
-      maxPe.trim() ||
-      maxPb.trim() ||
-      minRoe.trim() ||
-      onlyMoneyInToday ||
-      minQmvTmc.trim(),
-  )
+  const hasAnyActiveFilter = computeHasAnyActiveScreenerFilter({
+    defaultLiq50k,
+    hideBoCung,
+    onlySafeAntiDelisting,
+    onlyU6QualityPass,
+    onlyU3LeaderPass,
+    effLockPhase4WeakRs20,
+    v4PresetMode,
+    moneyTierFilter,
+    selectedSignalsCount: selectedSignals.length,
+    sectorGroupFilter,
+    sectorFilter,
+    priceTierFilter,
+    regimeFilter,
+    minRsi,
+    maxRsi,
+    minRvol,
+    minChangePct,
+    macdFilter,
+    minHealthScore,
+    weeklyRegimeFilter,
+    enableMtf1h,
+    maxPe,
+    maxPb,
+    minRoe,
+    onlyMoneyInToday,
+    minQmvTmc,
+  })
 
-  /** Quy tắc QMV `B5`: Gỡ toàn bộ bộ lọc mặc định (gồm cả ngưỡng KLGD 50k) để quan sát toàn thị trường. */
+  /** Quy tắc QMV `B5`: Gỡ toàn bộ bộ lọc mặc định (gồm cả ngưỡng KLGD 50k & khóa Pha 4 RS20 < 0%) để quan sát toàn thị trường. */
   const handleClearAllDefaultFilters = () => {
     setDefaultLiq50k(false)
     setHideBoCung(false)
     setOnlySafeAntiDelisting(false)
     setOnlyU6QualityPass(false)
     setOnlyU3LeaderPass(false)
+    setPhase4WeakRs20Override(clearPhase4WeakRs20OverrideForRuleB5(result?.tacticalPhase))
     setV4PresetMode('none')
     setSelectedSignals([])
     setPendingSignalId('')
@@ -401,6 +522,11 @@ export const StockScreenerTab: React.FC = () => {
     setMinRoe(String(filterJson.minRoe ?? ''))
     setOnlyMoneyInToday(Boolean(filterJson.onlyMoneyInToday ?? false))
     setMinQmvTmc(String(filterJson.minQmvTmc ?? ''))
+    setPhase4WeakRs20Override(
+      typeof filterJson.phase4WeakRs20Override === 'boolean'
+        ? filterJson.phase4WeakRs20Override
+        : null,
+    )
   }
 
   const addSignalChip = (id: string) => {
@@ -457,9 +583,17 @@ export const StockScreenerTab: React.FC = () => {
         onlyV4FlipzoneDryup: v4PresetMode === 'flipzone_dryup',
         onlyNativeBbStealthAccum: v4PresetMode === 'stealth_accum',
         onlyNativeBbOutflowWarn: v4PresetMode === 'exit_warning',
-        lockPhase4WeakRs20: phase4WeakRs20Override,
+        lockPhase4WeakRs20: effectivePhase4Override,
       })
       if (seq !== requestSeqRef.current) return
+      if (
+        res.tacticalPhase &&
+        !isTacticalPhase4(res.tacticalPhase) &&
+        phase4WeakRs20Override !== null
+      ) {
+        skipNextPhase4AutoResetScanRef.current = true
+        setPhase4WeakRs20Override(null)
+      }
       setResult(res)
       setRenderLimit(80)
       setLiveStatus(`Đã quét ${res.scannedSymbols} mã VN, khớp ${res.matchedSymbols} mã theo chuẩn QMV`)
@@ -473,10 +607,7 @@ export const StockScreenerTab: React.FC = () => {
     }
   }
 
-  useEffect(() => {
-    void runScan()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
+  const nonPhase4DepsKey = JSON.stringify([
     exchangeFilter,
     sectorGroupFilter,
     sectorFilter,
@@ -495,12 +626,26 @@ export const StockScreenerTab: React.FC = () => {
     weeklyRegimeFilter,
     enableMtf1h,
     onlyMoneyInToday,
-    phase4WeakRs20Override,
     eodSyncCompletedNonce,
-    replay?.active,
-    replay?.cursorIndex,
-    replay?.blindDrill?.revealed,
+    replay?.active ?? false,
+    replay?.cursorIndex ?? null,
+    replay?.blindDrill?.revealed ?? null,
   ])
+
+  useEffect(() => {
+    if (
+      skipNextPhase4AutoResetScanRef.current &&
+      effectivePhase4Override === null &&
+      lastNonPhase4DepsKeyRef.current === nonPhase4DepsKey
+    ) {
+      skipNextPhase4AutoResetScanRef.current = false
+      return
+    }
+    skipNextPhase4AutoResetScanRef.current = false
+    lastNonPhase4DepsKeyRef.current = nonPhase4DepsKey
+    void runScan()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nonPhase4DepsKey, effectivePhase4Override])
 
   // Auto-Refresh interval timer (`Tắt / 30s / 60s`, Wave 4)
   useEffect(() => {
@@ -1308,28 +1453,27 @@ export const StockScreenerTab: React.FC = () => {
             >
               {result.tacticalPhase.phaseLabelVi}
             </span>
-            {(result.tacticalPhase.lockWeakRs20Default || phase4WeakRs20Override !== null) && (
+            {(result.tacticalPhase.lockWeakRs20Default || effectivePhase4Override !== null) && (
               <button
                 type="button"
                 onClick={() => {
-                  const current = phase4WeakRs20Override ?? result.tacticalPhase?.lockWeakRs20Default ?? false
-                  setPhase4WeakRs20Override(!current)
+                  setPhase4WeakRs20Override(!effLockPhase4WeakRs20)
                 }}
                 className="px-1.5 py-0 rounded text-[9.5px] font-bold border cursor-pointer"
                 style={{
-                  backgroundColor: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                  backgroundColor: effLockPhase4WeakRs20
                     ? 'rgba(251, 192, 45, 0.22)'
                     : 'var(--tv-bg-panel)',
-                  borderColor: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                  borderColor: effLockPhase4WeakRs20
                     ? 'rgba(180, 83, 9, 0.5)'
                     : 'var(--tv-border)',
-                  color: (phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                  color: effLockPhase4WeakRs20
                     ? 'var(--tv-warn-text)'
                     : 'var(--tv-text-secondary)',
                 }}
                 title="Bật/tắt minh bạch bộ lọc chiến thuật Pha 4: Khóa các mã yếu tụt lại sau chỉ số (RS20 < 0%)"
               >
-                {(phase4WeakRs20Override ?? result.tacticalPhase.lockWeakRs20Default)
+                {effLockPhase4WeakRs20
                   ? '🔒 Khóa RS20 < 0'
                   : '🔓 Mở RS20 < 0'}
               </button>

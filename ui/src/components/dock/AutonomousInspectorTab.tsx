@@ -19,6 +19,11 @@ import {
   scaleArmedOrderForUserCapital,
   useWorkspaceStore,
 } from '../../store/workspaceStore'
+import {
+  isTacticalPhase4,
+  reconcilePhase4WeakRs20Override,
+  resolveEffectivePhase4WeakRs20Lock,
+} from './StockScreenerTab'
 import type {
   AutonomousArmedOrderDto,
   AutonomousCampaignDto,
@@ -601,8 +606,23 @@ export const AutonomousInspectorTab: React.FC = () => {
     [bundle],
   )
   const [phase4WeakRs20Override, setPhase4WeakRs20Override] = useState<boolean | null>(null)
-  const effLockPhase4WeakRs20 =
-    phase4WeakRs20Override ?? Boolean(bundle?.tacticalPhase?.lockWeakRs20Default)
+  useEffect(() => {
+    if (
+      bundle?.tacticalPhase &&
+      !isTacticalPhase4(bundle.tacticalPhase) &&
+      phase4WeakRs20Override !== null
+    ) {
+      setPhase4WeakRs20Override(null)
+    }
+  }, [bundle?.tacticalPhase, phase4WeakRs20Override])
+  const effectivePhase4Override = reconcilePhase4WeakRs20Override(
+    phase4WeakRs20Override,
+    bundle?.tacticalPhase,
+  )
+  const effLockPhase4WeakRs20 = resolveEffectivePhase4WeakRs20Lock(
+    phase4WeakRs20Override,
+    bundle?.tacticalPhase,
+  )
 
   const filteredArmedOrders = useMemo(() => {
     return armedOrders.filter((ord) => {
@@ -691,6 +711,7 @@ export const AutonomousInspectorTab: React.FC = () => {
     setTierFilter('ALL')
     setOutcomeFilter('ALL')
     setTickerQuery('')
+    setPhase4WeakRs20Override(isTacticalPhase4(bundle?.tacticalPhase) ? false : null)
     resetScrollPosition()
   }
 
@@ -1309,7 +1330,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                     </span>
                   )}
                   {(bundle?.tacticalPhase?.lockWeakRs20Default ||
-                    phase4WeakRs20Override !== null) && (
+                    effectivePhase4Override !== null) && (
                     <button
                       type="button"
                       onClick={() => setPhase4WeakRs20Override(!effLockPhase4WeakRs20)}
