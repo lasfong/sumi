@@ -290,16 +290,40 @@ fn golden_02_accurate_beta_and_9ball_taxonomy_on_real_market_db() {
         .filter_map(Value::as_str)
         .collect();
     assert!(!leaders.is_empty(), "GROUP_1_DT1 must have active leaders");
+    let ro_store =
+        sumi_data::SqliteMarketStore::open_readonly(&real_db).expect("open_readonly real_db");
+    let tier_cache = sumi_data::PitUniverseTierCache::global();
     for tk in &leaders {
         assert!(
             *tk != "TCH" && *tk != "HHV",
             "Speculative midcap {tk} must NEVER appear inside GROUP_1_DT1"
         );
-        let prof = lookup_qmv_profile(tk);
+        let (pit_tier, _) = tier_cache.resolve_pit_tier_fast(Some(&ro_store), tk, None, None, None);
         assert_eq!(
-            prof.map(|p| p.money_tier),
-            Some(QmvMoneyTier::Dt1),
-            "GROUP_1_DT1 leader {tk} must be a canonical DT1 institutional leader"
+            pit_tier,
+            QmvMoneyTier::Dt1,
+            "GROUP_1_DT1 leader {tk} must resolve to DT1 in PitUniverseTierCache"
+        );
+        let sym_arg = ro_store
+            .search_local_symbols(tk, None, 16)
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .find(|r| r.symbol.eq_ignore_ascii_case(tk))
+                    .map(|r| r.ticker)
+            })
+            .unwrap_or_else(|| (*tk).to_owned());
+        let fox = dispatch_agent_mcp_tool(
+            "sumi_symbol_fox_dna",
+            &json!({ "symbol": sym_arg }),
+            Some(&real_db),
+            Some(tmp.path()),
+        )
+        .expect("fox dna GROUP_1_DT1 leader");
+        assert_eq!(
+            fox["foxDna"]["moneyTierCode"].as_str(),
+            Some("DT1"),
+            "GROUP_1_DT1 leader {tk} must report moneyTierCode == DT1 in sumi_symbol_fox_dna"
         );
     }
 }

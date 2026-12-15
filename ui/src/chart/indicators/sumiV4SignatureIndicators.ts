@@ -538,23 +538,90 @@ export function isIntradaySameDayEodUnclosedIct(
   return msIntoIctDay < 15 * 3_600_000
 }
 
+function computeSmaClosesExactTs(dataList: KLineData[], period: number): Array<number | null> {
+  const n = dataList.length
+  const out: Array<number | null> = new Array(n).fill(null)
+  if (period <= 0 || period > n) return out
+  if (period === 1) {
+    for (let i = 0; i < n; i++) {
+      const v = dataList[i].close
+      if (Number.isFinite(v)) out[i] = v
+    }
+    return out
+  }
+
+  const reseedInterval = Math.max(period * 32, 64)
+  let finiteRun = 0
+  let sum = 0
+  let peakAbsVal = 0
+  let stepsSinceReseed = 0
+
+  for (let i = 0; i < n; i++) {
+    const val = dataList[i].close
+    if (!Number.isFinite(val)) {
+      finiteRun = 0
+      sum = 0
+      peakAbsVal = 0
+      stepsSinceReseed = 0
+      continue
+    }
+
+    peakAbsVal = Math.max(peakAbsVal, Math.abs(val))
+
+    if (finiteRun < period) {
+      sum += val
+      finiteRun += 1
+      if (finiteRun === period) {
+        if (Number.isFinite(sum) && Math.abs(sum) >= 1e-6 * peakAbsVal) {
+          out[i] = sum / period
+        } else {
+          let scaledMean = 0
+          for (let k = i + 1 - period; k <= i; k++) scaledMean += dataList[k].close / period
+          if (Number.isFinite(scaledMean)) out[i] = scaledMean
+        }
+        stepsSinceReseed = 0
+      }
+    } else {
+      const trailing = dataList[i - period].close
+      sum += val - trailing
+      stepsSinceReseed += 1
+      if (
+        stepsSinceReseed >= reseedInterval ||
+        !Number.isFinite(sum) ||
+        Math.abs(sum) < 1e-6 * peakAbsVal
+      ) {
+        let reseedSum = 0
+        let reseedPeak = 0
+        for (let k = i + 1 - period; k <= i; k++) {
+          const x = dataList[k].close
+          reseedSum += x
+          reseedPeak = Math.max(reseedPeak, Math.abs(x))
+        }
+        sum = reseedSum
+        peakAbsVal = reseedPeak
+        stepsSinceReseed = 0
+      }
+      let mean: number
+      if (Number.isFinite(sum)) {
+        mean = sum / period
+      } else {
+        mean = 0
+        for (let k = i + 1 - period; k <= i; k++) mean += dataList[k].close / period
+      }
+      if (Number.isFinite(mean)) out[i] = mean
+    }
+  }
+
+  return out
+}
+
 function computeCausalCycleNodesTs(dataList: KLineData[], atr14: Array<number | null>): Uint8Array {
   const n = dataList.length
   const nodes = new Uint8Array(n)
   if (n === 0) return nodes
 
-  const sma20Arr: Array<number | null> = new Array(n).fill(null)
-  const sma50Arr: Array<number | null> = new Array(n).fill(null)
-  let roll20 = 0
-  let roll50 = 0
-  for (let i = 0; i < n; i++) {
-    roll20 += dataList[i].close
-    if (i >= 20) roll20 -= dataList[i - 20].close
-    if (i >= 19) sma20Arr[i] = roll20 / 20
-    roll50 += dataList[i].close
-    if (i >= 50) roll50 -= dataList[i - 50].close
-    if (i >= 49) sma50Arr[i] = roll50 / 50
-  }
+  const sma20Arr = computeSmaClosesExactTs(dataList, 20)
+  const sma50Arr = computeSmaClosesExactTs(dataList, 50)
 
   let postBreak = false
   for (let t = 0; t < n; t++) {
@@ -862,30 +929,27 @@ export function computeSumiV4SignatureTs(
   // Precompute panic-wick clipped highs/lows (`1.65 * ATR14`), SMA50, RVOL5 & O(1) Bo-Cung prefix sums on `dataList`
   const clippedHi = new Float64Array(n)
   const clippedLo = new Float64Array(n)
-  const sma50Arr: Array<number | null> = new Array(n).fill(null)
+  const sma50Arr = computeSmaClosesExactTs(dataList, 50)
   const rvol5Arr = new Float64Array(n)
   const pVol = new Float64Array(n + 1)
   const pVol2 = new Float64Array(n + 1)
   const pSym = new Int32Array(n + 1)
   const pPeg = new Int32Array(n + 1)
-  let rollClose50 = 0
-  let rollVol5 = 0
 
   for (let i = 0; i < n; i++) {
     const b = dataList[i]
-    rollClose50 += b.close
-    if (i >= 50) rollClose50 -= dataList[i - 50].close
-    if (i >= 49) sma50Arr[i] = rollClose50 / 50
-
-    const v = Number.isFinite(b.volume) && (b.volume ?? 0) >= 0 ? (b.volume ?? 0) : 0
-    rollVol5 += v
-    if (i >= 5) {
-      const oldV = dataList[i - 5].volume
-      if (Number.isFinite(oldV) && (oldV ?? 0) >= 0) {
-        rollVol5 = Math.max(0, rollVol5 - (oldV ?? 0))
+    const rawV = b.volume
+    const v = typeof rawV === 'number' && Number.isFinite(rawV) ? Math.max(0, rawV) : 0
+    if (i >= 4) {
+      let sum5 = 0
+      for (let k = i - 4; k <= i; k++) {
+        const kv = dataList[k].volume
+        sum5 += typeof kv === 'number' && Number.isFinite(kv) ? Math.max(0, kv) : 0
       }
+      rvol5Arr[i] = sum5 > 1e-9 ? v / (sum5 / 5) : 1.0
+    } else {
+      rvol5Arr[i] = 1.0
     }
-    rvol5Arr[i] = i >= 4 && rollVol5 > 1e-9 ? v / (rollVol5 / 5) : 1.0
 
     // Exact match with Rust `qmv_zones.rs:93` & `sumi_v4_signature.rs:502`
     const clipAtr = Math.max(1e-9, atr14[i] ?? Math.max(1e-6, b.high - b.low))

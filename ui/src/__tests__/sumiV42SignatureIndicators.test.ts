@@ -573,4 +573,33 @@ describe('Sumi v4.2 — Dual Zero-Config Signature Indicators & QMV M1/M2/M3 Uni
     await Promise.resolve()
     expect(updatePaneCalls).toBe(1)
   })
+
+  it('reseeds sliding SMA20/SMA50 and computes direct 5-bar RVOL5 without floating-point subtraction drift', () => {
+    expect(computeSumiV4SignatureTs([])).toEqual([])
+
+    const baseMs = Date.UTC(2020, 0, 1, 8, 0, 0)
+    const bars: KLineData[] = []
+    for (let i = 0; i < 1700; i++) {
+      const spike = i === 5
+      const close = spike ? 1e14 : 24_500
+      const vol = spike ? 1e16 : i >= 1690 && i <= 1694 ? (i === 1692 ? -500 : Number.NaN) : 1_000_000
+      bars.push({
+        timestamp: baseMs + i * 86_400_000,
+        open: close - 50,
+        high: close + 100,
+        low: close - 100,
+        close,
+        volume: vol,
+      })
+    }
+
+    const pts = computeSumiV4SignatureTs(bars, { ticker: 'HOSE:HPG', interval: '1D' })
+    expect(pts).toHaveLength(1700)
+    // Direct 5-bar sum eliminates giant-spike subtraction residue immediately at i = 10
+    expect(pts[10].rvol5).toBe(1.0)
+    // Reseed at stepsSinceReseed === 1600 (49 + 1600 = 1649) restores exact 0-ULP SMA50 after 1e14 spike
+    expect(pts[1650].sma50).toBe(24_500)
+    // Zero/negative/NaN 5-bar window safely defaults rvol5 to 1.0
+    expect(pts[1694].rvol5).toBe(1.0)
+  })
 })
