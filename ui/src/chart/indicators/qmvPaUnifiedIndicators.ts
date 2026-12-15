@@ -1680,23 +1680,17 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
   figures: [{ key: 'node', title: 'Nút Chu Kỳ: ', type: 'line', styles: () => ({ color: '#AB47BC', size: 1.7 }) }],
   calc: (dataList) => {
     const n = dataList.length
-    const atr = calcAtr14(dataList)
-    const sma20Arr: Array<number | null> = new Array(n).fill(null)
-    const sma50Arr: Array<number | null> = new Array(n).fill(null)
-    let roll20 = 0
-    let roll50 = 0
-    for (let i = 0; i < n; i++) {
-      roll20 += dataList[i].close
-      if (i >= 20) roll20 -= dataList[i - 20].close
-      if (i >= 19) sma20Arr[i] = roll20 / 20
-      roll50 += dataList[i].close
-      if (i >= 50) roll50 -= dataList[i - 50].close
-      if (i >= 49) sma50Arr[i] = roll50 / 50
-    }
+    const atr14 = computeAtrExactTs(dataList, 14)
+    const sma20Arr = computeSmaClosesExactTs(dataList, 20)
+    const sma50Arr = computeSmaClosesExactTs(dataList, 50)
     const out: QmvCyclePt[] = new Array(n)
     let postBreak = false
     for (let t = 0; t < n; t++) {
       const c = dataList[t].close
+      const atrVal = Math.max(
+        1e-9,
+        atr14[t] ?? Math.max(dataList[t].high - dataList[t].low, Math.abs(c) * 0.015),
+      )
       const ma20 = sma20Arr[t] ?? c
       const ma50 = sma50Arr[t] ?? c
       const prevMa20 = (t >= 3 ? sma20Arr[t - 3] : null) ?? ma20
@@ -1727,7 +1721,7 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
         t >= 25 &&
         Number.isFinite(lo12) &&
         lo12 > 0 &&
-        range12 <= 3.0 * atr[t] &&
+        range12 <= 3.0 * atrVal &&
         range12 / lo12 <= 0.095
       let hi90 = -Infinity
       let lo150 = Infinity
@@ -1739,8 +1733,8 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
       }
       const hadPriorRunup = Number.isFinite(lo150) && lo150 > 0 && hi90 >= lo150 * 1.38
       const range30 = Math.max(1e-9, hi30 - lo30)
-      const box = t >= 20 && range30 <= 4.8 * atr[t]
-      const looseBox = range30 >= 3.4 * atr[t]
+      const box = t >= 20 && range30 <= 4.8 * atrVal
+      const looseBox = range30 >= 3.4 * atrVal
       const ext = ma50 > 0 ? (c - ma50) / ma50 : 0
       const stageDReclaim =
         t >= 30 &&
@@ -1757,7 +1751,7 @@ export const qmvSmartMoneyCycleIndicator: IndicatorTemplate<QmvCyclePt> = {
       const curBar = dataList[t]
       const blowoff =
         ext >= 0.25 &&
-        curBar.high - curBar.low >= 2.2 * atr[t] &&
+        curBar.high - curBar.low >= 2.2 * atrVal &&
         c <= curBar.open + 0.45 * (curBar.high - curBar.low)
       const isHtfReaccum =
         !postBreak &&
@@ -2655,19 +2649,94 @@ function popcount16(v: number): number {
   return cnt
 }
 
+/**
+ * Exact `f64` 1:1 TypeScript port of Rust `sumi_core::indicators::moving_averages::compute_sma_slices`:
+ * uses `sum += val - trailing`, reseeds every `Math.max(period * 32, 64)` steps, recovers after
+ * non-finite bars, and guards near-zero cancellation (`|sum| < 1e-6 * peakAbsVal`).
+ */
+export function computeSmaClosesExactTs(dataList: KLineData[], period: number): Array<number | null> {
+  const n = dataList.length
+  const out: Array<number | null> = new Array(n).fill(null)
+  if (period <= 0 || period > n) return out
+  if (period === 1) {
+    for (let i = 0; i < n; i++) {
+      const v = dataList[i].close
+      if (Number.isFinite(v)) out[i] = v
+    }
+    return out
+  }
+
+  const reseedInterval = Math.max(period * 32, 64)
+  let finiteRun = 0
+  let sum = 0
+  let peakAbsVal = 0
+  let stepsSinceReseed = 0
+
+  for (let i = 0; i < n; i++) {
+    const val = dataList[i].close
+    if (!Number.isFinite(val)) {
+      finiteRun = 0
+      sum = 0
+      peakAbsVal = 0
+      stepsSinceReseed = 0
+      continue
+    }
+
+    peakAbsVal = Math.max(peakAbsVal, Math.abs(val))
+
+    if (finiteRun < period) {
+      sum += val
+      finiteRun += 1
+      if (finiteRun === period) {
+        if (Number.isFinite(sum) && Math.abs(sum) >= 1e-6 * peakAbsVal) {
+          out[i] = sum / period
+        } else {
+          let scaledMean = 0
+          for (let k = i + 1 - period; k <= i; k++) scaledMean += dataList[k].close / period
+          if (Number.isFinite(scaledMean)) out[i] = scaledMean
+        }
+        stepsSinceReseed = 0
+      }
+    } else {
+      const trailing = dataList[i - period].close
+      sum += val - trailing
+      stepsSinceReseed += 1
+      if (
+        stepsSinceReseed >= reseedInterval ||
+        !Number.isFinite(sum) ||
+        Math.abs(sum) < 1e-6 * peakAbsVal
+      ) {
+        let reseedSum = 0
+        let reseedPeak = 0
+        for (let k = i + 1 - period; k <= i; k++) {
+          const x = dataList[k].close
+          reseedSum += x
+          reseedPeak = Math.max(reseedPeak, Math.abs(x))
+        }
+        sum = reseedSum
+        peakAbsVal = reseedPeak
+        stepsSinceReseed = 0
+      }
+      let mean: number
+      if (Number.isFinite(sum)) {
+        mean = sum / period
+      } else {
+        mean = 0
+        for (let k = i + 1 - period; k <= i; k++) mean += dataList[k].close / period
+      }
+      if (Number.isFinite(mean)) out[i] = mean
+    }
+  }
+
+  return out
+}
+
 /** Exact 1:1 TypeScript parity port of Rust `sumi_core::indicators::compute_pa_nukida_123bo`. */
 export function computePaNukida123BoTs(dataList: KLineData[]): NukidaBarPointTs[] {
   const n = dataList.length
   if (n === 0) return []
   const atr14 = computeAtrExactTs(dataList, 14)
-
-  const sma50: Array<number | null> = new Array(n).fill(null)
-  let cSum50 = 0
-  for (let i = 0; i < n; i++) {
-    cSum50 += dataList[i].close
-    if (i >= 50) cSum50 -= dataList[i - 50].close
-    if (i >= 49) sma50[i] = cSum50 / 50
-  }
+  const sma50 = computeSmaClosesExactTs(dataList, 50)
 
   let volSum5 = 0
   const pivs: Array<{ idx: number; isHi: boolean; price: number; bodyEdge: number }> = []

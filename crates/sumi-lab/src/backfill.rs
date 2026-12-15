@@ -92,15 +92,28 @@ pub fn run_backfill_derivatives(
             intervals.to_vec()
         };
         for iv in eff_intervals {
+            // Request > 5,000 bars on every timeframe so `TradingViewFeed::fetch_history` always uses
+            // paginated `HistoricalRequest::max_bars(...).allow_partial(true)` until TradingView emits
+            // `EndOfHistory` / `BarLimit` / `NoMoreData` (`reached_start = true`) without truncating `15m` at 16,500.
             let req_bars = match iv {
-                Interval::D1 => 5_000,
-                Interval::H4 => 10_000,
-                Interval::H1 => 15_000,
-                Interval::M15 | Interval::M5 => 16_500,
-                _ => 10_000,
+                Interval::D1 => 6_000,
+                Interval::H4 => 15_000,
+                Interval::H1 => 20_000,
+                Interval::M15 | Interval::M5 => 30_000,
+                _ => 15_000,
             };
             let split_key = SeriesKey::new(&sym, iv, Adjustment::Splits);
             let out = rt.block_on(feed.fetch_history(&split_key, req_bars, None))?;
+            if let Some(mut info) = out.symbol_info {
+                if !info.description.to_ascii_uppercase().contains("VN30F1M") {
+                    info.description = if info.description.trim().is_empty() {
+                        "VN30 Index Futures (VN30F1M)".to_owned()
+                    } else {
+                        format!("{} (VN30F1M)", info.description.trim())
+                    };
+                }
+                let _ = store.upsert_symbol(&info);
+            }
             let fetched = out.bars.len();
             for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
                 let key = SeriesKey::new(&sym, iv, adj);

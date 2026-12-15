@@ -276,14 +276,27 @@ pub struct SymbolKey {
 impl SymbolKey {
     /// Creates a validated canonical uppercase [`SymbolKey`].
     pub fn new(exchange: impl AsRef<str>, symbol: impl AsRef<str>) -> Result<Self> {
-        let ex = normalize_exchange_alias(exchange.as_ref());
-        let sym = symbol.as_ref().trim().to_ascii_uppercase();
+        let mut ex = normalize_exchange_alias(exchange.as_ref());
+        let mut sym = symbol.as_ref().trim().to_ascii_uppercase();
         if !is_valid_identifier_token(&ex) || !is_valid_identifier_token(&sym) {
             return Err(DataError::InvalidSymbol(format!(
                 "{}:{}",
                 exchange.as_ref(),
                 symbol.as_ref()
             )));
+        }
+        if matches!(ex.as_str(), "HNX" | "HOSE") {
+            match sym.as_str() {
+                "VN30F1!" | "VN30F1M" | "VN301!" => {
+                    ex = "HNX".to_owned();
+                    sym = "VN30F1!".to_owned();
+                }
+                "VN30F2!" | "VN30F2M" | "VN302!" => {
+                    ex = "HNX".to_owned();
+                    sym = "VN30F2!".to_owned();
+                }
+                _ => {}
+            }
         }
         Ok(Self {
             exchange: ex,
@@ -1322,6 +1335,18 @@ mod tests {
 
         let vn30f = SymbolKey::parse("HNX:VN30F1!").unwrap();
         assert_eq!(vn30f.ticker(), "HNX:VN30F1!");
+        for alias in [
+            "HNX:VN30F1M",
+            "HOSE:VN30F1M",
+            "hsx:vn30f1m",
+            "HNX:VN301!",
+            "HOSE:VN301!",
+        ] {
+            assert_eq!(SymbolKey::parse(alias).unwrap().ticker(), "HNX:VN30F1!");
+        }
+        for alias2 in ["HNX:VN30F2M", "HOSE:VN30F2M", "HNX:VN302!"] {
+            assert_eq!(SymbolKey::parse(alias2).unwrap().ticker(), "HNX:VN30F2!");
+        }
 
         let fx = SymbolKey::parse("FX_IDC:USDVND").unwrap();
         assert_eq!(fx.ticker(), "FX_IDC:USDVND");

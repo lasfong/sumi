@@ -186,7 +186,7 @@ pub(crate) fn curated_catalog() -> Vec<SymbolSearchResult> {
         (
             "HNX",
             "VN30F1!",
-            "Hợp đồng tương lai VN30 kỳ hạn gần nhất",
+            "Hợp đồng tương lai VN30 kỳ hạn gần nhất (VN30F1M)",
             "futures",
             "VND",
             "VN",
@@ -508,6 +508,30 @@ pub async fn search_symbols(
         _ => None,
     };
 
+    let (mut q_for_db, mut parsed_ex) = match q_trimmed.split_once(':') {
+        Some((ex_part, sym_part)) if !ex_part.trim().is_empty() && !sym_part.trim().is_empty() => (
+            sym_part.trim().to_owned(),
+            Some(ex_part.trim().to_ascii_uppercase()),
+        ),
+        _ => (q_trimmed.clone(), None),
+    };
+    match q_for_db.to_ascii_uppercase().as_str() {
+        "VN30F1M" | "VN301!" => {
+            q_for_db = "VN30F1!".to_owned();
+            if matches!(parsed_ex.as_deref(), Some("HOSE" | "HSX")) {
+                parsed_ex = Some("HNX".to_owned());
+            }
+        }
+        "VN30F2M" | "VN302!" => {
+            q_for_db = "VN30F2!".to_owned();
+            if matches!(parsed_ex.as_deref(), Some("HOSE" | "HSX")) {
+                parsed_ex = Some("HNX".to_owned());
+            }
+        }
+        _ => {}
+    }
+    let q_canonical = q_for_db.to_ascii_uppercase();
+
     let mut combined: Vec<SymbolSearchResult> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -518,6 +542,7 @@ pub async fn search_symbols(
         }
         let hit = q_upper.is_empty()
             || item.symbol.contains(&q_upper)
+            || (!q_canonical.is_empty() && item.symbol.contains(&q_canonical))
             || item.ticker.contains(&q_upper)
             || item.description.to_ascii_uppercase().contains(&q_upper);
         if hit && seen.insert(item.ticker.clone()) {
@@ -527,13 +552,6 @@ pub async fn search_symbols(
 
     // 2. Local SQLite symbols (473+ CafeF Vietnamese equities/indices + cached remote symbols).
     let store = state.market_store.clone();
-    let (q_for_db, parsed_ex) = match q_trimmed.split_once(':') {
-        Some((ex_part, sym_part)) if !ex_part.trim().is_empty() && !sym_part.trim().is_empty() => (
-            sym_part.trim().to_owned(),
-            Some(ex_part.trim().to_ascii_uppercase()),
-        ),
-        _ => (q_trimmed.clone(), None),
-    };
     let ex_for_db = exchange_filter.map(str::to_owned).or(parsed_ex);
     let local_hits = tokio::task::spawn_blocking(move || {
         store.search_local_symbols(&q_for_db, ex_for_db.as_deref(), max_items * 2)
@@ -567,9 +585,14 @@ pub async fn search_symbols(
     if !q_upper.is_empty() {
         combined.sort_by(|a, b| {
             let rank = |item: &SymbolSearchResult| -> u8 {
-                if item.symbol == q_upper {
+                if item.symbol == q_upper
+                    || item.ticker == q_upper
+                    || (!q_canonical.is_empty() && item.symbol == q_canonical)
+                {
                     0
-                } else if item.symbol.starts_with(&q_upper) {
+                } else if item.symbol.starts_with(&q_upper)
+                    || (!q_canonical.is_empty() && item.symbol.starts_with(&q_canonical))
+                {
                     1
                 } else if item.ticker.starts_with(&q_upper) {
                     2

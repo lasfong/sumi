@@ -24,6 +24,7 @@ import {
   computeAtrExactTs,
   computePaMedioStructureTs,
   computeQmvMergedVpaTs,
+  computeSmaClosesExactTs,
   computeSumiNativeBbV41Ts,
   type QmvBbStatusTs,
 } from './qmvPaUnifiedIndicators'
@@ -536,83 +537,6 @@ export function isIntradaySameDayEodUnclosedIct(
   const msIntoIctDay = ((ictMs % 86_400_000) + 86_400_000) % 86_400_000
   // 15:00 ICT = 15 * 3,600,000 ms = 54,000,000 ms
   return msIntoIctDay < 15 * 3_600_000
-}
-
-function computeSmaClosesExactTs(dataList: KLineData[], period: number): Array<number | null> {
-  const n = dataList.length
-  const out: Array<number | null> = new Array(n).fill(null)
-  if (period <= 0 || period > n) return out
-  if (period === 1) {
-    for (let i = 0; i < n; i++) {
-      const v = dataList[i].close
-      if (Number.isFinite(v)) out[i] = v
-    }
-    return out
-  }
-
-  const reseedInterval = Math.max(period * 32, 64)
-  let finiteRun = 0
-  let sum = 0
-  let peakAbsVal = 0
-  let stepsSinceReseed = 0
-
-  for (let i = 0; i < n; i++) {
-    const val = dataList[i].close
-    if (!Number.isFinite(val)) {
-      finiteRun = 0
-      sum = 0
-      peakAbsVal = 0
-      stepsSinceReseed = 0
-      continue
-    }
-
-    peakAbsVal = Math.max(peakAbsVal, Math.abs(val))
-
-    if (finiteRun < period) {
-      sum += val
-      finiteRun += 1
-      if (finiteRun === period) {
-        if (Number.isFinite(sum) && Math.abs(sum) >= 1e-6 * peakAbsVal) {
-          out[i] = sum / period
-        } else {
-          let scaledMean = 0
-          for (let k = i + 1 - period; k <= i; k++) scaledMean += dataList[k].close / period
-          if (Number.isFinite(scaledMean)) out[i] = scaledMean
-        }
-        stepsSinceReseed = 0
-      }
-    } else {
-      const trailing = dataList[i - period].close
-      sum += val - trailing
-      stepsSinceReseed += 1
-      if (
-        stepsSinceReseed >= reseedInterval ||
-        !Number.isFinite(sum) ||
-        Math.abs(sum) < 1e-6 * peakAbsVal
-      ) {
-        let reseedSum = 0
-        let reseedPeak = 0
-        for (let k = i + 1 - period; k <= i; k++) {
-          const x = dataList[k].close
-          reseedSum += x
-          reseedPeak = Math.max(reseedPeak, Math.abs(x))
-        }
-        sum = reseedSum
-        peakAbsVal = reseedPeak
-        stepsSinceReseed = 0
-      }
-      let mean: number
-      if (Number.isFinite(sum)) {
-        mean = sum / period
-      } else {
-        mean = 0
-        for (let k = i + 1 - period; k <= i; k++) mean += dataList[k].close / period
-      }
-      if (Number.isFinite(mean)) out[i] = mean
-    }
-  }
-
-  return out
 }
 
 function computeCausalCycleNodesTs(dataList: KLineData[], atr14: Array<number | null>): Uint8Array {
