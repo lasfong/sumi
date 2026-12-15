@@ -246,6 +246,11 @@ pub struct PeriodFinancialInput {
     pub depreciation: Option<f64>,
     pub sga_expense: Option<f64>,
     pub total_debt: Option<f64>,
+    pub fin_debt_to_assets_pct: Option<f64>,
+    pub fin_debt_to_equity_pct: Option<f64>,
+    pub receivables_exact: bool,
+    pub inventories_exact: bool,
+    pub net_ppe_exact: bool,
     pub net_income: Option<f64>,
     pub npat_parent: Option<f64>,
     pub npat_total: Option<f64>,
@@ -379,9 +384,9 @@ pub fn compute_beneish_m_score_pair(
     // QMV stores `debt_to_equity` in percentage points (`150.0` = `150%` = `1.50x`);
     // divide `de_pct / 100.0` before computing `lev = (de / 100) / (1 + de / 100)`.
     let lvgi = match (
-        curr.total_debt,
+        effective_period_total_debt(curr),
         curr.total_assets,
-        prev.total_debt,
+        effective_period_total_debt(prev),
         prev.total_assets,
     ) {
         (Some(d_t), Some(ta_t), Some(d_p), Some(ta_p)) if ta_t > eps && ta_p > eps && d_p > eps => {
@@ -397,7 +402,20 @@ pub fn compute_beneish_m_score_pair(
                 let lev_p = de_r_p / (1.0 + de_r_p);
                 Some((lev_t / lev_p.max(1.0e-4)).clamp(0.3, 3.5))
             }
-            _ => None,
+            _ => match (
+                effective_period_total_liabilities(curr),
+                curr.total_assets,
+                effective_period_total_liabilities(prev),
+                prev.total_assets,
+            ) {
+                (Some(tl_t), Some(ta_t), Some(tl_p), Some(ta_p))
+                    if ta_t > eps && ta_p > eps && tl_p > eps =>
+                {
+                    observed_factors += 1;
+                    Some(((tl_t / ta_t) / (tl_p / ta_p)).clamp(0.3, 3.5))
+                }
+                _ => None,
+            },
         },
     };
 
@@ -541,46 +559,149 @@ fn effective_period_total_liabilities(p: &PeriodFinancialInput) -> Option<f64> {
 }
 
 fn effective_period_total_debt(p: &PeriodFinancialInput) -> Option<f64> {
-    match (p.st_debt, p.lt_debt) {
+    let from_stmt = match (
+        p.st_debt.filter(|v| v.is_finite()),
+        p.lt_debt.filter(|v| v.is_finite()),
+    ) {
         (Some(s), Some(l)) => Some(s.max(0.0) + l.max(0.0)),
         (Some(s), None) if p.total_debt.is_none() => Some(s.max(0.0)),
         (None, Some(l)) if p.total_debt.is_none() => Some(l.max(0.0)),
-        _ => p.total_debt.filter(|v| *v >= 0.0),
+        _ => p.total_debt.filter(|v| v.is_finite() && *v >= 0.0),
+    };
+    if from_stmt.is_some() {
+        return from_stmt;
+    }
+    if let (Some(da_pct), Some(ta)) = (
+        p.fin_debt_to_assets_pct
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        p.total_assets.filter(|v| v.is_finite() && *v > 0.0),
+    ) {
+        return Some((da_pct / 100.0) * ta);
+    }
+    if let (Some(fde_pct), Some(eq)) = (
+        p.fin_debt_to_equity_pct
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        p.book_equity.filter(|v| v.is_finite() && *v > 0.0),
+    ) {
+        return Some((fde_pct / 100.0) * eq);
+    }
+    None
+}
+
+fn is_forensic_complete(p: &PeriodFinancialInput) -> bool {
+    p.total_assets.is_some_and(|v| v.is_finite() && v > 0.0)
+        && p.current_assets.is_some_and(f64::is_finite)
+        && p.current_liabilities.is_some_and(f64::is_finite)
+        && p.book_equity.is_some_and(f64::is_finite)
+        && p.revenue.is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+/// Walks `periods_desc` (sorted newest-first) to select `(curr, prev_opt, prev2_opt)` `1:1` with
+/// `Yumeko afa_guardrail::select_comparable_pair`: skips trailing valuation-only rows lacking
+/// `total_assets` / forensic balance-sheet lines and pairs strictly YoY `(fy - 1, fq)` (NEVER QoQ).
+fn select_comparable_pair(
+    periods_desc: &[PeriodFinancialInput],
+) -> Option<(
+    &PeriodFinancialInput,
+    Option<&PeriodFinancialInput>,
+    Option<&PeriodFinancialInput>,
+)> {
+    if periods_desc.is_empty() {
+        return None;
+    }
+    let eps = 1.0e-6;
+    let has_ta =
+        |p: &PeriodFinancialInput| p.total_assets.is_some_and(|v| v.is_finite() && v > eps);
+
+    // 1. Walk newest-first from forensic-complete periods for an exact YoY `(fy - 1, fq)` pair
+    //    (covers both same-quarter YoY `fq in 1..=4` and consecutive annuals `fq == 0`).
+    for (idx, curr) in periods_desc.iter().enumerate() {
+        if !is_forensic_complete(curr) {
+            continue;
+        }
+        if let Some(prev) = periods_desc[idx + 1..].iter().find(|p| {
+            p.fiscal_quarter == curr.fiscal_quarter
+                && p.fiscal_year + 1 == curr.fiscal_year
+                && is_forensic_complete(p)
+        }) {
+            let prev2 = periods_desc[idx + 1..].iter().find(|p| {
+                p.fiscal_quarter == prev.fiscal_quarter
+                    && p.fiscal_year + 1 == prev.fiscal_year
+                    && is_forensic_complete(p)
+            });
+            return Some((curr, Some(prev), prev2));
+        }
+    }
+
+    // 2. Fallback to newest YoY pair where both periods carry valid `total_assets > 0`.
+    for (idx, curr) in periods_desc.iter().enumerate() {
+        if !has_ta(curr) {
+            continue;
+        }
+        if let Some(prev) = periods_desc[idx + 1..].iter().find(|p| {
+            p.fiscal_quarter == curr.fiscal_quarter
+                && p.fiscal_year + 1 == curr.fiscal_year
+                && has_ta(p)
+        }) {
+            let prev2 = periods_desc[idx + 1..].iter().find(|p| {
+                p.fiscal_quarter == prev.fiscal_quarter
+                    && p.fiscal_year + 1 == prev.fiscal_year
+                    && has_ta(p)
+            });
+            return Some((curr, Some(prev), prev2));
+        }
+    }
+
+    // 3. Single-period complete (or `total_assets`-bearing) fallback (`Altman Z''`, cash-flow `TATA`, `minority_leakage_pct`).
+    if let Some(latest_complete) = periods_desc.iter().find(|p| is_forensic_complete(p)) {
+        return Some((latest_complete, None, None));
+    }
+    if let Some(latest_ta) = periods_desc.iter().find(|p| has_ta(p)) {
+        return Some((latest_ta, None, None));
+    }
+
+    // 4. Partial period fallback (strictly exact YoY `(fy - 1, fq)`, never QoQ).
+    let latest_any = &periods_desc[0];
+    let prev = periods_desc.iter().skip(1).find(|p| {
+        p.fiscal_quarter == latest_any.fiscal_quarter && p.fiscal_year + 1 == latest_any.fiscal_year
+    });
+    let prev2 = prev.and_then(|prv| {
+        periods_desc.iter().skip(1).find(|p| {
+            p.fiscal_quarter == prv.fiscal_quarter && p.fiscal_year + 1 == prv.fiscal_year
+        })
+    });
+    Some((latest_any, prev, prev2))
+}
+
+fn compute_minority_leakage_for_period(p: &PeriodFinancialInput, eps: f64) -> Option<f64> {
+    match (p.npat_parent, p.npat_total) {
+        (Some(parent), Some(total)) if total > eps => {
+            if parent >= total {
+                Some(0.0)
+            } else if parent <= 0.0 {
+                Some(100.0)
+            } else {
+                Some(((1.0 - parent / total) * 100.0).clamp(0.0, 100.0))
+            }
+        }
+        _ => None,
     }
 }
 
 fn compute_dechow_altman_and_leakage(
     periods_desc: &[PeriodFinancialInput],
 ) -> (Option<f64>, Option<f64>, Option<f64>, bool, bool) {
-    let Some(curr) = periods_desc.first() else {
+    let Some((curr, prev_opt, prev2_opt)) = select_comparable_pair(periods_desc) else {
         return (None, None, None, false, false);
     };
     let eps = 1.0e-6;
     let ann_factor = if curr.fiscal_quarter > 0 { 4.0 } else { 1.0 };
 
-    // Minority leakage % (clamped [0.0, 100.0])
-    let minority_leakage_pct = match (curr.npat_parent, curr.npat_total) {
-        (Some(p), Some(t)) if t > eps => {
-            if p >= t {
-                Some(0.0)
-            } else if p <= 0.0 {
-                Some(100.0)
-            } else {
-                Some(((1.0 - p / t) * 100.0).clamp(0.0, 100.0))
-            }
-        }
-        _ => None,
-    };
-
-    // Strict same-quarter YoY `(fy - 1, fq)` or consecutive annual `(fy - 1, 0)` pairing (NEVER QoQ!)
-    let prev_opt = periods_desc
-        .iter()
-        .skip(1)
-        .find(|p| p.fiscal_quarter == curr.fiscal_quarter && p.fiscal_year + 1 == curr.fiscal_year);
-    let prev2_opt = prev_opt.and_then(|prv| {
-        periods_desc.iter().skip(1).find(|p| {
-            p.fiscal_quarter == prv.fiscal_quarter && p.fiscal_year + 1 == prv.fiscal_year
-        })
+    // Minority leakage % (clamped [0.0, 100.0]), preferring `curr` statement lines and falling back to newest period
+    let minority_leakage_pct = compute_minority_leakage_for_period(curr, eps).or_else(|| {
+        periods_desc
+            .iter()
+            .find_map(|p| compute_minority_leakage_for_period(p, eps))
     });
 
     let mut altman_z2: Option<f64> = None;
@@ -917,22 +1038,11 @@ fn evaluate_inputs_to_audit_with_icb(
         };
     }
 
-    // Beneish M-Score: compare latest annual vs prior annual, or latest quarter vs YoY same quarter (or prior quarter)
-    let beneish = if annual_rows.len() >= 2 {
-        compute_beneish_m_score_pair(annual_rows[0], annual_rows[1])
-    } else if quarter_rows.len() >= 5 {
-        let cur = quarter_rows[0];
-        let yoy = quarter_rows
-            .iter()
-            .skip(1)
-            .find(|p| {
-                p.fiscal_quarter == cur.fiscal_quarter && p.fiscal_year + 1 == cur.fiscal_year
-            })
-            .copied()
-            .unwrap_or(quarter_rows[1]);
-        compute_beneish_m_score_pair(cur, yoy)
-    } else if periods_desc.len() >= 2 {
-        compute_beneish_m_score_pair(&periods_desc[0], &periods_desc[1])
+    // Beneish M-Score: pair via `select_comparable_pair` (`1:1` with `Yumeko afa_guardrail.rs` —
+    // newest YoY `(fy - 1, fq)` pair with `total_assets`, skipping incomplete valuation-only rows and never QoQ)
+    let _ = &annual_rows;
+    let beneish = if let Some((curr, Some(prev), _)) = select_comparable_pair(periods_desc) {
+        compute_beneish_m_score_pair(curr, prev)
     } else {
         BeneishMScoreDto::default()
     };
@@ -1329,11 +1439,17 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     if dst.revenue.is_none() {
         dst.revenue = src.revenue;
     }
-    if dst.receivables.is_none() {
+    if dst.receivables.is_none()
+        || (!dst.receivables_exact && src.receivables_exact && src.receivables.is_some())
+    {
         dst.receivables = src.receivables;
+        dst.receivables_exact |= src.receivables_exact;
     }
-    if dst.inventories.is_none() {
+    if dst.inventories.is_none()
+        || (!dst.inventories_exact && src.inventories_exact && src.inventories.is_some())
+    {
         dst.inventories = src.inventories;
+        dst.inventories_exact |= src.inventories_exact;
     }
     if dst.gross_profit.is_none() {
         dst.gross_profit = src.gross_profit;
@@ -1359,8 +1475,9 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     if dst.lt_investments.is_none() {
         dst.lt_investments = src.lt_investments;
     }
-    if dst.net_ppe.is_none() {
+    if dst.net_ppe.is_none() || (!dst.net_ppe_exact && src.net_ppe_exact && src.net_ppe.is_some()) {
         dst.net_ppe = src.net_ppe;
+        dst.net_ppe_exact |= src.net_ppe_exact;
     }
     if dst.current_liabilities.is_none() {
         dst.current_liabilities = src.current_liabilities;
@@ -1385,6 +1502,12 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     }
     if dst.total_debt.is_none() {
         dst.total_debt = src.total_debt;
+    }
+    if dst.fin_debt_to_assets_pct.is_none() {
+        dst.fin_debt_to_assets_pct = src.fin_debt_to_assets_pct;
+    }
+    if dst.fin_debt_to_equity_pct.is_none() {
+        dst.fin_debt_to_equity_pct = src.fin_debt_to_equity_pct;
     }
     if dst.net_income.is_none() {
         dst.net_income = src.net_income;
@@ -1653,10 +1776,12 @@ fn load_symbol_financial_inputs_ro(
                         .copied()
                         .map(f64::abs),
                     sga_expense: sga,
-                    total_debt: m
-                        .get("Vay và nợ thuê tài chính")
-                        .or_else(|| m.get("Nợ phải trả"))
-                        .copied(),
+                    total_debt: m.get("Vay và nợ thuê tài chính").copied(),
+                    fin_debt_to_assets_pct: m.get("Tỷ số Nợ vay trên Tổng tài sản").copied(),
+                    fin_debt_to_equity_pct: m.get("Tỷ số Nợ vay trên Vốn chủ sở hữu").copied(),
+                    receivables_exact: m.contains_key("Các khoản phải thu ngắn hạn"),
+                    inventories_exact: m.contains_key("Hàng tồn kho"),
+                    net_ppe_exact: m.contains_key("Tài sản cố định"),
                     net_income: m
                         .get("Lợi nhuận sau thuế của cổ đông Công ty mẹ")
                         .copied()
@@ -1797,6 +1922,13 @@ fn load_symbol_financial_inputs_ro(
                 }
                 if entry.debt_to_equity.is_none() {
                     entry.debt_to_equity = m.get("Tỷ số Nợ trên Vốn chủ sở hữu").copied();
+                }
+                if entry.fin_debt_to_assets_pct.is_none() {
+                    entry.fin_debt_to_assets_pct = m.get("Tỷ số Nợ vay trên Tổng tài sản").copied();
+                }
+                if entry.fin_debt_to_equity_pct.is_none() {
+                    entry.fin_debt_to_equity_pct =
+                        m.get("Tỷ số Nợ vay trên Vốn chủ sở hữu").copied();
                 }
                 if entry.cfo_to_operating_profit_x.is_none() {
                     entry.cfo_to_operating_profit_x = cfo_to_op_x;
@@ -1999,13 +2131,15 @@ fn apply_vas_compact_stmt_line(
     val: f64,
 ) {
     let mut folded = fold_vn_ascii_lower(raw_label);
-    // Strip leading Roman/numeric section prefixes such as `"I. "`, `"II. "`, `"1. "`, `"A. "`
+    let mut has_roman_prefix = false;
+    // Strip leading Roman/numeric section prefixes such as `"I. "`, `"II. "`, `"11. "`, `"A. "`
     if let Some(idx) = folded.find(". ")
         && idx <= 4
         && folded[..idx]
             .chars()
             .all(|c| matches!(c, 'i' | 'v' | 'x' | 'a'..='d' | '0'..='9'))
     {
+        has_roman_prefix = folded[..idx].chars().all(|c| matches!(c, 'i' | 'v' | 'x'));
         folded = folded[idx + 2..].trim().to_owned();
     }
     let norm = folded.trim();
@@ -2059,14 +2193,30 @@ fn apply_vas_compact_stmt_line(
                 || norm == "cac khoan dau tu tai chinh ngan han"
             {
                 entry.st_investments = entry.st_investments.or(Some(val));
-            } else if norm == "cac khoan phai thu ngan han"
-                || norm == "phai thu ngan han cua khach hang"
-                || norm == "phai thu khach hang"
+            } else if norm == "cac khoan phai thu ngan han" {
+                if !entry.receivables_exact {
+                    entry.receivables = Some(val);
+                    entry.receivables_exact = true;
+                }
+            } else if !entry.receivables_exact
+                && (norm == "phai thu ngan han cua khach hang" || norm == "phai thu khach hang")
             {
                 entry.receivables = entry.receivables.or(Some(val));
             } else if norm == "hang ton kho" {
-                entry.inventories = entry.inventories.or(Some(val));
-            } else if norm == "tai san co dinh" || norm == "tai san co dinh huu hinh" {
+                if has_roman_prefix {
+                    if !entry.inventories_exact {
+                        entry.inventories = Some(val);
+                        entry.inventories_exact = true;
+                    }
+                } else if !entry.inventories_exact {
+                    entry.inventories = entry.inventories.or(Some(val));
+                }
+            } else if norm == "tai san co dinh" {
+                if !entry.net_ppe_exact {
+                    entry.net_ppe = Some(val);
+                    entry.net_ppe_exact = true;
+                }
+            } else if !entry.net_ppe_exact && norm == "tai san co dinh huu hinh" {
                 entry.net_ppe = entry.net_ppe.or(Some(val));
             } else if norm == "dau tu tai chinh dai han"
                 || norm == "cac khoan dau tu tai chinh dai han"
@@ -2080,6 +2230,7 @@ fn apply_vas_compact_stmt_line(
                 && !norm.contains("von chu so huu")
             {
                 entry.total_liabilities = entry.total_liabilities.or(Some(val));
+            } else if norm == "vay va no thue tai chinh" {
                 entry.total_debt = entry.total_debt.or(Some(val));
             } else if norm == "vay va no thue tai chinh ngan han" {
                 entry.st_debt = entry.st_debt.or(Some(val));
@@ -2106,8 +2257,16 @@ fn apply_vas_compact_stmt_line(
                 entry.ppe_and_current_assets = Some(ca + ppe);
             }
         }
-        "CSTC" if norm == "ty le lai ebit" => {
-            entry.ebit_margin_pct = entry.ebit_margin_pct.or(Some(val));
+        "CSTC" => {
+            if norm == "ty le lai ebit" {
+                entry.ebit_margin_pct = entry.ebit_margin_pct.or(Some(val));
+            } else if norm == "ty so no vay tren tong tai san" {
+                entry.fin_debt_to_assets_pct = entry.fin_debt_to_assets_pct.or(Some(val));
+            } else if norm == "ty so no vay tren von chu so huu" {
+                entry.fin_debt_to_equity_pct = entry.fin_debt_to_equity_pct.or(Some(val));
+            } else if norm == "ty so no tren von chu so huu" {
+                entry.debt_to_equity = entry.debt_to_equity.or(Some(val));
+            }
         }
         _ => {}
     }
@@ -3496,6 +3655,288 @@ mod tests {
         assert!(
             leak_audit.allow_swing_trading,
             "3-Tier Supremacy Law: Tier-0 survivor must keep allow_swing_trading = true with forensic warning"
+        );
+    }
+
+    #[test]
+    fn v431_trade_payables_never_trigger_dechow_debt_issue_and_select_comparable_pair_skips_incomplete_latest_snapshot()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("mock_v431_forensic.sqlite");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute_batch(
+                r#"
+                CREATE TABLE symbol_valuation_snapshots (
+                    symbol TEXT NOT NULL, period TEXT NOT NULL, content_date TEXT,
+                    source_family TEXT NOT NULL, pe REAL, pb REAL, ps REAL, ev_ebitda REAL,
+                    eps REAL, bvps REAL, roe REAL, roa REAL, debt_to_equity REAL, metrics_json TEXT
+                );
+                CREATE TABLE qmv_symbol_financials (
+                    symbol TEXT NOT NULL, period TEXT NOT NULL, metric_name TEXT NOT NULL, value REAL
+                );
+                CREATE TABLE qmv_compact_schemas (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TABLE qmv_compact_rows (
+                    family TEXT NOT NULL, entity TEXT, content_date TEXT,
+                    revision TEXT NOT NULL, schema_ref TEXT NOT NULL, body TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+
+            // Helper to insert VAS statement rows into `qmv_symbol_financials`
+            let insert_vas = |sym: &str,
+                              period: &str,
+                              rev: f64,
+                              gp: f64,
+                              op: f64,
+                              npat: f64,
+                              ocf: f64,
+                              ta: f64,
+                              ca: f64,
+                              cash: f64,
+                              rec: f64,
+                              inv: f64,
+                              ppe: f64,
+                              cl: f64,
+                              tl: f64,
+                              st_debt: Option<f64>,
+                              eq: f64,
+                              cap: f64,
+                              re: f64| {
+                let rows: &[(&str, f64)] = &[
+                    ("Doanh thu thuần về bán hàng và cung cấp dịch vụ", rev),
+                    ("Lợi nhuận gộp về bán hàng và cung cấp dịch vụ", gp),
+                    ("Lợi nhuận thuần từ hoạt động kinh doanh", op),
+                    ("Lợi nhuận sau thuế của cổ đông Công ty mẹ", npat),
+                    ("Lợi nhuận sau thuế thu nhập doanh nghiệp", npat),
+                    ("Lưu chuyển tiền thuần từ hoạt động kinh doanh", ocf),
+                    ("Tổng cộng tài sản", ta),
+                    ("Tài sản ngắn hạn", ca),
+                    ("Tiền và các khoản tương đương tiền", cash),
+                    ("Các khoản phải thu ngắn hạn", rec),
+                    ("Hàng tồn kho", inv),
+                    ("Tài sản cố định", ppe),
+                    ("Nợ ngắn hạn", cl),
+                    ("Nợ phải trả", tl),
+                    ("Vốn chủ sở hữu", eq),
+                    ("Vốn đầu tư của chủ sở hữu", cap),
+                    ("Lợi nhuận sau thuế chưa phân phối", re),
+                ];
+                for &(mname, val) in rows {
+                    rw.execute(
+                        "INSERT INTO qmv_symbol_financials VALUES (?1, ?2, ?3, ?4)",
+                        params![sym, period, mname, val],
+                    )
+                    .unwrap();
+                }
+                if let Some(sd) = st_debt {
+                    rw.execute(
+                        "INSERT INTO qmv_symbol_financials VALUES (?1, ?2, 'Vay và nợ thuê tài chính ngắn hạn', ?3)",
+                        params![sym, period, sd],
+                    )
+                    .unwrap();
+                }
+            };
+
+            // 1. `NODEBT`: Zero financial borrowings, but customer advances / trade payables (`Nợ phải trả`)
+            //    grow +45% YoY (`1,000 -> 1,450`), AND `Q3/2026` exists in `symbol_valuation_snapshots`
+            //    as a valuation-only row (`total_assets = None`) ahead of complete `Q2/2026` & `Q2/2025`!
+            //    Also seed a `Q1/2026` quarter to ensure `Q2/2026` NEVER pairs QoQ against `Q1/2026`.
+            rw.execute(
+                "INSERT INTO symbol_valuation_snapshots VALUES ('NODEBT','Q3/2026','2026-11-15','dn01',12.5,2.1,1.4,8.5,3200,18000,20.0,11.0,42.0,'{}')",
+                [],
+            )
+            .unwrap();
+            insert_vas(
+                "NODEBT", "Q2/2026", 3_000.0, 900.0, 480.0, 390.0, 520.0, 4_950.0, 2_950.0, 850.0,
+                620.0, 700.0, 1_600.0, 1_450.0, 1_450.0, None, 3_500.0, 2_000.0, 1_500.0,
+            );
+            insert_vas(
+                "NODEBT", "Q1/2026", 2_600.0, 780.0, 400.0, 320.0, 410.0, 4_600.0, 2_700.0, 750.0,
+                590.0, 660.0, 1_550.0, 1_200.0, 1_200.0, None, 3_400.0, 2_000.0, 1_400.0,
+            );
+            insert_vas(
+                "NODEBT", "Q2/2025", 2_500.0, 760.0, 410.0, 330.0, 440.0, 4_150.0, 2_450.0, 650.0,
+                540.0, 620.0, 1_400.0, 1_000.0, 1_000.0, None, 3_150.0, 2_000.0, 1_150.0,
+            );
+
+            // Also verify `qmv_compact_rows` `CDKT` `"Nợ phải trả"` line on `NODEBT` does NOT populate `total_debt`!
+            rw.execute(
+                "INSERT INTO qmv_compact_schemas VALUES ('tab_v1', ?1)",
+                params![r#"{"fields":["tab_id","label","reporting_period","reported_value"]}"#],
+            )
+            .unwrap();
+            rw.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('symbol_tab','NODEBT','2026-08-29','r1','tab_v1',?1)",
+                params![r#"{"values":["CDKT","A. Nợ phải trả","Q2/2026",1450.0]}"#],
+            )
+            .unwrap();
+            rw.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('symbol_tab','NODEBT','2025-08-29','r1','tab_v1',?1)",
+                params![r#"{"values":["CDKT","A. Nợ phải trả","Q2/2025",1000.0]}"#],
+            )
+            .unwrap();
+
+            // 2. `FINDEBT`: Identical balance sheet & income numbers to `NODEBT` (`Nợ phải trả` `1,000 -> 1,450`),
+            //    EXCEPT `450` of the liability increase comes from actual bank borrowings
+            //    (`Vay và nợ thuê tài chính ngắn hạn`: `400 -> 850`, `+112.5%` > `+5%`) -> `debt_issue = 1.0`!
+            insert_vas(
+                "FINDEBT",
+                "Q2/2026",
+                3_000.0,
+                900.0,
+                480.0,
+                390.0,
+                520.0,
+                4_950.0,
+                2_950.0,
+                850.0,
+                620.0,
+                700.0,
+                1_600.0,
+                1_450.0,
+                1_450.0,
+                Some(850.0),
+                3_500.0,
+                2_000.0,
+                1_500.0,
+            );
+            insert_vas(
+                "FINDEBT",
+                "Q2/2025",
+                2_500.0,
+                760.0,
+                410.0,
+                330.0,
+                440.0,
+                4_150.0,
+                2_450.0,
+                650.0,
+                540.0,
+                620.0,
+                1_400.0,
+                1_000.0,
+                1_000.0,
+                Some(400.0),
+                3_150.0,
+                2_000.0,
+                1_150.0,
+            );
+
+            // 3. Real QMV `qmv_symbol_financials` schema parity (`FPT`/`HPG` carry `"Tỷ số Nợ vay trên Vốn chủ sở hữu"`
+            //    without `"Vay và nợ thuê tài chính"` lines) + strict YoY-only `Beneish` (never QoQ when only
+            //    `[Q2/2026, Q1/2026]` exist, and newest YoY pair wins over stale annuals):
+            rw.execute_batch(
+                "CREATE TABLE qmv_symbol_ratios (symbol TEXT NOT NULL, period TEXT NOT NULL, metric_name TEXT NOT NULL, value REAL);",
+            )
+            .unwrap();
+            insert_vas(
+                "RATDEBT", "Q2/2026", 3_000.0, 900.0, 480.0, 390.0, 520.0, 4_950.0, 2_950.0, 850.0,
+                620.0, 700.0, 1_600.0, 1_450.0, 1_450.0, None, 3_500.0, 2_000.0, 1_500.0,
+            );
+            insert_vas(
+                "RATDEBT", "Q2/2025", 2_500.0, 760.0, 410.0, 330.0, 440.0, 4_150.0, 2_450.0, 650.0,
+                540.0, 620.0, 1_400.0, 1_000.0, 1_000.0, None, 3_150.0, 2_000.0, 1_150.0,
+            );
+            insert_vas(
+                "RATDEBT", "2024", 9_000.0, 2_700.0, 1_440.0, 1_170.0, 1_500.0, 4_000.0, 2_400.0,
+                600.0, 520.0, 600.0, 1_350.0, 1_000.0, 1_000.0, None, 3_000.0, 2_000.0, 1_000.0,
+            );
+            insert_vas(
+                "RATDEBT", "2023", 8_500.0, 2_550.0, 1_360.0, 1_105.0, 1_420.0, 3_800.0, 2_280.0,
+                580.0, 500.0, 580.0, 1_300.0, 950.0, 950.0, None, 2_850.0, 2_000.0, 850.0,
+            );
+            for (p, fde_pct) in [
+                ("Q2/2026", (850.0 / 3_500.0) * 100.0),
+                ("Q2/2025", (400.0 / 3_150.0) * 100.0),
+                ("2024", 12.0),
+                ("2023", 12.0),
+            ] {
+                rw.execute(
+                    "INSERT INTO qmv_symbol_financials VALUES ('RATDEBT', ?1, 'Tỷ số Nợ vay trên Vốn chủ sở hữu', ?2)",
+                    params![p, fde_pct],
+                )
+                .unwrap();
+            }
+            for (p, rev) in [("Q2/2026", 3_000.0), ("Q1/2026", 1_800.0)] {
+                for (mn, val) in [
+                    ("Doanh thu thuần về bán hàng và cung cấp dịch vụ", rev),
+                    ("Lợi nhuận gộp về bán hàng và cung cấp dịch vụ", rev * 0.25),
+                    ("Lợi nhuận thuần từ hoạt động kinh doanh", rev * 0.12),
+                    ("Lợi nhuận sau thuế thu nhập doanh nghiệp", rev * 0.10),
+                    ("Tổng cộng tài sản", 4_500.0),
+                    ("Tài sản ngắn hạn", 2_600.0),
+                    ("Các khoản phải thu ngắn hạn", 900.0),
+                    ("Tài sản cố định", 1_400.0),
+                    ("Nợ ngắn hạn", 1_500.0),
+                    ("Vốn chủ sở hữu", 3_000.0),
+                ] {
+                    rw.execute(
+                        "INSERT INTO qmv_symbol_financials VALUES ('QOQONLY', ?1, ?2, ?3)",
+                        params![p, mn, val],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let ro = open_strict_readonly_sqlite(&db_path).unwrap().unwrap();
+        let nodebt =
+            evaluate_corporate_safety_ro(Some(&ro), None, "HOSE:NODEBT", Some("2026-12-05"))
+                .unwrap();
+        let findebt =
+            evaluate_corporate_safety_ro(Some(&ro), None, "HOSE:FINDEBT", Some("2026-12-05"))
+                .unwrap();
+
+        // `select_comparable_pair` skipped incomplete `Q3/2026` (`total_assets = None`) and paired `Q2/2026` vs `Q2/2025`!
+        let f_nodebt = nodebt
+            .dechow_f_score
+            .expect("select_comparable_pair must walk back to Q2/2026 vs Q2/2025");
+        let z_nodebt = nodebt
+            .altman_z_double_prime
+            .expect("Altman Z'' computed on Q2/2026");
+        assert!(
+            z_nodebt > 2.6,
+            "Healthy debt-free balance sheet must be in safe Z'' zone, got {z_nodebt}"
+        );
+        assert!(
+            nodebt.beneish.m_score.is_some(),
+            "Beneish M-Score must also skip incomplete Q3/2026 valuation row and evaluate Q2/2026 vs Q2/2025"
+        );
+
+        // Because `RSST = ((NOA_t - NOA_p) + (FIN_t - FIN_p)) / Avg_TA` cancels `td_t` identically in `NOA + FIN`,
+        // the ONLY difference in Dechow Model 1 between `NODEBT` and `FINDEBT` is `issue = 0.0` vs `issue = 1.0` (`+1.029` logit)!
+        let f_findebt = findebt.dechow_f_score.expect("FINDEBT Dechow F computed");
+        assert!(
+            f_findebt > f_nodebt * 2.5,
+            "Growing trade payables alone MUST Keep issue=0.0 (f_nodebt={f_nodebt:.4}), while actual bank debt growth triggers issue=1.0 (f_findebt={f_findebt:.4})"
+        );
+
+        let ratdebt =
+            evaluate_corporate_safety_ro(Some(&ro), None, "HOSE:RATDEBT", Some("2026-12-05"))
+                .unwrap();
+        assert!(
+            (ratdebt.dechow_f_score.unwrap() - f_findebt).abs() < 1e-9,
+            "Financial-debt-to-equity ratio in qmv_symbol_financials must resolve identical debt_issue=1.0 as explicit st_debt"
+        );
+        // SGI on Q2/2026 vs Q2/2025 is `3000 / 2500 = 1.20` (whereas stale `2024 vs 2023` was `9000 / 8500 = 1.0588`)!
+        let rat_sgi = ratdebt.beneish.sgi.expect("Beneish SGI computed");
+        assert!(
+            (rat_sgi - 1.20).abs() < 1e-3,
+            "Beneish must pair newest Q2/2026 vs Q2/2025 (SGI=1.20) 1:1 with select_comparable_pair, got {rat_sgi}"
+        );
+
+        let qoq_only =
+            evaluate_corporate_safety_ro(Some(&ro), None, "HOSE:QOQONLY", Some("2026-12-05"))
+                .unwrap();
+        assert!(
+            qoq_only.dechow_f_score.is_none() && qoq_only.beneish.m_score.is_none(),
+            "Adjacent Q2/2026 vs Q1/2026 without YoY peer must never run illegal QoQ Dechow or Beneish"
+        );
+        assert!(
+            qoq_only.altman_z_double_prime.is_some(),
+            "Single-period Altman Z'' must still evaluate on Q2/2026"
         );
     }
 }

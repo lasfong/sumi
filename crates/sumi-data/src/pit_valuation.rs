@@ -190,7 +190,7 @@ fn compute_post_quarter_split_factor(pairs: &[PairedDay<'_>], period_end_ms: i64
     if pairs.len() < 2 {
         return 1.0;
     }
-    let anchor_limit_ms = period_end_ms.saturating_add(86_400_000);
+    let anchor_limit_ms = period_end_ms.saturating_add(86_399_999);
     // If all available paired bars start after `period_end_ms` (e.g. newly listed IPO or bounded window),
     // `pairs[0]` is already strictly post-quarter (`> period_end_ms`), so every split in `(0, k_t]` is post-`q`.
     let k_q = pairs
@@ -916,6 +916,198 @@ mod tests {
             (snap_mixed.post_split_factor - 1.03).abs() < 1e-6,
             "Mixed cafef_adjusted -> tradingview must ignore 16.2% cash dividend and capture 3% TV stock issue, got {}",
             snap_mixed.post_split_factor
+        );
+    }
+
+    #[test]
+    fn first_day_of_new_quarter_ex_split_dates_are_strictly_post_quarter_without_double_counting_period_end()
+     {
+        // Exact calendar UTC timestamps:
+        // - Q1/2024 ends 2024-03-31 (Sunday, 1_711_843_200_000), ex-date 2024-04-01 (Monday, 01/04) [1.50x]
+        // - Q3/2020 ends 2020-09-30 (Wednesday, 1_601_424_000_000), HDB ex-date 2020-10-01 (01/10) [1.30x]
+        // - Q2/2022 ends 2022-06-30 (Thursday, 1_656_547_200_000), DGW ex-date 2022-07-01 (01/07) [1.80x]
+        // - Q2/2024 ends 2024-06-30 (Sunday, 1_719_705_600_000), CSV ex-date 2024-07-01 (01/07) [2.50x]
+        let cases = [
+            (
+                "Q1_0104_150x",
+                2024,
+                1_u8,
+                1_711_843_200_000_i64, // 2024-03-31T00:00:00Z (Sunday)
+                1_711_670_400_000_i64, // 2024-03-29T00:00:00Z (Friday pre-split bar)
+                1_711_929_600_000_i64, // 2024-04-01T00:00:00Z (Monday 01/04 ex-date)
+                1.50_f64,
+                60_000.0_f64,
+            ),
+            (
+                "HDB_Q3_2020_0110_130x",
+                2020,
+                3_u8,
+                1_601_424_000_000_i64, // 2020-09-30T00:00:00Z
+                1_601_424_000_000_i64, // 2020-09-30T00:00:00Z (pre-split bar on period_end)
+                1_601_510_400_000_i64, // 2020-10-01T00:00:00Z (01/10 ex-date)
+                1.30_f64,
+                26_000.0_f64,
+            ),
+            (
+                "DGW_Q2_2022_0107_180x",
+                2022,
+                2_u8,
+                1_656_547_200_000_i64, // 2022-06-30T00:00:00Z
+                1_656_547_200_000_i64, // 2022-06-30T00:00:00Z
+                1_656_633_600_000_i64, // 2022-07-01T00:00:00Z (01/07 ex-date)
+                1.80_f64,
+                108_000.0_f64,
+            ),
+            (
+                "CSV_Q2_2024_0107_250x",
+                2024,
+                2_u8,
+                1_719_705_600_000_i64, // 2024-06-30T00:00:00Z (Sunday)
+                1_719_532_800_000_i64, // 2024-06-28T00:00:00Z (Friday pre-split bar)
+                1_719_792_000_000_i64, // 2024-07-01T00:00:00Z (Monday 01/07 ex-date)
+                2.50_f64,
+                100_000.0_f64,
+            ),
+        ];
+
+        for (label, fy, fq, period_end_ms, last_q_bar_ms, first_new_q_ms, ratio, u_pre) in cases {
+            let lag_days = if fq == 2 { 60 } else { 45 };
+            let t_eval = period_end_ms + (lag_days + 5) * 86_400_000;
+            let q = mk_quarter(
+                fy,
+                fq,
+                period_end_ms,
+                lag_days,
+                1_000_000_000_000.0, // 100M pre-split shares at 10k par
+                2_000_000_000_000.0, // BVPS pre-split = 20,000 VND
+                4_000.0,             // EPS TTM pre-split = 4,000 VND
+                400_000_000_000.0,
+                400_000_000_000.0,
+            );
+            let post_px = u_pre / ratio;
+
+            // (a) Historical CafeF 00:00:00.000 UTC bar timestamps (`first_new_q_ms == period_end_ms + 86_400_000`)
+            let sp_cafef = vec![
+                mk_bar(last_q_bar_ms, post_px, 1_000_000.0, "cafef_adjusted"),
+                mk_bar(first_new_q_ms, post_px, 1_000_000.0, "cafef_adjusted"),
+                mk_bar(t_eval, post_px, 1_000_000.0, "cafef_adjusted"),
+            ];
+            let un_cafef = vec![
+                mk_bar(last_q_bar_ms, u_pre, 1_000_000.0, "cafef_raw"),
+                mk_bar(first_new_q_ms, post_px, 1_000_000.0, "cafef_raw"),
+                mk_bar(t_eval, post_px, 1_000_000.0, "cafef_raw"),
+            ];
+            let snap_cafef = compute_pit_split_adjusted_live_valuation(
+                std::slice::from_ref(&q),
+                &sp_cafef,
+                &un_cafef,
+                t_eval,
+            )
+            .unwrap();
+            assert!(
+                (snap_cafef.post_split_factor - ratio).abs() < 1e-6,
+                "{label} (CafeF 00:00 UTC) must capture {ratio}x split on day 1 of new quarter, got {}",
+                snap_cafef.post_split_factor
+            );
+            let expected_pe = post_px / (4_000.0 / ratio);
+            assert!((snap_cafef.pe.unwrap() - expected_pe).abs() < 1e-6);
+
+            // (b) TradingView 02:00:00 UTC (`+7_200_000 ms`) bar timestamps
+            let sp_tv = vec![
+                mk_bar(
+                    last_q_bar_ms + 7_200_000,
+                    post_px,
+                    1_000_000.0 * ratio,
+                    "tradingview",
+                ),
+                mk_bar(
+                    first_new_q_ms + 7_200_000,
+                    post_px,
+                    1_000_000.0 * ratio,
+                    "tradingview",
+                ),
+                mk_bar(
+                    t_eval + 7_200_000,
+                    post_px,
+                    1_000_000.0 * ratio,
+                    "tradingview",
+                ),
+            ];
+            let un_tv = vec![
+                mk_bar(last_q_bar_ms + 7_200_000, u_pre, 1_000_000.0, "tradingview"),
+                mk_bar(
+                    first_new_q_ms + 7_200_000,
+                    post_px,
+                    1_000_000.0 * ratio,
+                    "tradingview",
+                ),
+                mk_bar(
+                    t_eval + 7_200_000,
+                    post_px,
+                    1_000_000.0 * ratio,
+                    "tradingview",
+                ),
+            ];
+            let snap_tv = compute_pit_split_adjusted_live_valuation(
+                std::slice::from_ref(&q),
+                &sp_tv,
+                &un_tv,
+                t_eval + 7_200_000,
+            )
+            .unwrap();
+            assert!(
+                (snap_tv.post_split_factor - ratio).abs() < 1e-6,
+                "{label} (TradingView 02:00 UTC) must capture {ratio}x split, got {}",
+                snap_tv.post_split_factor
+            );
+        }
+
+        // (c) Boundary control: if ex-split occurred ON `period_end` itself (`2020-09-30T02:00:00Z <= 23:59:59.999Z`),
+        //     Q3 charter capital already reflects the post-split share count -> `post_split_factor` MUST stay `1.0`!
+        let q_end = 1_601_424_000_000_i64;
+        let t_eval = q_end + 50 * 86_400_000;
+        let q_already_split = mk_quarter(
+            2020,
+            3,
+            q_end,
+            45,
+            1_300_000_000_000.0,
+            2_600_000_000_000.0,
+            3_000.0,
+            390_000_000_000.0,
+            390_000_000_000.0,
+        );
+        let sp_same_day = vec![
+            mk_bar(
+                q_end - 86_400_000 + 7_200_000,
+                20_000.0,
+                1_300_000.0,
+                "tradingview",
+            ),
+            mk_bar(q_end + 7_200_000, 20_000.0, 1_300_000.0, "tradingview"),
+            mk_bar(t_eval + 7_200_000, 20_000.0, 1_300_000.0, "tradingview"),
+        ];
+        let un_same_day = vec![
+            mk_bar(
+                q_end - 86_400_000 + 7_200_000,
+                26_000.0,
+                1_000_000.0,
+                "tradingview",
+            ),
+            mk_bar(q_end + 7_200_000, 20_000.0, 1_300_000.0, "tradingview"),
+            mk_bar(t_eval + 7_200_000, 20_000.0, 1_300_000.0, "tradingview"),
+        ];
+        let snap_same_day = compute_pit_split_adjusted_live_valuation(
+            &[q_already_split],
+            &sp_same_day,
+            &un_same_day,
+            t_eval + 7_200_000,
+        )
+        .unwrap();
+        assert!(
+            (snap_same_day.post_split_factor - 1.0).abs() < 1e-9,
+            "Split effective on period_end itself (<= 23:59:59.999 UTC) must not double-count, got {}",
+            snap_same_day.post_split_factor
         );
     }
 }
