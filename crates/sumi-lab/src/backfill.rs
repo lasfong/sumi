@@ -105,6 +105,9 @@ pub fn run_backfill_derivatives(
             let split_key = SeriesKey::new(&sym, iv, Adjustment::Splits);
             let out = rt.block_on(feed.fetch_history(&split_key, req_bars, None))?;
             if let Some(mut info) = out.symbol_info {
+                info.exchange = sym.exchange.clone();
+                info.symbol = sym.symbol.clone();
+                info.ticker = sym.ticker();
                 if !info.description.to_ascii_uppercase().contains("VN30F1M") {
                     info.description = if info.description.trim().is_empty() {
                         "VN30 Index Futures (VN30F1M)".to_owned()
