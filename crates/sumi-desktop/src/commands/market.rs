@@ -9,7 +9,7 @@ use sumi_data::{
     default_priority_prewarm_tickers, evaluate_expression_ohlcv, is_synthetic_expression,
     parse_expression, prewarm_priority_universe, yumeko_data_dir,
 };
-use sumi_yumeko_bridge::{ValuationQuarterDto, YumekoReadOnlyBridge};
+use sumi_yumeko_bridge::ValuationQuarterDto;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 use tracing::{debug, warn};
@@ -2001,39 +2001,30 @@ pub async fn get_corporate_events(
         let mut events = store.compute_corporate_events(&sym)?;
         let mut seen_e_dates: HashSet<String> = HashSet::new();
 
-        // Merge `E` (Earnings / BCTC) markers from read-only Yumeko DN01 snapshots
-        let bridge = YumekoReadOnlyBridge::discover_default();
-        if let Ok(ctx) = bridge.load_topdown_context(&sym.ticker(), None) {
-            for q in ctx.dn01_valuations {
-                let Some(date_str) = q
-                    .content_date
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| s.len() >= 10)
-                else {
-                    continue;
-                };
-                let iso = &date_str[..10];
-                if !seen_e_dates.insert(iso.to_owned()) {
+        // Merge `E` (Earnings / PIT BCTC disclosure) markers directly from `sumi_market.db` (`0` Yumeko BCTC read!)
+        if let Ok(pit_rows) = store.query_pit_quarterly_fundamentals_at(&sym.symbol, i64::MAX / 4) {
+            for q in pit_rows.into_iter().take(32) {
+                let iso = sumi_data::format_ymd_utc(q.public_visible_ts_ms);
+                if iso.len() < 10 || !seen_e_dates.insert(iso.clone()) {
                     continue;
                 }
-                if let Ok(d) = chrono::NaiveDate::parse_from_str(iso, "%Y-%m-%d")
-                    && let Some(dt) = d.and_hms_opt(0, 0, 0)
-                {
-                    let eps_str = q.eps.map(|v| format!("EPS {v:.0}")).unwrap_or_default();
-                    let pe_str = q.pe.map(|v| format!("P/E {v:.1}x")).unwrap_or_default();
-                    let detail = format!("BCTC {} ({}) — {} {}", q.period, iso, eps_str, pe_str)
-                        .trim()
-                        .to_owned();
-                    events.push(CorporateEventMarker {
-                        timestamp_ms: dt.and_utc().timestamp_millis(),
-                        date: iso.to_owned(),
-                        kind: "E".to_owned(),
-                        label: format!("BCTC {}", q.period),
-                        factor: q.eps,
-                        detail,
-                    });
-                }
+                let period_lbl = format!("Q{}/{}", q.fiscal_quarter, q.fiscal_year);
+                let eps_str = q.eps_ttm.map(|v| format!("EPS {v:.0}")).unwrap_or_default();
+                let roe_str = q
+                    .roe_pct
+                    .map(|v| format!("ROE {v:.1}%"))
+                    .unwrap_or_default();
+                let detail = format!("BCTC {period_lbl} ({iso}) — {eps_str} {roe_str}")
+                    .trim()
+                    .to_owned();
+                events.push(CorporateEventMarker {
+                    timestamp_ms: q.public_visible_ts_ms,
+                    date: iso,
+                    kind: "E".to_owned(),
+                    label: format!("BCTC {period_lbl}"),
+                    factor: q.eps_ttm,
+                    detail,
+                });
             }
         }
 
@@ -2107,7 +2098,9 @@ pub async fn get_symbol_fundamentals(
         .as_deref()
         .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
 
-    // 1. Check Priority 1 (Yumeko Read-Only DN01 CSTC) and local SQLite cache first
+    // 1. Check Priority 1: Standalone `sumi_market.db` PIT 3-Statement BCTC & Split-Adjusted Valuation
+    //    (`0` Yumeko BCTC dependency, `0` zero-day TradingView fundamental leak on VN equities!)
+    let is_vn_equity = matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
     let sym_for_blocking = sym.clone();
     let as_of_for_blocking = as_of.clone();
     let store_for_blocking = store.clone();
@@ -2119,9 +2112,14 @@ pub async fn get_symbol_fundamentals(
         cached_quarterly_rows,
         cached_quarterly_updated_ms,
     ) = tokio::task::spawn_blocking(move || {
-        let local_snap = store_for_blocking
-            .get_fundamental_snapshot(&sym_for_blocking)
-            .ok()
+        let local_snap = cutoff_ms
+            .is_none()
+            .then(|| {
+                store_for_blocking
+                    .get_fundamental_snapshot(&sym_for_blocking)
+                    .ok()
+                    .flatten()
+            })
             .flatten();
         let sym_cached = store_for_blocking
             .get_symbol(&sym_for_blocking)
@@ -2129,21 +2127,31 @@ pub async fn get_symbol_fundamentals(
             .flatten()
             .map(|(s, _)| s);
         let qmv_prof = sumi_core::scanner::lookup_qmv_profile(&sym_for_blocking.symbol);
-        let bridge = YumekoReadOnlyBridge::discover_default();
-        let ctx_opt = bridge
-            .load_topdown_context(&sym_for_blocking.ticker(), as_of_for_blocking.as_deref())
-            .ok();
-        let valuations = ctx_opt
-            .as_ref()
-            .map(|c| c.dn01_valuations.clone())
-            .unwrap_or_default();
-        let cached_q = store_for_blocking
-            .list_quarterly_fundamentals(&sym_for_blocking.ticker(), cutoff_ms)
-            .unwrap_or_default();
-        let latest_q_upd = store_for_blocking
-            .latest_quarterly_fundamental_updated_ms(&sym_for_blocking.ticker())
-            .ok()
-            .flatten();
+        let valuations = if is_vn_equity {
+            sumi_yumeko_bridge::build_market_store_quarterly_valuations(
+                &store_for_blocking,
+                &sym_for_blocking,
+                as_of_for_blocking.as_deref(),
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let cached_q = if is_vn_equity {
+            Vec::new()
+        } else {
+            store_for_blocking
+                .list_quarterly_fundamentals(&sym_for_blocking.ticker(), cutoff_ms)
+                .unwrap_or_default()
+        };
+        let latest_q_upd = if is_vn_equity {
+            None
+        } else {
+            store_for_blocking
+                .latest_quarterly_fundamental_updated_ms(&sym_for_blocking.ticker())
+                .ok()
+                .flatten()
+        };
         (
             local_snap,
             sym_cached,
@@ -2156,12 +2164,9 @@ pub async fn get_symbol_fundamentals(
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
-    // 2. Priority 2 (`W6-06`): When Yumeko DN01 has no quarterly history for this symbol
-    //    (e.g. >1,500 VN stocks outside 54 Yumeko CSTC tickers, US stocks, or Clean-Slate machines),
-    //    serve from `symbol_quarterly_fundamentals` cache, refreshing via `tradingview-rs::fundamental`
-    //    when empty or older than 7 days while online!
+    // 2. Priority 2 (Non-VN foreign instruments only — severed for VN equities to guarantee 0% TradingView 0-day PIT leak!)
     let mut used_tv_quarterly = false;
-    if valuations.is_empty() {
+    if !is_vn_equity && valuations.is_empty() {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let seven_days_ms = 7 * 86_400_000_i64;
         let cache_stale = cached_quarterly_rows.is_empty()
@@ -2242,7 +2247,7 @@ pub async fn get_symbol_fundamentals(
 
     let latest_q = valuations.first();
     let source = if latest_q.is_some() && !used_tv_quarterly {
-        "yumeko_dn01".to_owned()
+        "sumi_pit_bctc".to_owned()
     } else if used_tv_quarterly {
         "tradingview_fundamental".to_owned()
     } else if local_snap.is_some() {

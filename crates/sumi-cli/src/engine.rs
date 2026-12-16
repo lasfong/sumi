@@ -246,9 +246,26 @@ pub fn analyze_kt01_headless(
         (None, Some(bar_dt)) => Some(bar_dt),
         (None, None) => None,
     };
-    let topdown = bridge
+    let mut topdown = bridge
         .load_topdown_context(&sym.ticker(), effective_as_of_str.as_deref())
         .map_err(|e| e.to_string())?;
+    if let Some(ref st) = store {
+        if let Ok(standalone_vals) = sumi_yumeko_bridge::build_market_store_quarterly_valuations(
+            st,
+            &sym,
+            effective_as_of_str.as_deref(),
+        ) && !standalone_vals.is_empty()
+        {
+            topdown.dn01_valuations = standalone_vals;
+        }
+        if let Ok(standalone_safety) = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+            st,
+            &sym.symbol,
+            effective_as_of_str.as_deref(),
+        ) {
+            topdown.dn01_safety_audit = Some(standalone_safety);
+        }
+    }
     let h1_query_mode = match effective_as_of_str
         .as_deref()
         .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms)
@@ -381,10 +398,10 @@ pub fn run_mtf_screen_headless(
     }
     let store = SqliteMarketStore::open_readonly(&market_path).map_err(|e| e.to_string())?;
     let local_funda_map = store.list_fundamentals_map().unwrap_or_default();
-    let bridge = YumekoReadOnlyBridge::discover_default();
-    let yumeko_val_map = bridge
-        .read_latest_valuation_map(params.as_of.as_deref())
+    let pit_enriched_map = store
+        .load_all_enriched_pit_quarterly_fundamentals()
         .unwrap_or_default();
+    let bridge = YumekoReadOnlyBridge::discover_default();
     let yumeko_qmv_map = bridge
         .read_latest_qmv_screener_map(params.as_of.as_deref())
         .unwrap_or_default();
@@ -538,22 +555,47 @@ pub fn run_mtf_screen_headless(
             continue;
         };
 
-        // Early QMV Blackbox (`qmv_real`) & Fundamental (`DN01` / TV cache) filters (`W6-10`)
+        // Early QMV Blackbox (`qmv_real`) & Standalone `sumi_market.db` PIT Valuation filters
         let sym_up = sym.symbol.to_ascii_uppercase();
-        let y_val = yumeko_val_map.get(&sym_up);
-        let l_funda = local_funda_map.get(&sym_up);
+        let l_funda = cutoff_ms
+            .is_none()
+            .then(|| local_funda_map.get(&sym_up))
+            .flatten();
         let y_qmv = yumeko_qmv_map.get(&sym_up);
+        let pit_val = pit_enriched_map.get(&sym_up).and_then(|q_rows| {
+            let sp_src = store
+                .query_sourced_daily_valuation_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                    cutoff_ms,
+                    1_500,
+                )
+                .unwrap_or_default();
+            let un_src = store
+                .query_sourced_daily_valuation_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
+                    cutoff_ms,
+                    1_500,
+                )
+                .unwrap_or_default();
+            let eval_ms = cutoff_ms
+                .or_else(|| sp_src.last().map(|b| b.timestamp_ms))
+                .unwrap_or(i64::MAX / 4);
+            sumi_data::compute_pit_split_adjusted_live_valuation(q_rows, &sp_src, &un_src, eval_ms)
+        });
 
-        let pe = y_val
+        let pe = pit_val
+            .as_ref()
             .and_then(|v| v.pe)
             .or_else(|| l_funda.and_then(|f| f.pe_ttm))
             .filter(|v| v.is_finite() && *v > 0.0);
-        let pb = y_val
+        let pb = pit_val
+            .as_ref()
             .and_then(|v| v.pb)
             .or_else(|| l_funda.and_then(|f| f.pb))
             .filter(|v| v.is_finite() && *v > 0.0);
-        let roe = y_val
-            .and_then(|v| v.roe)
+        let roe = pit_val
+            .as_ref()
+            .and_then(|v| v.roe_pct)
             .or_else(|| l_funda.and_then(|f| f.roe))
             .filter(|v| v.is_finite());
 

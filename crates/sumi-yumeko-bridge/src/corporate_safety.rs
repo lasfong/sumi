@@ -231,6 +231,8 @@ pub struct PeriodFinancialInput {
     pub inventories: Option<f64>,
     pub gross_profit: Option<f64>,
     pub operating_profit: Option<f64>,
+    pub pretax_profit: Option<f64>,
+    pub interest_expense: Option<f64>,
     pub ebit_margin_pct: Option<f64>,
     pub total_assets: Option<f64>,
     pub current_assets: Option<f64>,
@@ -271,9 +273,22 @@ pub fn compute_beneish_m_score_pair(
     curr: &PeriodFinancialInput,
     prev: &PeriodFinancialInput,
 ) -> BeneishMScoreDto {
-    let eps = 1.0e-9;
+    let eps = 1.0e-6;
+    let ann_t = if curr.fiscal_quarter > 0 { 4.0 } else { 1.0 };
+    let ann_p = if prev.fiscal_quarter > 0 { 4.0 } else { 1.0 };
     let mut red_flags = Vec::new();
     let mut observed_factors = 0_usize;
+
+    let resolve_ppe = |p: &PeriodFinancialInput| -> Option<f64> {
+        p.net_ppe
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| match (p.ppe_and_current_assets, p.current_assets) {
+                (Some(both), Some(ca)) if both.is_finite() && ca.is_finite() && both >= ca => {
+                    Some(both - ca)
+                }
+                _ => None,
+            })
+    };
 
     // 1. DSRI = (Receivables_t / Revenue_t) / (Receivables_{t-1} / Revenue_{t-1})
     let dsri = match (
@@ -308,18 +323,33 @@ pub fn compute_beneish_m_score_pair(
             if rev_t > eps && rev_p > eps && gp_t > eps && gp_p > eps =>
         {
             observed_factors += 1;
-            let gm_t = gp_t / rev_t;
+            let gm_t = (gp_t / rev_t).max(0.02);
             let gm_p = gp_p / rev_p;
-            Some((gm_p / gm_t.max(0.02)).clamp(0.2, 4.0))
+            Some((gm_p / gm_t).clamp(0.2, 4.0))
         }
         _ => None,
     };
 
-    // 3. AQI = [1 - (CA_t + PPE_t)/TA_t] / [1 - (CA_{t-1} + PPE_{t-1})/TA_{t-1}]
+    // 3. AQI = [1 - (CA_t + NetPPE_t + LTI_t)/TA_t] / [1 - (CA_{t-1} + NetPPE_{t-1} + LTI_{t-1})/TA_{t-1}]
+    let hard_assets_for = |p: &PeriodFinancialInput| -> Option<f64> {
+        let lti = p
+            .lt_investments
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0);
+        if let (Some(ca), Some(ppe)) = (p.current_assets.filter(|v| v.is_finite()), resolve_ppe(p))
+        {
+            Some(ca + ppe.max(0.0) + lti)
+        } else {
+            p.ppe_and_current_assets
+                .filter(|v| v.is_finite())
+                .map(|both| both + lti)
+        }
+    };
     let aqi = match (
-        curr.ppe_and_current_assets,
+        hard_assets_for(curr),
         curr.total_assets,
-        prev.ppe_and_current_assets,
+        hard_assets_for(prev),
         prev.total_assets,
     ) {
         (Some(hard_t), Some(ta_t), Some(hard_p), Some(ta_p)) if ta_t > eps && ta_p > eps => {
@@ -346,19 +376,19 @@ pub fn compute_beneish_m_score_pair(
         _ => None,
     };
 
-    // 5. DEPI = DepRate_{t-1} / DepRate_t
+    // 5. DEPI = DepRate_{t-1} / DepRate_t (`DepRate = (Dep * ann) / ((Dep * ann) + NetPPE)`)
     let depi = match (
-        curr.depreciation,
-        curr.ppe_and_current_assets,
-        prev.depreciation,
-        prev.ppe_and_current_assets,
+        curr.depreciation.filter(|v| v.is_finite() && v.abs() > eps),
+        resolve_ppe(curr).filter(|v| *v > eps),
+        prev.depreciation.filter(|v| v.is_finite() && v.abs() > eps),
+        resolve_ppe(prev).filter(|v| *v > eps),
     ) {
-        (Some(d_t), Some(p_t), Some(d_p), Some(p_p))
-            if d_t > 0.0 && p_t > eps && d_p > 0.0 && p_p > eps =>
-        {
+        (Some(d_t), Some(p_t), Some(d_p), Some(p_p)) => {
             observed_factors += 1;
-            let rate_t = d_t / (d_t + p_t);
-            let rate_p = d_p / (d_p + p_p);
+            let dt_ann = d_t.abs() * ann_t;
+            let dp_ann = d_p.abs() * ann_p;
+            let rate_t = dt_ann / (dt_ann + p_t);
+            let rate_p = dp_ann / (dp_ann + p_p);
             Some((rate_p / rate_t.max(1e-4)).clamp(0.3, 3.5))
         }
         _ => None,
@@ -375,25 +405,30 @@ pub fn compute_beneish_m_score_pair(
             if rev_t > eps && rev_p > eps && sga_p > eps =>
         {
             observed_factors += 1;
-            Some(((sga_t / rev_t) / (sga_p / rev_p)).clamp(0.3, 3.5))
+            Some(((sga_t.abs() / rev_t) / (sga_p.abs() / rev_p)).clamp(0.3, 3.5))
         }
         _ => None,
     };
 
-    // 7. LVGI = Leverage_t / Leverage_{t-1}
-    // QMV stores `debt_to_equity` in percentage points (`150.0` = `150%` = `1.50x`);
-    // divide `de_pct / 100.0` before computing `lev = (de / 100) / (1 + de / 100)`.
+    // 7. LVGI = FinancialDebt_t / TotalAssets_t over FinancialDebt_{t-1} / TotalAssets_{t-1}
+    //    (Decision #1: fallback to debt_to_equity / TotalLiabilities ONLY when BOTH periods lack financial debt!)
     let lvgi = match (
         effective_period_total_debt(curr),
         curr.total_assets,
         effective_period_total_debt(prev),
         prev.total_assets,
     ) {
-        (Some(d_t), Some(ta_t), Some(d_p), Some(ta_p)) if ta_t > eps && ta_p > eps && d_p > eps => {
+        (Some(d_t), Some(ta_t), Some(d_p), Some(ta_p)) if ta_t > eps && ta_p > eps => {
             observed_factors += 1;
-            Some(((d_t / ta_t) / (d_p / ta_p)).clamp(0.3, 3.5))
+            if d_p > eps {
+                Some(((d_t / ta_t) / (d_p / ta_p)).clamp(0.3, 3.5))
+            } else if d_t <= eps {
+                Some(1.0)
+            } else {
+                Some(3.5)
+            }
         }
-        _ => match (curr.debt_to_equity, prev.debt_to_equity) {
+        (None, _, None, _) => match (curr.debt_to_equity, prev.debt_to_equity) {
             (Some(de_t), Some(de_p)) if de_t >= 0.0 && de_p > eps => {
                 observed_factors += 1;
                 let de_r_t = de_t / 100.0;
@@ -417,15 +452,19 @@ pub fn compute_beneish_m_score_pair(
                 _ => None,
             },
         },
+        _ => None,
     };
 
-    // 8. TATA = (NetIncome_t - OperatingCashFlow_t) / TotalAssets_t,
-    // with Beneish (1999) non-cash working capital accrual fallback `((ΔCA - ΔCash) - ΔCL - Dep_t) / TA_t`
-    // when single-quarter cashflow statements are unavailable (`9/9 == 0.0` in Q2..Q4).
-    let tata = match (curr.net_income, curr.operating_cash_flow, curr.total_assets) {
+    // 8. TATA = ((EffectiveNPAT_t - OperatingCashFlow_t) * ann_t) / TotalAssets_t (`[-0.5, 0.5]`),
+    //    with VAS working-capital accrual fallback stripping `Δst_investments` & `Δst_debt`.
+    let tata = match (
+        effective_period_npat(curr),
+        curr.operating_cash_flow,
+        curr.total_assets,
+    ) {
         (Some(ni), Some(ocf), Some(ta)) if ta.abs() > eps => {
             observed_factors += 1;
-            let v = ((ni - ocf) / ta).clamp(-0.5, 0.5);
+            let v = (((ni - ocf) * ann_t) / ta).clamp(-0.5, 0.5);
             if v > 0.04 {
                 red_flags.push(format!(
                     "TATA={v:+.3}: Lợi nhuận kế toán vượt xa dòng tiền HĐKD thực (OCF)"
@@ -445,9 +484,13 @@ pub fn compute_beneish_m_score_pair(
                 let d_ca = ca_t - ca_p;
                 let d_cash = curr.cash_and_equivalents.unwrap_or(0.0)
                     - prev.cash_and_equivalents.unwrap_or(0.0);
+                let d_sti = curr.st_investments.unwrap_or(0.0).max(0.0)
+                    - prev.st_investments.unwrap_or(0.0).max(0.0);
                 let d_cl = cl_t - cl_p;
-                let dep = curr.depreciation.unwrap_or(0.0);
-                let v = (((d_ca - d_cash) - d_cl - dep) / ta).clamp(-0.5, 0.5);
+                let d_std =
+                    curr.st_debt.unwrap_or(0.0).max(0.0) - prev.st_debt.unwrap_or(0.0).max(0.0);
+                let dep = curr.depreciation.unwrap_or(0.0).abs() * ann_t;
+                let v = (((d_ca - d_cash - d_sti) - (d_cl - d_std) - dep) / ta).clamp(-0.5, 0.5);
                 if v > 0.04 {
                     red_flags.push(format!(
                         "TATA(WC)={v:+.3}: Dồn tích vốn lưu động phi tiền mặt tăng đột biến"
@@ -516,25 +559,33 @@ pub fn compute_beneish_m_score_pair(
     }
 }
 
-const DECHOW_F_UNCONDITIONAL_PROB: f64 = 0.0037;
+pub const DECHOW_F_UNCONDITIONAL_PROB: f64 = 494.0 / 133_461.0;
 const DECHOW_F_WARN_CUTOFF: f64 = 1.85;
 const DECHOW_F_SEVERE_CUTOFF: f64 = 2.45;
 const ALTMAN_Z2_DISTRESS_CUTOFF: f64 = 1.10;
 
 fn effective_period_npat(p: &PeriodFinancialInput) -> Option<f64> {
-    p.npat_parent.or(p.net_income).or(p.npat_total)
+    p.npat_parent.or(p.npat_total).or(p.net_income)
 }
 
 fn effective_period_ebit(p: &PeriodFinancialInput) -> Option<f64> {
-    if let Some(op) = p.operating_profit {
+    if let Some(pbt) = p.pretax_profit.filter(|v| v.is_finite()) {
+        let intr = p
+            .interest_expense
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .abs();
+        return Some(pbt + intr);
+    }
+    if let Some(op) = p.operating_profit.filter(|v| v.is_finite()) {
         return Some(op);
     }
     if let (Some(margin_pct), Some(rev)) = (p.ebit_margin_pct, p.revenue) {
         return Some((margin_pct / 100.0) * rev);
     }
     match (p.gross_profit, p.sga_expense) {
-        (Some(gp), Some(sga)) => Some(gp - sga),
-        _ => p.net_income.map(|ni| ni * 1.25),
+        (Some(gp), Some(sga)) => Some(gp - sga.abs()),
+        _ => None,
     }
 }
 
@@ -688,6 +739,56 @@ fn compute_minority_leakage_for_period(p: &PeriodFinancialInput, eps: f64) -> Op
     }
 }
 
+fn compute_4q_or_single_minority_leakage_pct(
+    periods_desc: &[PeriodFinancialInput],
+    curr_fallback: Option<&PeriodFinancialInput>,
+    eps: f64,
+) -> Option<f64> {
+    // Prefer 4Q TTM (`(sum_total_4q - sum_parent_4q) / sum_total_4q * 100`, clamped `[0.0, 100.0]`)
+    let q_rows: Vec<&PeriodFinancialInput> = periods_desc
+        .iter()
+        .filter(|p| (1..=4).contains(&p.fiscal_quarter))
+        .collect();
+    if let Some(latest_q) = q_rows.first() {
+        let anchor_qi = latest_q.fiscal_year * 4 + (latest_q.fiscal_quarter - 1);
+        let mut sum_parent = 0.0_f64;
+        let mut sum_total = 0.0_f64;
+        let mut cnt = 0_usize;
+        let mut seen_qi = BTreeSet::new();
+        for q in &q_rows {
+            let qi = q.fiscal_year * 4 + (q.fiscal_quarter - 1);
+            let diff = anchor_qi - qi;
+            if !(0..=3).contains(&diff) || !seen_qi.insert(qi) {
+                continue;
+            }
+            if let (Some(par), Some(tot)) = (
+                q.npat_parent.filter(|v| v.is_finite()),
+                q.npat_total.filter(|v| v.is_finite()),
+            ) {
+                sum_parent += par;
+                sum_total += tot;
+                cnt += 1;
+            }
+        }
+        if cnt == 4 && sum_total > eps {
+            return Some(if sum_parent >= sum_total {
+                0.0
+            } else if sum_parent <= 0.0 {
+                100.0
+            } else {
+                (((sum_total - sum_parent) / sum_total) * 100.0).clamp(0.0, 100.0)
+            });
+        }
+    }
+    curr_fallback
+        .and_then(|c| compute_minority_leakage_for_period(c, eps))
+        .or_else(|| {
+            periods_desc
+                .iter()
+                .find_map(|p| compute_minority_leakage_for_period(p, eps))
+        })
+}
+
 fn compute_dechow_altman_and_leakage(
     periods_desc: &[PeriodFinancialInput],
 ) -> (Option<f64>, Option<f64>, Option<f64>, bool, bool) {
@@ -697,12 +798,9 @@ fn compute_dechow_altman_and_leakage(
     let eps = 1.0e-6;
     let ann_factor = if curr.fiscal_quarter > 0 { 4.0 } else { 1.0 };
 
-    // Minority leakage % (clamped [0.0, 100.0]), preferring `curr` statement lines and falling back to newest period
-    let minority_leakage_pct = compute_minority_leakage_for_period(curr, eps).or_else(|| {
-        periods_desc
-            .iter()
-            .find_map(|p| compute_minority_leakage_for_period(p, eps))
-    });
+    // Minority leakage % (clamped [0.0, 100.0]), preferring 4Q TTM then single-period `curr`
+    let minority_leakage_pct =
+        compute_4q_or_single_minority_leakage_pct(periods_desc, Some(curr), eps);
 
     let mut altman_z2: Option<f64> = None;
     let mut dechow_f: Option<f64> = None;
@@ -722,13 +820,16 @@ fn compute_dechow_altman_and_leakage(
             .map(|ppe_t| ((ta_t - ppe_t - cash_t) / ta_t).clamp(0.0, 1.0));
 
         if let (Some(ni_t), Some(ocf_t)) = (effective_period_npat(curr), curr.operating_cash_flow) {
-            tata_accrual = Some(((ni_t - ocf_t) * ann_factor / ta_t).clamp(-1.0, 1.0));
+            tata_accrual = Some(((ni_t - ocf_t) * ann_factor / ta_t).clamp(-0.5, 0.5));
         } else if let Some(t_pct) = curr.tata_ratio_pct {
-            tata_accrual = Some(if t_pct.abs() > 1.5 {
-                t_pct / 100.0
-            } else {
-                t_pct
-            });
+            tata_accrual = Some(
+                if t_pct.abs() > 1.5 {
+                    t_pct / 100.0
+                } else {
+                    t_pct
+                }
+                .clamp(-0.5, 0.5),
+            );
         }
 
         // Altman Z''-Score (4 variables for emerging-market / non-manufacturing equities, NO +3.25 constant)
@@ -773,9 +874,9 @@ fn compute_dechow_altman_and_leakage(
                 let d_cl = cl_t - cl_p;
                 let d_std =
                     curr.st_debt.unwrap_or(0.0).max(0.0) - prv.st_debt.unwrap_or(0.0).max(0.0);
-                let dep = curr.depreciation.unwrap_or(0.0) * ann_factor;
+                let dep = curr.depreciation.unwrap_or(0.0).abs() * ann_factor;
                 tata_accrual = Some(
-                    (((d_ca - d_cash - d_sti) - (d_cl - d_std) - dep) / ta_t).clamp(-0.8, 0.8),
+                    (((d_ca - d_cash - d_sti) - (d_cl - d_std) - dep) / ta_t).clamp(-0.5, 0.5),
                 );
             }
 
@@ -919,9 +1020,9 @@ fn evaluate_inputs_to_audit_with_icb(
             forensic_tier: if is_financial {
                 "exempt_financial".to_owned()
             } else {
-                "clean".to_owned()
+                "insufficient_data".to_owned()
             },
-            allow_investing: true,
+            allow_investing: is_financial,
             allow_swing_trading: true,
             allow_penny_speculation: true,
         };
@@ -1001,18 +1102,8 @@ fn evaluate_inputs_to_audit_with_icb(
         || roe_negative_five_years);
 
     if is_financial {
-        let minority_leakage_pct = match (latest.npat_parent, latest.npat_total) {
-            (Some(p), Some(t)) if t > 1.0e-6 => {
-                if p >= t {
-                    Some(0.0)
-                } else if p <= 0.0 {
-                    Some(100.0)
-                } else {
-                    Some(((1.0 - p / t) * 100.0).clamp(0.0, 100.0))
-                }
-            }
-            _ => None,
-        };
+        let minority_leakage_pct =
+            compute_4q_or_single_minority_leakage_pct(periods_desc, Some(latest), 1.0e-6);
         return CorporateSafetyAuditDto {
             symbol: symbol.to_owned(),
             as_of: as_of.map(ToOwned::to_owned),
@@ -1056,6 +1147,9 @@ fn evaluate_inputs_to_audit_with_icb(
     let altman_distress = altman_z_double_prime.is_some_and(|z| z < ALTMAN_Z2_DISTRESS_CUTOFF);
     let high_leakage = minority_leakage_pct.is_some_and(|l| l >= 30.0);
 
+    let has_any_forensic_score =
+        beneish.m_score.is_some() || dechow_f_score.is_some() || altman_z_double_prime.is_some();
+
     let forensic_tier = if (manip_risk && dechow_severe)
         || (dechow_severe && dual_severe)
         || (altman_distress && (manip_risk || dual_watch))
@@ -1063,6 +1157,8 @@ fn evaluate_inputs_to_audit_with_icb(
         "severe".to_owned()
     } else if manip_risk || dechow_warn || dual_watch || altman_distress || high_leakage {
         "watch".to_owned()
+    } else if !has_any_forensic_score {
+        "insufficient_data".to_owned()
     } else {
         "clean".to_owned()
     };
@@ -1085,9 +1181,11 @@ fn evaluate_inputs_to_audit_with_icb(
         dechow_f_score,
         altman_z_double_prime,
         minority_leakage_pct,
-        // QMV 3-Tier Supremacy Law: forensic risks block long-term Investing (`!manip_risk && tier != "severe"`),
+        // QMV 3-Tier Supremacy Law: forensic risks or missing 3-statement data block long-term Investing,
         // while T+ Swing Trading remains allowed (`allow_swing_trading = passed_anti_delisting`) with forensic badge!
-        allow_investing: passed_anti_delisting && !manip_risk && forensic_tier != "severe",
+        allow_investing: passed_anti_delisting
+            && !manip_risk
+            && !matches!(forensic_tier.as_str(), "severe" | "insufficient_data"),
         allow_swing_trading: passed_anti_delisting,
         allow_penny_speculation: passed_anti_delisting,
         forensic_tier,
@@ -1457,6 +1555,12 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     if dst.operating_profit.is_none() {
         dst.operating_profit = src.operating_profit;
     }
+    if dst.pretax_profit.is_none() {
+        dst.pretax_profit = src.pretax_profit;
+    }
+    if dst.interest_expense.is_none() {
+        dst.interest_expense = src.interest_expense;
+    }
     if dst.ebit_margin_pct.is_none() {
         dst.ebit_margin_pct = src.ebit_margin_pct;
     }
@@ -1743,6 +1847,15 @@ fn load_symbol_financial_inputs_ro(
                         .get("Lợi nhuận thuần từ hoạt động kinh doanh")
                         .or_else(|| m.get("Lợi nhuận thuần từ HĐKD"))
                         .copied(),
+                    pretax_profit: m
+                        .get("Tổng lợi nhuận kế toán trước thuế")
+                        .or_else(|| m.get("Lợi nhuận trước thuế"))
+                        .copied(),
+                    interest_expense: m
+                        .get("Trong đó: Chi phí lãi vay")
+                        .or_else(|| m.get("Chi phí lãi vay"))
+                        .copied()
+                        .map(f64::abs),
                     ebit_margin_pct: None,
                     total_assets: m
                         .get("Tổng cộng tài sản")
@@ -2402,6 +2515,303 @@ pub fn read_corporate_safety_map_ro(
             div_icb.and_then(|d| d.icb_name.as_deref()),
         );
         out.insert(sym, audit);
+    }
+    Ok(out)
+}
+
+/// Converts a 59-column standalone `Sumi` [`sumi_data::PitThreeStatementQuarterRow`] (`sumi_market.db`)
+/// into [`PeriodFinancialInput`] for `1:1` Forensic BCTC (`Beneish M-Score`, `Dechow F-Score Model 1`,
+/// `Altman Z''`, `4Q TTM Minority Leakage %`, and `"Không được chết"`).
+#[must_use]
+pub fn pit_three_statement_row_to_period_input(
+    row: &sumi_data::PitThreeStatementQuarterRow,
+) -> PeriodFinancialInput {
+    let r = &row.base;
+    let x = &row.extra;
+    let bvps = match (r.equity_vnd, r.charter_capital_vnd) {
+        (Some(eq), Some(cap)) if cap > 1_000_000.0 => Some(eq / (cap / 10_000.0)),
+        _ => None,
+    };
+    let gross_profit = x
+        .gross_profit_vnd
+        .or_else(|| match (x.net_revenue_vnd, x.cogs_vnd) {
+            (Some(rev), Some(cogs)) => Some(rev - cogs.abs()),
+            _ => None,
+        });
+    let sga_expense = match (x.selling_expense_vnd, x.ga_expense_vnd) {
+        (Some(s), Some(g)) => Some(s.abs() + g.abs()),
+        (Some(s), None) => Some(s.abs()),
+        (None, Some(g)) => Some(g.abs()),
+        (None, None) => None,
+    };
+    let ppe_and_current_assets = match (x.current_assets_vnd, x.net_ppe_vnd) {
+        (Some(ca), Some(ppe)) => Some(ca + ppe.max(0.0)),
+        _ => None,
+    };
+    let total_debt = match (x.st_debt_vnd, x.lt_debt_vnd) {
+        (Some(s), Some(l)) => Some(s.max(0.0) + l.max(0.0)),
+        (Some(s), None) => Some(s.max(0.0)),
+        (None, Some(l)) => Some(l.max(0.0)),
+        (None, None) => None,
+    };
+    PeriodFinancialInput {
+        period: format!("Q{}/{}", r.fiscal_quarter, r.fiscal_year),
+        fiscal_year: r.fiscal_year,
+        fiscal_quarter: i32::from(r.fiscal_quarter),
+        eps: r.eps_ttm,
+        bvps,
+        roe: r.roe_pct,
+        roa: None,
+        debt_to_equity: None,
+        revenue: x.net_revenue_vnd,
+        receivables: x.st_receivables_vnd,
+        inventories: x.inventories_vnd,
+        gross_profit,
+        operating_profit: x.operating_profit_vas_vnd,
+        pretax_profit: x.pretax_profit_vnd,
+        interest_expense: x.interest_expense_vnd.map(f64::abs),
+        ebit_margin_pct: None,
+        total_assets: x.total_assets_vnd,
+        current_assets: x.current_assets_vnd,
+        cash_and_equivalents: x.cash_and_equivalents_vnd,
+        st_investments: x.st_investments_vnd,
+        lt_investments: x.lt_investments_vnd,
+        net_ppe: x.net_ppe_vnd,
+        current_liabilities: x.current_liabilities_vnd,
+        total_liabilities: x.total_liabilities_vnd,
+        st_debt: x.st_debt_vnd,
+        lt_debt: x.lt_debt_vnd,
+        ppe_and_current_assets,
+        depreciation: x.depreciation_vnd.map(f64::abs),
+        sga_expense,
+        total_debt,
+        fin_debt_to_assets_pct: None,
+        fin_debt_to_equity_pct: None,
+        receivables_exact: x.st_receivables_vnd.is_some(),
+        inventories_exact: x.inventories_vnd.is_some(),
+        net_ppe_exact: x.net_ppe_vnd.is_some(),
+        net_income: r.npat_parent_vnd.or(r.npat_total_vnd),
+        npat_parent: r.npat_parent_vnd,
+        npat_total: r.npat_total_vnd,
+        operating_cash_flow: x.cfo_vnd,
+        cfo_to_operating_profit_x: None,
+        tata_ratio_pct: None,
+        rsst_ratio_pct: None,
+        retained_earnings: x.retained_earnings_vnd,
+        paid_in_capital: r.charter_capital_vnd,
+        share_premium: r.share_premium_vnd,
+        book_equity: r.equity_vnd,
+        audit_or_restriction_flag: false,
+    }
+}
+
+/// Evaluates Corporate Safety & 3-Statement Forensic BCTC directly from preloaded
+/// `sumi_market.db` [`sumi_data::PitThreeStatementQuarterRow`] slices (`100%` standalone, `0` Yumeko DB access).
+#[must_use]
+pub fn evaluate_full_pit_rows_corporate_safety(
+    symbol: &str,
+    as_of: Option<&str>,
+    rows: &[sumi_data::PitThreeStatementQuarterRow],
+    icb_code: Option<&str>,
+    icb_name: Option<&str>,
+) -> CorporateSafetyAuditDto {
+    let sym = strip_exchange_prefix(symbol).to_ascii_uppercase();
+    let cutoff_ms = as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms);
+    let mut visible: Vec<&sumi_data::PitThreeStatementQuarterRow> = rows
+        .iter()
+        .filter(|r| cutoff_ms.is_none_or(|cut| r.base.public_visible_ts_ms <= cut))
+        .collect();
+    visible.sort_by(|a, b| {
+        b.base
+            .fiscal_year
+            .cmp(&a.base.fiscal_year)
+            .then_with(|| b.base.fiscal_quarter.cmp(&a.base.fiscal_quarter))
+    });
+    visible.dedup_by(|a, b| {
+        a.base.fiscal_year == b.base.fiscal_year && a.base.fiscal_quarter == b.base.fiscal_quarter
+    });
+    let inputs: Vec<PeriodFinancialInput> = visible
+        .into_iter()
+        .map(pit_three_statement_row_to_period_input)
+        .collect();
+    evaluate_inputs_to_audit_with_icb(&sym, as_of, &inputs, icb_code, icb_name)
+}
+
+fn lookup_market_store_icb(
+    store: &sumi_data::SqliteMarketStore,
+    sym: &str,
+) -> (Option<String>, Option<String>) {
+    if let Ok(hits) = store.search_local_symbols(sym, None, 16) {
+        for h in hits {
+            if h.symbol.eq_ignore_ascii_case(sym)
+                && let Ok(key) = sumi_data::SymbolKey::new(&h.exchange, &h.symbol)
+                && let Ok(Some((resolved, _))) = store.get_symbol(&key)
+                && (resolved.icb_code.is_some() || resolved.icb_name.is_some())
+            {
+                return (resolved.icb_code, resolved.icb_name);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Evaluates Corporate Safety & 3-Statement Forensic BCTC (`100%` standalone on `sumi_market.db`,
+/// `0` dependency on `Yumeko` SQLite files).
+pub fn evaluate_market_store_corporate_safety(
+    store: &sumi_data::SqliteMarketStore,
+    ticker_or_symbol: &str,
+    as_of: Option<&str>,
+) -> BridgeResult<CorporateSafetyAuditDto> {
+    let sym = strip_exchange_prefix(ticker_or_symbol).to_ascii_uppercase();
+    let cutoff_ms = as_of
+        .and_then(crate::evidence::vn_as_of_end_of_day_ms)
+        .unwrap_or(i64::MAX / 4);
+    let (icb_code, icb_name) = lookup_market_store_icb(store, &sym);
+    let rows = store
+        .query_full_pit_quarterly_fundamentals_at(&sym, cutoff_ms)
+        .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
+    Ok(evaluate_full_pit_rows_corporate_safety(
+        &sym,
+        as_of,
+        &rows,
+        icb_code.as_deref(),
+        icb_name.as_deref(),
+    ))
+}
+
+/// Bulk-evaluates Corporate Safety & 3-Statement Forensic BCTC across the entire `sumi_market.db`
+/// universe at Point-in-Time `as_of` (`100%` standalone, `0` Yumeko DB access).
+pub fn evaluate_market_store_corporate_safety_map(
+    store: &sumi_data::SqliteMarketStore,
+    as_of: Option<&str>,
+) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
+    let tax_map = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
+    let full_by_sym = store
+        .load_all_full_pit_quarterly_fundamentals()
+        .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
+    let mut all_syms: BTreeSet<String> = full_by_sym.keys().cloned().collect();
+    for sym in tax_map.keys() {
+        all_syms.insert(sym.clone());
+    }
+    let mut out = HashMap::with_capacity(all_syms.len());
+    for sym in all_syms {
+        let rows = full_by_sym.get(&sym).map(Vec::as_slice).unwrap_or(&[]);
+        let (icb_code, icb_name) = match tax_map.get(&sym) {
+            Some((c, n, _, _)) => (c.as_deref(), n.as_deref()),
+            None => (None, None),
+        };
+        out.insert(
+            sym.clone(),
+            evaluate_full_pit_rows_corporate_safety(&sym, as_of, rows, icb_code, icb_name),
+        );
+    }
+    Ok(out)
+}
+
+/// Synthesizes causal Point-in-Time quarterly valuation snapshots (`P/E`, `P/B`, `EPS`, `BVPS`,
+/// `ROE`, `ROA`, `Debt/Equity`) for `sym` directly from `sumi_market.db` (`0` Yumeko DB access,
+/// `0` zero-day TradingView fundamental leak).
+pub fn build_market_store_quarterly_valuations(
+    store: &sumi_data::SqliteMarketStore,
+    sym: &sumi_data::SymbolKey,
+    as_of: Option<&str>,
+) -> BridgeResult<Vec<crate::reader::ValuationQuarterDto>> {
+    let cutoff_ms = as_of
+        .and_then(crate::evidence::vn_as_of_end_of_day_ms)
+        .unwrap_or(i64::MAX / 4);
+    let mut full_rows = store
+        .query_full_pit_quarterly_fundamentals_at(&sym.symbol, cutoff_ms)
+        .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
+    if full_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    full_rows.sort_by(|a, b| {
+        b.base
+            .fiscal_year
+            .cmp(&a.base.fiscal_year)
+            .then_with(|| b.base.fiscal_quarter.cmp(&a.base.fiscal_quarter))
+    });
+    full_rows.dedup_by(|a, b| {
+        a.base.fiscal_year == b.base.fiscal_year && a.base.fiscal_quarter == b.base.fiscal_quarter
+    });
+
+    let splits_bars = store
+        .query_sourced_daily_valuation_bars(
+            &sumi_data::SeriesKey::new(sym, sumi_data::Interval::D1, sumi_data::Adjustment::Splits),
+            as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms),
+            3_000,
+        )
+        .unwrap_or_default();
+    let unadj_bars = store
+        .query_sourced_daily_valuation_bars(
+            &sumi_data::SeriesKey::new(
+                sym,
+                sumi_data::Interval::D1,
+                sumi_data::Adjustment::Unadjusted,
+            ),
+            as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms),
+            3_000,
+        )
+        .unwrap_or_default();
+    let base_rows: Vec<sumi_data::EnrichedPitQuarterRow> =
+        full_rows.iter().map(|r| r.base.clone()).collect();
+
+    let mut out = Vec::with_capacity(full_rows.len().min(24));
+    for (idx, full) in full_rows.iter().take(24).enumerate() {
+        let r = &full.base;
+        let x = &full.extra;
+        let eval_ms = if idx == 0 {
+            splits_bars
+                .last()
+                .map(|b| b.timestamp_ms.max(r.public_visible_ts_ms))
+                .unwrap_or(r.public_visible_ts_ms)
+                .min(cutoff_ms)
+        } else {
+            r.public_visible_ts_ms
+        };
+        let live_val = sumi_data::compute_pit_split_adjusted_live_valuation(
+            &base_rows,
+            &splits_bars,
+            &unadj_bars,
+            eval_ms,
+        );
+        let bvps = match (r.equity_vnd, r.charter_capital_vnd) {
+            (Some(eq), Some(cap)) if cap > 1_000_000.0 => Some(eq / (cap / 10_000.0)),
+            _ => None,
+        };
+        let debt_to_equity = match (
+            match (x.st_debt_vnd, x.lt_debt_vnd) {
+                (Some(s), Some(l)) => Some(s.max(0.0) + l.max(0.0)),
+                (Some(s), None) => Some(s.max(0.0)),
+                (None, Some(l)) => Some(l.max(0.0)),
+                (None, None) => x.total_liabilities_vnd.filter(|v| *v >= 0.0),
+            },
+            r.equity_vnd.filter(|v| *v > 1_000_000.0),
+        ) {
+            (Some(d), Some(eq)) => Some((d / eq) * 100.0),
+            _ => None,
+        };
+        let roa = match (r.eps_ttm, r.charter_capital_vnd, x.total_assets_vnd) {
+            (Some(eps), Some(cap), Some(ta)) if cap > 1_000_000.0 && ta > 1_000_000.0 => {
+                let ttm_npat = eps * (cap / 10_000.0);
+                Some(((ttm_npat / ta) * 100.0).clamp(-200.0, 200.0))
+            }
+            _ => None,
+        };
+        out.push(crate::reader::ValuationQuarterDto {
+            period: format!("Q{}/{}", r.fiscal_quarter, r.fiscal_year),
+            content_date: Some(sumi_data::format_ymd_utc(r.public_visible_ts_ms)),
+            source_family: "sumi_pit_bctc".to_owned(),
+            pe: live_val.as_ref().and_then(|v| v.pe),
+            pb: live_val.as_ref().and_then(|v| v.pb),
+            ps: None,
+            ev_ebitda: None,
+            eps: r.eps_ttm,
+            bvps,
+            roe: r.roe_pct,
+            roa,
+            debt_to_equity,
+        });
     }
     Ok(out)
 }
@@ -3937,6 +4347,204 @@ mod tests {
         assert!(
             qoq_only.altman_z_double_prime.is_some(),
             "Single-period Altman Z'' must still evaluate on Q2/2026"
+        );
+    }
+
+    #[test]
+    fn standalone_market_store_forensic_evaluates_59col_bctc_and_enforces_fail_honest_insufficient_data()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            sumi_data::SqliteMarketStore::open(tmp.path().join("standalone_forensic.db")).unwrap();
+
+        let day_ms = 86_400_000_i64;
+        let q3_24_end = NaiveDate::from_ymd_opt(2024, 9, 30)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let q3_25_end = NaiveDate::from_ymd_opt(2025, 9, 30)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        // 1. Partial 5-column non-financial symbol `PARTIAL` -> MUST return `insufficient_data` (NEVER `clean`)!
+        let partial_row = sumi_data::EnrichedPitQuarterRow {
+            exchange: "HOSE".to_owned(),
+            symbol: "PARTIAL".to_owned(),
+            fiscal_year: 2025,
+            fiscal_quarter: 3,
+            fye_month: 12,
+            period_end_ms: q3_25_end,
+            published_at_ms: Some(q3_25_end + 25 * day_ms),
+            public_visible_ts_ms: q3_25_end + 25 * day_ms,
+            equity_vnd: Some(2_000_000_000_000.0),
+            charter_capital_vnd: Some(1_000_000_000_000.0),
+            share_premium_vnd: Some(0.0),
+            npat_parent_vnd: Some(90_000_000_000.0),
+            npat_total_vnd: Some(90_000_000_000.0),
+            eps_ttm: Some(3_600.0),
+            eps_yoy_pct: Some(15.0),
+            roe_pct: Some(18.0),
+            net_profit_yoy_pct: Some(15.0),
+            dilution_pct: Some(0.0),
+            source: "vndirect_finfo_v4".to_owned(),
+        };
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(&[partial_row], true, 100)
+            .unwrap();
+
+        let partial_audit =
+            evaluate_market_store_corporate_safety(&store, "HOSE:PARTIAL", Some("2025-11-15"))
+                .unwrap();
+        assert_eq!(
+            partial_audit.forensic_tier, "insufficient_data",
+            "Non-financial symbol lacking 3-statement columns must NEVER fail-open to `clean`"
+        );
+        assert!(!partial_audit.allow_investing);
+        assert!(partial_audit.allow_swing_trading);
+
+        // 2. Full 59-column 3-Statement `FPT` (`2024 Q3` vs `2025 Q3`) -> exact DEPI/AQI/TATA/EBIT/Dechow/Altman!
+        let mk_fpt_3stmt = |fy: i32,
+                            pend: i64,
+                            rev_b: f64,
+                            gp_b: f64,
+                            sga_b: f64,
+                            pbt_b: f64,
+                            intr_b: f64,
+                            npat_par_b: f64,
+                            npat_tot_b: f64,
+                            ta_b: f64,
+                            ca_b: f64,
+                            cash_b: f64,
+                            sti_b: f64,
+                            rec_b: f64,
+                            inv_b: f64,
+                            ppe_b: f64,
+                            lti_b: f64,
+                            tl_b: f64,
+                            cl_b: f64,
+                            std_b: f64,
+                            ltd_b: f64,
+                            eq_b: f64,
+                            cap_b: f64,
+                            re_b: f64,
+                            dep_b: f64,
+                            cfo_b: f64| {
+            let b = 1_000_000_000.0;
+            sumi_data::PitThreeStatementQuarterRow {
+                base: sumi_data::EnrichedPitQuarterRow {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    fiscal_year: fy,
+                    fiscal_quarter: 3,
+                    fye_month: 12,
+                    period_end_ms: pend,
+                    published_at_ms: Some(pend + 22 * day_ms),
+                    public_visible_ts_ms: pend + 22 * day_ms,
+                    equity_vnd: Some(eq_b * b),
+                    charter_capital_vnd: Some(cap_b * b),
+                    share_premium_vnd: Some(50.0 * b),
+                    npat_parent_vnd: Some(npat_par_b * b),
+                    npat_total_vnd: Some(npat_tot_b * b),
+                    eps_ttm: Some(5_800.0),
+                    eps_yoy_pct: Some(20.0),
+                    roe_pct: Some(26.5),
+                    net_profit_yoy_pct: Some(20.0),
+                    dilution_pct: Some(0.0),
+                    source: "vndirect_finfo_v4".to_owned(),
+                },
+                extra: sumi_data::PitThreeStatementExtra {
+                    total_assets_vnd: Some(ta_b * b),
+                    current_assets_vnd: Some(ca_b * b),
+                    cash_and_equivalents_vnd: Some(cash_b * b),
+                    st_investments_vnd: Some(sti_b * b),
+                    st_receivables_vnd: Some(rec_b * b),
+                    inventories_vnd: Some(inv_b * b),
+                    net_ppe_vnd: Some(ppe_b * b),
+                    lt_investments_vnd: Some(lti_b * b),
+                    total_liabilities_vnd: Some(tl_b * b),
+                    current_liabilities_vnd: Some(cl_b * b),
+                    st_debt_vnd: Some(std_b * b),
+                    lt_debt_vnd: Some(ltd_b * b),
+                    retained_earnings_vnd: Some(re_b * b),
+                    net_revenue_vnd: Some(rev_b * b),
+                    gross_profit_vnd: Some(gp_b * b),
+                    selling_expense_vnd: Some(sga_b * 0.6 * b),
+                    ga_expense_vnd: Some(sga_b * 0.4 * b),
+                    pretax_profit_vnd: Some(pbt_b * b),
+                    interest_expense_vnd: Some(intr_b * b),
+                    depreciation_vnd: Some(dep_b * b),
+                    cfo_vnd: Some(cfo_b * b),
+                    ..Default::default()
+                },
+            }
+        };
+
+        let fpt_rows = vec![
+            mk_fpt_3stmt(
+                2024, q3_24_end, 14_500.0, 5_500.0, 2_400.0, 2_900.0, 140.0, 2_050.0, 2_300.0,
+                65_000.0, 38_000.0, 9_000.0, 15_000.0, 9_500.0, 2_000.0, 14_500.0, 4_500.0,
+                32_000.0, 28_000.0, 13_000.0, 500.0, 33_000.0, 14_600.0, 11_000.0, 600.0, 2_700.0,
+            ),
+            mk_fpt_3stmt(
+                2025, q3_25_end, 17_200.0, 6_600.0, 2_800.0, 3_450.0, 150.0, 2_480.0, 2_780.0,
+                73_000.0, 43_000.0, 10_500.0, 17_500.0, 10_800.0, 2_100.0, 16_000.0, 5_200.0,
+                35_000.0, 30_500.0, 13_500.0, 500.0, 38_000.0, 14_600.0, 14_200.0, 680.0, 3_250.0,
+            ),
+        ];
+        store
+            .upsert_full_pit_quarterly_fundamentals(&fpt_rows, true, 200)
+            .unwrap();
+
+        let fpt_audit =
+            evaluate_market_store_corporate_safety(&store, "HOSE:FPT", Some("2025-10-25")).unwrap();
+        assert_eq!(fpt_audit.forensic_tier, "clean");
+        assert!(fpt_audit.allow_investing);
+        assert_eq!(fpt_audit.beneish.zone, BeneishZone::Safe);
+        assert!(fpt_audit.dechow_f_score.is_some());
+        assert!(fpt_audit.altman_z_double_prime.unwrap() > 2.0);
+        // Verify AQI included `lt_investments` (`(1 - (43000 + 16000 + 5200)/73000) / (1 - (38000 + 14500 + 4500)/65000)`):
+        let expected_aqi =
+            ((1.0_f64 - 64_200.0 / 73_000.0) / (1.0_f64 - 57_000.0 / 65_000.0)).clamp(0.2, 4.0);
+        assert!((fpt_audit.beneish.aqi.unwrap() - expected_aqi).abs() < 1e-6);
+        // Verify DEPI annualized `* 4.0` against `net_ppe` (not `ppe + CA`!):
+        let rate_24 = (600.0 * 4.0) / (600.0 * 4.0 + 14_500.0);
+        let rate_25 = (680.0 * 4.0) / (680.0 * 4.0 + 16_000.0);
+        assert!((fpt_audit.beneish.depi.unwrap() - (rate_24 / rate_25)).abs() < 1e-6);
+
+        // 3. Verify `list_quarterly_fundamentals` blocks 0-day post-quarter-end TradingView leak:
+        store
+            .upsert_quarterly_fundamentals(&[sumi_data::QuarterlyFundamentalRow {
+                symbol: "NASDAQ:AAPL".to_owned(),
+                period_end_ms: q3_25_end,
+                period_label: "Q3/2025".to_owned(),
+                eps_ttm: Some(6.5),
+                bvps: Some(4.8),
+                pe: Some(32.0),
+                pb: Some(45.0),
+                roe_pct: Some(140.0),
+                net_income_yoy_pct: Some(12.0),
+                source: "tradingview_fundamental".to_owned(),
+                updated_at_ms: q3_25_end,
+            }])
+            .unwrap();
+        assert!(
+            store
+                .list_quarterly_fundamentals("NASDAQ:AAPL", Some(q3_25_end + 5 * day_ms))
+                .unwrap()
+                .is_empty(),
+            "0-day / +5d post-quarter-end TradingView row must be withheld under TT96 +45d lag"
+        );
+        assert_eq!(
+            store
+                .list_quarterly_fundamentals("NASDAQ:AAPL", Some(q3_25_end + 45 * day_ms))
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

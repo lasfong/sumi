@@ -2214,7 +2214,8 @@ impl SqliteMarketStore {
     }
 
     /// Reads cached quarterly fundamentals for `symbol` ordered newest-first, strictly enforcing
-    /// `period_end_ms <= as_of_cutoff_ms` when a Point-in-Time cutoff is supplied (`W6-06`).
+    /// **Thông tư `96/2020/TT-BTC`** causal statutory visibility lag (`+45d/+60d/+90d`) whenever
+    /// a Point-in-Time cutoff is supplied (`0` zero-day post-quarter-end leak!).
     pub fn list_quarterly_fundamentals(
         &self,
         symbol: &str,
@@ -2225,6 +2226,7 @@ impl SqliteMarketStore {
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         let sym = symbol.trim().to_ascii_uppercase();
+        let fye = canonical_vn_fye_month(&sym);
         let cutoff = as_of_cutoff_ms.unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
             r#"
@@ -2235,7 +2237,7 @@ impl SqliteMarketStore {
             ORDER BY period_end_ms DESC
             "#,
         )?;
-        let rows = stmt
+        let raw_rows = stmt
             .query_map(params![sym, cutoff], |r| {
                 Ok(QuarterlyFundamentalRow {
                     symbol: r.get(0)?,
@@ -2252,7 +2254,26 @@ impl SqliteMarketStore {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        if as_of_cutoff_ms.is_none() {
+            return Ok(raw_rows);
+        }
+        let filtered = raw_rows
+            .into_iter()
+            .filter(|r| {
+                let fq = chrono::DateTime::from_timestamp_millis(r.period_end_ms)
+                    .map(|dt| match chrono::Datelike::month(&dt) {
+                        1..=3 => 1_u8,
+                        4..=6 => 2_u8,
+                        7..=9 => 3_u8,
+                        _ => 4_u8,
+                    })
+                    .unwrap_or(4_u8);
+                let vis_ms =
+                    compute_pit_public_visible_ts_ms_with_fye(r.period_end_ms, fq, fye, None);
+                vis_ms <= cutoff
+            })
+            .collect();
+        Ok(filtered)
     }
 
     /// Returns the most recent `updated_at_ms` cached in `symbol_quarterly_fundamentals` for `symbol`.

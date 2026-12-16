@@ -701,11 +701,14 @@ pub async fn yumeko_get_corporate_safety(
     as_of: Option<String>,
 ) -> DesktopResult<CorporateSafetyAuditDto> {
     let eff_as_of = resolve_replay_aware_as_of_and_blind_guard(&state, &ticker, as_of).await?;
+    let store = state.market_store.clone();
     tokio::task::spawn_blocking(move || {
-        let bridge = YumekoReadOnlyBridge::discover_default();
-        bridge
-            .evaluate_corporate_safety_gate(&ticker, eff_as_of.as_deref())
-            .map_err(|e| DesktopError::Internal(e.to_string()))
+        sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+            &store,
+            &ticker,
+            eff_as_of.as_deref(),
+        )
+        .map_err(|e| DesktopError::Internal(e.to_string()))
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?

@@ -650,7 +650,12 @@ impl SumiAgentMemoryStore {
         let cur_rev = rev_opt.clone().unwrap_or_else(|| "empty".to_owned());
         let key_with_yumeko = build_forensics_cache_key(&cur_rev, true);
 
-        // Fast-path cache check (`< 2ms` when `workspace_revision|forensics_v3.4.2|has_yumeko_corp_safety`, `as_of`, and `tx_count` match!):
+        let local_pit_bctc_ready = market_store
+            .and_then(|st| st.count_pit_quarterly_fundamentals().ok())
+            .unwrap_or(0)
+            > 0;
+        let has_any_safety_source = local_pit_bctc_ready
+            || yumeko_bridge.is_some_and(yumeko_bridge_has_corporate_safety_rows);
         // 1. Always prefer an already-cached `has_yumeko_corp_safety=1` report first (so even unbridged callers keep `M08` consistency).
         // 2. Accept a `has_yumeko_corp_safety=0` cache row ONLY when Yumeko corporate safety BCTC rows are genuinely unavailable.
         {
@@ -670,7 +675,7 @@ impl SumiAgentMemoryStore {
                     return Ok(parsed);
                 }
 
-                if !yumeko_bridge.is_some_and(yumeko_bridge_has_corporate_safety_rows) {
+                if !has_any_safety_source {
                     let key_without_yumeko = build_forensics_cache_key(&cur_rev, false);
                     if let Some(cached_json) = conn
                         .query_row(
@@ -788,14 +793,22 @@ impl SumiAgentMemoryStore {
             }
         }
 
-        let (has_yumeko_corp_safety, corp_safety_map) =
+        let (has_yumeko_corp_safety, corp_safety_map) = if local_pit_bctc_ready
+            && let Some(st) = market_store
+        {
+            match sumi_yumeko_bridge::evaluate_market_store_corporate_safety_map(st, Some(as_of)) {
+                Ok(map) => (!map.is_empty(), map),
+                Err(_) => (false, Default::default()),
+            }
+        } else {
             match yumeko_bridge.filter(|b| b.is_available()) {
                 Some(b) => match b.read_corporate_safety_map(Some(as_of)) {
                     Ok(map) => (!map.is_empty(), map),
                     Err(_) => (false, Default::default()),
                 },
                 None => (false, Default::default()),
-            };
+            }
+        };
 
         let mut market_series = Vec::new();
         if let Some(st) = market_store {
@@ -872,7 +885,8 @@ impl SumiAgentMemoryStore {
         // `[N3]` Never persist a cache entry when caller omitted `yumeko_bridge` (`yumeko_bridge.is_none()`),
         // and even when `yumeko_bridge` is provided without an available Yumeko DB (`has_yumeko_corp_safety == false`),
         // NEVER overwrite an existing `has_yumeko_corp_safety=1` entry for the current `workspace_revision`!
-        let effective_cache_write = allow_cache_write && yumeko_bridge.is_some();
+        let effective_cache_write =
+            allow_cache_write && (local_pit_bctc_ready || yumeko_bridge.is_some());
         if effective_cache_write
             && !self.is_readonly()
             && market_store.is_some()
@@ -1309,9 +1323,17 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         }
     }
 
-    let corporate_safe = yumeko_bridge
-        .filter(|b| b.is_available())
-        .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
+    let standalone_audit = market_store
+        .and_then(|st| {
+            sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of)).ok()
+        })
+        .filter(|a| a.data_available);
+    let corporate_safe = standalone_audit
+        .or_else(|| {
+            yumeko_bridge
+                .filter(|b| b.is_available())
+                .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
+        })
         .is_none_or(|audit| !audit.data_available || audit.allow_swing_trading);
 
     let fp_opt = forensics_rep_opt.map(|r| r.fingerprint);

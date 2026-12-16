@@ -33,7 +33,7 @@ use sumi_data::{
 };
 use sumi_yumeko_bridge::{
     BeneishZone, CorporateSafetyAuditDto, DivisionSymbolEntryDto, QmvScreenerSnapshotDto,
-    ValuationQuarterDto, YumekoReadOnlyBridge,
+    YumekoReadOnlyBridge, evaluate_full_pit_rows_corporate_safety,
 };
 use tauri::State;
 
@@ -449,10 +449,9 @@ struct CachedScreenerAuxMaps {
     pit_bctc_map: HashMap<String, Vec<PitFundamentalObs>>,
     pit_enriched_map: HashMap<String, Vec<EnrichedPitQuarterRow>>,
     vni_candles: Vec<Candle>,
-    yumeko_val_map: HashMap<String, ValuationQuarterDto>,
     yumeko_qmv_map: HashMap<String, QmvScreenerSnapshotDto>,
     yumeko_div_map: HashMap<String, DivisionSymbolEntryDto>,
-    yumeko_safety_map: HashMap<String, CorporateSafetyAuditDto>,
+    standalone_safety_map: HashMap<String, CorporateSafetyAuditDto>,
 }
 
 fn resolve_screener_symbol_taxonomy(
@@ -646,11 +645,11 @@ fn load_or_build_aux_maps(
             symbol_taxonomy_map,
             pit_bctc_map,
             pit_enriched_map,
+            standalone_safety_map,
             vni_candles,
         ),
-        (yumeko_val_map, yumeko_qmv_map),
+        yumeko_qmv_map,
         yumeko_div_map,
-        yumeko_safety_map,
     ) = std::thread::scope(|s| {
         let h_store = s.spawn(|| {
             let funda = store.list_fundamentals_map().unwrap_or_default();
@@ -658,26 +657,56 @@ fn load_or_build_aux_maps(
                 .load_vn_unadjusted_close_map(replay_cutoff_ms)
                 .unwrap_or_default();
             let sym_tax = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
-            let pit_enriched = store
-                .load_all_enriched_pit_quarterly_fundamentals()
+            let pit_full = store
+                .load_all_full_pit_quarterly_fundamentals()
                 .unwrap_or_default();
+            let mut pit_enriched: HashMap<String, Vec<EnrichedPitQuarterRow>> =
+                HashMap::with_capacity(pit_full.len());
             let mut pit_map: HashMap<String, Vec<PitFundamentalObs>> =
-                HashMap::with_capacity(pit_enriched.len());
-            for (sym_k, rows) in &pit_enriched {
-                let obs = rows
+                HashMap::with_capacity(pit_full.len());
+            let mut safety_map: HashMap<String, CorporateSafetyAuditDto> =
+                HashMap::with_capacity(pit_full.len().max(sym_tax.len()));
+            for (sym_k, full_rows) in pit_full {
+                let (icb_code, icb_name) = match sym_tax.get(&sym_k) {
+                    Some((c, n, _, _)) => (c.as_deref(), n.as_deref()),
+                    None => (None, None),
+                };
+                safety_map.insert(
+                    sym_k.clone(),
+                    evaluate_full_pit_rows_corporate_safety(
+                        &sym_k, as_of_str, &full_rows, icb_code, icb_name,
+                    ),
+                );
+                let obs = full_rows
                     .iter()
                     .map(|r| PitFundamentalObs {
-                        fiscal_year: r.fiscal_year,
-                        fiscal_quarter: r.fiscal_quarter,
-                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
-                        eps_ttm: r.eps_ttm,
-                        eps_yoy_pct: r.eps_yoy_pct,
-                        roe_pct: r.roe_pct,
-                        net_profit_yoy_pct: r.net_profit_yoy_pct,
-                        dilution_pct: r.dilution_pct,
+                        fiscal_year: r.base.fiscal_year,
+                        fiscal_quarter: r.base.fiscal_quarter,
+                        public_visible_ts: r.base.public_visible_ts_ms.div_euclid(1_000),
+                        eps_ttm: r.base.eps_ttm,
+                        eps_yoy_pct: r.base.eps_yoy_pct,
+                        roe_pct: r.base.roe_pct,
+                        net_profit_yoy_pct: r.base.net_profit_yoy_pct,
+                        dilution_pct: r.base.dilution_pct,
                     })
                     .collect();
+                let bases = full_rows.into_iter().map(|r| r.base).collect();
                 pit_map.insert(sym_k.clone(), obs);
+                pit_enriched.insert(sym_k, bases);
+            }
+            for (sym_k, (icb_code, icb_name, _, _)) in &sym_tax {
+                if !safety_map.contains_key(sym_k) {
+                    safety_map.insert(
+                        sym_k.clone(),
+                        evaluate_full_pit_rows_corporate_safety(
+                            sym_k,
+                            as_of_str,
+                            &[],
+                            icb_code.as_deref(),
+                            icb_name.as_deref(),
+                        ),
+                    );
+                }
             }
             let vni_qmode = match replay_cutoff_ms {
                 Some(cut) => BarQueryMode::Forward {
@@ -704,32 +733,30 @@ fn load_or_build_aux_maps(
                         .collect()
                 })
                 .unwrap_or_default();
-            (funda, unadj, sym_tax, pit_map, pit_enriched, vni_cs)
+            (
+                funda,
+                unadj,
+                sym_tax,
+                pit_map,
+                pit_enriched,
+                safety_map,
+                vni_cs,
+            )
         });
-        let h_val_qmv = s.spawn(|| {
-            let val = bridge
-                .read_latest_valuation_map(as_of_str)
-                .unwrap_or_default();
-            let qmv = bridge
+        let h_qmv = s.spawn(|| {
+            bridge
                 .read_latest_qmv_screener_map(as_of_str)
-                .unwrap_or_default();
-            (val, qmv)
+                .unwrap_or_default()
         });
         let h_div = s.spawn(|| {
             bridge
                 .read_division_daily_map(as_of_str)
                 .unwrap_or_default()
         });
-        let h_saf = s.spawn(|| {
-            bridge
-                .read_corporate_safety_map(as_of_str)
-                .unwrap_or_default()
-        });
         (
             h_store.join().unwrap_or_default(),
-            h_val_qmv.join().unwrap_or_default(),
+            h_qmv.join().unwrap_or_default(),
             h_div.join().unwrap_or_default(),
-            h_saf.join().unwrap_or_default(),
         )
     });
 
@@ -745,10 +772,9 @@ fn load_or_build_aux_maps(
         pit_bctc_map,
         pit_enriched_map,
         vni_candles,
-        yumeko_val_map,
         yumeko_qmv_map,
         yumeko_div_map,
-        yumeko_safety_map,
+        standalone_safety_map,
     });
     if let Ok(mut guard) = cache_lock.write() {
         guard.aux_maps = Some(Arc::clone(&built));
@@ -946,9 +972,12 @@ fn build_universe_snapshot(
                     };
 
                     let bo_cung = detect_bo_cung_manipulation(candles);
-                    let safety_opt = aux.and_then(|a| a.yumeko_safety_map.get(&sym_up));
-                    let y_val = aux.and_then(|a| a.yumeko_val_map.get(&sym_up));
-                    let l_funda = aux.and_then(|a| a.local_funda_map.get(&sym_up));
+                    let safety_opt = (!blind_masked)
+                        .then(|| aux.and_then(|a| a.standalone_safety_map.get(&sym_up)))
+                        .flatten();
+                    let l_funda = (!blind_masked && replay_cutoff_ms.is_none())
+                        .then(|| aux.and_then(|a| a.local_funda_map.get(&sym_up)))
+                        .flatten();
                     let y_qmv = aux.and_then(|a| a.yumeko_qmv_map.get(&sym_up));
                     let raw_unadj_px = aux.and_then(|a| a.raw_unadj_map.get(&sym_up).copied());
 
@@ -971,18 +1000,16 @@ fn build_universe_snapshot(
                     let pe = pit_val
                         .as_ref()
                         .and_then(|v| v.pe)
-                        .or_else(|| y_val.and_then(|v| v.pe))
                         .or_else(|| l_funda.and_then(|f| f.pe_ttm))
                         .filter(|v| v.is_finite() && *v > 0.0);
                     let pb = pit_val
                         .as_ref()
                         .and_then(|v| v.pb)
-                        .or_else(|| y_val.and_then(|v| v.pb))
                         .or_else(|| l_funda.and_then(|f| f.pb))
                         .filter(|v| v.is_finite() && *v > 0.0);
-                    let roe = y_val
-                        .and_then(|v| v.roe)
-                        .or_else(|| pit_val.as_ref().and_then(|v| v.roe_pct))
+                    let roe = pit_val
+                        .as_ref()
+                        .and_then(|v| v.roe_pct)
                         .or_else(|| l_funda.and_then(|f| f.roe))
                         .filter(|v| v.is_finite());
                     let market_cap_bn = pit_val
@@ -1105,6 +1132,13 @@ fn build_universe_snapshot(
                         altman_z_double_prime,
                         forensic_tier,
                     ) = if let Some(sf) = safety_opt {
+                        let eff_tier = if sf.forensic_tier == "insufficient_data"
+                            && minority_leakage_pct.is_some_and(|l| l >= 30.0)
+                        {
+                            "watch".to_owned()
+                        } else {
+                            sf.forensic_tier.clone()
+                        };
                         let sum = if !sf.anti_delisting.passed {
                             sf.anti_delisting
                                 .failed_reasons
@@ -1113,8 +1147,10 @@ fn build_universe_snapshot(
                                 .unwrap_or_else(|| "Vi phạm Không được chết".to_owned())
                         } else if sf.beneish.zone == BeneishZone::ManipulationRisk {
                             "Cảnh báo M-Score > -1.78".to_owned()
-                        } else if sf.forensic_tier == "severe" || sf.forensic_tier == "watch" {
+                        } else if eff_tier == "severe" || eff_tier == "watch" {
                             "Theo dõi Pháp y BCTC".to_owned()
+                        } else if eff_tier == "insufficient_data" {
+                            "Chưa đủ BCTC 3 bảng".to_owned()
                         } else {
                             "Đạt chuẩn an toàn".to_owned()
                         };
@@ -1125,7 +1161,7 @@ fn build_universe_snapshot(
                             sf.beneish.zone == BeneishZone::ManipulationRisk,
                             sf.dechow_f_score,
                             sf.altman_z_double_prime,
-                            Some(sf.forensic_tier.clone()),
+                            Some(eff_tier),
                         )
                     } else {
                         let fallback_tier = (!blind_masked).then(|| {
@@ -1139,10 +1175,23 @@ fn build_universe_snapshot(
                             } else if minority_leakage_pct.is_some_and(|l| l >= 30.0) {
                                 "watch".to_owned()
                             } else {
-                                "clean".to_owned()
+                                "insufficient_data".to_owned()
                             }
                         });
-                        (None, None, None, false, None, None, fallback_tier)
+                        let fallback_summary = fallback_tier.as_deref().map(|t| match t {
+                            "exempt_financial" => "Đạt chuẩn an toàn".to_owned(),
+                            "watch" => "Theo dõi Pháp y BCTC".to_owned(),
+                            _ => "Chưa đủ BCTC 3 bảng".to_owned(),
+                        });
+                        (
+                            None,
+                            fallback_summary,
+                            None,
+                            false,
+                            None,
+                            None,
+                            fallback_tier,
+                        )
                     };
 
                     let mtf_w_d = is_bullish_or_pullback_regime(weekly_reg)

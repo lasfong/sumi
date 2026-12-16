@@ -51,7 +51,7 @@ use sumi_data::{
     infer_vn_exchange_for_ticker,
 };
 use sumi_yumeko_bridge::{
-    YumekoReadOnlyBridge, evaluate_corporate_safety_ro, vn_as_of_end_of_day_ms,
+    YumekoReadOnlyBridge, evaluate_market_store_corporate_safety, vn_as_of_end_of_day_ms,
 };
 use uuid::Uuid;
 
@@ -889,34 +889,32 @@ pub fn build_advisor_context_and_diagnosis(
         (true, "N/A".to_owned())
     } else {
         let bridge = YumekoReadOnlyBridge::discover_default();
-        if bridge.is_available() {
-            if let Ok(td) = bridge.load_topdown_context(&sym.symbol, as_of)
-                && let Some(real_bb) = td.hp01_blackbox
-            {
-                sumi_core::indicators::override_blackbox_bar_with_qmv_real(
-                    &mut diag.qmv_blackbox,
-                    real_bb.tmc,
-                    real_bb.tma20,
-                    real_bb.tma50,
-                    real_bb.dspi,
-                    real_bb.mpicp_all,
-                    real_bb.trading_score,
-                    real_bb.money_in_today,
-                    real_bb.reversal_up_t_plus,
-                );
-                blackbox_provenance = "qmv_real".to_owned();
-                sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
-                    &mut diag,
-                    &candles,
-                    !blind_mode,
-                    is_deriv_t0,
-                    true,
-                );
-            }
-            let p_conn = bridge.open_readonly_conn().ok().flatten();
-            let s_conn = bridge.open_readonly_qmv_shared_conn().ok().flatten();
-            match evaluate_corporate_safety_ro(p_conn.as_ref(), s_conn.as_ref(), &sym.symbol, as_of)
-            {
+        if bridge.is_available()
+            && let Ok(td) = bridge.load_topdown_context(&sym.symbol, as_of)
+            && let Some(real_bb) = td.hp01_blackbox
+        {
+            sumi_core::indicators::override_blackbox_bar_with_qmv_real(
+                &mut diag.qmv_blackbox,
+                real_bb.tmc,
+                real_bb.tma20,
+                real_bb.tma50,
+                real_bb.dspi,
+                real_bb.mpicp_all,
+                real_bb.trading_score,
+                real_bb.money_in_today,
+                real_bb.reversal_up_t_plus,
+            );
+            blackbox_provenance = "qmv_real".to_owned();
+            sumi_core::fox_dna::recompute_diagnosis_after_blackbox_override(
+                &mut diag,
+                &candles,
+                !blind_mode,
+                is_deriv_t0,
+                true,
+            );
+        }
+        if let Some(ref st) = store {
+            match evaluate_market_store_corporate_safety(st, &sym.symbol, as_of) {
                 Ok(aud) => (
                     aud.anti_delisting.passed,
                     format!(
@@ -924,13 +922,13 @@ pub fn build_advisor_context_and_diagnosis(
                         aud.beneish.zone,
                         aud.beneish
                             .m_score
-                            .map_or_else(|| "partial".to_owned(), |v| format!("{v:.2}"))
+                            .map_or_else(|| aud.forensic_tier.clone(), |v| format!("{v:.2}"))
                     ),
                 ),
-                Err(_) => (true, "Standalone".to_owned()),
+                Err(_) => (true, "insufficient_data".to_owned()),
             }
         } else {
-            (true, "Standalone".to_owned())
+            (true, "insufficient_data".to_owned())
         }
     };
 

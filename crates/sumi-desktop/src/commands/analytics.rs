@@ -1765,12 +1765,12 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     })
                     .collect();
                 let rep_ymd = sumi_data::format_ymd_utc(d1_before_ms.saturating_sub(1));
-                let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
-                if bridge.is_available() {
-                    rep_corporate_safety = bridge
-                        .evaluate_corporate_safety_gate(&rep_sym.symbol, Some(&rep_ymd))
-                        .ok();
-                }
+                rep_corporate_safety = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+                    &store,
+                    &rep_sym.symbol,
+                    Some(&rep_ymd),
+                )
+                .ok();
                 rep_minority_leakage_pct = rep_corporate_safety
                     .as_ref()
                     .and_then(|s| s.minority_leakage_pct)
@@ -2102,12 +2102,13 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
                 && let Some(diag) = diagnosis.as_mut()
             {
-                if bridge.is_available()
-                    && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
-                {
-                    corporate_safety = bridge
-                        .evaluate_corporate_safety_gate(&sym.symbol, pit_as_of)
-                        .ok();
+                if !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol) {
+                    corporate_safety = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+                        &store,
+                        &sym.symbol,
+                        pit_as_of,
+                    )
+                    .ok();
                 }
                 let eff_cut_ms = cutoff_ms
                     .or_else(|| bars.last().map(|b| b.timestamp))
