@@ -17,9 +17,9 @@
 
 ---
 
-## 2. KHO LƯU TRỮ CHI TIẾT TỪNG HỌC PHẦN & BÀI GIẢNG GỐC (`lecture_digests/01..15`)
+## 2. KHO LƯU TRỮ CHI TIẾT TỪNG HỌC PHẦN & BÀI GIẢNG GỐC (`lecture_digests/01..16`)
 
-Để đảm bảo **không một ví dụ thực chiến, case cổ phiếu (`SSI, VCI, TCB, HPG, FPT, DIG, CEO, TNH, GMD, DBC, NVL...`) hay câu trả lời Hỏi–Đáp tinh tế nào của giảng viên QMV bị thất lạc**, toàn bộ 15 báo cáo bóc tách nguyên văn từ Slide + Audio Transcript (tổng cộng **~900 KB** ghi chép chi tiết) đã được lưu trữ bền vững tại `docs/qmv_research/lecture_digests/`:
+Để đảm bảo **không một ví dụ thực chiến, case cổ phiếu (`SSI, VCI, TCB, HPG, FPT, DIG, CEO, TNH, GMD, DBC, NVL...`) hay câu trả lời Hỏi–Đáp tinh tế nào của giảng viên QMV bị thất lạc**, toàn bộ 16 báo cáo bóc tách nguyên văn từ Slide + Audio Transcript (tổng cộng **~915 KB** ghi chép chi tiết) đã được lưu trữ bền vững tại `docs/qmv_research/lecture_digests/`:
 
 1. **[01_KT01T1.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/01_KT01T1.md)** — Chuyên đề `KT01 Buổi 1 (02/07/2025)`: Phân tích Cung – Cầu, Phương trình hình thành giá & Trò chơi dòng tiền.
 2. **[02_KT01T2.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/02_KT01T2.md)** — Chuyên đề `KT01 Buổi 2 (04/07/2025)`: Xác định Vùng Giao dịch – MUA, Quy tắc 3 chạm, Chia vốn `1/3` & `RR > 1`.
@@ -36,6 +36,7 @@
 13. **[13_B3_DM01_VM01_DN01.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/13_B3_DM01_VM01_DN01.md)** — Chuyên đề `DM01 (12/2025)`, `VM01` & `DN01`: Phân bổ vốn `3/3..0/3` theo chính sách tiền tệ, Thực thi danh mục 6 phần, Cổng `"Không được chết"` & `Beneish M-Score`.
 14. **[14_C2_BottomFishing_Cases_Postmortem.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/14_C2_BottomFishing_Cases_Postmortem.md)** — Thực chiến 2026: Chuyên đề `Kỹ thuật bắt đáy an toàn (10/02/2026)` (`Weekly EMA200 + 3 Đáy MACD + Kill Nến Đỏ`), Case `TCB, VCI/SSI, BĐS, Bán lẻ` & Bài học hậu kiểm `Postmortem T+20` của Yumeko.
 15. **[15_C1_Fintech_Blackbox.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/15_C1_Fintech_Blackbox.md)** — Giải mã Hệ thống QMV Fintech (`V5/V7`, `Chọn CP 17/07/2025`, `Fintech Buổi 1 & 2`): Toán học gốc của `MB/BB`, `DM/DS/SP`, `TMC/TMA20/TMA50`, `DSPI`, `MPICP`, `0–5★ + Tốt hơn` & 2 Bẫy chuẩn hóa 50 phiên.
+16. **[16_HP6_PositionBarriers_Factors_SectorSeasonality.md](file:///Users/mizuhara/workspace/sumi/docs/qmv_research/lecture_digests/16_HP6_PositionBarriers_Factors_SectorSeasonality.md)** — Học phần 6 (`HP6`), Thảo luận `HP5` & Mùa vụ Ngành (`2026`): Rào chắn vị thế 2 cấp (`Rebalancing T+0` khung `30m` & `VN30F1M` Short phòng vệ kẹt `T+2.5` + ma trận `Basis & OI`), suy giảm alpha hậu công bố `McLean-Pontiff`, xoay ngành chồng gối `"Dịch ngồi 1/3"`, chống phím hàng `Reverse Anti-Trap` & Lịch mùa vụ / Cờ đỏ BCTC 13 ngành.
 
 ---
 

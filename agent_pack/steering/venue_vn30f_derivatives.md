@@ -11,3 +11,5 @@
      - Khi giá đi thuận chiều đạt **`+1.0R`**, lập tức dời `SL` về `Entry` (`Breakeven`).
      - Nếu treo lệnh `Limit` tại `Đường chạm 123BO` mà giá chưa khớp đã phóng đi **`>= 1.5R`**, hủy lệnh ngay (`CancelledRunaway`).
      - Chạm **`-2.0R` lỗ ròng trong ngày** hoặc quá **`3` lệnh thua liên tiếp**: khóa sổ nghỉ giao dịch hết phiên!
+- **Phân biệt Phòng vệ Danh mục Cơ sở Kẹt `T+2.5` (`HP6 Position Barrier` != `Playbook S11`):**
+  - Nếu người dùng hỏi dùng `VN30F1M` để **phòng vệ (`Hedge`) danh mục cổ phiếu cơ sở đang kẹt `T+1 / T+2`** khi thị trường gãy hỗ trợ đột ngột: chỉ mở rào chắn `Short` tạm thời tối đa `30%–50%` giá trị danh mục kẹt `T+` hiệu chỉnh theo `Beta`, và **đóng ngay chiều `T+2`** khi cổ phiếu cơ sở về tài khoản (tuyệt đối cấm giữ kẹp 2 đầu). Khi đánh giá độ bền xu hướng phái sinh qua đêm trên bảng điện, nhắc kiểm tra thêm độ lệch `Basis` và khối lượng mở `Open Interest (OI)` (giá giảm thủng nền kèm `OI` qua đêm tăng và `Basis` âm rộng là phe Short tổ chức vẫn giữ vị thế).

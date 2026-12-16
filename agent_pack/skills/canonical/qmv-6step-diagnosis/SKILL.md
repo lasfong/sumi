@@ -43,6 +43,8 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 - Kiểm tra `TMC >= TMA20 >= TMA50`, `>= 3★`, dùng **`Z50_Safe`**.
 - VPA `SMA(Vol, 5)`: ưu tiên `TietCung2A2 / Spring / Kill Nến Đỏ`;
   tránh `ChristmasTreeClimax / DistOnWayDown / Kill Nến Xanh`.
+- **Lưu ý Lọc nhiễu Chỉ báo Dao động trong Nền đi ngang hẹp (`HP4 05_UngDung2024`):**
+  - Khi biên độ 20 phiên co hẹp (`(High_20 - Low_20) / Close < 6%`), mẫu số công thức `Stochastic / Williams %R / RSI` tiến về 0 gây hiện tượng giật quá mua (`80+`) – quá bán (`20-`) giả tạo liên tục; ở trạng thái này phải bỏ qua cực trị dao động ngắn hạn và đọc thuần theo **`Sumi Native BB v4.1` + `Rolling VP60` + `VPA`**.
 
 ### Bước 5 — Cấu Trúc `Medio Keylevel` & Cò `Nukida 123BO`
 - `paMedio`: `impKeylevel`,

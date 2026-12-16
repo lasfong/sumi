@@ -48,6 +48,9 @@ triggers: ["top-down", "9 quả bóng", "9-ball", "BBS20", "BBS50", "BBS200", "�
      `PENNY_UNDER_10K` nóng (`>= 55%`) hoặc tiền trú ẩn sang `GROUP_3_DT1`.
    - **Lệnh cứng:** Hạ trần vốn về **`0/3..1/3`**,
     chuyển sang phòng thủ `S8`!
+4. **Kỷ Luật Xoay Ngành Chồng Gối `"Dịch Ngồi 1/3"` (`HP5`):**
+   - Khi `leadingBallId` chuyển sang ô ngành dẫn dắt mới: hạ **`1/3`** ở mã yếu nhất/chạm cản thuộc ngành cũ -> mở thăm dò **`1/3`** vào đúng đầu tàu **`DT1` hoặc `DT2` (`RS` cao nhất)** của ngành mới tại vùng nền/retest.
+   - Chờ lô thăm dò về `T+2.5` giữ nền có lãi mới dịch chuyển phần vốn tiếp theo; **cấm tuyệt đối** bán trụ `DT1` ngành cũ để nhảy cóc sang cổ phiếu đầu cơ **`DT3 / PENNY_UNDER_10K`** của ngành mới.
 
 ## 5. Chuỗi Gọi MCP Chuẩn
 1. `sumi_market_topdown_radar(timeframe="1D")`.

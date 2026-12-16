@@ -37,6 +37,11 @@ M09_OVERSIZED_SINGLE_BET    : Vượt trần 20% NAV/mã hoặc All-in -> Chia 3
 M10_OVERTRADING_CHURN       : Quay vòng > 15 lệnh/tháng -> Tĩnh Tâm 09:00-14:45
 ```
 
+## Chốt Chặn Chống Phím Hàng, Kê Lệnh Giả & Bẫy Tin Nội Bộ (`HP1` & `HP6`)
+1. **Quy trình ngược chống Phím Hàng (`Reverse Anti-Trap`):** Khi Chủ nhân hỏi một mã lạ do nghe tin đồn/hội nhóm phím, kiểm tra **`Node / Hộp 0–8` + cụm Vol đỉnh `1D` + `actionStance`** TRƯỚC TIÊN. Nếu mã đang dính `Hard Structural Veto (Node 6/7/8)` hoặc `ChristmasTreeClimax` -> bật còi đỏ từ chối bàn chuyện BCTC để cắt đứt thiên kiến xác nhận (`Confirmation Bias`).
+2. **Giải mã 2 Bẫy Kê Lệnh Bảng Điện (`Level-2 Spoofing`):** (a) *Tường kê mua lớn ở Giá Mua 2–3 nhưng rút hủy ngay khi giá khớp lùi sát tới* = cầu đỡ giả dụ nhỏ lẻ mua đỡ hộ để Cáo xả giá trên; (b) *Chất mua trần triệu cổ nhưng liên tục "nhả trần – đớp lại" khớp Vol khổng lồ* = phân phối trao tay trên đỉnh trần, cấm đua lệnh!
+3. **Đọc ngược Tin Nội Bộ Đăng Ký Bán (`HP1 / DN01`):** Khi lãnh đạo đăng ký **Bán** ở vùng đỉnh cao, trong **1–2 phiên đầu sau tin ra** giá thường vẫn được **kéo xanh giữ nhịp** để hút cầu cho nội bộ xả giá tốt -> cấm thấy "tin nội bộ bán mà giá vẫn xanh" rồi tưởng khỏe nhảy vào FOMO!
+
 ## 4. Quy Trình Công Cụ MCP Bắt Buộc (`<= 6 KB`)
 1. **Khám sức khỏe Danh mục thật đang nắm giữ:**
    - Gọi `sumi_user_real_portfolio()`
