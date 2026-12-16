@@ -22,6 +22,7 @@ import type {
   ScreenerRowDto,
   SignalCatalogItemDto,
   StockScreenerResponse,
+  YumekoPracticalBasketsDto,
 } from '../../types/market'
 
 type SortKey =
@@ -73,6 +74,27 @@ export interface ScreenerActiveFilterCheckInput {
   minRoe: string
   onlyMoneyInToday: boolean
   minQmvTmc: string
+  isQmvPracticalBasket?: boolean
+}
+
+export function isYumekoPracticalBasketFilter(
+  filter: ScreenerExchangeFilter | string,
+): boolean {
+  return (
+    filter === 'QMV_PORTFOLIO' ||
+    filter === 'QMV_SCREENER' ||
+    filter === 'QMV_IDEALS'
+  )
+}
+
+export function resolveYumekoPracticalPluginVisible(
+  result: Pick<StockScreenerResponse, 'yumekoBaskets'> | null | undefined,
+  yumekoDbDetected: boolean | null | undefined,
+  isDojoBlindUnrevealed: boolean,
+): boolean {
+  if (isDojoBlindUnrevealed) return false
+  if (result) return Boolean(result.yumekoBaskets)
+  return Boolean(yumekoDbDetected)
 }
 
 export function isTacticalPhase4(
@@ -140,7 +162,8 @@ export function computeHasAnyActiveScreenerFilter(
       s.maxPb.trim() ||
       s.minRoe.trim() ||
       s.onlyMoneyInToday ||
-      s.minQmvTmc.trim(),
+      s.minQmvTmc.trim() ||
+      Boolean(s.isQmvPracticalBasket),
   )
 }
 
@@ -306,6 +329,20 @@ export const StockScreenerTab: React.FC = () => {
   const isDojoBlindUnrevealed = Boolean(
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
+  const yumekoBaskets: YumekoPracticalBasketsDto | null = !isDojoBlindUnrevealed
+    ? (result?.yumekoBaskets ?? null)
+    : null
+  const hasYumekoPlugin = resolveYumekoPracticalPluginVisible(
+    result,
+    dataStatus?.yumekoDbDetected,
+    isDojoBlindUnrevealed,
+  )
+
+  useEffect(() => {
+    if (result && !hasYumekoPlugin && isYumekoPracticalBasketFilter(exchangeFilter)) {
+      setExchangeFilter('ALL_VN')
+    }
+  }, [exchangeFilter, hasYumekoPlugin, result])
 
   useEffect(() => {
     if (!showAdvancedFilters) return
@@ -427,10 +464,14 @@ export const StockScreenerTab: React.FC = () => {
     minRoe,
     onlyMoneyInToday,
     minQmvTmc,
+    isQmvPracticalBasket: isYumekoPracticalBasketFilter(exchangeFilter),
   })
 
   /** Quy tắc QMV `B5`: Gỡ toàn bộ bộ lọc mặc định (gồm cả ngưỡng KLGD 50k & khóa Pha 4 RS20 < 0%) để quan sát toàn thị trường. */
   const handleClearAllDefaultFilters = () => {
+    if (isYumekoPracticalBasketFilter(exchangeFilter)) {
+      setExchangeFilter('ALL_VN')
+    }
     setDefaultLiq50k(false)
     setHideBoCung(false)
     setOnlySafeAntiDelisting(false)
@@ -798,7 +839,62 @@ export const StockScreenerTab: React.FC = () => {
           <option value="HNX">Sàn HNX</option>
           <option value="UPCOM">Sàn UPCOM</option>
           <option value="WATCHLIST">Danh mục mở</option>
+          {hasYumekoPlugin && (
+            <optgroup label="Cộng hưởng Yumeko QMV (PIT)">
+              <option value="QMV_PORTFOLIO">
+                💼 Danh mục hiện tại ({yumekoBaskets?.portfolioSymbols.length ?? 0})
+              </option>
+              <option value="QMV_SCREENER">
+                ⭐ Cơ hội Screener QMV ({yumekoBaskets?.screenerSymbols.length ?? 0})
+              </option>
+              <option value="QMV_IDEALS">
+                💡 Cơ hội Ideals QMV ({yumekoBaskets?.idealsSymbols.length ?? 0})
+              </option>
+            </optgroup>
+          )}
         </select>
+
+        {hasYumekoPlugin && yumekoBaskets && (
+          <div className="inline-flex items-center gap-1 shrink-0">
+            {(
+              [
+                {
+                  key: 'QMV_PORTFOLIO' as const,
+                  label: `💼 Danh mục (${yumekoBaskets.portfolioSymbols.length})`,
+                  title: `💼 Danh mục hiện tại (PIT <= ${yumekoBaskets.portfolioAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                },
+                {
+                  key: 'QMV_SCREENER' as const,
+                  label: `⭐ Screener QMV (${yumekoBaskets.screenerSymbols.length})`,
+                  title: `⭐ Cơ hội Screener QMV (PIT <= ${yumekoBaskets.screenerAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                },
+                {
+                  key: 'QMV_IDEALS' as const,
+                  label: `💡 Ideals QMV (${yumekoBaskets.idealsSymbols.length})`,
+                  title: `💡 Cơ hội Ideals QMV (PIT <= ${yumekoBaskets.idealsAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                },
+              ] as const
+            ).map((b) => {
+              const active = exchangeFilter === b.key
+              return (
+                <button
+                  key={b.key}
+                  type="button"
+                  onClick={() => setExchangeFilter(active ? 'ALL_VN' : b.key)}
+                  title={b.title}
+                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+                  style={{
+                    backgroundColor: active ? 'rgba(41, 98, 255, 0.18)' : 'var(--tv-bg-panel)',
+                    borderColor: active ? '#2962FF' : 'var(--tv-border)',
+                    color: active ? '#60A5FA' : 'var(--tv-text-secondary)',
+                  }}
+                >
+                  {b.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         <select
           aria-label="Nhóm ngành chu kỳ QMV"
@@ -1244,36 +1340,41 @@ export const StockScreenerTab: React.FC = () => {
               />
             </label>
 
-            <label
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none"
-              style={{
-                backgroundColor: onlyMoneyInToday ? 'rgba(8, 153, 129, 0.16)' : 'var(--tv-bg-input)',
-                border: `1px solid ${onlyMoneyInToday ? '#089981' : 'var(--tv-border)'}`,
-                color: onlyMoneyInToday ? '#089981' : 'var(--tv-text-secondary)',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={onlyMoneyInToday}
-                onChange={(e) => setOnlyMoneyInToday(e.target.checked)}
-                className="m-0"
-              />
-              <span className="font-semibold">Tiền vào QMV Thật</span>
-            </label>
+            {hasYumekoPlugin && (
+              <>
+                <label
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none"
+                  style={{
+                    backgroundColor: onlyMoneyInToday ? 'rgba(8, 153, 129, 0.16)' : 'var(--tv-bg-input)',
+                    border: `1px solid ${onlyMoneyInToday ? '#089981' : 'var(--tv-border)'}`,
+                    color: onlyMoneyInToday ? '#089981' : 'var(--tv-text-secondary)',
+                  }}
+                  title="Chỉ nhận cờ TIENVAO_TODAY còn tươi trong <= 5 phiên giao dịch gần nhất từ Yumeko QMV"
+                >
+                  <input
+                    type="checkbox"
+                    checked={onlyMoneyInToday}
+                    onChange={(e) => setOnlyMoneyInToday(e.target.checked)}
+                    className="m-0"
+                  />
+                  <span className="font-semibold">Tiền vào QMV Thật (≤5p)</span>
+                </label>
 
-            <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>TMC ≥</span>
-              <input
-                type="number"
-                step="1"
-                placeholder="-"
-                value={minQmvTmc}
-                onChange={(e) => setMinQmvTmc(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void runScan()}
-                className="w-11 px-1 py-0.5 rounded text-center no-spinner"
-                style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-              />
-            </label>
+                <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span>TMC ≥</span>
+                  <input
+                    type="number"
+                    step="1"
+                    placeholder="-"
+                    value={minQmvTmc}
+                    onChange={(e) => setMinQmvTmc(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && void runScan()}
+                    className="w-11 px-1 py-0.5 rounded text-center no-spinner"
+                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                  />
+                </label>
+              </>
+            )}
 
             {/* Saved Screens CRUD & EOD Sync */}
             <div className="flex items-center gap-1 ml-auto">
@@ -1849,7 +1950,8 @@ export const StockScreenerTab: React.FC = () => {
               )}
               {renderSortHeader('rsi14', 'RSI(14)', true)}
               {renderSortHeader('pe', 'P/E · ROE · An toàn', true, 'Định giá DN01 + Cổng Không được chết / Beneish M-Score')}
-              {renderSortHeader('qmvRealTmc', 'QMV TMC', true, 'Hộp đen QMV Thật từ Yumeko')}
+              {hasYumekoPlugin &&
+                renderSortHeader('qmvRealTmc', 'QMV TMC', true, 'Hộp đen QMV Thật từ Yumeko (TTL cờ dòng tiền ≤ 5 phiên)')}
               <th scope="col">1W / 1D / 1H</th>
               {renderSortHeader('healthScore', 'Điểm SK', true)}
               <th scope="col">Tín hiệu QMV kích hoạt</th>
@@ -1858,7 +1960,7 @@ export const StockScreenerTab: React.FC = () => {
           <tbody>
             {sortedRows.length === 0 ? (
               <tr>
-                <td colSpan={16} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
+                <td colSpan={hasYumekoPlugin ? 16 : 15} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
                   {scanning
                     ? 'Đang quét 475 mã Việt Nam theo bộ tiêu chí QMV...'
                     : 'Không có cổ phiếu nào khớp tổ hợp điều kiện hiện tại. Nhấn "Gỡ bộ lọc mặc định" để mở rộng.'}
@@ -1907,6 +2009,33 @@ export const StockScreenerTab: React.FC = () => {
                             QMV60
                           </span>
                         ) : null}
+                        {hasYumekoPlugin && row.inQmvPortfolio && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(41, 98, 255, 0.18)', color: '#60A5FA' }}
+                            title="💼 Đang nắm giữ trong Danh mục hiện tại (PIT)"
+                          >
+                            💼
+                          </span>
+                        )}
+                        {hasYumekoPlugin && row.inQmvScreener && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
+                            title="⭐ Nằm trong rổ Cơ hội Screener QMV"
+                          >
+                            ⭐
+                          </span>
+                        )}
+                        {hasYumekoPlugin && row.inQmvIdeals && (
+                          <span
+                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.18)', color: '#10B981' }}
+                            title="💡 Nằm trong rổ Cơ hội Ideals QMV (Trading Ideas)"
+                          >
+                            💡
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="text-[11px] max-w-[145px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -2217,36 +2346,46 @@ export const StockScreenerTab: React.FC = () => {
                         )}
                       </div>
                     </td>
-                    <td className="text-right text-[10.5px]">
-                      {row.qmvRealProvenance ? (
-                        <span className="inline-flex items-center gap-1">
-                          {row.qmvRealMoneyInToday && (
-                            <span
-                              role="img"
-                              aria-label="Tiền vào hôm nay"
-                              className="w-1.5 h-1.5 rounded-full"
-                              style={{ backgroundColor: '#089981' }}
-                              title="TIENVAO_TODAY (Yumeko QMV Thật)"
-                            />
-                          )}
+                    {hasYumekoPlugin && (
+                      <td className="text-right text-[10.5px]">
+                        {row.qmvRealProvenance ? (
                           <span
-                            className="font-semibold"
-                            style={{
-                              color:
-                                (row.qmvRealTmc ?? 0) > 0
-                                  ? 'var(--tv-up)'
-                                  : (row.qmvRealTmc ?? 0) < 0
-                                    ? 'var(--tv-down)'
-                                    : 'var(--tv-text-primary)',
-                            }}
+                            className="inline-flex items-center gap-1"
+                            style={{ opacity: row.qmvRealFresh5d === false ? 0.6 : 1 }}
+                            title={`QMV Blackbox (${row.qmvRealContentDate ?? '—'})${
+                              row.qmvRealStalenessSessions != null
+                                ? ` · trễ ${row.qmvRealStalenessSessions} phiên${row.qmvRealFresh5d === false ? ' (>5p: đã khóa cờ dòng tiền ngày)' : ''}`
+                                : ''
+                            }`}
                           >
-                            {row.qmvRealTmc != null ? row.qmvRealTmc.toFixed(1) : '✓'}
+                            {row.qmvRealMoneyInToday && (
+                              <span
+                                role="img"
+                                aria-label="Tiền vào hôm nay"
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{ backgroundColor: '#089981' }}
+                                title="TIENVAO_TODAY (Yumeko QMV Thật · tươi <= 5 phiên)"
+                              />
+                            )}
+                            <span
+                              className="font-semibold"
+                              style={{
+                                color:
+                                  (row.qmvRealTmc ?? 0) > 0
+                                    ? 'var(--tv-up)'
+                                    : (row.qmvRealTmc ?? 0) < 0
+                                      ? 'var(--tv-down)'
+                                      : 'var(--tv-text-primary)',
+                              }}
+                            >
+                              {row.qmvRealTmc != null ? row.qmvRealTmc.toFixed(1) : '✓'}
+                            </span>
                           </span>
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--tv-text-muted)' }}>—</span>
-                      )}
-                    </td>
+                        ) : (
+                          <span style={{ color: 'var(--tv-text-muted)' }}>—</span>
+                        )}
+                      </td>
+                    )}
                     <td>
                       <div className="flex items-center gap-1">
                         {row.weeklyRegimeShort && (

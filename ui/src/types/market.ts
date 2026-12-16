@@ -1160,10 +1160,23 @@ export type ScreenerExchangeFilter =
   | 'UPCOM'
   | 'QMV30'
   | 'QMV60'
+  | 'QMV_PORTFOLIO'
+  | 'QMV_SCREENER'
+  | 'QMV_IDEALS'
   | 'DT1'
   | 'DT2'
   | 'DT3'
   | 'WATCHLIST'
+
+export interface YumekoPracticalBasketsDto {
+  asOf?: string | null
+  portfolioSymbols: string[]
+  portfolioAsOf?: string | null
+  screenerSymbols: string[]
+  screenerAsOf?: string | null
+  idealsSymbols: string[]
+  idealsAsOf?: string | null
+}
 
 export interface StockScreenerInput {
   exchangeFilter: ScreenerExchangeFilter
@@ -1385,7 +1398,13 @@ export interface ScreenerRowDto {
   valuationAnomalyFlag?: boolean
   dechowFScore?: number | null
   altmanZDoublePrime?: number | null
-  forensicTier?: 'clean' | 'watch' | 'severe' | 'exempt_financial' | string | null
+  forensicTier?: 'clean' | 'watch' | 'severe' | 'exempt_financial' | 'insufficient_data' | string | null
+  inQmvPortfolio?: boolean
+  inQmvScreener?: boolean
+  inQmvIdeals?: boolean
+  qmvRealContentDate?: string | null
+  qmvRealStalenessSessions?: number | null
+  qmvRealFresh5d?: boolean
 }
 
 export interface StockScreenerResponse {
@@ -1410,6 +1429,7 @@ export interface StockScreenerResponse {
   pitBreadthAboveSma50Pct?: number | null
   slotGearReasonVi?: string | null
   tacticalPhase?: MarketTacticalPhaseSnapshotDto | null
+  yumekoBaskets?: YumekoPracticalBasketsDto | null
 }
 
 export interface ChartPaneConfig {

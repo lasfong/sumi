@@ -531,14 +531,77 @@ impl SumiAgentMemoryStore {
     }
 
     /// Evaluates the real-time `Khiên Bảo Vệ Danh Mục Thật` (`RealPortfolioShieldReportDto`)
-    /// projecting each open holding's `Engine A` average cost onto `Medio Keylevel` & `SMA20/SMA50`.
+    /// projecting each open holding's `Engine A` average cost onto `Medio Keylevel` & `SMA20/SMA50`
+    /// via the Unified Read-Only Portfolio Resolver (`0` `personal:write`, Guardrail #6 & Spec §6.2).
     pub fn evaluate_personal_holding_shield(
         &self,
         market_store: Option<&SqliteMarketStore>,
         as_of: &str,
     ) -> MemoryResult<RealPortfolioShieldReportDto> {
         let (_, _, total_tx) = self.last_synced_personal_meta()?;
+        let yumeko_ro_snap = resolve_companion_yumeko_bridge_for_memory_db(self.db_path())
+            .and_then(|b| {
+                b.read_unified_portfolio_holdings_as_of(Some(as_of))
+                    .ok()
+                    .flatten()
+            });
+
         let Some(ws) = self.load_cached_personal_portfolio()? else {
+            if let Some((y_eff_as_of, y_items)) = yumeko_ro_snap {
+                let converted = dm01_holdings_to_real_holding_items(&y_items);
+                let mkt_val: f64 = converted.iter().map(|h| h.market_value_vnd.max(0.0)).sum();
+                let nav = mkt_val.max(1.0);
+                let max_sym_pct = 20.0_f64;
+                let mut shield_items = Vec::with_capacity(converted.len());
+                let mut urgent_alert_count = 0usize;
+                for h in &converted {
+                    if h.quantity <= 0.0 {
+                        continue;
+                    }
+                    let item = build_holding_shield_item(
+                        h,
+                        nav,
+                        max_sym_pct,
+                        market_store,
+                        as_of,
+                        &y_eff_as_of,
+                    );
+                    if matches!(
+                        item.shield_stance.as_str(),
+                        "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
+                    ) || item.exceeds_max_weight_cap
+                    {
+                        urgent_alert_count += 1;
+                    }
+                    shield_items.push(item);
+                }
+                shield_items.sort_by(|a, b| {
+                    b.market_value_vnd
+                        .partial_cmp(&a.market_value_vnd)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let summary_vi = format!(
+                    "Khiên Danh Mục Thật (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
+                    shield_items.len()
+                );
+                return Ok(RealPortfolioShieldReportDto {
+                    synced: true,
+                    workspace_revision: Some(format!("yumeko_ro_{y_eff_as_of}")),
+                    as_of: y_eff_as_of,
+                    nav_vnd: mkt_val,
+                    cash_vnd: 0.0,
+                    cash_ratio_pct: 0.0,
+                    min_cash_buffer_pct: 10.0,
+                    max_symbol_allocation_pct: max_sym_pct,
+                    cash_buffer_ok: true,
+                    borrowed_from_yumeko_vault: true,
+                    synced_at_ms: None,
+                    total_transactions_2021_2026: total_tx,
+                    holdings: shield_items,
+                    urgent_alert_count,
+                    summary_vi,
+                });
+            }
             return Ok(RealPortfolioShieldReportDto {
                 synced: false,
                 workspace_revision: None,
@@ -567,15 +630,44 @@ impl SumiAgentMemoryStore {
             .clamp(5.0, 100.0);
         let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 
-        let mut shield_items = Vec::with_capacity(ws.holdings.len());
+        let (mut pit_effective_as_of, mut pit_holdings) = if as_of >= ws.as_of.as_str() {
+            (ws.as_of.clone(), ws.holdings.clone())
+        } else {
+            let txs = self.load_cached_broker_transactions(None, Some(as_of), None)?;
+            let divs = self.load_cached_broker_dividends(Some(as_of))?;
+            sumi_data::reconstruct_pit_holdings_from_ledger_as_of(
+                &ws,
+                &txs,
+                &divs,
+                market_store,
+                Some(as_of),
+            )
+        };
+        let mut borrowed_from_yumeko = ws.borrowed_from_yumeko;
+        if let Some((y_eff_as_of, y_items)) = yumeko_ro_snap
+            && y_eff_as_of.as_str() <= as_of
+            && y_eff_as_of.as_str() > pit_effective_as_of.as_str()
+        {
+            pit_effective_as_of = y_eff_as_of;
+            pit_holdings = dm01_holdings_to_real_holding_items(&y_items);
+            borrowed_from_yumeko = true;
+        }
+
+        let mut shield_items = Vec::with_capacity(pit_holdings.len());
         let mut urgent_alert_count = 0usize;
 
-        for h in &ws.holdings {
+        for h in &pit_holdings {
             if h.quantity <= 0.0 {
                 continue;
             }
-            let item =
-                build_holding_shield_item(h, nav, max_sym_pct, market_store, as_of, &ws.as_of);
+            let item = build_holding_shield_item(
+                h,
+                nav,
+                max_sym_pct,
+                market_store,
+                as_of,
+                &pit_effective_as_of,
+            );
             if matches!(
                 item.shield_stance.as_str(),
                 "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
@@ -616,18 +708,14 @@ impl SumiAgentMemoryStore {
         Ok(RealPortfolioShieldReportDto {
             synced: true,
             workspace_revision: Some(ws.workspace_revision),
-            as_of: if as_of < ws.as_of.as_str() {
-                as_of.to_owned()
-            } else {
-                ws.as_of
-            },
+            as_of: pit_effective_as_of,
             nav_vnd: ws.nav_vnd,
             cash_vnd: ws.cash_vnd,
             cash_ratio_pct,
             min_cash_buffer_pct: min_cash_pct,
             max_symbol_allocation_pct: max_sym_pct,
             cash_buffer_ok,
-            borrowed_from_yumeko_vault: ws.borrowed_from_yumeko,
+            borrowed_from_yumeko_vault: borrowed_from_yumeko,
             synced_at_ms: Some(ws.synced_at_ms),
             total_transactions_2021_2026: total_tx,
             holdings: shield_items,
@@ -1782,6 +1870,60 @@ fn build_causal_vnindex_macro_map(
     out
 }
 
+fn resolve_companion_yumeko_bridge_for_memory_db(
+    memory_db_path: &std::path::Path,
+) -> Option<YumekoReadOnlyBridge> {
+    let p_str = memory_db_path.to_string_lossy();
+    let is_temp = p_str.contains("/tmp/") || p_str.contains("/var/folders/");
+    if is_temp {
+        // 1. Prefer sibling `yumeko-app.sqlite` inside the same TempDir when present
+        if let Some(parent) = memory_db_path.parent() {
+            for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+                let sib = dir.join("yumeko-app.sqlite");
+                if sib.is_file() {
+                    return Some(YumekoReadOnlyBridge::new(sib, None));
+                }
+            }
+        }
+        // 2. Strict TempDir isolation: never touch `~/.local/share/yumeko` unless explicitly overridden
+        if std::env::var_os("YUMEKO_DATA_DIR").is_none()
+            && std::env::var_os("YUMEKO_SQLITE_PATH").is_none()
+            && std::env::var_os("YUMEKO_APP_SQLITE").is_none()
+        {
+            return None;
+        }
+    }
+    Some(YumekoReadOnlyBridge::discover_default())
+}
+
+fn dm01_holdings_to_real_holding_items(
+    items: &[(String, sumi_yumeko_bridge::Dm01HoldingDto)],
+) -> Vec<sumi_data::RealHoldingItemDto> {
+    items
+        .iter()
+        .filter(|(_, h)| h.quantity > 1e-6)
+        .map(|(sym, h)| {
+            let sym_up = sym.trim().to_ascii_uppercase();
+            let cost_basis_vnd = h.quantity * h.avg_cost_vnd;
+            sumi_data::RealHoldingItemDto {
+                symbol: sym_up.clone(),
+                canonical_ticker: format!("HOSE:{sym_up}"),
+                instrument_kind: sumi_data::classify_vn_personal_instrument(&sym_up),
+                state: "yumeko_ro_snapshot".to_owned(),
+                quantity: h.quantity,
+                avg_cost_vnd: h.avg_cost_vnd,
+                cost_basis_vnd,
+                market_price_vnd: h.current_price_vnd,
+                market_value_vnd: h.current_value_vnd,
+                unrealized_pnl_vnd: Some(h.unrealized_pnl_vnd),
+                unrealized_pnl_pct: Some(h.unrealized_pnl_pct),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(h.weight_pct),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2154,5 +2296,160 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cache_count(), 0);
+    }
+
+    #[test]
+    fn pit_holding_shield_reconstructs_historical_wac_without_leaking_future_ws_holdings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("agent_brain"), None).unwrap();
+
+        // Workspace synced at `2026-12-15` holds `MWG` (bought in 2026) and ZERO `FPT` (sold in 2025),
+        // while in `2024-06-15` the trader actually held `FPT` (`1,000` bought in `2024-02-01` @ `100,000`
+        // + `150` stock dividend shares on `2024-06-01` = `1,150` shares, WAC = `100_000_000 / 1_150`)!
+        let ws = RealPortfolioWorkspaceSnapshotDto {
+            workspace_revision: "rev_pit_shield".to_owned(),
+            as_of: "2026-12-15".to_owned(),
+            nav_vnd: 500_000_000.0,
+            cash_vnd: 250_000_000.0,
+            market_value_vnd: 250_000_000.0,
+            opening_date: Some("2021-01-01".to_owned()),
+            opening_cash_vnd: Some(200_000_000.0),
+            performance_start: Some("2021-01-01".to_owned()),
+            period_start: Some("2021-01-01".to_owned()),
+            opening_positions: Vec::new(),
+            holdings: vec![sumi_data::RealHoldingItemDto {
+                symbol: "MWG".to_owned(),
+                canonical_ticker: "HOSE:MWG".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 4_000.0,
+                avg_cost_vnd: 62_500.0,
+                cost_basis_vnd: 250_000_000.0,
+                market_price_vnd: 62_500.0,
+                market_value_vnd: 250_000_000.0,
+                unrealized_pnl_vnd: Some(0.0),
+                unrealized_pnl_pct: Some(0.0),
+                realized_pnl_vnd: Some(0.0),
+                nav_weight_pct: Some(50.0),
+            }],
+            annual_table: Vec::new(),
+            contributions: Vec::new(),
+            advisor_profile: AdvisorProfileSyncDto::default(),
+            synced_at_ms: 1_765_000_000_000,
+            borrowed_from_yumeko: false,
+        };
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: vec![
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_fpt_buy_2024".to_owned(),
+                    upstream_id: Some(1),
+                    trade_date: "2024-02-01".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    canonical_ticker: "HOSE:FPT".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 1_000.0,
+                    price_vnd: 100_000.0,
+                    gross_amount_vnd: 100_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_fpt_sell_2025".to_owned(),
+                    upstream_id: Some(2),
+                    trade_date: "2025-03-10".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    canonical_ticker: "HOSE:FPT".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 1_150.0,
+                    price_vnd: 140_000.0,
+                    gross_amount_vnd: 161_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "tx_mwg_buy_2026".to_owned(),
+                    upstream_id: Some(3),
+                    trade_date: "2026-08-01".to_owned(),
+                    symbol: "MWG".to_owned(),
+                    canonical_ticker: "HOSE:MWG".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 4_000.0,
+                    price_vnd: 62_500.0,
+                    gross_amount_vnd: 250_000_000.0,
+                    fee_vnd: 0.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+            ],
+            dividends: vec![RealBrokerDividendRecord {
+                div_uid: "div_fpt_2024".to_owned(),
+                upstream_id: Some(10),
+                ex_or_pay_date: "2024-06-01".to_owned(),
+                symbol: "FPT".to_owned(),
+                stock_shares: 150,
+                cash_vnd: 0.0,
+                synced_at_ms: 1_765_000_000_000,
+            }],
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // Historical `as_of = 2024-06-15 < ws.as_of` MUST show ONLY `FPT` (`1,150` shares) and NEVER leak `MWG`!
+        let hist_shield = mem
+            .evaluate_personal_holding_shield(None, "2024-06-15")
+            .unwrap();
+        assert_eq!(hist_shield.holdings.len(), 1);
+        assert_eq!(hist_shield.holdings[0].symbol, "FPT");
+        assert!((hist_shield.holdings[0].quantity - 1_150.0).abs() < 1e-6);
+        assert!(
+            (hist_shield.holdings[0].avg_cost_vnd - (100_000_000.0 / 1_150.0)).abs() < 1.0,
+            "Stock dividend must dilute WAC proportionally"
+        );
+
+        // Live `as_of = 2026-12-15 >= ws.as_of` uses `ws.holdings` directly (`MWG` `4,000` shares)
+        let live_shield = mem
+            .evaluate_personal_holding_shield(None, "2026-12-15")
+            .unwrap();
+        assert_eq!(live_shield.holdings.len(), 1);
+        assert_eq!(live_shield.holdings[0].symbol, "MWG");
+        assert!((live_shield.holdings[0].quantity - 4_000.0).abs() < 1e-6);
+
+        // Offline fresher Yumeko `personal_portfolio_snapshots` (`2026-12-16 > 2026-12-15`) with `ExactDecimalString`
+        let sib_yumeko = tmp.path().join("yumeko-app.sqlite");
+        {
+            let yc = rusqlite::Connection::open(&sib_yumeko).unwrap();
+            yc.execute_batch(
+                "CREATE TABLE personal_portfolio_snapshots (
+                    requested_as_of TEXT NOT NULL, effective_as_of TEXT NOT NULL,
+                    portfolio_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL, stored_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let pjson = r#"{"audited_holdings":[{"symbol":"VCB","quantity":"2000","avg_cost":"66600.00","current_price":"92500.00","current_value":"185000000.00"}]}"#;
+            yc.execute(
+                "INSERT INTO personal_portfolio_snapshots VALUES ('2026-12-16', '2026-12-16', ?1, 'sha', '2026-12-16T09:00:00Z')",
+                rusqlite::params![pjson],
+            )
+            .unwrap();
+        }
+        let fresher_shield = mem
+            .evaluate_personal_holding_shield(None, "2026-12-16")
+            .unwrap();
+        assert!(fresher_shield.borrowed_from_yumeko_vault);
+        assert_eq!(fresher_shield.holdings.len(), 1);
+        assert_eq!(fresher_shield.holdings[0].symbol, "VCB");
+        assert!((fresher_shield.holdings[0].avg_cost_vnd - 66_600.0).abs() < 1e-6);
     }
 }

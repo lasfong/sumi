@@ -36,5 +36,6 @@ pub use reader::{
     MacroObservationDto, NativeBbV41ChartPointDto, QmvActiveMoneyPointDto, QmvForeignFlowPointDto,
     QmvRealChartSeriesDto, QmvScreenerSnapshotDto, QmvStockBbPointDto, QmvStockBlackboxSnapshotDto,
     ResearchExportVerificationDto, SectorBreadthSnapshotDto, TopDownSymbolContextDto,
-    ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus, YumekoReadOnlyBridge,
+    ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus, YumekoPracticalBasketsDto,
+    YumekoReadOnlyBridge,
 };

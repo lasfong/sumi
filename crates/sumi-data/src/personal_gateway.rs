@@ -1946,6 +1946,242 @@ pub struct RealHoldingItemDto {
     pub nav_weight_pct: Option<f64>,
 }
 
+/// Point-in-Time (`<= as_of`) Read-Only open-holdings & Weighted-Average-Cost (`WAC`) reconstructor
+/// enforcing Guardrail #6 on single-row `real_portfolio_workspace_state`:
+/// - When `as_of` is `None` or `as_of >= ws.as_of`, returns `(ws.as_of, ws.holdings)` directly;
+/// - When `as_of < ws.as_of`, strictly reconstructs open positions and `avg_cost_vnd` in `VND`
+///   from `ws.opening_positions + real_broker_transactions (<= as_of) + real_broker_dividends (<= as_of)`
+///   so post-`as_of` buys/sells/dividends NEVER leak backward into historical shield/chart/KT01/basket views!
+#[must_use]
+pub fn reconstruct_pit_holdings_from_ledger_as_of(
+    ws: &RealPortfolioWorkspaceSnapshotDto,
+    transactions: &[RealBrokerTransactionRecord],
+    dividends: &[RealBrokerDividendRecord],
+    market_store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
+) -> (String, Vec<RealHoldingItemDto>) {
+    let as_of_clean = as_of
+        .map(str::trim)
+        .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+    let Some(cutoff) = as_of_clean else {
+        let live: Vec<RealHoldingItemDto> = ws
+            .holdings
+            .iter()
+            .filter(|h| h.quantity > 1e-6)
+            .cloned()
+            .collect();
+        return (ws.as_of.clone(), live);
+    };
+    if cutoff >= ws.as_of.as_str() {
+        let live: Vec<RealHoldingItemDto> = ws
+            .holdings
+            .iter()
+            .filter(|h| h.quantity > 1e-6)
+            .cloned()
+            .collect();
+        return (ws.as_of.clone(), live);
+    }
+
+    #[derive(Clone)]
+    struct PitAcc {
+        symbol: String,
+        canonical_ticker: String,
+        instrument_kind: RealInstrumentKind,
+        qty: f64,
+        cost_basis_vnd: f64,
+        realized_pnl_vnd: f64,
+        entry_date: String,
+    }
+
+    let open_dt = ws.opening_date.as_deref().unwrap_or("2021-01-01");
+    let mut acc_map: BTreeMap<String, PitAcc> = BTreeMap::new();
+    if cutoff >= open_dt {
+        for op in &ws.opening_positions {
+            if op.quantity <= 1e-6 {
+                continue;
+            }
+            let sym = op.symbol.trim().to_ascii_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            let basis = op
+                .basis_vnd
+                .or_else(|| op.avg_cost_vnd.map(|a| a * op.quantity))
+                .unwrap_or(0.0)
+                .max(0.0);
+            acc_map.insert(
+                sym.clone(),
+                PitAcc {
+                    symbol: sym.clone(),
+                    canonical_ticker: if op.canonical_ticker.trim().is_empty() {
+                        format!("HOSE:{sym}")
+                    } else {
+                        op.canonical_ticker.clone()
+                    },
+                    instrument_kind: classify_vn_personal_instrument(&sym),
+                    qty: op.quantity,
+                    cost_basis_vnd: basis,
+                    realized_pnl_vnd: 0.0,
+                    entry_date: open_dt.to_owned(),
+                },
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    enum LedgerEvent<'a> {
+        StockDiv(&'a RealBrokerDividendRecord),
+        Tx(&'a RealBrokerTransactionRecord),
+    }
+    let mut events: Vec<(&str, u8, LedgerEvent<'_>)> = Vec::new();
+    let has_open_seed = !ws.opening_positions.is_empty();
+    for d in dividends {
+        let dt = d.ex_or_pay_date.trim();
+        if d.stock_shares > 0 && dt <= cutoff && (!has_open_seed || dt >= open_dt) {
+            events.push((dt, 0, LedgerEvent::StockDiv(d)));
+        }
+    }
+    for t in transactions {
+        let dt = t.trade_date.trim();
+        if t.quantity > 1e-6 && dt <= cutoff && (!has_open_seed || dt >= open_dt) {
+            events.push((dt, 1, LedgerEvent::Tx(t)));
+        }
+    }
+    events.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, _, ev) in events {
+        match ev {
+            LedgerEvent::StockDiv(d) => {
+                let sym = d.symbol.trim().to_ascii_uppercase();
+                if let Some(acc) = acc_map.get_mut(&sym)
+                    && acc.qty > 1e-6
+                    && d.ex_or_pay_date.as_str() >= acc.entry_date.as_str()
+                {
+                    acc.qty += d.stock_shares as f64;
+                }
+            }
+            LedgerEvent::Tx(t) => {
+                let sym = t.symbol.trim().to_ascii_uppercase();
+                if sym.is_empty() {
+                    continue;
+                }
+                let side = t.order_side.trim().to_ascii_uppercase();
+                if side == "BUY" || side == "TRANSFER_IN" {
+                    let entry = acc_map.entry(sym.clone()).or_insert_with(|| PitAcc {
+                        symbol: sym.clone(),
+                        canonical_ticker: if t.canonical_ticker.trim().is_empty() {
+                            format!("HOSE:{sym}")
+                        } else {
+                            t.canonical_ticker.clone()
+                        },
+                        instrument_kind: t.instrument_kind,
+                        qty: 0.0,
+                        cost_basis_vnd: 0.0,
+                        realized_pnl_vnd: 0.0,
+                        entry_date: t.trade_date.clone(),
+                    });
+                    if entry.qty <= 1e-6 {
+                        entry.qty = 0.0;
+                        entry.cost_basis_vnd = 0.0;
+                        entry.entry_date = t.trade_date.clone();
+                    }
+                    let leg_cost = if side == "TRANSFER_IN" {
+                        t.external_value_vnd
+                            .unwrap_or(if t.gross_amount_vnd > 0.0 {
+                                t.gross_amount_vnd
+                            } else {
+                                t.quantity * t.price_vnd
+                            })
+                            .max(0.0)
+                    } else {
+                        let gross = if t.gross_amount_vnd > 0.0 {
+                            t.gross_amount_vnd
+                        } else {
+                            t.quantity * t.price_vnd
+                        };
+                        (gross + t.fee_vnd.max(0.0)).max(0.0)
+                    };
+                    entry.qty += t.quantity;
+                    entry.cost_basis_vnd += leg_cost;
+                } else if (side == "SELL" || side == "TRANSFER_OUT")
+                    && let Some(acc) = acc_map.get_mut(&sym)
+                    && acc.qty > 1e-6
+                {
+                    let sold = t.quantity.min(acc.qty);
+                    let avg_before = acc.cost_basis_vnd / acc.qty;
+                    let cost_removed = avg_before * sold;
+                    let gross = if t.gross_amount_vnd > 0.0 {
+                        t.gross_amount_vnd
+                    } else {
+                        sold * t.price_vnd
+                    };
+                    let net_proceeds =
+                        (gross - t.fee_vnd.max(0.0) - t.tax_pit_vnd.max(0.0)).max(0.0);
+                    acc.realized_pnl_vnd += net_proceeds - cost_removed;
+                    acc.qty = (acc.qty - sold).max(0.0);
+                    acc.cost_basis_vnd = if acc.qty <= 1e-6 {
+                        0.0
+                    } else {
+                        (acc.cost_basis_vnd - cost_removed).max(0.0)
+                    };
+                }
+            }
+        }
+    }
+
+    let cutoff_eod_ms = NaiveDate::parse_from_str(cutoff, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_milli_opt(23, 59, 59, 999))
+        .map(|dt| dt.and_utc().timestamp_millis());
+    let unadj_close_map = market_store
+        .and_then(|st| st.load_vn_unadjusted_close_map(cutoff_eod_ms).ok())
+        .unwrap_or_default();
+    let ref_nav = ws.advisor_profile.nav_vnd.unwrap_or(ws.nav_vnd).max(1.0);
+
+    let mut out = Vec::new();
+    for acc in acc_map.into_values() {
+        if acc.qty <= 1e-6 {
+            continue;
+        }
+        let avg_cost_vnd = acc.cost_basis_vnd / acc.qty;
+        let market_price_vnd = unadj_close_map
+            .get(&acc.canonical_ticker)
+            .or_else(|| unadj_close_map.get(&acc.symbol))
+            .copied()
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(avg_cost_vnd);
+        let market_value_vnd = acc.qty * market_price_vnd;
+        let unrealized_pnl_vnd = market_value_vnd - acc.cost_basis_vnd;
+        let unrealized_pnl_pct = if acc.cost_basis_vnd > 1e-6 {
+            Some((unrealized_pnl_vnd / acc.cost_basis_vnd) * 100.0)
+        } else {
+            None
+        };
+        out.push(RealHoldingItemDto {
+            symbol: acc.symbol,
+            canonical_ticker: acc.canonical_ticker,
+            instrument_kind: acc.instrument_kind,
+            state: "pit_reconstructed".to_owned(),
+            quantity: acc.qty,
+            avg_cost_vnd,
+            cost_basis_vnd: acc.cost_basis_vnd,
+            market_price_vnd,
+            market_value_vnd,
+            unrealized_pnl_vnd: Some(unrealized_pnl_vnd),
+            unrealized_pnl_pct,
+            realized_pnl_vnd: Some(acc.realized_pnl_vnd),
+            nav_weight_pct: Some(((market_value_vnd / ref_nav) * 100.0).clamp(0.0, 100.0)),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.market_value_vnd
+            .partial_cmp(&a.market_value_vnd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    (cutoff.to_owned(), out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RealAnnualPerformanceRowDto {

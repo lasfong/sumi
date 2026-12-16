@@ -1218,7 +1218,10 @@ impl SqliteMarketStore {
                     for item in rows {
                         let (ex, max_ts) = item?;
                         let rk = (max_ts, ex_rank(&ex));
-                        if best.as_ref().is_none_or(|(b_ts, b_rk, _)| (*b_ts, *b_rk) < rk) {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(b_ts, b_rk, _)| (*b_ts, *b_rk) < rk)
+                        {
                             best = Some((rk.0, rk.1, ex));
                         }
                     }
@@ -6200,7 +6203,8 @@ mod tests {
     }
 
     #[test]
-    fn canonical_venue_migration_stitches_splits_chain_consolidates_pit_bctc_and_blocks_seed_zombie_resurrection() {
+    fn canonical_venue_migration_stitches_splits_chain_consolidates_pit_bctc_and_blocks_seed_zombie_resurrection()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let app_path = tmp.path().join("app_market.db");
         let seed_path = tmp.path().join("seed_market.db");
@@ -6209,8 +6213,8 @@ mod tests {
 
         let day_ms = 86_400_000_i64;
         let t1 = 1_704_153_600_000_i64; // 2024-01-02
-        let t2 = t1 + day_ms;           // 2024-01-03
-        let t3 = t1 + 30 * day_ms;      // post-migration on HOSE
+        let t2 = t1 + day_ms; // 2024-01-03
+        let t3 = t1 + 30 * day_ms; // post-migration on HOSE
         let t4 = t3 + day_ms;
 
         // 1. Seed `UPCOM:BSR` AND `HNX:VNMIG` (generalized non-BSR migrated ticker with a 2:1 post-migration split!)
@@ -6387,7 +6391,10 @@ mod tests {
         // MUST report `false` for missing series/fundamentals AND MUST NOT resurrect `UPCOM:BSR` or `HNX:VNMIG`!
         let seed_ro = SqliteMarketStore::open_readonly(&seed_path).unwrap();
         assert!(!app.has_missing_d1_series_from_seed(&seed_ro).unwrap());
-        assert!(!app.has_missing_pit_fundamentals_from_seed(&seed_ro).unwrap());
+        assert!(
+            !app.has_missing_pit_fundamentals_from_seed(&seed_ro)
+                .unwrap()
+        );
         drop(seed_ro);
 
         let _ = app.merge_from_sqlite_path(&seed_path).unwrap();

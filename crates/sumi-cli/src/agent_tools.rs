@@ -2873,7 +2873,9 @@ pub fn dispatch_agent_mcp_tool(
                     Some(eff_sector),
                     false,
                 ) {
-                    if let Some(real_q) = yumeko_qmv_map.get(&rc.symbol.to_ascii_uppercase()) {
+                    if let Some(real_q) = yumeko_qmv_map.get(&rc.symbol.to_ascii_uppercase())
+                        && real_q.fresh_within_5_sessions
+                    {
                         sumi_core::indicators::override_blackbox_bar_with_qmv_real(
                             &mut diag.qmv_blackbox,
                             real_q.tmc,

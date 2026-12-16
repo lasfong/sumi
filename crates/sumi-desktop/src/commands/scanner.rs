@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,7 +33,7 @@ use sumi_data::{
 };
 use sumi_yumeko_bridge::{
     BeneishZone, CorporateSafetyAuditDto, DivisionSymbolEntryDto, QmvScreenerSnapshotDto,
-    YumekoReadOnlyBridge, evaluate_full_pit_rows_corporate_safety,
+    YumekoPracticalBasketsDto, YumekoReadOnlyBridge, evaluate_full_pit_rows_corporate_safety,
 };
 use tauri::State;
 
@@ -267,6 +267,18 @@ pub struct ScreenerRowDto {
     pub altman_z_double_prime: Option<f64>,
     #[serde(default)]
     pub forensic_tier: Option<String>,
+    #[serde(default)]
+    pub in_qmv_portfolio: bool,
+    #[serde(default)]
+    pub in_qmv_screener: bool,
+    #[serde(default)]
+    pub in_qmv_ideals: bool,
+    #[serde(default)]
+    pub qmv_real_content_date: Option<String>,
+    #[serde(default)]
+    pub qmv_real_staleness_sessions: Option<usize>,
+    #[serde(default)]
+    pub qmv_real_fresh_5d: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,6 +307,8 @@ pub struct StockScreenerResponse {
     pub slot_gear_reason_vi: String,
     #[serde(default)]
     pub tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
+    #[serde(default)]
+    pub yumeko_baskets: Option<YumekoPracticalBasketsDto>,
 }
 
 #[tauri::command]
@@ -451,6 +465,10 @@ struct CachedScreenerAuxMaps {
     vni_candles: Vec<Candle>,
     yumeko_qmv_map: HashMap<String, QmvScreenerSnapshotDto>,
     yumeko_div_map: HashMap<String, DivisionSymbolEntryDto>,
+    yumeko_baskets: Option<YumekoPracticalBasketsDto>,
+    qmv_portfolio_set: HashSet<String>,
+    qmv_screener_set: HashSet<String>,
+    qmv_ideals_set: HashSet<String>,
     standalone_safety_map: HashMap<String, CorporateSafetyAuditDto>,
 }
 
@@ -507,6 +525,7 @@ struct CachedUniverseSnapshot {
     pit_breadth_above_sma50_pct: Option<f64>,
     slot_gear_reason_vi: String,
     tactical_phase: Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
+    yumeko_baskets: Option<YumekoPracticalBasketsDto>,
 }
 
 /// Causal 4-Gear Market Slot Gearbox (`0 / 2 / 4 / 6 × 12.5% NAV`) delegating directly to
@@ -612,7 +631,7 @@ fn normalize_vn_cache_scope(ex_upper: &str) -> Option<&'static str> {
         "HNX" => Some("HNX"),
         "UPCOM" => Some("UPCOM"),
         "" | "ALL" | "ALL_VN" | "PIT_DT1_DT2" | "PIT_DT1" | "QMV30" | "QMV60" | "CORE10"
-        | "DT1" | "DT2" | "DT3" => Some("ALL_VN"),
+        | "QMV_PORTFOLIO" | "QMV_SCREENER" | "QMV_IDEALS" | "DT1" | "DT2" | "DT3" => Some("ALL_VN"),
         _ => None,
     }
 }
@@ -650,6 +669,7 @@ fn load_or_build_aux_maps(
         ),
         yumeko_qmv_map,
         yumeko_div_map,
+        yumeko_baskets,
     ) = std::thread::scope(|s| {
         let h_store = s.spawn(|| {
             let funda = store.list_fundamentals_map().unwrap_or_default();
@@ -753,12 +773,32 @@ fn load_or_build_aux_maps(
                 .read_division_daily_map(as_of_str)
                 .unwrap_or_default()
         });
+        let h_baskets = s.spawn(|| {
+            bridge
+                .read_qmv_practical_baskets_as_of(as_of_str)
+                .ok()
+                .flatten()
+        });
         (
             h_store.join().unwrap_or_default(),
             h_qmv.join().unwrap_or_default(),
             h_div.join().unwrap_or_default(),
+            h_baskets.join().ok().flatten(),
         )
     });
+
+    let qmv_portfolio_set: HashSet<String> = yumeko_baskets
+        .as_ref()
+        .map(|b| b.portfolio_symbols.iter().cloned().collect())
+        .unwrap_or_default();
+    let qmv_screener_set: HashSet<String> = yumeko_baskets
+        .as_ref()
+        .map(|b| b.screener_symbols.iter().cloned().collect())
+        .unwrap_or_default();
+    let qmv_ideals_set: HashSet<String> = yumeko_baskets
+        .as_ref()
+        .map(|b| b.ideals_symbols.iter().cloned().collect())
+        .unwrap_or_default();
 
     let built = Arc::new(CachedScreenerAuxMaps {
         as_of_key,
@@ -774,6 +814,10 @@ fn load_or_build_aux_maps(
         vni_candles,
         yumeko_qmv_map,
         yumeko_div_map,
+        yumeko_baskets,
+        qmv_portfolio_set,
+        qmv_screener_set,
+        qmv_ideals_set,
         standalone_safety_map,
     });
     if let Ok(mut guard) = cache_lock.write() {
@@ -1086,7 +1130,9 @@ fn build_universe_snapshot(
                         candles,
                         venue_lim,
                     );
-                    if let (Some(real_q), Some(last_bar)) = (y_qmv, bb_v2.bars.get_mut(last_idx)) {
+                    if let (Some(real_q), Some(last_bar)) = (y_qmv, bb_v2.bars.get_mut(last_idx))
+                        && real_q.fresh_within_5_sessions
+                    {
                         override_blackbox_bar_with_qmv_real(
                             last_bar,
                             real_q.tmc,
@@ -1298,6 +1344,7 @@ fn build_universe_snapshot(
                     };
                     let mut real_ov_map = HashMap::new();
                     if let Some(yq) = y_qmv
+                        && yq.fresh_within_5_sessions
                         && yq.tmc.is_some()
                     {
                         real_ov_map.insert(
@@ -1484,6 +1531,20 @@ fn build_universe_snapshot(
                         dechow_f_score,
                         altman_z_double_prime,
                         forensic_tier,
+                        in_qmv_portfolio: !blind_masked
+                            && aux.is_some_and(|a| a.qmv_portfolio_set.contains(&sym_up)),
+                        in_qmv_screener: !blind_masked
+                            && aux.is_some_and(|a| a.qmv_screener_set.contains(&sym_up)),
+                        in_qmv_ideals: !blind_masked
+                            && aux.is_some_and(|a| a.qmv_ideals_set.contains(&sym_up)),
+                        qmv_real_content_date: (!blind_masked)
+                            .then(|| y_qmv.map(|q| q.content_date.clone()))
+                            .flatten(),
+                        qmv_real_staleness_sessions: (!blind_masked)
+                            .then(|| y_qmv.map(|q| q.staleness_sessions))
+                            .flatten(),
+                        qmv_real_fresh_5d: !blind_masked
+                            && y_qmv.is_some_and(|q| q.fresh_within_5_sessions),
                     };
 
                     local.push(CachedSymbolScanEntry {
@@ -1529,6 +1590,9 @@ fn build_universe_snapshot(
         pit_breadth_above_sma50_pct,
         slot_gear_reason_vi,
         tactical_phase,
+        yumeko_baskets: (!blind_masked)
+            .then(|| aux.and_then(|a| a.yumeko_baskets.clone()))
+            .flatten(),
     }
 }
 
@@ -1793,7 +1857,12 @@ pub async fn run_stock_screener(
 
         let bridge = YumekoReadOnlyBridge::discover_default();
         let market_mtime_ms = sqlite_family_mtime_ms(store_stage1.path());
-        let yumeko_mtime_ms = sqlite_family_mtime_ms(bridge.sqlite_path());
+        let agent_mem_mtime_ms = sqlite_family_mtime_ms(
+            &sumi_data::sumi_data_dir()
+                .join("agent_brain")
+                .join("sumi_agent_memory.sqlite"),
+        );
+        let yumeko_mtime_ms = sqlite_family_mtime_ms(bridge.sqlite_path()).max(agent_mem_mtime_ms);
 
         let universe_snap: Arc<CachedUniverseSnapshot> = if let Some(scope_name) =
             cacheable_vn_scope
@@ -2101,7 +2170,14 @@ pub async fn run_stock_screener(
             .or_else(|| {
                 matches!(
                     ex_upper.as_str(),
-                    "PIT_DT1_DT2" | "PIT_DT1" | "QMV30" | "QMV60" | "CORE10"
+                    "PIT_DT1_DT2"
+                        | "PIT_DT1"
+                        | "QMV30"
+                        | "QMV60"
+                        | "CORE10"
+                        | "QMV_PORTFOLIO"
+                        | "QMV_SCREENER"
+                        | "QMV_IDEALS"
                 )
                 .then(|| ex_upper.clone())
             });
@@ -2178,6 +2254,9 @@ pub async fn run_stock_screener(
                     "QMV30" => prof_opt.is_some_and(|p| p.in_qmv30),
                     "QMV60" => prof_opt.is_some_and(|p| p.in_qmv60),
                     "CORE10" => prof_opt.is_some_and(|p| p.in_yumeko_core10),
+                    "QMV_PORTFOLIO" => entry.base_row.in_qmv_portfolio,
+                    "QMV_SCREENER" => entry.base_row.in_qmv_screener,
+                    "QMV_IDEALS" => entry.base_row.in_qmv_ideals,
                     _ => true,
                 };
                 if !ok {
@@ -2503,6 +2582,11 @@ pub async fn run_stock_screener(
                 None
             } else {
                 universe_snap.tactical_phase.clone()
+            },
+            yumeko_baskets: if blind_masked {
+                None
+            } else {
+                universe_snap.yumeko_baskets.clone()
             },
         })
     })
@@ -2918,5 +3002,162 @@ mod tests {
             120,
             Some(&tp4)
         ));
+    }
+
+    #[test]
+    fn phase2_s4_screener_auto_hides_3_qmv_baskets_when_yumeko_absent_and_gates_stale_5session_ttl()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+        let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+        let cache = std::sync::RwLock::new(ScreenerRuntimeCache::default());
+
+        let aux_absent = load_or_build_aux_maps(
+            &cache,
+            &store,
+            &absent_bridge,
+            Some("2026-12-15"),
+            None,
+            1,
+            0,
+        );
+        assert!(aux_absent.yumeko_baskets.is_none());
+        assert!(aux_absent.qmv_portfolio_set.is_empty());
+        assert!(aux_absent.qmv_screener_set.is_empty());
+        assert!(aux_absent.qmv_ideals_set.is_empty());
+
+        let sample_bars: Vec<Candle> = (0..65_i64)
+            .map(|i| Candle {
+                timestamp: 1_760_000_000 + i * 86_400,
+                open: 130_000.0 + (i as f64) * 250.0,
+                high: 131_500.0 + (i as f64) * 250.0,
+                low: 129_200.0 + (i as f64) * 250.0,
+                close: 130_800.0 + (i as f64) * 250.0,
+                volume: 1_200_000.0,
+                date_label: String::new(),
+            })
+            .collect();
+        let make_series = |ticker: &str| UniverseSymbolSeriesItem {
+            sym_key: SymbolKey::parse(ticker).unwrap(),
+            description: ticker.to_owned(),
+            candles: sample_bars.clone(),
+            unadj_candles: Vec::new(),
+            splits_sourced: Vec::new(),
+            unadj_sourced: Vec::new(),
+            eff_sg: QmvSectorGroup::Group2OperatingCycle,
+            eff_sector: QmvSector::OtherCyclical,
+            eff_mt: QmvMoneyTier::Dt1,
+        };
+
+        let snap_absent = build_universe_snapshot(
+            vec![make_series("HOSE:FPT"), make_series("HOSE:HPG")],
+            Some(&aux_absent),
+            false,
+            1,
+            0,
+            1,
+            None,
+        );
+        assert!(snap_absent.yumeko_baskets.is_none());
+        assert!(
+            snap_absent
+                .entries
+                .iter()
+                .all(|e| !e.base_row.in_qmv_portfolio
+                    && !e.base_row.in_qmv_screener
+                    && !e.base_row.in_qmv_ideals)
+        );
+
+        // Now populate TempDir `yumeko-app.sqlite` with 3 Practical Baskets + fresh FPT (`2026-12-15`) + stale HPG (`2026-11-19`)
+        let yumeko_db = tmp.path().join("yumeko-app.sqlite");
+        {
+            let yc = rusqlite::Connection::open(&yumeko_db).unwrap();
+            yc.execute_batch(
+                "CREATE TABLE qmv_compact_schemas (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                 CREATE TABLE qmv_compact_rows (
+                     family TEXT NOT NULL, entity TEXT, content_date TEXT, schema_ref TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER DEFAULT 1
+                 );
+                 CREATE TABLE personal_portfolio_snapshots (
+                     requested_as_of TEXT NOT NULL, effective_as_of TEXT NOT NULL, portfolio_json TEXT NOT NULL,
+                     snapshot_sha256 TEXT NOT NULL, stored_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO qmv_compact_schemas VALUES ('tm_v1', '{\"fields\":[\"TMC\",\"DSPI\",\"TradingScore\",\"TIENVAO_TODAY\",\"TIEN_DAO_CHIEU_TANG_T_PLUS\",\"PriceTrend\"]}')",
+                [],
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('technical_metrics', 'FPT', '2026-12-15', 'tm_v1', '{\"values\":[74.0, 48.0, 5.0, true, true, \"UP\"]}', 1)",
+                [],
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('technical_metrics', 'HPG', '2026-11-19', 'tm_v1', '{\"values\":[62.0, 45.0, 5.0, true, true, \"UP\"]}', 1)",
+                [],
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('screener', 'FPT', '2026-12-15', 'tm_v1', '{\"values\":[]}', 1)",
+                [],
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('trading_ideas', 'HPG', '2026-12-15', 'tm_v1', '{\"values\":[]}', 1)",
+                [],
+            )
+            .unwrap();
+            let pjson = r#"{"audited_holdings":[{"symbol":"FPT","quantity":"1500","avg_cost":"118500.00"}]}"#;
+            yc.execute(
+                "INSERT INTO personal_portfolio_snapshots VALUES ('2026-12-15', '2026-12-15', ?1, 'sha', '2026-12-15T09:00:00Z')",
+                rusqlite::params![pjson],
+            )
+            .unwrap();
+        }
+
+        let present_bridge = YumekoReadOnlyBridge::new(yumeko_db, None);
+        cache.write().unwrap().clear();
+        let aux_present = load_or_build_aux_maps(
+            &cache,
+            &store,
+            &present_bridge,
+            Some("2026-12-15"),
+            None,
+            1,
+            2,
+        );
+        assert!(aux_present.yumeko_baskets.is_some());
+        let snap_present = build_universe_snapshot(
+            vec![make_series("HOSE:FPT"), make_series("HOSE:HPG")],
+            Some(&aux_present),
+            false,
+            1,
+            2,
+            1,
+            None,
+        );
+        assert!(snap_present.yumeko_baskets.is_some());
+        let fpt_row = &snap_present
+            .entries
+            .iter()
+            .find(|e| e.sym_key.symbol == "FPT")
+            .unwrap()
+            .base_row;
+        let hpg_row = &snap_present
+            .entries
+            .iter()
+            .find(|e| e.sym_key.symbol == "HPG")
+            .unwrap()
+            .base_row;
+        assert!(fpt_row.in_qmv_portfolio && fpt_row.in_qmv_screener && !fpt_row.in_qmv_ideals);
+        assert!(fpt_row.qmv_real_money_in_today && fpt_row.qmv_real_fresh_5d);
+        assert!(!hpg_row.in_qmv_portfolio && !hpg_row.in_qmv_screener && hpg_row.in_qmv_ideals);
+        assert_eq!(hpg_row.qmv_real_tmc, Some(62.0));
+        assert!(!hpg_row.qmv_real_fresh_5d);
+        assert!(
+            !hpg_row.qmv_real_money_in_today,
+            "Stale >5-session HPG MUST NOT show qmv_real_money_in_today=true"
+        );
     }
 }

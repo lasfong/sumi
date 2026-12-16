@@ -725,7 +725,7 @@ mod tests {
             "HOSE:FPT",
             "1D",
             Some("2026-11-28"),
-            Some("/tmp/sumi_evidence/2026-11-28/FPT_12345678.json"),
+            Some("/tmp/kt01_verdicts/2026-11-28/FPT_12345678.json"),
             Some(tmp.path()),
         )
         .expect("loopback delivery must succeed");
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(parsed["as_of"], "2026-11-28");
         assert_eq!(
             parsed["evidence_path"],
-            "/tmp/sumi_evidence/2026-11-28/FPT_12345678.json"
+            "/tmp/kt01_verdicts/2026-11-28/FPT_12345678.json"
         );
     }
 

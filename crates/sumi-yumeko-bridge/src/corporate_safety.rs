@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{Datelike, Duration, NaiveDate};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sumi_core::model::Candle;
@@ -198,19 +198,17 @@ pub struct BlackboxCalibrationReportDto {
     pub note: String,
 }
 
-/// Opens any SQLite database file strictly read-only (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`
-/// + `PRAGMA query_only = ON` + `PRAGMA trusted_schema = OFF`).
+/// Opens any SQLite database file strictly read-only with guaranteed `0-byte` disk mutation
+/// (`sumi_data::open_sqlite_readonly_zero_mutation`: `?immutable=1` when no `-wal` sidecar exists,
+/// preventing `-shm` / `-wal` sidecar creation on `0755` WAL DBs, + `PRAGMA query_only = ON`
+/// + `PRAGMA trusted_schema = OFF`).
 pub fn open_strict_readonly_sqlite(path: &Path) -> BridgeResult<Option<Connection>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = sumi_data::open_sqlite_readonly_zero_mutation(path, 3_000)?;
     conn.pragma_update(None, "query_only", "ON")?;
     let _ = conn.pragma_update(None, "trusted_schema", "OFF");
-    let _ = conn.pragma_update(None, "busy_timeout", 3_000_i64);
     Ok(Some(conn))
 }
 

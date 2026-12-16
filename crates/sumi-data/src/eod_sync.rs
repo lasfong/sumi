@@ -580,8 +580,8 @@ where
         }
     } else {
         let st_mig = store.clone();
-        let _ = tokio::task::spawn_blocking(move || st_mig.consolidate_migrated_vn_venues(None))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || st_mig.consolidate_migrated_vn_venues(None)).await;
     }
     let (vni_latest_ms, vn30_latest_ms) = tokio::task::spawn_blocking({
         let st = store.clone();
@@ -759,8 +759,14 @@ where
     //     Only skips & stamps `series_meta.updated_at_ms = now_ms` when `now_ms >= target_close_1505_ict_ms`
     //     AND `count_missing_vn_sessions == 1` AND `vietnam/scan` confirms `volume == 0 / null`.
     //     Offline / HTTP failure falls back non-fatally to standard WebSocket sync.
-    if post_close_1505_ready && (!one_session_splits_syms.is_empty() || !one_session_unadj_syms.is_empty()) {
-        match service.provider().fetch_vn_zero_volume_symbols_preflight().await {
+    if post_close_1505_ready
+        && (!one_session_splits_syms.is_empty() || !one_session_unadj_syms.is_empty())
+    {
+        match service
+            .provider()
+            .fetch_vn_zero_volume_symbols_preflight()
+            .await
+        {
             Ok(Some(zero_vol_syms)) if !zero_vol_syms.is_empty() => {
                 let mut stamp_keys = Vec::new();
                 stale_splits.retain(|sk| {
@@ -1493,7 +1499,12 @@ mod tests {
                         } else {
                             self.latest_ts_ms
                         };
-                        (sk.clone(), vec![OhlcvBar::new(ts, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 10_000.0)])
+                        (
+                            sk.clone(),
+                            vec![OhlcvBar::new(
+                                ts, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 10_000.0,
+                            )],
+                        )
                     })
                     .collect();
                 BatchBarsResult {
@@ -1507,7 +1518,10 @@ mod tests {
                 Err(DataError::Offline("unused".to_owned()))
             }
 
-            async fn subscribe_quotes(&self, _symbols: Vec<SymbolKey>) -> Result<QuoteSubscription> {
+            async fn subscribe_quotes(
+                &self,
+                _symbols: Vec<SymbolKey>,
+            ) -> Result<QuoteSubscription> {
                 Err(DataError::Offline("unused".to_owned()))
             }
 
@@ -1573,22 +1587,50 @@ mod tests {
                     ),
                     (
                         SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits),
-                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            tue_day_start_ms,
+                            15_000.0,
+                            15_200.0,
+                            14_900.0,
+                            15_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Unadjusted),
-                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            tue_day_start_ms,
+                            15_000.0,
+                            15_200.0,
+                            14_900.0,
+                            15_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&two_sk, Interval::D1, Adjustment::Splits),
-                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            mon_day_start_ms,
+                            12_000.0,
+                            12_200.0,
+                            11_900.0,
+                            12_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&two_sk, Interval::D1, Adjustment::Unadjusted),
-                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            mon_day_start_ms,
+                            12_000.0,
+                            12_200.0,
+                            11_900.0,
+                            12_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                 ],
@@ -1631,9 +1673,11 @@ mod tests {
         {
             let calls = provider.calls.lock().unwrap();
             assert!(
-                calls.iter().any(|(syms, _, n)| syms.contains(&"HOSE:VN30".to_owned())
-                    && syms.contains(&"UPCOM:UPCOMINDEX".to_owned())
-                    && *n >= 4_500),
+                calls
+                    .iter()
+                    .any(|(syms, _, n)| syms.contains(&"HOSE:VN30".to_owned())
+                        && syms.contains(&"UPCOM:UPCOMINDEX".to_owned())
+                        && *n >= 4_500),
                 "HOSE:VN30 (<1000 bars) and UPCOM:UPCOMINDEX (0 bars) must deep-backfill 4500 bars: {calls:?}"
             );
             assert!(
@@ -1658,27 +1702,62 @@ mod tests {
                 &[
                     (
                         SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
-                        vec![OhlcvBar::new(wed_day_start_ms, 1_255.0, 1_265.0, 1_250.0, 1_260.0, 500_000_000.0)],
+                        vec![OhlcvBar::new(
+                            wed_day_start_ms,
+                            1_255.0,
+                            1_265.0,
+                            1_250.0,
+                            1_260.0,
+                            500_000_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits),
-                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            tue_day_start_ms,
+                            15_000.0,
+                            15_200.0,
+                            14_900.0,
+                            15_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Unadjusted),
-                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            tue_day_start_ms,
+                            15_000.0,
+                            15_200.0,
+                            14_900.0,
+                            15_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&two_sk, Interval::D1, Adjustment::Splits),
-                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            mon_day_start_ms,
+                            12_000.0,
+                            12_200.0,
+                            11_900.0,
+                            12_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                     (
                         SeriesKey::new(&two_sk, Interval::D1, Adjustment::Unadjusted),
-                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        vec![OhlcvBar::new(
+                            mon_day_start_ms,
+                            12_000.0,
+                            12_200.0,
+                            11_900.0,
+                            12_000.0,
+                            1_000.0,
+                        )],
                         "tradingview".to_owned(),
                     ),
                 ],
@@ -1701,8 +1780,11 @@ mod tests {
         }
 
         provider.calls.lock().unwrap().clear();
-        let svc2 =
-            MarketDataService::new(Arc::clone(&provider), store2.clone(), CachePolicy::default());
+        let svc2 = MarketDataService::new(
+            Arc::clone(&provider),
+            store2.clone(),
+            CachePolicy::default(),
+        );
 
         // Case 2: Post-close `15:25 ICT` (`>= 15:05 ICT`): `VCA` (`missing == 1`, `0-volume`) MUST skip WS & stamp `updated_at_ms`,
         // while `TWO` (`missing == 2`) MUST still be synced via WS!

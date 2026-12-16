@@ -777,13 +777,14 @@ fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
         }
     };
 
+    let explicit_year_window = has_flag(args, &["--from-year", "--to-year", "--online"]);
     if want_upgrade_db {
-        return match sumi_data::upgrade_and_seed_market_store(
+        match sumi_data::upgrade_and_seed_market_store(
             &store,
             seed_db_in.as_deref(),
             csv_in.as_deref(),
         ) {
-            Ok((merged_rows, pit_upserted)) => {
+            Ok((merged_rows, pit_upserted)) if !explicit_year_window => {
                 let pit_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
                 let pit_with_vas = store.count_pit_fundamentals_with_raw_vas().unwrap_or(0);
                 if want_json {
@@ -809,13 +810,20 @@ fn run_sync_pit_bctc_cmd(args: &[String]) -> ExitCode {
                         pit_with_vas
                     );
                 }
-                ExitCode::SUCCESS
+                return ExitCode::SUCCESS;
+            }
+            Ok((merged_rows, pit_upserted)) => {
+                if !want_json {
+                    eprintln!(
+                        "  [upgrade-db] preflight complete (merged={merged_rows}, seed_upserted={pit_upserted}); continuing online 6-shard BCTC sync ({from_year}..{to_year})"
+                    );
+                }
             }
             Err(err) => {
                 eprintln!("Market DB upgrade error ({}): {err}", db_path.display());
-                ExitCode::FAILURE
+                return ExitCode::FAILURE;
             }
-        };
+        }
     }
 
     if let Some(recomp_path) = recompute_csv_in {

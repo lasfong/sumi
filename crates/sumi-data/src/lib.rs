@@ -60,8 +60,9 @@ pub use personal_gateway::{
     inspect_personal_scope_status_with_paths, normalize_personal_price_to_vnd,
     parse_advisor_profile_payload, parse_dividends_payload, parse_portfolio_workspace_payload,
     parse_transactions_page, query_stitched_d1_bars_readonly, read_shared_vault_json_readonly,
-    resolve_and_stitch_migrated_vn_symbol, resolve_shared_doraemi_session_with_paths,
-    sync_personal_portfolio_from_doraemi, write_shared_vault_json,
+    reconstruct_pit_holdings_from_ledger_as_of, resolve_and_stitch_migrated_vn_symbol,
+    resolve_shared_doraemi_session_with_paths, sync_personal_portfolio_from_doraemi,
+    write_shared_vault_json,
 };
 pub use pit_bctc_importer::{
     DEFAULT_PIT_BCTC_CSV_FILENAME, DEFAULT_PIT_BCTC_MANIFEST_FILENAME, EnrichedPitQuarterRow,

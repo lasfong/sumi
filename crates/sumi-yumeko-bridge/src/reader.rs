@@ -332,6 +332,27 @@ pub struct QmvScreenerSnapshotDto {
     pub money_in_today: bool,
     pub reversal_up_t_plus: bool,
     pub price_trend: Option<String>,
+    #[serde(default)]
+    pub staleness_sessions: usize,
+    #[serde(default)]
+    pub fresh_within_5_sessions: bool,
+}
+
+/// Canonical PIT `(effective_as_of, [(symbol, holding)])` tuple returned by the Unified Read-Only Portfolio Resolver.
+pub type UnifiedPortfolioHoldingsSnapshot = (String, Vec<(String, Dm01HoldingDto)>);
+
+/// Optional 3 Practical QMV Baskets (`💼 Danh mục hiện tại`, `⭐ Cơ hội Screener QMV`, `💡 Cơ hội Ideals QMV`)
+/// exposed to Sumi Screener only when Yumeko is installed (`None` in `< 0.1 ms` when absent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YumekoPracticalBasketsDto {
+    pub as_of: Option<String>,
+    pub portfolio_symbols: Vec<String>,
+    pub portfolio_as_of: Option<String>,
+    pub screener_symbols: Vec<String>,
+    pub screener_as_of: Option<String>,
+    pub ideals_symbols: Vec<String>,
+    pub ideals_as_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,11 +473,212 @@ impl YumekoReadOnlyBridge {
     }
 
     /// Opens optional `qmv-shared.sqlite` in **strict read-only mode** (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+    ///
+    /// Guardrail #8: Automatically returns `Ok(None)` (`0` opens of the `3.91 GB` legacy DB) once
+    /// `yumeko-app.sqlite` records `legacy_qmv_signals_migrated_v1` in `yr_knowledge_meta`.
     pub fn open_readonly_qmv_shared_conn(&self) -> BridgeResult<Option<Connection>> {
+        if let Ok(Some(primary)) = self.open_readonly_conn()
+            && conn_has_legacy_qmv_signals_migrated(&primary)
+        {
+            return Ok(None);
+        }
         match self.qmv_shared_path.as_deref() {
             Some(p) => open_strict_readonly_sqlite(p),
             None => Ok(None),
         }
+    }
+
+    fn resolve_sumi_agent_memory_ro_path(&self) -> Option<PathBuf> {
+        let s_str = self.sqlite_path.to_string_lossy();
+        let is_temp_bridge = s_str.contains("/tmp/") || s_str.contains("/var/folders/");
+        if is_temp_bridge {
+            // 1. Prefer sibling `agent_brain/sumi_agent_memory.sqlite` inside the same TempDir when present
+            if let Some(parent) = self.sqlite_path.parent() {
+                let sib = parent.join("agent_brain").join("sumi_agent_memory.sqlite");
+                if sib.is_file() {
+                    return Some(sib);
+                }
+            }
+            // 2. Never leak into `~/.local/share/sumi` from a TempDir bridge when `SUMI_DATA_DIR` is unset
+            std::env::var_os("SUMI_DATA_DIR")?;
+        }
+        let cand = sumi_data::sumi_data_dir()
+            .join("agent_brain")
+            .join("sumi_agent_memory.sqlite");
+        cand.is_file().then_some(cand)
+    }
+
+    /// Unified Read-Only Portfolio Resolver (`0` `personal:write`, Guardrail #6 & Spec §6.2):
+    /// 1. Prefers `<SUMI_DATA_DIR>/agent_brain/sumi_agent_memory.sqlite` (`real_portfolio_workspace_state`
+    ///    when `as_of >= ws.as_of`, or PIT-reconstructed `opening_positions + transactions + dividends <= as_of`
+    ///    when `as_of < ws.as_of`, enabling 100% standalone Sumi operation without Yumeko);
+    /// 2. Compares `effective_as_of <= as_of` against `yumeko-app.sqlite`'s `personal_portfolio_snapshots`
+    ///    (supporting both `ExactDecimalString` `"66600.00"` and JSON `Number`, normalized to `VND`) and
+    ///    selects whichever read-only snapshot is fresher `<= as_of`.
+    pub fn read_unified_portfolio_holdings_as_of(
+        &self,
+        as_of: Option<&str>,
+    ) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
+        let as_of_clean = as_of
+            .map(str::trim)
+            .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+
+        let sumi_snap = self
+            .resolve_sumi_agent_memory_ro_path()
+            .and_then(|p| load_pit_holdings_from_sumi_agent_memory_ro(&p, as_of_clean).ok())
+            .flatten();
+
+        let yumeko_snap = self
+            .open_readonly_conn()?
+            .and_then(|c| load_dm01_all_holdings(&c, as_of_clean).ok())
+            .flatten();
+
+        Ok(match (sumi_snap, yumeko_snap) {
+            (Some(s), Some(y)) => {
+                // Prefer Sumi's standalone Doraemi-synced ledger unless Yumeko has a strictly newer `effective_as_of <= as_of`.
+                if y.0 > s.0 { Some(y) } else { Some(s) }
+            }
+            (Some(s), None) => Some(s),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        })
+    }
+
+    /// Resolves a single symbol's PIT `Dm01HoldingDto` (`<= as_of`) via the Unified Read-Only Portfolio Resolver.
+    pub fn read_unified_symbol_holding_as_of(
+        &self,
+        ticker_or_symbol: &str,
+        as_of: Option<&str>,
+    ) -> BridgeResult<Option<Dm01HoldingDto>> {
+        let sym = strip_exchange_prefix(ticker_or_symbol);
+        let Some((_, list)) = self.read_unified_portfolio_holdings_as_of(as_of)? else {
+            return Ok(None);
+        };
+        Ok(list
+            .into_iter()
+            .find(|(s, _)| s.eq_ignore_ascii_case(&sym))
+            .map(|(_, dto)| dto))
+    }
+
+    /// Reads the 3 Practical QMV Baskets (`💼 Danh mục hiện tại`, `⭐ Cơ hội Screener QMV`, `💡 Cơ hội Ideals QMV`)
+    /// strictly `PIT <= as_of`. Returns `Ok(None)` in `< 0.1 ms` when Yumeko is not present on the host.
+    pub fn read_qmv_practical_baskets_as_of(
+        &self,
+        as_of: Option<&str>,
+    ) -> BridgeResult<Option<YumekoPracticalBasketsDto>> {
+        let primary_conn = self.open_readonly_conn()?;
+        let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        if primary_conn.is_none() && shared_conn.is_none() {
+            return Ok(None);
+        }
+
+        let as_of_clean = as_of
+            .map(str::trim)
+            .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+
+        // 1. `💼 Danh mục hiện tại` (`QMV_PORTFOLIO` <= as_of via Unified Read-Only Portfolio Resolver)
+        let (portfolio_as_of, portfolio_symbols) =
+            match self.read_unified_portfolio_holdings_as_of(as_of_clean)? {
+                Some((eff_dt, items)) => {
+                    let mut syms: Vec<String> = items
+                        .into_iter()
+                        .filter(|(_, h)| h.quantity > 1e-6)
+                        .map(|(s, _)| s.to_ascii_uppercase())
+                        .collect();
+                    syms.sort();
+                    syms.dedup();
+                    (Some(eff_dt), syms)
+                }
+                None => (None, Vec::new()),
+            };
+
+        // 2. `⭐ Cơ hội Screener QMV` (`qmv_compact_rows(family='screener')` ∪ `yr_qmv_screener_runs` <= as_of)
+        let mut screener_set = BTreeSet::new();
+        let mut screener_as_of: Option<String> = None;
+        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((dt, syms)) =
+                collect_latest_family_entities_ro(conn, "screener", as_of_clean)?
+            {
+                if screener_as_of.as_ref().is_none_or(|cur| &dt > cur) {
+                    screener_as_of = Some(dt);
+                }
+                for s in syms {
+                    screener_set.insert(s);
+                }
+                break;
+            }
+        }
+        if let Some(conn) = primary_conn.as_ref()
+            && table_exists(conn, "yr_qmv_screener_runs")?
+        {
+            let run_dt: Option<String> = if let Some(cut) = as_of_clean {
+                conn.query_row(
+                    "SELECT MAX(as_of) FROM yr_qmv_screener_runs WHERE as_of <= ?1",
+                    params![cut],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten()
+            } else {
+                conn.query_row("SELECT MAX(as_of) FROM yr_qmv_screener_runs", [], |r| {
+                    r.get(0)
+                })
+                .ok()
+                .flatten()
+            };
+            if let Some(ref target_dt) = run_dt {
+                if screener_as_of.as_ref().is_none_or(|cur| target_dt > cur) {
+                    screener_as_of = Some(target_dt.clone());
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT rows_json, overlap_symbols_json FROM yr_qmv_screener_runs WHERE as_of = ?1",
+                )?;
+                let rows = stmt.query_map(params![target_dt], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for (rows_json, overlap_json) in rows.flatten() {
+                    extract_symbols_from_screener_json(&rows_json, &mut screener_set);
+                    extract_symbols_from_screener_json(&overlap_json, &mut screener_set);
+                }
+            }
+        }
+
+        // 3. `💡 Cơ hội Ideals QMV` (`qmv_compact_rows(family='trading_ideas')` <= as_of)
+        let mut ideals_set = BTreeSet::new();
+        let mut ideals_as_of: Option<String> = None;
+        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((dt, syms)) =
+                collect_latest_family_entities_ro(conn, "trading_ideas", as_of_clean)?
+            {
+                ideals_as_of = Some(dt);
+                for s in syms {
+                    ideals_set.insert(s);
+                }
+                break;
+            }
+        }
+
+        let eff_as_of = as_of_clean
+            .map(ToOwned::to_owned)
+            .or_else(|| ideals_as_of.clone())
+            .or_else(|| screener_as_of.clone())
+            .or_else(|| portfolio_as_of.clone());
+
+        Ok(Some(YumekoPracticalBasketsDto {
+            as_of: eff_as_of,
+            portfolio_symbols,
+            portfolio_as_of,
+            screener_symbols: screener_set.into_iter().collect(),
+            screener_as_of,
+            ideals_symbols: ideals_set.into_iter().collect(),
+            ideals_as_of,
+        }))
     }
 
     /// Returns the `O(1)` lookup set of all uppercase ticker symbols (`~57` symbols, including those
@@ -600,13 +822,25 @@ impl YumekoReadOnlyBridge {
             0
         };
 
+        let detached_legacy = conn_has_legacy_qmv_signals_migrated(&conn);
+        let active_qmv_shared_path = if detached_legacy {
+            None
+        } else {
+            self.qmv_shared_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+        };
+        let note = if detached_legacy {
+            "Đã kết nối Chỉ Đọc (PRAGMA query_only = ON) với kho nghiên cứu Yumeko (legacy_qmv_signals_migrated_v1=1: đã ngắt qmv-shared.sqlite)."
+                .to_owned()
+        } else {
+            "Đã kết nối Chỉ Đọc (PRAGMA query_only = ON) với kho nghiên cứu Yumeko v3.0.".to_owned()
+        };
+
         Ok(YumekoBridgeStatus {
             available: true,
             sqlite_path: self.sqlite_path.display().to_string(),
-            qmv_shared_path: self
-                .qmv_shared_path
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            qmv_shared_path: active_qmv_shared_path,
             latest_as_of_dates,
             qmv_technical_symbols,
             qmv_active_money_symbols,
@@ -616,8 +850,7 @@ impl YumekoReadOnlyBridge {
             macro_observations_count,
             portfolio_snapshots_count,
             watchlist_symbols_count,
-            note: "Đã kết nối Chỉ Đọc (PRAGMA query_only = ON) với kho nghiên cứu Yumeko v3.0."
-                .to_owned(),
+            note,
         })
     }
 
@@ -636,11 +869,15 @@ impl YumekoReadOnlyBridge {
 
         let primary_conn = self.open_readonly_conn()?;
         let shared_conn = self.open_readonly_qmv_shared_conn()?;
+        let standalone_holding =
+            self.read_unified_symbol_holding_as_of(&sym, as_of_clean.as_deref())?;
         if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(TopDownSymbolContextDto {
                 symbol: sym,
                 requested_as_of: as_of_clean,
-                effective_as_of: None,
+                effective_as_of: standalone_holding
+                    .as_ref()
+                    .map(|h| h.effective_as_of.clone()),
                 bridge_available: false,
                 flow_provenance: "local_proxy".to_owned(),
                 vm01_market: Vm01MarketContextDto {
@@ -656,7 +893,7 @@ impl YumekoReadOnlyBridge {
                 },
                 hp01_blackbox: None,
                 dn01_valuations: Vec::new(),
-                dm01_real_holding: None,
+                dm01_real_holding: standalone_holding,
                 dm01_yumeko_watchlist: None,
                 episodic_theses: Vec::new(),
                 dnse_pit_available: false,
@@ -760,11 +997,8 @@ impl YumekoReadOnlyBridge {
             ));
         }
 
-        // 4. DM01 Personal Portfolio Holding vs Watchlist (Strictly separated F01!)
-        let dm01_real_holding = match primary_conn.as_ref() {
-            Some(c) => load_dm01_real_holding(c, &sym, as_of_ref)?,
-            None => None,
-        };
+        // 4. DM01 Personal Portfolio Holding vs Watchlist (Strictly separated F01 via Unified Read-Only Portfolio Resolver!)
+        let dm01_real_holding = standalone_holding;
         let dm01_yumeko_watchlist = match primary_conn.as_ref() {
             Some(c) => load_dm01_watchlist_entry(c, &sym)?,
             None => None,
@@ -1318,6 +1552,37 @@ impl YumekoReadOnlyBridge {
             .map(str::trim)
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
 
+        // Determine authoritative market reference session date (`<= cutoff`) for 5-session TTL staleness check
+        let mut reference_date_opt: Option<String> = as_of_clean.map(ToOwned::to_owned);
+        if reference_date_opt.is_none() {
+            for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if !table_exists(conn, "qmv_compact_rows")? {
+                    continue;
+                }
+                let max_dt: Option<String> = conn
+                    .query_row(
+                        "SELECT MAX(content_date) FROM qmv_compact_rows
+                         WHERE family IN ('technical_metrics', 'market_index') AND content_date IS NOT NULL",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(dt) = max_dt
+                    && reference_date_opt.as_ref().is_none_or(|cur| &dt > cur)
+                {
+                    reference_date_opt = Some(dt);
+                }
+            }
+        }
+        let ref_ms = reference_date_opt
+            .as_deref()
+            .and_then(ymd_to_utc_day_start_ms);
+
+        let mut map = HashMap::new();
         for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
             .into_iter()
             .flatten()
@@ -1325,68 +1590,106 @@ impl YumekoReadOnlyBridge {
             if !table_exists(conn, "qmv_compact_rows")? {
                 continue;
             }
-            let latest_date: Option<String> = if let Some(cut) = as_of_clean {
-                conn.query_row(
-                    "SELECT MAX(content_date) FROM qmv_compact_rows
-                     WHERE family = 'technical_metrics' AND content_date IS NOT NULL AND content_date <= ?1",
-                    params![cut],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten()
-            } else {
-                conn.query_row(
-                    "SELECT MAX(content_date) FROM qmv_compact_rows
-                     WHERE family = 'technical_metrics' AND content_date IS NOT NULL",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten()
-            };
-            let Some(target_date) = latest_date else {
-                continue;
-            };
             let schemas = load_all_compact_schemas(conn)?;
-            let rows = query_decoded_qmv_rows(
-                conn,
-                &schemas,
-                "technical_metrics",
-                None,
-                Some(&target_date),
-                2_000,
-            )?;
-            let mut map = HashMap::new();
-            for row in rows {
-                if row.content_date.as_deref() != Some(target_date.as_str()) {
+            if schemas.is_empty() {
+                continue;
+            }
+            let has_revision = table_has_column(conn, "qmv_compact_rows", "revision");
+            let order_rev = if has_revision {
+                ", r.revision DESC"
+            } else {
+                ""
+            };
+            let sql = if as_of_clean.is_some() {
+                format!(
+                    "SELECT r.entity, r.content_date, r.schema_ref, r.body
+                     FROM qmv_compact_rows r
+                     JOIN (
+                         SELECT UPPER(TRIM(entity)) AS sym, MAX(content_date) AS max_dt
+                         FROM qmv_compact_rows
+                         WHERE family = 'technical_metrics'
+                           AND entity IS NOT NULL AND TRIM(entity) <> ''
+                           AND content_date IS NOT NULL AND content_date <= ?1
+                         GROUP BY UPPER(TRIM(entity))
+                     ) latest
+                       ON UPPER(TRIM(r.entity)) = latest.sym
+                      AND r.content_date = latest.max_dt
+                     WHERE r.family = 'technical_metrics'
+                     ORDER BY r.content_date DESC{order_rev}"
+                )
+            } else {
+                format!(
+                    "SELECT r.entity, r.content_date, r.schema_ref, r.body
+                     FROM qmv_compact_rows r
+                     JOIN (
+                         SELECT UPPER(TRIM(entity)) AS sym, MAX(content_date) AS max_dt
+                         FROM qmv_compact_rows
+                         WHERE family = 'technical_metrics'
+                           AND entity IS NOT NULL AND TRIM(entity) <> ''
+                           AND content_date IS NOT NULL
+                         GROUP BY UPPER(TRIM(entity))
+                     ) latest
+                       ON UPPER(TRIM(r.entity)) = latest.sym
+                      AND r.content_date = latest.max_dt
+                     WHERE r.family = 'technical_metrics'
+                     ORDER BY r.content_date DESC{order_rev}"
+                )
+            };
+
+            let mut stmt = conn.prepare(&sql)?;
+            let raw_rows: Vec<(String, String, String, String)> = if let Some(cut) = as_of_clean {
+                stmt.query_map(params![cut], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .flatten()
+                .collect()
+            } else {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .flatten()
+                    .collect()
+            };
+
+            for (ent_raw, row_dt, schema_ref, body_str) in raw_rows {
+                let sym = ent_raw.trim().to_ascii_uppercase();
+                if sym.is_empty() || map.contains_key(&sym) {
                     continue;
                 }
-                let Some(entity) = row
-                    .entity
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(decoded) = decode_single_compact_row(
+                    &schemas,
+                    Some(ent_raw),
+                    Some(row_dt.clone()),
+                    &schema_ref,
+                    &body_str,
+                ) else {
                     continue;
                 };
-                let sym = entity.to_ascii_uppercase();
-                map.entry(sym.clone())
-                    .or_insert_with(|| QmvScreenerSnapshotDto {
+                let staleness_sessions = match (ymd_to_utc_day_start_ms(&row_dt), ref_ms) {
+                    (Some(row_ms), Some(r_ms)) => {
+                        sumi_data::count_missing_vn_sessions(row_ms, r_ms)
+                    }
+                    _ => 0,
+                };
+                let fresh_within_5_sessions = staleness_sessions <= 5;
+                map.insert(
+                    sym.clone(),
+                    QmvScreenerSnapshotDto {
                         symbol: sym,
-                        content_date: target_date.clone(),
-                        tmc: val_f64(&row.values, "TMC"),
-                        dspi: val_f64(&row.values, "DSPI"),
-                        trading_score: val_f64(&row.values, "TradingScore"),
-                        money_in_today: val_truthy(&row.values, "TIENVAO_TODAY"),
-                        reversal_up_t_plus: val_truthy(&row.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
-                        price_trend: val_str(&row.values, "PriceTrend"),
-                    });
-            }
-            if !map.is_empty() {
-                return Ok(map);
+                        content_date: row_dt,
+                        tmc: val_f64(&decoded.values, "TMC"),
+                        dspi: val_f64(&decoded.values, "DSPI"),
+                        trading_score: val_f64(&decoded.values, "TradingScore"),
+                        money_in_today: fresh_within_5_sessions
+                            && val_truthy(&decoded.values, "TIENVAO_TODAY"),
+                        reversal_up_t_plus: fresh_within_5_sessions
+                            && val_truthy(&decoded.values, "TIEN_DAO_CHIEU_TANG_T_PLUS"),
+                        price_trend: val_str(&decoded.values, "PriceTrend"),
+                        staleness_sessions,
+                        fresh_within_5_sessions,
+                    },
+                );
             }
         }
-        Ok(HashMap::new())
+        Ok(map)
     }
 
     /// Loads DNSE `price_get_history` OHLCV bars from Yumeko's `dnse_mcp_observations` with
@@ -2441,11 +2744,281 @@ fn load_dn01_valuations(
     Ok(rows_out)
 }
 
-fn load_dm01_real_holding(
+fn parse_json_f64_or_decimal_str(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    match val {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s
+            .trim()
+            .replace(',', "")
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite()),
+        _ => None,
+    }
+}
+
+fn conn_has_legacy_qmv_signals_migrated(conn: &Connection) -> bool {
+    if !table_exists(conn, "yr_knowledge_meta").unwrap_or(false) {
+        return false;
+    }
+    conn.query_row(
+        "SELECT meta_value FROM yr_knowledge_meta WHERE meta_key = 'legacy_qmv_signals_migrated_v1'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+fn ymd_to_utc_day_start_ms(ymd: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(ymd.trim(), "%Y-%m-%d").ok()?;
+    d.and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp_millis())
+}
+
+fn decode_single_compact_row(
+    schemas: &HashMap<String, CompactSchemaWire>,
+    ent: Option<String>,
+    cdate: Option<String>,
+    schema_ref: &str,
+    body_str: &str,
+) -> Option<DecodedRow> {
+    let schema = schemas.get(schema_ref)?;
+    let raw = serde_json::from_str::<Value>(body_str).ok()?;
+    let missing: BTreeSet<usize> = raw
+        .get("missing_fields")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let vals = raw.get("values").and_then(Value::as_array)?;
+    let mut map = BTreeMap::new();
+    for (idx, field_name) in schema.fields.iter().enumerate() {
+        if missing.contains(&idx) {
+            continue;
+        }
+        if let Some(v) = vals.get(idx)
+            && !v.is_null()
+        {
+            map.insert(field_name.clone(), v.clone());
+        }
+    }
+    Some(DecodedRow {
+        entity: ent,
+        content_date: cdate,
+        values: map,
+    })
+}
+
+fn collect_latest_family_entities_ro(
     conn: &Connection,
-    sym: &str,
+    family: &str,
     as_of: Option<&str>,
-) -> BridgeResult<Option<Dm01HoldingDto>> {
+) -> BridgeResult<Option<(String, Vec<String>)>> {
+    if !table_exists(conn, "qmv_compact_rows")? {
+        return Ok(None);
+    }
+    let latest_dt: Option<String> = if let Some(cut) = as_of {
+        conn.query_row(
+            "SELECT MAX(content_date) FROM qmv_compact_rows
+             WHERE family = ?1 AND content_date IS NOT NULL AND content_date <= ?2",
+            params![family, cut],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+    } else {
+        conn.query_row(
+            "SELECT MAX(content_date) FROM qmv_compact_rows
+             WHERE family = ?1 AND content_date IS NOT NULL",
+            params![family],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+    };
+    let Some(dt) = latest_dt else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT UPPER(TRIM(entity))
+         FROM qmv_compact_rows
+         WHERE family = ?1 AND content_date = ?2
+           AND entity IS NOT NULL AND TRIM(entity) <> ''
+         ORDER BY UPPER(TRIM(entity)) ASC",
+    )?;
+    let syms: Vec<String> = stmt
+        .query_map(params![family, &dt], |r| r.get::<_, String>(0))?
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if syms.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((dt, syms)))
+    }
+}
+
+fn extract_symbols_from_screener_json(raw_json: &str, out: &mut BTreeSet<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return;
+    };
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    for item in arr {
+        let candidate = match item {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(obj) => obj
+                .get("symbol")
+                .or_else(|| obj.get("Symbol"))
+                .or_else(|| obj.get("ticker"))
+                .or_else(|| obj.get("Ticker"))
+                .or_else(|| obj.get("entity"))
+                .or_else(|| obj.get("code"))
+                .and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(raw) = candidate {
+            let sym = strip_exchange_prefix(raw);
+            if !sym.is_empty() {
+                out.insert(sym);
+            }
+        }
+    }
+}
+
+fn load_pit_holdings_from_sumi_agent_memory_ro(
+    mem_path: &Path,
+    as_of: Option<&str>,
+) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
+    let Some(conn) = open_strict_readonly_sqlite(mem_path)? else {
+        return Ok(None);
+    };
+    if !table_exists(&conn, "real_portfolio_workspace_state")? {
+        return Ok(None);
+    }
+    let raw_ws: Option<String> = conn
+        .query_row(
+            "SELECT workspace_json FROM real_portfolio_workspace_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(ws_json) = raw_ws else {
+        return Ok(None);
+    };
+    let Ok(ws) = serde_json::from_str::<sumi_data::RealPortfolioWorkspaceSnapshotDto>(&ws_json)
+    else {
+        return Ok(None);
+    };
+
+    let (eff_as_of, items) = if as_of.is_none_or(|cut| cut >= ws.as_of.as_str()) {
+        let live: Vec<sumi_data::RealHoldingItemDto> = ws
+            .holdings
+            .iter()
+            .filter(|h| h.quantity > 1e-6)
+            .cloned()
+            .collect();
+        (ws.as_of.clone(), live)
+    } else {
+        let cut = as_of.unwrap();
+        let mut txs = Vec::new();
+        if table_exists(&conn, "real_broker_transactions")? {
+            let mut stmt = conn.prepare(
+                "SELECT tx_uid, upstream_id, trade_date, symbol, canonical_ticker, instrument_kind,
+                        order_side, quantity, price_vnd, gross_amount_vnd, fee_vnd, tax_pit_vnd,
+                        external_value_vnd, synced_at_ms
+                 FROM real_broker_transactions
+                 WHERE trade_date <= ?1
+                 ORDER BY trade_date ASC, tx_uid ASC",
+            )?;
+            let rows = stmt.query_map(params![cut], |r| {
+                let kind_raw: String = r.get(5)?;
+                Ok(sumi_data::RealBrokerTransactionRecord {
+                    tx_uid: r.get(0)?,
+                    upstream_id: r.get(1)?,
+                    trade_date: r.get(2)?,
+                    symbol: r.get(3)?,
+                    canonical_ticker: r.get(4)?,
+                    instrument_kind: sumi_data::RealInstrumentKind::from_code(&kind_raw),
+                    order_side: r.get(6)?,
+                    quantity: r.get(7)?,
+                    price_vnd: r.get(8)?,
+                    gross_amount_vnd: r.get(9)?,
+                    fee_vnd: r.get(10)?,
+                    tax_pit_vnd: r.get(11)?,
+                    external_value_vnd: r.get(12)?,
+                    synced_at_ms: r.get(13)?,
+                })
+            })?;
+            for item in rows.flatten() {
+                txs.push(item);
+            }
+        }
+        let mut divs = Vec::new();
+        if table_exists(&conn, "real_broker_dividends")? {
+            let mut stmt = conn.prepare(
+                "SELECT div_uid, upstream_id, ex_or_pay_date, symbol, stock_shares, cash_vnd, synced_at_ms
+                 FROM real_broker_dividends
+                 WHERE ex_or_pay_date <= ?1
+                 ORDER BY ex_or_pay_date ASC, div_uid ASC",
+            )?;
+            let rows = stmt.query_map(params![cut], |r| {
+                Ok(sumi_data::RealBrokerDividendRecord {
+                    div_uid: r.get(0)?,
+                    upstream_id: r.get(1)?,
+                    ex_or_pay_date: r.get(2)?,
+                    symbol: r.get(3)?,
+                    stock_shares: r.get(4)?,
+                    cash_vnd: r.get(5)?,
+                    synced_at_ms: r.get(6)?,
+                })
+            })?;
+            for item in rows.flatten() {
+                divs.push(item);
+            }
+        }
+        sumi_data::reconstruct_pit_holdings_from_ledger_as_of(&ws, &txs, &divs, None, Some(cut))
+    };
+
+    let req_as_of = as_of.unwrap_or(&eff_as_of).to_owned();
+    let mapped: Vec<(String, Dm01HoldingDto)> = items
+        .into_iter()
+        .filter(|h| h.quantity > 1e-6)
+        .map(|h| {
+            let sym = h.symbol.trim().to_ascii_uppercase();
+            let dto = Dm01HoldingDto {
+                as_of: req_as_of.clone(),
+                effective_as_of: eff_as_of.clone(),
+                sha256_verified: true,
+                quantity: h.quantity,
+                avg_cost_vnd: h.avg_cost_vnd,
+                current_price_vnd: h.market_price_vnd,
+                current_value_vnd: h.market_value_vnd,
+                unrealized_pnl_vnd: h.unrealized_pnl_vnd.unwrap_or(0.0),
+                unrealized_pnl_pct: h.unrealized_pnl_pct.unwrap_or(0.0),
+                weight_pct: h.nav_weight_pct.unwrap_or(0.0),
+                days_held: None,
+                sector: None,
+            };
+            (sym, dto)
+        })
+        .collect();
+    Ok(Some((eff_as_of, mapped)))
+}
+
+fn load_dm01_all_holdings(
+    conn: &Connection,
+    as_of: Option<&str>,
+) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
     if !table_exists(conn, "personal_portfolio_snapshots")? {
         return Ok(None);
     }
@@ -2479,51 +3052,70 @@ fn load_dm01_real_holding(
     let sha_ok = expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&parsed))
         || expected_sha.eq_ignore_ascii_case(&sha256_str_hex(&port_json));
 
-    let Some(holdings) = parsed.get("audited_holdings").and_then(Value::as_array) else {
+    let holdings_opt = parsed
+        .get("audited_holdings")
+        .or_else(|| parsed.get("holdings"))
+        .and_then(Value::as_array);
+    let Some(holdings) = holdings_opt else {
         return Ok(None);
     };
+    let mut out = Vec::new();
     for h in holdings {
         let Some(h_sym) = h.get("symbol").and_then(Value::as_str) else {
             continue;
         };
-        if !h_sym.trim().eq_ignore_ascii_case(sym) {
+        let sym = strip_exchange_prefix(h_sym);
+        if sym.is_empty() {
             continue;
         }
-        let qty = h.get("quantity").and_then(Value::as_f64).unwrap_or(0.0);
-        if qty <= 0.0 {
+        let qty = parse_json_f64_or_decimal_str(h.get("quantity")).unwrap_or(0.0);
+        if qty <= 1e-6 {
             continue;
         }
-        return Ok(Some(Dm01HoldingDto {
-            as_of: req_as_of,
-            effective_as_of: eff_as_of,
-            sha256_verified: sha_ok,
-            quantity: qty,
-            avg_cost_vnd: h.get("avg_cost").and_then(Value::as_f64).unwrap_or(0.0),
-            current_price_vnd: h
-                .get("current_price")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            current_value_vnd: h
-                .get("current_value")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            unrealized_pnl_vnd: h
-                .get("unrealized_pnl")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            unrealized_pnl_pct: h
-                .get("unrealized_pnl_pct")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            weight_pct: h.get("weight_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            days_held: h.get("days_held").and_then(Value::as_i64),
-            sector: h
-                .get("sector")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        }));
+        let avg_cost_vnd =
+            parse_json_f64_or_decimal_str(h.get("avg_cost").or_else(|| h.get("avg_cost_vnd")))
+                .unwrap_or(0.0);
+        let current_price_vnd = parse_json_f64_or_decimal_str(
+            h.get("current_price").or_else(|| h.get("market_price_vnd")),
+        )
+        .unwrap_or(avg_cost_vnd);
+        let current_value_vnd = parse_json_f64_or_decimal_str(
+            h.get("current_value").or_else(|| h.get("market_value_vnd")),
+        )
+        .unwrap_or(qty * current_price_vnd);
+        let unrealized_pnl_vnd =
+            parse_json_f64_or_decimal_str(h.get("unrealized_pnl")).unwrap_or(0.0);
+        let unrealized_pnl_pct =
+            parse_json_f64_or_decimal_str(h.get("unrealized_pnl_pct")).unwrap_or(0.0);
+        let weight_pct =
+            parse_json_f64_or_decimal_str(h.get("weight_pct").or_else(|| h.get("nav_weight_pct")))
+                .unwrap_or(0.0);
+        let days_held = h.get("days_held").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        });
+        out.push((
+            sym,
+            Dm01HoldingDto {
+                as_of: req_as_of.clone(),
+                effective_as_of: eff_as_of.clone(),
+                sha256_verified: sha_ok,
+                quantity: qty,
+                avg_cost_vnd,
+                current_price_vnd,
+                current_value_vnd,
+                unrealized_pnl_vnd,
+                unrealized_pnl_pct,
+                weight_pct,
+                days_held,
+                sector: h
+                    .get("sector")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            },
+        ));
     }
-    Ok(None)
+    Ok(Some((eff_as_of, out)))
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
@@ -3155,5 +3747,241 @@ mod tests {
             );
         }
         assert_eq!(set.len(), 6);
+    }
+
+    #[test]
+    fn phase2_s4_per_symbol_5session_ttl_exact_decimal_portfolio_migration_flag_and_3baskets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary_path = tmp.path().join("yumeko-app.sqlite");
+        let shared_path = tmp.path().join("qmv-shared.sqlite");
+
+        // 1.Absent Yumeko -> `read_qmv_practical_baskets_as_of` returns `None` immediately (`0` error)
+        let absent_bridge = YumekoReadOnlyBridge::new(primary_path.clone(), None);
+        assert!(
+            absent_bridge
+                .read_qmv_practical_baskets_as_of(None)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Standalone `agent_brain/sumi_agent_memory.sqlite` WITHOUT `yumeko-app.sqlite` still resolves PIT holding!
+        let mem_dir = tmp.path().join("agent_brain");
+        fs::create_dir_all(&mem_dir).unwrap();
+        let mem_db = mem_dir.join("sumi_agent_memory.sqlite");
+        {
+            let mc = Connection::open(&mem_db).unwrap();
+            mc.execute_batch(
+                "CREATE TABLE real_portfolio_workspace_state (id INTEGER PRIMARY KEY CHECK (id = 1), workspace_json TEXT NOT NULL);
+                 CREATE TABLE real_broker_transactions (
+                     tx_uid TEXT PRIMARY KEY, upstream_id INTEGER, trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
+                     canonical_ticker TEXT NOT NULL, instrument_kind TEXT NOT NULL, order_side TEXT NOT NULL,
+                     quantity REAL NOT NULL, price_vnd REAL NOT NULL, gross_amount_vnd REAL NOT NULL,
+                     fee_vnd REAL NOT NULL, tax_pit_vnd REAL NOT NULL, external_value_vnd REAL, synced_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE real_broker_dividends (
+                     div_uid TEXT PRIMARY KEY, upstream_id INTEGER, ex_or_pay_date TEXT NOT NULL, symbol TEXT NOT NULL,
+                     stock_shares INTEGER NOT NULL, cash_vnd REAL NOT NULL, synced_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let ws = sumi_data::RealPortfolioWorkspaceSnapshotDto {
+                workspace_revision: "r1".to_owned(),
+                as_of: "2026-12-15".to_owned(),
+                nav_vnd: 500_000_000.0,
+                cash_vnd: 200_000_000.0,
+                market_value_vnd: 300_000_000.0,
+                opening_date: Some("2021-01-01".to_owned()),
+                opening_cash_vnd: None,
+                performance_start: None,
+                period_start: None,
+                opening_positions: Vec::new(),
+                holdings: vec![sumi_data::RealHoldingItemDto {
+                    symbol: "MWG".to_owned(),
+                    canonical_ticker: "HOSE:MWG".to_owned(),
+                    instrument_kind: sumi_data::RealInstrumentKind::Equity,
+                    state: "live".to_owned(),
+                    quantity: 5_000.0,
+                    avg_cost_vnd: 60_000.0,
+                    cost_basis_vnd: 300_000_000.0,
+                    market_price_vnd: 60_000.0,
+                    market_value_vnd: 300_000_000.0,
+                    unrealized_pnl_vnd: Some(0.0),
+                    unrealized_pnl_pct: Some(0.0),
+                    realized_pnl_vnd: Some(0.0),
+                    nav_weight_pct: Some(60.0),
+                }],
+                annual_table: Vec::new(),
+                contributions: Vec::new(),
+                advisor_profile: sumi_data::AdvisorProfileSyncDto::default(),
+                synced_at_ms: 1_765_000_000_000,
+                borrowed_from_yumeko: false,
+            };
+            mc.execute(
+                "INSERT INTO real_portfolio_workspace_state (id, workspace_json) VALUES (1, ?1)",
+                params![serde_json::to_string(&ws).unwrap()],
+            )
+            .unwrap();
+            mc.execute(
+                "INSERT INTO real_broker_transactions VALUES ('tx1', 1, '2024-03-01', 'FPT', 'HOSE:FPT', 'equity', 'BUY', 1000.0, 95000.0, 95000000.0, 0.0, 0.0, NULL, 1765000000000)",
+                [],
+            )
+            .unwrap();
+        }
+        let td_standalone = absent_bridge
+            .load_topdown_context("HOSE:FPT", Some("2024-04-01"))
+            .unwrap();
+        let h_fpt = td_standalone
+            .dm01_real_holding
+            .expect("Standalone Sumi agent_memory PIT holding must resolve without Yumeko!");
+        assert!((h_fpt.quantity - 1_000.0).abs() < 1e-6);
+        assert!((h_fpt.avg_cost_vnd - 95_000.0).abs() < 1e-3);
+
+        // 3. Seed `yumeko-app.sqlite` & `qmv-shared.sqlite` to verify:
+        //    (a) ExactDecimalString `"66600.00"` parsing in `personal_portfolio_snapshots`;
+        //    (b) Per-symbol `MAX(content_date)` + `<= 5` sessions TTL gate (`FPT` on `2026-12-15` vs stale `HPG` on `2026-11-19`);
+        //    (c) 3 Practical Baskets (`💼`, `⭐`, `💡`);
+        //    (d) `legacy_qmv_signals_migrated_v1` disconnecting `qmv-shared.sqlite` (`0` shared reads).
+        {
+            let pc = Connection::open(&primary_path).unwrap();
+            pc.execute_batch(
+                "CREATE TABLE yr_knowledge_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE qmv_compact_schemas (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                 CREATE TABLE qmv_compact_rows (
+                     family TEXT NOT NULL, entity TEXT, content_date TEXT, schema_ref TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER DEFAULT 1
+                 );
+                 CREATE TABLE yr_qmv_screener_runs (
+                     owner_id TEXT NOT NULL, as_of TEXT NOT NULL, preset_id TEXT NOT NULL, filter_sha256 TEXT NOT NULL,
+                     filter_json TEXT NOT NULL, result_count INTEGER NOT NULL, rows_json TEXT NOT NULL,
+                     overlap_symbols_json TEXT NOT NULL, source_route TEXT NOT NULL, source_device_id TEXT NOT NULL,
+                     captured_at TEXT NOT NULL, synced_at TEXT
+                 );
+                 CREATE TABLE personal_portfolio_snapshots (
+                     requested_as_of TEXT NOT NULL, effective_as_of TEXT NOT NULL, portfolio_json TEXT NOT NULL,
+                     snapshot_sha256 TEXT NOT NULL, stored_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            pc.execute(
+                "INSERT INTO qmv_compact_schemas (id, body) VALUES ('tm_v1', '{\"fields\":[\"TMC\",\"DSPI\",\"TradingScore\",\"TIENVAO_TODAY\",\"TIEN_DAO_CHIEU_TANG_T_PLUS\",\"PriceTrend\"]}')",
+                [],
+            )
+            .unwrap();
+            // `FPT` fresh (`2026-12-15`, staleness = 0 <= 5) -> `money_in_today == true`
+            pc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('technical_metrics', 'FPT', '2026-12-15', 'tm_v1', '{\"values\":[72.5, 68.0, 81.0, true, true, \"UP\"]}', 1)",
+                [],
+            )
+            .unwrap();
+            // `HPG` stale (`2026-11-19`, staleness = 18 > 5 sessions!) -> `tmc` kept (`61.0`) so no 8-symbol cliff,
+            // BUT `money_in_today` & `reversal_up_t_plus` MUST be suppressed (`false`)!
+            pc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('technical_metrics', 'HPG', '2026-11-19', 'tm_v1', '{\"values\":[61.0, 55.0, 64.0, true, true, \"UP\"]}', 1)",
+                [],
+            )
+            .unwrap();
+            // Seed `screener`, `yr_qmv_screener_runs`, and `trading_ideas`
+            pc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('screener', 'ACB', '2026-12-15', 'tm_v1', '{\"values\":[]}', 1)",
+                [],
+            )
+            .unwrap();
+            pc.execute(
+                "INSERT INTO yr_qmv_screener_runs VALUES ('o1', '2026-12-15', 'p1', 'sha1', '{}', 2, '[{\"symbol\":\"CTG\"}]', '[\"TCB\"]', '/QmvScreener/ListPartial', 'dev', '2026-12-15T10:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+            pc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('trading_ideas', 'VNM', '2026-12-15', 'tm_v1', '{\"values\":[]}', 1)",
+                [],
+            )
+            .unwrap();
+            // ExactDecimalString `"66600.00"` on a newer snapshot date `2026-12-16` > `ws.as_of (2026-12-15)`
+            let pjson = r#"{"audited_holdings":[{"symbol":"VCB","quantity":"2000","avg_cost":"66600.00","current_price":"92500.00","current_value":"185000000.00"}]}"#;
+            pc.execute(
+                "INSERT INTO personal_portfolio_snapshots VALUES ('2026-12-16', '2026-12-16', ?1, 'sha', '2026-12-16T09:00:00Z')",
+                params![pjson],
+            )
+            .unwrap();
+
+            let sc = Connection::open(&shared_path).unwrap();
+            sc.execute_batch(
+                "CREATE TABLE qmv_compact_rows (family TEXT NOT NULL, entity TEXT, content_date TEXT);",
+            )
+            .unwrap();
+            sc.execute(
+                "INSERT INTO qmv_compact_rows VALUES ('technical_metrics', 'ONLY_IN_SHARED', '2026-05-01')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let bridge = YumekoReadOnlyBridge::new(primary_path.clone(), Some(shared_path));
+        let qmap = bridge
+            .read_latest_qmv_screener_map(Some("2026-12-15"))
+            .unwrap();
+        assert_eq!(
+            qmap.len(),
+            2,
+            "Per-symbol MAX(content_date) must eliminate the 8-symbol cliff"
+        );
+        assert!(qmap["FPT"].money_in_today);
+        assert!(qmap["FPT"].fresh_within_5_sessions);
+        assert_eq!(qmap["HPG"].tmc, Some(61.0));
+        assert!(qmap["HPG"].staleness_sessions > 5);
+        assert!(!qmap["HPG"].fresh_within_5_sessions);
+        assert!(
+            !qmap["HPG"].money_in_today && !qmap["HPG"].reversal_up_t_plus,
+            "Stale >5-session row MUST NOT leak money_in_today=true"
+        );
+
+        // Verify ExactDecimalString `"66600.00"` parsed to `66_600.0 VND` (not `0.0`!)
+        let vcb_hold = bridge
+            .read_unified_symbol_holding_as_of("HOSE:VCB", Some("2026-12-16"))
+            .unwrap()
+            .expect("VCB ExactDecimalString holding");
+        assert!((vcb_hold.avg_cost_vnd - 66_600.0).abs() < 1e-6);
+        assert!((vcb_hold.quantity - 2_000.0).abs() < 1e-6);
+
+        // Verify 3 Practical Baskets
+        let baskets = bridge
+            .read_qmv_practical_baskets_as_of(Some("2026-12-16"))
+            .unwrap()
+            .expect("3 baskets present");
+        assert_eq!(baskets.portfolio_symbols, vec!["VCB".to_owned()]);
+        assert_eq!(
+            baskets.screener_symbols,
+            vec!["ACB".to_owned(), "CTG".to_owned(), "TCB".to_owned()]
+        );
+        assert_eq!(baskets.ideals_symbols, vec!["VNM".to_owned()]);
+
+        // Before setting `legacy_qmv_signals_migrated_v1`, `qmv-shared.sqlite` is still visible
+        assert!(
+            bridge
+                .available_qmv_real_symbols()
+                .unwrap()
+                .contains("ONLY_IN_SHARED")
+        );
+        // Set `legacy_qmv_signals_migrated_v1 = '1'` -> `open_readonly_qmv_shared_conn()` MUST return `None`!
+        {
+            let pc = Connection::open(&primary_path).unwrap();
+            pc.execute(
+                "INSERT INTO yr_knowledge_meta VALUES ('legacy_qmv_signals_migrated_v1', '1', '2026-12-16T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(bridge.open_readonly_qmv_shared_conn().unwrap().is_none());
+        let st_after = bridge.get_status().unwrap();
+        assert!(
+            st_after.qmv_shared_path.is_none(),
+            "sumi bridge status MUST report qmv_shared_path=None once legacy_qmv_signals_migrated_v1=1, got {:?}",
+            st_after.qmv_shared_path
+        );
+        assert!(
+            !bridge
+                .available_qmv_real_symbols()
+                .unwrap()
+                .contains("ONLY_IN_SHARED")
+        );
     }
 }

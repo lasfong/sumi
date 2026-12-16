@@ -445,7 +445,7 @@ pub async fn yumeko_export_kt01_verdict(
 
     let store = state.market_store.clone();
     let data_dir = state.data_dir.clone();
-    let want_dropzone = copy_to_yumeko_dropzone.unwrap_or(true);
+    let want_dropzone = copy_to_yumeko_dropzone.unwrap_or(false);
     let as_of = effective_as_of;
 
     tokio::task::spawn_blocking(move || {
@@ -631,7 +631,7 @@ pub struct AskYumekoResponseDto {
 }
 
 /// 1-click "Hỏi Yumeko AI (KT01)": exports fresh `KT01GateVerdictV1` into
-/// `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/<SYM>_<sha8>.json` (non-fatal if bars are sparse)
+/// `<SUMI_DATA_DIR>/kt01_verdicts/<as_of>/<SYM>_<sha8>.json` (non-fatal if bars are sparse)
 /// and focuses/launches `Yumeko.app` / `yumeko-desktop.exe` over loopback IPC or URL scheme.
 #[tauri::command]
 pub async fn yumeko_ask_ai(
@@ -650,12 +650,12 @@ pub async fn yumeko_ask_ai(
         .unwrap_or("1D")
         .to_owned();
 
-    // Attempt full KT01 verdict export into Yumeko's evidence dropzone first
+    // Export full KT01 verdict into Sumi's own `<SUMI_DATA_DIR>/kt01_verdicts/` directory (0 cross-app write)
     let verdict_receipt = yumeko_export_kt01_verdict(
         state.clone(),
         ticker.clone(),
         resolved_as_of.clone(),
-        Some(true),
+        Some(false),
     )
     .await
     .ok();

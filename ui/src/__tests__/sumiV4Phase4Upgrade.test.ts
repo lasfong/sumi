@@ -10,8 +10,10 @@ import {
   clearPhase4WeakRs20OverrideForRuleB5,
   computeHasAnyActiveScreenerFilter,
   isTacticalPhase4,
+  isYumekoPracticalBasketFilter,
   reconcilePhase4WeakRs20Override,
   resolveEffectivePhase4WeakRs20Lock,
+  resolveYumekoPracticalPluginVisible,
   type ScreenerActiveFilterCheckInput,
 } from '../components/dock/StockScreenerTab'
 import { StrategyTesterTab } from '../components/dock/StrategyTesterTab'
@@ -113,6 +115,26 @@ describe('Sumi v4.0.0 Phase 4 — Sumi Native BB v4.1, 2-Step Screener, Slot Gea
     expect(screenerHtml).toContain('Phễu 2 Bước Sumi v4')
     expect(screenerHtml).toContain('Điểm Ưu Tiên Vốn (BB v4.1 0–100)')
     expect(screenerHtml).toContain('Hiện 13 TH Nhiễu')
+    // Plugin 3 Rổ QMV auto-hides 100% when Yumeko is absent (`yumekoBaskets == null`, `yumekoDbDetected == false`)
+    expect(screenerHtml).not.toContain('💼 Danh mục hiện tại')
+    expect(screenerHtml).not.toContain('⭐ Cơ hội Screener QMV')
+    expect(screenerHtml).not.toContain('💡 Cơ hội Ideals QMV')
+    expect(screenerHtml).not.toContain('QMV TMC')
+
+    expect(resolveYumekoPracticalPluginVisible(null, false, false)).toBe(false)
+    expect(resolveYumekoPracticalPluginVisible({ yumekoBaskets: null }, true, false)).toBe(false)
+    const sampleBaskets = {
+      asOf: '2026-12-15',
+      portfolioSymbols: ['FPT'],
+      screenerSymbols: ['ACB', 'TCB'],
+      idealsSymbols: ['HPG'],
+    }
+    expect(resolveYumekoPracticalPluginVisible({ yumekoBaskets: sampleBaskets }, false, false)).toBe(true)
+    expect(resolveYumekoPracticalPluginVisible({ yumekoBaskets: sampleBaskets }, true, true)).toBe(false)
+    expect(isYumekoPracticalBasketFilter('QMV_PORTFOLIO')).toBe(true)
+    expect(isYumekoPracticalBasketFilter('QMV_SCREENER')).toBe(true)
+    expect(isYumekoPracticalBasketFilter('QMV_IDEALS')).toBe(true)
+    expect(isYumekoPracticalBasketFilter('ALL_VN')).toBe(false)
   })
 
   it('QmvPaCopilotPanel renders 2-Question Sumi v4 flow and Sumi v4 overlay quick-toggle button', () => {

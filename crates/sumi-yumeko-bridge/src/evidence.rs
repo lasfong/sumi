@@ -5,7 +5,7 @@
 //! confirmation, AFC probability cone alignment, VND/kVND normalized `Entry / SL / TP1 / TP2`,
 //! builds a SHA-256 pinned `KT01GateVerdictV1` + `TechnicalEvidenceBundleV1` (`advisory_only = true`),
 //! and exports `.json` + `.md` artifacts safely to `~/.local/share/sumi/kt01_verdicts/<as_of>/`
-//! (plus optional read-only dropzone copy to `<YUMEKO_DATA_DIR>/sumi_evidence/`).
+//! (one-way isolated write: Sumi writes ONLY under `<SUMI_DATA_DIR>/kt01_verdicts/`; zero cross-writes to Yumeko!).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,7 +30,7 @@ use sumi_core::scanner::{
     QmvMoneyTier, SIGNAL_CATALOG, SignalOutputType, evaluate_symbol_scan, is_qmv_screener_signal,
     lookup_qmv_profile,
 };
-use sumi_data::{OhlcvBar, PitQuarterlyFundamentalRecord, sumi_data_dir, yumeko_data_dir};
+use sumi_data::{OhlcvBar, PitQuarterlyFundamentalRecord, sumi_data_dir};
 
 use crate::contract::{
     Basis, BridgeError, BridgeResult, CandleBarV1, CandleSeriesV1, HistoricalMode,
@@ -854,12 +854,15 @@ pub fn render_kt01_markdown(v: &KT01GateVerdictV1) -> String {
     md
 }
 
-/// Persists `KT01GateVerdictV1` (`.json` + `.md`) under `<sumi_data_dir>/kt01_verdicts/<as_of>/`
-/// and optionally copies the `.json` to `<YUMEKO_DATA_DIR>/sumi_evidence/` (never touching `yumeko-app.sqlite`!).
+/// Persists `KT01GateVerdictV1` (`.json` + `.md`) strictly under `<sumi_data_dir>/kt01_verdicts/<as_of>/`.
+///
+/// Guardrail #7: `_copy_to_yumeko_dropzone` is retained in the function signature & MCP JSON Schema
+/// for `0-byte` `agy acp < 45 KB` schema invariance (`GATE-ARCH-02`), while cross-app writing to
+/// `<YUMEKO_DATA_DIR>/sumi_evidence/` is intentionally a **no-op (`yumeko_dropzone_path = None`)**.
 pub fn export_kt01_verdict_to_disk(
     verdict: &KT01GateVerdictV1,
     base_data_dir: Option<&Path>,
-    copy_to_yumeko_dropzone: bool,
+    _copy_to_yumeko_dropzone: bool,
 ) -> BridgeResult<ExportedVerdictReceipt> {
     let data_root = base_data_dir
         .map(Path::to_path_buf)
@@ -878,19 +881,7 @@ pub fn export_kt01_verdict_to_disk(
     write_atomic(&md_path, markdown.as_bytes())?;
     let _ = write_or_update_export_manifest(&out_dir, &verdict.as_of);
 
-    let mut yumeko_dropzone_path = None;
-    if copy_to_yumeko_dropzone {
-        let drop_dir = yumeko_data_dir().join("sumi_evidence").join(&verdict.as_of);
-        if fs::create_dir_all(&drop_dir).is_ok() {
-            let drop_json = drop_dir.join(format!("{stem}.json"));
-            let drop_md = drop_dir.join(format!("{stem}.md"));
-            if write_atomic(&drop_json, json_pretty.as_bytes()).is_ok() {
-                let _ = write_atomic(&drop_md, markdown.as_bytes());
-                let _ = write_or_update_export_manifest(&drop_dir, &verdict.as_of);
-                yumeko_dropzone_path = Some(drop_json.display().to_string());
-            }
-        }
-    }
+    let yumeko_dropzone_path = None;
 
     Ok(ExportedVerdictReceipt {
         verdict: verdict.clone(),
@@ -1210,7 +1201,11 @@ mod tests {
         assert!(verdict.evidence_bundle.as_ref().unwrap().validate().is_ok());
 
         let tmp = tempfile::tempdir().unwrap();
-        let receipt = export_kt01_verdict_to_disk(&verdict, Some(tmp.path()), false).unwrap();
+        let receipt = export_kt01_verdict_to_disk(&verdict, Some(tmp.path()), true).unwrap();
+        assert!(
+            receipt.yumeko_dropzone_path.is_none(),
+            "Guardrail #7: export_kt01_verdict_to_disk must NEVER cross-write into YUMEKO_DATA_DIR/sumi_evidence"
+        );
         let json_pb = PathBuf::from(&receipt.json_path);
         assert!(json_pb.is_file());
         assert!(PathBuf::from(&receipt.markdown_path).is_file());
