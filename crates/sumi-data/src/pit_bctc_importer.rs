@@ -334,8 +334,34 @@ impl PitThreeStatementExtra {
             net_cash_change_vnd,
             cash_begin_vnd,
             cash_end_vnd,
-            note_metrics_json,
         );
+        match (&self.note_metrics_json, &other.note_metrics_json) {
+            (None, Some(v)) => self.note_metrics_json = Some(v.clone()),
+            (Some(cur_s), Some(oth_s)) => {
+                if let (
+                    Ok(serde_json::Value::Object(mut cur_m)),
+                    Ok(serde_json::Value::Object(oth_m)),
+                ) = (
+                    serde_json::from_str::<serde_json::Value>(cur_s),
+                    serde_json::from_str::<serde_json::Value>(oth_s),
+                ) {
+                    let mut changed = false;
+                    for (k, v) in oth_m {
+                        if !cur_m.contains_key(&k) {
+                            cur_m.insert(k, v);
+                            changed = true;
+                        }
+                    }
+                    if changed
+                        && let Ok(merged_s) =
+                            serde_json::to_string(&serde_json::Value::Object(cur_m))
+                    {
+                        self.note_metrics_json = Some(merged_s);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -665,18 +691,35 @@ pub fn splice_and_enrich_incremental_full_pit_bctc(
         to_year,
     );
 
+    let mut combined_by_sym: BTreeMap<String, BTreeMap<(i32, u8), PitThreeStatementExtra>> =
+        BTreeMap::new();
+    for ((sym, fy, fq), ex) in &extra_existing {
+        combined_by_sym
+            .entry(sym.clone())
+            .or_default()
+            .insert((*fy, *fq), ex.clone());
+    }
+    for ((sym, fy, fq), inc_ex) in &extra_incoming {
+        combined_by_sym
+            .entry(sym.clone())
+            .or_default()
+            .entry((*fy, *fq))
+            .and_modify(|e| e.merge_missing_from(inc_ex))
+            .or_insert_with(|| inc_ex.clone());
+    }
+    for q_map in combined_by_sym.values_mut() {
+        enrich_bank_ttm_nim_on_quarter_map(q_map);
+    }
+
     base_out
         .into_iter()
         .map(|b| {
-            let key = (
-                b.symbol.trim().to_ascii_uppercase(),
-                b.fiscal_year,
-                b.fiscal_quarter,
-            );
-            let mut extra = extra_existing.get(&key).cloned().unwrap_or_default();
-            if let Some(inc_ex) = extra_incoming.get(&key) {
-                extra.merge_missing_from(inc_ex);
-            }
+            let sym_up = b.symbol.trim().to_ascii_uppercase();
+            let extra = combined_by_sym
+                .get(&sym_up)
+                .and_then(|m| m.get(&(b.fiscal_year, b.fiscal_quarter)))
+                .cloned()
+                .unwrap_or_default();
             PitThreeStatementQuarterRow { base: b, extra }
         })
         .collect()
@@ -753,6 +796,9 @@ struct RawStatementCell {
     share_premium_vnd: Option<f64>,
     npat_parent_vnd: Option<f64>,
     npat_total_vnd: Option<f64>,
+    bank_gross_loans_bs_vnd: Option<f64>,
+    bank_loan_loss_reserve_bs_vnd: Option<f64>,
+    bank_customer_deposits_bs_vnd: Option<f64>,
     extra: PitThreeStatementExtra,
     source: String,
 }
@@ -1034,6 +1080,85 @@ pub fn decumulate_ytd_cash_flows_for_symbol_rows(rows: &mut [PitThreeStatementQu
             } else {
                 ytd_acc = CfAcc::default();
             }
+        }
+    }
+}
+
+fn enrich_bank_ttm_nim_on_quarter_map(q_map: &mut BTreeMap<(i32, u8), PitThreeStatementExtra>) {
+    let timeline: Vec<((i32, u8), i32, Option<f64>, Option<f64>)> = q_map
+        .iter()
+        .map(|(&(fy, fq), ex)| {
+            (
+                (fy, fq),
+                fy * 4 + (i32::from(fq) - 1),
+                ex.bank_nii_vnd,
+                ex.total_assets_vnd,
+            )
+        })
+        .collect();
+    for i in 0..timeline.len() {
+        if timeline[i].2.is_none() {
+            continue;
+        }
+        let cur_qi = timeline[i].1;
+        let mut nii_sum = 0.0_f64;
+        let mut nii_cnt = 0usize;
+        let mut ta_sum = 0.0_f64;
+        let mut ta_cnt = 0usize;
+        for k in (0..=i).rev() {
+            let diff = cur_qi - timeline[k].1;
+            if diff > 4 {
+                break;
+            }
+            if diff <= 3
+                && let Some(nii) = timeline[k].2
+                && nii.is_finite()
+            {
+                nii_sum += nii;
+                nii_cnt += 1;
+            }
+            if let Some(ta) = timeline[k].3
+                && ta.is_finite()
+                && ta > 0.0
+            {
+                ta_sum += ta;
+                ta_cnt += 1;
+            }
+        }
+        if nii_cnt == 4 && ta_cnt >= 2 {
+            let avg_ta = ta_sum / (ta_cnt as f64);
+            if avg_ta > 0.0 {
+                let nim_val =
+                    (((nii_sum / avg_ta) * 100.0).clamp(-10.0, 25.0) * 100.0).round() / 100.0;
+                if let Some(ex_mut) = q_map.get_mut(&timeline[i].0) {
+                    let mut obj = ex_mut
+                        .note_metrics_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    if !obj.contains_key("nim_pct") && !obj.contains_key("nim") {
+                        obj.insert("nim".to_owned(), serde_json::json!(nim_val));
+                        obj.insert("nim_pct".to_owned(), serde_json::json!(nim_val));
+                        ex_mut.note_metrics_json =
+                            serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enrich_bank_ttm_nim_in_note_metrics(rows: &mut [PitThreeStatementQuarterRow]) {
+    rows.sort_by_key(|r| (r.base.fiscal_year, r.base.fiscal_quarter));
+    let mut q_map: BTreeMap<(i32, u8), PitThreeStatementExtra> = rows
+        .iter()
+        .map(|r| ((r.base.fiscal_year, r.base.fiscal_quarter), r.extra.clone()))
+        .collect();
+    enrich_bank_ttm_nim_on_quarter_map(&mut q_map);
+    for r in rows.iter_mut() {
+        if let Some(ex) = q_map.remove(&(r.base.fiscal_year, r.base.fiscal_quarter)) {
+            r.extra = ex;
         }
     }
 }
@@ -1369,7 +1494,7 @@ async fn get_json_with_retry<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let mut last_err = String::new();
     for attempt in 1..=max_attempts.max(1) {
-        let mut req = client.get(url);
+        let mut req = client.get(url).header("Accept-Encoding", "identity");
         if let Some(r) = referer {
             req = req.header("Referer", r);
         }
@@ -1491,7 +1616,7 @@ pub async fn sync_pit_bctc_online(
 
     if let Ok(stocks_page) = get_json_with_retry::<VndFinfoPageDto<VndStockMetaDto>>(
         &client,
-        "https://api-finfo.vndirect.com.vn/v4/stocks?q=type:STOCK&size=5000",
+        "https://api-finfo.vndirect.com.vn/v4/stocks?q=type:STOCK~floor:HOSE,HNX,UPCOM&size=5000",
         None,
         3,
     )
@@ -1679,20 +1804,35 @@ pub async fn sync_pit_bctc_online(
         for (sym, _, _) in cells.keys() {
             *q_cnt_by_sym.entry(sym.clone()).or_default() += 1;
         }
-        let mut gap_candidates: Vec<String> = local_equities
+        let mut gap_candidates: Vec<String> = Vec::new();
+        // Ensure all listed banks, canonical non-Dec FYE symbols & major active leaders are placed FIRST
+        // (never truncated behind low-coverage UPCOM tail symbols) for Vietcap IQ `publicDate` & `NOTE` enrichment.
+        let mut priority_syms: Vec<String> = bank_symbols.iter().cloned().collect();
+        priority_syms.sort();
+        for extra in [
+            "HSG", "SBT", "GLT", "IDV", "APC", "DL1", "SLS", "LSS", "CBS", "KTS", "FPT", "SSI",
+            "VCB", "HPG", "MWG", "DGC", "PNJ", "TCB", "MBB", "ACB", "STB", "CTG", "BID", "VPB",
+            "HDB", "VIB", "TPB", "LPB", "SHB", "MSB", "OCB", "EIB", "NAB", "SSB", "VND", "HVN",
+            "DIG", "DXG", "NVL", "BSR", "ACV", "VGI", "PVS",
+        ] {
+            let s = extra.to_owned();
+            if !priority_syms.contains(&s) {
+                priority_syms.push(s);
+            }
+        }
+        for s in priority_syms {
+            if local_equities.contains(&s) && !gap_candidates.contains(&s) {
+                gap_candidates.push(s);
+            }
+        }
+        let mut low_cov_tail: Vec<String> = local_equities
             .iter()
             .filter(|s| q_cnt_by_sym.get(*s).copied().unwrap_or(0) < 12)
             .cloned()
             .collect();
-        gap_candidates.sort();
-        // Also ensure canonical non-Dec FYE & major active leaders/banks get Vietcap IQ `publicDate` & `NOTE` enrichment
-        for extra in [
-            "HSG", "SBT", "GLT", "IDV", "FPT", "SSI", "VCB", "HPG", "MWG", "DGC", "PNJ", "TCB",
-            "MBB", "ACB", "STB", "CTG", "BID", "VPB", "HDB", "VIB", "TPB", "LPB", "VND", "HVN",
-            "DIG", "DXG", "NVL", "BSR",
-        ] {
-            let s = extra.to_owned();
-            if local_equities.contains(&s) && !gap_candidates.contains(&s) {
+        low_cov_tail.sort();
+        for s in low_cov_tail {
+            if !gap_candidates.contains(&s) {
                 gap_candidates.push(s);
             }
         }
@@ -1825,14 +1965,26 @@ pub async fn sync_pit_bctc_online(
                         for qm in quarters {
                             let Some(fy) = qm
                                 .get("yearReport")
-                                .and_then(serde_json::Value::as_i64)
+                                .and_then(|v| {
+                                    v.as_i64().or_else(|| {
+                                        v.as_f64()
+                                            .filter(|x| x.is_finite())
+                                            .map(|x| x.round() as i64)
+                                    })
+                                })
                                 .map(|v| v as i32)
                             else {
                                 continue;
                             };
                             let Some(fq) = qm
                                 .get("lengthReport")
-                                .and_then(serde_json::Value::as_i64)
+                                .and_then(|v| {
+                                    v.as_i64().or_else(|| {
+                                        v.as_f64()
+                                            .filter(|x| x.is_finite())
+                                            .map(|x| x.round() as i64)
+                                    })
+                                })
                                 .filter(|&v| (1..=4).contains(&v))
                                 .map(|v| v as u8)
                             else {
@@ -2031,6 +2183,7 @@ pub async fn sync_pit_bctc_online(
 
     for sym_rows in grouped_full.values_mut() {
         decumulate_ytd_cash_flows_for_symbol_rows(sym_rows);
+        enrich_bank_ttm_nim_in_note_metrics(sym_rows);
     }
 
     let all_enriched_full = splice_and_enrich_incremental_full_pit_bctc(
@@ -2268,6 +2421,15 @@ fn apply_vietcap_quarter_fields(
             if entry.extra.minority_interest_bs_vnd.is_none() {
                 entry.extra.minority_interest_bs_vnd = first_of(&["bsa95"]);
             }
+            if entry.bank_gross_loans_bs_vnd.is_none() {
+                entry.bank_gross_loans_bs_vnd = first_of(&["bsb104"]);
+            }
+            if entry.bank_loan_loss_reserve_bs_vnd.is_none() {
+                entry.bank_loan_loss_reserve_bs_vnd = first_abs(&["bsb105"]);
+            }
+            if entry.bank_customer_deposits_bs_vnd.is_none() {
+                entry.bank_customer_deposits_bs_vnd = first_of(&["bsb113"]);
+            }
         }
         "INCOME_STATEMENT" => {
             if entry.extra.net_revenue_vnd.is_none() {
@@ -2349,15 +2511,55 @@ fn apply_vietcap_quarter_fields(
             }
         }
         "NOTE" if entry.extra.note_metrics_json.is_none() => {
+            let round2 = |v: f64| (v * 100.0).round() / 100.0;
+            let casa_pct =
+                first_of(&["casa_pct", "casa", "casaRatio", "CASA", "noa24"]).or_else(|| {
+                    let cur_dep = get_f64("nob66")?;
+                    let denom = first_of(&["nob65"])
+                        .or(entry.bank_customer_deposits_bs_vnd)
+                        .filter(|&d| d > 0.0)?;
+                    let casa_num = cur_dep.max(0.0)
+                        + get_f64("nob69").unwrap_or(0.0).max(0.0)
+                        + get_f64("nob70").unwrap_or(0.0).max(0.0);
+                    Some(((casa_num / denom) * 100.0).clamp(0.0, 100.0))
+                });
+            let npl_vnd = if get_f64("nob42").is_some()
+                || get_f64("nob43").is_some()
+                || get_f64("nob44").is_some()
+            {
+                Some(
+                    get_f64("nob42").unwrap_or(0.0).max(0.0)
+                        + get_f64("nob43").unwrap_or(0.0).max(0.0)
+                        + get_f64("nob44").unwrap_or(0.0).max(0.0),
+                )
+            } else {
+                None
+            };
+            let npl_pct = first_of(&["npl_pct", "npl", "nplRatio", "badDebtPercentage", "NPL"])
+                .or_else(|| {
+                    let npl = npl_vnd?;
+                    let loans = first_of(&["nob39"])
+                        .or(entry.bank_gross_loans_bs_vnd)
+                        .filter(|&l| l > 0.0)?;
+                    Some(((npl / loans) * 100.0).clamp(0.0, 100.0))
+                });
+            let llr_pct = first_of(&["llr_pct", "llr", "loanLossReserve", "LLR"]).or_else(|| {
+                let prov = entry.bank_loan_loss_reserve_bs_vnd.filter(|&p| p > 0.0)?;
+                let npl = npl_vnd.filter(|&n| n > 0.0)?;
+                Some(((prov / npl) * 100.0).clamp(0.0, 2_000.0))
+            });
+            let nim_pct = first_of(&["nim_pct", "nim", "interestMargin", "NIM"]);
+
             let mut note_obj = serde_json::Map::new();
-            for (out_k, aliases) in [
-                ("casa", &["casa", "casaRatio", "CASA", "noa24"][..]),
-                ("npl", &["npl", "nplRatio", "badDebtPercentage", "NPL"][..]),
-                ("llr", &["llr", "loanLossReserve", "LLR"][..]),
-                ("nim", &["nim", "interestMargin", "NIM"][..]),
+            for (short_k, pct_k, val_opt) in [
+                ("casa", "casa_pct", casa_pct),
+                ("npl", "npl_pct", npl_pct),
+                ("llr", "llr_pct", llr_pct),
+                ("nim", "nim_pct", nim_pct),
             ] {
-                if let Some(v) = first_of(aliases) {
-                    note_obj.insert(out_k.to_owned(), serde_json::json!(v));
+                if let Some(v) = val_opt.map(round2) {
+                    note_obj.insert(short_k.to_owned(), serde_json::json!(v));
+                    note_obj.insert(pct_k.to_owned(), serde_json::json!(v));
                 }
             }
             if !note_obj.is_empty() {
@@ -3614,5 +3816,73 @@ mod tests {
             rows[0].extra.note_metrics_json.as_deref(),
             Some("{\"nim\":3.45}")
         );
+    }
+
+    #[test]
+    fn vietcap_bank_note_nob_and_bsb_derive_casa_npl_llr_and_ttm_nim() {
+        let mut cell = RawStatementCell {
+            exchange: "HOSE".to_owned(),
+            symbol: "VCB".to_owned(),
+            fiscal_year: 2026,
+            fiscal_quarter: 3,
+            fye_month: 12,
+            ..RawStatementCell::default()
+        };
+        let bs_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "bsb95": 2_682_408_935_000_000.0,
+                "bsb104": 1_816_093_286_000_000.0,
+                "bsb105": -31_168_107_000_000.0,
+                "bsb113": 1_650_000_000_000_000.0
+            }))
+            .unwrap();
+        apply_vietcap_quarter_fields(&mut cell, &bs_map, "BALANCE_SHEET");
+
+        let note_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "nob39": 1_816_093_286_000_000.0,
+                "nob42": 2_331_197_000_000.0,
+                "nob43": 9_253_920_000_000.0,
+                "nob44": 1_232_221_000_000.0,
+                "nob65": 1_650_000_000_000_000.0,
+                "nob66": 530_000_000_000_000.0,
+                "nob69": 12_000_000_000_000.0,
+                "nob70": 3_655_000_000_000.0
+            }))
+            .unwrap();
+        apply_vietcap_quarter_fields(&mut cell, &note_map, "NOTE");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(cell.extra.note_metrics_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["casa_pct"].as_f64(), Some(33.07));
+        assert_eq!(parsed["npl_pct"].as_f64(), Some(0.71));
+        assert_eq!(parsed["llr_pct"].as_f64(), Some(243.17));
+
+        let mut q_map = BTreeMap::new();
+        for (fq, nii, ta) in [
+            (1_u8, 19_000_000_000_000.0, 2_500_000_000_000_000.0),
+            (2_u8, 19_500_000_000_000.0, 2_550_000_000_000_000.0),
+            (3_u8, 20_000_000_000_000.0, 2_600_000_000_000_000.0),
+            (4_u8, 21_500_000_000_000.0, 2_750_000_000_000_000.0),
+        ] {
+            q_map.insert(
+                (2025, fq),
+                PitThreeStatementExtra {
+                    bank_nii_vnd: Some(nii),
+                    total_assets_vnd: Some(ta),
+                    note_metrics_json: if fq == 4 {
+                        cell.extra.note_metrics_json.clone()
+                    } else {
+                        None
+                    },
+                    ..PitThreeStatementExtra::default()
+                },
+            );
+        }
+        enrich_bank_ttm_nim_on_quarter_map(&mut q_map);
+        let q4_notes: serde_json::Value =
+            serde_json::from_str(q_map[&(2025, 4)].note_metrics_json.as_deref().unwrap()).unwrap();
+        assert_eq!(q4_notes["casa_pct"].as_f64(), Some(33.07));
+        assert_eq!(q4_notes["nim_pct"].as_f64(), Some(3.08));
     }
 }

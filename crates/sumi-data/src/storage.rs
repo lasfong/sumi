@@ -2974,7 +2974,13 @@ impl SqliteMarketStore {
             .join(", ");
         let extra_set_append = extra_names
             .iter()
-            .map(|c| format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"))
+            .map(|c| {
+                if *c == "note_metrics_json" {
+                    "note_metrics_json = CASE WHEN excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) > LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)) THEN excluded.note_metrics_json ELSE symbol_pit_quarterly_fundamentals.note_metrics_json END".to_owned()
+                } else {
+                    format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",\n                ");
         let extra_set_overwrite = extra_names
@@ -2985,9 +2991,13 @@ impl SqliteMarketStore {
         let extra_where_null_fill = extra_names
             .iter()
             .map(|c| {
-                format!(
-                    "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
-                )
+                if *c == "note_metrics_json" {
+                    "OR (excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) > LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)))".to_owned()
+                } else {
+                    format!(
+                        "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
+                    )
+                }
             })
             .collect::<Vec<_>>()
             .join("\n                   ");
