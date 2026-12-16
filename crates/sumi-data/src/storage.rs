@@ -1155,6 +1155,22 @@ impl SqliteMarketStore {
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
 
+        // Clean up any pre-alias TradingView raw wire index row `('HNX', '301')` (`UPCOM:UPCOMINDEX` on wire; `0` write when absent).
+        let has_raw_301: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM symbols WHERE exchange = 'HNX' AND symbol = '301' UNION ALL SELECT 1 FROM series_meta WHERE exchange = 'HNX' AND symbol = '301')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_raw_301 {
+            conn.execute_batch(
+                "DELETE FROM bars WHERE exchange = 'HNX' AND symbol = '301';
+                 DELETE FROM series_meta WHERE exchange = 'HNX' AND symbol = '301';
+                 DELETE FROM symbols WHERE exchange = 'HNX' AND symbol = '301';",
+            )?;
+        }
+
         // Fast read-only scan for symbols appearing on >= 2 distinct VN exchanges (`0` write when clean).
         let multi_venue_syms: Vec<String> = {
             let mut stmt = conn.prepare(

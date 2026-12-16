@@ -1393,8 +1393,14 @@ async fn run_quote_stream_supervisor(
 }
 
 /// Maps common Vietnamese broker futures aliases (`HNX:VN30F1!` / `HNX:VN30F2!`)
-/// to TradingView's canonical wire continuous-contract identifiers (`HNX:VN301!` / `HNX:VN302!`).
+/// and `UPCOM:UPCOMINDEX` to TradingView's canonical wire identifiers (`HNX:VN301!`, `HNX:VN302!`, `HNX:301`).
 fn map_to_tv_wire_symbol(symbol: &SymbolKey) -> SymbolKey {
+    if matches!(symbol.exchange.as_str(), "UPCOM" | "HNX") && symbol.symbol == "UPCOMINDEX" {
+        return SymbolKey {
+            exchange: "HNX".to_owned(),
+            symbol: "301".to_owned(),
+        };
+    }
     if symbol.exchange == "HNX" {
         match symbol.symbol.as_str() {
             "VN30F1!" | "VN30F1M" => {
@@ -1415,12 +1421,18 @@ fn map_to_tv_wire_symbol(symbol: &SymbolKey) -> SymbolKey {
     symbol.clone()
 }
 
-/// Reverse-maps TradingView's wire continuous-contract identifiers (`HNX:VN301!` / `HNX:VN302!`)
-/// back to canonical Vietnamese derivatives tickers (`HNX:VN30F1!` / `HNX:VN30F2!`) (`Audit Fix #1`).
+/// Reverse-maps TradingView's wire identifiers (`HNX:VN301!`, `HNX:VN302!`, `HNX:301`)
+/// back to canonical Vietnamese market tickers (`HNX:VN30F1!`, `HNX:VN30F2!`, `UPCOM:UPCOMINDEX`) (`Audit Fix #1`).
 #[must_use]
 pub fn map_from_tv_wire_symbol(symbol: &SymbolKey) -> SymbolKey {
     if symbol.exchange == "HNX" {
         match symbol.symbol.as_str() {
+            "301" => {
+                return SymbolKey {
+                    exchange: "UPCOM".to_owned(),
+                    symbol: "UPCOMINDEX".to_owned(),
+                };
+            }
             "VN301!" => {
                 return SymbolKey {
                     exchange: "HNX".to_owned(),
@@ -1492,6 +1504,14 @@ mod tests {
         let wire2 = map_to_tv_wire_symbol(&f2);
         assert_eq!(wire2.ticker(), "HNX:VN302!");
         assert_eq!(map_from_tv_wire_symbol(&wire2).ticker(), "HNX:VN30F2!");
+
+        let upcom_idx = SymbolKey::new("UPCOM", "UPCOMINDEX").unwrap();
+        let wire_up = map_to_tv_wire_symbol(&upcom_idx);
+        assert_eq!(wire_up.ticker(), "HNX:301");
+        assert_eq!(
+            map_from_tv_wire_symbol(&wire_up).ticker(),
+            "UPCOM:UPCOMINDEX"
+        );
 
         // Equities and non-HNX symbols pass through untouched.
         let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
