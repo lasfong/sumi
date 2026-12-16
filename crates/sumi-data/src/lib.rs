@@ -66,9 +66,15 @@ pub use personal_gateway::{
 pub use pit_bctc_importer::{
     DEFAULT_PIT_BCTC_CSV_FILENAME, DEFAULT_PIT_BCTC_MANIFEST_FILENAME, EnrichedPitQuarterRow,
     MIN_SQLITE_LOOKBACK_QUARTERS, PitBctcManifestV1, PitBctcSyncConfig, PitBctcSyncSummary,
-    compute_ias33_pit_metrics_for_symbol, import_pit_bctc_csv_to_store,
+    PitThreeStatementExtra, PitThreeStatementQuarterRow, VNDIRECT_BULK_SHARDS,
+    VNDIRECT_SHARD_BS1_CODES, VNDIRECT_SHARD_BS2_CODES, VNDIRECT_SHARD_BS3A_CODES,
+    VNDIRECT_SHARD_BS3B_CODES, VNDIRECT_SHARD_CF1_CODES, VNDIRECT_SHARD_IS1_CODES,
+    VNDIRECT_SHARD_IS2_CODES, VndirectStatementKind, classify_vndirect_consolidated_item,
+    compute_ias33_pit_metrics_for_symbol, decumulate_ytd_cash_flows_for_symbol_rows,
+    import_pit_bctc_csv_to_store, merge_append_only_full_pit_csv_rows,
     merge_append_only_pit_csv_rows, recompute_pit_bctc_csv_and_hydrate, safe_pit_yoy_growth_pct,
-    splice_and_enrich_incremental_pit_bctc, sync_pit_bctc_online, write_pit_bctc_csv_and_manifest,
+    splice_and_enrich_incremental_full_pit_bctc, splice_and_enrich_incremental_pit_bctc,
+    sync_pit_bctc_online, write_full_pit_bctc_csv_and_manifest, write_pit_bctc_csv_and_manifest,
 };
 pub use pit_tier_cache::{PitUniverseTierCache, sector_group_for_sector, sqlite_family_mtime_ms};
 pub use pit_valuation::{
@@ -84,11 +90,12 @@ pub use provider::{BarSubscription, MarketDataProvider, QuoteSubscription};
 pub use ram_cache::{RamCacheStats, SeriesRamCache};
 pub use rate_limit::{RateLimitConfig, RateLimitPermit, RateLimitStats, TokenBucketRateLimiter};
 pub use storage::{
-    CacheBarsResult, CorporateEventMarker, FundamentalSnapshot, PitQuarterlyFundamentalRecord,
-    QuarterlyFundamentalRow, SeriesMeta, SqliteMarketStore, StoreStats, VnFreshnessSummary,
-    canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
-    compute_pit_public_visible_ts_ms_with_fye, encode_sqlite_file_uri_immutable,
-    open_sqlite_readonly_zero_mutation,
+    CacheBarsResult, CorporateEventMarker, FundamentalSnapshot, PIT_THREE_STATEMENT_EXTRA_COLUMNS,
+    PitQuarterlyFundamentalRecord, QuarterlyFundamentalRow, SeriesMeta, SqliteMarketStore,
+    StoreStats, VnFreshnessSummary, canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
+    compute_pit_public_visible_ts_ms_with_fye, compute_pit_public_visible_ts_ms_with_fye_and_auth,
+    compute_tt96_public_visible_date, encode_sqlite_file_uri_immutable,
+    is_vndirect_db_migration_ts_ms, open_sqlite_readonly_zero_mutation,
 };
 pub use tradingview_feed::{TradingViewConfig, TradingViewFeed};
 pub use types::{

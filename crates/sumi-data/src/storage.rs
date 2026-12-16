@@ -84,53 +84,152 @@ pub struct PitQuarterlyFundamentalRecord {
     pub updated_at_ms: i64,
 }
 
-/// Returns the canonical fiscal year-end month (`3, 6, 9, 12`) for a Vietnamese listed equity.
-///
-/// Most Vietnam enterprises follow the calendar year (`12`), whereas steel/industrial leaders
-/// (`HSG`, `IDV`, `GLT`) close their fiscal year on `09-30` (`9`) and sugar enterprises
-/// (`SBT`, `SLS`, `LSS`, `CBS`, `BHS`, `SEC`, `KTS`) close on `06-30` (`6`).
+/// Exact 39 additive 3-statement BCTC columns (`38` `*_vnd REAL` + `note_metrics_json TEXT`),
+/// keeping `symbol_pit_quarterly_fundamentals` (`20 + 39 = 59` columns) in `1:1` DDL parity with
+/// `Yumeko::yr_pit_quarterly_fundamentals` (Migration `0022`).
+pub const PIT_THREE_STATEMENT_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("total_assets_vnd", "REAL"),
+    ("current_assets_vnd", "REAL"),
+    ("cash_and_equivalents_vnd", "REAL"),
+    ("st_investments_vnd", "REAL"),
+    ("st_receivables_vnd", "REAL"),
+    ("inventories_vnd", "REAL"),
+    ("net_ppe_vnd", "REAL"),
+    ("lt_investments_vnd", "REAL"),
+    ("total_liabilities_vnd", "REAL"),
+    ("current_liabilities_vnd", "REAL"),
+    ("st_debt_vnd", "REAL"),
+    ("trade_payables_vnd", "REAL"),
+    ("lt_liabilities_vnd", "REAL"),
+    ("lt_debt_vnd", "REAL"),
+    ("retained_earnings_vnd", "REAL"),
+    ("minority_interest_bs_vnd", "REAL"),
+    ("net_revenue_vnd", "REAL"),
+    ("cogs_vnd", "REAL"),
+    ("gross_profit_vnd", "REAL"),
+    ("selling_expense_vnd", "REAL"),
+    ("ga_expense_vnd", "REAL"),
+    ("operating_profit_vas_vnd", "REAL"),
+    ("financial_income_vnd", "REAL"),
+    ("financial_expense_vnd", "REAL"),
+    ("interest_expense_vnd", "REAL"),
+    ("pretax_profit_vnd", "REAL"),
+    ("bank_nii_vnd", "REAL"),
+    ("bank_toi_vnd", "REAL"),
+    ("bank_ppop_vnd", "REAL"),
+    ("bank_provision_vnd", "REAL"),
+    ("depreciation_vnd", "REAL"),
+    ("cfo_vnd", "REAL"),
+    ("capex_vnd", "REAL"),
+    ("cfi_vnd", "REAL"),
+    ("cff_vnd", "REAL"),
+    ("net_cash_change_vnd", "REAL"),
+    ("cash_begin_vnd", "REAL"),
+    ("cash_end_vnd", "REAL"),
+    ("note_metrics_json", "TEXT"),
+];
+
+const VNDIRECT_MIGRATION_2019_START_MS: i64 = 1_575_158_400_000; // 2019-12-01 00:00:00 UTC
+const VNDIRECT_MIGRATION_2019_END_MS: i64 = 1_575_331_199_999; // 2019-12-02 23:59:59.999 UTC
+
+#[inline]
+#[must_use]
+pub fn is_vndirect_db_migration_ts_ms(ts_ms: i64) -> bool {
+    (VNDIRECT_MIGRATION_2019_START_MS..=VNDIRECT_MIGRATION_2019_END_MS).contains(&ts_ms)
+}
+
+/// Returns the canonical fiscal year-end month (`3, 6, 9, 12`) for a Vietnamese listed equity
+/// (`1:1` across `Doraemon == Sumi == Yumeko`).
+/// - `FYE = 9` (`30/09`): `HSG, IDV, GLT, APC, DL1`
+/// - `FYE = 6` (`30/06`): `SBT, SLS, LSS, CBS, BHS, SEC, KTS`
+/// - `FYE = 12` (`31/12`): `QNS` and all standard calendar-year enterprises.
 #[inline]
 #[must_use]
 pub fn canonical_vn_fye_month(symbol: &str) -> u8 {
-    let sym = symbol
-        .trim()
-        .rsplit_once(':')
-        .map_or(symbol.trim(), |(_, s)| s.trim());
-    if sym.eq_ignore_ascii_case("HSG")
-        || sym.eq_ignore_ascii_case("IDV")
-        || sym.eq_ignore_ascii_case("GLT")
-    {
-        9
-    } else if sym.eq_ignore_ascii_case("SBT")
-        || sym.eq_ignore_ascii_case("SLS")
-        || sym.eq_ignore_ascii_case("LSS")
-        || sym.eq_ignore_ascii_case("CBS")
-        || sym.eq_ignore_ascii_case("BHS")
-        || sym.eq_ignore_ascii_case("SEC")
-        || sym.eq_ignore_ascii_case("KTS")
-    {
-        6
-    } else {
-        12
+    let raw = symbol.trim().trim_start_matches('@');
+    let sym = raw.rsplit_once(':').map_or(raw, |(_, s)| s.trim());
+    match sym.to_ascii_uppercase().as_str() {
+        "HSG" | "IDV" | "GLT" | "APC" | "DL1" => 9,
+        "SBT" | "SLS" | "LSS" | "CBS" | "BHS" | "SEC" | "KTS" => 6,
+        _ => 12,
     }
 }
 
+/// 2-tier Thông tư `96/2020/TT-BTC` Point-in-Time public visibility date (`NaiveDate` form,
+/// bit-exact `1:1` with `Doraemon` & `Yumeko`).
+#[must_use]
+pub fn compute_tt96_public_visible_date(
+    period_end: chrono::NaiveDate,
+    period_type: &str,
+    fye_month: u8,
+    disclosed_date: Option<chrono::NaiveDate>,
+    is_authenticated_public_date: bool,
+) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let mig_start = chrono::NaiveDate::from_ymd_opt(2019, 12, 1).unwrap();
+    let mig_end = chrono::NaiveDate::from_ymd_opt(2019, 12, 2).unwrap();
+    let max_lag_days = if is_authenticated_public_date {
+        730
+    } else {
+        365
+    };
+    if let Some(d) = disclosed_date
+        && !(mig_start..=mig_end).contains(&d)
+        && d >= period_end + chrono::Duration::days(3)
+        && d <= period_end + chrono::Duration::days(max_lag_days)
+    {
+        return d;
+    }
+    let eff_fye = if matches!(fye_month, 3 | 6 | 9 | 12) {
+        i32::from(fye_month)
+    } else {
+        12
+    };
+    let m = period_end.month() as i32;
+    let months_since_fye = (m - eff_fye).rem_euclid(12);
+    let lag_days = if period_type.eq_ignore_ascii_case("result_year")
+        || period_type.eq_ignore_ascii_case("annual")
+        || months_since_fye == 0
+    {
+        90
+    } else if months_since_fye == 6 {
+        60
+    } else {
+        45
+    };
+    period_end + chrono::Duration::days(lag_days)
+}
+
 /// Computes the earliest Unix timestamp (ms) at which a quarterly statement ending at `period_end_ms`
-/// may be read by a causal backtest without look-ahead bias under **Thông tư `96/2020/TT-BTC`**:
-/// - **`+90` days** when `fiscal_quarter` corresponds to the audited fiscal year-end (`Q4` `12-31` for standard
-///   `fye_month == 12`, `Q3` `09-30` for `fye_month == 9`, `Q2` `06-30` for `fye_month == 6`, `Q1` `03-31` for `fye_month == 3`).
-/// - **`+60` days** when `fiscal_quarter` corresponds to the semi-annual reviewed statement (`Q2` `06-30`
-///   for standard `fye_month == 12`, `Q1` `03-31` for `fye_month == 9`, `Q4` `12-31` for `fye_month == 6`, `Q3` `09-30` for `fye_month == 3`).
-/// - **`+45` days** for regular unaudited consolidated quarters (`Q1` and `Q3` of the enterprise's fiscal year).
+/// may be read without look-ahead bias under **Thông tư `96/2020/TT-BTC`**:
+/// - **Tier 1 (Authentic disclosure timestamp):** When `published_at_ms` is outside VNDirect's
+///   `2019-12-01..02` migration window and lies inside `[period_end_ms + 3d, period_end_ms + max_lag]`
+///   (`+730d` when `is_authenticated_public_date == true`, `+365d` otherwise), returns `published_at_ms`
+///   directly (unlocking on-time Q1–Q4 filings without artificial `+90d` clamping).
+/// - **Tier 2 (Missing/unverified timestamp):** Applies modular statutory lag by `fye_month`
+///   (`+90d` fiscal year-end, `+60d` semi-annual review, `+45d` regular interim quarters).
 #[inline]
 #[must_use]
-pub fn compute_pit_public_visible_ts_ms_with_fye(
+pub fn compute_pit_public_visible_ts_ms_with_fye_and_auth(
     period_end_ms: i64,
     fiscal_quarter: u8,
     fye_month: u8,
     published_at_ms: Option<i64>,
+    is_authenticated_public_date: bool,
 ) -> i64 {
     const DAY_MS: i64 = 86_400_000;
+    let max_lag_days = if is_authenticated_public_date {
+        730_i64
+    } else {
+        365_i64
+    };
+    if let Some(pub_ms) = published_at_ms
+        && !is_vndirect_db_migration_ts_ms(pub_ms)
+        && pub_ms >= period_end_ms.saturating_add(3 * DAY_MS)
+        && pub_ms <= period_end_ms.saturating_add(max_lag_days * DAY_MS)
+    {
+        return pub_ms;
+    }
     let eff_fye = match fye_month {
         3 | 6 | 9 | 12 => fye_month,
         _ => 12,
@@ -143,11 +242,24 @@ pub fn compute_pit_public_visible_ts_ms_with_fye(
     } else {
         45_i64
     };
-    let floor_visible = period_end_ms.saturating_add(statutory_lag_days * DAY_MS);
-    match published_at_ms {
-        Some(pub_ms) => pub_ms.max(floor_visible),
-        None => floor_visible,
-    }
+    period_end_ms.saturating_add(statutory_lag_days * DAY_MS)
+}
+
+#[inline]
+#[must_use]
+pub fn compute_pit_public_visible_ts_ms_with_fye(
+    period_end_ms: i64,
+    fiscal_quarter: u8,
+    fye_month: u8,
+    published_at_ms: Option<i64>,
+) -> i64 {
+    compute_pit_public_visible_ts_ms_with_fye_and_auth(
+        period_end_ms,
+        fiscal_quarter,
+        fye_month,
+        published_at_ms,
+        false,
+    )
 }
 
 /// Computes the earliest Unix timestamp (ms) at which a quarterly statement ending at `period_end_ms`
@@ -701,26 +813,65 @@ impl SqliteMarketStore {
                 ON symbol_quarterly_fundamentals (symbol, period_end_ms DESC);
 
             CREATE TABLE IF NOT EXISTS symbol_pit_quarterly_fundamentals (
-                exchange             TEXT    NOT NULL,
-                symbol               TEXT    NOT NULL,
-                fiscal_year          INTEGER NOT NULL,
-                fiscal_quarter       INTEGER NOT NULL,
-                fye_month            INTEGER,
-                period_end_ms        INTEGER NOT NULL,
-                published_at_ms      INTEGER,
-                public_visible_ts_ms INTEGER NOT NULL,
-                equity_vnd           REAL,
-                charter_capital_vnd  REAL,
-                share_premium_vnd    REAL,
-                npat_parent_vnd      REAL,
-                npat_total_vnd       REAL,
-                eps_ttm              REAL,
-                eps_yoy_pct          REAL,
-                roe_pct              REAL,
-                net_profit_yoy_pct   REAL,
-                dilution_pct         REAL,
-                source               TEXT    NOT NULL DEFAULT 'offline_pit_csv',
-                updated_at_ms        INTEGER NOT NULL DEFAULT 0,
+                exchange                  TEXT    NOT NULL,
+                symbol                    TEXT    NOT NULL,
+                fiscal_year               INTEGER NOT NULL,
+                fiscal_quarter            INTEGER NOT NULL,
+                fye_month                 INTEGER,
+                period_end_ms             INTEGER NOT NULL,
+                published_at_ms           INTEGER,
+                public_visible_ts_ms      INTEGER NOT NULL,
+                equity_vnd                REAL,
+                charter_capital_vnd       REAL,
+                share_premium_vnd         REAL,
+                npat_parent_vnd           REAL,
+                npat_total_vnd            REAL,
+                eps_ttm                   REAL,
+                eps_yoy_pct               REAL,
+                roe_pct                   REAL,
+                net_profit_yoy_pct        REAL,
+                dilution_pct              REAL,
+                source                    TEXT    NOT NULL DEFAULT 'offline_pit_csv',
+                updated_at_ms             INTEGER NOT NULL DEFAULT 0,
+                total_assets_vnd          REAL,
+                current_assets_vnd        REAL,
+                cash_and_equivalents_vnd  REAL,
+                st_investments_vnd        REAL,
+                st_receivables_vnd        REAL,
+                inventories_vnd           REAL,
+                net_ppe_vnd               REAL,
+                lt_investments_vnd        REAL,
+                total_liabilities_vnd     REAL,
+                current_liabilities_vnd   REAL,
+                st_debt_vnd               REAL,
+                trade_payables_vnd        REAL,
+                lt_liabilities_vnd        REAL,
+                lt_debt_vnd               REAL,
+                retained_earnings_vnd     REAL,
+                minority_interest_bs_vnd  REAL,
+                net_revenue_vnd           REAL,
+                cogs_vnd                  REAL,
+                gross_profit_vnd          REAL,
+                selling_expense_vnd       REAL,
+                ga_expense_vnd            REAL,
+                operating_profit_vas_vnd  REAL,
+                financial_income_vnd      REAL,
+                financial_expense_vnd     REAL,
+                interest_expense_vnd      REAL,
+                pretax_profit_vnd         REAL,
+                bank_nii_vnd              REAL,
+                bank_toi_vnd              REAL,
+                bank_ppop_vnd             REAL,
+                bank_provision_vnd        REAL,
+                depreciation_vnd          REAL,
+                cfo_vnd                   REAL,
+                capex_vnd                 REAL,
+                cfi_vnd                   REAL,
+                cff_vnd                   REAL,
+                net_cash_change_vnd       REAL,
+                cash_begin_vnd            REAL,
+                cash_end_vnd              REAL,
+                note_metrics_json         TEXT,
                 PRIMARY KEY (exchange, symbol, fiscal_year, fiscal_quarter)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS idx_pit_qfunda_visible_ts
@@ -759,7 +910,10 @@ impl SqliteMarketStore {
                 ("share_premium_vnd", "REAL"),
                 ("npat_parent_vnd", "REAL"),
                 ("npat_total_vnd", "REAL"),
-            ] {
+            ]
+            .into_iter()
+            .chain(PIT_THREE_STATEMENT_EXTRA_COLUMNS.iter().copied())
+            {
                 if !cols.contains(col_name) {
                     conn.execute(
                         &format!(
@@ -771,6 +925,143 @@ impl SqliteMarketStore {
             }
         }
         Ok(())
+    }
+
+    fn resolve_canonical_vn_exchange_map_on_conn(
+        conn: &Connection,
+    ) -> Result<HashMap<String, String>> {
+        let ex_rank = |ex: &str| -> u8 {
+            match ex {
+                "HOSE" => 3,
+                "HNX" => 2,
+                "UPCOM" => 1,
+                _ => 0,
+            }
+        };
+        let mut best: HashMap<String, (i64, u8, String)> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT symbol, exchange, MAX(latest_ms)
+            FROM series_meta
+            WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+              AND interval = '1D'
+            GROUP BY symbol, exchange
+            "#,
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for item in rows.flatten() {
+                let sym = item.0.trim().to_ascii_uppercase();
+                let ex = normalize_exchange_alias(&item.1);
+                let rank = (item.2, ex_rank(&ex));
+                match best.get(&sym) {
+                    Some((cur_ts, cur_rk, _)) if (*cur_ts, *cur_rk) >= rank => {}
+                    _ => {
+                        best.insert(sym, (rank.0, rank.1, ex));
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT symbol, exchange, updated_at_ms
+            FROM symbols
+            WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+            "#,
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for item in rows.flatten() {
+                let sym = item.0.trim().to_ascii_uppercase();
+                if best.contains_key(&sym) {
+                    continue;
+                }
+                let ex = normalize_exchange_alias(&item.1);
+                let rank = (item.2, ex_rank(&ex));
+                match best.get(&sym) {
+                    Some((cur_ts, cur_rk, _)) if (*cur_ts, *cur_rk) >= rank => {}
+                    _ => {
+                        best.insert(sym, (rank.0, rank.1, ex));
+                    }
+                }
+            }
+        }
+        Ok(best.into_iter().map(|(k, (_, _, ex))| (k, ex)).collect())
+    }
+
+    /// Re-keys any legacy `(E_old, symbol)` rows in `symbol_pit_quarterly_fundamentals` onto `(canon_ex, symbol)`
+    /// preserving all 59 columns with `COALESCE`, then deletes `exchange != canon_ex` rows.
+    pub(crate) fn consolidate_symbol_pit_exchange_on_conn(
+        conn: &Connection,
+        sym: &str,
+        canon_ex: &str,
+    ) -> Result<usize> {
+        let stale_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM symbol_pit_quarterly_fundamentals WHERE symbol = ?1 AND exchange != ?2",
+            params![sym, canon_ex],
+            |r| r.get(0),
+        )?;
+        if stale_cnt == 0 {
+            return Ok(0);
+        }
+        let all_extra_names: Vec<&str> = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        let extra_col_csv = all_extra_names.join(", ");
+        let extra_coalesce_set = all_extra_names
+            .iter()
+            .map(|c| format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"))
+            .collect::<Vec<_>>()
+            .join(",\n                ");
+        let sql = format!(
+            r#"
+            INSERT INTO symbol_pit_quarterly_fundamentals (
+                exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                published_at_ms, public_visible_ts_ms,
+                equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
+                eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
+                {extra_col_csv}
+            )
+            SELECT ?2, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                   published_at_ms, public_visible_ts_ms,
+                   equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
+                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
+                   {extra_col_csv}
+            FROM symbol_pit_quarterly_fundamentals
+            WHERE symbol = ?1 AND exchange != ?2
+            ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
+                fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
+                published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                public_visible_ts_ms = MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms),
+                equity_vnd           = COALESCE(symbol_pit_quarterly_fundamentals.equity_vnd, excluded.equity_vnd),
+                charter_capital_vnd  = COALESCE(symbol_pit_quarterly_fundamentals.charter_capital_vnd, excluded.charter_capital_vnd),
+                share_premium_vnd    = COALESCE(symbol_pit_quarterly_fundamentals.share_premium_vnd, excluded.share_premium_vnd),
+                npat_parent_vnd      = COALESCE(symbol_pit_quarterly_fundamentals.npat_parent_vnd, excluded.npat_parent_vnd),
+                npat_total_vnd       = COALESCE(symbol_pit_quarterly_fundamentals.npat_total_vnd, excluded.npat_total_vnd),
+                eps_ttm              = COALESCE(symbol_pit_quarterly_fundamentals.eps_ttm, excluded.eps_ttm),
+                eps_yoy_pct          = COALESCE(symbol_pit_quarterly_fundamentals.eps_yoy_pct, excluded.eps_yoy_pct),
+                roe_pct              = COALESCE(symbol_pit_quarterly_fundamentals.roe_pct, excluded.roe_pct),
+                net_profit_yoy_pct   = COALESCE(symbol_pit_quarterly_fundamentals.net_profit_yoy_pct, excluded.net_profit_yoy_pct),
+                dilution_pct         = COALESCE(symbol_pit_quarterly_fundamentals.dilution_pct, excluded.dilution_pct),
+                updated_at_ms        = MAX(symbol_pit_quarterly_fundamentals.updated_at_ms, excluded.updated_at_ms),
+                {extra_coalesce_set}
+            "#
+        );
+        conn.execute(&sql, params![sym, canon_ex])?;
+        let deleted = conn.execute(
+            "DELETE FROM symbol_pit_quarterly_fundamentals WHERE symbol = ?1 AND exchange != ?2",
+            params![sym, canon_ex],
+        )?;
+        Ok(deleted)
     }
 
     /// One-time idempotent data-integrity migration (v1 -> v2):
@@ -1982,13 +2273,9 @@ impl SqliteMarketStore {
         Ok(val)
     }
 
-    /// Upserts strictly causal Point-in-Time quarterly fundamental statements (`Chặng 2B` + `v3.3.1`
-    /// Operational Hardening), enforcing:
-    /// 1. `public_visible_ts_ms >= compute_pit_public_visible_ts_ms_with_fye(...)` (`+45d` regular quarters,
-    ///    `+60d` semi-annual review, `+90d` annual audit).
-    /// 2. **First-Reported / Append-Only & Zero-NULL-Clobber Seal:** Once a quarter is sealed in SQLite,
-    ///    subsequent incremental upserts NEVER overwrite non-NULL `eps_ttm`, `eps_yoy_pct`, `roe_pct`,
-    ///    `net_profit_yoy_pct`, `dilution_pct`, or `published_at_ms` with `NULL` or post-audit restatements.
+    /// Upserts strictly causal Point-in-Time quarterly fundamental statements, respecting authentic
+    /// `published_at_ms` under **Thông tư `96/2020/TT-BTC`**, normalizing `exchange` to the symbol's
+    /// latest active VN venue, and preserving sealed first-reported metrics.
     pub fn upsert_pit_quarterly_fundamentals(
         &self,
         rows: &[PitQuarterlyFundamentalRecord],
@@ -2002,6 +2289,8 @@ impl SqliteMarketStore {
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         Self::ensure_pit_quarterly_funda_columns(&conn)?;
         let tx = conn.transaction()?;
+        let canon_ex_map = Self::resolve_canonical_vn_exchange_map_on_conn(&tx)?;
+        let mut consolidated_syms = std::collections::HashSet::new();
         let mut count = 0_usize;
         {
             let mut stmt = tx.prepare(
@@ -2016,7 +2305,14 @@ impl SqliteMarketStore {
                     published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
                     public_visible_ts_ms = CASE
                         WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
-                        THEN MAX(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                        THEN excluded.public_visible_ts_ms
+                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
+                        THEN excluded.public_visible_ts_ms
+                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                         AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                        THEN symbol_pit_quarterly_fundamentals.published_at_ms
                         ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
                     END,
                     eps_ttm              = COALESCE(symbol_pit_quarterly_fundamentals.eps_ttm, excluded.eps_ttm),
@@ -2027,6 +2323,12 @@ impl SqliteMarketStore {
                     updated_at_ms        = MAX(symbol_pit_quarterly_fundamentals.updated_at_ms, excluded.updated_at_ms)
                 WHERE (symbol_pit_quarterly_fundamentals.fye_month IS NULL AND excluded.fye_month IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                       AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms != excluded.public_visible_ts_ms
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms)
+                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                       AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
                    OR (symbol_pit_quarterly_fundamentals.eps_ttm IS NULL AND excluded.eps_ttm IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
@@ -2035,22 +2337,34 @@ impl SqliteMarketStore {
                 "#,
             )?;
             for r in rows {
-                let ex = normalize_exchange_alias(&r.exchange);
                 let sym = r.symbol.trim().to_ascii_uppercase();
+                let ex = canon_ex_map
+                    .get(&sym)
+                    .cloned()
+                    .unwrap_or_else(|| normalize_exchange_alias(&r.exchange));
                 if ex.is_empty() || sym.is_empty() || !(1..=4).contains(&r.fiscal_quarter) {
                     continue;
+                }
+                if consolidated_syms.insert(sym.clone()) {
+                    let _ = Self::consolidate_symbol_pit_exchange_on_conn(&tx, &sym, &ex)?;
                 }
                 let eff_fye = r
                     .fye_month
                     .filter(|m| matches!(m, 3 | 6 | 9 | 12))
                     .unwrap_or_else(|| canonical_vn_fye_month(&sym));
-                let safe_visible_ms = compute_pit_public_visible_ts_ms_with_fye(
+                let is_auth_pub = r.source.contains("vietcap");
+                let computed_vis_ms = compute_pit_public_visible_ts_ms_with_fye_and_auth(
                     r.period_end_ms,
                     r.fiscal_quarter,
                     eff_fye,
                     r.published_at_ms,
-                )
-                .max(r.public_visible_ts_ms);
+                    is_auth_pub,
+                );
+                let safe_visible_ms = if r.published_at_ms.is_some() {
+                    computed_vis_ms
+                } else {
+                    computed_vis_ms.max(r.public_visible_ts_ms)
+                };
                 let changed = stmt.execute(params![
                     ex,
                     sym,
@@ -2075,17 +2389,29 @@ impl SqliteMarketStore {
         Ok(count)
     }
 
-    /// Upserts enriched Point-in-Time quarterly fundamental statements including raw VAS balance-sheet
-    /// and income-statement inputs (`equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd`)
-    /// so subsequent incremental `sync_pit_bctc_online` runs always have `>= 8` prior quarters of raw
-    /// accounting context directly inside SQLite.
-    ///
-    /// When `append_only == true` (default operational mode), existing sealed quarters are strictly
-    /// **first-reported immutable** (`COALESCE(existing, excluded)` — never overwritten by audited
-    /// restatements and never clobbered by `NULL`).
+    /// Upserts enriched Point-in-Time quarterly fundamental statements (`20` base columns), preserving
+    /// any already-populated 3-statement columns (`total_assets_vnd .. note_metrics_json`) via additive
+    /// `ON CONFLICT` updates.
     pub fn upsert_enriched_pit_quarterly_fundamentals(
         &self,
         rows: &[crate::pit_bctc_importer::EnrichedPitQuarterRow],
+        append_only: bool,
+        updated_at_ms: i64,
+    ) -> Result<usize> {
+        let full_rows: Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow> = rows
+            .iter()
+            .cloned()
+            .map(crate::pit_bctc_importer::PitThreeStatementQuarterRow::from)
+            .collect();
+        self.upsert_full_pit_quarterly_fundamentals(&full_rows, append_only, updated_at_ms)
+    }
+
+    /// Upserts full **59-column** Point-in-Time 3-Statement (`BS + IS + CF + Note`) quarterly BCTC rows
+    /// (`1:1` schema parity with `Yumeko::yr_pit_quarterly_fundamentals`), normalizing `exchange` to the
+    /// symbol's latest active venue and preserving non-NULL 3-statement columns via `COALESCE`.
+    pub fn upsert_full_pit_quarterly_fundamentals(
+        &self,
+        rows: &[crate::pit_bctc_importer::PitThreeStatementQuarterRow],
         append_only: bool,
         updated_at_ms: i64,
     ) -> Result<usize> {
@@ -2098,93 +2424,168 @@ impl SqliteMarketStore {
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         Self::ensure_pit_quarterly_funda_columns(&conn)?;
         let tx = conn.transaction()?;
+        let canon_ex_map = Self::resolve_canonical_vn_exchange_map_on_conn(&tx)?;
+        let mut consolidated_syms = std::collections::HashSet::new();
+
+        let extra_names: Vec<&str> = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        let extra_cols_csv = extra_names.join(", ");
+        let extra_placeholders = (21..=59)
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra_set_append = extra_names
+            .iter()
+            .map(|c| format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"))
+            .collect::<Vec<_>>()
+            .join(",\n                ");
+        let extra_set_overwrite = extra_names
+            .iter()
+            .map(|c| format!("{c} = COALESCE(excluded.{c}, symbol_pit_quarterly_fundamentals.{c})"))
+            .collect::<Vec<_>>()
+            .join(",\n                ");
+        let extra_where_null_fill = extra_names
+            .iter()
+            .map(|c| {
+                format!(
+                    "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n                   ");
+
         let sql = if append_only {
-            r#"
-            INSERT INTO symbol_pit_quarterly_fundamentals (
-                exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
-                published_at_ms, public_visible_ts_ms,
-                equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
-                eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-            ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
-                fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
-                published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
-                public_visible_ts_ms = CASE
-                    WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
-                    THEN MAX(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
-                    ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
-                END,
-                equity_vnd           = COALESCE(symbol_pit_quarterly_fundamentals.equity_vnd, excluded.equity_vnd),
-                charter_capital_vnd  = COALESCE(symbol_pit_quarterly_fundamentals.charter_capital_vnd, excluded.charter_capital_vnd),
-                share_premium_vnd    = COALESCE(symbol_pit_quarterly_fundamentals.share_premium_vnd, excluded.share_premium_vnd),
-                npat_parent_vnd      = COALESCE(symbol_pit_quarterly_fundamentals.npat_parent_vnd, excluded.npat_parent_vnd),
-                npat_total_vnd       = COALESCE(symbol_pit_quarterly_fundamentals.npat_total_vnd, excluded.npat_total_vnd),
-                eps_ttm              = COALESCE(symbol_pit_quarterly_fundamentals.eps_ttm, excluded.eps_ttm),
-                eps_yoy_pct          = COALESCE(symbol_pit_quarterly_fundamentals.eps_yoy_pct, excluded.eps_yoy_pct),
-                roe_pct              = COALESCE(symbol_pit_quarterly_fundamentals.roe_pct, excluded.roe_pct),
-                net_profit_yoy_pct   = COALESCE(symbol_pit_quarterly_fundamentals.net_profit_yoy_pct, excluded.net_profit_yoy_pct),
-                dilution_pct         = COALESCE(symbol_pit_quarterly_fundamentals.dilution_pct, excluded.dilution_pct),
-                updated_at_ms        = MAX(symbol_pit_quarterly_fundamentals.updated_at_ms, excluded.updated_at_ms)
-            WHERE (symbol_pit_quarterly_fundamentals.equity_vnd IS NULL AND excluded.equity_vnd IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.charter_capital_vnd IS NULL AND excluded.charter_capital_vnd IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.share_premium_vnd IS NULL AND excluded.share_premium_vnd IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.npat_parent_vnd IS NULL AND excluded.npat_parent_vnd IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.npat_total_vnd IS NULL AND excluded.npat_total_vnd IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.eps_ttm IS NULL AND excluded.eps_ttm IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.net_profit_yoy_pct IS NULL AND excluded.net_profit_yoy_pct IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
-               OR (symbol_pit_quarterly_fundamentals.fye_month IS NULL AND excluded.fye_month IS NOT NULL)
-            "#
+            format!(
+                r#"
+                INSERT INTO symbol_pit_quarterly_fundamentals (
+                    exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                    published_at_ms, public_visible_ts_ms,
+                    equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
+                    eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
+                    {extra_cols_csv}
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    {extra_placeholders}
+                )
+                ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
+                    fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
+                    published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                    public_visible_ts_ms = CASE
+                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
+                        THEN excluded.public_visible_ts_ms
+                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
+                        THEN excluded.public_visible_ts_ms
+                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                         AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                        THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                        ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
+                    END,
+                    equity_vnd           = COALESCE(symbol_pit_quarterly_fundamentals.equity_vnd, excluded.equity_vnd),
+                    charter_capital_vnd  = COALESCE(symbol_pit_quarterly_fundamentals.charter_capital_vnd, excluded.charter_capital_vnd),
+                    share_premium_vnd    = COALESCE(symbol_pit_quarterly_fundamentals.share_premium_vnd, excluded.share_premium_vnd),
+                    npat_parent_vnd      = COALESCE(symbol_pit_quarterly_fundamentals.npat_parent_vnd, excluded.npat_parent_vnd),
+                    npat_total_vnd       = COALESCE(symbol_pit_quarterly_fundamentals.npat_total_vnd, excluded.npat_total_vnd),
+                    eps_ttm              = COALESCE(symbol_pit_quarterly_fundamentals.eps_ttm, excluded.eps_ttm),
+                    eps_yoy_pct          = COALESCE(symbol_pit_quarterly_fundamentals.eps_yoy_pct, excluded.eps_yoy_pct),
+                    roe_pct              = COALESCE(symbol_pit_quarterly_fundamentals.roe_pct, excluded.roe_pct),
+                    net_profit_yoy_pct   = COALESCE(symbol_pit_quarterly_fundamentals.net_profit_yoy_pct, excluded.net_profit_yoy_pct),
+                    dilution_pct         = COALESCE(symbol_pit_quarterly_fundamentals.dilution_pct, excluded.dilution_pct),
+                    updated_at_ms        = MAX(symbol_pit_quarterly_fundamentals.updated_at_ms, excluded.updated_at_ms),
+                    {extra_set_append}
+                WHERE (symbol_pit_quarterly_fundamentals.equity_vnd IS NULL AND excluded.equity_vnd IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.charter_capital_vnd IS NULL AND excluded.charter_capital_vnd IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.share_premium_vnd IS NULL AND excluded.share_premium_vnd IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.npat_parent_vnd IS NULL AND excluded.npat_parent_vnd IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.npat_total_vnd IS NULL AND excluded.npat_total_vnd IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.eps_ttm IS NULL AND excluded.eps_ttm IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.net_profit_yoy_pct IS NULL AND excluded.net_profit_yoy_pct IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
+                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                       AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms != excluded.public_visible_ts_ms
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms)
+                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                       AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
+                   OR (symbol_pit_quarterly_fundamentals.fye_month IS NULL AND excluded.fye_month IS NOT NULL)
+                   {extra_where_null_fill}
+                "#
+            )
         } else {
-            r#"
-            INSERT INTO symbol_pit_quarterly_fundamentals (
-                exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
-                published_at_ms, public_visible_ts_ms,
-                equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
-                eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-            ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
-                fye_month            = excluded.fye_month,
-                period_end_ms        = excluded.period_end_ms,
-                published_at_ms      = COALESCE(excluded.published_at_ms, symbol_pit_quarterly_fundamentals.published_at_ms),
-                public_visible_ts_ms = excluded.public_visible_ts_ms,
-                equity_vnd           = COALESCE(excluded.equity_vnd, symbol_pit_quarterly_fundamentals.equity_vnd),
-                charter_capital_vnd  = COALESCE(excluded.charter_capital_vnd, symbol_pit_quarterly_fundamentals.charter_capital_vnd),
-                share_premium_vnd    = COALESCE(excluded.share_premium_vnd, symbol_pit_quarterly_fundamentals.share_premium_vnd),
-                npat_parent_vnd      = COALESCE(excluded.npat_parent_vnd, symbol_pit_quarterly_fundamentals.npat_parent_vnd),
-                npat_total_vnd       = COALESCE(excluded.npat_total_vnd, symbol_pit_quarterly_fundamentals.npat_total_vnd),
-                eps_ttm              = excluded.eps_ttm,
-                eps_yoy_pct          = excluded.eps_yoy_pct,
-                roe_pct              = excluded.roe_pct,
-                net_profit_yoy_pct   = excluded.net_profit_yoy_pct,
-                dilution_pct         = excluded.dilution_pct,
-                source               = excluded.source,
-                updated_at_ms        = excluded.updated_at_ms
-            "#
+            format!(
+                r#"
+                INSERT INTO symbol_pit_quarterly_fundamentals (
+                    exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                    published_at_ms, public_visible_ts_ms,
+                    equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
+                    eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
+                    {extra_cols_csv}
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    {extra_placeholders}
+                )
+                ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
+                    fye_month            = excluded.fye_month,
+                    period_end_ms        = excluded.period_end_ms,
+                    published_at_ms      = COALESCE(excluded.published_at_ms, symbol_pit_quarterly_fundamentals.published_at_ms),
+                    public_visible_ts_ms = excluded.public_visible_ts_ms,
+                    equity_vnd           = COALESCE(excluded.equity_vnd, symbol_pit_quarterly_fundamentals.equity_vnd),
+                    charter_capital_vnd  = COALESCE(excluded.charter_capital_vnd, symbol_pit_quarterly_fundamentals.charter_capital_vnd),
+                    share_premium_vnd    = COALESCE(excluded.share_premium_vnd, symbol_pit_quarterly_fundamentals.share_premium_vnd),
+                    npat_parent_vnd      = COALESCE(excluded.npat_parent_vnd, symbol_pit_quarterly_fundamentals.npat_parent_vnd),
+                    npat_total_vnd       = COALESCE(excluded.npat_total_vnd, symbol_pit_quarterly_fundamentals.npat_total_vnd),
+                    eps_ttm              = excluded.eps_ttm,
+                    eps_yoy_pct          = excluded.eps_yoy_pct,
+                    roe_pct              = excluded.roe_pct,
+                    net_profit_yoy_pct   = excluded.net_profit_yoy_pct,
+                    dilution_pct         = excluded.dilution_pct,
+                    source               = excluded.source,
+                    updated_at_ms        = excluded.updated_at_ms,
+                    {extra_set_overwrite}
+                "#
+            )
         };
+
         let mut count = 0_usize;
         {
-            let mut stmt = tx.prepare(sql)?;
-            for r in rows {
-                let ex = normalize_exchange_alias(&r.exchange);
+            let mut stmt = tx.prepare(&sql)?;
+            for full in rows {
+                let r = &full.base;
+                let x = &full.extra;
                 let sym = r.symbol.trim().to_ascii_uppercase();
+                let ex = canon_ex_map
+                    .get(&sym)
+                    .cloned()
+                    .unwrap_or_else(|| normalize_exchange_alias(&r.exchange));
                 if ex.is_empty() || sym.is_empty() || !(1..=4).contains(&r.fiscal_quarter) {
                     continue;
+                }
+                if consolidated_syms.insert(sym.clone()) {
+                    let _ = Self::consolidate_symbol_pit_exchange_on_conn(&tx, &sym, &ex)?;
                 }
                 let eff_fye = match r.fye_month {
                     3 | 6 | 9 | 12 => r.fye_month,
                     _ => canonical_vn_fye_month(&sym),
                 };
-                let safe_visible_ms = compute_pit_public_visible_ts_ms_with_fye(
+                let is_auth_pub = r.source.contains("vietcap");
+                let computed_vis_ms = compute_pit_public_visible_ts_ms_with_fye_and_auth(
                     r.period_end_ms,
                     r.fiscal_quarter,
                     eff_fye,
                     r.published_at_ms,
-                )
-                .max(r.public_visible_ts_ms);
+                    is_auth_pub,
+                );
+                let safe_visible_ms = if r.published_at_ms.is_some() {
+                    computed_vis_ms
+                } else {
+                    computed_vis_ms.max(r.public_visible_ts_ms)
+                };
                 let changed = stmt.execute(params![
                     ex,
                     sym,
@@ -2206,6 +2607,45 @@ impl SqliteMarketStore {
                     r.dilution_pct,
                     &r.source,
                     updated_at_ms,
+                    x.total_assets_vnd,
+                    x.current_assets_vnd,
+                    x.cash_and_equivalents_vnd,
+                    x.st_investments_vnd,
+                    x.st_receivables_vnd,
+                    x.inventories_vnd,
+                    x.net_ppe_vnd,
+                    x.lt_investments_vnd,
+                    x.total_liabilities_vnd,
+                    x.current_liabilities_vnd,
+                    x.st_debt_vnd,
+                    x.trade_payables_vnd,
+                    x.lt_liabilities_vnd,
+                    x.lt_debt_vnd,
+                    x.retained_earnings_vnd,
+                    x.minority_interest_bs_vnd,
+                    x.net_revenue_vnd,
+                    x.cogs_vnd,
+                    x.gross_profit_vnd,
+                    x.selling_expense_vnd,
+                    x.ga_expense_vnd,
+                    x.operating_profit_vas_vnd,
+                    x.financial_income_vnd,
+                    x.financial_expense_vnd,
+                    x.interest_expense_vnd,
+                    x.pretax_profit_vnd,
+                    x.bank_nii_vnd,
+                    x.bank_toi_vnd,
+                    x.bank_ppop_vnd,
+                    x.bank_provision_vnd,
+                    x.depreciation_vnd,
+                    x.cfo_vnd,
+                    x.capex_vnd,
+                    x.cfi_vnd,
+                    x.cff_vnd,
+                    x.net_cash_change_vnd,
+                    x.cash_begin_vnd,
+                    x.cash_end_vnd,
+                    x.note_metrics_json,
                 ])?;
                 count += changed;
             }
@@ -2215,7 +2655,8 @@ impl SqliteMarketStore {
     }
 
     /// Queries Point-in-Time quarterly fundamental statements visible on or before `as_of_ts_ms`
-    /// (`public_visible_ts_ms <= as_of_ts_ms`), ordered newest fiscal quarter first (`Chặng 2B`).
+    /// (`public_visible_ts_ms <= as_of_ts_ms`), deduplicated by `(fiscal_year, fiscal_quarter)` and
+    /// ordered newest fiscal quarter first (`Chặng 2B`).
     pub fn query_pit_quarterly_fundamentals_at(
         &self,
         symbol: &str,
@@ -2261,11 +2702,13 @@ impl SqliteMarketStore {
                    roe_pct, net_profit_yoy_pct, {dil_expr}, source, updated_at_ms
             FROM symbol_pit_quarterly_fundamentals
             WHERE symbol = ?1 AND public_visible_ts_ms <= ?2
-            ORDER BY fiscal_year DESC, fiscal_quarter DESC, public_visible_ts_ms DESC
+            ORDER BY fiscal_year DESC, fiscal_quarter DESC,
+                     CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
+                     updated_at_ms DESC, public_visible_ts_ms ASC
             "#
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
+        let raw_rows = stmt
             .query_map(params![sym, as_of_ts_ms], |r| {
                 Ok(PitQuarterlyFundamentalRecord {
                     exchange: r.get(0)?,
@@ -2286,7 +2729,14 @@ impl SqliteMarketStore {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            if seen.insert((row.fiscal_year, row.fiscal_quarter)) {
+                deduped.push(row);
+            }
+        }
+        Ok(deduped)
     }
 
     /// Returns total rows stored in `symbol_pit_quarterly_fundamentals` (`0` if table does not exist yet).
@@ -2380,18 +2830,53 @@ impl SqliteMarketStore {
         Ok(seed_raw > cur_raw)
     }
 
-    /// Bulk-loads all enriched Point-in-Time quarterly fundamental rows (including raw VAS accounting
-    /// inputs `equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd`)
-    /// grouped by uppercase `symbol` and sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)`.
-    pub fn load_all_enriched_pit_quarterly_fundamentals(
+    /// Bulk-loads all **59-column** 3-statement PIT quarterly fundamental rows grouped by uppercase
+    /// `symbol`, deduplicated by `(fiscal_year, fiscal_quarter)` and sorted chronologically.
+    pub fn load_all_full_pit_quarterly_fundamentals(
         &self,
     ) -> Result<
-        std::collections::HashMap<String, Vec<crate::pit_bctc_importer::EnrichedPitQuarterRow>>,
+        std::collections::HashMap<
+            String,
+            Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
+        >,
     > {
         let conn = self
             .conn
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        Self::load_full_pit_rows_from_conn(&conn, None)
+    }
+
+    /// Queries **59-column** 3-statement PIT quarterly fundamental rows for `symbol` visible at
+    /// `public_visible_ts_ms <= as_of_ts_ms`, deduplicated by `(fiscal_year, fiscal_quarter)` and
+    /// sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)`.
+    pub fn query_full_pit_quarterly_fundamentals_at(
+        &self,
+        symbol: &str,
+        as_of_ts_ms: i64,
+    ) -> Result<Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let sym = symbol
+            .trim()
+            .rsplit_once(':')
+            .map_or(symbol.trim(), |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        let mut map = Self::load_full_pit_rows_from_conn(&conn, Some((&sym, as_of_ts_ms)))?;
+        Ok(map.remove(&sym).unwrap_or_default())
+    }
+
+    fn load_full_pit_rows_from_conn(
+        conn: &Connection,
+        sym_cutoff: Option<(&str, i64)>,
+    ) -> Result<
+        std::collections::HashMap<
+            String,
+            Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
+        >,
+    > {
         let has_tbl: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
@@ -2402,52 +2887,70 @@ impl SqliteMarketStore {
         if has_tbl.is_none() {
             return Ok(std::collections::HashMap::new());
         }
-        let col_or_null = |col: &str| -> Result<&'static str> {
-            let ok = table_has_column(&conn, "main", "symbol_pit_quarterly_fundamentals", col)?;
-            Ok(match (ok, col) {
-                (true, "fye_month") => "fye_month",
-                (true, "dilution_pct") => "dilution_pct",
-                (true, "equity_vnd") => "equity_vnd",
-                (true, "charter_capital_vnd") => "charter_capital_vnd",
-                (true, "share_premium_vnd") => "share_premium_vnd",
-                (true, "npat_parent_vnd") => "npat_parent_vnd",
-                (true, "npat_total_vnd") => "npat_total_vnd",
-                _ => "NULL",
-            })
+        let mut present_cols = std::collections::HashSet::new();
+        {
+            let mut info_stmt =
+                conn.prepare("PRAGMA table_info(symbol_pit_quarterly_fundamentals)")?;
+            let names = info_stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for n in names {
+                present_cols.insert(n?);
+            }
+        }
+        let expr_for =
+            |c: &'static str| -> &'static str { if present_cols.contains(c) { c } else { "NULL" } };
+        let fye_expr = expr_for("fye_month");
+        let dil_expr = expr_for("dilution_pct");
+        let eq_expr = expr_for("equity_vnd");
+        let cc_expr = expr_for("charter_capital_vnd");
+        let sp_expr = expr_for("share_premium_vnd");
+        let npp_expr = expr_for("npat_parent_vnd");
+        let npt_expr = expr_for("npat_total_vnd");
+        let extra_select = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+            .iter()
+            .map(|(n, _)| expr_for(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let where_clause = if sym_cutoff.is_some() {
+            "WHERE symbol = ?1 AND public_visible_ts_ms <= ?2"
+        } else {
+            ""
         };
-        let fye_expr = col_or_null("fye_month")?;
-        let dil_expr = col_or_null("dilution_pct")?;
-        let eq_expr = col_or_null("equity_vnd")?;
-        let cc_expr = col_or_null("charter_capital_vnd")?;
-        let sp_expr = col_or_null("share_premium_vnd")?;
-        let npp_expr = col_or_null("npat_parent_vnd")?;
-        let npt_expr = col_or_null("npat_total_vnd")?;
         let sql = format!(
             r#"
             SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
                    published_at_ms, public_visible_ts_ms,
                    {eq_expr}, {cc_expr}, {sp_expr}, {npp_expr}, {npt_expr},
-                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source
+                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source,
+                   {extra_select}
             FROM symbol_pit_quarterly_fundamentals
-            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC
+            {where_clause}
+            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC,
+                     CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
+                     updated_at_ms DESC, public_visible_ts_ms ASC
             "#
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut map: std::collections::HashMap<
+        let mut raw_map: std::collections::HashMap<
             String,
-            Vec<crate::pit_bctc_importer::EnrichedPitQuarterRow>,
+            std::collections::BTreeMap<
+                (i32, u8),
+                crate::pit_bctc_importer::PitThreeStatementQuarterRow,
+            >,
         > = std::collections::HashMap::new();
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+
+        let parse_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<
+            crate::pit_bctc_importer::PitThreeStatementQuarterRow,
+        > {
             let symbol: String = r.get(1)?;
             let fye_opt: Option<i32> = r.get(4)?;
             let fye_month = fye_opt
                 .map(|v| v.clamp(1, 12) as u8)
                 .filter(|m| matches!(m, 3 | 6 | 9 | 12))
                 .unwrap_or_else(|| canonical_vn_fye_month(&symbol));
-            let rec = crate::pit_bctc_importer::EnrichedPitQuarterRow {
+            let base = crate::pit_bctc_importer::EnrichedPitQuarterRow {
                 exchange: r.get(0)?,
-                symbol: symbol.clone(),
+                symbol,
                 fiscal_year: r.get(2)?,
                 fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
                 fye_month,
@@ -2466,101 +2969,106 @@ impl SqliteMarketStore {
                 dilution_pct: r.get(17)?,
                 source: r.get(18)?,
             };
-            map.entry(symbol).or_default().push(rec);
+            let extra = crate::pit_bctc_importer::PitThreeStatementExtra {
+                total_assets_vnd: r.get(19)?,
+                current_assets_vnd: r.get(20)?,
+                cash_and_equivalents_vnd: r.get(21)?,
+                st_investments_vnd: r.get(22)?,
+                st_receivables_vnd: r.get(23)?,
+                inventories_vnd: r.get(24)?,
+                net_ppe_vnd: r.get(25)?,
+                lt_investments_vnd: r.get(26)?,
+                total_liabilities_vnd: r.get(27)?,
+                current_liabilities_vnd: r.get(28)?,
+                st_debt_vnd: r.get(29)?,
+                trade_payables_vnd: r.get(30)?,
+                lt_liabilities_vnd: r.get(31)?,
+                lt_debt_vnd: r.get(32)?,
+                retained_earnings_vnd: r.get(33)?,
+                minority_interest_bs_vnd: r.get(34)?,
+                net_revenue_vnd: r.get(35)?,
+                cogs_vnd: r.get(36)?,
+                gross_profit_vnd: r.get(37)?,
+                selling_expense_vnd: r.get(38)?,
+                ga_expense_vnd: r.get(39)?,
+                operating_profit_vas_vnd: r.get(40)?,
+                financial_income_vnd: r.get(41)?,
+                financial_expense_vnd: r.get(42)?,
+                interest_expense_vnd: r.get(43)?,
+                pretax_profit_vnd: r.get(44)?,
+                bank_nii_vnd: r.get(45)?,
+                bank_toi_vnd: r.get(46)?,
+                bank_ppop_vnd: r.get(47)?,
+                bank_provision_vnd: r.get(48)?,
+                depreciation_vnd: r.get(49)?,
+                cfo_vnd: r.get(50)?,
+                capex_vnd: r.get(51)?,
+                cfi_vnd: r.get(52)?,
+                cff_vnd: r.get(53)?,
+                net_cash_change_vnd: r.get(54)?,
+                cash_begin_vnd: r.get(55)?,
+                cash_end_vnd: r.get(56)?,
+                note_metrics_json: r.get(57)?,
+            };
+            Ok(crate::pit_bctc_importer::PitThreeStatementQuarterRow { base, extra })
+        };
+
+        let mut ingest = |item: crate::pit_bctc_importer::PitThreeStatementQuarterRow| {
+            let sym_key = item.base.symbol.clone();
+            let qk = (item.base.fiscal_year, item.base.fiscal_quarter);
+            let sym_map = raw_map.entry(sym_key).or_default();
+            match sym_map.get_mut(&qk) {
+                None => {
+                    sym_map.insert(qk, item);
+                }
+                Some(existing) => {
+                    existing.merge_missing_from(&item);
+                }
+            }
+        };
+
+        if let Some((s, cutoff)) = sym_cutoff {
+            let mut rows = stmt.query(params![s, cutoff])?;
+            while let Some(r) = rows.next()? {
+                ingest(parse_row(r)?);
+            }
+        } else {
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                ingest(parse_row(r)?);
+            }
         }
-        Ok(map)
+
+        Ok(raw_map
+            .into_iter()
+            .map(|(k, btm)| (k, btm.into_values().collect()))
+            .collect())
+    }
+
+    /// Bulk-loads all enriched Point-in-Time quarterly fundamental rows (`20` base columns)
+    /// grouped by uppercase `symbol`, deduplicated by `(fiscal_year, fiscal_quarter)` and sorted chronologically.
+    pub fn load_all_enriched_pit_quarterly_fundamentals(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<String, Vec<crate::pit_bctc_importer::EnrichedPitQuarterRow>>,
+    > {
+        let full = self.load_all_full_pit_quarterly_fundamentals()?;
+        Ok(full
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(|r| r.base).collect()))
+            .collect())
     }
 
     /// Queries enriched Point-in-Time quarterly fundamental rows for a single `symbol` visible at
-    /// `public_visible_ts_ms <= as_of_ts_ms`, sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)`.
+    /// `public_visible_ts_ms <= as_of_ts_ms`, deduplicated by `(fiscal_year, fiscal_quarter)` and
+    /// sorted chronologically `(fiscal_year ASC, fiscal_quarter ASC)`.
     pub fn query_enriched_pit_quarterly_fundamentals_at(
         &self,
         symbol: &str,
         as_of_ts_ms: i64,
     ) -> Result<Vec<crate::pit_bctc_importer::EnrichedPitQuarterRow>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
-        let has_tbl: Option<i32> = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if has_tbl.is_none() {
-            return Ok(Vec::new());
-        }
-        let col_or_null = |col: &str| -> Result<&'static str> {
-            let ok = table_has_column(&conn, "main", "symbol_pit_quarterly_fundamentals", col)?;
-            Ok(match (ok, col) {
-                (true, "fye_month") => "fye_month",
-                (true, "dilution_pct") => "dilution_pct",
-                (true, "equity_vnd") => "equity_vnd",
-                (true, "charter_capital_vnd") => "charter_capital_vnd",
-                (true, "share_premium_vnd") => "share_premium_vnd",
-                (true, "npat_parent_vnd") => "npat_parent_vnd",
-                (true, "npat_total_vnd") => "npat_total_vnd",
-                _ => "NULL",
-            })
-        };
-        let fye_expr = col_or_null("fye_month")?;
-        let dil_expr = col_or_null("dilution_pct")?;
-        let eq_expr = col_or_null("equity_vnd")?;
-        let cc_expr = col_or_null("charter_capital_vnd")?;
-        let sp_expr = col_or_null("share_premium_vnd")?;
-        let npp_expr = col_or_null("npat_parent_vnd")?;
-        let npt_expr = col_or_null("npat_total_vnd")?;
-        let sym = symbol
-            .trim()
-            .rsplit_once(':')
-            .map_or(symbol.trim(), |(_, s)| s.trim())
-            .to_ascii_uppercase();
-        let sql = format!(
-            r#"
-            SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
-                   published_at_ms, public_visible_ts_ms,
-                   {eq_expr}, {cc_expr}, {sp_expr}, {npp_expr}, {npt_expr},
-                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source
-            FROM symbol_pit_quarterly_fundamentals
-            WHERE symbol = ?1 AND public_visible_ts_ms <= ?2
-            ORDER BY fiscal_year ASC, fiscal_quarter ASC, public_visible_ts_ms ASC
-            "#
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut out = Vec::new();
-        let mut rows = stmt.query(params![sym, as_of_ts_ms])?;
-        while let Some(r) = rows.next()? {
-            let row_sym: String = r.get(1)?;
-            let fye_opt: Option<i32> = r.get(4)?;
-            let fye_month = fye_opt
-                .map(|v| v.clamp(1, 12) as u8)
-                .filter(|m| matches!(m, 3 | 6 | 9 | 12))
-                .unwrap_or_else(|| canonical_vn_fye_month(&row_sym));
-            out.push(crate::pit_bctc_importer::EnrichedPitQuarterRow {
-                exchange: r.get(0)?,
-                symbol: row_sym,
-                fiscal_year: r.get(2)?,
-                fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
-                fye_month,
-                period_end_ms: r.get(5)?,
-                published_at_ms: r.get(6)?,
-                public_visible_ts_ms: r.get(7)?,
-                equity_vnd: r.get(8)?,
-                charter_capital_vnd: r.get(9)?,
-                share_premium_vnd: r.get(10)?,
-                npat_parent_vnd: r.get(11)?,
-                npat_total_vnd: r.get(12)?,
-                eps_ttm: r.get(13)?,
-                eps_yoy_pct: r.get(14)?,
-                roe_pct: r.get(15)?,
-                net_profit_yoy_pct: r.get(16)?,
-                dilution_pct: r.get(17)?,
-                source: r.get(18)?,
-            });
-        }
-        Ok(out)
+        let full = self.query_full_pit_quarterly_fundamentals_at(symbol, as_of_ts_ms)?;
+        Ok(full.into_iter().map(|r| r.base).collect())
     }
 
     /// Queries the latest `limit` bars `<= cutoff_ms` for `key` with their `source` provenance
@@ -2654,7 +3162,9 @@ impl SqliteMarketStore {
                    published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
                    roe_pct, net_profit_yoy_pct, {dil_expr}, source, updated_at_ms
             FROM symbol_pit_quarterly_fundamentals
-            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC
+            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC,
+                     CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
+                     updated_at_ms DESC, public_visible_ts_ms ASC
             "#
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -2679,7 +3189,12 @@ impl SqliteMarketStore {
                 source: r.get(13)?,
                 updated_at_ms: r.get(14)?,
             };
-            map.entry(rec.symbol.clone()).or_default().push(rec);
+            let list = map.entry(rec.symbol.clone()).or_default();
+            if list.last().is_none_or(|prev| {
+                (prev.fiscal_year, prev.fiscal_quarter) != (rec.fiscal_year, rec.fiscal_quarter)
+            }) {
+                list.push(rec);
+            }
         }
         Ok(map)
     }
@@ -2876,83 +3391,68 @@ impl SqliteMarketStore {
                 .optional()?;
             let inserted_pit = if seed_has_pit_funda.is_some() {
                 Self::ensure_pit_quarterly_funda_columns(&tx)?;
-                let seed_has_fye = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "fye_month",
-                )?;
-                let seed_has_dil = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "dilution_pct",
-                )?;
-                let seed_has_eq = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "equity_vnd",
-                )?;
-                let seed_has_cc = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "charter_capital_vnd",
-                )?;
-                let seed_has_sp = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "share_premium_vnd",
-                )?;
-                let seed_has_npp = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "npat_parent_vnd",
-                )?;
-                let seed_has_npt = table_has_column(
-                    &tx,
-                    "seed_db",
-                    "symbol_pit_quarterly_fundamentals",
-                    "npat_total_vnd",
-                )?;
-                let s_fye = if seed_has_fye { "fye_month" } else { "NULL" };
-                let s_dil = if seed_has_dil { "dilution_pct" } else { "NULL" };
-                let s_eq = if seed_has_eq { "equity_vnd" } else { "NULL" };
-                let s_cc = if seed_has_cc {
-                    "charter_capital_vnd"
-                } else {
-                    "NULL"
+                let mut seed_cols = std::collections::HashSet::new();
+                {
+                    let mut sc_stmt =
+                        tx.prepare("PRAGMA seed_db.table_info(symbol_pit_quarterly_fundamentals)")?;
+                    let names = sc_stmt.query_map([], |r| r.get::<_, String>(1))?;
+                    for n in names {
+                        seed_cols.insert(n?);
+                    }
+                }
+                let seed_expr = |c: &'static str| -> &'static str {
+                    if seed_cols.contains(c) { c } else { "NULL" }
                 };
-                let s_sp = if seed_has_sp {
-                    "share_premium_vnd"
-                } else {
-                    "NULL"
-                };
-                let s_npp = if seed_has_npp {
-                    "npat_parent_vnd"
-                } else {
-                    "NULL"
-                };
-                let s_npt = if seed_has_npt {
-                    "npat_total_vnd"
-                } else {
-                    "NULL"
-                };
+                let s_fye = seed_expr("fye_month");
+                let s_dil = seed_expr("dilution_pct");
+                let s_eq = seed_expr("equity_vnd");
+                let s_cc = seed_expr("charter_capital_vnd");
+                let s_sp = seed_expr("share_premium_vnd");
+                let s_npp = seed_expr("npat_parent_vnd");
+                let s_npt = seed_expr("npat_total_vnd");
+                let extra_names: Vec<&str> = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .collect();
+                let extra_cols_csv = extra_names.join(", ");
+                let extra_seed_select = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+                    .iter()
+                    .map(|(n, _)| seed_expr(n))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let extra_coalesce_set = extra_names
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\n                        ");
+                let extra_where_null_fill = extra_names
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n                       ");
+
                 let sql = format!(
                     r#"
                     INSERT INTO symbol_pit_quarterly_fundamentals (
                         exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
                         published_at_ms, public_visible_ts_ms,
                         equity_vnd, charter_capital_vnd, share_premium_vnd, npat_parent_vnd, npat_total_vnd,
-                        eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms
+                        eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
+                        {extra_cols_csv}
                     )
                     SELECT exchange, symbol, fiscal_year, fiscal_quarter, {s_fye}, period_end_ms,
                            published_at_ms, public_visible_ts_ms,
                            {s_eq}, {s_cc}, {s_sp}, {s_npp}, {s_npt},
-                           eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {s_dil}, source, updated_at_ms
+                           eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {s_dil}, source, updated_at_ms,
+                           {extra_seed_select}
                     FROM seed_db.symbol_pit_quarterly_fundamentals
                     WHERE TRUE
                     ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
@@ -2960,7 +3460,14 @@ impl SqliteMarketStore {
                         published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
                         public_visible_ts_ms = CASE
                             WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
-                            THEN MAX(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                            THEN excluded.public_visible_ts_ms
+                            WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                             AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
+                            THEN excluded.public_visible_ts_ms
+                            WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                             AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                             AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                            THEN symbol_pit_quarterly_fundamentals.published_at_ms
                             ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
                         END,
                         equity_vnd           = COALESCE(symbol_pit_quarterly_fundamentals.equity_vnd, excluded.equity_vnd),
@@ -2973,13 +3480,19 @@ impl SqliteMarketStore {
                         roe_pct              = COALESCE(symbol_pit_quarterly_fundamentals.roe_pct, excluded.roe_pct),
                         net_profit_yoy_pct   = COALESCE(symbol_pit_quarterly_fundamentals.net_profit_yoy_pct, excluded.net_profit_yoy_pct),
                         dilution_pct         = COALESCE(symbol_pit_quarterly_fundamentals.dilution_pct, excluded.dilution_pct),
-                        updated_at_ms        = MAX(excluded.updated_at_ms, symbol_pit_quarterly_fundamentals.updated_at_ms)
+                        updated_at_ms        = MAX(excluded.updated_at_ms, symbol_pit_quarterly_fundamentals.updated_at_ms),
+                        {extra_coalesce_set}
                     WHERE (symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.equity_vnd IS NULL AND excluded.equity_vnd IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.charter_capital_vnd IS NULL AND excluded.charter_capital_vnd IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.npat_parent_vnd IS NULL AND excluded.npat_parent_vnd IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
+                       OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
+                       OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                           AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                           AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
+                       {extra_where_null_fill}
                     "#
                 );
                 tx.execute(&sql, [])?
@@ -4305,7 +4818,7 @@ mod tests {
                     fiscal_quarter: 1,
                     fye_month: Some(12),
                     period_end_ms: q1_end_ms,
-                    published_at_ms: Some(q1_end_ms + 20 * day_ms), // even if published early, floor is +45d
+                    published_at_ms: None, // Tier-2 unverified timestamp -> +45d statutory floor
                     public_visible_ts_ms: 0,
                     eps_ttm: Some(5_200.0),
                     eps_yoy_pct: Some(21.4),
@@ -4411,7 +4924,7 @@ mod tests {
         );
 
         seed.upsert_pit_quarterly_fundamentals(&[
-            // Standard Dec-FYE Q2 semi-annual review -> +60d floor
+            // Standard Dec-FYE Q2 semi-annual review (unverified `published_at_ms: None` -> +60d statutory floor)
             PitQuarterlyFundamentalRecord {
                 exchange: "HOSE".to_owned(),
                 symbol: "FPT".to_owned(),
@@ -4419,7 +4932,7 @@ mod tests {
                 fiscal_quarter: 2,
                 fye_month: Some(12),
                 period_end_ms: q2_2024_end,
-                published_at_ms: Some(q2_2024_end + 30 * day_ms),
+                published_at_ms: None,
                 public_visible_ts_ms: 0,
                 eps_ttm: Some(5_400.0),
                 eps_yoy_pct: Some(22.5),
@@ -4429,7 +4942,7 @@ mod tests {
                 source: "unit_test".to_owned(),
                 updated_at_ms: q2_2024_end,
             },
-            // Non-December FYE (`HSG` 09-30 Q3) -> +90d annual audit floor!
+            // Non-December FYE (`HSG` 09-30 Q3, unverified `published_at_ms: None` -> +90d annual audit floor!)
             PitQuarterlyFundamentalRecord {
                 exchange: "HOSE".to_owned(),
                 symbol: "HSG".to_owned(),
@@ -4437,7 +4950,7 @@ mod tests {
                 fiscal_quarter: 3,
                 fye_month: Some(9),
                 period_end_ms: q3_2024_end,
-                published_at_ms: Some(q3_2024_end + 30 * day_ms),
+                published_at_ms: None,
                 public_visible_ts_ms: 0,
                 eps_ttm: Some(820.0),
                 eps_yoy_pct: Some(15.0),
@@ -4537,6 +5050,48 @@ mod tests {
         assert!(
             !app.has_missing_pit_fundamentals_from_seed(&seed_ro)
                 .unwrap()
+        );
+
+        // Verify Tier-1 authenticated `published_at_ms` (+25d Q4 unlocks at +25d, 2019-12-01..02 rejected -> +90d,
+        // +500d delayed Vietcap `publicDate` allowed up to +730d while VNDirect `createdDate` capped at +365d):
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(
+                q4_2024_end,
+                4,
+                12,
+                Some(q4_2024_end + 25 * day_ms),
+            ),
+            q4_2024_end + 25 * day_ms,
+            "Authentic +25d Q4 filing must unlock at +25d instead of +90d"
+        );
+        let q4_2018_end = 1_546_214_400_000_i64; // 2018-12-31
+        let mig_2019_12_01 = 1_575_195_300_000_i64; // 2019-12-01 10:15:00 UTC
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye(q4_2018_end, 4, 12, Some(mig_2019_12_01),),
+            q4_2018_end + 90 * day_ms,
+            "VNDirect 2019-12-01..02 migration timestamp must fall back to +90d statutory lag"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye_and_auth(
+                q4_2024_end,
+                4,
+                12,
+                Some(q4_2024_end + 500 * day_ms),
+                false,
+            ),
+            q4_2024_end + 90 * day_ms,
+            "VNDirect createdDate/modifiedDate > +365d must fall back to statutory lag"
+        );
+        assert_eq!(
+            compute_pit_public_visible_ts_ms_with_fye_and_auth(
+                q4_2024_end,
+                4,
+                12,
+                Some(q4_2024_end + 500 * day_ms),
+                true,
+            ),
+            q4_2024_end + 500 * day_ms,
+            "Authentic Vietcap publicDate up to +730d must be respected for suspended-audit late filings"
         );
     }
 
