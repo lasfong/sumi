@@ -228,8 +228,17 @@ pub fn upgrade_and_seed_market_store(
     } else {
         maybe_auto_hydrate_bundled_pit_bctc(store)?
     };
+    let _ = store.consolidate_migrated_vn_venues(None);
     let _ = store.heal_post_dividend_spliced_series();
     Ok((merged_rows, pit_upserted))
+}
+
+/// Computes the exact `15:05:00 ICT` (`08:05:00 UTC`) post-close Unix millisecond cutoff
+/// for the Vietnam trading session day represented by `target_session_ms`.
+#[must_use]
+pub fn vn_session_close_1505_ict_ms(target_session_ms: i64) -> i64 {
+    let ict_day = (target_session_ms + 7 * 3_600_000).div_euclid(86_400_000);
+    ict_day.saturating_mul(86_400_000) + (8 * 3_600 + 5 * 60) * 1_000
 }
 
 fn resolve_scope_equity_candidates(
@@ -377,6 +386,25 @@ fn resolve_scope_equity_candidates(
 pub async fn run_vn_eod_sync_pipeline<P, F>(
     service: &MarketDataService<P>,
     cfg: &EodSyncConfig,
+    on_progress: F,
+) -> Result<EodSyncReport>
+where
+    P: MarketDataProvider + 'static,
+    F: FnMut(EodSyncProgress) + Send,
+{
+    run_vn_eod_sync_pipeline_at_ms(
+        service,
+        cfg,
+        chrono::Utc::now().timestamp_millis(),
+        on_progress,
+    )
+    .await
+}
+
+async fn run_vn_eod_sync_pipeline_at_ms<P, F>(
+    service: &MarketDataService<P>,
+    cfg: &EodSyncConfig,
+    now_ms: i64,
     mut on_progress: F,
 ) -> Result<EodSyncReport>
 where
@@ -400,16 +428,17 @@ where
     let chunk_size = cfg.batch_chunk_size.clamp(1, 60);
     let max_symbols = cfg.max_symbols.clamp(1, 2_500);
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
     let (expected_session_date, expected_session_ms) =
         latest_expected_vn_trading_session_ms(now_ms);
 
-    // 1. Master Clock First: `HOSE:VNINDEX`, `HOSE:VN30`, `HNX:HNXINDEX`, `HNX:VN30F1!` (`Adjustment::Splits`,
-    //    plus symmetric `Adjustment::Unadjusted` mirror for `HNX:VN30F1!`).
+    // 1. Master Clock First: `HOSE:VNINDEX`, `HOSE:VN30`, `HNX:HNXINDEX`, `UPCOM:UPCOMINDEX`, `HNX:VN30F1!`
+    //    (`Adjustment::Splits`, plus symmetric `Adjustment::Unadjusted` mirror for `HNX:VN30F1!`).
+    //    Any master index with `< 1,000` cached `1D Splits` bars (`!reached_start`) is deep-backfilled (`4,500` bars, 2012–2026).
     let master_indices: Vec<SymbolKey> = [
         ("HOSE", "VNINDEX"),
         ("HOSE", "VN30"),
         ("HNX", "HNXINDEX"),
+        ("UPCOM", "UPCOMINDEX"),
         ("HNX", "VN30F1!"),
     ]
     .into_iter()
@@ -430,15 +459,67 @@ where
         done: false,
     });
 
-    let master_batch = service
-        .sync_batch(&master_indices, Interval::D1, Adjustment::Splits, num_bars)
-        .await;
+    let store = service.store().clone();
+    let (deep_master_indices, shallow_master_indices) = tokio::task::spawn_blocking({
+        let st = store.clone();
+        let all_idx = master_indices.clone();
+        move || {
+            let mut deep = Vec::new();
+            let mut shallow = Vec::new();
+            for sk in all_idx {
+                let needs_deep = st
+                    .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))
+                    .ok()
+                    .flatten()
+                    .is_none_or(|m| m.bar_count < 1_000 && !m.reached_start);
+                if needs_deep {
+                    deep.push(sk);
+                } else {
+                    shallow.push(sk);
+                }
+            }
+            (deep, shallow)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| (master_indices.clone(), Vec::new()));
+
+    let mut master_batch = crate::types::BatchBarsResult {
+        successful: Vec::new(),
+        failed: Vec::new(),
+        elapsed_ms: 0,
+    };
+    if !shallow_master_indices.is_empty() {
+        let b = service
+            .sync_batch(
+                &shallow_master_indices,
+                Interval::D1,
+                Adjustment::Splits,
+                num_bars,
+            )
+            .await;
+        master_batch.successful.extend(b.successful);
+        master_batch.failed.extend(b.failed);
+        master_batch.elapsed_ms += b.elapsed_ms;
+    }
+    if !deep_master_indices.is_empty() {
+        let deep_bars = 4_500_usize.max(num_bars);
+        let b = service
+            .sync_batch(
+                &deep_master_indices,
+                Interval::D1,
+                Adjustment::Splits,
+                deep_bars,
+            )
+            .await;
+        master_batch.successful.extend(b.successful);
+        master_batch.failed.extend(b.failed);
+        master_batch.elapsed_ms += b.elapsed_ms;
+    }
     let master_clock_synced = master_batch
         .successful
         .iter()
         .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
-
-    let store = service.store().clone();
     if let Some((vn30f_key, vn30f_bars)) = master_batch
         .successful
         .iter()
@@ -480,16 +561,27 @@ where
     if need_catalog_refresh {
         match service.provider().list_vn_universe_symbols().await {
             Ok(discovered) if !discovered.is_empty() => {
+                let auth_venues: std::collections::HashMap<String, String> = discovered
+                    .iter()
+                    .filter(|s| matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM"))
+                    .map(|s| (s.symbol.to_ascii_uppercase(), s.exchange.clone()))
+                    .collect();
                 let st_cat = store.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || st_cat.upsert_symbols_bulk(&discovered))
-                        .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = st_cat.upsert_symbols_bulk(&discovered);
+                    let _ = st_cat.consolidate_migrated_vn_venues(Some(&auth_venues));
+                })
+                .await;
             }
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(error = %err, "optional VN universe catalog refresh skipped during EOD sync");
             }
         }
+    } else {
+        let st_mig = store.clone();
+        let _ = tokio::task::spawn_blocking(move || st_mig.consolidate_migrated_vn_venues(None))
+            .await;
     }
     let (vni_latest_ms, vn30_latest_ms) = tokio::task::spawn_blocking({
         let st = store.clone();
@@ -526,13 +618,28 @@ where
     } else {
         vni_latest_ms.map_or(expected_session_ms, |v| v.max(expected_session_ms))
     };
+    let target_close_1505_ict_ms = vn_session_close_1505_ict_ms(target_session_ms);
+    let post_close_1505_ready = now_ms >= target_close_1505_ict_ms;
 
     // 2. Plan stale `Adjustment::Splits` and `Adjustment::Unadjusted` targets across active VN cash equities
+    struct PlannedEodTargets {
+        candidate_equities: usize,
+        stale_splits: Vec<SymbolKey>,
+        stale_unadj: Vec<SymbolKey>,
+        one_session_splits_syms: std::collections::HashSet<String>,
+        one_session_unadj_syms: std::collections::HashSet<String>,
+    }
     let scope_for_plan = eff_scope.clone();
     let explicit_clone = cfg.explicit_tickers.clone();
-    let (candidate_equities, stale_splits, stale_unadj) = tokio::task::spawn_blocking({
+    let PlannedEodTargets {
+        candidate_equities,
+        mut stale_splits,
+        mut stale_unadj,
+        one_session_splits_syms,
+        one_session_unadj_syms,
+    } = tokio::task::spawn_blocking({
         let st = store.clone();
-        move || -> Result<(usize, Vec<SymbolKey>, Vec<SymbolKey>)> {
+        move || -> Result<PlannedEodTargets> {
             let cands =
                 resolve_scope_equity_candidates(&st, &scope_for_plan, explicit_clone.as_deref())?;
             let active_floor_ms = target_session_ms.saturating_sub(150 * 86_400_000);
@@ -546,15 +653,17 @@ where
                 latest_ms: i64,
                 need_splits: bool,
                 need_unadj: bool,
+                splits_missing_one: bool,
+                unadj_missing_one: bool,
             }
             let mut ranked = Vec::with_capacity(cands.len());
             for sk in cands {
-                let s_meta = st
-                    .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))?
-                    .map(|m| m.latest_ms);
-                let u_meta = st
-                    .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted))?
-                    .map(|m| m.latest_ms);
+                let s_meta_full =
+                    st.series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))?;
+                let u_meta_full =
+                    st.series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted))?;
+                let s_meta = s_meta_full.as_ref().map(|m| m.latest_ms);
+                let u_meta = u_meta_full.as_ref().map(|m| m.latest_ms);
                 let is_newly_discovered_catalog_sym = s_meta.is_none() && u_meta.is_none();
                 let is_active = is_explicit_watchlist
                     || is_newly_discovered_catalog_sym
@@ -564,13 +673,27 @@ where
                     // Skip long-delisted 2010–2022 shells (`> 150d` dormant) during live EOD sync!
                     continue;
                 }
-                let need_splits = match s_meta {
+                let s_missing = s_meta.map(|ts| count_missing_vn_sessions(ts, target_session_ms));
+                let u_missing = u_meta.map(|ts| count_missing_vn_sessions(ts, target_session_ms));
+
+                let s_already_checked_0vol = post_close_1505_ready
+                    && s_missing == Some(1)
+                    && s_meta_full
+                        .as_ref()
+                        .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
+                let u_already_checked_0vol = post_close_1505_ready
+                    && u_missing == Some(1)
+                    && u_meta_full
+                        .as_ref()
+                        .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
+
+                let need_splits = match s_missing {
                     None => true,
-                    Some(ts) => count_missing_vn_sessions(ts, target_session_ms) > 0,
+                    Some(m) => m > 0 && !s_already_checked_0vol,
                 };
-                let need_unadj = match u_meta {
+                let need_unadj = match u_missing {
                     None => true,
-                    Some(ts) => count_missing_vn_sessions(ts, target_session_ms) > 0,
+                    Some(m) => m > 0 && !u_already_checked_0vol,
                 };
                 let in_qmv60 = sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
                     .iter()
@@ -589,6 +712,8 @@ where
                     latest_ms,
                     need_splits,
                     need_unadj,
+                    splits_missing_one: s_missing == Some(1),
+                    unadj_missing_one: u_missing == Some(1),
                 });
             }
             ranked.sort_by(|a, b| {
@@ -602,19 +727,80 @@ where
 
             let mut s_out = Vec::new();
             let mut u_out = Vec::new();
+            let mut s_one = std::collections::HashSet::new();
+            let mut u_one = std::collections::HashSet::new();
             for r in ranked {
                 if r.need_splits {
+                    if r.splits_missing_one {
+                        s_one.insert(r.sk.symbol.clone());
+                    }
                     s_out.push(r.sk.clone());
                 }
                 if r.need_unadj {
+                    if r.unadj_missing_one {
+                        u_one.insert(r.sk.symbol.clone());
+                    }
                     u_out.push(r.sk);
                 }
             }
-            Ok((total_active, s_out, u_out))
+            Ok(PlannedEodTargets {
+                candidate_equities: total_active,
+                stale_splits: s_out,
+                stale_unadj: u_out,
+                one_session_splits_syms: s_one,
+                one_session_unadj_syms: u_one,
+            })
         }
     })
     .await
     .map_err(|e| DataError::Storage(format!("join error planning EOD targets: {e}")))??;
+
+    // 2B. Post-`15:05 ICT` 1-POST HTTP Preflight (`vietnam/scan`, ~150ms):
+    //     Only skips & stamps `series_meta.updated_at_ms = now_ms` when `now_ms >= target_close_1505_ict_ms`
+    //     AND `count_missing_vn_sessions == 1` AND `vietnam/scan` confirms `volume == 0 / null`.
+    //     Offline / HTTP failure falls back non-fatally to standard WebSocket sync.
+    if post_close_1505_ready && (!one_session_splits_syms.is_empty() || !one_session_unadj_syms.is_empty()) {
+        match service.provider().fetch_vn_zero_volume_symbols_preflight().await {
+            Ok(Some(zero_vol_syms)) if !zero_vol_syms.is_empty() => {
+                let mut stamp_keys = Vec::new();
+                stale_splits.retain(|sk| {
+                    if one_session_splits_syms.contains(&sk.symbol)
+                        && zero_vol_syms.contains(&sk.symbol)
+                    {
+                        stamp_keys.push(SeriesKey::new(sk, Interval::D1, Adjustment::Splits));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                stale_unadj.retain(|sk| {
+                    if one_session_unadj_syms.contains(&sk.symbol)
+                        && zero_vol_syms.contains(&sk.symbol)
+                    {
+                        stamp_keys.push(SeriesKey::new(sk, Interval::D1, Adjustment::Unadjusted));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !stamp_keys.is_empty() {
+                    let st_stamp = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st_stamp.stamp_series_meta_checked_at_ms_batch(&stamp_keys, now_ms)
+                    })
+                    .await;
+                    service.invalidate_ram_cache();
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "0-volume preflight skipped non-fatally; proceeding with standard WS sync"
+                );
+            }
+        }
+    }
 
     let total_steps = master_indices.len() + stale_splits.len() + stale_unadj.len();
     let mut completed = master_indices.len();
@@ -1245,5 +1431,321 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn eod_sync_zero_volume_preflight_respects_1505_ict_guard_and_offline_fallback() {
+        struct ZeroVolMockProvider {
+            calls: Mutex<Vec<(Vec<String>, Adjustment, usize)>>,
+            latest_ts_ms: i64,
+            preflight_mode: Mutex<Option<std::result::Result<Vec<String>, &'static str>>>,
+        }
+
+        #[async_trait]
+        impl MarketDataProvider for ZeroVolMockProvider {
+            async fn search_symbols(
+                &self,
+                _q: &str,
+                _ex: Option<&str>,
+                _lim: usize,
+            ) -> Result<Vec<SymbolSearchResult>> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve_symbol(&self, symbol: &SymbolKey) -> Result<ResolvedSymbol> {
+                Ok(ResolvedSymbol::from_cafef_vn_ticker(
+                    &symbol.exchange,
+                    &symbol.symbol,
+                    symbol.symbol == "VNINDEX"
+                        || symbol.symbol == "VN30"
+                        || symbol.symbol == "HNXINDEX"
+                        || symbol.symbol == "UPCOMINDEX",
+                ))
+            }
+
+            async fn fetch_history(
+                &self,
+                _series: &SeriesKey,
+                _num_bars: usize,
+                _from_ms: Option<i64>,
+            ) -> Result<HistoryFetchOutput> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn fetch_history_batch(
+                &self,
+                symbols: &[SymbolKey],
+                _interval: Interval,
+                adjustment: Adjustment,
+                num_bars: usize,
+            ) -> BatchBarsResult {
+                self.calls.lock().unwrap().push((
+                    symbols.iter().map(SymbolKey::ticker).collect(),
+                    adjustment,
+                    num_bars,
+                ));
+                let successful = symbols
+                    .iter()
+                    .map(|sk| {
+                        // Simulate real TradingView behavior: 0-volume stock `VCA` produces NO new bar today!
+                        let ts = if sk.symbol == "VCA" {
+                            self.latest_ts_ms - 86_400_000
+                        } else {
+                            self.latest_ts_ms
+                        };
+                        (sk.clone(), vec![OhlcvBar::new(ts, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 10_000.0)])
+                    })
+                    .collect();
+                BatchBarsResult {
+                    successful,
+                    failed: Vec::new(),
+                    elapsed_ms: 2,
+                }
+            }
+
+            async fn subscribe_bars(&self, _key: SeriesKey) -> Result<BarSubscription> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn subscribe_quotes(&self, _symbols: Vec<SymbolKey>) -> Result<QuoteSubscription> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn fetch_vn_zero_volume_symbols_preflight(
+                &self,
+            ) -> Result<Option<std::collections::HashSet<String>>> {
+                match self.preflight_mode.lock().unwrap().clone() {
+                    None => Ok(None),
+                    Some(Ok(list)) => Ok(Some(list.into_iter().collect())),
+                    Some(Err(msg)) => Err(DataError::Provider(msg.to_owned())),
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("eod_0vol_guard.db")).unwrap();
+
+        // Pick a Wednesday session (`2026-12-16`):
+        // - `prev_session_ms` = Tuesday `2026-12-15 00:00:00 UTC` (missing == 1 session)
+        // - `two_sessions_ago_ms` = Monday `2026-12-14 00:00:00 UTC` (missing == 2 sessions)
+        let wed_day_start_ms = sumi_core::data::days_from_civil(2026, 12, 16) * 86_400_000;
+        let tue_day_start_ms = wed_day_start_ms - 86_400_000;
+        let mon_day_start_ms = wed_day_start_ms - 2 * 86_400_000;
+        let close_1505_ms = vn_session_close_1505_ict_ms(wed_day_start_ms);
+        let morning_1030_ict_ms = close_1505_ms - (4 * 3_600_000 + 35 * 60_000);
+        let post_close_1525_ict_ms = close_1505_ms + 20 * 60_000;
+        let post_close_1600_ict_ms = close_1505_ms + 55 * 60_000;
+
+        // Seed `VNINDEX` with >= 1,000 bars so shallow master clock path is exercised alongside deep `VN30` (`10` bars)!
+        let vni_sk = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let vni_bars: Vec<OhlcvBar> = (0..1_050_i64)
+            .map(|i| {
+                let ts = tue_day_start_ms - (1_049 - i) * 86_400_000;
+                OhlcvBar::new(ts, 1_250.0, 1_260.0, 1_240.0, 1_255.0, 500_000_000.0)
+            })
+            .collect();
+        let vn30_sk = SymbolKey::new("HOSE", "VN30").unwrap();
+        let vn30_short = vec![OhlcvBar::new(
+            tue_day_start_ms,
+            1_320.0,
+            1_330.0,
+            1_315.0,
+            1_325.0,
+            200_000_000.0,
+        )];
+
+        // `HOSE:VCA` is 1 session behind (`tue`) and `0-volume` today;
+        // `UPCOM:TWO` is 2 sessions behind (`mon`) and `0-volume` today (MUST NOT be skipped because missing == 2!).
+        let vca_sk = SymbolKey::new("HOSE", "VCA").unwrap();
+        let two_sk = SymbolKey::new("UPCOM", "TWO").unwrap();
+        store
+            .bulk_import_series_and_symbols(
+                &[
+                    (
+                        SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                        vni_bars,
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&vn30_sk, Interval::D1, Adjustment::Splits),
+                        vn30_short,
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits),
+                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Unadjusted),
+                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&two_sk, Interval::D1, Adjustment::Splits),
+                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&two_sk, Interval::D1, Adjustment::Unadjusted),
+                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                ],
+                &[
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VNINDEX", true),
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VN30", true),
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VCA", false),
+                    ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "TWO", false),
+                ],
+                false,
+            )
+            .unwrap();
+        // Force `VCA` `updated_at_ms` back to Tuesday so it looks freshly synced as of yesterday close
+        store
+            .stamp_series_meta_checked_at_ms_batch(
+                &[
+                    SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits),
+                    SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Unadjusted),
+                ],
+                tue_day_start_ms + 9 * 3_600_000,
+            )
+            .unwrap();
+
+        let provider = Arc::new(ZeroVolMockProvider {
+            calls: Mutex::new(Vec::new()),
+            latest_ts_ms: wed_day_start_ms,
+            preflight_mode: Mutex::new(Some(Ok(vec!["VCA".to_owned(), "TWO".to_owned()]))),
+        });
+        let svc =
+            MarketDataService::new(Arc::clone(&provider), store.clone(), CachePolicy::default());
+        let cfg = EodSyncConfig {
+            include_pit_bctc_check: false,
+            ..EodSyncConfig::default()
+        };
+
+        // Case 1: Morning `10:30 ICT` (`now_ms < 15:05 ICT`): MUST NOT skip `VCA` (also verifies deep 4_500 backfill on VN30 & UPCOMINDEX)!
+        let _ = run_vn_eod_sync_pipeline_at_ms(&svc, &cfg, morning_1030_ict_ms, |_| {})
+            .await
+            .unwrap();
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|(syms, _, n)| syms.contains(&"HOSE:VN30".to_owned())
+                    && syms.contains(&"UPCOM:UPCOMINDEX".to_owned())
+                    && *n >= 4_500),
+                "HOSE:VN30 (<1000 bars) and UPCOM:UPCOMINDEX (0 bars) must deep-backfill 4500 bars: {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|(syms, adj, _)| syms.contains(&"HOSE:VCA".to_owned())
+                        && *adj == Adjustment::Splits),
+                "Morning run (< 15:05 ICT) must NEVER skip VCA via 0-volume stamp"
+            );
+        }
+
+        // Re-reset `TWO` back to Monday (`missing == 2`) for post-close test
+        {
+            let conn = store.clone();
+            drop(conn);
+        }
+        // Reset `VCA` `updated_at_ms` < `close_1505_ms` (note: `VCA` still has `latest_ms == tue_day_start_ms` -> `missing == 1`)
+        let tmp2 = tempfile::tempdir().unwrap();
+        let store2 = SqliteMarketStore::open(tmp2.path().join("eod_0vol_postclose.db")).unwrap();
+        store2
+            .bulk_import_series_and_symbols(
+                &[
+                    (
+                        SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                        vec![OhlcvBar::new(wed_day_start_ms, 1_255.0, 1_265.0, 1_250.0, 1_260.0, 500_000_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits),
+                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Unadjusted),
+                        vec![OhlcvBar::new(tue_day_start_ms, 15_000.0, 15_200.0, 14_900.0, 15_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&two_sk, Interval::D1, Adjustment::Splits),
+                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&two_sk, Interval::D1, Adjustment::Unadjusted),
+                        vec![OhlcvBar::new(mon_day_start_ms, 12_000.0, 12_200.0, 11_900.0, 12_000.0, 1_000.0)],
+                        "tradingview".to_owned(),
+                    ),
+                ],
+                &[
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VNINDEX", true),
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VCA", false),
+                    ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "TWO", false),
+                ],
+                true,
+            )
+            .unwrap();
+        // Set initial `updated_at_ms` of `VCA` & `TWO` in `store2` via raw SQLite back to Tuesday!
+        {
+            let c = rusqlite::Connection::open(tmp2.path().join("eod_0vol_postclose.db")).unwrap();
+            c.execute(
+                "UPDATE series_meta SET updated_at_ms = ?1 WHERE symbol IN ('VCA', 'TWO')",
+                rusqlite::params![tue_day_start_ms + 9 * 3_600_000],
+            )
+            .unwrap();
+        }
+
+        provider.calls.lock().unwrap().clear();
+        let svc2 =
+            MarketDataService::new(Arc::clone(&provider), store2.clone(), CachePolicy::default());
+
+        // Case 2: Post-close `15:25 ICT` (`>= 15:05 ICT`): `VCA` (`missing == 1`, `0-volume`) MUST skip WS & stamp `updated_at_ms`,
+        // while `TWO` (`missing == 2`) MUST still be synced via WS!
+        let _ = run_vn_eod_sync_pipeline_at_ms(&svc2, &cfg, post_close_1525_ict_ms, |_| {})
+            .await
+            .unwrap();
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|(syms, _, _)| syms.contains(&"HOSE:VCA".to_owned())),
+                "Post-close 15:25 ICT must skip 0-volume VCA (`0` WS calls): {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|(syms, _, _)| syms.contains(&"UPCOM:TWO".to_owned())),
+                "Symbol missing >= 2 sessions (`UPCOM:TWO`) must NEVER be skipped by 0-volume preflight"
+            );
+        }
+        let vca_meta = store2
+            .series_meta(&SeriesKey::new(&vca_sk, Interval::D1, Adjustment::Splits))
+            .unwrap()
+            .unwrap();
+        assert_eq!(vca_meta.updated_at_ms, post_close_1525_ict_ms);
+
+        // Case 3: Repeat run at `16:00 ICT` even with offline preflight failure (`Err`): `VCA` stays skipped via stamped `updated_at_ms >= 15:05 ICT`
+        // AND preflight error does not fail the pipeline!
+        *provider.preflight_mode.lock().unwrap() = Some(Err("simulated network outage"));
+        provider.calls.lock().unwrap().clear();
+        let rep3 = run_vn_eod_sync_pipeline_at_ms(&svc2, &cfg, post_close_1600_ict_ms, |_| {})
+            .await
+            .unwrap();
+        assert!(rep3.master_clock_synced);
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|(syms, _, _)| syms.contains(&"HOSE:VCA".to_owned())),
+                "Repeat run at 16:00 ICT must skip VCA immediately via updated_at_ms >= 15:05 ICT"
+            );
+        }
     }
 }

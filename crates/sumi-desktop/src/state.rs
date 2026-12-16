@@ -663,6 +663,7 @@ fn maybe_auto_seed_cafef_from_roots(
                                 "auto-synced missing 1D series / PIT quarterly fundamentals from seed SQLite DB"
                             );
                             maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
+                            let _ = market_store.consolidate_migrated_vn_venues(None);
                             return;
                         }
                         Ok(_) => {}
@@ -700,6 +701,7 @@ fn maybe_auto_seed_cafef_from_roots(
             }
         }
         maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
+        let _ = market_store.consolidate_migrated_vn_venues(None);
         return;
     }
 
@@ -724,6 +726,7 @@ fn maybe_auto_seed_cafef_from_roots(
                         "auto-merged seeded SQLite market history into canonical SUMI_DATA_DIR database"
                     );
                     maybe_auto_seed_pit_bctc_csv_from_roots(market_store, roots);
+                    let _ = market_store.consolidate_migrated_vn_venues(None);
                     return;
                 }
                 Ok(_) => {}

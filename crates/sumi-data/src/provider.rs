@@ -189,4 +189,13 @@ pub trait MarketDataProvider: Send + Sync {
     async fn list_vn_universe_symbols(&self) -> Result<Vec<ResolvedSymbol>> {
         Ok(Vec::new())
     }
+
+    /// Optional single-POST HTTP preflight (`~150ms` against `scanner.tradingview.com/vietnam/scan`)
+    /// returning uppercase bare symbols (`"SYMBOL"`) whose reported session `volume` is `0` or `null`.
+    /// Defaults to `Ok(None)` on mock/offline providers so standard WebSocket sync runs unchanged.
+    async fn fetch_vn_zero_volume_symbols_preflight(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        Ok(None)
+    }
 }

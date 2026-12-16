@@ -280,6 +280,7 @@ impl TradingViewFeed {
             ("UPCOM", MarketType::Stocks(StocksType::All)),
             ("HOSE", MarketType::Indices),
             ("HNX", MarketType::Indices),
+            ("UPCOM", MarketType::Indices),
             ("HNX", MarketType::Futures),
         ] {
             let _permit = self.rate_limiter.acquire().await;
@@ -783,6 +784,79 @@ impl MarketDataProvider for TradingViewFeed {
 
     async fn list_vn_universe_symbols(&self) -> Result<Vec<ResolvedSymbol>> {
         TradingViewFeed::list_vn_universe_symbols(self).await
+    }
+
+    async fn fetch_vn_zero_volume_symbols_preflight(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+            .build()
+            .map_err(|e| DataError::Provider(format!("preflight http client init: {e}")))?;
+        let body = serde_json::json!({
+            "columns": ["name", "close", "volume"],
+            "range": [0, 2500]
+        });
+        let resp = match client
+            .post("https://scanner.tradingview.com/vietnam/scan")
+            .header("Origin", "https://www.tradingview.com")
+            .header("Referer", "https://www.tradingview.com/")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::debug!(
+                    status = %r.status(),
+                    "vietnam/scan 0-volume preflight returned non-2xx; falling back to WS"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "vietnam/scan 0-volume preflight unavailable; falling back to WS"
+                );
+                return Ok(None);
+            }
+        };
+        let payload: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "vietnam/scan 0-volume preflight invalid JSON; falling back to WS"
+                );
+                return Ok(None);
+            }
+        };
+        let Some(items) = payload.get("data").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut zero_vol = std::collections::HashSet::new();
+        for item in items {
+            let Some(d) = item.get("d").and_then(Value::as_array) else {
+                continue;
+            };
+            let Some(name) = d.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let sym = name
+                .trim()
+                .rsplit_once(':')
+                .map_or(name.trim(), |(_, s)| s.trim())
+                .to_ascii_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            let vol_opt = d.get(2).and_then(Value::as_f64);
+            if vol_opt.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                zero_vol.insert(sym);
+            }
+        }
+        Ok(Some(zero_vol))
     }
 }
 

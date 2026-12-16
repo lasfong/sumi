@@ -580,7 +580,24 @@ impl SqliteMarketStore {
     /// already caches `15m`/`1h` intraday series or extra live tickers while still lacking `HOSE:BSR`
     /// (`splits`) or historical `2010–2016` delisted `PIT` symbols.
     pub fn has_missing_d1_series_from_seed(&self, seed_ro: &Self) -> Result<bool> {
-        let cur_map: std::collections::HashMap<(String, String, String), i64> = {
+        let bucket_key = |ex: &str, sym: &str, adj: &str| -> (String, String, String) {
+            let ex_up = normalize_exchange_alias(ex);
+            let sym_up = sym.trim().to_ascii_uppercase();
+            let adj_low = adj.trim().to_ascii_lowercase();
+            let is_vn_cash_eq = matches!(ex_up.as_str(), "HOSE" | "HNX" | "UPCOM")
+                && !ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
+                && !sym_up.starts_with("VN30")
+                && !sym_up.ends_with("F1!");
+            if is_vn_cash_eq {
+                ("VN_EQ".to_owned(), sym_up, adj_low)
+            } else {
+                (ex_up, sym_up, adj_low)
+            }
+        };
+
+        let mut cur_map: std::collections::HashMap<(String, String, String), i64> =
+            std::collections::HashMap::new();
+        {
             let conn = self
                 .conn
                 .lock()
@@ -588,18 +605,17 @@ impl SqliteMarketStore {
             let mut stmt = conn.prepare(
                 "SELECT exchange, symbol, adjustment, bar_count FROM series_meta WHERE interval = '1D'",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    (
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ),
-                    r.get::<_, i64>(3)?,
-                ))
-            })?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let ex: String = r.get(0)?;
+                let sym: String = r.get(1)?;
+                let adj: String = r.get(2)?;
+                let cnt: i64 = r.get(3)?;
+                let k = bucket_key(&ex, &sym, &adj);
+                let entry = cur_map.entry(k).or_insert(0);
+                *entry = (*entry).max(cnt);
+            }
+        }
 
         let seed_conn = seed_ro
             .conn
@@ -610,13 +626,12 @@ impl SqliteMarketStore {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let key = (
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            );
+            let ex: String = r.get(0)?;
+            let sym: String = r.get(1)?;
+            let adj: String = r.get(2)?;
             let seed_bars: i64 = r.get(3)?;
-            let cur_bars = cur_map.get(&key).copied().unwrap_or(0);
+            let k = bucket_key(&ex, &sym, &adj);
+            let cur_bars = cur_map.get(&k).copied().unwrap_or(0);
             if seed_bars > cur_bars {
                 return Ok(true);
             }
@@ -1062,6 +1077,487 @@ impl SqliteMarketStore {
             params![sym, canon_ex],
         )?;
         Ok(deleted)
+    }
+
+    /// Batch-stamps `series_meta.updated_at_ms = checked_at_ms` inside a single SQLite transaction
+    /// for active VN series confirmed to have `0` trading volume on `expected_session_date` post-`15:05 ICT`.
+    pub fn stamp_series_meta_checked_at_ms_batch(
+        &self,
+        keys: &[SeriesKey],
+        checked_at_ms: i64,
+    ) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let tx = conn.transaction()?;
+        let mut updated = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                UPDATE series_meta
+                SET updated_at_ms = MAX(updated_at_ms, ?5)
+                WHERE exchange = ?1 AND symbol = ?2 AND interval = ?3 AND adjustment = ?4
+                "#,
+            )?;
+            for k in keys {
+                updated += stmt.execute(params![
+                    &k.exchange,
+                    &k.symbol,
+                    k.interval.as_str(),
+                    k.adjustment.as_str(),
+                    checked_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Generalized Canonical Venue Migration:
+    /// Scans all Vietnam cash-equity tickers (`HOSE / HNX / UPCOM`) that appear on `>= 2` exchanges
+    /// across `symbols`, `series_meta`, `bars`, or `symbol_pit_quarterly_fundamentals` (not hardcoded to `BSR`),
+    /// stitches pre-migration `1D` `Splits` and `Unadjusted` history onto the canonical newest venue `E_new`
+    /// with reverse-chronological boundary split adjustment, merges `symbols` + `symbol_pit_quarterly_fundamentals`,
+    /// and purges legacy `(E_old, symbol)` rows.
+    pub fn consolidate_migrated_vn_venues(
+        &self,
+        authoritative_venues: Option<&HashMap<String, String>>,
+    ) -> Result<usize> {
+        #[inline]
+        fn ict_civil_day(ts_ms: i64) -> i64 {
+            (ts_ms + 7 * 3_600_000).div_euclid(86_400_000)
+        }
+        #[inline]
+        fn ex_rank(ex: &str) -> u8 {
+            match ex {
+                "HOSE" => 3,
+                "HNX" => 2,
+                "UPCOM" => 1,
+                _ => 0,
+            }
+        }
+        #[inline]
+        fn is_vn_cash_equity_symbol(sym: &str) -> bool {
+            !sym.is_empty()
+                && !ResolvedSymbol::is_vn_market_index_symbol(sym)
+                && !sym.starts_with("VN30")
+                && !sym.ends_with("F1!")
+                && !crate::cafef_importer::is_vn_covered_warrant_ticker(sym)
+                && !crate::cafef_importer::is_vn_etf_or_fund_ticker(sym)
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+
+        // Fast read-only scan for symbols appearing on >= 2 distinct VN exchanges (`0` write when clean).
+        let multi_venue_syms: Vec<String> = {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT sym
+                FROM (
+                    SELECT UPPER(symbol) AS sym, exchange AS ex FROM symbols WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                    UNION
+                    SELECT UPPER(symbol) AS sym, exchange AS ex FROM series_meta WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                    UNION
+                    SELECT UPPER(symbol) AS sym, exchange AS ex FROM symbol_pit_quarterly_fundamentals WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                )
+                GROUP BY sym
+                HAVING COUNT(DISTINCT ex) >= 2
+                ORDER BY sym ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for item in rows {
+                let s = item?;
+                if is_vn_cash_equity_symbol(&s) {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        if multi_venue_syms.is_empty() {
+            return Ok(0);
+        }
+
+        Self::ensure_pit_quarterly_funda_columns(&conn)?;
+        let tx = conn.transaction()?;
+        let fallback_canon_map = Self::resolve_canonical_vn_exchange_map_on_conn(&tx)?;
+        let mut consolidated_count = 0_usize;
+
+        for sym in multi_venue_syms {
+            let canon_ex: String = if let Some(auth_ex) = authoritative_venues
+                .and_then(|m| m.get(&sym))
+                .map(|s| normalize_exchange_alias(s))
+                .filter(|s| matches!(s.as_str(), "HOSE" | "HNX" | "UPCOM"))
+            {
+                auth_ex
+            } else {
+                // Determine canonical newest venue from `1D` bar watermarks (`MAX(timestamp_ms)`), tie-broken by `HOSE > HNX > UPCOM`.
+                let mut best: Option<(i64, u8, String)> = None;
+                {
+                    let mut b_stmt = tx.prepare(
+                        r#"
+                        SELECT exchange, MAX(timestamp_ms)
+                        FROM bars
+                        WHERE symbol = ?1
+                          AND exchange IN ('HOSE', 'HNX', 'UPCOM')
+                          AND interval = '1D'
+                        GROUP BY exchange
+                        "#,
+                    )?;
+                    let rows = b_stmt.query_map(params![&sym], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    for item in rows {
+                        let (ex, max_ts) = item?;
+                        let rk = (max_ts, ex_rank(&ex));
+                        if best.as_ref().is_none_or(|(b_ts, b_rk, _)| (*b_ts, *b_rk) < rk) {
+                            best = Some((rk.0, rk.1, ex));
+                        }
+                    }
+                }
+                if let Some((_, _, ex)) = best {
+                    ex
+                } else if let Some(ex) = fallback_canon_map.get(&sym) {
+                    ex.clone()
+                } else {
+                    continue;
+                }
+            };
+
+            let load_d1_bars = |ex: &str, adj: &str| -> Result<Vec<OhlcvBar>> {
+                let mut st = tx.prepare_cached(
+                    r#"
+                    SELECT timestamp_ms, open, high, low, close, volume, turnover
+                    FROM bars
+                    WHERE exchange = ?1 AND symbol = ?2 AND interval = '1D' AND adjustment = ?3
+                    ORDER BY timestamp_ms ASC
+                    "#,
+                )?;
+                collect_bars(&mut st, params![ex, &sym, adj])
+            };
+
+            // Stitch `1D` `unadjusted` first so `1D` `splits` can leverage the full stitched `unadj_by_day` plane!
+            for adj in [Adjustment::Unadjusted, Adjustment::Splits] {
+                let adj_str = adj.as_str();
+                let mut accumulated = load_d1_bars(&canon_ex, adj_str)?;
+                let mut legacy_segments: Vec<(String, Vec<OhlcvBar>, i64)> = Vec::new();
+                for ex in ["HOSE", "HNX", "UPCOM"] {
+                    if ex == canon_ex {
+                        continue;
+                    }
+                    let seg = load_d1_bars(ex, adj_str)?;
+                    if let Some(last_ts) = seg.last().map(|b| b.timestamp) {
+                        legacy_segments.push((ex.to_owned(), seg, last_ts));
+                    }
+                }
+                if legacy_segments.is_empty() {
+                    continue;
+                }
+                legacy_segments.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+                let mut unadj_by_day: std::collections::BTreeMap<i64, f64> =
+                    if adj == Adjustment::Splits {
+                        load_d1_bars(&canon_ex, Adjustment::Unadjusted.as_str())?
+                            .into_iter()
+                            .filter(|u| u.close > 1e-6)
+                            .map(|u| (ict_civil_day(u.timestamp), u.close))
+                            .collect()
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
+
+                let mut newly_prepended: Vec<OhlcvBar> = Vec::new();
+                for (other_ex, other_bars, _) in legacy_segments {
+                    if accumulated.is_empty() {
+                        newly_prepended.extend(other_bars.iter().cloned());
+                        accumulated = other_bars;
+                        continue;
+                    }
+                    let earliest_cur = &accumulated[0];
+                    let earliest_cur_ts = earliest_cur.timestamp;
+                    let earliest_cur_day = ict_civil_day(earliest_cur_ts);
+
+                    let cur_days_map: std::collections::BTreeMap<i64, f64> =
+                        if adj == Adjustment::Splits {
+                            accumulated
+                                .iter()
+                                .take(60)
+                                .filter(|b| b.close > 1e-6)
+                                .map(|b| (ict_civil_day(b.timestamp), b.close))
+                                .collect()
+                        } else {
+                            std::collections::BTreeMap::new()
+                        };
+                    let k_cur_boundary: Option<f64> =
+                        if adj == Adjustment::Splits && earliest_cur.close > 1e-6 {
+                            unadj_by_day
+                                .get(&earliest_cur_day)
+                                .map(|&u_close| earliest_cur.close / u_close)
+                                .filter(|k| k.is_finite() && (0.005..=50.0).contains(k))
+                        } else {
+                            None
+                        };
+                    let other_unadj_map: std::collections::BTreeMap<i64, f64> =
+                        if adj == Adjustment::Splits {
+                            load_d1_bars(&other_ex, Adjustment::Unadjusted.as_str())?
+                                .into_iter()
+                                .filter(|u| u.close > 1e-6)
+                                .map(|u| (ict_civil_day(u.timestamp), u.close))
+                                .collect()
+                        } else {
+                            std::collections::BTreeMap::new()
+                        };
+
+                    let mut scale = 1.0_f64;
+                    if adj == Adjustment::Splits {
+                        let overlap_scale = other_bars.iter().rev().find_map(|b| {
+                            if b.close <= 1e-6 {
+                                return None;
+                            }
+                            let d = ict_civil_day(b.timestamp);
+                            cur_days_map.get(&d).map(|&c_close| c_close / b.close)
+                        });
+                        if let Some(ov) =
+                            overlap_scale.filter(|s| s.is_finite() && (0.01..=100.0).contains(s))
+                        {
+                            scale = ov;
+                        } else if let Some(last_pre) = other_bars.iter().rfind(|b| {
+                            ict_civil_day(b.timestamp) < earliest_cur_day && b.close > 1e-6
+                        }) {
+                            let last_pre_day = ict_civil_day(last_pre.timestamp);
+                            let dual_k_scale = k_cur_boundary.and_then(|k_cur| {
+                                other_unadj_map.get(&last_pre_day).map(|&u_close| {
+                                    let k_leg = last_pre.close / u_close;
+                                    if k_leg > 1e-6 { k_cur / k_leg } else { 1.0 }
+                                })
+                            });
+                            if let Some(dk) =
+                                dual_k_scale.filter(|s| s.is_finite() && (0.01..=100.0).contains(s))
+                            {
+                                scale = dk;
+                            } else if (earliest_cur_day - last_pre_day) <= 45
+                                && earliest_cur.open > 1e-6
+                            {
+                                let r = earliest_cur.open / last_pre.close;
+                                if r.is_finite()
+                                    && (0.02..=50.0).contains(&r)
+                                    && !(0.78..=1.28).contains(&r)
+                                {
+                                    scale = r;
+                                }
+                            }
+                        }
+                    }
+
+                    let apply_scale = (scale - 1.0).abs() > 1e-4 && scale > 0.0;
+                    let mut prepended: Vec<OhlcvBar> = Vec::new();
+                    for mut b in other_bars {
+                        let b_day = ict_civil_day(b.timestamp);
+                        if b.timestamp < earliest_cur_ts && b_day < earliest_cur_day {
+                            if apply_scale {
+                                b.open *= scale;
+                                b.high *= scale;
+                                b.low *= scale;
+                                b.close *= scale;
+                                b.volume /= scale;
+                            }
+                            if let Some(&u_c) = other_unadj_map.get(&b_day) {
+                                unadj_by_day.entry(b_day).or_insert(u_c);
+                            }
+                            prepended.push(b);
+                        }
+                    }
+                    if !prepended.is_empty() {
+                        prepended.sort_by_key(|b| b.timestamp);
+                        prepended.dedup_by_key(|b| ict_civil_day(b.timestamp));
+                        newly_prepended.extend(prepended.iter().cloned());
+                        prepended.extend(accumulated);
+                        accumulated = prepended;
+                    }
+                }
+
+                if !newly_prepended.is_empty() {
+                    let mut ins_stmt = tx.prepare(
+                        r#"
+                        INSERT OR IGNORE INTO bars (
+                            exchange, symbol, interval, adjustment, timestamp_ms,
+                            open, high, low, close, volume, turnover
+                        ) VALUES (?1, ?2, '1D', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        "#,
+                    )?;
+                    for b in &newly_prepended {
+                        ins_stmt.execute(params![
+                            &canon_ex,
+                            &sym,
+                            adj_str,
+                            b.timestamp,
+                            b.open,
+                            b.high,
+                            b.low,
+                            b.close,
+                            b.volume,
+                            b.turnover,
+                        ])?;
+                    }
+                }
+
+                // Recompute `series_meta` for `(canon_ex, sym, '1D', adj_str)` whenever bars exist.
+                let agg: Option<(i64, i64, i64)> = tx.query_row(
+                    r#"
+                    SELECT MIN(timestamp_ms), MAX(timestamp_ms), COUNT(*)
+                    FROM bars
+                    WHERE exchange = ?1 AND symbol = ?2 AND interval = '1D' AND adjustment = ?3
+                    "#,
+                    params![&canon_ex, &sym, adj_str],
+                    |r| {
+                        let cnt: i64 = r.get(2)?;
+                        if cnt == 0 {
+                            Ok(None)
+                        } else {
+                            Ok(Some((r.get(0)?, r.get(1)?, cnt)))
+                        }
+                    },
+                )?;
+                if let Some((earliest_ms, latest_ms, bar_count)) = agg {
+                    let (max_reached, max_updated): (i64, i64) = tx
+                        .query_row(
+                            r#"
+                            SELECT COALESCE(MAX(reached_start), 1), COALESCE(MAX(updated_at_ms), 0)
+                            FROM series_meta
+                            WHERE symbol = ?1
+                              AND exchange IN ('HOSE', 'HNX', 'UPCOM')
+                              AND interval = '1D'
+                              AND adjustment = ?2
+                            "#,
+                            params![&sym, adj_str],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap_or((1, 0));
+                    tx.execute(
+                        r#"
+                        INSERT INTO series_meta (
+                            exchange, symbol, interval, adjustment,
+                            earliest_ms, latest_ms, bar_count, reached_start, source, updated_at_ms
+                        ) VALUES (?1, ?2, '1D', ?3, ?4, ?5, ?6, ?7, 'venue_migrated', ?8)
+                        ON CONFLICT(exchange, symbol, interval, adjustment) DO UPDATE SET
+                            earliest_ms   = excluded.earliest_ms,
+                            latest_ms     = excluded.latest_ms,
+                            bar_count     = excluded.bar_count,
+                            reached_start = MAX(series_meta.reached_start, excluded.reached_start),
+                            updated_at_ms = MAX(series_meta.updated_at_ms, excluded.updated_at_ms)
+                        "#,
+                        params![
+                            &canon_ex,
+                            &sym,
+                            adj_str,
+                            earliest_ms,
+                            latest_ms,
+                            bar_count,
+                            max_reached,
+                            max_updated,
+                        ],
+                    )?;
+                }
+            }
+
+            // Ensure `(canon_ex, sym)` exists in `symbols` (preserving any ICB metadata from legacy row).
+            let canon_sym_json: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT metadata_json, updated_at_ms FROM symbols WHERE exchange = ?1 AND symbol = ?2",
+                    params![&canon_ex, &sym],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let legacy_sym_json: Option<(String, i64)> = tx
+                .query_row(
+                    r#"
+                    SELECT metadata_json, updated_at_ms
+                    FROM symbols
+                    WHERE symbol = ?1
+                      AND exchange IN ('HOSE', 'HNX', 'UPCOM')
+                      AND exchange != ?2
+                    ORDER BY updated_at_ms DESC
+                    LIMIT 1
+                    "#,
+                    params![&sym, &canon_ex],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match (canon_sym_json, legacy_sym_json) {
+                (None, Some((leg_json, leg_upd))) => {
+                    let mut parsed = serde_json::from_str::<ResolvedSymbol>(&leg_json)
+                        .unwrap_or_else(|_| {
+                            ResolvedSymbol::from_cafef_vn_ticker(&canon_ex, &sym, false)
+                        });
+                    parsed.exchange = canon_ex.clone();
+                    parsed.ticker = format!("{canon_ex}:{sym}");
+                    let json = serde_json::to_string(&parsed)?;
+                    tx.execute(
+                        r#"
+                        INSERT OR REPLACE INTO symbols (
+                            exchange, symbol, ticker, description, market_type, currency, metadata_json, updated_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        "#,
+                        params![
+                            &canon_ex,
+                            &sym,
+                            &parsed.ticker,
+                            &parsed.description,
+                            &parsed.market_type,
+                            &parsed.currency,
+                            &json,
+                            leg_upd,
+                        ],
+                    )?;
+                }
+                (Some((cur_json, cur_upd)), Some((leg_json, leg_upd))) => {
+                    if let (Ok(mut cur_sym), Ok(leg_sym)) = (
+                        serde_json::from_str::<ResolvedSymbol>(&cur_json),
+                        serde_json::from_str::<ResolvedSymbol>(&leg_json),
+                    ) && cur_sym.icb_code.is_none()
+                        && leg_sym.icb_code.is_some()
+                    {
+                        cur_sym.icb_code = leg_sym.icb_code;
+                        cur_sym.icb_name = leg_sym.icb_name;
+                        cur_sym.qmv_sector = leg_sym.qmv_sector;
+                        cur_sym.qmv_sector_group = leg_sym.qmv_sector_group;
+                        let json = serde_json::to_string(&cur_sym)?;
+                        tx.execute(
+                            "UPDATE symbols SET metadata_json = ?3, updated_at_ms = ?4 WHERE exchange = ?1 AND symbol = ?2",
+                            params![&canon_ex, &sym, &json, cur_upd.max(leg_upd)],
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+
+            // Consolidate 59-column PIT BCTC onto `(canon_ex, sym)` and delete `(E_old, sym)` rows across all tables!
+            let _ = Self::consolidate_symbol_pit_exchange_on_conn(&tx, &sym, &canon_ex)?;
+            tx.execute(
+                "DELETE FROM bars WHERE symbol = ?1 AND exchange IN ('HOSE', 'HNX', 'UPCOM') AND exchange != ?2",
+                params![&sym, &canon_ex],
+            )?;
+            tx.execute(
+                "DELETE FROM series_meta WHERE symbol = ?1 AND exchange IN ('HOSE', 'HNX', 'UPCOM') AND exchange != ?2",
+                params![&sym, &canon_ex],
+            )?;
+            tx.execute(
+                "DELETE FROM symbols WHERE symbol = ?1 AND exchange IN ('HOSE', 'HNX', 'UPCOM') AND exchange != ?2",
+                params![&sym, &canon_ex],
+            )?;
+            consolidated_count += 1;
+        }
+
+        tx.commit()?;
+        Ok(consolidated_count)
     }
 
     /// One-time idempotent data-integrity migration (v1 -> v2):
@@ -2836,18 +3332,54 @@ impl SqliteMarketStore {
     /// Returns `true` when `seed_ro` holds more `symbol_pit_quarterly_fundamentals` records than `self`
     /// or holds upgraded `IAS-33` `dilution_pct` / raw VAS lookback columns absent from `self`.
     pub fn has_missing_pit_fundamentals_from_seed(&self, seed_ro: &Self) -> Result<bool> {
-        let cur_cnt = self.count_pit_quarterly_fundamentals()?;
-        let seed_cnt = seed_ro.count_pit_quarterly_fundamentals()?;
+        let count_distinct = |store: &Self, extra_where: &str| -> Result<usize> {
+            let conn = store
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            let has_tbl: Option<i32> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_tbl.is_none() {
+                return Ok(0);
+            }
+            if !extra_where.is_empty() {
+                let col_check = if extra_where.contains("dilution_pct") {
+                    Some("dilution_pct")
+                } else if extra_where.contains("equity_vnd") {
+                    Some("equity_vnd")
+                } else {
+                    None
+                };
+                if let Some(col) = col_check
+                    && !table_has_column(&conn, "main", "symbol_pit_quarterly_fundamentals", col)?
+                {
+                    return Ok(0);
+                }
+            }
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT UPPER(symbol), fiscal_year, fiscal_quarter FROM symbol_pit_quarterly_fundamentals {extra_where})"
+            );
+            let n: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
+            Ok(n.max(0) as usize)
+        };
+
+        let cur_cnt = count_distinct(self, "")?;
+        let seed_cnt = count_distinct(seed_ro, "")?;
         if seed_cnt > cur_cnt {
             return Ok(true);
         }
-        let cur_dil = self.count_pit_fundamentals_with_dilution()?;
-        let seed_dil = seed_ro.count_pit_fundamentals_with_dilution()?;
+        let cur_dil = count_distinct(self, "WHERE dilution_pct IS NOT NULL")?;
+        let seed_dil = count_distinct(seed_ro, "WHERE dilution_pct IS NOT NULL")?;
         if seed_dil > cur_dil {
             return Ok(true);
         }
-        let cur_raw = self.count_pit_fundamentals_with_raw_vas()?;
-        let seed_raw = seed_ro.count_pit_fundamentals_with_raw_vas()?;
+        let cur_raw = count_distinct(self, "WHERE equity_vnd IS NOT NULL")?;
+        let seed_raw = count_distinct(seed_ro, "WHERE equity_vnd IS NOT NULL")?;
         Ok(seed_raw > cur_raw)
     }
 
@@ -3394,13 +3926,51 @@ impl SqliteMarketStore {
             };
 
             tx.execute(
-                "INSERT OR IGNORE INTO symbols SELECT * FROM seed_db.symbols",
+                r#"
+                INSERT OR IGNORE INTO symbols
+                SELECT * FROM seed_db.symbols s
+                WHERE NOT (
+                    s.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                    AND EXISTS (
+                        SELECT 1 FROM main.symbols m
+                        WHERE m.symbol = s.symbol
+                          AND m.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                          AND m.exchange != s.exchange
+                    )
+                )
+                "#,
                 [],
             )?;
-            let inserted_bars =
-                tx.execute("INSERT OR IGNORE INTO bars SELECT * FROM seed_db.bars", [])?;
+            let inserted_bars = tx.execute(
+                r#"
+                INSERT OR IGNORE INTO bars
+                SELECT * FROM seed_db.bars s
+                WHERE NOT (
+                    s.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                    AND EXISTS (
+                        SELECT 1 FROM main.series_meta m
+                        WHERE m.symbol = s.symbol
+                          AND m.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                          AND m.exchange != s.exchange
+                    )
+                )
+                "#,
+                [],
+            )?;
             tx.execute(
-                "INSERT OR IGNORE INTO series_meta SELECT * FROM seed_db.series_meta",
+                r#"
+                INSERT OR IGNORE INTO series_meta
+                SELECT * FROM seed_db.series_meta s
+                WHERE NOT (
+                    s.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                    AND EXISTS (
+                        SELECT 1 FROM main.series_meta m
+                        WHERE m.symbol = s.symbol
+                          AND m.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                          AND m.exchange != s.exchange
+                    )
+                )
+                "#,
                 [],
             )?;
             let seed_has_pit_funda: Option<i32> = tx
@@ -3469,7 +4039,15 @@ impl SqliteMarketStore {
                         eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct, source, updated_at_ms,
                         {extra_cols_csv}
                     )
-                    SELECT exchange, symbol, fiscal_year, fiscal_quarter, {s_fye}, period_end_ms,
+                    SELECT COALESCE(
+                               (SELECT m.exchange FROM main.symbols m
+                                WHERE m.symbol = seed_db.symbol_pit_quarterly_fundamentals.symbol
+                                  AND m.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                                ORDER BY CASE m.exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 ELSE 1 END DESC
+                                LIMIT 1),
+                               exchange
+                           ),
+                           symbol, fiscal_year, fiscal_quarter, {s_fye}, period_end_ms,
                            published_at_ms, public_visible_ts_ms,
                            {s_eq}, {s_cc}, {s_sp}, {s_npp}, {s_npt},
                            eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {s_dil}, source, updated_at_ms,
@@ -3567,6 +4145,8 @@ impl SqliteMarketStore {
         })();
 
         let _ = conn.execute("DETACH DATABASE seed_db", []);
+        drop(conn);
+        let _ = self.consolidate_migrated_vn_venues(None);
         merge_result
     }
 
@@ -5617,5 +6197,206 @@ mod tests {
         );
         assert_eq!(resolved.qmv_sector.as_deref(), Some("CONSTRUCTION_STEEL"));
         assert_eq!(resolved.qmv_sector_group.as_deref(), Some("GROUP_1"));
+    }
+
+    #[test]
+    fn canonical_venue_migration_stitches_splits_chain_consolidates_pit_bctc_and_blocks_seed_zombie_resurrection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_path = tmp.path().join("app_market.db");
+        let seed_path = tmp.path().join("seed_market.db");
+        let app = SqliteMarketStore::open(&app_path).unwrap();
+        let seed = SqliteMarketStore::open(&seed_path).unwrap();
+
+        let day_ms = 86_400_000_i64;
+        let t1 = 1_704_153_600_000_i64; // 2024-01-02
+        let t2 = t1 + day_ms;           // 2024-01-03
+        let t3 = t1 + 30 * day_ms;      // post-migration on HOSE
+        let t4 = t3 + day_ms;
+
+        // 1. Seed `UPCOM:BSR` AND `HNX:VNMIG` (generalized non-BSR migrated ticker with a 2:1 post-migration split!)
+        for (old_ex, new_ex, sym, post_split_factor) in [
+            ("UPCOM", "HOSE", "BSR", 1.0_f64),
+            ("HNX", "HOSE", "VNMIG", 0.5_f64),
+        ] {
+            app.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker(old_ex, sym, false))
+                .unwrap();
+            app.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker(new_ex, sym, false))
+                .unwrap();
+
+            let old_sk = SymbolKey::new(old_ex, sym).unwrap();
+            let new_sk = SymbolKey::new(new_ex, sym).unwrap();
+
+            // Pre-migration bars on `old_ex`: raw price = 20,000 VND
+            let old_bars = vec![
+                OhlcvBar::new(t1, 19_800.0, 20_200.0, 19_600.0, 20_000.0, 1_000_000.0),
+                OhlcvBar::new(t2, 20_000.0, 20_400.0, 19_900.0, 20_200.0, 1_200_000.0),
+            ];
+            app.upsert_bars(
+                &SeriesKey::new(&old_sk, Interval::D1, Adjustment::Unadjusted),
+                &old_bars,
+                "cafef_raw",
+                Some(true),
+            )
+            .unwrap();
+            app.upsert_bars(
+                &SeriesKey::new(&old_sk, Interval::D1, Adjustment::Splits),
+                &old_bars,
+                "cafef_adjusted",
+                Some(true),
+            )
+            .unwrap();
+
+            // Post-migration bars on `new_ex`: Unadjusted raw = 21,000 VND; Splits = 21,000 * post_split_factor
+            let new_unadj = vec![
+                OhlcvBar::new(t3, 20_800.0, 21_200.0, 20_600.0, 21_000.0, 2_000_000.0),
+                OhlcvBar::new(t4, 21_000.0, 21_500.0, 20_900.0, 21_400.0, 2_100_000.0),
+            ];
+            let new_splits: Vec<OhlcvBar> = new_unadj
+                .iter()
+                .map(|b| {
+                    OhlcvBar::new(
+                        b.timestamp,
+                        b.open * post_split_factor,
+                        b.high * post_split_factor,
+                        b.low * post_split_factor,
+                        b.close * post_split_factor,
+                        b.volume / post_split_factor,
+                    )
+                })
+                .collect();
+            app.upsert_bars(
+                &SeriesKey::new(&new_sk, Interval::D1, Adjustment::Unadjusted),
+                &new_unadj,
+                "tradingview",
+                Some(false),
+            )
+            .unwrap();
+            app.upsert_bars(
+                &SeriesKey::new(&new_sk, Interval::D1, Adjustment::Splits),
+                &new_splits,
+                "tradingview",
+                Some(false),
+            )
+            .unwrap();
+
+            // Force legacy PIT BCTC row under `old_ex` via raw SQL to simulate CSV/legacy seed
+            {
+                let conn = app.conn.lock().unwrap();
+                conn.execute(
+                    r#"
+                    INSERT INTO symbol_pit_quarterly_fundamentals (
+                        exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                        published_at_ms, public_visible_ts_ms, eps_ttm, roe_pct, source, updated_at_ms
+                    ) VALUES (?1, ?2, 2024, 3, 12, ?3, NULL, ?4, 2100.0, 14.5, 'legacy_seed', ?3)
+                    "#,
+                    params![old_ex, sym, t2, t2 + 45 * day_ms],
+                )
+                .unwrap();
+            }
+
+            // Also put `old_ex` (`UPCOM:BSR`, `HNX:VNMIG`) into `seed` DB to attack Zombie Resurrection!
+            seed.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker(old_ex, sym, false))
+                .unwrap();
+            seed.upsert_bars(
+                &SeriesKey::new(&old_sk, Interval::D1, Adjustment::Splits),
+                &old_bars,
+                "cafef_adjusted",
+                Some(true),
+            )
+            .unwrap();
+            {
+                let s_conn = seed.conn.lock().unwrap();
+                s_conn
+                    .execute(
+                        r#"
+                        INSERT INTO symbol_pit_quarterly_fundamentals (
+                            exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
+                            published_at_ms, public_visible_ts_ms, eps_ttm, roe_pct, source, updated_at_ms
+                        ) VALUES (?1, ?2, 2024, 3, 12, ?3, NULL, ?4, 2100.0, 14.5, 'legacy_seed', ?3)
+                        "#,
+                        params![old_ex, sym, t2, t2 + 45 * day_ms],
+                    )
+                    .unwrap();
+            }
+        }
+        drop(seed);
+
+        // 2. Run generalized venue consolidation: both `BSR` and `VNMIG` must be migrated!
+        let migrated = app.consolidate_migrated_vn_venues(None).unwrap();
+        assert_eq!(migrated, 2);
+
+        // Verify `UPCOM:BSR` and `HNX:VNMIG` are completely gone while `HOSE:BSR` & `HOSE:VNMIG` hold 4 stitched bars!
+        let upcom_bsr = SymbolKey::new("UPCOM", "BSR").unwrap();
+        let hose_bsr = SymbolKey::new("HOSE", "BSR").unwrap();
+        assert!(app.get_symbol(&upcom_bsr).unwrap().is_none());
+        assert_eq!(
+            app.query_bars(
+                &SeriesKey::new(&upcom_bsr, Interval::D1, Adjustment::Splits),
+                BarQueryMode::Init,
+                10
+            )
+            .unwrap()
+            .bars
+            .len(),
+            0
+        );
+        assert_eq!(
+            app.query_bars(
+                &SeriesKey::new(&hose_bsr, Interval::D1, Adjustment::Splits),
+                BarQueryMode::Init,
+                10
+            )
+            .unwrap()
+            .bars
+            .len(),
+            4
+        );
+
+        // Verify `HOSE:VNMIG` scaled pre-migration `t1` Splits close `20,000 -> 10,000` (2:1 post-migration split!)
+        // while keeping `t1` Unadjusted raw close at `20,000`!
+        let hose_vnmig = SymbolKey::new("HOSE", "VNMIG").unwrap();
+        let vnmig_splits = app
+            .query_bars(
+                &SeriesKey::new(&hose_vnmig, Interval::D1, Adjustment::Splits),
+                BarQueryMode::Init,
+                10,
+            )
+            .unwrap()
+            .bars;
+        let vnmig_unadj = app
+            .query_bars(
+                &SeriesKey::new(&hose_vnmig, Interval::D1, Adjustment::Unadjusted),
+                BarQueryMode::Init,
+                10,
+            )
+            .unwrap()
+            .bars;
+        assert_eq!(vnmig_splits.len(), 4);
+        assert!((vnmig_splits[0].close - 10_000.0).abs() < 1e-6);
+        assert!((vnmig_splits[0].volume - 2_000_000.0).abs() < 1e-3);
+        assert!((vnmig_unadj[0].close - 20_000.0).abs() < 1e-6);
+
+        // Verify PIT BCTC rows are re-keyed to `HOSE` with zero `(UPCOM/HNX)` duplicates
+        let bsr_pit = app
+            .query_pit_quarterly_fundamentals_at("BSR", t4 + 90 * day_ms)
+            .unwrap();
+        assert_eq!(bsr_pit.len(), 1);
+        assert_eq!(bsr_pit[0].exchange, "HOSE");
+
+        // 3. Anti-Resurrection Proof: checking & merging `seed` (which holds `UPCOM:BSR` & `HNX:VNMIG`)
+        // MUST report `false` for missing series/fundamentals AND MUST NOT resurrect `UPCOM:BSR` or `HNX:VNMIG`!
+        let seed_ro = SqliteMarketStore::open_readonly(&seed_path).unwrap();
+        assert!(!app.has_missing_d1_series_from_seed(&seed_ro).unwrap());
+        assert!(!app.has_missing_pit_fundamentals_from_seed(&seed_ro).unwrap());
+        drop(seed_ro);
+
+        let _ = app.merge_from_sqlite_path(&seed_path).unwrap();
+        assert!(app.get_symbol(&upcom_bsr).unwrap().is_none());
+        assert!(
+            app.get_symbol(&SymbolKey::new("HNX", "VNMIG").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(app.count_pit_quarterly_fundamentals().unwrap(), 2);
     }
 }

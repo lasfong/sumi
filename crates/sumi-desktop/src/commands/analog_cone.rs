@@ -726,15 +726,17 @@ mod tests {
 
     #[test]
     fn real_vn_market_db_query_latency_under_2ms_readonly() {
-        let maybe_db = crate::state::workspace_ancestor_dirs()
-            .into_iter()
-            .map(|root| root.join("data/cache/sumi_market.db"))
-            .find(|p| p.exists());
-        let Some(db_path) = maybe_db else {
+        let candidate = std::env::var("SUMI_MARKET_DB")
+            .ok()
+            .map(|s| std::path::PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| sumi_data::sumi_data_dir().join("sumi_market.db"));
+        if !candidate.is_file() {
             return;
-        };
+        }
+        let db_path = candidate;
 
-        // Strictly read-only immutable connection — NEVER mutates `data/cache/sumi_market.db`!
+        // Strictly read-only immutable connection — NEVER mutates `sumi_market.db`!
         let conn = sumi_data::open_sqlite_readonly_zero_mutation(&db_path, 3_000).unwrap();
 
         let mut stmt = conn

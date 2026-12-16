@@ -19,7 +19,7 @@ pub const SEALED_EQUITY_HOLDOUT_START_MS: i64 = 1_735_689_600_000;
 /// Minimum calendar holdout span (`180` days) for `15m / 1H / 4H / 1D` derivatives when series span permits.
 const MIN_DERIVATIVES_HOLDOUT_DAYS_MS: i64 = 180 * 86_400_000;
 
-/// Resolves default `sumi_market.db` path (`explicit --db` > `SUMI_MARKET_DB` > primary `sumi_data_dir()/sumi_market.db` (`~/.local/share/sumi/sumi_market.db`) > workspace `sumi/data/cache/sumi_market.db`).
+/// Resolves default `sumi_market.db` path (`explicit --db` > `SUMI_MARKET_DB` > primary `sumi_data_dir()/sumi_market.db` (`~/.local/share/sumi/sumi_market.db`)).
 #[must_use]
 pub fn resolve_market_db_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -31,15 +31,7 @@ pub fn resolve_market_db_path(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let primary = sumi_data_dir().join("sumi_market.db");
-    if primary.is_file() || std::env::var_os("SUMI_DATA_DIR").is_some() {
-        return primary;
-    }
-    let ws_cache = PathBuf::from("/Users/mizuhara/workspace/sumi/data/cache/sumi_market.db");
-    if ws_cache.is_file() {
-        return ws_cache;
-    }
-    primary
+    sumi_data_dir().join("sumi_market.db")
 }
 
 /// Parses `"YYYY-MM-DD"` into UTC start-of-day milliseconds (`00:00:00.000Z`).
