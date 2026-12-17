@@ -1085,7 +1085,7 @@ pub fn decumulate_ytd_cash_flows_for_symbol_rows(rows: &mut [PitThreeStatementQu
 }
 
 fn enrich_bank_ttm_nim_on_quarter_map(q_map: &mut BTreeMap<(i32, u8), PitThreeStatementExtra>) {
-    let timeline: Vec<((i32, u8), i32, Option<f64>, Option<f64>)> = q_map
+    let timeline: Vec<_> = q_map
         .iter()
         .map(|(&(fy, fq), ex)| {
             (
