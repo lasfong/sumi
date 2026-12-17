@@ -633,22 +633,94 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             }
         }
     };
+    let db_stats_opt = store.stats().ok();
     drop(store);
 
     let use_qmv_real = parse_use_yumeko_qmv_real_flag(args);
-    let live_sim_opt = build_autonomous_trader_sim_from_store_with_options(
-        Some(&db_path),
-        sumi_core::scanner::PitQuarterConfig::default(),
+    let yumeko_mtime_ns = {
+        let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+        let p = bridge.sqlite_path();
+        let mut wal_os = p.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_p = PathBuf::from(wal_os);
+        let mt_main = std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0_u128, |d| d.as_nanos());
+        let mt_wal = std::fs::metadata(&wal_p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0_u128, |d| d.as_nanos());
+        mt_main.max(mt_wal)
+    };
+    let sim_cache_fingerprint = format!(
+        "v1|db={}|vni={:?}|series={}|bars={}|pit={}|cash_bits={}|qmv_flag={:?}|y_mtime={}",
+        db_path.display(),
+        sync_report.vnindex_latest_date,
+        db_stats_opt.as_ref().map_or(0, |s| s.total_series),
+        db_stats_opt.as_ref().map_or(0, |s| s.total_bars),
+        sync_report.total_pit_bctc_rows,
+        cash.to_bits(),
         use_qmv_real,
-    )
-    .ok()
-    .map(|sim| {
-        sim.run(&sumi_core::backtest::AutonomousSimConfig {
-            initial_cash_vnd: cash,
-            end_ymd: (2099, 12, 31),
-            ..sumi_core::backtest::AutonomousSimConfig::default()
-        })
-    });
+        yumeko_mtime_ns
+    );
+    let sim_cache_path = db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("t1_order_sheet_cache_v1.json");
+    let zero_data_delta = sync_report.splits_bars_written == 0
+        && sync_report.unadjusted_bars_written == 0
+        && sync_report.healed_post_dividend_bars == 0
+        && sync_report.pit_bctc_rows_upserted == 0;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct T1OrderSheetSimCache {
+        fingerprint: String,
+        report: sumi_core::backtest::AutonomousSimReport,
+    }
+
+    let cached_sim_opt = if zero_data_delta {
+        std::fs::read_to_string(&sim_cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<T1OrderSheetSimCache>(&raw).ok())
+            .filter(|c| c.fingerprint == sim_cache_fingerprint)
+            .map(|c| c.report)
+    } else {
+        None
+    };
+
+    let live_sim_opt = match cached_sim_opt {
+        Some(rep) => Some(rep),
+        None => {
+            let computed = build_autonomous_trader_sim_from_store_with_options(
+                Some(&db_path),
+                sumi_core::scanner::PitQuarterConfig::default(),
+                use_qmv_real,
+            )
+            .ok()
+            .map(|sim| {
+                sim.run(&sumi_core::backtest::AutonomousSimConfig {
+                    initial_cash_vnd: cash,
+                    end_ymd: (2099, 12, 31),
+                    ..sumi_core::backtest::AutonomousSimConfig::default()
+                })
+            });
+            if let Some(ref rep) = computed
+                && let Ok(serialized) = serde_json::to_string(&T1OrderSheetSimCache {
+                    fingerprint: sim_cache_fingerprint,
+                    report: rep.clone(),
+                })
+            {
+                let tmp_cache = sim_cache_path.with_extension("json.tmp");
+                if std::fs::write(&tmp_cache, serialized).is_ok() {
+                    let _ = std::fs::rename(&tmp_cache, &sim_cache_path);
+                }
+            }
+            computed
+        }
+    };
 
     if want_json {
         let payload = serde_json::json!({

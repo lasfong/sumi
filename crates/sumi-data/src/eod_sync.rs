@@ -869,9 +869,11 @@ where
     //     with mandatory `>= 50` active-on-`target_session_ms` CDN quorum guard:
     //     - Eliminates WS handshakes across ALL dormant stocks (`missing >= 1`) whenever `scan_day_utc_ms <= cached_latest_ms`,
     //       OR `missing == 1` with `volume == 0 / null`.
+    //     - Also skips delisted / non-TradingView shells absent from `vietnam/scan` when `is_complete_catalog` is `true`.
     //     - Falls back to `fetch_vn_zero_volume_symbols_preflight` (`missing == 1` only) when a mock provider
     //       returns `Ok(None)` from `fetch_vn_scan_activity_preflight`.
-    if post_close_1505_ready && (!splits_meta_by_sym.is_empty() || !unadj_meta_by_sym.is_empty()) {
+    let is_explicit_watchlist_scope = matches!(eff_scope.as_str(), "WATCHLIST" | "QMV30" | "QMV60");
+    if post_close_1505_ready && (!stale_splits.is_empty() || !stale_unadj.is_empty()) {
         match service.provider().fetch_vn_scan_activity_preflight().await {
             Ok(Some(snap)) => {
                 let active_on_target_count = snap.active_on_target_count(target_session_ms);
@@ -884,46 +886,72 @@ where
                 } else {
                     let mut stamp_keys = Vec::new();
                     stale_splits.retain(|sk| {
-                        if let Some(&(cached_latest_ms, _, missing)) =
-                            splits_meta_by_sym.get(&sk.symbol)
-                            && cached_latest_ms > 0
-                            && let Some(entry) = snap.latest_by_symbol.get(&sk.symbol)
-                        {
-                            let no_newer_bar = entry
-                                .bar_day_utc_ms
-                                .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
-                            let one_sess_zero_vol = missing == 1
-                                && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
-                            if no_newer_bar || one_sess_zero_vol {
+                        if let Some(entry) = snap.latest_by_symbol.get(&sk.symbol) {
+                            if let Some(&(cached_latest_ms, _, missing)) =
+                                splits_meta_by_sym.get(&sk.symbol)
+                                && cached_latest_ms > 0
+                            {
+                                let no_newer_bar = entry
+                                    .bar_day_utc_ms
+                                    .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                                let one_sess_zero_vol = missing == 1
+                                    && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
+                                if no_newer_bar || one_sess_zero_vol {
+                                    stamp_keys.push(SeriesKey::new(
+                                        sk,
+                                        Interval::D1,
+                                        Adjustment::Splits,
+                                    ));
+                                    return false;
+                                }
+                            }
+                        } else if snap.is_complete_catalog && !is_explicit_watchlist_scope {
+                            if splits_meta_by_sym
+                                .get(&sk.symbol)
+                                .is_some_and(|&(cached_latest_ms, _, _)| cached_latest_ms > 0)
+                            {
                                 stamp_keys.push(SeriesKey::new(
                                     sk,
                                     Interval::D1,
                                     Adjustment::Splits,
                                 ));
-                                return false;
                             }
+                            return false;
                         }
                         true
                     });
                     stale_unadj.retain(|sk| {
-                        if let Some(&(cached_latest_ms, _, missing)) =
-                            unadj_meta_by_sym.get(&sk.symbol)
-                            && cached_latest_ms > 0
-                            && let Some(entry) = snap.latest_by_symbol.get(&sk.symbol)
-                        {
-                            let no_newer_bar = entry
-                                .bar_day_utc_ms
-                                .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
-                            let one_sess_zero_vol = missing == 1
-                                && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
-                            if no_newer_bar || one_sess_zero_vol {
+                        if let Some(entry) = snap.latest_by_symbol.get(&sk.symbol) {
+                            if let Some(&(cached_latest_ms, _, missing)) =
+                                unadj_meta_by_sym.get(&sk.symbol)
+                                && cached_latest_ms > 0
+                            {
+                                let no_newer_bar = entry
+                                    .bar_day_utc_ms
+                                    .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                                let one_sess_zero_vol = missing == 1
+                                    && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
+                                if no_newer_bar || one_sess_zero_vol {
+                                    stamp_keys.push(SeriesKey::new(
+                                        sk,
+                                        Interval::D1,
+                                        Adjustment::Unadjusted,
+                                    ));
+                                    return false;
+                                }
+                            }
+                        } else if snap.is_complete_catalog && !is_explicit_watchlist_scope {
+                            if unadj_meta_by_sym
+                                .get(&sk.symbol)
+                                .is_some_and(|&(cached_latest_ms, _, _)| cached_latest_ms > 0)
+                            {
                                 stamp_keys.push(SeriesKey::new(
                                     sk,
                                     Interval::D1,
                                     Adjustment::Unadjusted,
                                 ));
-                                return false;
                             }
+                            return false;
                         }
                         true
                     });
@@ -2301,7 +2329,10 @@ mod tests {
         let provider = Arc::new(DeltaAndQuorumMockProvider {
             calls: Mutex::new(Vec::new()),
             target_ts_ms: wed_ms,
-            snap: Mutex::new(Some(VnScanPreflightSnapshot { latest_by_symbol })),
+            snap: Mutex::new(Some(VnScanPreflightSnapshot {
+                latest_by_symbol,
+                is_complete_catalog: true,
+            })),
             split_rescale_sym: "SSI",
         });
         let svc =

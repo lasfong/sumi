@@ -832,9 +832,15 @@ impl MarketDataProvider for TradingViewFeed {
                 return Ok(None);
             }
         };
+        let total_count = payload
+            .get("totalCount")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
         let Some(items) = payload.get("data").and_then(Value::as_array) else {
             return Ok(None);
         };
+        let is_complete_catalog = total_count
+            .is_some_and(|tc| (800..=2_500).contains(&tc) && items.len().saturating_add(10) >= tc);
         let mut latest_by_symbol = std::collections::HashMap::with_capacity(items.len());
         for item in items {
             let Some(d) = item.get("d").and_then(Value::as_array) else {
@@ -882,6 +888,7 @@ impl MarketDataProvider for TradingViewFeed {
         }
         Ok(Some(crate::provider::VnScanPreflightSnapshot {
             latest_by_symbol,
+            is_complete_catalog,
         }))
     }
 

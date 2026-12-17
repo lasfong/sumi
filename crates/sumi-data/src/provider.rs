@@ -156,6 +156,10 @@ pub struct VnScanPreflightEntry {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VnScanPreflightSnapshot {
     pub latest_by_symbol: std::collections::HashMap<String, VnScanPreflightEntry>,
+    /// `true` when `vietnam/scan` returned the unpaginated full active TradingView Vietnam catalog
+    /// (`totalCount >= 800 && totalCount <= 2500 && items.len() + 10 >= totalCount`), so non-watchlist
+    /// symbols absent from `latest_by_symbol` are known to be delisted / unresolvable on TradingView WS.
+    pub is_complete_catalog: bool,
 }
 
 impl VnScanPreflightSnapshot {
