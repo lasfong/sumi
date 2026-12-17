@@ -3480,7 +3480,21 @@ impl SqliteMarketStore {
                 .map(|b| b.timestamp)
                 .min()
                 .unwrap_or(prev_latest_ms);
-            if min_inc_ts > prev_latest_ms {
+            let max_inc_ts = bars
+                .iter()
+                .map(|b| b.timestamp)
+                .max()
+                .unwrap_or(prev_latest_ms);
+            // When `prev_latest_ms >= max_inc_ts` (e.g. finalizing today's earlier intraday partial bar
+            // with today's 15:05+ EOD close), compare strictly against prior closed sessions (`< max_inc_ts`)
+            // whenever incoming `bars` contains at least one prior session (`min_inc_ts < max_inc_ts`).
+            // Corporate actions (splits, bonus issues, >=10% special dividends) rescale prior bars `< max_inc_ts`.
+            let overlap_upper_ts = if prev_latest_ms >= max_inc_ts && min_inc_ts < max_inc_ts {
+                max_inc_ts.saturating_sub(1)
+            } else {
+                prev_latest_ms
+            };
+            if min_inc_ts > overlap_upper_ts {
                 refetch_full.push(sk.clone());
                 continue;
             }
@@ -3492,7 +3506,7 @@ impl SqliteMarketStore {
                     iv_str,
                     adj_str,
                     min_inc_ts,
-                    prev_latest_ms
+                    overlap_upper_ts
                 ],
                 |r| {
                     Ok((
@@ -3508,7 +3522,7 @@ impl SqliteMarketStore {
             }
             let mut matched_overlap = 0_usize;
             let mut mismatch = false;
-            for b in bars.iter().filter(|b| b.timestamp <= prev_latest_ms) {
+            for b in bars.iter().filter(|b| b.timestamp <= overlap_upper_ts) {
                 if let Some(&(db_open, db_close)) = db_map.get(&b.timestamp) {
                     matched_overlap += 1;
                     let close_rel = (b.close - db_close).abs() / db_close.abs().max(1.0);

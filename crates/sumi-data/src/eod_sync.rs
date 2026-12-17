@@ -785,13 +785,28 @@ where
                         .as_ref()
                         .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
 
+                let s_intraday_unfinalized = post_close_1505_ready
+                    && s_missing == Some(0)
+                    && s_meta_full.as_ref().is_some_and(|m| {
+                        m.latest_ms == target_session_ms
+                            && m.updated_at_ms >= target_session_ms
+                            && m.updated_at_ms < target_close_1505_ict_ms
+                    });
+                let u_intraday_unfinalized = post_close_1505_ready
+                    && u_missing == Some(0)
+                    && u_meta_full.as_ref().is_some_and(|m| {
+                        m.latest_ms == target_session_ms
+                            && m.updated_at_ms >= target_session_ms
+                            && m.updated_at_ms < target_close_1505_ict_ms
+                    });
+
                 let need_splits = match s_missing {
                     None => true,
-                    Some(m) => m > 0 && !s_already_checked_0vol,
+                    Some(m) => (m > 0 && !s_already_checked_0vol) || s_intraday_unfinalized,
                 };
                 let need_unadj = match u_missing {
                     None => true,
-                    Some(m) => m > 0 && !u_already_checked_0vol,
+                    Some(m) => (m > 0 && !u_already_checked_0vol) || u_intraday_unfinalized,
                 };
                 let in_qmv60 = sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
                     .iter()
@@ -805,13 +820,17 @@ where
                 };
                 let latest_ms = s_meta.or(u_meta).unwrap_or(0);
                 let splits_info = match (&s_meta_full, s_missing) {
-                    (Some(m), Some(miss)) if m.latest_ms > 0 && miss >= 1 => {
+                    (Some(m), Some(miss))
+                        if m.latest_ms > 0 && (miss >= 1 || s_intraday_unfinalized) =>
+                    {
                         Some((m.latest_ms, m.bar_count, miss))
                     }
                     _ => None,
                 };
                 let unadj_info = match (&u_meta_full, u_missing) {
-                    (Some(m), Some(miss)) if m.latest_ms > 0 && miss >= 1 => {
+                    (Some(m), Some(miss))
+                        if m.latest_ms > 0 && (miss >= 1 || u_intraday_unfinalized) =>
+                    {
                         Some((m.latest_ms, m.bar_count, miss))
                     }
                     _ => None,
@@ -891,9 +910,10 @@ where
                                 splits_meta_by_sym.get(&sk.symbol)
                                 && cached_latest_ms > 0
                             {
-                                let no_newer_bar = entry
-                                    .bar_day_utc_ms
-                                    .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                                let no_newer_bar = missing >= 1
+                                    && entry
+                                        .bar_day_utc_ms
+                                        .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
                                 let one_sess_zero_vol = missing == 1
                                     && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
                                 if no_newer_bar || one_sess_zero_vol {
@@ -926,9 +946,10 @@ where
                                 unadj_meta_by_sym.get(&sk.symbol)
                                 && cached_latest_ms > 0
                             {
-                                let no_newer_bar = entry
-                                    .bar_day_utc_ms
-                                    .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                                let no_newer_bar = missing >= 1
+                                    && entry
+                                        .bar_day_utc_ms
+                                        .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
                                 let one_sess_zero_vol = missing == 1
                                     && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
                                 if no_newer_bar || one_sess_zero_vol {
@@ -1041,13 +1062,12 @@ where
     }
 
     // 3A. Batch-sync `Adjustment::Splits` (`10`-bar overlap-guarded delta fast-path + full backfill)
+    let mut post_close_synced_keys: Vec<SeriesKey> = Vec::new();
     let (delta_splits, full_splits): (Vec<SymbolKey>, Vec<SymbolKey>) =
         stale_splits.into_iter().partition(|sk| {
             splits_meta_by_sym
                 .get(&sk.symbol)
-                .is_some_and(|&(_, bar_count, missing)| {
-                    bar_count >= 200 && (1..=5).contains(&missing)
-                })
+                .is_some_and(|&(_, bar_count, missing)| bar_count >= 200 && missing <= 5)
         });
     for (is_delta, group) in [(true, &delta_splits), (false, &full_splits)] {
         for chunk in group.chunks(chunk_size) {
@@ -1072,6 +1092,13 @@ where
                     splits_synced_symbols += 1;
                     splits_bars_written += bars.len();
                     touched_symbols.insert(sk.ticker());
+                    if post_close_1505_ready {
+                        post_close_synced_keys.push(SeriesKey::new(
+                            sk,
+                            Interval::D1,
+                            Adjustment::Splits,
+                        ));
+                    }
                 }
             }
             for (fk, _) in &batch.failed {
@@ -1099,9 +1126,7 @@ where
         stale_unadj.into_iter().partition(|sk| {
             unadj_meta_by_sym
                 .get(&sk.symbol)
-                .is_some_and(|&(_, bar_count, missing)| {
-                    bar_count >= 200 && (1..=5).contains(&missing)
-                })
+                .is_some_and(|&(_, bar_count, missing)| bar_count >= 200 && missing <= 5)
         });
     for (is_delta, group) in [(true, &delta_unadj), (false, &full_unadj)] {
         for chunk in group.chunks(chunk_size) {
@@ -1126,6 +1151,13 @@ where
                     unadjusted_synced_symbols += 1;
                     unadjusted_bars_written += bars.len();
                     touched_symbols.insert(sk.ticker());
+                    if post_close_1505_ready {
+                        post_close_synced_keys.push(SeriesKey::new(
+                            sk,
+                            Interval::D1,
+                            Adjustment::Unadjusted,
+                        ));
+                    }
                 }
             }
             for (fk, _) in &batch.failed {
@@ -1146,6 +1178,14 @@ where
                 done: false,
             });
         }
+    }
+    if !post_close_synced_keys.is_empty() {
+        let stamp_ts = now_ms.max(chrono::Utc::now().timestamp_millis());
+        let st_fin = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            st_fin.stamp_series_meta_checked_at_ms_batch(&post_close_synced_keys, stamp_ts)
+        })
+        .await;
     }
 
     // 4. Self-heal post-dividend check + optional `PIT BCTC` check
@@ -2395,5 +2435,81 @@ mod tests {
         let dec17_ms = sumi_core::data::days_from_civil(2026, 12, 17) * 86_400_000 + 8 * 3_600_000;
         // Empty table -> stale (>14d / None) -> true
         assert!(should_auto_sync_seasonal_pit_bctc(&store, dec17_ms));
+
+        // 7. Intraday-viewed equity (`10:30 ICT` partial bar `38_000.0` at `wed_ms`) MUST be finalized at `15:30 ICT`
+        //    via `10`-bar delta (`0` spurious `300`-bar refetch!) and then skipped (`0` WS calls) on repeat click:
+        let intraday_1030_ms = wed_ms + 3 * 3_600_000 + 30 * 60_000; // 10:30 ICT (03:30 UTC)
+        let mut fpt_intraday_bars = mk_hist(tue_ms, 220, 40_000.0);
+        fpt_intraday_bars.push(OhlcvBar::new(
+            wed_ms, 38_100.0, 38_500.0, 37_900.0, 38_000.0, 40_000.0,
+        ));
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits),
+                &fpt_intraday_bars,
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Unadjusted),
+                &fpt_intraday_bars,
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        {
+            let c = rusqlite::Connection::open(tmp.path().join("eod_delta_quorum.db")).unwrap();
+            c.execute(
+                "UPDATE series_meta SET updated_at_ms = ?1 WHERE symbol = 'FPT'",
+                rusqlite::params![intraday_1030_ms],
+            )
+            .unwrap();
+        }
+        svc.invalidate_ram_cache();
+        provider.calls.lock().unwrap().clear();
+        let rep_fin = run_vn_eod_sync_pipeline_at_ms(&svc, &cfg, post_close_ms, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(rep_fin.splits_synced_symbols, 1);
+        assert_eq!(rep_fin.unadjusted_synced_symbols, 1);
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|(syms, adj, n)| {
+                    syms.contains(&"HOSE:FPT".to_owned()) && *adj == Adjustment::Splits && *n == 10
+                }),
+                "Intraday-viewed HOSE:FPT must refresh via 10-bar delta at 15:30 ICT: {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|(syms, adj, n)| {
+                    syms.contains(&"HOSE:FPT".to_owned()) && *adj == Adjustment::Splits && *n >= 200
+                }),
+                "Intraday-viewed HOSE:FPT must NOT trigger spurious 300-bar refetch when prior days match: {calls:?}"
+            );
+        }
+        let finalized_fpt_last = store
+            .query_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits),
+                crate::types::BarQueryMode::Init,
+                2,
+            )
+            .unwrap()
+            .bars
+            .last()
+            .copied()
+            .unwrap();
+        assert!(
+            (finalized_fpt_last.close - 40_000.0).abs() < 1e-6,
+            "Post-close EOD sync must replace 10:30 ICT 38_000 partial close with 40_000 ATC close"
+        );
+        provider.calls.lock().unwrap().clear();
+        let rep_after_fin =
+            run_vn_eod_sync_pipeline_at_ms(&svc, &cfg, post_close_ms + 30 * 60_000, |_| {})
+                .await
+                .unwrap();
+        assert_eq!(rep_after_fin.splits_synced_symbols, 0);
+        assert_eq!(rep_after_fin.unadjusted_synced_symbols, 0);
     }
 }
