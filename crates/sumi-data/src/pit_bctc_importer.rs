@@ -2453,6 +2453,7 @@ pub async fn sync_pit_bctc_online(
     let now_ms = Utc::now().timestamp_millis();
     let upserted =
         store.upsert_full_pit_quarterly_fundamentals(&all_enriched_full, true, now_ms)?;
+    store.checkpoint_wal_passive();
 
     let manifest_path = cfg
         .out_csv_path

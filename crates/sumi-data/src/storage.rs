@@ -561,6 +561,15 @@ impl SqliteMarketStore {
         &self.db_path
     }
 
+    /// Flushes committed WAL frames (`< wal_autocheckpoint` tail) into the main SQLite file
+    /// non-blockingly (`PRAGMA wal_checkpoint(PASSIVE)`), so cross-process read-only / immutable
+    /// readers see newly synced rows immediately even when `Sumi.app` holds an idle connection.
+    pub fn checkpoint_wal_passive(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     /// Counts distinct cached series matching `adjustment` (e.g. verifying `Adjustment::Unadjusted`
     /// `CafeF Raw` face-value coverage alongside `Adjustment::Splits`).
     pub fn count_series_by_adjustment(&self, adjustment: Adjustment) -> Result<usize> {

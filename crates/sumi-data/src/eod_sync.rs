@@ -1194,6 +1194,12 @@ where
         .unwrap_or(total_pit_before_online);
     }
 
+    let _ = tokio::task::spawn_blocking({
+        let st = store.clone();
+        move || st.checkpoint_wal_passive()
+    })
+    .await;
+
     on_progress(EodSyncProgress {
         scope: eff_scope.clone(),
         phase: "done".to_owned(),
