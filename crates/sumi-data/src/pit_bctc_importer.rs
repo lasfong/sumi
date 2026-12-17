@@ -39,7 +39,7 @@ use crate::types::{ResolvedSymbol, normalize_exchange_alias};
 
 const DAY_MS: i64 = 86_400_000;
 
-/// Canonical 6-Shard VNDirect Finfo v4 `itemCode` dictionary (`< 7,000` rows/request in bulk mode,
+/// Canonical 8-Shard VNDirect Finfo v4 `itemCode` dictionary (`< 5,000` rows/request in bulk mode,
 /// `1:1` identical across `Doraemon == Sumi == Yumeko`).
 pub const VNDIRECT_SHARD_BS1_CODES: &[i32] =
     &[12700, 10000, 11000, 11100, 11200, 11300, 11310, 11400];
@@ -50,9 +50,8 @@ pub const VNDIRECT_SHARD_IS1_CODES: &[i32] = &[21001, 21000, 22100, 23100, 22110
 pub const VNDIRECT_SHARD_IS2_CODES: &[i32] = &[
     21500, 22500, 22510, 23800, 23500, 23003, 23000, 421900, 421701, 88888, 422900,
 ];
-pub const VNDIRECT_SHARD_CF1_CODES: &[i32] = &[
-    22230, 22509, 32000, 32100, 610006, 600118, 33000, 34000, 35000, 36000, 37000,
-];
+pub const VNDIRECT_SHARD_CF1A_CODES: &[i32] = &[22230, 22509, 32000, 32100, 610006, 600118];
+pub const VNDIRECT_SHARD_CF1B_CODES: &[i32] = &[33000, 34000, 35000, 36000, 37000];
 
 pub const VNDIRECT_BULK_SHARDS: &[&[i32]] = &[
     VNDIRECT_SHARD_BS1_CODES,
@@ -61,7 +60,8 @@ pub const VNDIRECT_BULK_SHARDS: &[&[i32]] = &[
     VNDIRECT_SHARD_BS3B_CODES,
     VNDIRECT_SHARD_IS1_CODES,
     VNDIRECT_SHARD_IS2_CODES,
-    VNDIRECT_SHARD_CF1_CODES,
+    VNDIRECT_SHARD_CF1A_CODES,
+    VNDIRECT_SHARD_CF1B_CODES,
 ];
 
 /// Canonical frozen CSV filename under `data/raw/bctc/`.
@@ -93,7 +93,7 @@ impl Default for PitBctcSyncConfig {
             to_year: 2026,
             out_csv_path: PathBuf::from("data/raw/bctc").join(DEFAULT_PIT_BCTC_CSV_FILENAME),
             enable_targeted_gap_fill: true,
-            max_gap_fill_symbols: 180,
+            max_gap_fill_symbols: 220,
             concurrency: 6,
         }
     }
@@ -398,8 +398,13 @@ impl PitThreeStatementQuarterRow {
     }
 
     pub fn merge_missing_from(&mut self, other: &Self) {
-        if self.base.published_at_ms.is_none() && other.base.published_at_ms.is_some() {
-            self.base.published_at_ms = other.base.published_at_ms;
+        let merged_pub = merge_earliest_valid_published_ms(
+            self.base.period_end_ms,
+            self.base.published_at_ms,
+            other.base.published_at_ms,
+        );
+        if merged_pub != self.base.published_at_ms {
+            self.base.published_at_ms = merged_pub;
             let is_auth =
                 self.base.source.contains("vietcap") || other.base.source.contains("vietcap");
             self.base.public_visible_ts_ms = compute_pit_public_visible_ts_ms_with_fye_and_auth(
@@ -512,7 +517,11 @@ pub fn splice_and_enrich_incremental_pit_bctc(
                 merged.share_premium_vnd = merged.share_premium_vnd.or(inc.share_premium_vnd);
                 merged.npat_parent_vnd = merged.npat_parent_vnd.or(inc.npat_parent_vnd);
                 merged.npat_total_vnd = merged.npat_total_vnd.or(inc.npat_total_vnd);
-                merged.published_at_ms = merged.published_at_ms.or(inc.published_at_ms);
+                merged.published_at_ms = merge_earliest_valid_published_ms(
+                    merged.period_end_ms,
+                    merged.published_at_ms,
+                    inc.published_at_ms,
+                );
             }
             timeline_map.insert((fy, fq), merged);
         }
@@ -536,7 +545,11 @@ pub fn splice_and_enrich_incremental_pit_bctc(
                 row.fye_month = sealed.fye_month;
                 row.period_end_ms = sealed.period_end_ms;
                 let is_auth = sealed.source.contains("vietcap") || row.source.contains("vietcap");
-                row.published_at_ms = sealed.published_at_ms.or(row.published_at_ms);
+                row.published_at_ms = merge_earliest_valid_published_ms(
+                    row.period_end_ms,
+                    sealed.published_at_ms,
+                    row.published_at_ms,
+                );
                 row.public_visible_ts_ms = compute_pit_public_visible_ts_ms_with_fye_and_auth(
                     row.period_end_ms,
                     row.fiscal_quarter,
@@ -590,7 +603,11 @@ pub fn merge_append_only_pit_csv_rows(
                 if !inc.exchange.trim().is_empty() {
                     ex.exchange = inc.exchange.clone();
                 }
-                ex.published_at_ms = ex.published_at_ms.or(inc.published_at_ms);
+                ex.published_at_ms = merge_earliest_valid_published_ms(
+                    ex.period_end_ms,
+                    ex.published_at_ms,
+                    inc.published_at_ms,
+                );
                 let is_auth = ex.source.contains("vietcap") || inc.source.contains("vietcap");
                 ex.public_visible_ts_ms = compute_pit_public_visible_ts_ms_with_fye_and_auth(
                     ex.period_end_ms,
@@ -925,27 +942,63 @@ pub fn classify_vndirect_consolidated_item(
     Some((kind, model_prio, item_prio, normalize_abs))
 }
 
-/// Extracts a genuine Point-in-Time disclosure timestamp from VNDirect `createdDate` / `modifiedDate`,
-/// filtering out VNDirect's `2019-12-01..02` historical DB migration timestamp, `< +3d` noise,
-/// and `> +365d` multi-year historical backfills.
+/// Returns `true` when `ts_ms` is a valid non-migration Point-in-Time disclosure timestamp
+/// within `[period_end_ms + 3d, period_end_ms + 730d]`.
+#[inline]
+fn is_valid_non_migration_published_ms(period_end_ms: i64, ts_ms: i64) -> bool {
+    let min_ms = period_end_ms.saturating_add(3 * DAY_MS);
+    let max_ms = period_end_ms.saturating_add(730 * DAY_MS);
+    !is_vndirect_db_migration_ts_ms(ts_ms) && ts_ms >= min_ms && ts_ms <= max_ms
+}
+
+/// Merges two candidate disclosure timestamps strictly via **`MIN`** over valid authentic
+/// non-migration filing timestamps (`[+3d, +730d]`, `!is_vndirect_db_migration_ts_ms`), so a
+/// `+88d` post-audit annual restatement NEVER overwrites an earlier `+24d` quarterly filing!
+#[inline]
+pub fn merge_earliest_valid_published_ms(
+    period_end_ms: i64,
+    cur: Option<i64>,
+    inc: Option<i64>,
+) -> Option<i64> {
+    let c_ok = cur.filter(|&t| is_valid_non_migration_published_ms(period_end_ms, t));
+    let i_ok = inc.filter(|&t| is_valid_non_migration_published_ms(period_end_ms, t));
+    match (c_ok, i_ok) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => cur.or(inc),
+    }
+}
+
+/// Extracts the earliest genuine Point-in-Time disclosure timestamp from VNDirect `publicDate` (`<= +730d`),
+/// `createdDate` (`<= +365d`), and `modifiedDate` (`<= +365d`), filtering out VNDirect's `2019-12-01..02`
+/// historical DB migration timestamp and `< +3d` noise.
 #[inline]
 fn sanitize_vndirect_published_ms(
     period_end_ms: i64,
+    public_date: Option<&str>,
     created_date: Option<&str>,
     modified_date: Option<&str>,
-) -> Option<i64> {
+) -> Option<(i64, bool)> {
     let min_ms = period_end_ms.saturating_add(3 * DAY_MS);
-    let max_ms = period_end_ms.saturating_add(365 * DAY_MS);
-    for raw in [created_date, modified_date] {
+    let mut best_ms: Option<i64> = None;
+    let mut any_auth = false;
+    for (raw, max_days, is_auth) in [
+        (public_date, 730_i64, true),
+        (created_date, 365_i64, false),
+        (modified_date, 365_i64, false),
+    ] {
+        let max_ms = period_end_ms.saturating_add(max_days * DAY_MS);
         if let Some(ts_ms) = raw.and_then(parse_date_prefix_ms)
             && !is_vndirect_db_migration_ts_ms(ts_ms)
             && ts_ms >= min_ms
             && ts_ms <= max_ms
         {
-            return Some(ts_ms);
+            any_auth |= is_auth;
+            best_ms = Some(best_ms.map_or(ts_ms, |cur| cur.min(ts_ms)));
         }
     }
-    None
+    best_ms.map(|ms| (ms, any_auth))
 }
 
 fn fiscal_year_and_quarter_for_fye_ms(period_end_ms: i64, fye_month: u8) -> Option<(i32, u8)> {
@@ -1396,7 +1449,7 @@ struct VndFinfoPageDto<T> {
     #[serde(default)]
     data: Vec<T>,
     #[serde(default)]
-    total_pages: usize,
+    total_pages: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1407,8 +1460,144 @@ struct VndFinancialStatementRowDto {
     model_type: f64,
     numeric_value: Option<f64>,
     fiscal_date: String,
+    #[serde(default)]
+    public_date: Option<String>,
     created_date: Option<String>,
     modified_date: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VndIndustryClassificationRowDto {
+    #[serde(default)]
+    industry_code: Option<serde_json::Value>,
+    #[serde(default)]
+    industry_level: Option<serde_json::Value>,
+    #[serde(default)]
+    vietnamese_name: Option<String>,
+    #[serde(default)]
+    english_name: Option<String>,
+    #[serde(default)]
+    code_list: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Canonical 27 Vietnam listed/UPCOM commercial banks receiving mandatory 4-metric Vietcap `NOTE`
+/// (`casa_pct`, `npl_pct`, `llr_pct`, `nim_pct`) enrichment.
+pub const CANONICAL_VN_27_COMMERCIAL_BANKS: &[&str] = &[
+    "VCB", "BID", "CTG", "TCB", "MBB", "ACB", "VPB", "STB", "HDB", "VIB", "TPB", "SHB", "LPB",
+    "MSB", "OCB", "EIB", "NAB", "SSB", "BVB", "KLB", "VAB", "VBB", "BAB", "NVB", "ABB", "PGB",
+    "SGB",
+];
+
+fn parse_vnd_industry_classification_rows(
+    rows: &[VndIndustryClassificationRowDto],
+) -> HashMap<String, (String, String)> {
+    let mut best_by_sym: HashMap<String, (i64, String, String)> = HashMap::new();
+    for row in rows {
+        let level = match row.industry_level.as_ref() {
+            Some(serde_json::Value::Number(n)) => n.as_i64().or_else(|| {
+                n.as_f64()
+                    .filter(|x| x.is_finite())
+                    .map(|x| x.round() as i64)
+            }),
+            Some(serde_json::Value::String(s)) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .map(|x| x.round() as i64),
+            _ => None,
+        }
+        .unwrap_or(0);
+        // Anti-`8000` Trap: Level-1 `"8000"` ("Tài chính") groups Banks (`83xx`) together with
+        // Real Estate (`86xx`: VIC, VHM, NVL, DIG, DXG)! Strictly enforce `industryLevel >= 2`.
+        if level < 2 {
+            continue;
+        }
+        let icb_code = match row.industry_code.as_ref() {
+            Some(serde_json::Value::String(s)) => s.trim().to_owned(),
+            Some(serde_json::Value::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    i.to_string()
+                } else if let Some(f) = n.as_f64().filter(|x| x.is_finite()) {
+                    (f.round() as i64).to_string()
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        if icb_code.is_empty() || icb_code == "8000" {
+            continue;
+        }
+        let icb_name = row
+            .vietnamese_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                row.english_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_owned();
+
+        let mut row_syms: Vec<&str> = Vec::new();
+        if let Some(cl) = row.code_list.as_deref() {
+            for tok in cl.split(',') {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    row_syms.push(t);
+                }
+            }
+        }
+        if let Some(c) = row.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            row_syms.push(c);
+        }
+
+        for raw_sym in row_syms {
+            let sym = raw_sym.to_ascii_uppercase();
+            if is_etf_or_non_equity_code(&sym) {
+                continue;
+            }
+            let should_replace = best_by_sym
+                .get(&sym)
+                .is_none_or(|(prev_lvl, _, _)| level >= *prev_lvl);
+            if should_replace {
+                best_by_sym.insert(sym, (level, icb_code.clone(), icb_name.clone()));
+            }
+        }
+    }
+    best_by_sym
+        .into_iter()
+        .map(|(sym, (_, code, name))| (sym, (code, name)))
+        .collect()
+}
+
+/// Fetches VNDirect `/v4/industry_classification?size=5000`, strictly discarding Level-1 (`8000`)
+/// and resolving each Vietnamese equity to its most specific Level-4 (`> L3 > L2`) ICB code and name.
+pub async fn fetch_vndirect_icb_classification_map(
+    client: &reqwest::Client,
+) -> Result<HashMap<String, (String, String)>> {
+    let page = get_json_with_retry::<VndFinfoPageDto<VndIndustryClassificationRowDto>>(
+        client,
+        "https://api-finfo.vndirect.com.vn/v4/industry_classification?size=5000",
+        None,
+        3,
+    )
+    .await?;
+    Ok(parse_vnd_industry_classification_rows(&page.data))
+}
+
+/// Convenience wrapper creating a transient HTTP client to fetch `/v4/industry_classification`.
+pub async fn fetch_vndirect_icb_classification_map_default()
+-> Result<HashMap<String, (String, String)>> {
+    let client = build_http_client()?;
+    fetch_vndirect_icb_classification_map(&client).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1614,6 +1803,10 @@ pub async fn sync_pit_bctc_online(
         }
     }
 
+    for &b in CANONICAL_VN_27_COMMERCIAL_BANKS {
+        bank_symbols.insert(b.to_owned());
+    }
+    let mut stock_icb_fallback: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     if let Ok(stocks_page) = get_json_with_retry::<VndFinfoPageDto<VndStockMetaDto>>(
         &client,
         "https://api-finfo.vndirect.com.vn/v4/stocks?q=type:STOCK~floor:HOSE,HNX,UPCOM&size=5000",
@@ -1622,7 +1815,6 @@ pub async fn sync_pit_bctc_online(
     )
     .await
     {
-        let mut icb_updates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
         for s in stocks_page.data {
             let sym = s.code.trim().to_ascii_uppercase();
             if is_etf_or_non_equity_code(&sym) {
@@ -1640,11 +1832,34 @@ pub async fn sync_pit_bctc_online(
                     if s.icb_code.as_ref().is_some_and(|c| !c.trim().is_empty())
                         || s.icb_name.as_ref().is_some_and(|n| !n.trim().is_empty())
                     {
-                        icb_updates.push((ex.clone(), sym.clone(), s.icb_code, s.icb_name));
+                        stock_icb_fallback.insert(sym.clone(), (s.icb_code, s.icb_name));
                     }
                     // VNDirect `/v4/stocks` is the authoritative current venue (`HOSE:BSR` overrides legacy `UPCOM:BSR`)!
-                    sym_to_ex.insert(sym, ex);
+                    sym_to_ex.insert(sym.clone(), ex);
+                    local_equities.insert(sym);
                 }
+            }
+        }
+    }
+
+    let icb_class_map = fetch_vndirect_icb_classification_map(&client)
+        .await
+        .unwrap_or_default();
+    {
+        let mut icb_updates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        for (sym, ex) in &sym_to_ex {
+            if let Some((code, name)) = icb_class_map.get(sym) {
+                if code.starts_with("83") {
+                    bank_symbols.insert(sym.clone());
+                }
+                icb_updates.push((
+                    ex.clone(),
+                    sym.clone(),
+                    Some(code.clone()),
+                    (!name.is_empty()).then(|| name.clone()),
+                ));
+            } else if let Some((c_opt, n_opt)) = stock_icb_fallback.get(sym) {
+                icb_updates.push((ex.clone(), sym.clone(), c_opt.clone(), n_opt.clone()));
             }
         }
         if !icb_updates.is_empty() {
@@ -1679,7 +1894,7 @@ pub async fn sync_pit_bctc_online(
         }
     }
 
-    // 3. Bulk-fetch all quarterly slices (`fetch_from_year..=to_year`, 4 quarters/year × 6 Shards `< 7,000` rows/request)
+    // 3. Bulk-fetch all quarterly slices (`fetch_from_year..=to_year`, 4 quarters/year × 8 Shards `< 5,000` rows/request)
     let mut shard_tasks = Vec::new();
     for yr in fetch_from_year..=cfg.to_year {
         for q in 1..=4_u8 {
@@ -1695,7 +1910,7 @@ pub async fn sync_pit_bctc_online(
         to_year = cfg.to_year,
         sqlite_lookback_ready_syms,
         shard_requests = shard_tasks.len(),
-        "fetching VNDirect Finfo v4 6-shard bulk quarterly 3-statement BCTC slices"
+        "fetching VNDirect Finfo v4 8-shard bulk quarterly 3-statement BCTC slices"
     );
 
     let mut cells: BTreeMap<(String, i32, u8), RawStatementCell> = BTreeMap::new();
@@ -1714,15 +1929,21 @@ pub async fn sync_pit_bctc_online(
                 let (ey, em, ed) = quarter_end_ymd(yr, q);
                 let mut all_rows = Vec::new();
                 let mut page = 1_usize;
+                let mut latched_total_pages = 1_usize;
                 loop {
                     let url = format!(
-                        "https://api-finfo.vndirect.com.vn/v4/financial_statements?q=reportType:QUARTER~fiscalDate:gte:{sy:04}-{sm:02}-{sd:02}~fiscalDate:lte:{ey:04}-{em:02}-{ed:02}~itemCode:{codes_csv}&size=10000&page={page}"
+                        "https://api-finfo.vndirect.com.vn/v4/financial_statements?q=reportType:QUARTER~modelType:1,2,3,11,12,13,89,90,91,101,102,103,111,112,113,201,202,203,411,412,413~fiscalDate:gte:{sy:04}-{sm:02}-{sd:02}~fiscalDate:lte:{ey:04}-{em:02}-{ed:02}~itemCode:{codes_csv}&size=5000&page={page}"
                     );
                     let parsed: VndFinfoPageDto<VndFinancialStatementRowDto> =
                         get_json_with_retry(&cli, &url, None, 3).await?;
-                    let total_pages = parsed.total_pages.max(1);
+                    if page == 1 {
+                        latched_total_pages = parsed.total_pages.unwrap_or(1).max(1);
+                    } else if let Some(tp) = parsed.total_pages.filter(|&tp| tp > 0) {
+                        latched_total_pages = tp;
+                    }
+                    let page_empty = parsed.data.is_empty();
                     all_rows.extend(parsed.data);
-                    if page >= total_pages || page >= 4 {
+                    if page_empty || page >= latched_total_pages || page >= 3 {
                         break;
                     }
                     page += 1;
@@ -1768,11 +1989,14 @@ pub async fn sync_pit_bctc_online(
                 } else {
                     fye_by_sym.get(&sym).copied().unwrap_or(12)
                 };
-                let pub_ms = sanitize_vndirect_published_ms(
+                let pub_info = sanitize_vndirect_published_ms(
                     period_end_ms,
+                    r.public_date.as_deref(),
                     r.created_date.as_deref(),
                     r.modified_date.as_deref(),
                 );
+                let pub_ms = pub_info.map(|(ms, _)| ms);
+                let pub_is_auth = pub_info.is_some_and(|(_, auth)| auth);
 
                 let entry =
                     cells
@@ -1785,14 +2009,17 @@ pub async fn sync_pit_bctc_online(
                             fye_month: fye,
                             period_end_ms,
                             published_at_ms: pub_ms,
+                            is_authenticated_public_date: pub_is_auth,
                             source: "vndirect_finfo_v4".to_owned(),
                             ..RawStatementCell::default()
                         });
                 entry.period_end_ms = entry.period_end_ms.max(period_end_ms);
-                if let Some(pm) = pub_ms {
-                    entry.published_at_ms =
-                        Some(entry.published_at_ms.map_or(pm, |cur| cur.min(pm)));
-                }
+                entry.is_authenticated_public_date |= pub_is_auth;
+                entry.published_at_ms = merge_earliest_valid_published_ms(
+                    entry.period_end_ms,
+                    entry.published_at_ms,
+                    pub_ms,
+                );
                 apply_vndirect_cell_item(entry, stmt_kind, model_prio, item_prio, item_code, val);
             }
         }
@@ -1801,30 +2028,64 @@ pub async fn sync_pit_bctc_online(
     // 4. Targeted Vietcap IQ (`BALANCE_SHEET`, `INCOME_STATEMENT`, `CASH_FLOW`, `NOTE`) + CafeF gap-fill
     if cfg.enable_targeted_gap_fill && !local_equities.is_empty() {
         let mut q_cnt_by_sym: HashMap<String, usize> = HashMap::new();
-        for (sym, _, _) in cells.keys() {
+        let mut missing_recent_cf_syms: Vec<String> = Vec::new();
+        let mut missing_recent_cf_set: HashSet<String> = HashSet::new();
+        for ((sym, _, _), cell) in &cells {
             *q_cnt_by_sym.entry(sym.clone()).or_default() += 1;
-        }
-        let mut gap_candidates: Vec<String> = Vec::new();
-        // Ensure all listed banks, canonical non-Dec FYE symbols & major active leaders are placed FIRST
-        // (never truncated behind low-coverage UPCOM tail symbols) for Vietcap IQ `publicDate` & `NOTE` enrichment.
-        let mut priority_syms: Vec<String> = bank_symbols.iter().cloned().collect();
-        priority_syms.sort();
-        for extra in [
-            "HSG", "SBT", "GLT", "IDV", "APC", "DL1", "SLS", "LSS", "CBS", "KTS", "FPT", "SSI",
-            "VCB", "HPG", "MWG", "DGC", "PNJ", "TCB", "MBB", "ACB", "STB", "CTG", "BID", "VPB",
-            "HDB", "VIB", "TPB", "LPB", "SHB", "MSB", "OCB", "EIB", "NAB", "SSB", "VND", "HVN",
-            "DIG", "DXG", "NVL", "BSR", "ACV", "VGI", "PVS",
-        ] {
-            let s = extra.to_owned();
-            if !priority_syms.contains(&s) {
-                priority_syms.push(s);
+            if cell.extra.bank_nii_vnd.is_some() {
+                bank_symbols.insert(sym.clone());
             }
         }
-        for s in priority_syms {
+        for ((sym, fy, _), cell) in &cells {
+            if *fy >= cfg.to_year - 2
+                && !bank_symbols.contains(sym)
+                && cell.extra.total_assets_vnd.is_some()
+                && cell.extra.cfo_vnd.is_none()
+                && cell.extra.cash_end_vnd.is_none()
+                && missing_recent_cf_set.insert(sym.clone())
+            {
+                missing_recent_cf_syms.push(sym.clone());
+            }
+        }
+        missing_recent_cf_syms.sort();
+
+        let mut gap_candidates: Vec<String> = Vec::new();
+        // Priority 0: ALL `ICB 83xx` + all `27` commercial banks + `bank_nii_vnd.is_some()` credit institutions
+        // (never truncated by `cfg.max_gap_fill_symbols`!) for Vietcap `BALANCE_SHEET` + `NOTE` enrichment.
+        let mut priority_banks: Vec<String> = bank_symbols.iter().cloned().collect();
+        priority_banks.sort();
+        for s in priority_banks {
+            if !gap_candidates.contains(&s) {
+                gap_candidates.push(s);
+            }
+        }
+        // Priority 1: Canonical non-Dec FYE tickers + full `QMV60` active universe
+        let mut priority_leaders: Vec<String> = [
+            "HSG", "SBT", "GLT", "IDV", "APC", "DL1", "SLS", "LSS", "CBS", "BHS", "SEC", "KTS",
+            "DGW", "VRE", "TV2", "FPT", "SSI", "HPG", "MWG", "DGC", "PNJ", "VND", "HVN", "DIG",
+            "DXG", "NVL", "BSR", "ACV", "VGI", "PVS",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for qsym in sumi_core::scanner::qmv_universe::QMV60_SYMBOLS {
+            let s = qsym.trim().to_ascii_uppercase();
+            if !priority_leaders.contains(&s) {
+                priority_leaders.push(s);
+            }
+        }
+        for s in priority_leaders {
             if local_equities.contains(&s) && !gap_candidates.contains(&s) {
                 gap_candidates.push(s);
             }
         }
+        // Priority 2: Any non-bank equity missing Cash-Flow columns in recent quarters (`fy >= to_year - 2`, e.g. DGW/VRE/TV2 2026Q1)
+        for s in missing_recent_cf_syms {
+            if !gap_candidates.contains(&s) {
+                gap_candidates.push(s);
+            }
+        }
+        // Priority 3: Low-coverage UPCOM/HNX tail (`< 12` quarters)
         let mut low_cov_tail: Vec<String> = local_equities
             .iter()
             .filter(|s| q_cnt_by_sym.get(*s).copied().unwrap_or(0) < 12)
@@ -1836,10 +2097,11 @@ pub async fn sync_pit_bctc_online(
                 gap_candidates.push(s);
             }
         }
-        gap_candidates.truncate(cfg.max_gap_fill_symbols);
+        gap_candidates.truncate(cfg.max_gap_fill_symbols.max(bank_symbols.len()));
 
         info!(
             candidates = gap_candidates.len(),
+            banks = bank_symbols.len(),
             "running targeted Vietcap IQ 3-statement + NOTE & CafeF FinanceReport.ashx enrichment"
         );
 
@@ -1849,28 +2111,7 @@ pub async fn sync_pit_bctc_online(
                 let cli = client.clone();
                 let s = sym.clone();
                 let need_cafef = q_cnt_by_sym.get(&s).copied().unwrap_or(0) == 0;
-                let is_bank = bank_symbols.contains(&s)
-                    || matches!(
-                        s.as_str(),
-                        "VCB"
-                            | "TCB"
-                            | "MBB"
-                            | "ACB"
-                            | "STB"
-                            | "CTG"
-                            | "BID"
-                            | "VPB"
-                            | "HDB"
-                            | "VIB"
-                            | "TPB"
-                            | "LPB"
-                            | "SHB"
-                            | "MSB"
-                            | "OCB"
-                            | "EIB"
-                            | "NAB"
-                            | "SSB"
-                    );
+                let is_bank = bank_symbols.contains(&s);
                 let end_yr = cfg.to_year.max(2026);
                 handles.push(tokio::spawn(async move {
                     let bs_url = format!(
@@ -2022,15 +2263,14 @@ pub async fn sync_pit_bctc_online(
                                 }
                             });
                             if let Some(pm) = pub_ms {
-                                if !entry.is_authenticated_public_date {
-                                    entry.published_at_ms = Some(pm);
-                                    entry.is_authenticated_public_date = true;
-                                    if !entry.source.contains("vietcap") {
-                                        entry.source = format!("{}+vietcap_iq", entry.source);
-                                    }
-                                } else {
-                                    entry.published_at_ms =
-                                        Some(entry.published_at_ms.map_or(pm, |cur| cur.min(pm)));
+                                entry.is_authenticated_public_date = true;
+                                entry.published_at_ms = merge_earliest_valid_published_ms(
+                                    period_end_ms,
+                                    entry.published_at_ms,
+                                    Some(pm),
+                                );
+                                if !entry.source.contains("vietcap") {
+                                    entry.source = format!("{}+vietcap_iq", entry.source);
                                 }
                             }
                             apply_vietcap_quarter_fields(entry, &qm, section);
@@ -3884,5 +4124,64 @@ mod tests {
             serde_json::from_str(q_map[&(2025, 4)].note_metrics_json.as_deref().unwrap()).unwrap();
         assert_eq!(q4_notes["casa_pct"].as_f64(), Some(33.07));
         assert_eq!(q4_notes["nim_pct"].as_f64(), Some(3.08));
+    }
+
+    #[test]
+    fn vndirect_icb_classification_rejects_level1_8000_and_prefers_level4() {
+        let raw_rows: Vec<VndIndustryClassificationRowDto> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "industryCode": "8000",
+                    "industryLevel": 1,
+                    "vietnameseName": "Tài chính",
+                    "codeList": "VCB,BVB,VHM,VIC,NVL,DIG,DXG,SSI"
+                },
+                {
+                    "industryCode": "8600",
+                    "industryLevel": "2",
+                    "vietnameseName": "Bất động sản",
+                    "codeList": "VHM,VIC,NVL,DIG,DXG"
+                },
+                {
+                    "industryCode": "8633",
+                    "industryLevel": 4.0,
+                    "vietnameseName": "Bất động sản",
+                    "codeList": "VHM,VIC,NVL,DIG,DXG"
+                },
+                {
+                    "industryCode": "8355",
+                    "industryLevel": 4,
+                    "vietnameseName": "Ngân hàng",
+                    "codeList": "VCB,BVB,ABB"
+                }
+            ]))
+            .unwrap();
+        let map = parse_vnd_industry_classification_rows(&raw_rows);
+        for re_sym in ["VHM", "VIC", "NVL", "DIG", "DXG"] {
+            assert_eq!(
+                map.get(re_sym).map(|(c, _)| c.as_str()),
+                Some("8633"),
+                "Real estate {re_sym} must resolve to L4 8633 and never L1 8000"
+            );
+        }
+        assert_eq!(map.get("BVB").map(|(c, _)| c.as_str()), Some("8355"));
+
+        // Verify `"totalPages": null` deserializes cleanly on page >= 2
+        let page_null: VndFinfoPageDto<VndFinancialStatementRowDto> =
+            serde_json::from_value(serde_json::json!({ "totalPages": null, "data": [] })).unwrap();
+        assert_eq!(page_null.total_pages, None);
+
+        // Verify `merge_earliest_valid_published_ms` preserves +24d VNDirect filing over +88d Vietcap audit
+        let q4_end = ymd_to_utc_ms(2024, 12, 31).unwrap();
+        let vnd_jan24 = ymd_to_utc_ms(2025, 1, 24).unwrap();
+        let vcap_mar29 = ymd_to_utc_ms(2025, 3, 29).unwrap();
+        assert_eq!(
+            merge_earliest_valid_published_ms(q4_end, Some(vnd_jan24), Some(vcap_mar29)),
+            Some(vnd_jan24)
+        );
+        assert_eq!(
+            merge_earliest_valid_published_ms(q4_end, Some(vcap_mar29), Some(vnd_jan24)),
+            Some(vnd_jan24)
+        );
     }
 }

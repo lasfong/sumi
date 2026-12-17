@@ -1852,9 +1852,19 @@ fn collect_recent_kt01_verdict_sync_items(data_dir: &Path, limit: usize) -> Vec<
             if let Ok(ents) = fs::read_dir(&dp) {
                 for fe in ents.flatten() {
                     let p = fe.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                        files.push((day_str.clone(), p));
+                    if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
                     }
+                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if fname.eq_ignore_ascii_case("manifest.json")
+                        || fname.starts_with('.')
+                        || fname.contains(".tmp.")
+                    {
+                        continue;
+                    }
+                    files.push((day_str.clone(), p));
                 }
             }
         }
@@ -1871,11 +1881,24 @@ fn collect_recent_kt01_verdict_sync_items(data_dir: &Path, limit: usize) -> Vec<
         if !val.is_object() {
             continue;
         }
-        let sym = val
+        let Some(sym) = val
             .get("symbol")
             .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN")
-            .to_ascii_uppercase();
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("UNKNOWN"))
+            .map(str::to_ascii_uppercase)
+        else {
+            continue;
+        };
+        if val
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            continue;
+        }
         let as_of = val
             .get("as_of")
             .or_else(|| val.get("asOf"))
@@ -3739,6 +3762,40 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn kt01_verdict_sync_collector_skips_manifest_json_and_unknown_symbols() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day_dir = tmp.path().join("kt01_verdicts").join("2026-12-17");
+        fs::create_dir_all(&day_dir).unwrap();
+        fs::write(
+            day_dir.join("manifest.json"),
+            r#"{"schema_version":"sumi_kt01_export_manifest_v1","as_of":"2026-12-17","files":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            day_dir.join("UNKNOWN_deadbeef.json"),
+            r#"{"symbol":"UNKNOWN","as_of":"2026-12-17","verdict":"CONFIRMED"}"#,
+        )
+        .unwrap();
+        fs::write(
+            day_dir.join("MISSING_VERDICT_deadbeef.json"),
+            r#"{"symbol":"VCB","as_of":"2026-12-17"}"#,
+        )
+        .unwrap();
+        fs::write(
+            day_dir.join("FPT_deadbeef.json"),
+            r#"{"schema_version":"sumi_kt01_verdict_v1","symbol":"FPT","as_of":"2026-12-17","verdict":"CONFIRMED"}"#,
+        )
+        .unwrap();
+
+        let items = collect_recent_kt01_verdict_sync_items(tmp.path(), 20);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("entity_key").and_then(Value::as_str),
+            Some("2026-12-17:FPT")
         );
     }
 }

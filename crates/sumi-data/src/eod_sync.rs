@@ -241,6 +241,40 @@ pub fn vn_session_close_1505_ict_ms(target_session_ms: i64) -> i64 {
     ict_day.saturating_mul(86_400_000) + (8 * 3_600 + 5 * 60) * 1_000
 }
 
+/// Determines whether `sumi sync-eod` / `"Đồng Bộ Chốt Phiên 15:05"` should automatically trigger
+/// an incremental online `PIT BCTC` check today (`Circular 96/2020/TT-BTC` disclosure windows or
+/// `> 14` days since last update, at most once per ICT civil day).
+#[must_use]
+pub fn should_auto_sync_seasonal_pit_bctc(store: &SqliteMarketStore, now_utc_ms: i64) -> bool {
+    let ict_ms = now_utc_ms.saturating_add(7 * 3_600_000);
+    let ict_day = ict_ms.div_euclid(86_400_000);
+    let today_00_ict_utc_ms = ict_day.saturating_mul(86_400_000) - 7 * 3_600_000;
+    let max_updated = store
+        .max_pit_quarterly_fundamentals_updated_at_ms()
+        .ok()
+        .flatten();
+    if max_updated.is_some_and(|ts| ts >= today_00_ict_utc_ms) {
+        return false;
+    }
+    let in_circular96_season = chrono::DateTime::from_timestamp_millis(ict_ms)
+        .map(|dt| {
+            let m = dt.month();
+            let d = dt.day();
+            (m == 1 && d >= 15)
+                || m == 2
+                || m == 3
+                || (m == 4 && (d <= 5 || d >= 15))
+                || (m == 5 && d <= 10)
+                || (m == 7 && d >= 15)
+                || m == 8
+                || (m == 10 && d >= 15)
+                || (m == 11 && d <= 10)
+        })
+        .unwrap_or(false);
+    let stale_gt_14d = max_updated.is_none_or(|ts| now_utc_ms.saturating_sub(ts) > 14 * 86_400_000);
+    in_circular96_season || stale_gt_14d
+}
+
 fn resolve_scope_equity_candidates(
     store: &SqliteMarketStore,
     scope_upper: &str,
@@ -460,39 +494,61 @@ where
     });
 
     let store = service.store().clone();
-    let (deep_master_indices, shallow_master_indices) = tokio::task::spawn_blocking({
-        let st = store.clone();
-        let all_idx = master_indices.clone();
-        move || {
-            let mut deep = Vec::new();
-            let mut shallow = Vec::new();
-            for sk in all_idx {
-                let needs_deep = st
-                    .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))
-                    .ok()
-                    .flatten()
-                    .is_none_or(|m| m.bar_count < 1_000 && !m.reached_start);
-                if needs_deep {
-                    deep.push(sk);
-                } else {
-                    shallow.push(sk);
+    let (deep_master_indices, delta_master_indices, full_shallow_master_indices) =
+        tokio::task::spawn_blocking({
+            let st = store.clone();
+            let all_idx = master_indices.clone();
+            move || {
+                let mut deep = Vec::new();
+                let mut delta = Vec::new();
+                let mut full_shallow = Vec::new();
+                for sk in all_idx {
+                    let meta = st
+                        .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))
+                        .ok()
+                        .flatten();
+                    match meta {
+                        None => deep.push(sk),
+                        Some(m) if m.bar_count < 1_000 && !m.reached_start => deep.push(sk),
+                        Some(m)
+                            if m.bar_count >= 1_000
+                                && count_missing_vn_sessions(m.latest_ms, expected_session_ms)
+                                    <= 5 =>
+                        {
+                            delta.push(sk);
+                        }
+                        Some(_) => full_shallow.push(sk),
+                    }
                 }
+                (deep, delta, full_shallow)
             }
-            (deep, shallow)
-        }
-    })
-    .await
-    .unwrap_or_else(|_| (master_indices.clone(), Vec::new()));
+        })
+        .await
+        .unwrap_or_else(|_| (master_indices.clone(), Vec::new(), Vec::new()));
 
     let mut master_batch = crate::types::BatchBarsResult {
         successful: Vec::new(),
         failed: Vec::new(),
         elapsed_ms: 0,
     };
-    if !shallow_master_indices.is_empty() {
+    if !delta_master_indices.is_empty() {
+        let b = service
+            .sync_delta_batch_with_overlap_guard(
+                &delta_master_indices,
+                Interval::D1,
+                Adjustment::Splits,
+                10,
+                num_bars.max(300),
+            )
+            .await;
+        master_batch.successful.extend(b.successful);
+        master_batch.failed.extend(b.failed);
+        master_batch.elapsed_ms += b.elapsed_ms;
+    }
+    if !full_shallow_master_indices.is_empty() {
         let b = service
             .sync_batch(
-                &shallow_master_indices,
+                &full_shallow_master_indices,
                 Interval::D1,
                 Adjustment::Splits,
                 num_bars,
@@ -583,6 +639,48 @@ where
         let _ =
             tokio::task::spawn_blocking(move || st_mig.consolidate_migrated_vn_venues(None)).await;
     }
+
+    // 1C. Self-heal VNDirect `/v4/industry_classification` L2–L4 ICB taxonomy whenever catalog refreshes
+    //     or fewer than 1,000 local VN symbols carry `icb_code` (`0` network egress on mock providers).
+    let need_icb_heal = if need_catalog_refresh {
+        true
+    } else {
+        let st_icb_cnt = store.clone();
+        tokio::task::spawn_blocking(move || {
+            st_icb_cnt.count_vn_symbols_with_icb_code().unwrap_or(0) < 1_000
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if need_icb_heal
+        && let Ok(Some(icb_map)) = service.provider().fetch_vn_icb_classification_map().await
+        && !icb_map.is_empty()
+    {
+        let st_icb = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(local_rows) = st_icb.search_local_symbols("", None, 5_000) {
+                let mut updates = Vec::new();
+                for h in local_rows {
+                    if !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM") {
+                        continue;
+                    }
+                    let sym = h.symbol.trim().to_ascii_uppercase();
+                    if let Some((code, name)) = icb_map.get(&sym) {
+                        updates.push((
+                            h.exchange,
+                            sym,
+                            Some(code.clone()),
+                            (!name.is_empty()).then(|| name.clone()),
+                        ));
+                    }
+                }
+                if !updates.is_empty() {
+                    let _ = st_icb.enrich_vn_symbols_icb_metadata(&updates);
+                }
+            }
+        })
+        .await;
+    }
     let (vni_latest_ms, vn30_latest_ms) = tokio::task::spawn_blocking({
         let st = store.clone();
         move || {
@@ -626,8 +724,8 @@ where
         candidate_equities: usize,
         stale_splits: Vec<SymbolKey>,
         stale_unadj: Vec<SymbolKey>,
-        one_session_splits_syms: std::collections::HashSet<String>,
-        one_session_unadj_syms: std::collections::HashSet<String>,
+        splits_meta_by_sym: std::collections::HashMap<String, (i64, usize, usize)>,
+        unadj_meta_by_sym: std::collections::HashMap<String, (i64, usize, usize)>,
     }
     let scope_for_plan = eff_scope.clone();
     let explicit_clone = cfg.explicit_tickers.clone();
@@ -635,8 +733,8 @@ where
         candidate_equities,
         mut stale_splits,
         mut stale_unadj,
-        one_session_splits_syms,
-        one_session_unadj_syms,
+        splits_meta_by_sym,
+        unadj_meta_by_sym,
     } = tokio::task::spawn_blocking({
         let st = store.clone();
         move || -> Result<PlannedEodTargets> {
@@ -653,8 +751,8 @@ where
                 latest_ms: i64,
                 need_splits: bool,
                 need_unadj: bool,
-                splits_missing_one: bool,
-                unadj_missing_one: bool,
+                splits_info: Option<(i64, usize, usize)>,
+                unadj_info: Option<(i64, usize, usize)>,
             }
             let mut ranked = Vec::with_capacity(cands.len());
             for sk in cands {
@@ -706,14 +804,26 @@ where
                     1
                 };
                 let latest_ms = s_meta.or(u_meta).unwrap_or(0);
+                let splits_info = match (&s_meta_full, s_missing) {
+                    (Some(m), Some(miss)) if m.latest_ms > 0 && miss >= 1 => {
+                        Some((m.latest_ms, m.bar_count, miss))
+                    }
+                    _ => None,
+                };
+                let unadj_info = match (&u_meta_full, u_missing) {
+                    (Some(m), Some(miss)) if m.latest_ms > 0 && miss >= 1 => {
+                        Some((m.latest_ms, m.bar_count, miss))
+                    }
+                    _ => None,
+                };
                 ranked.push(RankedEq {
                     sk,
                     prio,
                     latest_ms,
                     need_splits,
                     need_unadj,
-                    splits_missing_one: s_missing == Some(1),
-                    unadj_missing_one: u_missing == Some(1),
+                    splits_info,
+                    unadj_info,
                 });
             }
             ranked.sort_by(|a, b| {
@@ -727,18 +837,18 @@ where
 
             let mut s_out = Vec::new();
             let mut u_out = Vec::new();
-            let mut s_one = std::collections::HashSet::new();
-            let mut u_one = std::collections::HashSet::new();
+            let mut s_info_map = std::collections::HashMap::new();
+            let mut u_info_map = std::collections::HashMap::new();
             for r in ranked {
                 if r.need_splits {
-                    if r.splits_missing_one {
-                        s_one.insert(r.sk.symbol.clone());
+                    if let Some(info) = r.splits_info {
+                        s_info_map.insert(r.sk.symbol.clone(), info);
                     }
                     s_out.push(r.sk.clone());
                 }
                 if r.need_unadj {
-                    if r.unadj_missing_one {
-                        u_one.insert(r.sk.symbol.clone());
+                    if let Some(info) = r.unadj_info {
+                        u_info_map.insert(r.sk.symbol.clone(), info);
                     }
                     u_out.push(r.sk);
                 }
@@ -747,62 +857,139 @@ where
                 candidate_equities: total_active,
                 stale_splits: s_out,
                 stale_unadj: u_out,
-                one_session_splits_syms: s_one,
-                one_session_unadj_syms: u_one,
+                splits_meta_by_sym: s_info_map,
+                unadj_meta_by_sym: u_info_map,
             })
         }
     })
     .await
     .map_err(|e| DataError::Storage(format!("join error planning EOD targets: {e}")))??;
 
-    // 2B. Post-`15:05 ICT` 1-POST HTTP Preflight (`vietnam/scan`, ~150ms):
-    //     Only skips & stamps `series_meta.updated_at_ms = now_ms` when `now_ms >= target_close_1505_ict_ms`
-    //     AND `count_missing_vn_sessions == 1` AND `vietnam/scan` confirms `volume == 0 / null`.
-    //     Offline / HTTP failure falls back non-fatally to standard WebSocket sync.
-    if post_close_1505_ready
-        && (!one_session_splits_syms.is_empty() || !one_session_unadj_syms.is_empty())
-    {
-        match service
-            .provider()
-            .fetch_vn_zero_volume_symbols_preflight()
-            .await
-        {
-            Ok(Some(zero_vol_syms)) if !zero_vol_syms.is_empty() => {
-                let mut stamp_keys = Vec::new();
-                stale_splits.retain(|sk| {
-                    if one_session_splits_syms.contains(&sk.symbol)
-                        && zero_vol_syms.contains(&sk.symbol)
-                    {
-                        stamp_keys.push(SeriesKey::new(sk, Interval::D1, Adjustment::Splits));
-                        false
-                    } else {
+    // 2B. Post-`15:05 ICT` 1-POST HTTP Preflight (`vietnam/scan` `["name","close","volume","time"]`, ~150ms)
+    //     with mandatory `>= 50` active-on-`target_session_ms` CDN quorum guard:
+    //     - Eliminates WS handshakes across ALL dormant stocks (`missing >= 1`) whenever `scan_day_utc_ms <= cached_latest_ms`,
+    //       OR `missing == 1` with `volume == 0 / null`.
+    //     - Falls back to `fetch_vn_zero_volume_symbols_preflight` (`missing == 1` only) when a mock provider
+    //       returns `Ok(None)` from `fetch_vn_scan_activity_preflight`.
+    if post_close_1505_ready && (!splits_meta_by_sym.is_empty() || !unadj_meta_by_sym.is_empty()) {
+        match service.provider().fetch_vn_scan_activity_preflight().await {
+            Ok(Some(snap)) => {
+                let active_on_target_count = snap.active_on_target_count(target_session_ms);
+                if active_on_target_count < 50 {
+                    tracing::debug!(
+                        active_on_target_count,
+                        target_session_ms,
+                        "vietnam/scan CDN not yet rolled over to target_session_ms; skipping preflight"
+                    );
+                } else {
+                    let mut stamp_keys = Vec::new();
+                    stale_splits.retain(|sk| {
+                        if let Some(&(cached_latest_ms, _, missing)) =
+                            splits_meta_by_sym.get(&sk.symbol)
+                            && cached_latest_ms > 0
+                            && let Some(entry) = snap.latest_by_symbol.get(&sk.symbol)
+                        {
+                            let no_newer_bar = entry
+                                .bar_day_utc_ms
+                                .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                            let one_sess_zero_vol = missing == 1
+                                && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
+                            if no_newer_bar || one_sess_zero_vol {
+                                stamp_keys.push(SeriesKey::new(
+                                    sk,
+                                    Interval::D1,
+                                    Adjustment::Splits,
+                                ));
+                                return false;
+                            }
+                        }
                         true
-                    }
-                });
-                stale_unadj.retain(|sk| {
-                    if one_session_unadj_syms.contains(&sk.symbol)
-                        && zero_vol_syms.contains(&sk.symbol)
-                    {
-                        stamp_keys.push(SeriesKey::new(sk, Interval::D1, Adjustment::Unadjusted));
-                        false
-                    } else {
+                    });
+                    stale_unadj.retain(|sk| {
+                        if let Some(&(cached_latest_ms, _, missing)) =
+                            unadj_meta_by_sym.get(&sk.symbol)
+                            && cached_latest_ms > 0
+                            && let Some(entry) = snap.latest_by_symbol.get(&sk.symbol)
+                        {
+                            let no_newer_bar = entry
+                                .bar_day_utc_ms
+                                .is_some_and(|scan_ms| scan_ms <= cached_latest_ms);
+                            let one_sess_zero_vol = missing == 1
+                                && entry.volume.is_none_or(|v| !v.is_finite() || v <= 0.0);
+                            if no_newer_bar || one_sess_zero_vol {
+                                stamp_keys.push(SeriesKey::new(
+                                    sk,
+                                    Interval::D1,
+                                    Adjustment::Unadjusted,
+                                ));
+                                return false;
+                            }
+                        }
                         true
+                    });
+                    if !stamp_keys.is_empty() {
+                        let st_stamp = store.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_stamp.stamp_series_meta_checked_at_ms_batch(&stamp_keys, now_ms)
+                        })
+                        .await;
+                        service.invalidate_ram_cache();
                     }
-                });
-                if !stamp_keys.is_empty() {
-                    let st_stamp = store.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        st_stamp.stamp_series_meta_checked_at_ms_batch(&stamp_keys, now_ms)
-                    })
-                    .await;
-                    service.invalidate_ram_cache();
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {
+                let has_one_sess = splits_meta_by_sym.values().any(|&(_, _, miss)| miss == 1)
+                    || unadj_meta_by_sym.values().any(|&(_, _, miss)| miss == 1);
+                if has_one_sess
+                    && let Ok(Some(zero_vol_syms)) = service
+                        .provider()
+                        .fetch_vn_zero_volume_symbols_preflight()
+                        .await
+                    && !zero_vol_syms.is_empty()
+                {
+                    let mut stamp_keys = Vec::new();
+                    stale_splits.retain(|sk| {
+                        if splits_meta_by_sym
+                            .get(&sk.symbol)
+                            .is_some_and(|&(_, _, miss)| miss == 1)
+                            && zero_vol_syms.contains(&sk.symbol)
+                        {
+                            stamp_keys.push(SeriesKey::new(sk, Interval::D1, Adjustment::Splits));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    stale_unadj.retain(|sk| {
+                        if unadj_meta_by_sym
+                            .get(&sk.symbol)
+                            .is_some_and(|&(_, _, miss)| miss == 1)
+                            && zero_vol_syms.contains(&sk.symbol)
+                        {
+                            stamp_keys.push(SeriesKey::new(
+                                sk,
+                                Interval::D1,
+                                Adjustment::Unadjusted,
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !stamp_keys.is_empty() {
+                        let st_stamp = store.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_stamp.stamp_series_meta_checked_at_ms_batch(&stamp_keys, now_ms)
+                        })
+                        .await;
+                        service.invalidate_ram_cache();
+                    }
+                }
+            }
             Err(err) => {
                 tracing::debug!(
                     error = %err,
-                    "0-volume preflight skipped non-fatally; proceeding with standard WS sync"
+                    "vietnam/scan preflight skipped non-fatally; proceeding with standard WS sync"
                 );
             }
         }
@@ -825,68 +1012,112 @@ where
         }
     }
 
-    // 3A. Batch-sync `Adjustment::Splits`
-    for chunk in stale_splits.chunks(chunk_size) {
-        let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
-        let batch = service
-            .sync_batch(chunk, Interval::D1, Adjustment::Splits, num_bars)
-            .await;
-        for (sk, bars) in &batch.successful {
-            if !bars.is_empty() {
-                splits_synced_symbols += 1;
-                splits_bars_written += bars.len();
-                touched_symbols.insert(sk.ticker());
-            }
-        }
-        for (fk, _) in &batch.failed {
-            failed_set.insert(fk.ticker());
-        }
-        completed += chunk.len();
-        on_progress(EodSyncProgress {
-            scope: eff_scope.clone(),
-            phase: "equities_splits".to_owned(),
-            completed,
-            total: total_steps,
-            current_ticker: cur_tk,
-            updated_symbols: touched_symbols.len(),
-            updated_bars: splits_bars_written + unadjusted_bars_written,
-            failed_symbols: failed_set.len(),
-            vnindex_latest_date: vnindex_latest_date.clone(),
-            pit_bctc_rows_upserted: 0,
-            done: false,
+    // 3A. Batch-sync `Adjustment::Splits` (`10`-bar overlap-guarded delta fast-path + full backfill)
+    let (delta_splits, full_splits): (Vec<SymbolKey>, Vec<SymbolKey>) =
+        stale_splits.into_iter().partition(|sk| {
+            splits_meta_by_sym
+                .get(&sk.symbol)
+                .is_some_and(|&(_, bar_count, missing)| {
+                    bar_count >= 200 && (1..=5).contains(&missing)
+                })
         });
+    for (is_delta, group) in [(true, &delta_splits), (false, &full_splits)] {
+        for chunk in group.chunks(chunk_size) {
+            let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
+            let batch = if is_delta {
+                service
+                    .sync_delta_batch_with_overlap_guard(
+                        chunk,
+                        Interval::D1,
+                        Adjustment::Splits,
+                        10,
+                        num_bars.max(300),
+                    )
+                    .await
+            } else {
+                service
+                    .sync_batch(chunk, Interval::D1, Adjustment::Splits, num_bars)
+                    .await
+            };
+            for (sk, bars) in &batch.successful {
+                if !bars.is_empty() {
+                    splits_synced_symbols += 1;
+                    splits_bars_written += bars.len();
+                    touched_symbols.insert(sk.ticker());
+                }
+            }
+            for (fk, _) in &batch.failed {
+                failed_set.insert(fk.ticker());
+            }
+            completed += chunk.len();
+            on_progress(EodSyncProgress {
+                scope: eff_scope.clone(),
+                phase: "equities_splits".to_owned(),
+                completed,
+                total: total_steps,
+                current_ticker: cur_tk,
+                updated_symbols: touched_symbols.len(),
+                updated_bars: splits_bars_written + unadjusted_bars_written,
+                failed_symbols: failed_set.len(),
+                vnindex_latest_date: vnindex_latest_date.clone(),
+                pit_bctc_rows_upserted: 0,
+                done: false,
+            });
+        }
     }
 
-    // 3B. Batch-sync `Adjustment::Unadjusted` (`RAW VND` parity!)
-    for chunk in stale_unadj.chunks(chunk_size) {
-        let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
-        let batch = service
-            .sync_batch(chunk, Interval::D1, Adjustment::Unadjusted, num_bars)
-            .await;
-        for (sk, bars) in &batch.successful {
-            if !bars.is_empty() {
-                unadjusted_synced_symbols += 1;
-                unadjusted_bars_written += bars.len();
-                touched_symbols.insert(sk.ticker());
-            }
-        }
-        for (fk, _) in &batch.failed {
-            failed_set.insert(fk.ticker());
-        }
-        completed += chunk.len();
-        on_progress(EodSyncProgress {
-            scope: eff_scope.clone(),
-            phase: "equities_unadjusted".to_owned(),
-            completed,
-            total: total_steps,
-            current_ticker: cur_tk,
-            updated_symbols: touched_symbols.len(),
-            updated_bars: splits_bars_written + unadjusted_bars_written,
-            failed_symbols: failed_set.len(),
-            vnindex_latest_date: vnindex_latest_date.clone(),
-            pit_bctc_rows_upserted: 0,
-            done: false,
+    // 3B. Batch-sync `Adjustment::Unadjusted` (`RAW VND` parity, `10`-bar overlap-guarded delta + full backfill)
+    let (delta_unadj, full_unadj): (Vec<SymbolKey>, Vec<SymbolKey>) =
+        stale_unadj.into_iter().partition(|sk| {
+            unadj_meta_by_sym
+                .get(&sk.symbol)
+                .is_some_and(|&(_, bar_count, missing)| {
+                    bar_count >= 200 && (1..=5).contains(&missing)
+                })
         });
+    for (is_delta, group) in [(true, &delta_unadj), (false, &full_unadj)] {
+        for chunk in group.chunks(chunk_size) {
+            let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
+            let batch = if is_delta {
+                service
+                    .sync_delta_batch_with_overlap_guard(
+                        chunk,
+                        Interval::D1,
+                        Adjustment::Unadjusted,
+                        10,
+                        num_bars.max(300),
+                    )
+                    .await
+            } else {
+                service
+                    .sync_batch(chunk, Interval::D1, Adjustment::Unadjusted, num_bars)
+                    .await
+            };
+            for (sk, bars) in &batch.successful {
+                if !bars.is_empty() {
+                    unadjusted_synced_symbols += 1;
+                    unadjusted_bars_written += bars.len();
+                    touched_symbols.insert(sk.ticker());
+                }
+            }
+            for (fk, _) in &batch.failed {
+                failed_set.insert(fk.ticker());
+            }
+            completed += chunk.len();
+            on_progress(EodSyncProgress {
+                scope: eff_scope.clone(),
+                phase: "equities_unadjusted".to_owned(),
+                completed,
+                total: total_steps,
+                current_ticker: cur_tk,
+                updated_symbols: touched_symbols.len(),
+                updated_bars: splits_bars_written + unadjusted_bars_written,
+                failed_symbols: failed_set.len(),
+                vnindex_latest_date: vnindex_latest_date.clone(),
+                pit_bctc_rows_upserted: 0,
+                done: false,
+            });
+        }
     }
 
     // 4. Self-heal post-dividend check + optional `PIT BCTC` check
@@ -941,8 +1172,8 @@ where
                 from_year: (cur_year - 1).max(2024),
                 to_year: cur_year,
                 out_csv_path: stage_csv,
-                enable_targeted_gap_fill: false,
-                max_gap_fill_symbols: 30,
+                enable_targeted_gap_fill: true,
+                max_gap_fill_symbols: 90,
                 concurrency: 6,
             };
             match sync_pit_bctc_online(&store, &bctc_cfg).await {
@@ -1829,5 +2060,303 @@ mod tests {
                 "Repeat run at 16:00 ICT must skip VCA immediately via updated_at_ms >= 15:05 ICT"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn eod_sync_scan_time_quorum_skips_multi_session_dormant_and_10bar_overlap_refetches_300_on_split()
+     {
+        use crate::provider::{VnScanPreflightEntry, VnScanPreflightSnapshot};
+
+        struct DeltaAndQuorumMockProvider {
+            calls: Mutex<Vec<(Vec<String>, Adjustment, usize)>>,
+            target_ts_ms: i64,
+            snap: Mutex<Option<VnScanPreflightSnapshot>>,
+            split_rescale_sym: &'static str,
+        }
+
+        #[async_trait]
+        impl MarketDataProvider for DeltaAndQuorumMockProvider {
+            async fn search_symbols(
+                &self,
+                _q: &str,
+                _ex: Option<&str>,
+                _lim: usize,
+            ) -> Result<Vec<SymbolSearchResult>> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve_symbol(&self, symbol: &SymbolKey) -> Result<ResolvedSymbol> {
+                Ok(ResolvedSymbol::from_cafef_vn_ticker(
+                    &symbol.exchange,
+                    &symbol.symbol,
+                    symbol.symbol == "VNINDEX",
+                ))
+            }
+
+            async fn fetch_history(
+                &self,
+                _series: &SeriesKey,
+                _num_bars: usize,
+                _from_ms: Option<i64>,
+            ) -> Result<HistoryFetchOutput> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn fetch_history_batch(
+                &self,
+                symbols: &[SymbolKey],
+                _interval: Interval,
+                adjustment: Adjustment,
+                num_bars: usize,
+            ) -> BatchBarsResult {
+                self.calls.lock().unwrap().push((
+                    symbols.iter().map(SymbolKey::ticker).collect(),
+                    adjustment,
+                    num_bars,
+                ));
+                let successful = symbols
+                    .iter()
+                    .map(|sk| {
+                        let factor = if adjustment == Adjustment::Splits
+                            && sk.symbol == self.split_rescale_sym
+                        {
+                            // 2-for-1 stock split rescales historical Splits bars by 0.5x!
+                            0.5
+                        } else {
+                            1.0
+                        };
+                        let count = num_bars.min(300) as i64;
+                        let bars = (0..count)
+                            .map(|i| {
+                                let ts = self.target_ts_ms - (count - 1 - i) * 86_400_000;
+                                let px = 40_000.0 * factor;
+                                OhlcvBar::new(ts, px, px + 200.0, px - 200.0, px, 100_000.0)
+                            })
+                            .collect();
+                        (sk.clone(), bars)
+                    })
+                    .collect();
+                BatchBarsResult {
+                    successful,
+                    failed: Vec::new(),
+                    elapsed_ms: 2,
+                }
+            }
+
+            async fn subscribe_bars(&self, _key: SeriesKey) -> Result<BarSubscription> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn subscribe_quotes(
+                &self,
+                _symbols: Vec<SymbolKey>,
+            ) -> Result<QuoteSubscription> {
+                Err(DataError::Offline("unused".to_owned()))
+            }
+
+            async fn fetch_vn_scan_activity_preflight(
+                &self,
+            ) -> Result<Option<VnScanPreflightSnapshot>> {
+                Ok(self.snap.lock().unwrap().clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("eod_delta_quorum.db")).unwrap();
+
+        let wed_ms = sumi_core::data::days_from_civil(2026, 12, 16) * 86_400_000;
+        let tue_ms = wed_ms - 86_400_000;
+        let fri_prev_ms = wed_ms - 5 * 86_400_000;
+        let post_close_ms = vn_session_close_1505_ict_ms(wed_ms) + 25 * 60_000;
+
+        let mk_hist = |end_ms: i64, n: i64, px: f64| -> Vec<OhlcvBar> {
+            (0..n)
+                .map(|i| {
+                    let ts = end_ms - (n - 1 - i) * 86_400_000;
+                    OhlcvBar::new(ts, px, px + 200.0, px - 200.0, px, 100_000.0)
+                })
+                .collect()
+        };
+
+        let vni_sk = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap(); // Normal 220-bar active stock -> 10-bar delta ONLY
+        let ssi_sk = SymbolKey::new("HOSE", "SSI").unwrap(); // 2-for-1 split -> 10-bar delta detects >1e-4 mismatch -> 300-bar full refetch!
+        let drm_sk = SymbolKey::new("UPCOM", "DRM").unwrap(); // Dormant for 3 sessions (`scan_ms == fri_prev_ms <= cached_latest_ms`) -> 0 WS calls!
+        let lag_sk = SymbolKey::new("UPCOM", "LAG").unwrap(); // Local at fri_prev_ms, traded Tuesday (`scan_ms == tue_ms > fri_prev_ms`) -> MUST NOT skip!
+
+        store
+            .bulk_import_series_and_symbols(
+                &[
+                    (
+                        SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                        mk_hist(tue_ms, 1_050, 1_260.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits),
+                        mk_hist(tue_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Unadjusted),
+                        mk_hist(tue_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&ssi_sk, Interval::D1, Adjustment::Splits),
+                        mk_hist(tue_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&ssi_sk, Interval::D1, Adjustment::Unadjusted),
+                        mk_hist(tue_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&drm_sk, Interval::D1, Adjustment::Splits),
+                        mk_hist(fri_prev_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&drm_sk, Interval::D1, Adjustment::Unadjusted),
+                        mk_hist(fri_prev_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&lag_sk, Interval::D1, Adjustment::Splits),
+                        mk_hist(fri_prev_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                    (
+                        SeriesKey::new(&lag_sk, Interval::D1, Adjustment::Unadjusted),
+                        mk_hist(fri_prev_ms, 220, 40_000.0),
+                        "tradingview".to_owned(),
+                    ),
+                ],
+                &[
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VNINDEX", true),
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "FPT", false),
+                    ResolvedSymbol::from_cafef_vn_ticker("HOSE", "SSI", false),
+                    ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "DRM", false),
+                    ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "LAG", false),
+                ],
+                true,
+            )
+            .unwrap();
+        {
+            let c = rusqlite::Connection::open(tmp.path().join("eod_delta_quorum.db")).unwrap();
+            c.execute(
+                "UPDATE series_meta SET updated_at_ms = ?1",
+                rusqlite::params![tue_ms + 9 * 3_600_000],
+            )
+            .unwrap();
+        }
+
+        // Build snapshot with >= 50 active symbols at `wed_ms` so CDN quorum guard passes
+        let mut latest_by_symbol = std::collections::HashMap::new();
+        for idx in 0..55 {
+            latest_by_symbol.insert(
+                format!("Q{idx:02}"),
+                VnScanPreflightEntry {
+                    bar_day_utc_ms: Some(wed_ms),
+                    volume: Some(150_000.0),
+                },
+            );
+        }
+        latest_by_symbol.insert(
+            "FPT".to_owned(),
+            VnScanPreflightEntry {
+                bar_day_utc_ms: Some(wed_ms),
+                volume: Some(2_500_000.0),
+            },
+        );
+        latest_by_symbol.insert(
+            "SSI".to_owned(),
+            VnScanPreflightEntry {
+                bar_day_utc_ms: Some(wed_ms),
+                volume: Some(5_000_000.0),
+            },
+        );
+        latest_by_symbol.insert(
+            "DRM".to_owned(),
+            VnScanPreflightEntry {
+                bar_day_utc_ms: Some(fri_prev_ms),
+                volume: Some(800.0),
+            },
+        );
+        latest_by_symbol.insert(
+            "LAG".to_owned(),
+            VnScanPreflightEntry {
+                bar_day_utc_ms: Some(tue_ms),
+                volume: None,
+            },
+        );
+
+        let provider = Arc::new(DeltaAndQuorumMockProvider {
+            calls: Mutex::new(Vec::new()),
+            target_ts_ms: wed_ms,
+            snap: Mutex::new(Some(VnScanPreflightSnapshot { latest_by_symbol })),
+            split_rescale_sym: "SSI",
+        });
+        let svc =
+            MarketDataService::new(Arc::clone(&provider), store.clone(), CachePolicy::default());
+        let cfg = EodSyncConfig {
+            include_pit_bctc_check: false,
+            ..EodSyncConfig::default()
+        };
+
+        let _ = run_vn_eod_sync_pipeline_at_ms(&svc, &cfg, post_close_ms, |_| {})
+            .await
+            .unwrap();
+        {
+            let calls = provider.calls.lock().unwrap();
+            // 1. Multi-session dormant `DRM` (`scan_ms <= cached_latest_ms`) skipped completely (`0` WS calls)
+            assert!(
+                !calls
+                    .iter()
+                    .any(|(syms, _, _)| syms.contains(&"UPCOM:DRM".to_owned())),
+                "Dormant UPCOM:DRM with scan_ms <= cached_latest_ms must be skipped: {calls:?}"
+            );
+            // 2. `LAG` (`scan_ms == tue_ms > fri_prev_ms`) MUST NOT be skipped!
+            assert!(
+                calls
+                    .iter()
+                    .any(|(syms, _, _)| syms.contains(&"UPCOM:LAG".to_owned())),
+                "UPCOM:LAG with scan_ms > cached_latest_ms must be fetched via WS: {calls:?}"
+            );
+            // 3. `FPT` used ONLY the 10-bar delta fast-path (no 300-bar fallback!)
+            assert!(
+                calls.iter().any(|(syms, adj, n)| {
+                    syms.contains(&"HOSE:FPT".to_owned()) && *adj == Adjustment::Splits && *n == 10
+                }),
+                "HOSE:FPT must fetch 10-bar delta: {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|(syms, adj, n)| {
+                    syms.contains(&"HOSE:FPT".to_owned()) && *adj == Adjustment::Splits && *n >= 200
+                }),
+                "HOSE:FPT with matching overlap must NEVER fall back to 300-bar refetch: {calls:?}"
+            );
+            // 4. `SSI` (`0.5x` split rescaling on `Splits`) detected overlap mismatch > 1e-4 and auto-refetched 300 bars!
+            assert!(
+                calls.iter().any(|(syms, adj, n)| {
+                    syms.contains(&"HOSE:SSI".to_owned()) && *adj == Adjustment::Splits && *n == 300
+                }),
+                "HOSE:SSI split rescaling must trigger 300-bar full refetch: {calls:?}"
+            );
+        }
+
+        // 5. Immediate second EOD sync click at `16:10 ICT`: 0 stale equities (`DRM` stayed stamped >= 15:05 ICT!)
+        provider.calls.lock().unwrap().clear();
+        let rep2 = run_vn_eod_sync_pipeline_at_ms(&svc, &cfg, post_close_ms + 30 * 60_000, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(rep2.splits_synced_symbols, 0);
+        assert_eq!(rep2.unadjusted_synced_symbols, 0);
+
+        // 6. Verify Circular-96 seasonal auto-sync helper
+        let dec17_ms = sumi_core::data::days_from_civil(2026, 12, 17) * 86_400_000 + 8 * 3_600_000;
+        // Empty table -> stale (>14d / None) -> true
+        assert!(should_auto_sync_seasonal_pit_bctc(&store, dec17_ms));
     }
 }

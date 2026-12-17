@@ -786,16 +786,16 @@ impl MarketDataProvider for TradingViewFeed {
         TradingViewFeed::list_vn_universe_symbols(self).await
     }
 
-    async fn fetch_vn_zero_volume_symbols_preflight(
+    async fn fetch_vn_scan_activity_preflight(
         &self,
-    ) -> Result<Option<std::collections::HashSet<String>>> {
+    ) -> Result<Option<crate::provider::VnScanPreflightSnapshot>> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(4))
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
             .build()
             .map_err(|e| DataError::Provider(format!("preflight http client init: {e}")))?;
         let body = serde_json::json!({
-            "columns": ["name", "close", "volume"],
+            "columns": ["name", "close", "volume", "time"],
             "range": [0, 2500]
         });
         let resp = match client
@@ -810,14 +810,14 @@ impl MarketDataProvider for TradingViewFeed {
             Ok(r) => {
                 tracing::debug!(
                     status = %r.status(),
-                    "vietnam/scan 0-volume preflight returned non-2xx; falling back to WS"
+                    "vietnam/scan activity preflight returned non-2xx; falling back to WS"
                 );
                 return Ok(None);
             }
             Err(err) => {
                 tracing::debug!(
                     error = %err,
-                    "vietnam/scan 0-volume preflight unavailable; falling back to WS"
+                    "vietnam/scan activity preflight unavailable; falling back to WS"
                 );
                 return Ok(None);
             }
@@ -827,7 +827,7 @@ impl MarketDataProvider for TradingViewFeed {
             Err(err) => {
                 tracing::debug!(
                     error = %err,
-                    "vietnam/scan 0-volume preflight invalid JSON; falling back to WS"
+                    "vietnam/scan activity preflight invalid JSON; falling back to WS"
                 );
                 return Ok(None);
             }
@@ -835,7 +835,7 @@ impl MarketDataProvider for TradingViewFeed {
         let Some(items) = payload.get("data").and_then(Value::as_array) else {
             return Ok(None);
         };
-        let mut zero_vol = std::collections::HashSet::new();
+        let mut latest_by_symbol = std::collections::HashMap::with_capacity(items.len());
         for item in items {
             let Some(d) = item.get("d").and_then(Value::as_array) else {
                 continue;
@@ -851,12 +851,67 @@ impl MarketDataProvider for TradingViewFeed {
             if sym.is_empty() {
                 continue;
             }
-            let vol_opt = d.get(2).and_then(Value::as_f64);
-            if vol_opt.is_none_or(|v| !v.is_finite() || v <= 0.0) {
-                zero_vol.insert(sym);
-            }
+            let volume = d.get(2).and_then(Value::as_f64).filter(|v| v.is_finite());
+            let bar_day_utc_ms = d
+                .get(3)
+                .and_then(|v| {
+                    v.as_i64().or_else(|| {
+                        v.as_f64()
+                            .filter(|x| x.is_finite())
+                            .map(|x| x.round() as i64)
+                    })
+                })
+                .filter(|&raw| raw > 0)
+                .map(|raw| {
+                    let ts_ms = if raw > 10_000_000_000 {
+                        raw
+                    } else {
+                        raw.saturating_mul(1_000)
+                    };
+                    (ts_ms + 7 * 3_600_000)
+                        .div_euclid(86_400_000)
+                        .saturating_mul(86_400_000)
+                });
+            latest_by_symbol.insert(
+                sym,
+                crate::provider::VnScanPreflightEntry {
+                    bar_day_utc_ms,
+                    volume,
+                },
+            );
         }
+        Ok(Some(crate::provider::VnScanPreflightSnapshot {
+            latest_by_symbol,
+        }))
+    }
+
+    async fn fetch_vn_zero_volume_symbols_preflight(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        let Some(snap) = self.fetch_vn_scan_activity_preflight().await? else {
+            return Ok(None);
+        };
+        let zero_vol = snap
+            .latest_by_symbol
+            .into_iter()
+            .filter_map(|(sym, entry)| {
+                entry
+                    .volume
+                    .is_none_or(|v| !v.is_finite() || v <= 0.0)
+                    .then_some(sym)
+            })
+            .collect();
         Ok(Some(zero_vol))
+    }
+
+    async fn fetch_vn_icb_classification_map(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<String, (String, String)>>> {
+        Ok(
+            crate::pit_bctc_importer::fetch_vndirect_icb_classification_map_default()
+                .await
+                .ok(),
+        )
     }
 }
 

@@ -1869,7 +1869,12 @@ pub async fn sync_universe_eod(
         num_bars: 200,
         batch_chunk_size: 24,
         include_pit_bctc_check: true,
-        sync_pit_bctc_online: sync_pit_bctc.unwrap_or(false),
+        sync_pit_bctc_online: sync_pit_bctc.unwrap_or_else(|| {
+            sumi_data::should_auto_sync_seasonal_pit_bctc(
+                svc.store(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+        }),
         refresh_universe_catalog: false,
     };
 

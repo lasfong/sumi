@@ -143,6 +143,33 @@ impl Drop for QuoteSubscription {
     }
 }
 
+/// Per-symbol latest daily bar timestamp & session volume snapshot from `scanner.tradingview.com/vietnam/scan`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VnScanPreflightEntry {
+    /// Latest TradingView bar civil-day timestamp snapped to `00:00:00 UTC` of the ICT (`UTC+7`) session day.
+    pub bar_day_utc_ms: Option<i64>,
+    /// Reported session trading volume (`None` or `<= 0.0` when untraded).
+    pub volume: Option<f64>,
+}
+
+/// Bulk market activity snapshot returned by [`MarketDataProvider::fetch_vn_scan_activity_preflight`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VnScanPreflightSnapshot {
+    pub latest_by_symbol: std::collections::HashMap<String, VnScanPreflightEntry>,
+}
+
+impl VnScanPreflightSnapshot {
+    /// Counts how many symbols in `vietnam/scan` have rolled over to `>= target_session_ms`
+    /// (used for the `>= 50` CDN lag quorum guard in `eod_sync`).
+    #[must_use]
+    pub fn active_on_target_count(&self, target_session_ms: i64) -> usize {
+        self.latest_by_symbol
+            .values()
+            .filter(|e| e.bar_day_utc_ms.is_some_and(|t| t >= target_session_ms))
+            .count()
+    }
+}
+
 /// Unified asynchronous abstraction over an upstream market data source
 /// (implemented by [`crate::TradingViewFeed`] and mock/offline test doubles).
 #[async_trait]
@@ -196,6 +223,21 @@ pub trait MarketDataProvider: Send + Sync {
     async fn fetch_vn_zero_volume_symbols_preflight(
         &self,
     ) -> Result<Option<std::collections::HashSet<String>>> {
+        Ok(None)
+    }
+
+    /// Optional single-POST HTTP preflight (`["name", "close", "volume", "time"]` against
+    /// `scanner.tradingview.com/vietnam/scan`) returning each symbol's latest bar ICT civil-day
+    /// `00:00:00 UTC` timestamp and session volume. Defaults to `Ok(None)` on mock/offline providers.
+    async fn fetch_vn_scan_activity_preflight(&self) -> Result<Option<VnScanPreflightSnapshot>> {
+        Ok(None)
+    }
+
+    /// Optional VNDirect `/v4/industry_classification` L2–L4 ICB taxonomy lookup (`symbol -> (icb_code, icb_name)`).
+    /// Defaults to `Ok(None)` on mock/offline providers so unit tests remain 100% zero-egress.
+    async fn fetch_vn_icb_classification_map(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<String, (String, String)>>> {
         Ok(None)
     }
 }

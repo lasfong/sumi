@@ -473,13 +473,19 @@ fn resolve_cli_market_db_path(args: &[String]) -> PathBuf {
 fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
     if has_flag(args, &["--help", "-h"]) {
         println!(
-            "Usage: sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 200] [--max-symbols 1500] [--sync-bctc] [--refresh-catalog] [--with-derivatives-intraday] [--offline] [--db <path>] [--use-repo-cache] [--cash 1000000000] [--json]"
+            "Usage: sumi sync-eod [--scope ALL_VN|QMV60|QMV30|HOSE|HNX|UPCOM] [--bars 200] [--max-symbols 1500] [--sync-bctc|--no-sync-bctc] [--refresh-catalog] [--with-derivatives-intraday] [--offline] [--db <path>] [--use-repo-cache] [--cash 1000000000] [--json]"
         );
         return ExitCode::SUCCESS;
     }
     let want_json = has_flag(args, &["--json"]);
     let offline_only = has_flag(args, &["--offline"]);
-    let sync_bctc = has_flag(args, &["--sync-bctc"]);
+    let sync_bctc_opt = if has_flag(args, &["--no-sync-bctc"]) {
+        Some(false)
+    } else if has_flag(args, &["--sync-bctc"]) {
+        Some(true)
+    } else {
+        None
+    };
     let refresh_catalog = has_flag(args, &["--refresh-catalog"]);
     let with_deriv_intraday = has_flag(args, &["--with-derivatives-intraday"]);
     let scope = flag_val(args, &["--scope"]).unwrap_or_else(|| "ALL_VN".to_owned());
@@ -570,12 +576,18 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             store.clone(),
             sumi_data::CachePolicy::default(),
         );
+        let auto_sync_bctc = sync_bctc_opt.unwrap_or_else(|| {
+            sumi_data::should_auto_sync_seasonal_pit_bctc(
+                svc.store(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+        });
         let eod_cfg = sumi_data::EodSyncConfig {
             scope,
             num_bars: bars_per_symbol,
             max_symbols,
             include_pit_bctc_check: true,
-            sync_pit_bctc_online: sync_bctc,
+            sync_pit_bctc_online: auto_sync_bctc,
             refresh_universe_catalog: refresh_catalog,
             ..sumi_data::EodSyncConfig::default()
         };

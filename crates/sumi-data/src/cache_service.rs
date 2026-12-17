@@ -894,6 +894,121 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
         batch
     }
 
+    /// Fast `delta_bars` (`10`-bar) batch sync with corporate-action overlap guard (`1e-4` relative
+    /// `(open, close)` tolerance across all stored non-live overlap bars `<= prev_latest_ms`).
+    ///
+    /// - Keeps `self.ram_cache` (`merge_bars` / `invalidate_series`) 100% coherent with SQLite.
+    /// - If any series has zero overlap in SQLite or deviates by `> 1e-4` relative on any overlap bar
+    ///   (e.g. TradingView rescaled historical `Splits` bars after a stock split, bonus share issue,
+    ///   or `>= 10%` special cash dividend), the partial delta is NOT persisted; that symbol automatically
+    ///   falls back to a full `full_backfill_bars.max(300)` fetch via [`Self::sync_batch`]!
+    pub async fn sync_delta_batch_with_overlap_guard(
+        &self,
+        symbols: &[SymbolKey],
+        interval: Interval,
+        adjustment: Adjustment,
+        delta_bars: usize,
+        full_backfill_bars: usize,
+    ) -> BatchBarsResult {
+        if self.policy.offline_mode {
+            return BatchBarsResult {
+                successful: Vec::new(),
+                failed: symbols
+                    .iter()
+                    .map(|s| (s.clone(), "offline mode enabled".to_owned()))
+                    .collect(),
+                elapsed_ms: 0,
+            };
+        }
+        if symbols.is_empty() {
+            return BatchBarsResult {
+                successful: Vec::new(),
+                failed: Vec::new(),
+                elapsed_ms: 0,
+            };
+        }
+
+        let delta_batch = self
+            .provider
+            .fetch_history_batch(symbols, interval, adjustment, delta_bars.max(2))
+            .await;
+
+        let store_check = self.store.clone();
+        let candidates = delta_batch.successful.clone();
+        let (accepted_deltas, refetch_full) = tokio::task::spawn_blocking(move || {
+            store_check.partition_delta_batches_by_overlap_guard(
+                &candidates,
+                interval,
+                adjustment,
+                1.0e-4,
+            )
+        })
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or_else(|| (Vec::new(), symbols.to_vec()));
+
+        let to_store: Vec<(SeriesKey, Vec<OhlcvBar>, String)> = accepted_deltas
+            .iter()
+            .filter(|(_, bars)| !bars.is_empty())
+            .map(|(sym, bars)| {
+                (
+                    SeriesKey::new(sym, interval, adjustment),
+                    bars.clone(),
+                    "tradingview".to_owned(),
+                )
+            })
+            .collect();
+
+        if !to_store.is_empty() {
+            let store = self.store.clone();
+            let ram = Arc::clone(&self.ram_cache);
+            let to_merge: Vec<(SeriesKey, Vec<OhlcvBar>)> = to_store
+                .iter()
+                .map(|(k, bars, _)| (k.clone(), bars.clone()))
+                .collect();
+            let spliced_keys = tokio::task::spawn_blocking(move || {
+                store.bulk_import_series_and_symbols_with_spliced_keys(&to_store, &[], false)
+            })
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .map_or_else(Vec::new, |(_, sk)| sk);
+            let spliced_set: HashSet<SeriesKey> = spliced_keys.into_iter().collect();
+            for (k, bars) in to_merge {
+                if spliced_set.contains(&k) {
+                    ram.invalidate_series(&k);
+                } else {
+                    ram.merge_bars(&k, &bars, None);
+                }
+            }
+        }
+
+        let mut successful = accepted_deltas;
+        let mut failed = delta_batch.failed;
+        let mut elapsed_ms = delta_batch.elapsed_ms;
+
+        if !refetch_full.is_empty() {
+            let full_res = self
+                .sync_batch(
+                    &refetch_full,
+                    interval,
+                    adjustment,
+                    full_backfill_bars.max(300),
+                )
+                .await;
+            successful.extend(full_res.successful);
+            failed.extend(full_res.failed);
+            elapsed_ms += full_res.elapsed_ms;
+        }
+
+        BatchBarsResult {
+            successful,
+            failed,
+            elapsed_ms,
+        }
+    }
+
     /// Subscribes to live bars and automatically archives incoming bars into SQLite + RAM LRU so
     /// intraday history grows continuously across sessions beyond TradingView's server depth limit.
     pub async fn subscribe_bars_with_archival(

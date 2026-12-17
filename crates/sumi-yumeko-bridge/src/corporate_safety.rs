@@ -263,6 +263,7 @@ pub struct PeriodFinancialInput {
     pub share_premium: Option<f64>,
     pub book_equity: Option<f64>,
     pub audit_or_restriction_flag: bool,
+    pub has_bank_template: bool,
 }
 
 /// Computes the 8-factor Beneish `M-Score` (`t` = current period, `prev` = prior comparable period).
@@ -1003,7 +1004,8 @@ fn evaluate_inputs_to_audit_with_icb(
     icb_code: Option<&str>,
     icb_name: Option<&str>,
 ) -> CorporateSafetyAuditDto {
-    let is_financial = is_forensic_exempt_financial_icb(icb_code, icb_name, None, symbol);
+    let is_financial = is_forensic_exempt_financial_icb(icb_code, icb_name, None, symbol)
+        || periods_desc.iter().any(|p| p.has_bank_template);
     if periods_desc.is_empty() {
         return CorporateSafetyAuditDto {
             symbol: symbol.to_owned(),
@@ -1644,6 +1646,7 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     if dst.book_equity.is_none() {
         dst.book_equity = src.book_equity;
     }
+    dst.has_bank_template |= src.has_bank_template;
     dst.audit_or_restriction_flag |= src.audit_or_restriction_flag;
 }
 
@@ -1930,6 +1933,7 @@ fn load_symbol_financial_inputs_ro(
                         .copied(),
                     book_equity: m.get("Vốn chủ sở hữu").copied(),
                     audit_or_restriction_flag: false,
+                    has_bank_template: m.contains_key("Thu nhập lãi thuần"),
                 };
                 let key = (fy, period_end_sort_slot(fq), period);
                 by_period
@@ -2600,6 +2604,7 @@ pub fn pit_three_statement_row_to_period_input(
         share_premium: r.share_premium_vnd,
         book_equity: r.equity_vnd,
         audit_or_restriction_flag: false,
+        has_bank_template: x.bank_nii_vnd.is_some(),
     }
 }
 

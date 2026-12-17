@@ -11034,13 +11034,6 @@ pub fn is_forensic_exempt_financial_icb(
     sector: Option<QmvSector>,
     ticker_or_symbol: &str,
 ) -> bool {
-    if let Some(digits) = icb_code
-        .and_then(extract_icb_digits)
-        .or_else(|| icb_label.and_then(extract_icb_digits))
-        && matches!(&digits[..2], "83" | "85" | "87")
-    {
-        return true;
-    }
     let folded = {
         let mut s = String::new();
         if let Some(c) = icb_code {
@@ -11052,6 +11045,20 @@ pub fn is_forensic_exempt_financial_icb(
         }
         s
     };
+    if folded.contains("phi tai chinh") || folded.contains("bat dong san") {
+        return false;
+    }
+    if let Some(digits) = icb_code
+        .and_then(extract_icb_digits)
+        .or_else(|| icb_label.and_then(extract_icb_digits))
+    {
+        if &digits[..2] == "86" {
+            return false;
+        }
+        if matches!(&digits[..2], "83" | "85" | "87") {
+            return true;
+        }
+    }
     if folded.contains("ngan hang")
         || folded.contains("bao hiem")
         || folded.contains("chung khoan")
@@ -11068,9 +11075,10 @@ pub fn is_forensic_exempt_financial_icb(
         .rsplit_once(':')
         .map_or(ticker_or_symbol.trim(), |(_, s)| s.trim())
         .to_ascii_uppercase();
-    if let Some(prof) = lookup_qmv_profile(&sym)
-        && matches!(prof.sector, QmvSector::Banking | QmvSector::Brokerage)
-    {
+    if matches!(
+        resolve_vn_sector_and_group(&sym).1,
+        QmvSector::Banking | QmvSector::Brokerage
+    ) {
         return true;
     }
     matches!(
@@ -11118,14 +11126,16 @@ pub fn resolve_vn_sector_and_group(ticker_or_symbol: &str) -> (QmvSectorGroup, Q
         "VNINDEX" | "HNXINDEX" | "UPCOMINDEX" | "VN30" | "HNX30" | "VN100" | "VNXALL" => {
             (QmvSectorGroup::MarketIndex, QmvSector::MarketIndex)
         }
-        // Banking & Finance (ICB 83)
-        "EIB" | "PVF" | "HBB" | "MHB" | "PNB" | "NVB" | "KLB" | "PGB" | "SGB" | "VAB" | "BVB" => {
+        // Banking & Finance (ICB 83 & Specialty Credit 8775)
+        "EIB" | "PVF" | "HBB" | "MHB" | "PNB" | "NVB" | "KLB" | "PGB" | "SGB" | "VAB" | "BVB"
+        | "VBB" | "BAB" | "ABB" | "EVF" | "TIN" | "F88" => {
             (QmvSectorGroup::Group1FinancialLeverage, QmvSector::Banking)
         }
         // Brokerage & Investment Services (ICB 87)
         "KLS" | "BVS" | "SHS" | "VIG" | "WSS" | "ORS" | "HPC" | "AVS" | "SME" | "TAS" | "VDS"
         | "CTS" | "BSI" | "FTS" | "SBS" | "IVS" | "TVS" | "ART" | "CSI" | "HBS" | "IBC" | "SDF"
-        | "VUA" => (
+        | "VUA" | "TCX" | "DSE" | "DSC" | "VFS" | "AAS" | "APG" | "APS" | "BMS" | "EVS" | "TCI"
+        | "TVB" => (
             QmvSectorGroup::Group1FinancialLeverage,
             QmvSector::Brokerage,
         ),

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DataError, Result};
 use crate::types::{
-    Adjustment, BarQueryMode, OhlcvBar, ResolvedSymbol, SeriesKey, SymbolKey, SymbolSearchResult,
-    normalize_exchange_alias,
+    Adjustment, BarQueryMode, Interval, OhlcvBar, ResolvedSymbol, SeriesKey, SymbolKey,
+    SymbolSearchResult, normalize_exchange_alias,
 };
 
 const SCHEMA_VERSION: i32 = 4;
@@ -20,6 +20,9 @@ pub type PersistedSymbolTaxonomyTuple = (
     Option<String>,
     Option<String>,
 );
+
+/// `(accepted_delta_series, refetch_full_keys)` returned by [`SqliteMarketStore::partition_delta_batches_by_overlap_guard`].
+pub type DeltaOverlapPartition = (Vec<(SymbolKey, Vec<OhlcvBar>)>, Vec<SymbolKey>);
 
 /// Cached fundamental snapshot for an instrument (`fundamentals` table, Wave 4).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1034,9 +1037,17 @@ impl SqliteMarketStore {
         let extra_col_csv = all_extra_names.join(", ");
         let extra_coalesce_set = all_extra_names
             .iter()
-            .map(|c| format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"))
+            .map(|c| {
+                if *c == "note_metrics_json" {
+                    "note_metrics_json = CASE WHEN excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) >= LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)) THEN excluded.note_metrics_json ELSE symbol_pit_quarterly_fundamentals.note_metrics_json END".to_owned()
+                } else {
+                    format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",\n                ");
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
         let sql = format!(
             r#"
             INSERT INTO symbol_pit_quarterly_fundamentals (
@@ -1055,7 +1066,12 @@ impl SqliteMarketStore {
             WHERE symbol = ?1 AND exchange != ?2
             ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
                 fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
-                published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                published_at_ms      = CASE
+                    WHEN {ex_pub_ok} AND {inc_pub_ok} THEN MIN(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                    WHEN {inc_pub_ok} THEN excluded.published_at_ms
+                    WHEN {ex_pub_ok} THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                    ELSE COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                END,
                 public_visible_ts_ms = MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms),
                 equity_vnd           = COALESCE(symbol_pit_quarterly_fundamentals.equity_vnd, excluded.equity_vnd),
                 charter_capital_vnd  = COALESCE(symbol_pit_quarterly_fundamentals.charter_capital_vnd, excluded.charter_capital_vnd),
@@ -2828,8 +2844,10 @@ impl SqliteMarketStore {
         let canon_ex_map = Self::resolve_canonical_vn_exchange_map_on_conn(&tx)?;
         let mut consolidated_syms = std::collections::HashSet::new();
         let mut count = 0_usize;
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
         {
-            let mut stmt = tx.prepare(
+            let sql_15 = format!(
                 r#"
                 INSERT INTO symbol_pit_quarterly_fundamentals (
                     exchange, symbol, fiscal_year, fiscal_quarter, fye_month, period_end_ms,
@@ -2838,16 +2856,20 @@ impl SqliteMarketStore {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
                     fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
-                    published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                    published_at_ms      = CASE
+                        WHEN {ex_pub_ok} AND {inc_pub_ok} THEN MIN(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                        WHEN {inc_pub_ok} THEN excluded.published_at_ms
+                        WHEN {ex_pub_ok} THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                        ELSE COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                    END,
                     public_visible_ts_ms = CASE
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
+                        WHEN {inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms)
                         THEN excluded.public_visible_ts_ms
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
-                         AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
-                        THEN excluded.public_visible_ts_ms
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                        WHEN {inc_pub_ok} AND {ex_pub_ok} AND excluded.published_at_ms = symbol_pit_quarterly_fundamentals.published_at_ms
+                        THEN MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                        WHEN {ex_pub_ok}
                          AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                         AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000
                         THEN symbol_pit_quarterly_fundamentals.published_at_ms
                         ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
                     END,
@@ -2858,20 +2880,22 @@ impl SqliteMarketStore {
                     dilution_pct         = COALESCE(symbol_pit_quarterly_fundamentals.dilution_pct, excluded.dilution_pct),
                     updated_at_ms        = MAX(symbol_pit_quarterly_fundamentals.updated_at_ms, excluded.updated_at_ms)
                 WHERE (symbol_pit_quarterly_fundamentals.fye_month IS NULL AND excluded.fye_month IS NOT NULL)
+                   OR ({inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms))
                    OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
                        AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms != excluded.public_visible_ts_ms
                        AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms)
-                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                   OR ({ex_pub_ok}
                        AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                       AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000)
                    OR (symbol_pit_quarterly_fundamentals.eps_ttm IS NULL AND excluded.eps_ttm IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.net_profit_yoy_pct IS NULL AND excluded.net_profit_yoy_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL)
-                "#,
-            )?;
+                "#
+            );
+            let mut stmt = tx.prepare(&sql_15)?;
             for r in rows {
                 let sym = r.symbol.trim().to_ascii_uppercase();
                 let ex = canon_ex_map
@@ -2972,11 +2996,12 @@ impl SqliteMarketStore {
             .map(|idx| format!("?{idx}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let note_len_guard = "note_metrics_json = CASE WHEN excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) >= LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)) THEN excluded.note_metrics_json ELSE symbol_pit_quarterly_fundamentals.note_metrics_json END";
         let extra_set_append = extra_names
             .iter()
             .map(|c| {
                 if *c == "note_metrics_json" {
-                    "note_metrics_json = CASE WHEN excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) > LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)) THEN excluded.note_metrics_json ELSE symbol_pit_quarterly_fundamentals.note_metrics_json END".to_owned()
+                    note_len_guard.to_owned()
                 } else {
                     format!("{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})")
                 }
@@ -2985,14 +3010,20 @@ impl SqliteMarketStore {
             .join(",\n                ");
         let extra_set_overwrite = extra_names
             .iter()
-            .map(|c| format!("{c} = COALESCE(excluded.{c}, symbol_pit_quarterly_fundamentals.{c})"))
+            .map(|c| {
+                if *c == "note_metrics_json" {
+                    note_len_guard.to_owned()
+                } else {
+                    format!("{c} = COALESCE(excluded.{c}, symbol_pit_quarterly_fundamentals.{c})")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",\n                ");
         let extra_where_null_fill = extra_names
             .iter()
             .map(|c| {
                 if *c == "note_metrics_json" {
-                    "OR (excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) > LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)))".to_owned()
+                    "OR (excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR (LENGTH(excluded.note_metrics_json) >= LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json) AND excluded.note_metrics_json != symbol_pit_quarterly_fundamentals.note_metrics_json)))".to_owned()
                 } else {
                     format!(
                         "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
@@ -3001,6 +3032,8 @@ impl SqliteMarketStore {
             })
             .collect::<Vec<_>>()
             .join("\n                   ");
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
 
         let sql = if append_only {
             format!(
@@ -3017,16 +3050,20 @@ impl SqliteMarketStore {
                 )
                 ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
                     fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
-                    published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                    published_at_ms      = CASE
+                        WHEN {ex_pub_ok} AND {inc_pub_ok} THEN MIN(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                        WHEN {inc_pub_ok} THEN excluded.published_at_ms
+                        WHEN {ex_pub_ok} THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                        ELSE COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                    END,
                     public_visible_ts_ms = CASE
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
+                        WHEN {inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms)
                         THEN excluded.public_visible_ts_ms
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
-                         AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
-                        THEN excluded.public_visible_ts_ms
-                        WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                        WHEN {inc_pub_ok} AND {ex_pub_ok} AND excluded.published_at_ms = symbol_pit_quarterly_fundamentals.published_at_ms
+                        THEN MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                        WHEN {ex_pub_ok}
                          AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                         AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                         AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000
                         THEN symbol_pit_quarterly_fundamentals.published_at_ms
                         ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
                     END,
@@ -3052,13 +3089,14 @@ impl SqliteMarketStore {
                    OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.net_profit_yoy_pct IS NULL AND excluded.net_profit_yoy_pct IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.dilution_pct IS NULL AND excluded.dilution_pct IS NOT NULL)
+                   OR ({inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms))
                    OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
                    OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
                        AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms != excluded.public_visible_ts_ms
                        AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms)
-                   OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                   OR ({ex_pub_ok}
                        AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                       AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
+                       AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000)
                    OR (symbol_pit_quarterly_fundamentals.fye_month IS NULL AND excluded.fye_month IS NOT NULL)
                    {extra_where_null_fill}
                 "#
@@ -3079,8 +3117,26 @@ impl SqliteMarketStore {
                 ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
                     fye_month            = excluded.fye_month,
                     period_end_ms        = excluded.period_end_ms,
-                    published_at_ms      = COALESCE(excluded.published_at_ms, symbol_pit_quarterly_fundamentals.published_at_ms),
-                    public_visible_ts_ms = excluded.public_visible_ts_ms,
+                    published_at_ms      = CASE
+                        WHEN {ex_pub_ok} AND {inc_pub_ok} THEN MIN(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                        WHEN {inc_pub_ok} THEN excluded.published_at_ms
+                        WHEN {ex_pub_ok} THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                        ELSE COALESCE(excluded.published_at_ms, symbol_pit_quarterly_fundamentals.published_at_ms)
+                    END,
+                    public_visible_ts_ms = CASE
+                        WHEN {inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms)
+                        THEN excluded.public_visible_ts_ms
+                        WHEN {inc_pub_ok} AND {ex_pub_ok} AND excluded.published_at_ms = symbol_pit_quarterly_fundamentals.published_at_ms
+                        THEN MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                        WHEN {ex_pub_ok}
+                        THEN CASE
+                            WHEN symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
+                             AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000
+                            THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                            ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
+                        END
+                        ELSE excluded.public_visible_ts_ms
+                    END,
                     equity_vnd           = COALESCE(excluded.equity_vnd, symbol_pit_quarterly_fundamentals.equity_vnd),
                     charter_capital_vnd  = COALESCE(excluded.charter_capital_vnd, symbol_pit_quarterly_fundamentals.charter_capital_vnd),
                     share_premium_vnd    = COALESCE(excluded.share_premium_vnd, symbol_pit_quarterly_fundamentals.share_premium_vnd),
@@ -3307,6 +3363,160 @@ impl SqliteMarketStore {
             |r| r.get(0),
         )?;
         Ok(n.max(0) as usize)
+    }
+
+    /// Returns `MAX(updated_at_ms)` stored in `symbol_pit_quarterly_fundamentals` (`None` if missing/empty).
+    pub fn max_pit_quarterly_fundamentals_updated_at_ms(&self) -> Result<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(None);
+        }
+        let max_ts: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(updated_at_ms) FROM symbol_pit_quarterly_fundamentals",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(max_ts)
+    }
+
+    /// Counts HOSE/HNX/UPCOM symbols in `symbols` whose `metadata_json` already carries `icb_code`.
+    pub fn count_vn_symbols_with_icb_code(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let n: i64 = conn.query_row(
+            r#"
+            SELECT COUNT(*) FROM symbols
+            WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+              AND COALESCE(
+                  json_extract(metadata_json, '$.icb_code'),
+                  json_extract(metadata_json, '$.icbCode')
+              ) IS NOT NULL
+            "#,
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Verifies incoming delta slices against stored non-live `bars` (`source != 'tradingview_live'`)
+    /// within `rel_tol` (`1e-4`) across all overlap timestamps `<= prev_latest_ms`.
+    /// Any series with zero overlap or any `(open, close)` relative deviation `> rel_tol` (indicating a
+    /// stock split, bonus issue, or `>= 10%` special dividend rescaling!) is partitioned into `refetch_full`.
+    pub fn partition_delta_batches_by_overlap_guard(
+        &self,
+        candidates: &[(SymbolKey, Vec<OhlcvBar>)],
+        interval: Interval,
+        adjustment: Adjustment,
+        rel_tol: f64,
+    ) -> Result<DeltaOverlapPartition> {
+        if candidates.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let iv_str = interval.as_str();
+        let adj_str = adjustment.as_str();
+        let mut max_stmt = conn.prepare_cached(
+            r#"
+            SELECT MAX(timestamp_ms) FROM bars
+            WHERE exchange = ?1 AND symbol = ?2 AND interval = ?3 AND adjustment = ?4
+              AND source != 'tradingview_live'
+            "#,
+        )?;
+        let mut ov_stmt = conn.prepare_cached(
+            r#"
+            SELECT timestamp_ms, open, close FROM bars
+            WHERE exchange = ?1 AND symbol = ?2 AND interval = ?3 AND adjustment = ?4
+              AND timestamp_ms >= ?5 AND timestamp_ms <= ?6
+              AND source != 'tradingview_live'
+            "#,
+        )?;
+
+        let mut accepted = Vec::with_capacity(candidates.len());
+        let mut refetch_full = Vec::new();
+        for (sk, bars) in candidates {
+            if bars.is_empty() {
+                accepted.push((sk.clone(), Vec::new()));
+                continue;
+            }
+            let prev_latest_opt: Option<i64> = max_stmt
+                .query_row(params![&sk.exchange, &sk.symbol, iv_str, adj_str], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            let Some(prev_latest_ms) = prev_latest_opt else {
+                refetch_full.push(sk.clone());
+                continue;
+            };
+            let min_inc_ts = bars
+                .iter()
+                .map(|b| b.timestamp)
+                .min()
+                .unwrap_or(prev_latest_ms);
+            if min_inc_ts > prev_latest_ms {
+                refetch_full.push(sk.clone());
+                continue;
+            }
+            let mut db_map = std::collections::BTreeMap::new();
+            let rows = ov_stmt.query_map(
+                params![
+                    &sk.exchange,
+                    &sk.symbol,
+                    iv_str,
+                    adj_str,
+                    min_inc_ts,
+                    prev_latest_ms
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (ts, o, c) = row?;
+                db_map.insert(ts, (o, c));
+            }
+            let mut matched_overlap = 0_usize;
+            let mut mismatch = false;
+            for b in bars.iter().filter(|b| b.timestamp <= prev_latest_ms) {
+                if let Some(&(db_open, db_close)) = db_map.get(&b.timestamp) {
+                    matched_overlap += 1;
+                    let close_rel = (b.close - db_close).abs() / db_close.abs().max(1.0);
+                    let open_rel = (b.open - db_open).abs() / db_open.abs().max(1.0);
+                    if close_rel > rel_tol || open_rel > rel_tol {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+            if matched_overlap == 0 || mismatch {
+                refetch_full.push(sk.clone());
+            } else {
+                accepted.push((sk.clone(), bars.clone()));
+            }
+        }
+        Ok((accepted, refetch_full))
     }
 
     /// Returns total rows in `symbol_pit_quarterly_fundamentals` that carry `IAS-33` `dilution_pct`.
@@ -4043,21 +4253,31 @@ impl SqliteMarketStore {
                 let extra_coalesce_set = extra_names
                     .iter()
                     .map(|c| {
-                        format!(
-                            "{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"
-                        )
+                        if *c == "note_metrics_json" {
+                            "note_metrics_json = CASE WHEN excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR LENGTH(excluded.note_metrics_json) >= LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json)) THEN excluded.note_metrics_json ELSE symbol_pit_quarterly_fundamentals.note_metrics_json END".to_owned()
+                        } else {
+                            format!(
+                                "{c} = COALESCE(symbol_pit_quarterly_fundamentals.{c}, excluded.{c})"
+                            )
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(",\n                        ");
                 let extra_where_null_fill = extra_names
                     .iter()
                     .map(|c| {
-                        format!(
-                            "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
-                        )
+                        if *c == "note_metrics_json" {
+                            "OR (excluded.note_metrics_json IS NOT NULL AND (symbol_pit_quarterly_fundamentals.note_metrics_json IS NULL OR (LENGTH(excluded.note_metrics_json) >= LENGTH(symbol_pit_quarterly_fundamentals.note_metrics_json) AND excluded.note_metrics_json != symbol_pit_quarterly_fundamentals.note_metrics_json)))".to_owned()
+                        } else {
+                            format!(
+                                "OR (symbol_pit_quarterly_fundamentals.{c} IS NULL AND excluded.{c} IS NOT NULL)"
+                            )
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("\n                       ");
+                let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+                let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
 
                 let sql = format!(
                     r#"
@@ -4085,16 +4305,20 @@ impl SqliteMarketStore {
                     WHERE TRUE
                     ON CONFLICT(exchange, symbol, fiscal_year, fiscal_quarter) DO UPDATE SET
                         fye_month            = COALESCE(symbol_pit_quarterly_fundamentals.fye_month, excluded.fye_month),
-                        published_at_ms      = COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms),
+                        published_at_ms      = CASE
+                            WHEN {ex_pub_ok} AND {inc_pub_ok} THEN MIN(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                            WHEN {inc_pub_ok} THEN excluded.published_at_ms
+                            WHEN {ex_pub_ok} THEN symbol_pit_quarterly_fundamentals.published_at_ms
+                            ELSE COALESCE(symbol_pit_quarterly_fundamentals.published_at_ms, excluded.published_at_ms)
+                        END,
                         public_visible_ts_ms = CASE
-                            WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL
+                            WHEN {inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms)
                             THEN excluded.public_visible_ts_ms
-                            WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
-                             AND symbol_pit_quarterly_fundamentals.published_at_ms = excluded.published_at_ms
-                            THEN excluded.public_visible_ts_ms
-                            WHEN symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                            WHEN {inc_pub_ok} AND {ex_pub_ok} AND excluded.published_at_ms = symbol_pit_quarterly_fundamentals.published_at_ms
+                            THEN MIN(symbol_pit_quarterly_fundamentals.public_visible_ts_ms, excluded.public_visible_ts_ms)
+                            WHEN {ex_pub_ok}
                              AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                             AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000
+                             AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000
                             THEN symbol_pit_quarterly_fundamentals.published_at_ms
                             ELSE symbol_pit_quarterly_fundamentals.public_visible_ts_ms
                         END,
@@ -4116,10 +4340,11 @@ impl SqliteMarketStore {
                        OR (symbol_pit_quarterly_fundamentals.npat_parent_vnd IS NULL AND excluded.npat_parent_vnd IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.eps_yoy_pct IS NULL AND excluded.eps_yoy_pct IS NOT NULL)
                        OR (symbol_pit_quarterly_fundamentals.roe_pct IS NULL AND excluded.roe_pct IS NOT NULL)
+                       OR ({inc_pub_ok} AND (NOT {ex_pub_ok} OR excluded.published_at_ms < symbol_pit_quarterly_fundamentals.published_at_ms))
                        OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NULL AND excluded.published_at_ms IS NOT NULL)
-                       OR (symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL
+                       OR ({ex_pub_ok}
                            AND symbol_pit_quarterly_fundamentals.public_visible_ts_ms > symbol_pit_quarterly_fundamentals.published_at_ms
-                           AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000)
+                           AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 31536000000)
                        {extra_where_null_fill}
                     "#
                 );
