@@ -634,6 +634,34 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         }
     };
     let db_stats_opt = store.stats().ok();
+    let vni_last_bar_sig = sumi_data::SymbolKey::new("HOSE", "VNINDEX")
+        .ok()
+        .and_then(|vk| {
+            store
+                .query_bars(
+                    &sumi_data::SeriesKey::new(
+                        &vk,
+                        sumi_data::Interval::D1,
+                        sumi_data::Adjustment::Splits,
+                    ),
+                    sumi_data::BarQueryMode::Init,
+                    1,
+                )
+                .ok()
+        })
+        .and_then(|p| p.bars.last().copied())
+        .map(|b| {
+            format!(
+                "{}:{}:{}:{}:{}:{}",
+                b.timestamp,
+                b.open.to_bits(),
+                b.high.to_bits(),
+                b.low.to_bits(),
+                b.close.to_bits(),
+                b.volume.to_bits()
+            )
+        })
+        .unwrap_or_default();
     drop(store);
 
     let use_qmv_real = parse_use_yumeko_qmv_real_flag(args);
@@ -656,9 +684,9 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         mt_main.max(mt_wal)
     };
     let sim_cache_fingerprint = format!(
-        "v1|db={}|vni={:?}|series={}|bars={}|pit={}|cash_bits={}|qmv_flag={:?}|y_mtime={}",
+        "v1|db={}|vni={}|series={}|bars={}|pit={}|cash_bits={}|qmv_flag={:?}|y_mtime={}",
         db_path.display(),
-        sync_report.vnindex_latest_date,
+        vni_last_bar_sig,
         db_stats_opt.as_ref().map_or(0, |s| s.total_series),
         db_stats_opt.as_ref().map_or(0, |s| s.total_bars),
         sync_report.total_pit_bctc_rows,
@@ -670,8 +698,8 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("t1_order_sheet_cache_v1.json");
-    let zero_data_delta = sync_report.splits_bars_written == 0
-        && sync_report.unadjusted_bars_written == 0
+    let zero_equity_delta = sync_report.splits_synced_symbols == 0
+        && sync_report.unadjusted_synced_symbols == 0
         && sync_report.healed_post_dividend_bars == 0
         && sync_report.pit_bctc_rows_upserted == 0;
 
@@ -681,7 +709,7 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         report: sumi_core::backtest::AutonomousSimReport,
     }
 
-    let cached_sim_opt = if zero_data_delta {
+    let cached_sim_opt = if zero_equity_delta {
         std::fs::read_to_string(&sim_cache_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<T1OrderSheetSimCache>(&raw).ok())
