@@ -331,7 +331,7 @@ export const App: React.FC = () => {
       !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
         <CompanionHomePanel />
       ) : (
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div className="flex flex-1 min-h-0 overflow-hidden relative">
           {/* 42px Left Drawing Rail (37+ tools) */}
           <LeftDrawingRail />
 
@@ -349,7 +349,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => toggleMaximizeSlot(maximizedSlotId)}
-                  className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
+                  className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
                   title="Thu gọn về lưới đa biểu đồ (Alt+Enter)"
                 >
                   Đang phóng to 1 ô · Nhấn để khôi phục lưới (Alt+Enter)

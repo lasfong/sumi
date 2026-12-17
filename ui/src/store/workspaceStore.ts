@@ -1660,6 +1660,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         rightTab: 'yumeko',
       })
       void get().refreshExportedVerdicts()
+      if (api.isTauriRuntime() && !get().dataStatus?.offlineMode) {
+        void api.syncDoraemiPushNow().catch(() => {})
+      }
       get().pushToast(
         'success',
         `Đã xuất KT01 (${receipt.verdict.verdict} · ${receipt.verdict.confidenceScore.toFixed(0)}/100) cho ${receipt.verdict.symbol} [SHA-256 ${receipt.verdict.verdictSha256.slice(0, 8)}]`,

@@ -228,11 +228,11 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
             >
               {shortSym}
             </button>
-            <span className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               {ex}
             </span>
             {isBlindMasked && (
-              <span className="px-1 rounded text-[8.5px] font-bold bg-[#2962FF] text-white">R</span>
+              <span className="px-1 rounded text-[11px] font-bold bg-[#2962FF] text-white">R</span>
             )}
           </div>
         </div>
@@ -588,7 +588,7 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Theo dõi"
             aria-selected={rightTab === 'watchlist'}
             title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục Thật)"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('watchlist')}
           >
             <List className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
@@ -601,14 +601,14 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Cảnh báo"
             aria-selected={rightTab === 'alerts'}
             title="Cảnh báo giá & tín hiệu kỹ thuật"
-            className="tv-tab relative min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            className="tv-tab relative min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('alerts')}
           >
             <Bell className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
             <span className="max-w-full truncate">Cảnh báo</span>
             {armedAlertsCount > 0 && (
               <span
-                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[8px] font-bold leading-tight"
+                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[11px] font-bold leading-tight"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 {armedAlertsCount}
@@ -622,7 +622,7 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Đối tượng"
             aria-selected={rightTab === 'objects'}
             title="Cây đối tượng hình vẽ & chỉ báo"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => {
               setRightTab('objects')
               reloadTickerDrawings()
@@ -637,7 +637,7 @@ export const RightWidgetBar: React.FC = () => {
             id="rw-tab-copilot"
             aria-label="Chẩn đoán Nhanh"
             aria-selected={rightTab === 'copilot'}
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('copilot')}
             title="Chẩn đoán Nhanh 6 bước QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
           >
@@ -651,7 +651,7 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Yumeko"
             aria-selected={rightTab === 'yumeko'}
             title="Cầu nối Chỉ Đọc Yumeko Top-Down & Xuất KT01"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[9.5px] leading-none overflow-hidden"
+            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('yumeko')}
           >
             <Database className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
@@ -841,12 +841,12 @@ export const RightWidgetBar: React.FC = () => {
             </form>
 
             {/* Color Flag Filter Strip */}
-            <div className="flex items-center justify-between gap-1 text-[10px]">
+            <div className="flex items-center justify-between gap-1 text-[11px]">
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setFlagFilter('all')}
-                  className="px-1.5 py-0.5 rounded border-0 cursor-pointer text-[9.5px] font-semibold"
+                  className="px-1.5 py-0.5 rounded border-0 cursor-pointer text-[11px] font-semibold"
                   style={{
                     backgroundColor: flagFilter === 'all' ? 'var(--tv-accent-soft)' : 'transparent',
                     color: flagFilter === 'all' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
@@ -877,7 +877,7 @@ export const RightWidgetBar: React.FC = () => {
                   const label = `###SECTION:NHÓM ${(activeWatchlist?.tickers.filter((t) => t.startsWith('###')).length ?? 0) + 1}`
                   void addSymbolToWatchlist(label)
                 }}
-                className="border-0 bg-transparent p-0 text-[9.5px] cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
+                className="border-0 bg-transparent p-0 text-[11px] cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
                 title="Thêm thanh phân mục (Section Header) để gom nhóm mã"
               >
                 + Phân mục
@@ -887,7 +887,7 @@ export const RightWidgetBar: React.FC = () => {
 
           {/* Sortable Watchlist Table Header */}
           <div
-            className="grid grid-cols-[1fr_76px_64px_16px] gap-x-2 items-center px-2 py-1 text-[10.5px] font-medium shrink-0 select-none"
+            className="grid grid-cols-[1fr_76px_64px_16px] gap-x-2 items-center px-2 py-1 text-[11px] font-medium shrink-0 select-none"
             style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}
           >
             {(
@@ -911,7 +911,7 @@ export const RightWidgetBar: React.FC = () => {
                           : { key: 'none', dir: 'desc' },
                     )
                   }
-                  className={`${col.align} whitespace-nowrap border-0 bg-transparent p-0 cursor-pointer font-medium text-[10.5px]`}
+                  className={`${col.align} whitespace-nowrap border-0 bg-transparent p-0 cursor-pointer font-medium text-[11px]`}
                   style={{ color: activeSort ? 'var(--tv-accent)' : 'var(--tv-text-secondary)' }}
                 >
                   {col.label}
@@ -974,7 +974,7 @@ export const RightWidgetBar: React.FC = () => {
                       onDragStart={() => setDragTicker(ticker)}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={() => handleDropOn(ticker)}
-                      className="group flex items-center justify-between px-2 py-1 text-[10px] font-bold uppercase tracking-wider select-none"
+                      className="group flex items-center justify-between px-2 py-1 text-[11px] font-bold uppercase tracking-wider select-none"
                       style={{
                         backgroundColor: 'var(--tv-bg-elevated)',
                         color: 'var(--tv-text-secondary)',
@@ -1025,7 +1025,7 @@ export const RightWidgetBar: React.FC = () => {
           >
             {isActiveBlindReplay && (
               <div
-                className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-semibold"
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 <EyeOff className="w-3 h-3" aria-hidden="true" />
@@ -1039,14 +1039,14 @@ export const RightWidgetBar: React.FC = () => {
                     {activeQuote?.symbol ?? activePane.ticker.split(':')[1] ?? activePane.ticker}
                   </span>
                   <span
-                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold"
+                    className="text-[11px] px-1.5 py-0.5 rounded font-semibold"
                     style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-text-secondary)' }}
                   >
                     {activeQuote?.exchange ?? activePane.ticker.split(':')[0]}
                   </span>
                   {activeQuote?.vnBand && (
                     <span
-                      className="text-[10px] px-1 py-0.5 rounded font-medium"
+                      className="text-[11px] px-1 py-0.5 rounded font-medium"
                       style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
                     >
                       {activeQuote.vnBand.label}
@@ -1078,7 +1078,7 @@ export const RightWidgetBar: React.FC = () => {
             {activeQuote?.vnBand ? (
               <div className="grid grid-cols-3 gap-1.5 text-center tabular-nums">
                 <div className="rounded py-1 px-1" style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}>
-                  <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                     Trần
                   </div>
                   <div className="font-bold text-[11.5px]" style={{ color: 'var(--tv-vn-ceil)' }}>
@@ -1086,7 +1086,7 @@ export const RightWidgetBar: React.FC = () => {
                   </div>
                 </div>
                 <div className="rounded py-1 px-1" style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}>
-                  <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                     Tham chiếu
                   </div>
                   <div className="font-bold text-[11.5px]" style={{ color: 'var(--tv-vn-ref)' }}>
@@ -1094,7 +1094,7 @@ export const RightWidgetBar: React.FC = () => {
                   </div>
                 </div>
                 <div className="rounded py-1 px-1" style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}>
-                  <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                     Sàn
                   </div>
                   <div className="font-bold text-[11.5px]" style={{ color: 'var(--tv-vn-floor)' }}>
@@ -1134,15 +1134,15 @@ export const RightWidgetBar: React.FC = () => {
             {/* Compact Fundamental & Valuation Card (DN01 / TradingView Cache, Wave 4) */}
             {activeFunda && activeFunda.source !== 'none' && !isActiveBlindReplay && (
               <div
-                className="pt-1.5 border-t space-y-1 text-[10.5px] tabular-nums"
+                className="pt-1.5 border-t space-y-1 text-[11px] tabular-nums"
                 style={{ borderColor: 'var(--tv-border)' }}
               >
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold uppercase tracking-wide text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span className="font-semibold uppercase tracking-wide text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                     Cơ bản &amp; Định giá
                   </span>
                   <span
-                    className="px-1.5 py-0 rounded text-[9px] font-semibold"
+                    className="px-1.5 py-0 rounded text-[11px] font-semibold"
                     style={{
                       backgroundColor:
                         activeFunda.source === 'yumeko_dn01'
@@ -1156,15 +1156,15 @@ export const RightWidgetBar: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   <div className="rounded px-1.5 py-0.5" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
-                    <div className="text-[9px]" style={{ color: 'var(--tv-text-secondary)' }}>P/E</div>
+                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>P/E</div>
                     <div className="font-semibold">{activeFunda.pe != null ? `${activeFunda.pe.toFixed(1)}x` : '—'}</div>
                   </div>
                   <div className="rounded px-1.5 py-0.5" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
-                    <div className="text-[9px]" style={{ color: 'var(--tv-text-secondary)' }}>P/B</div>
+                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>P/B</div>
                     <div className="font-semibold">{activeFunda.pb != null ? `${activeFunda.pb.toFixed(2)}x` : '—'}</div>
                   </div>
                   <div className="rounded px-1.5 py-0.5" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
-                    <div className="text-[9px]" style={{ color: 'var(--tv-text-secondary)' }}>ROE</div>
+                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>ROE</div>
                     <div
                       className="font-semibold"
                       style={{ color: (activeFunda.roe ?? 0) >= 15 ? 'var(--tv-up)' : undefined }}
@@ -1173,7 +1173,7 @@ export const RightWidgetBar: React.FC = () => {
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                   <span className="truncate max-w-[140px]" title={activeFunda.sector ?? ''}>
                     {activeFunda.sector ?? '—'}
                   </span>
@@ -1210,7 +1210,7 @@ export const RightWidgetBar: React.FC = () => {
                   key={st.id}
                   type="button"
                   onClick={() => setAlertSubTab(st.id)}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border-0 cursor-pointer"
+                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
                   style={{
                     backgroundColor: alertSubTab === st.id ? 'var(--tv-accent-soft)' : 'transparent',
                     color: alertSubTab === st.id ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
@@ -1222,7 +1222,7 @@ export const RightWidgetBar: React.FC = () => {
             </div>
             <button
               type="button"
-              className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer"
+              className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
               style={{ borderColor: 'var(--tv-border)', backgroundColor: 'transparent', color: 'var(--tv-text-primary)' }}
               onClick={() => void scanAllWatchlistAlerts(false)}
               title="Quét ngay tất cả cảnh báo đang chờ trên mọi mã Watchlist"
@@ -1233,7 +1233,7 @@ export const RightWidgetBar: React.FC = () => {
 
           {alertSubTab === 'delivery' ? (
             <div className="flex-1 overflow-y-auto tv-scroll p-2.5 space-y-2.5 text-[11px]">
-              <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                 Cấu hình lưu riêng tại <code>~/.config/sumi/alerts_secrets.json</code> (quyền 0600, tuyệt đối không xuất vào Sync Bundle).
               </div>
               <label className="flex items-center gap-1.5 cursor-pointer">
@@ -1320,12 +1320,12 @@ export const RightWidgetBar: React.FC = () => {
             </div>
           ) : alertSubTab === 'logs' ? (
             <div className="flex-1 flex flex-col min-h-0">
-              <div className="flex items-center justify-between px-2.5 py-1 text-[10.5px]" style={{ borderBottom: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}>
+              <div className="flex items-center justify-between px-2.5 py-1 text-[11px]" style={{ borderBottom: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}>
                 <span>Nhật ký kích hoạt ({alertLogs.length})</span>
                 {alertLogs.length > 0 && (
                   <button
                     type="button"
-                    className="border-0 bg-transparent p-0 text-[#F23645] cursor-pointer text-[10.5px]"
+                    className="border-0 bg-transparent p-0 text-[#F23645] cursor-pointer text-[11px]"
                     onClick={() => void api.clearAlertLogs().then(() => setAlertLogs([]))}
                   >
                     Xóa log
@@ -1341,7 +1341,7 @@ export const RightWidgetBar: React.FC = () => {
                   alertLogs.map((lg) => (
                     <div
                       key={lg.id}
-                      className="p-2 rounded text-[10.5px] space-y-0.5"
+                      className="p-2 rounded text-[11px] space-y-0.5"
                       style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
                     >
                       <div className="flex items-center justify-between">
@@ -1351,7 +1351,7 @@ export const RightWidgetBar: React.FC = () => {
                         </span>
                       </div>
                       <div>{lg.message}</div>
-                      <div className="flex items-center justify-between text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                         <span>Giá khớp: {lg.triggerPrice.toLocaleString('en-US')}</span>
                         <span>Kênh: {lg.deliveredChannels}</span>
                       </div>
@@ -1368,7 +1368,7 @@ export const RightWidgetBar: React.FC = () => {
                 style={{ borderBottom: '1px solid var(--tv-border)' }}
               >
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[10.5px] font-semibold truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                  <span className="text-[11px] font-semibold truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                     {activePane.ticker}
                   </span>
                   <div className="flex items-center gap-0.5 shrink-0">
@@ -1383,7 +1383,7 @@ export const RightWidgetBar: React.FC = () => {
                       <button
                         key={m.id}
                         type="button"
-                        className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold border-0 cursor-pointer"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
                         style={{
                           backgroundColor: alertMode === m.id ? 'var(--tv-accent)' : 'var(--tv-hover)',
                           color: alertMode === m.id ? '#FFFFFF' : 'var(--tv-text-secondary)',
@@ -1439,7 +1439,7 @@ export const RightWidgetBar: React.FC = () => {
                     <select
                       value={alertConfluenceProfile}
                       onChange={(e) => setAlertConfluenceProfile(e.target.value as 'balanced' | 'trend')}
-                      className="px-1.5 py-1 rounded text-[10.5px]"
+                      className="px-1.5 py-1 rounded text-[11px]"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     >
                       <option value="balanced">Balanced</option>
@@ -1448,7 +1448,7 @@ export const RightWidgetBar: React.FC = () => {
                     <select
                       value={alertCondition}
                       onChange={(e) => setAlertCondition(e.target.value as 'cross_above' | 'cross_below' | 'cross_any')}
-                      className="px-1.5 py-1 rounded text-[10.5px]"
+                      className="px-1.5 py-1 rounded text-[11px]"
                       style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                     >
                       <option value="cross_above">Cắt lên ▲</option>
@@ -1528,7 +1528,7 @@ export const RightWidgetBar: React.FC = () => {
                     aria-label="Tần suất kích hoạt"
                     value={alertFrequency}
                     onChange={(e) => setAlertFrequency(e.target.value as 'once' | 'once_per_bar_close')}
-                    className="px-2 py-1 rounded text-[10.5px]"
+                    className="px-2 py-1 rounded text-[11px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="once">Chỉ báo 1 lần (Once)</option>
@@ -1543,7 +1543,7 @@ export const RightWidgetBar: React.FC = () => {
                     onChange={(e) => setAlertCooldownBars(e.target.value)}
                     placeholder="Nghỉ nến"
                     title="Số phiên nghỉ (cooldown bars) giữa 2 lần kích hoạt"
-                    className="px-1.5 py-1 rounded text-[10.5px] tabular-nums"
+                    className="px-1.5 py-1 rounded text-[11px] tabular-nums"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   />
                 </div>
@@ -1558,7 +1558,7 @@ export const RightWidgetBar: React.FC = () => {
                   style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                 />
 
-                <div className="flex items-center justify-between text-[10.5px]">
+                <div className="flex items-center justify-between text-[11px]">
                   <label className="flex items-center gap-1.5 cursor-pointer" style={{ color: 'var(--tv-text-secondary)' }}>
                     <input
                       type="checkbox"
@@ -1569,7 +1569,7 @@ export const RightWidgetBar: React.FC = () => {
                   </label>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 border-0 bg-transparent p-0 cursor-pointer text-[10.5px] text-[var(--tv-accent)] hover:underline"
+                    className="inline-flex items-center gap-1 border-0 bg-transparent p-0 cursor-pointer text-[11px] text-[var(--tv-accent)] hover:underline"
                     onClick={() => playAlertChime()}
                     title="Nghe thử âm báo chuông"
                   >
@@ -1618,20 +1618,20 @@ export const RightWidgetBar: React.FC = () => {
                               {a.ticker}
                             </button>
                             <span
-                              className="px-1 py-0 rounded text-[9px] font-bold shrink-0"
+                              className="px-1 py-0 rounded text-[11px] font-bold shrink-0"
                               style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-text-secondary)' }}
                             >
                               {kindTag}
                             </span>
                             {a.frequency === 'once_per_bar_close' && (
-                              <span className="px-1 py-0 rounded text-[8.5px] font-bold bg-[#2962FF]/20 text-[#2962FF]">
+                              <span className="px-1 py-0 rounded text-[11px] font-bold bg-[#2962FF]/20 text-[#2962FF]">
                                 LẶP
                               </span>
                             )}
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             <span
-                              className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                              className="px-1.5 py-0.5 rounded text-[11px] font-bold uppercase"
                               style={{
                                 backgroundColor:
                                   a.status === 'armed'
@@ -1694,13 +1694,13 @@ export const RightWidgetBar: React.FC = () => {
                                 step="any"
                                 value={editAlertPrice}
                                 onChange={(e) => setEditAlertPrice(e.target.value)}
-                                className="px-1.5 py-0.5 rounded text-[10.5px] tabular-nums"
+                                className="px-1.5 py-0.5 rounded text-[11px] tabular-nums"
                                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                               />
                               <select
                                 value={editAlertFreq}
                                 onChange={(e) => setEditAlertFreq(e.target.value as 'once' | 'once_per_bar_close')}
-                                className="px-1 py-0.5 rounded text-[10px]"
+                                className="px-1 py-0.5 rounded text-[11px]"
                                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                               >
                                 <option value="once">1 lần</option>
@@ -1712,12 +1712,12 @@ export const RightWidgetBar: React.FC = () => {
                                 type="text"
                                 value={editAlertMessage}
                                 onChange={(e) => setEditAlertMessage(e.target.value)}
-                                className="flex-1 px-1.5 py-0.5 rounded text-[10.5px]"
+                                className="flex-1 px-1.5 py-0.5 rounded text-[11px]"
                                 style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                               />
                               <button
                                 type="button"
-                                className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#089981] text-white border-0 cursor-pointer"
+                                className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer"
                                 onClick={() => {
                                   void updateExistingAlert({
                                     id: a.id,
@@ -1747,7 +1747,7 @@ export const RightWidgetBar: React.FC = () => {
                               <span className="font-semibold">{a.targetPrice.toLocaleString('en-US')}</span>
                             </div>
                             {a.message && (
-                              <div className="text-[10.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                              <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                                 {a.message}
                               </div>
                             )}
@@ -1770,7 +1770,7 @@ export const RightWidgetBar: React.FC = () => {
         <div role="tabpanel" aria-labelledby="rw-tab-objects" className="flex flex-col flex-1 min-h-0 overflow-y-auto tv-scroll p-2 space-y-3">
           {/* Active Pane Indicators */}
           <div className="space-y-1">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wide px-1" style={{ color: 'var(--tv-text-secondary)' }}>
+            <div className="text-[11px] font-semibold uppercase tracking-wide px-1" style={{ color: 'var(--tv-text-secondary)' }}>
               Chỉ báo trên {activePane.ticker} ({activePane.indicators.length})
             </div>
             {activePane.indicators.length === 0 ? (
@@ -1793,7 +1793,7 @@ export const RightWidgetBar: React.FC = () => {
                       {ind.name}
                       {ind.calcParams.length > 0 ? `(${ind.calcParams.join(',')})` : ''}
                     </div>
-                    <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                       {ind.isMain ? 'Chồng trên nến' : 'Khung phụ'}
                     </div>
                   </div>
@@ -1831,14 +1831,14 @@ export const RightWidgetBar: React.FC = () => {
           {/* Saved Drawings + Folder Grouping + Click-to-Jump + Timeframe Visibility (Wave 5 Pro) */}
           <div className="space-y-1">
             <div className="flex items-center justify-between gap-1 px-1">
-              <span className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+              <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
                 Hình vẽ PTKT ({tickerDrawings.length})
               </span>
               <select
                 aria-label="Lọc thư mục hình vẽ"
                 value={drawingFolderFilter}
                 onChange={(e) => setDrawingFolderFilter(e.target.value)}
-                className="px-1 py-0.5 rounded text-[9.5px] cursor-pointer"
+                className="px-1 py-0.5 rounded text-[11px] cursor-pointer"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1897,7 +1897,7 @@ export const RightWidgetBar: React.FC = () => {
                           <div className="text-[11.5px] font-semibold truncate">
                             {DRAWING_LABELS[rec.name] ?? rec.name}
                           </div>
-                          <div className="text-[10px] tabular-nums truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <div className="text-[11px] tabular-nums truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                             {typeof p0Val === 'number' ? `@ ${p0Val.toLocaleString('en-US')}` : rec.id}
                             {folder !== 'Mặc định' ? ` · 📁 ${folder}` : ''}
                           </div>
@@ -1959,7 +1959,7 @@ export const RightWidgetBar: React.FC = () => {
                       </div>
 
                       {/* Folder & Visibility by Timeframe controls */}
-                      <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      <div className="grid grid-cols-2 gap-1 text-[11px]">
                         <select
                           aria-label={`Thư mục của ${DRAWING_LABELS[rec.name] ?? rec.name}`}
                           value={folder}
@@ -1972,7 +1972,7 @@ export const RightWidgetBar: React.FC = () => {
                               extendData: { ...baseExt, folder: e.target.value },
                             })
                           }}
-                          className="px-1 py-0.5 rounded text-[10px] cursor-pointer"
+                          className="px-1 py-0.5 rounded text-[11px] cursor-pointer"
                           style={{
                             backgroundColor: 'var(--tv-bg-input)',
                             color: 'var(--tv-text-primary)',
@@ -1999,7 +1999,7 @@ export const RightWidgetBar: React.FC = () => {
                               extendData: { ...baseExt, visibleTimeframes: visValue },
                             })
                           }}
-                          className="px-1 py-0.5 rounded text-[10px] cursor-pointer"
+                          className="px-1 py-0.5 rounded text-[11px] cursor-pointer"
                           style={{
                             backgroundColor: 'var(--tv-bg-input)',
                             color: 'var(--tv-text-primary)',

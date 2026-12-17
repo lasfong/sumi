@@ -16,6 +16,7 @@ import type {
 } from '../types/market'
 import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
 import { crosshairBus, timeRangeBus } from './crosshairBus'
+import { emitLiveBarPulse } from './liveBarPulseBus'
 import { drawingSyncBus } from './drawingSyncBus'
 import { toHeikinAshi } from './heikinAshi'
 import { formatBarCountdown, intervalToKLinePeriod } from './periods'
@@ -409,6 +410,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const lastLiveAlertTsRef = useRef<number>(0)
+  const lastLiveBarTsRef = useRef<number>(0)
 
   const isThisPaneReplaying = Boolean(
     replay?.active && replay.ticker.toUpperCase() === pane.ticker.toUpperCase(),
@@ -840,6 +842,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             prevClosedHaBarRef.current = undefined
           }
 
+          if (queryMode === 'init') {
+            const lastRaw = page.bars[page.bars.length - 1]
+            lastLiveBarTsRef.current = lastRaw ? lastRaw.timestamp : 0
+          }
           callback(bars, { forward: page.hasOlder, backward: page.hasNewer })
 
           if (type === 'init') {
@@ -927,6 +933,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }
             }
             callback(bar)
+            const isNewBar = payload.bar.timestamp > lastLiveBarTsRef.current
+            if (payload.bar.timestamp > lastLiveBarTsRef.current) {
+              lastLiveBarTsRef.current = payload.bar.timestamp
+            }
+            emitLiveBarPulse({
+              slotId: paneRef.current.slotId,
+              ticker: payload.ticker,
+              interval: paneRef.current.interval,
+              timestamp: payload.bar.timestamp,
+              close: payload.bar.close,
+              isNewBar,
+            })
             if (bar.timestamp > lastLiveAlertTsRef.current) {
               lastLiveAlertTsRef.current = bar.timestamp
               void checkLiveBarAlerts(payload.ticker, paneRef.current.interval)

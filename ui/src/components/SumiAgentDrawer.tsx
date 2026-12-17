@@ -95,7 +95,7 @@ function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[
       nodes.push(
         <code
           key={`${keyPrefix}_c_${idx++}`}
-          className="px-1 py-0.2 rounded text-[10.5px] font-mono"
+          className="px-1 py-0.2 rounded text-[11px] font-mono"
           style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-cyan-text)' }}
         >
           {match[3]}
@@ -180,7 +180,7 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
       elements.push(
         <blockquote
           key={`bq_${i}`}
-          className="pl-2.5 py-1 my-1 rounded-r text-[10.5px] leading-snug"
+          className="pl-2.5 py-1 my-1 rounded-r text-[11px] leading-snug"
           style={{
             borderLeft: '2.5px solid var(--tv-warn-text)',
             backgroundColor: 'rgba(251, 192, 45, 0.08)',
@@ -441,6 +441,25 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       .then(setSkillSnap)
       .catch(() => {})
   }, [open, tab, isBlindMasked])
+
+  const [compactSlideOver, setCompactSlideOver] = useState<boolean>(() => {
+    if (embeddedInCompanion || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false
+    }
+    return window.matchMedia('(max-width: 1799px)').matches
+  })
+
+  useEffect(() => {
+    if (embeddedInCompanion || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      setCompactSlideOver(false)
+      return
+    }
+    const mql = window.matchMedia('(max-width: 1799px)')
+    const onChange = (ev: MediaQueryListEvent) => setCompactSlideOver(ev.matches)
+    setCompactSlideOver(mql.matches)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [embeddedInCompanion])
 
   if (!open) return null
 
@@ -869,9 +888,14 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   return (
     <aside
       aria-label="Ngăn kéo Cộng sự AI Sumi Agent"
-      className="flex flex-col h-full shrink-0 overflow-hidden select-text"
+      className={`flex flex-col h-full shrink-0 overflow-hidden select-text ${
+        !embeddedInCompanion && compactSlideOver
+          ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
+          : ''
+      }`}
       style={{
         width: embeddedInCompanion ? '100%' : `${width}px`,
+        maxWidth: !embeddedInCompanion && compactSlideOver ? 'min(420px, 46vw)' : undefined,
         backgroundColor: 'var(--tv-bg-panel)',
         borderLeft: embeddedInCompanion ? 'none' : '1px solid var(--tv-border)',
       }}
@@ -885,7 +909,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
           <span className="text-[12px] font-bold truncate">Sumi Agent v4.0.0</span>
           <span
-            className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold truncate"
+            className="px-1.5 py-0.5 rounded text-[11px] font-semibold truncate"
             style={{
               backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
               color: isBlindMasked ? 'var(--tv-warn-text)' : '#2962FF',
@@ -902,7 +926,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 bumpCompanionChatHydrationEpoch()
                 void api.agentClearCompanionChat().then(() => setCompanionMessages([]))
               }}
-              className="text-[10px] px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
+              className="text-[11px] px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
               style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
               title="Làm mới lịch sử trò chuyện"
             >
@@ -924,7 +948,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
       {/* 4 Mode Tabs */}
       <div
-        className="grid grid-cols-4 gap-0.5 px-2 py-1.5 text-[10.5px] font-semibold shrink-0"
+        className="grid grid-cols-4 gap-0.5 px-2 py-1.5 text-[11px] font-semibold shrink-0"
         style={{ borderBottom: '1px solid var(--tv-border)' }}
       >
         {(
@@ -960,7 +984,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         <div className="flex flex-col flex-1 min-h-0">
           {/* Model & ACP Runtime Bar */}
           <div
-            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 text-[10px]"
+            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 text-[11px]"
             style={{ borderBottom: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center gap-1">
@@ -968,7 +992,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Chọn mô hình AI"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[10px]"
+                className="px-1.5 py-0.5 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -985,7 +1009,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Mức suy nghĩ"
                 value={thoughtLevel}
                 onChange={(e) => setThoughtLevel(e.target.value)}
-                className="px-1 py-0.5 rounded text-[10px]"
+                className="px-1 py-0.5 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1001,7 +1025,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             </div>
             <div className="flex items-center gap-1.5">
               <span
-                className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
                 style={{
                   backgroundColor:
                     preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
@@ -1055,7 +1079,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 type="button"
                 disabled={chatBusy}
                 onClick={() => void sendPrompt(q)}
-                className="px-2 py-0.5 rounded text-[10px] border cursor-pointer bg-transparent hover:opacity-90"
+                className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90"
                 style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
               >
                 {q}
@@ -1099,7 +1123,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     border: '1px solid var(--tv-border)',
                   }}
                 >
-                  <div className="flex items-center justify-between text-[10px] opacity-85">
+                  <div className="flex items-center justify-between text-[11px] opacity-85">
                     <span className="font-semibold">{m.role === 'user' ? '🧑 Chủ nhân' : '🤖 Sumi Agent'}</span>
                     {m.meta && (
                       <span
@@ -1125,7 +1149,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   </div>
                   {m.meta?.acpErrorNote && (
                     <div
-                      className="px-2 py-1.5 rounded text-[10px] leading-snug"
+                      className="px-2 py-1.5 rounded text-[11px] leading-snug"
                       style={{
                         backgroundColor: 'rgba(251, 192, 45, 0.14)',
                         border: '1px solid rgba(180, 83, 9, 0.45)',
@@ -1143,7 +1167,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                           key={cchip.chipId}
                           type="button"
                           onClick={() => handleCompanionChip(cchip)}
-                          className="px-2.5 py-1 rounded text-[10.5px] font-semibold bg-[#089981]/15 text-[#089981] hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
+                          className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/15 text-[#089981] hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
                         >
                           {cchip.label}
                         </button>
@@ -1157,7 +1181,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                           key={chip.chipId}
                           type="button"
                           onClick={() => void handleActionChip(chip, m.symbolContext)}
-                          className="w-full text-left px-2.5 py-1.5 rounded text-[10.5px] font-semibold bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
+                          className="w-full text-left px-2.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
                         >
                           {chip.labelVi}
                         </button>
@@ -1175,7 +1199,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   border: '1px solid var(--tv-border)',
                 }}
               >
-                <div className="flex items-center justify-between gap-2 text-[10px] opacity-75">
+                <div className="flex items-center justify-between gap-2 text-[11px] opacity-75">
                   <span>🤖 Sumi Agent đang phân tích trực tiếp...</span>
                   <span className="opacity-70">Nhấn Esc để dừng</span>
                 </div>
@@ -1184,7 +1208,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     {liveStreamTools.map((t) => (
                       <span
                         key={t}
-                        className="px-1.5 py-0.5 rounded text-[9.5px] font-mono"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-mono"
                         style={{
                           backgroundColor: 'rgba(41, 98, 255, 0.14)',
                           color: '#6b9bff',
@@ -1196,7 +1220,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   </div>
                 )}
                 {liveStreamThought && !liveStreamText && (
-                  <div className="text-[10px] italic opacity-70 truncate">
+                  <div className="text-[11px] italic opacity-70 truncate">
                     💭 {liveStreamThought.trim()}
                   </div>
                 )}
@@ -1234,7 +1258,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Dừng lượt trả lời hiện tại (Esc)"
                 title="Dừng lượt trả lời (Esc)"
                 onClick={cancelActiveTurn}
-                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold"
+                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold"
               >
                 Dừng
               </button>
@@ -1267,7 +1291,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <select
                 value={dojoTheme}
                 onChange={(e) => setDojoTheme(e.target.value)}
-                className="col-span-2 px-2 py-1 rounded text-[10.5px]"
+                className="col-span-2 px-2 py-1 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1285,7 +1309,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 max={12}
                 value={dojoCount}
                 onChange={(e) => setDojoCount(Number(e.target.value) || 3)}
-                className="px-2 py-1 rounded text-[10.5px] tabular-nums"
+                className="px-2 py-1 rounded text-[11px] tabular-nums"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1310,18 +1334,18 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
               >
                 <div>
-                  <div className="text-[9.5px] opacity-70">Kỷ luật TB</div>
+                  <div className="text-[11px] opacity-70">Kỷ luật TB</div>
                   <div className="font-bold text-[#089981]">{dojoReport.avgDisciplineScore.toFixed(0)}/100</div>
                 </div>
                 <div>
-                  <div className="text-[9.5px] opacity-70">Tổng Net R</div>
+                  <div className="text-[11px] opacity-70">Tổng Net R</div>
                   <div className="font-bold">
                     {dojoReport.totalNetR >= 0 ? '+' : ''}
                     {dojoReport.totalNetR.toFixed(2)}R
                   </div>
                 </div>
                 <div>
-                  <div className="text-[9.5px] opacity-70">Bản kiểm điểm</div>
+                  <div className="text-[11px] opacity-70">Bản kiểm điểm</div>
                   <div className="font-bold" style={{ color: 'var(--tv-warn-text)' }}>{dojoReport.lessonsRecorded}</div>
                 </div>
               </div>
@@ -1335,11 +1359,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     <div className="font-semibold">
                       #{ep.episodeIndex} · {isBlindMasked ? ep.aliasCode : `${ep.realTicker} (${ep.cutDate})`}
                     </div>
-                    <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                       {ep.summaryVi}
                     </div>
                   </div>
-                  <span className="px-1.5 py-0.5 rounded font-bold text-[10px] bg-[#089981]/20 text-[#089981]">
+                  <span className="px-1.5 py-0.5 rounded font-bold text-[11px] bg-[#089981]/20 text-[#089981]">
                     {ep.disciplineScore100}đ ({ep.grade})
                   </span>
                 </div>
@@ -1357,7 +1381,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
           >
             <div className="font-bold text-[11.5px]">⚔️ Đấu Trường Bạn vs. Sumi Agent</div>
-            <label className="flex items-center gap-1.5 cursor-pointer select-none text-[10.5px]">
+            <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px]">
               <input
                 type="checkbox"
                 checked={arenaUseJournal}
@@ -1366,7 +1390,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <span>Dùng Nhật ký Lệnh thật/Paper của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
             </label>
             {arenaUseJournal && (
-              <label className="flex items-center gap-1.5 pl-4 cursor-pointer select-none text-[10px]">
+              <label className="flex items-center gap-1.5 pl-4 cursor-pointer select-none text-[11px]">
                 <input
                   type="checkbox"
                   checked={arenaUseRealHistory}
@@ -1378,11 +1402,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             {!arenaUseJournal && (
               <div className="grid grid-cols-2 gap-1.5">
                 <div>
-                  <div className="text-[9.5px] opacity-70 mb-0.5">Playbook của Bạn</div>
+                  <div className="text-[11px] opacity-70 mb-0.5">Playbook của Bạn</div>
                   <select
                     value={userPlaybook}
                     onChange={(e) => setUserPlaybook(e.target.value)}
-                    className="w-full px-2 py-1 rounded text-[10.5px]"
+                    className="w-full px-2 py-1 rounded text-[11px]"
                     style={{
                       backgroundColor: 'var(--tv-bg-input)',
                       color: 'var(--tv-text-primary)',
@@ -1397,11 +1421,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   </select>
                 </div>
                 <div>
-                  <div className="text-[9.5px] opacity-70 mb-0.5">Playbook Sumi Agent</div>
+                  <div className="text-[11px] opacity-70 mb-0.5">Playbook Sumi Agent</div>
                   <select
                     value={agentPlaybook}
                     onChange={(e) => setAgentPlaybook(e.target.value)}
-                    className="w-full px-2 py-1 rounded text-[10.5px]"
+                    className="w-full px-2 py-1 rounded text-[11px]"
                     style={{
                       backgroundColor: 'var(--tv-bg-input)',
                       color: 'var(--tv-text-primary)',
@@ -1439,7 +1463,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <div className="font-semibold text-[#089981]">{arenaReport.verdictVi}</div>
               {arenaReport.coachingInsight && (
                 <div
-                  className="text-[10px] p-1.5 rounded leading-relaxed"
+                  className="text-[11px] p-1.5 rounded leading-relaxed"
                   style={{
                     backgroundColor: 'var(--tv-bg-panel)',
                     border: '1px solid var(--tv-border)',
@@ -1449,7 +1473,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   {arenaReport.coachingInsight}
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-2 text-[10.5px]">
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
                 <div className="p-2 rounded" style={{ border: '1px solid var(--tv-border)' }}>
                   <div className="font-bold mb-1">🧑 {arenaReport.human.label}</div>
                   <div>Lợi nhuận: {arenaReport.human.totalReturnPct.toFixed(2)}%</div>
@@ -1473,7 +1497,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <button
                 type="button"
                 onClick={() => void overlayArenaMarkers()}
-                className="w-full py-1.5 rounded text-[10.5px] font-semibold bg-[#089981]/20 text-[#089981] border border-[#089981]/40 cursor-pointer"
+                className="w-full py-1.5 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border border-[#089981]/40 cursor-pointer"
               >
                 ⚔️ Vẽ Đè Lệnh Của Bạn & Sumi Agent Lên Cùng Biểu Đồ
               </button>
@@ -1501,7 +1525,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 value={newSkillSlug}
                 onChange={(e) => setNewSkillSlug(e.target.value)}
                 placeholder="learned-slug"
-                className="col-span-2 px-2 py-1 rounded text-[10.5px]"
+                className="col-span-2 px-2 py-1 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1511,7 +1535,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <select
                 value={newSkillPlaybook}
                 onChange={(e) => setNewSkillPlaybook(e.target.value)}
-                className="px-1.5 py-1 rounded text-[10.5px]"
+                className="px-1.5 py-1 rounded text-[11px]"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
@@ -1529,7 +1553,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               rows={3}
               value={newSkillMd}
               onChange={(e) => setNewSkillMd(e.target.value)}
-              className="w-full p-1.5 rounded text-[10px] font-mono"
+              className="w-full p-1.5 rounded text-[11px] font-mono"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
@@ -1570,7 +1594,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               style={{ backgroundColor: 'rgba(251, 192, 45, 0.1)', border: '1px solid rgba(180, 83, 9, 0.45)' }}
             >
               <div className="font-bold" style={{ color: 'var(--tv-warn-text)' }}>Chờ phê duyệt: {prop.skillName}</div>
-              <div className="text-[10px] font-mono opacity-80">SHA-256: {prop.patchSha256.slice(0, 16)}…</div>
+              <div className="text-[11px] font-mono opacity-80">SHA-256: {prop.patchSha256.slice(0, 16)}…</div>
               <div className="flex gap-1.5">
                 <button
                   type="button"
@@ -1587,7 +1611,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                       setSkillBusy(false)
                     }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[10.5px] font-semibold disabled:opacity-50"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
                 >
                   <CheckCircle2 aria-hidden="true" className="w-3 h-3" /> Duyệt
                 </button>
@@ -1606,7 +1630,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                       setSkillBusy(false)
                     }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[10.5px] font-semibold disabled:opacity-50"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
                 >
                   <XCircle aria-hidden="true" className="w-3 h-3" /> Bác bỏ
                 </button>
@@ -1616,7 +1640,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
           {/* Active Canonical & Learned Skills List */}
           <div className="space-y-1">
-            <div className="font-bold text-[10.5px] uppercase opacity-75">
+            <div className="font-bold text-[11px] uppercase opacity-75">
               Kho Kỹ Năng Hiện Hành ({skillSnap?.skills.length ?? 14})
             </div>
             {(skillSnap?.skills ?? []).map((sk) => {
@@ -1640,23 +1664,23 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1"
                     style={{ color: 'var(--tv-text-primary)' }}
                   >
-                    <div className="font-semibold text-[10.5px] truncate flex items-center gap-1">
+                    <div className="font-semibold text-[11px] truncate flex items-center gap-1">
                       <span className="truncate">{sk.name}</span>
-                      <span className="text-[9px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF] shrink-0">
+                      <span className="text-[11px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF] shrink-0">
                         {sk.tier}
                       </span>
                       {sk.tier === 'learned' && isPinned && (
-                        <span className="text-[9px] px-1 py-0.5 rounded bg-[#089981]/20 text-[#089981] shrink-0">
+                        <span className="text-[11px] px-1 py-0.5 rounded bg-[#089981]/20 text-[#089981] shrink-0">
                           Đã ghim
                         </span>
                       )}
                       {sk.tier === 'learned' && !isPinned && curatorState === 'stale' && (
-                        <span className="text-[9px] px-1 py-0.5 rounded bg-[#F59E0B]/20 text-[#F59E0B] shrink-0">
+                        <span className="text-[11px] px-1 py-0.5 rounded bg-[#F59E0B]/20 text-[#F59E0B] shrink-0">
                           Ít dùng
                         </span>
                       )}
                     </div>
-                    <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                       {sk.description.replace(/`/g, '')}
                       {tel && tel.useCount > 0 ? ` · ${tel.useCount} lượt` : ''}
                     </div>
@@ -1685,7 +1709,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                             setSkillBusy(false)
                           }
                         }}
-                        className={`px-1.5 py-1 rounded text-[9.5px] font-semibold border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50 ${
+                        className={`px-1.5 py-1 rounded text-[11px] font-semibold border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50 ${
                           isPinned
                             ? 'bg-[#089981]/25 text-[#089981]'
                             : 'bg-[#2962FF]/15 text-[#2962FF]'
@@ -1711,7 +1735,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                               setSkillBusy(false)
                             }
                           }}
-                          className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                          className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                           title="Khôi phục kỹ năng về trạng thái đang bật"
                         >
                           Khôi phục
@@ -1732,7 +1756,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                             setSkillBusy(false)
                           }
                         }}
-                        className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                        className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                         title="Hoàn tác 1 chạm qua .skill_ledger.jsonl"
                       >
                         <RotateCcw aria-hidden="true" className="w-3 h-3" /> Undo
@@ -1746,7 +1770,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
           {(skillSnap?.archivedSkills ?? []).length > 0 && (
             <div className="space-y-1 pt-1">
-              <div className="font-bold text-[10.5px] uppercase opacity-75">
+              <div className="font-bold text-[11px] uppercase opacity-75">
                 Kỹ Năng Đã Lưu Trữ 0-LLM ({skillSnap?.archivedSkills?.length ?? 0})
               </div>
               {(skillSnap?.archivedSkills ?? []).map((sk) => (
@@ -1766,13 +1790,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     className="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0 flex-1 opacity-80"
                     style={{ color: 'var(--tv-text-primary)' }}
                   >
-                    <div className="font-semibold text-[10.5px] truncate">
+                    <div className="font-semibold text-[11px] truncate">
                       {sk.name}{' '}
-                      <span className="text-[9px] px-1 py-0.5 rounded bg-[#64748B]/25 text-[#94A3B8]">
+                      <span className="text-[11px] px-1 py-0.5 rounded bg-[#64748B]/25 text-[#94A3B8]">
                         archived
                       </span>
                     </div>
-                    <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                       {sk.description.replace(/`/g, '')}
                     </div>
                   </button>
@@ -1793,7 +1817,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                           setSkillBusy(false)
                         }
                       }}
-                      className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                       title="Khôi phục 1 chạm về kho kỹ năng đang bật"
                     >
                       Khôi phục
@@ -1815,7 +1839,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                           setSkillBusy(false)
                         }
                       }}
-                      className="px-1.5 py-1 rounded text-[9.5px] font-semibold bg-[#2962FF]/15 text-[#2962FF] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF]/15 text-[#2962FF] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                       title="Ghim và kích hoạt lại kỹ năng"
                     >
                       <Pin aria-hidden="true" className="w-3 h-3" /> Ghim
@@ -1836,7 +1860,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 <button
                   type="button"
                   onClick={() => setViewingSkill(null)}
-                  className="text-[10px] bg-transparent border-0 cursor-pointer"
+                  className="text-[11px] bg-transparent border-0 cursor-pointer"
                   style={{ color: 'var(--tv-text-secondary)' }}
                 >
                   Đóng
@@ -1856,11 +1880,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
           {/* Unlocked Wave 3: Recent Bi-Temporal Lessons (`recentLessons`) */}
           <div className="space-y-1 pt-1">
-            <div className="font-bold text-[10.5px] uppercase opacity-75">
+            <div className="font-bold text-[11px] uppercase opacity-75">
               Bài Học Ký Ức Gần Đây ({skillSnap?.recentLessons.length ?? 0})
             </div>
             {(skillSnap?.recentLessons ?? []).length === 0 ? (
-              <div className="text-[10px] opacity-70">
+              <div className="text-[11px] opacity-70">
                 Chưa có bài học tự rút ra từ Dojo/Thực chiến. Chạy Tự Dojo để tích lũy kinh nghiệm nhân quả!
               </div>
             ) : (
@@ -1870,13 +1894,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   className="p-2 rounded space-y-0.5"
                   style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
                 >
-                  <div className="flex items-center justify-between text-[9.5px] opacity-80">
+                  <div className="flex items-center justify-between text-[11px] opacity-80">
                     <span className="font-semibold text-[#2962FF]">
                       {isBlindMasked ? 'MÃ ẨN' : (les.symbol ?? 'ALL')} · {les.patternTag}
                     </span>
                     <span className="font-mono">{isBlindMasked ? '🔒 Ẩn ngày' : les.resolvedDate}</span>
                   </div>
-                  <div className="text-[10px] leading-snug">
+                  <div className="text-[11px] leading-snug">
                     {isBlindMasked
                       ? redactBlindLessonMarkdown(les.lessonMarkdown, les.symbol)
                       : les.lessonMarkdown}
@@ -1888,29 +1912,29 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
           {/* Unlocked Wave 3: Immutable SHA-256 Skill Ledger Events (`ledgerEvents`) */}
           <div className="space-y-1 pt-1">
-            <div className="font-bold text-[10.5px] uppercase opacity-75">
+            <div className="font-bold text-[11px] uppercase opacity-75">
               Sổ Cái Kiểm Toán Kỹ Năng SHA-256 ({skillSnap?.ledgerEvents.length ?? 0})
             </div>
             {(skillSnap?.ledgerEvents ?? []).length === 0 ? (
-              <div className="text-[10px] opacity-70">
+              <div className="text-[11px] opacity-70">
                 Chưa có sự kiện phê duyệt / hoàn tác kỹ năng Learned nào trong `.skill_ledger.jsonl`.
               </div>
             ) : (
               (skillSnap?.ledgerEvents ?? []).slice(-6).reverse().map((ev) => (
                 <div
                   key={ev.eventId}
-                  className="p-2 rounded flex items-center justify-between gap-2 text-[10px]"
+                  className="p-2 rounded flex items-center justify-between gap-2 text-[11px]"
                   style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
                 >
                   <div className="min-w-0">
                     <div className="font-semibold truncate">
                       {ev.action.toUpperCase()} · {ev.skillName}
                     </div>
-                    <div className="font-mono text-[9px] opacity-75 truncate">
+                    <div className="font-mono text-[11px] opacity-75 truncate">
                       SHA: {(ev.newSha256 ?? ev.prevSha256 ?? '').slice(0, 16)}…
                     </div>
                   </div>
-                  <span className="text-[9px] opacity-75 shrink-0">
+                  <span className="text-[11px] opacity-75 shrink-0">
                     {new Date(ev.timestampMs).toLocaleDateString('vi-VN')}
                   </span>
                 </div>

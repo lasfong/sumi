@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { LEGACY_FRAGMENTED_V4_OVERLAY_NAMES } from '../chart/indicators/sumiV4SignatureIndicators'
+import { subscribeLiveBarPulse } from '../chart/liveBarPulseBus'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { QmvPaCopilotResponseDto } from '../types/market'
 
@@ -46,30 +47,40 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const [sealing, setSealing] = useState(false)
   const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
   const requestSeqRef = useRef(0)
+  const hasDataRef = useRef(false)
+  const lastEvalCloseRef = useRef<number | null>(null)
+  const lastLiveRefreshAtRef = useRef<number>(0)
 
-  const refresh = useCallback(async () => {
-    const tk = activePane?.ticker
-    if (!tk) return
-    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
-    const seq = ++requestSeqRef.current
-    setLoading(true)
-    try {
-      const res = await api.computeQmvPaCopilot(
-        tk,
-        activePane.interval,
-        yumekoAsOf,
-      )
-      if (seq !== requestSeqRef.current) return
-      setData(res)
-    } catch (err) {
-      if (seq !== requestSeqRef.current) return
-      pushToast('error', `Không thể tính QMV/PA Co-Pilot: ${String(err)}`)
-    } finally {
-      if (seq === requestSeqRef.current) {
-        setLoading(false)
+  const refresh = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const tk = activePane?.ticker
+      if (!tk) return
+      if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+      const seq = ++requestSeqRef.current
+      if (!opts?.silent || !hasDataRef.current) {
+        setLoading(true)
       }
-    }
-  }, [activePane?.ticker, activePane?.interval, yumekoAsOf, replay?.active, pushToast])
+      try {
+        const res = await api.computeQmvPaCopilot(tk, activePane.interval, yumekoAsOf)
+        if (seq !== requestSeqRef.current) return
+        hasDataRef.current = res !== null
+        if (typeof res?.diagnosis?.lastClose === 'number' && Number.isFinite(res.diagnosis.lastClose)) {
+          lastEvalCloseRef.current = res.diagnosis.lastClose
+        }
+        setData(res)
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return
+        if (!opts?.silent) {
+          pushToast('error', `Không thể tính QMV/PA Co-Pilot: ${String(err)}`)
+        }
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setLoading(false)
+        }
+      }
+    },
+    [activePane?.ticker, activePane?.interval, yumekoAsOf, replay?.active, pushToast],
+  )
 
   useEffect(() => {
     if (!api.isTauriRuntime() || !activePane?.ticker) return
@@ -99,8 +110,45 @@ export const QmvPaCopilotPanel: React.FC = () => {
   }, [activePane?.ticker])
 
   useEffect(() => {
+    hasDataRef.current = false
+    lastEvalCloseRef.current = null
+    lastLiveRefreshAtRef.current = 0
+  }, [activePane?.ticker, activePane?.interval])
+
+  useEffect(() => {
     void refresh()
   }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed, eodSyncCompletedNonce, unadjSyncedNonce])
+
+  useEffect(() => {
+    if (replay?.active || !activePane?.ticker) return
+    const expectedTicker = activePane.ticker.trim().toUpperCase()
+    const expectedInterval = activePane.interval
+    return subscribeLiveBarPulse((pulse) => {
+      if (
+        pulse.ticker.trim().toUpperCase() !== expectedTicker ||
+        pulse.interval !== expectedInterval
+      ) {
+        return
+      }
+      const now = Date.now()
+      if (pulse.isNewBar) {
+        lastEvalCloseRef.current = pulse.close
+        lastLiveRefreshAtRef.current = now
+        void refresh({ silent: true })
+        return
+      }
+      const prevClose = lastEvalCloseRef.current
+      const relDelta =
+        prevClose === null || !Number.isFinite(prevClose)
+          ? Number.POSITIVE_INFINITY
+          : Math.abs(pulse.close - prevClose) / Math.max(1, Math.abs(prevClose))
+      if (relDelta >= 0.0015 && now - lastLiveRefreshAtRef.current >= 4_000) {
+        lastEvalCloseRef.current = pulse.close
+        lastLiveRefreshAtRef.current = now
+        void refresh({ silent: true })
+      }
+    })
+  }, [activePane?.ticker, activePane?.interval, replay?.active, refresh])
 
   const diag = data?.diagnosis ?? null
   const isBlind = Boolean(
@@ -284,7 +332,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
         {isBlind && (
           <div
-            className="flex items-start gap-1.5 p-1.5 rounded text-[10px]"
+            className="flex items-start gap-1.5 p-1.5 rounded text-[11px]"
             style={{
               backgroundColor: 'rgba(41, 98, 255, 0.14)',
               border: '1px solid rgba(41, 98, 255, 0.35)',
@@ -300,7 +348,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
         {!isBlind && (data?.staleSessionsBehindVnindex ?? 0) >= 2 && (
           <div
-            className="flex items-start gap-1.5 p-1.5 rounded text-[10px]"
+            className="flex items-start gap-1.5 p-1.5 rounded text-[11px]"
             style={{
               backgroundColor: 'rgba(242, 54, 69, 0.14)',
               border: '1px solid rgba(242, 54, 69, 0.5)',
@@ -316,7 +364,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
         )}
 
         {!isBlind && data?.blackboxProvenance && (
-          <div className="flex items-center justify-between gap-1 text-[9.5px]">
+          <div className="flex items-center justify-between gap-1 text-[11px]">
             <span style={{ color: 'var(--tv-text-secondary)' }}>Nguồn Hộp Đen:</span>
             <span
               className="px-1.5 py-0.5 rounded font-semibold"
@@ -353,7 +401,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
         {!isBlind && data?.tacticalPhase && (
           <div
-            className="px-1.5 py-1 rounded text-[9.5px] space-y-0.5"
+            className="px-1.5 py-1 rounded text-[11px] space-y-0.5"
             style={{
               backgroundColor:
                 data.tacticalPhase.phaseNumber === 5
@@ -386,7 +434,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
           (data?.corporateSafety ||
             (data?.minorityLeakagePct != null && data.minorityLeakagePct >= 30)) && (
             <div
-              className="px-1.5 py-1 rounded text-[9.5px] space-y-0.5 tabular-nums"
+              className="px-1.5 py-1 rounded text-[11px] space-y-0.5 tabular-nums"
               style={{
                 backgroundColor:
                   data?.corporateSafety?.forensicTier === 'severe' ||
@@ -448,7 +496,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             type="button"
             onClick={handleEnableSumiV4Overlays}
             title="Bật/tắt bộ đôi chỉ báo đặc trưng Zero-Config Sumi v4: SUMI_V4_PA_STRUCTURE (khung giá) + SUMI_V4_FLOW_PULSE (cửa sổ dòng tiền & Hộp số Slot), tự động thu gọn 5 chỉ báo rời cũ"
-            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[10px] font-semibold text-white border-0 cursor-pointer min-w-0"
+            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold text-white border-0 cursor-pointer min-w-0"
             style={{
               backgroundColor: sumiV4DualActive ? '#089981' : '#2962FF',
             }}
@@ -471,7 +519,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   ? 'Mở phiếu tính vị thế SHORT phái sinh S11 (SL trên Entry, TP dưới Entry)'
                   : 'Mở phiếu kế hoạch lệnh chia lô chuẩn QMV'
             }
-            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[9.5px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
+            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
             style={
               isHardVeto
                 ? {
@@ -509,7 +557,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             type="button"
             disabled={sealing}
             onClick={() => void handleSealScorecardSingle()}
-            className="w-full flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-semibold border cursor-pointer disabled:opacity-50"
+            className="w-full flex items-center justify-center gap-1 py-1 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -534,11 +582,11 @@ export const QmvPaCopilotPanel: React.FC = () => {
               {/* Câu 1 */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[10px] font-bold uppercase tracking-wide text-[#60A5FA]">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#60A5FA]">
                     Câu 1 · Tầng 1 — Có Tiền Vào Không?
                   </span>
                   <span
-                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                    className="px-1.5 py-0.5 rounded text-[11px] font-bold"
                     style={{
                       backgroundColor: diag.sumiV4TwoStep.tier1OverallPass
                         ? 'rgba(8, 153, 129, 0.2)'
@@ -549,7 +597,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                     {diag.sumiV4TwoStep.tier1OverallPass ? '✓ ĐẠT TẦNG 1' : '✕ CHƯA ĐẠT TẦNG 1'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Native BB v4.1:</span>
                   <span
                     className="text-right font-bold"
@@ -585,12 +633,12 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 </div>
                 <div className="flex flex-wrap gap-1 pt-0.5">
                   {diag.sumiV4TwoStep.retailFomoVeto ? (
-                    <span className="px-1.5 py-0 rounded text-[9px] font-bold bg-[#F23645] text-white">
+                    <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#F23645] text-white">
                       ⚠ Khóa FOMO Nhỏ Lẻ (MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} ≥ 82)
                     </span>
                   ) : (
                     <span
-                      className="px-1.5 py-0 rounded text-[9px] font-semibold"
+                      className="px-1.5 py-0 rounded text-[11px] font-semibold"
                       style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: '#089981' }}
                     >
                       MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} &lt; 82 (An toàn FOMO)
@@ -598,7 +646,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   )}
                   {diag.sumiV4TwoStep.stealthAccumulation && (
                     <span
-                      className="px-1.5 py-0 rounded text-[9px] font-bold"
+                      className="px-1.5 py-0 rounded text-[11px] font-bold"
                       style={{ backgroundColor: 'rgba(59, 130, 246, 0.18)', color: '#60A5FA' }}
                     >
                       Gom Ngầm Nền Hẹp
@@ -610,11 +658,11 @@ export const QmvPaCopilotPanel: React.FC = () => {
               {/* Câu 2 */}
               <div className="space-y-1 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[10px] font-bold uppercase tracking-wide text-[#089981]">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#089981]">
                     Câu 2 · Tầng 2 — Bất Thường Giá &amp; KL Ở Đâu?
                   </span>
                   <span
-                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
+                    className="px-1.5 py-0.5 rounded text-[11px] font-bold"
                     style={{
                       backgroundColor:
                         diag.sumiV4TwoStep.legARetestReady || diag.sumiV4TwoStep.legBBreakoutReady
@@ -643,7 +691,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                             : '◇ QUAN SÁT VÙNG GIÁ'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Flip-Zone / Hỗ trợ:</span>
                   <span className="text-right font-semibold">
                     {fmtPrice(diag.sumiV4TwoStep.flipZoneLevel, isBlind)} · Chạm{' '}
@@ -699,11 +747,11 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between gap-1">
-              <span className="text-[10px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-cyan-text)' }}>
+              <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-cyan-text)' }}>
                 Phán Quyết Tam Hợp 6 Bước
               </span>
               <span
-                className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                className="px-1.5 py-0.5 rounded text-[11px] font-bold"
                 style={{
                   backgroundColor:
                     diag.actionStance === 'AVOID' || diag.actionStance === 'STAND_ASIDE_OR_REDUCE'
@@ -727,7 +775,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             {diag.foxAdvocateWarnings.length > 0 && (
               <div className="space-y-1 pt-1 border-t" style={{ borderColor: 'var(--tv-border)' }}>
                 {diag.foxAdvocateWarnings.map((w, idx) => (
-                  <div key={idx} className="flex items-start gap-1 text-[10px]" style={{ color: 'var(--tv-warn-text)' }}>
+                  <div key={idx} className="flex items-start gap-1 text-[11px]" style={{ color: 'var(--tv-warn-text)' }}>
                     <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
                     <span>{w}</span>
                   </div>
@@ -742,11 +790,11 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#089981]">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#089981]">
                 <TrendingUp className="w-3 h-3" />
                 <span>Cấu Trúc Medio (48 Bài)</span>
               </span>
-              <span className="text-[10px] font-semibold">
+              <span className="text-[11px] font-semibold">
                 {diag.paMedio.trend === 'uptrend'
                   ? 'Uptrend ↑'
                   : diag.paMedio.trend === 'downtrend'
@@ -754,7 +802,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                     : 'Sideways'}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
               <span style={{ color: 'var(--tv-text-secondary)' }}>Keylevel QT:</span>
               <span className="text-right font-semibold">
                 {fmtPrice(diag.paMedio.impKeylevel, isBlind)}
@@ -774,22 +822,22 @@ export const QmvPaCopilotPanel: React.FC = () => {
             </div>
             <div className="flex flex-wrap gap-1 pt-1">
               {diag.paMedio.diamondConfluence && (
-                <span className="px-1.5 py-0 rounded text-[9.5px] font-bold bg-[#FBC02D] text-black">
+                <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#FBC02D] text-black">
                   💎 Hợp Lưu Kim Cương
                 </span>
               )}
               {diag.paMedio.pullbackEndedTrigger && (
-                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#089981] text-white">
+                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#089981] text-white">
                   CHoCH Kết Thúc Hồi
                 </span>
               )}
               {diag.paMedio.falseBreakTrap && (
-                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#FF9800] text-black">
+                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#FF9800] text-black">
                   Bẫy Phá Vỡ Giả 2 Nến
                 </span>
               )}
               {diag.paMedio.filledGapNoise && (
-                <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#AB47BC] text-white">
+                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#AB47BC] text-white">
                   Lọc Nhiễu GAP Lấp Ngay
                 </span>
               )}
@@ -802,15 +850,15 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold" style={{ color: 'var(--tv-cyan-text)' }}>
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold" style={{ color: 'var(--tv-cyan-text)' }}>
                 <Activity className="w-3 h-3" />
                 <span>Nukida 123BO × QMV VPA</span>
               </span>
-              <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+              <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                 Nút {diag.qmvCycle.nodeNumber}/8 · R:R {(diag.qmvZones.causalRrRatio ?? 0).toFixed(2)}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
               <span style={{ color: 'var(--tv-text-secondary)' }}>123BO Hiện tại:</span>
               <span className="text-right font-semibold">
                 {diag.paNukida.active123bo
@@ -834,12 +882,12 @@ export const QmvPaCopilotPanel: React.FC = () => {
             {(diag.paNukida.isFingerPattern || diag.paNukida.wickSweepPenalty) && (
               <div className="flex flex-wrap gap-1 pt-1">
                 {diag.paNukida.isFingerPattern && (
-                  <span className="px-1.5 py-0 rounded text-[9.5px] font-bold bg-[#00BCD4] text-black">
+                  <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#00BCD4] text-black">
                     🖐 Mô Hình Ngón Tay (+ · Room {diag.paNukida.roomToOppR.toFixed(1)}R)
                   </span>
                 )}
                 {diag.paNukida.wickSweepPenalty && (
-                  <span className="px-1.5 py-0 rounded text-[9.5px] font-semibold bg-[#F23645] text-white">
+                  <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#F23645] text-white">
                     ⚠ Quét Râu Đường Chạm (-Điểm)
                   </span>
                 )}
@@ -853,19 +901,19 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#AB47BC]">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#AB47BC]">
                 <Dna className="w-3 h-3" />
                 <span>Hồ Sơ Tính Nết Cáo (Fox DNA)</span>
               </span>
               {diag.foxDna.isBoCungManipulated && (
-                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[9px] font-bold bg-[#F23645] text-white">
+                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[11px] font-bold bg-[#F23645] text-white">
                   <ShieldAlert className="w-2.5 h-2.5" />
                   <span>BO CUNG</span>
                 </span>
               )}
             </div>
-            <div className="text-[10.5px] font-medium">{diag.foxDna.behavioralLabelVi}</div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+            <div className="text-[11px] font-medium">{diag.foxDna.behavioralLabelVi}</div>
+            <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
               {!isBlind && (
                 <>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Beta Tăng / Giảm:</span>
@@ -905,13 +953,13 @@ export const QmvPaCopilotPanel: React.FC = () => {
               }}
             >
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[10.5px] font-bold text-[#10B981]">
+                <span className="text-[11px] font-bold text-[#10B981]">
                   Cổng Định Lượng CAND_K (U6 BCTC PIT &amp; U3 RS)
                 </span>
                 <div className="inline-flex items-center gap-1">
                   {diag.pitBctcGate && (
                     <span
-                      className="px-1 py-0.5 rounded text-[9px] font-bold"
+                      className="px-1 py-0.5 rounded text-[11px] font-bold"
                       style={{
                         backgroundColor: diag.pitBctcGate.u6Passed
                           ? 'rgba(16, 185, 129, 0.18)'
@@ -924,7 +972,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   )}
                   {diag.u3TechnicalGate && (
                     <span
-                      className="px-1 py-0.5 rounded text-[9px] font-bold"
+                      className="px-1 py-0.5 rounded text-[11px] font-bold"
                       style={{
                         backgroundColor: diag.u3TechnicalGate.u3Passed
                           ? 'rgba(59, 130, 246, 0.18)'
@@ -938,7 +986,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px] tabular-nums">
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
                 {diag.pitBctcGate?.hasPitBctc ? (
                   <>
                     <span style={{ color: 'var(--tv-text-secondary)' }}>

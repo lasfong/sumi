@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { webFallbackApi } from '../api/webFallback'
 import { computeSumiNativeBbV41Ts } from '../chart/indicators/qmvPaUnifiedIndicators'
+import { emitLiveBarPulse, subscribeLiveBarPulse, type LiveBarPulsePayload } from '../chart/liveBarPulseBus'
 import { QmvPaCopilotPanel } from '../components/QmvPaCopilotPanel'
+import { SumiAgentDrawer } from '../components/SumiAgentDrawer'
 import { AutonomousInspectorTab } from '../components/dock/AutonomousInspectorTab'
 import {
   StockScreenerTab,
@@ -249,5 +251,45 @@ describe('Sumi v4.0.0 Phase 4 — Sumi Native BB v4.1, 2-Step Screener, Slot Gea
 
     const inspectorHtml = renderToStaticMarkup(React.createElement(AutonomousInspectorTab))
     expect(inspectorHtml.length).toBeGreaterThan(100)
+  })
+
+  it('liveBarPulseBus delivers typed intra-bar and new-bar pulses and unsubscribes cleanly, while HUD panels enforce >=11px readability floor', () => {
+    const received: LiveBarPulsePayload[] = []
+    const unsub = subscribeLiveBarPulse((p) => received.push(p))
+    emitLiveBarPulse({
+      slotId: 'pane-1',
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      timestamp: 1_765_929_600_000,
+      close: 142_500,
+      isNewBar: false,
+    })
+    emitLiveBarPulse({
+      slotId: 'pane-1',
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      timestamp: 1_766_016_000_000,
+      close: 144_200,
+      isNewBar: true,
+    })
+    unsub()
+    emitLiveBarPulse({
+      slotId: 'pane-1',
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      timestamp: 1_766_102_400_000,
+      close: 145_000,
+      isNewBar: true,
+    })
+
+    expect(received).toHaveLength(2)
+    expect(received[0].isNewBar).toBe(false)
+    expect(received[1].isNewBar).toBe(true)
+    expect(received[1].close).toBe(144_200)
+
+    const copilotHtml = renderToStaticMarkup(React.createElement(QmvPaCopilotPanel))
+    const drawerHtml = renderToStaticMarkup(React.createElement(SumiAgentDrawer, { embeddedInCompanion: true }))
+    expect(copilotHtml).not.toMatch(/text-\[(?:8|8\.5|9|9\.5|10|10\.5)px\]/)
+    expect(drawerHtml).not.toMatch(/text-\[(?:8|8\.5|9|9\.5|10|10\.5)px\]/)
   })
 })

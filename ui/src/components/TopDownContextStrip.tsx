@@ -45,7 +45,7 @@ export const TopDownContextStrip: React.FC = () => {
   return (
     <div
       aria-label="Ngữ cảnh QMV Top-Down từ Yumeko"
-      className="flex items-center justify-between gap-2 px-2 shrink-0 overflow-hidden select-none text-[10.5px] tabular-nums"
+      className="flex items-center justify-between gap-2 px-2 shrink-0 overflow-hidden select-none text-[11px] tabular-nums"
       style={{
         height: 26,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -81,7 +81,7 @@ export const TopDownContextStrip: React.FC = () => {
             style={{ color: 'var(--tv-text-primary)' }}
             title="VM01: Tâm lý & Chu kỳ Dòng tiền Thị trường (Yumeko Blackbox)"
           >
-            <span className="font-semibold text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            <span className="font-semibold text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               VM01
             </span>
             {vm01.marketSentiment !== null && <span>Sent {vm01.marketSentiment.toFixed(1)}</span>}
@@ -112,7 +112,7 @@ export const TopDownContextStrip: React.FC = () => {
           {bb?.tmc != null && <span>TMC {bb.tmc.toFixed(1)}</span>}
           {bb?.dspi != null && <span>· DSPI {bb.dspi.toFixed(1)}</span>}
           {bb?.moneyInToday && (
-            <span className="px-1 rounded text-[9.5px] font-bold bg-[#089981] text-white">TIỀN VÀO</span>
+            <span className="px-1 rounded text-[11px] font-bold bg-[#089981] text-white">TIỀN VÀO</span>
           )}
         </button>
 
@@ -125,7 +125,7 @@ export const TopDownContextStrip: React.FC = () => {
             style={{ color: 'var(--tv-text-primary)' }}
             title={`DN01 CSTC kỳ ${latestVal.period}`}
           >
-            <span className="font-semibold text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            <span className="font-semibold text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               DN01
             </span>
             {latestVal.pe !== null && <span>P/E {latestVal.pe.toFixed(1)}</span>}
@@ -167,7 +167,7 @@ export const TopDownContextStrip: React.FC = () => {
             <span>Theo dõi ★</span>
           </button>
         )}
-        {yumekoLoading && <span className="text-[10px] opacity-70 shrink-0">Đang nạp...</span>}
+        {yumekoLoading && <span className="text-[11px] opacity-70 shrink-0">Đang nạp...</span>}
       </div>
 
       {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-2) */}
@@ -177,12 +177,12 @@ export const TopDownContextStrip: React.FC = () => {
       >
         <label className="inline-flex items-center gap-1" title="Khóa mốc Point-in-Time as_of đồng bộ với Yumeko">
           <CalendarClock className="w-3 h-3 shrink-0" />
-          <span className="text-[10px]">as_of:</span>
+          <span className="text-[11px]">as_of:</span>
           <select
             aria-label="Khóa ngày chốt as_of Point-in-Time"
             value={yumekoAsOf ?? ''}
             onChange={(e) => setYumekoAsOf(e.target.value || null)}
-            className="px-1.5 py-0 rounded text-[10.5px] cursor-pointer"
+            className="px-1.5 py-0 rounded text-[11px] cursor-pointer"
             style={{
               height: 19,
               backgroundColor: yumekoAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
