@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Sumi Supercharts v3.5.0 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
+    Sumi Supercharts v4.3.1 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
 .DESCRIPTION
     Mirrors Yumeko's `scripts/build-windows-app.ps1` architecture:
     - Clean-slate compatible (requires Rust MSVC toolchain + Node.js >= 20 + Edge WebView2; zero hardcoded paths)
@@ -41,7 +41,7 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "3.5.0" }
+$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "4.3.1" }
 
 Write-Host "==> Building Sumi Supercharts v$Version for Windows x64" -ForegroundColor Cyan
 
@@ -74,8 +74,8 @@ Push-Location $RepoRoot
 try {
     cargo build --release --package sumi-desktop --features custom-protocol
     if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-desktop failed" }
-    cargo build --release --package sumi-cli
-    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-cli failed" }
+    cargo build --release --package sumi-cli --package sumi-lab
+    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-cli/sumi-lab failed" }
 
     $CargoMetaJson = cargo metadata --format-version=1 --no-deps
     $TargetDir = if ($LASTEXITCODE -eq 0 -and $CargoMetaJson) {
@@ -99,6 +99,20 @@ Copy-Item $DesktopExe (Join-Path $StageDir "sumi-desktop.exe")
 $CliExe = Join-Path $TargetDir "release\sumi.exe"
 if (-not (Test-Path $CliExe)) { throw "Missing CLI executable: $CliExe" }
 Copy-Item $CliExe (Join-Path $StageDir "sumi.exe")
+
+$LabExe = Join-Path $TargetDir "release\sumi-lab.exe"
+if (Test-Path $LabExe) {
+    Copy-Item $LabExe (Join-Path $StageDir "sumi-lab.exe")
+} else {
+    Write-Warning "Missing sumi-lab.exe: $LabExe"
+}
+
+$QmvDocsSrcDir = Join-Path $RepoRoot "docs\qmv_research"
+if (Test-Path $QmvDocsSrcDir) {
+    $StageQmvDir = Join-Path $StageDir "docs\qmv_research"
+    New-Item -ItemType Directory -Path $StageQmvDir -Force | Out-Null
+    Copy-Item (Join-Path $QmvDocsSrcDir "*.md") $StageQmvDir -Force -ErrorAction SilentlyContinue
+}
 
 $IconIco = Join-Path $RepoRoot "crates\sumi-desktop\icons\icon.ico"
 if (Test-Path $IconIco) {
@@ -131,7 +145,7 @@ $ReadmeWin = @"
 Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi Agent)
 ============================================================================
 - Double-click "sumi-desktop.exe" (or use the "Sumi" Desktop/Start Menu shortcut).
-- Headless CLI & 19-tool MCP server: "sumi.exe" (kept in the same folder).
+- Headless CLI & 24-tool MCP server: "sumi.exe" (kept in the same folder).
 - Local data directory: %LOCALAPPDATA%\sumi\data
 - Local config directory: %APPDATA%\sumi
 - Cross-device sync: Open Database icon -> "Dong Bo Da May" (Doraemi 0-Login or Cloud Folder).

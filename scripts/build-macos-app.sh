@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v4.0.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
+# Sumi Supercharts v4.3.1 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
 #   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` & `sumi-lab` CLIs
@@ -49,23 +49,77 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-4.0.0}"
+VERSION="${VERSION:-4.3.1}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."
 npm --prefix "${REPO_ROOT}/ui" ci --no-audit --no-fund >/dev/null 2>&1 || npm --prefix "${REPO_ROOT}/ui" install --no-audit --no-fund
 npm --prefix "${REPO_ROOT}/ui" run build
 
+# ---- Tauri 2 OUT_DIR ACL self-healing (a partially pruned Cargo OUT_DIR yields a 0-capability binary) ----
+TARGET_DIR="$(cd "${REPO_ROOT}" && cargo metadata --format-version=1 --no-deps | node -e "const fs = require('fs'); process.stdout.write(JSON.parse(fs.readFileSync(0,'utf8')).target_directory || '');" 2>/dev/null || true)"
+TARGET_DIR="${TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO_ROOT}/target}}"
+
+for sqlite_out in "${TARGET_DIR}"/release/build/libsqlite3-sys-*/out; do
+  if [[ -d "${sqlite_out}" && ! -f "${sqlite_out}/bindgen.rs" ]]; then
+    rm -rf "${TARGET_DIR}"/release/build/libsqlite3-sys-* \
+      "${TARGET_DIR}"/release/.fingerprint/libsqlite3-sys-* \
+      "${TARGET_DIR}"/release/deps/liblibsqlite3_sys-*
+    break
+  fi
+done
+
+for tauri_out in "${TARGET_DIR}"/release/build/tauri-????????????????/out; do
+  if [[ -d "${tauri_out}" ]]; then
+    perm_count="$(find "${tauri_out}" -maxdepth 1 -name 'tauri-core-*-permission-files' 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ ! -f "${tauri_out}/checked_features" || "${perm_count}" -eq 0 ]]; then
+      rm -rf "${TARGET_DIR}"/release/build/tauri-* \
+        "${TARGET_DIR}"/release/.fingerprint/tauri-* \
+        "${TARGET_DIR}"/release/deps/libtauri-* \
+        "${TARGET_DIR}"/release/deps/libtauri_*
+      break
+    fi
+  fi
+done
+
+NEED_TAURI_REBUILD=0
+if [[ ! -f "${TARGET_DIR}/release/sumi-desktop" ]]; then
+  NEED_TAURI_REBUILD=1
+fi
+sd_found=0
+for sd_out in "${TARGET_DIR}"/release/build/sumi-desktop-*/out; do
+  if [[ -d "${sd_out}" ]]; then
+    sd_found=1
+    if [[ ! -f "${sd_out}/acl-manifests.json" || ! -f "${sd_out}/capabilities.json" || "${REPO_ROOT}/ui/dist/index.html" -nt "${sd_out}/../invoked.timestamp" ]]; then
+      NEED_TAURI_REBUILD=1
+      break
+    fi
+  fi
+done
+if [[ "${sd_found}" -eq 0 ]]; then
+  NEED_TAURI_REBUILD=1
+fi
+if [[ "${NEED_TAURI_REBUILD}" -eq 1 ]]; then
+  rm -rf "${TARGET_DIR}"/release/build/sumi-desktop-* \
+    "${TARGET_DIR}"/release/.fingerprint/sumi-desktop-* \
+    "${TARGET_DIR}"/release/deps/*sumi_desktop* \
+    "${TARGET_DIR}"/release/sumi-desktop
+fi
+
 echo "==> [2/4] Building Rust Tauri v2 desktop binary (custom-protocol), sumi CLI & sumi-lab CLI (release)..."
 (cd "${REPO_ROOT}" && cargo build --release --package sumi-desktop --features custom-protocol)
 (cd "${REPO_ROOT}" && cargo build --release --package sumi-cli --package sumi-lab)
 
-TARGET_DIR="$(cd "${REPO_ROOT}" && cargo metadata --format-version=1 --no-deps | node -e "const fs = require('fs'); process.stdout.write(JSON.parse(fs.readFileSync(0,'utf8')).target_directory || '');" 2>/dev/null || true)"
-TARGET_DIR="${TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO_ROOT}/target}}"
 
 BIN_PATH="${TARGET_DIR}/release/sumi-desktop"
 if [[ ! -x "${BIN_PATH}" ]]; then
   echo "ERROR: Expected release binary at ${BIN_PATH}" >&2
+  exit 1
+fi
+
+# SIGPIPE-safe fail-closed capability gate (never `grep -q` under pipefail)
+if ! /usr/bin/strings "${BIN_PATH}" | grep -c "allow-listen" >/dev/null; then
+  echo "FATAL: Compiled sumi-desktop is missing embedded Tauri ACL capabilities (core:event allow-listen)!" >&2
   exit 1
 fi
 
@@ -102,6 +156,12 @@ EVIDENCE_SRC_DIR="${REPO_ROOT}/docs/qa/evidence_vn_2010_2026"
 if [[ -d "${EVIDENCE_SRC_DIR}" ]]; then
   mkdir -p "${STAGE_APP}/Contents/Resources/evidence_vn_2010_2026"
   cp "${EVIDENCE_SRC_DIR}"/*.json "${STAGE_APP}/Contents/Resources/evidence_vn_2010_2026/" 2>/dev/null || true
+fi
+
+QMV_DOCS_SRC_DIR="${REPO_ROOT}/docs/qmv_research"
+if [[ -d "${QMV_DOCS_SRC_DIR}" ]]; then
+  mkdir -p "${STAGE_APP}/Contents/Resources/qmv_research"
+  cp "${QMV_DOCS_SRC_DIR}"/*.md "${STAGE_APP}/Contents/Resources/qmv_research/" 2>/dev/null || true
 fi
 
 BCTC_SRC_DIR="${REPO_ROOT}/data/raw/bctc"
