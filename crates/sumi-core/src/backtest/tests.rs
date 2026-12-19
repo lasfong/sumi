@@ -4844,10 +4844,9 @@ fn tail_risk_metrics_ulcer_martin_and_bar_cvar_invariants() {
     assert!(sheet.ulcer_index_pct > 0.0);
     assert!(sheet.ulcer_index_pct <= sheet.max_drawdown_pct + 1e-9);
     if let (Some(m), Some(c), Some(cagr)) = (sheet.martin_ratio, sheet.calmar_ratio, sheet.cagr_pct)
+        && cagr > 0.0
     {
-        if cagr > 0.0 {
-            assert!(m >= c - 1e-9);
-        }
+        assert!(m >= c - 1e-9);
     }
     let cvar = sheet.bar_cvar_95_pct.expect("enough bars");
     assert!((0.0..=100.0).contains(&cvar));
