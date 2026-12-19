@@ -348,13 +348,13 @@ mod tests {
     #[test]
     fn redacts_secrets_urls_paths_and_keeps_quota_tail() {
         let l = sanitize_stderr_line(
-            "\u{1b}[31mfail\u{1b}[0m https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz Bearer ya29.A0AbCd token=sekret user@example.com /Users/mizuhara/.gemini/oauth.json",
+            "\u{1b}[31mfail\u{1b}[0m https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz Bearer ya29.A0AbCd token=sekret user@example.com /Users/someone/.gemini/oauth.json",
         );
         assert!(l.contains("https://accounts.google.com/o/oauth2/auth?[REDACTED_QUERY]"));
         assert!(!l.contains("ya29"));
         assert!(!l.contains("sekret"));
         assert!(!l.contains("example.com"));
-        assert!(!l.contains("mizuhara"));
+        assert!(!l.contains("someone"));
         assert!(!l.contains('\u{1b}'));
         let j = sanitize_stderr_line(
             r#"{"access_token":"abc123","code":429,"quotaResetDelay":"2h30m0s"}"#,
