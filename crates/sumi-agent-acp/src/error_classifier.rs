@@ -853,6 +853,63 @@ pub fn classify_acp_rpc_error(
 
 #[must_use]
 pub fn classify_acp_error(err: &crate::AcpError, now_epoch_ms: i64) -> AcpClassifiedFailure {
+    classify_acp_error_with_stderr(err, err.stderr_tail(), now_epoch_ms)
+}
+
+/// Classifies an `AcpError`, inspecting the sanitized multi-line `stderr` tail for transport-level
+/// failures (`stdout` EOF while `agy acp` wrote `429 / RESOURCE_EXHAUSTED` / auth errors to `stderr`).
+#[must_use]
+pub fn classify_acp_error_with_stderr(
+    err: &crate::AcpError,
+    stderr_tail: Option<&str>,
+    now_epoch_ms: i64,
+) -> AcpClassifiedFailure {
+    if matches!(
+        err,
+        crate::AcpError::TransportClosed
+            | crate::AcpError::TransportClosedWithStderr { .. }
+            | crate::AcpError::Io(_)
+    ) {
+        let tail = stderr_tail.map(str::trim).filter(|t| !t.is_empty());
+        let err_text = err.to_string();
+        let combined = match (tail, err.stderr_tail()) {
+            (Some(t), Some(own)) if own == t => err_text.clone(),
+            (Some(t), _) => format!("{err_text}: {t}"),
+            (None, _) => err_text.clone(),
+        };
+        let has_stderr = tail.is_some() || err.stderr_tail().is_some();
+        if has_stderr || matches!(err, crate::AcpError::Io(_)) {
+            let low = combined.to_ascii_lowercase();
+            let has_403 = combined.contains("PERMISSION_DENIED")
+                || combined.contains("(403)")
+                || combined.contains("Error 403")
+                || combined.contains("code 403");
+            let kind = if combined.lines().any(is_verification_required_text)
+                || (low.contains("verification required") && has_403)
+            {
+                Some(AcpFailureKind::VerificationRequired)
+            } else if has_strict_quota_signal(&combined) {
+                Some(AcpFailureKind::QuotaExhausted)
+            } else if is_poisoned_session_text(&combined) {
+                Some(AcpFailureKind::PoisonedSession)
+            } else if is_transient_network_or_sleep_text(&combined) {
+                Some(AcpFailureKind::NetworkTransient)
+            } else if is_explicit_sign_in_asked_text(&combined)
+                || low.contains("no browser is available here")
+                || low.contains("invalid_grant")
+                || low.contains("unauthenticated")
+            {
+                Some(AcpFailureKind::AuthRequired)
+            } else {
+                None
+            };
+            return build_classified_failure(
+                kind.unwrap_or(AcpFailureKind::ProviderExecutorError),
+                &combined,
+                now_epoch_ms,
+            );
+        }
+    }
     match err {
         crate::AcpError::Rpc {
             code,
@@ -1230,5 +1287,34 @@ impl ProvisionalFailureTracker {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod stderr_classification_tests {
+    use super::*;
+    use crate::AcpError;
+
+    #[test]
+    fn transport_closed_with_quota_stderr_is_quota_exhausted_and_keeps_reset_delay() {
+        let noise = "x".repeat(2_100);
+        let tail = format!("{noise}\n429 RESOURCE_EXHAUSTED quotaResetDelay: 2h30m0s");
+        let tail: String = tail.chars().skip(tail.chars().count() - 540).collect();
+        let f = classify_acp_error_with_stderr(&AcpError::TransportClosed, Some(&tail), 0);
+        assert_eq!(f.kind, AcpFailureKind::QuotaExhausted);
+        assert_eq!(f.reset_wait_ms, Some(9_000_000));
+    }
+
+    #[test]
+    fn transport_closed_without_stderr_stays_provider_error() {
+        let f = classify_acp_error(&AcpError::TransportClosed, 0);
+        assert_eq!(f.kind, AcpFailureKind::ProviderExecutorError);
+    }
+
+    #[test]
+    fn enriched_error_round_trips_and_auth_detected() {
+        let e = AcpError::TransportClosed.with_stderr_tail("No browser is available here".into());
+        assert!(e.stderr_tail().is_some());
+        assert_eq!(classify_acp_error(&e, 0).kind, AcpFailureKind::AuthRequired);
     }
 }

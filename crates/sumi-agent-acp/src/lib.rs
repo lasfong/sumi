@@ -23,7 +23,12 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc};
 
 pub mod error_classifier;
+pub mod stderr_ring;
 pub use error_classifier::*;
+pub use stderr_ring::{
+    SanitizedStderrRing, SharedStderrRing, join_stderr_drain, sanitize_stderr_line,
+    spawn_sanitized_stderr_drain,
+};
 
 pub const ACP_PROTOCOL_VERSION: u16 = 1;
 pub const PREFERRED_OAUTH_METHOD_ID: &str = "oauth-personal";
@@ -68,12 +73,42 @@ pub enum AcpError {
     },
     #[error("acp_transport_closed")]
     TransportClosed,
+    #[error("acp_transport_closed: {stderr_tail}")]
+    TransportClosedWithStderr { stderr_tail: String },
     #[error(
         "acp_cancel_grace_timeout: worker did not acknowledge session/cancel within grace window"
     )]
     CancelGraceTimeout,
     #[error("acp_forbidden_unsafe_flag: {0}")]
     ForbiddenUnsafeFlag(String),
+}
+
+impl AcpError {
+    /// Enriches transport-level errors with the sanitized `stderr` tail (non-breaking).
+    #[must_use]
+    pub fn with_stderr_tail(self, tail: String) -> Self {
+        if tail.trim().is_empty() {
+            return self;
+        }
+        match self {
+            Self::TransportClosed | Self::TransportClosedWithStderr { .. } => {
+                Self::TransportClosedWithStderr { stderr_tail: tail }
+            }
+            Self::Io(e) => Self::Io(std::io::Error::new(
+                e.kind(),
+                format!("{e}; stderr: {tail}"),
+            )),
+            other => other,
+        }
+    }
+
+    #[must_use]
+    pub fn stderr_tail(&self) -> Option<&str> {
+        match self {
+            Self::TransportClosedWithStderr { stderr_tail } => Some(stderr_tail.as_str()),
+            _ => None,
+        }
+    }
 }
 
 // ============================================================================
@@ -1564,12 +1599,34 @@ fn current_epoch_ms() -> i64 {
 
 struct PooledWorkerInner {
     child: Child,
+    stderr_ring: SharedStderrRing,
+    stderr_drain: tokio::task::JoinHandle<()>,
     client: AcpClient<ChildStdout, ChildStdin>,
     init: InitializeResult,
     catalog: AcpSessionCatalog,
     sessions_by_thread: HashMap<String, String>,
     last_grounded_sigs: HashMap<String, String>,
     last_used_at: Instant,
+}
+
+/// Shuts a pooled worker down FIRST, then joins the `stderr` drain (`<= 250 ms`) and returns the
+/// sanitized tail for classification (order matters: the child must be dead/EOF before snapshot).
+async fn shutdown_pooled_worker(w: PooledWorkerInner) -> Option<String> {
+    shutdown_acp_child_gracefully(w.client, w.child).await;
+    join_stderr_drain(&w.stderr_ring, w.stderr_drain).await
+}
+
+fn apply_quota_cooldown(
+    tracker: &QuotaGroupTracker,
+    classified: &mut AcpClassifiedFailure,
+    model: Option<&str>,
+    now_ms: i64,
+) {
+    if classified.kind == AcpFailureKind::QuotaExhausted {
+        let cd = tracker.record_quota_exhausted(model, &classified.raw_detail, now_ms);
+        classified.user_message_vi = cd.user_message_vi;
+        classified.reset_wait_ms = Some(cd.remaining_ms);
+    }
 }
 
 pub struct PooledAgyAcpWorker {
@@ -1826,7 +1883,7 @@ impl PooledAgyAcpWorker {
         };
         if needs_respawn {
             if let Some(old) = guard.take() {
-                shutdown_acp_child_gracefully(old.client, old.child).await;
+                let _ = shutdown_pooled_worker(old).await;
             }
             let AgyProbeStatus::Available { binary_path, .. } =
                 probe_agy_binary(explicit_binary_override)
@@ -1841,6 +1898,13 @@ impl PooledAgyAcpWorker {
             let mut child = cfg
                 .spawn()
                 .map_err(|e| classify_acp_error(&e, current_epoch_ms()))?;
+            let (stderr_ring, stderr_drain) = match child.stderr.take() {
+                Some(se) => spawn_sanitized_stderr_drain(se, None),
+                None => (
+                    std::sync::Arc::new(std::sync::Mutex::new(SanitizedStderrRing::new())),
+                    tokio::spawn(async {}),
+                ),
+            };
             let stdin = child.stdin.take().ok_or_else(|| {
                 classify_acp_error(&AcpError::TransportClosed, current_epoch_ms())
             })?;
@@ -1848,34 +1912,50 @@ impl PooledAgyAcpWorker {
                 classify_acp_error(&AcpError::TransportClosed, current_epoch_ms())
             })?;
             let mut client = AcpClient::new(stdout, stdin, PermissionPolicy::sumi_mcp_allowlist());
-            let init =
-                match tokio::time::timeout(Duration::from_secs(20), client.initialize()).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(e)) => {
-                        let classified = classify_acp_error(&e, current_epoch_ms());
-                        shutdown_acp_child_gracefully(client, child).await;
-                        return Err(classified);
+            let init = match tokio::time::timeout(Duration::from_secs(20), client.initialize())
+                .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => {
+                    shutdown_acp_child_gracefully(client, child).await;
+                    let tail = join_stderr_drain(&stderr_ring, stderr_drain).await;
+                    let now = current_epoch_ms();
+                    let mut classified = classify_acp_error_with_stderr(&e, tail.as_deref(), now);
+                    apply_quota_cooldown(&self.quota_tracker, &mut classified, model, now);
+                    return Err(classified);
+                }
+                Err(_) => {
+                    shutdown_acp_child_gracefully(client, child).await;
+                    let tail = join_stderr_drain(&stderr_ring, stderr_drain).await;
+                    let now = current_epoch_ms();
+                    let mut classified =
+                        classify_acp_rpc_error(-32001, "initialize_timeout", None, now);
+                    if let Some(t) = tail.as_deref().filter(|t| has_strict_quota_signal(t)) {
+                        classified = classify_acp_error_with_stderr(
+                            &AcpError::TransportClosed,
+                            Some(t),
+                            now,
+                        );
                     }
-                    Err(_) => {
-                        shutdown_acp_child_gracefully(client, child).await;
-                        return Err(classify_acp_rpc_error(
-                            -32001,
-                            "initialize_timeout",
-                            None,
-                            current_epoch_ms(),
-                        ));
-                    }
-                };
+                    apply_quota_cooldown(&self.quota_tracker, &mut classified, model, now);
+                    return Err(classified);
+                }
+            };
             // NEVER call `authenticate_oauth_only` unconditionally before `new_session`
             // (`agy >= 1.5.14` opens a browser tab and blocks 300s on `authenticate`!).
             if let Err(e) = client.ensure_oauth_method_advertised(&init) {
-                let classified = classify_acp_error(&e, current_epoch_ms());
                 shutdown_acp_child_gracefully(client, child).await;
+                let tail = join_stderr_drain(&stderr_ring, stderr_drain).await;
+                let now = current_epoch_ms();
+                let mut classified = classify_acp_error_with_stderr(&e, tail.as_deref(), now);
+                apply_quota_cooldown(&self.quota_tracker, &mut classified, model, now);
                 return Err(classified);
             }
 
             *guard = Some(PooledWorkerInner {
                 child,
+                stderr_ring,
+                stderr_drain,
                 client,
                 init,
                 catalog: AcpSessionCatalog::default(),
@@ -1902,30 +1982,32 @@ impl PooledAgyAcpWorker {
             {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    let mut classified = classify_acp_error(&e, current_epoch_ms());
-                    if classified.kind == AcpFailureKind::QuotaExhausted {
-                        let cd = self.quota_tracker.record_quota_exhausted(
-                            model,
-                            &classified.raw_detail,
-                            current_epoch_ms(),
-                        );
-                        classified.user_message_vi = cd.user_message_vi;
-                    }
-                    if let Some(dead) = guard.take() {
-                        shutdown_acp_child_gracefully(dead.client, dead.child).await;
-                    }
+                    let tail = match guard.take() {
+                        Some(dead) => shutdown_pooled_worker(dead).await,
+                        None => None,
+                    };
+                    let now = current_epoch_ms();
+                    let mut classified = classify_acp_error_with_stderr(&e, tail.as_deref(), now);
+                    apply_quota_cooldown(&self.quota_tracker, &mut classified, model, now);
                     return Err(classified);
                 }
                 Err(_) => {
-                    if let Some(dead) = guard.take() {
-                        shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                    let tail = match guard.take() {
+                        Some(dead) => shutdown_pooled_worker(dead).await,
+                        None => None,
+                    };
+                    let now = current_epoch_ms();
+                    let mut classified =
+                        classify_acp_rpc_error(-32001, "new_session_timeout", None, now);
+                    if let Some(t) = tail.as_deref().filter(|t| has_strict_quota_signal(t)) {
+                        classified = classify_acp_error_with_stderr(
+                            &AcpError::TransportClosed,
+                            Some(t),
+                            now,
+                        );
                     }
-                    return Err(classify_acp_rpc_error(
-                        -32001,
-                        "new_session_timeout",
-                        None,
-                        current_epoch_ms(),
-                    ));
+                    apply_quota_cooldown(&self.quota_tracker, &mut classified, model, now);
+                    return Err(classified);
                 }
             };
             worker.catalog = sess.extract_catalog();
@@ -2098,15 +2180,27 @@ impl PooledAgyAcpWorker {
         let end_ms = current_epoch_ms();
         match prompt_res {
             None => {
-                if let Some(dead) = guard.take() {
-                    shutdown_acp_child_gracefully(dead.client, dead.child).await;
-                }
-                Err(classify_acp_rpc_error(
+                let tail = match guard.take() {
+                    Some(dead) => shutdown_pooled_worker(dead).await,
+                    None => None,
+                };
+                let mut classified = classify_acp_rpc_error(
                     -32001,
                     "prompt_turn_timeout (180s) — agy acp không phản hồi kịp",
                     None,
                     end_ms,
-                ))
+                );
+                if let Some(t) = tail.as_deref().filter(|t| has_strict_quota_signal(t)) {
+                    classified =
+                        classify_acp_error_with_stderr(&AcpError::TransportClosed, Some(t), end_ms);
+                }
+                apply_quota_cooldown(
+                    &self.quota_tracker,
+                    &mut classified,
+                    effective_model.as_deref(),
+                    end_ms,
+                );
+                Err(classified)
             }
             Some(Ok(pr)) => {
                 if *cancel_rx.borrow() || pr.stop_reason == StopReason::Cancelled {
@@ -2196,7 +2290,7 @@ impl PooledAgyAcpWorker {
                     match rec_res {
                         None => {
                             if let Some(dead) = guard.take() {
-                                shutdown_acp_child_gracefully(dead.client, dead.child).await;
+                                let _ = shutdown_pooled_worker(dead).await;
                             }
                             return Err(classify_acp_rpc_error(
                                 -32001,
@@ -2240,9 +2334,10 @@ impl PooledAgyAcpWorker {
                         }
                         Some(Err(rec_err)) => {
                             let catalog_snap = worker.catalog.clone();
-                            if let Some(dead) = guard.take() {
-                                shutdown_acp_child_gracefully(dead.client, dead.child).await;
-                            }
+                            let tail = match guard.take() {
+                                Some(dead) => shutdown_pooled_worker(dead).await,
+                                None => None,
+                            };
                             if *cancel_rx.borrow() {
                                 return Ok(SumiAcpTurnOutcome::Cancelled {
                                     partial_text: text,
@@ -2250,16 +2345,17 @@ impl PooledAgyAcpWorker {
                                     catalog: catalog_snap,
                                 });
                             }
-                            let mut classified = classify_acp_error(&rec_err, rec_end_ms);
-                            if classified.kind == AcpFailureKind::QuotaExhausted {
-                                let cd = self.quota_tracker.record_quota_exhausted(
-                                    effective_model.as_deref(),
-                                    &classified.raw_detail,
-                                    rec_end_ms,
-                                );
-                                classified.user_message_vi = cd.user_message_vi;
-                                classified.reset_wait_ms = Some(cd.remaining_ms);
-                            }
+                            let mut classified = classify_acp_error_with_stderr(
+                                &rec_err,
+                                tail.as_deref(),
+                                rec_end_ms,
+                            );
+                            apply_quota_cooldown(
+                                &self.quota_tracker,
+                                &mut classified,
+                                effective_model.as_deref(),
+                                rec_end_ms,
+                            );
                             return Err(classified);
                         }
                     }
@@ -2287,9 +2383,10 @@ impl PooledAgyAcpWorker {
             }
             Some(Err(err)) => {
                 let catalog_snap = worker.catalog.clone();
-                if let Some(dead) = guard.take() {
-                    shutdown_acp_child_gracefully(dead.client, dead.child).await;
-                }
+                let tail = match guard.take() {
+                    Some(dead) => shutdown_pooled_worker(dead).await,
+                    None => None,
+                };
                 if *cancel_rx.borrow() {
                     return Ok(SumiAcpTurnOutcome::Cancelled {
                         partial_text: text,
@@ -2297,16 +2394,13 @@ impl PooledAgyAcpWorker {
                         catalog: catalog_snap,
                     });
                 }
-                let mut classified = classify_acp_error(&err, end_ms);
-                if classified.kind == AcpFailureKind::QuotaExhausted {
-                    let cd = self.quota_tracker.record_quota_exhausted(
-                        effective_model.as_deref(),
-                        &classified.raw_detail,
-                        end_ms,
-                    );
-                    classified.user_message_vi = cd.user_message_vi;
-                    classified.reset_wait_ms = Some(cd.remaining_ms);
-                }
+                let mut classified = classify_acp_error_with_stderr(&err, tail.as_deref(), end_ms);
+                apply_quota_cooldown(
+                    &self.quota_tracker,
+                    &mut classified,
+                    effective_model.as_deref(),
+                    end_ms,
+                );
                 Err(classified)
             }
         }
