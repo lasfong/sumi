@@ -969,10 +969,7 @@ pub fn mark_eod_sync_completed_for_store(db_path: &Path) {
 fn sqlite_family_mtime_ms_for(db_path: &Path) -> u128 {
     let mut latest = 0_u128;
     let base = db_path.as_os_str().to_string_lossy();
-    for cand in [
-        db_path.to_path_buf(),
-        PathBuf::from(format!("{base}-wal")),
-    ] {
+    for cand in [db_path.to_path_buf(), PathBuf::from(format!("{base}-wal"))] {
         if let Ok(meta) = std::fs::metadata(cand)
             && let Ok(mod_t) = meta.modified()
             && let Ok(dur) = mod_t.duration_since(UNIX_EPOCH)

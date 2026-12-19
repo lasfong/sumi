@@ -1605,7 +1605,7 @@ fn build_holding_shield_item(
         (
             "CHOT_50_KHOA_LAI".to_owned(),
             format!(
-                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +28%) -> Xem xét chốt 50% khóa lãi, giữ 50% hàng lõi trượt theo SMA50."
+                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +24%) -> Xem xét chốt 50% khóa lãi, giữ 50% hàng lõi trượt theo SMA50."
             ),
         )
     } else if unrl_pnl_pct >= 18.0 {

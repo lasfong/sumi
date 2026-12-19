@@ -117,6 +117,12 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
         return CompanionIntentKind::RoutineAndReminder;
     }
 
+    // 1b. Concept / feature questions (`LVN/HVN là gì`, `TMC nghĩa là gì`, `Ý nghĩa điểm mua M1/M2/M3`)
+    // must never be hijacked as a ticker check or mistake forensics.
+    if is_concept_or_feature_question(&f) {
+        return CompanionIntentKind::OnboardingAndGuide;
+    }
+
     // 2. Onboarding / app usage / glossary / UI confusion / step recall follow-ups
     if f.contains("bat dau tu dau")
         || f.contains("cach dung")
@@ -163,7 +169,7 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
         || f.contains("m07")
         || f.contains("m08")
         || f.contains("m09")
-        || f.contains("m10")
+        || (f.contains("m10") && !f.contains("ma m10") && !f.contains("co phieu m10"))
     {
         return CompanionIntentKind::MistakeForensics2021_2026;
     }
@@ -187,11 +193,100 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
 /// from free-form Vietnamese or mixed-case user text without false-positiving on Vietnamese prose.
 #[must_use]
 pub fn extract_vn_ticker_token(user_prompt: &str, keep_exchange_prefix: bool) -> Option<String> {
+    extract_vn_ticker_token_impl(user_prompt, keep_exchange_prefix, true)
+}
+
+/// Intent-aware variant: for `OnboardingAndGuide` only explicit `EXCHANGE:SYM` (Pass 1) or
+/// `mã SYM` / `cổ phiếu SYM` (Pass 2) may switch the symbol; bare tokens (Pass 3) never do.
+#[must_use]
+pub fn extract_vn_ticker_token_for_intent(
+    user_prompt: &str,
+    keep_exchange_prefix: bool,
+    intent: CompanionIntentKind,
+) -> Option<String> {
+    extract_vn_ticker_token_impl(
+        user_prompt,
+        keep_exchange_prefix,
+        intent != CompanionIntentKind::OnboardingAndGuide,
+    )
+}
+
+/// Real listed VN tickers whose names collide with trading-concept jargon (`HVN`, `TMC`, `VPA`, `VPS`).
+pub const AMBIGUOUS_CONCEPT_VN_TICKERS: &[&str] = &["HVN", "TMC", "VPA", "VPS"];
+
+fn fold_has_word(folded: &str, word: &str) -> bool {
+    folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == word)
+}
+
+fn is_concept_or_feature_question(f: &str) -> bool {
+    const CUES: &[&str] = &[
+        "la gi",
+        "nghia la",
+        "y nghia",
+        "giai thich",
+        "phan biet",
+        "khi nao",
+        "cach doc",
+        "hoat dong the nao",
+        "bat chi bao nao",
+    ];
+    const TOPICS: &[&str] = &[
+        "flip-zone",
+        "flip zone",
+        "vp60",
+        "lvn",
+        "hvn",
+        "tmc",
+        "vpa",
+        "action ruler",
+        "thuoc r:r",
+        "lop phu sumi v4",
+        "ban do 5 pha",
+        "hop so slot",
+        "plugin 3 ro",
+        "3 ro qmv",
+        "phap y bctc",
+        "beneish",
+        "dechow",
+        "altman",
+        "minority leakage",
+        "ulcer index",
+        "martin ratio",
+        "cvar",
+    ];
+    let has_cue = CUES.iter().any(|c| f.contains(c));
+    let m_code_topic = f.contains("diem mua")
+        && (fold_has_word(f, "m1") || fold_has_word(f, "m2") || fold_has_word(f, "m3"));
+    if has_cue && (m_code_topic || TOPICS.iter().any(|t| f.contains(t))) {
+        return true;
+    }
+    // Brokerage-account / money-transfer phrasing that merely contains a broker-like code (`VPS`).
+    f.contains("chuyen tien")
+        || f.contains("nap tien")
+        || f.contains("rut tien")
+        || f.contains("tai khoan vps")
+}
+
+fn extract_vn_ticker_token_impl(
+    user_prompt: &str,
+    keep_exchange_prefix: bool,
+    allow_bare: bool,
+) -> Option<String> {
     const IGNORE_UPPER: &[&str] = &[
         "TOI", "BAN", "MUA", "NAY", "HOM", "MAI", "GIA", "CHO", "XEM", "HOI", "CAN", "LAM", "SAO",
         "THE", "NAO", "VND", "NAV", "SMA", "EMA", "RSI", "CCI", "ATR", "ATC", "ATO", "LOI", "TAT",
         "QMV", "PA", "BCTC", "PIT", "ETF", "SUMI", "DOJO", "WFO", "MCP", "ACP", "USD", "THU",
         "HAI", "NAM", "SAU", "BAY", "KHI", "NEU", "CAT", "LO", "LAI", "TOP", "MAX", "MIN",
+        // Verified non-stocks (0 rows in `sumi_market.db::symbols`). NEVER add HVN/TMC/VPA/VPS here:
+        // they are real listed tickers and are disambiguated by intent routing instead.
+        "LVN", "VAL", "VAH", "POC", "HUD", "ICB", "TTM", "ROE", "ROA", "NIM", "NPL", "LLR", "MAD",
+        "DSR", "OOS", "LOO", "OBV", "MFI", "ADX", "DMI", "ROC", "WMA", "HMA", "SAR", "RVI", "CMO",
+        "PPO", "BBW", "EPS", "CFO", "CFI", "CFF", "FCF", "NPV", "IRR", "VAR", "MDD", "WFE", "PBO",
+        "PSR", "BOS", "CHO", "FVG", "OTE", "WYC", "SOT", "EOM", "PNL", "ROI", "IPO", "VSD", "KRX",
+        "GDP", "PMI", "FDI", "DXY", "FED", "CTO", "COO", "BOD", "SQL", "WAL", "GUI", "IDE", "URL",
+        "URI", "TLS", "VOL", "GAP", "BAR", "LOT", "RRG",
     ];
     const EXPLICIT_MARKER_STOPWORDS: &[&str] = &[
         "NAY", "DO", "NAO", "GI", "CU", "MOI", "THAT", "AN", "KHAC", "TOT", "XAU", "MANH", "YEU",
@@ -206,9 +301,16 @@ pub fn extract_vn_ticker_token(user_prompt: &str, keep_exchange_prefix: bool) ->
 
     let is_rule_or_playbook_code = |up: &str| -> bool {
         let bytes = up.as_bytes();
-        bytes.len() >= 2
+        let single = bytes.len() >= 2
             && matches!(bytes[0], b'M' | b'S' | b'T' | b'Q' | b'F')
-            && bytes[1..].iter().all(u8::is_ascii_digit)
+            && bytes[1..].iter().all(u8::is_ascii_digit);
+        let double = bytes.len() >= 3
+            && bytes[2..].iter().all(u8::is_ascii_digit)
+            && matches!(
+                &up[..2],
+                "DT" | "HP" | "TP" | "SL" | "LO" | "KT" | "DM" | "VM" | "DN" | "RS"
+            );
+        single || double
     };
 
     // Pass 1: Explicit `EXCHANGE:SYMBOL` (e.g. `HOSE:FPT`, `hnx:pc1`)
@@ -255,8 +357,7 @@ pub fn extract_vn_ticker_token(user_prompt: &str, keep_exchange_prefix: bool) ->
                     && up
                         .chars()
                         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                    && !EXPLICIT_MARKER_STOPWORDS.contains(&up.as_str())
-                    && !is_rule_or_playbook_code(&up))
+                    && !EXPLICIT_MARKER_STOPWORDS.contains(&up.as_str()))
                     || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&up)
                     || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&up)
                 {
@@ -264,6 +365,10 @@ pub fn extract_vn_ticker_token(user_prompt: &str, keep_exchange_prefix: bool) ->
                 }
             }
         }
+    }
+
+    if !allow_bare {
+        return None;
     }
 
     // Pass 3: Standalone uppercase 3-char tickers (including alphanumeric `PC1`, `NT2`, `C4G`, `LPB`),
@@ -539,7 +644,8 @@ impl SumiAgentMemoryStore {
         if blind_masked {
             return active_symbol.trim().to_owned();
         }
-        if let Some(explicit) = extract_vn_ticker_token(user_prompt, true) {
+        let intent = classify_companion_intent(user_prompt);
+        if let Some(explicit) = extract_vn_ticker_token_for_intent(user_prompt, true, intent) {
             return explicit;
         }
         let f = fold_vn_ascii(user_prompt);
@@ -555,6 +661,11 @@ impl SumiAgentMemoryStore {
                 for m in msgs.iter().rev() {
                     if m.intent_code.as_deref() == Some("real_portfolio_shield") {
                         break;
+                    }
+                    if m.role == "assistant"
+                        || m.intent_code.as_deref() == Some("onboarding_and_guide")
+                    {
+                        continue;
                     }
                     let mut found_tickers: Vec<String> = Vec::new();
                     for tok in m.content_markdown.split(|c: char| {
@@ -724,6 +835,14 @@ impl SumiAgentMemoryStore {
                         }
                     })
                     .unwrap_or_default();
+                let mut hits = hits;
+                if let Ok(extra) = self.search_knowledge(user_prompt, None, 3) {
+                    for h in extra {
+                        if hits.len() < 5 && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
+                            hits.push(h);
+                        }
+                    }
+                }
 
                 let mut md =
                     String::from("### 🧭 Hướng Dẫn Nhanh Cùng Sumi (`10 – 15 Phút/Ngày`)\n\n");
@@ -733,7 +852,7 @@ impl SumiAgentMemoryStore {
                     ));
                 } else if requested_step == Some(2) {
                     md.push_str(
-                        "- **Bước 2 (`08:40` Sáng — Soi Khiên Bảo Vệ Danh Mục Thật, 2 phút):** Mở thẻ `💼 Danh Mục Thật` kiểm tra các mã đang nắm giữ còn nằm trên đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) hay chạm mốc chốt lãi một nửa (`>= +28%`) không.\n",
+                        "- **Bước 2 (`08:40` Sáng — Soi Khiên Bảo Vệ Danh Mục Thật, 2 phút):** Mở thẻ `💼 Danh Mục Thật` kiểm tra các mã đang nắm giữ còn nằm trên đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) hay chạm mốc chốt lãi một nửa (`>= +24%`) không.\n",
                     );
                 }
                 if hits.is_empty() {
@@ -748,7 +867,7 @@ impl SumiAgentMemoryStore {
                     }
                 }
                 md.push_str(
-                    "\n💡 *Mẹo:* Bạn đang có thể chuyển đổi 1 chạm giữa **`🧭 Đồng Hành`** (tối giản 2 cột) và **`📈 Chuyên Sâu`** (đầy đủ 39 chỉ báo) ngay góc trên, hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
+                    "\n💡 *Mẹo:* Bạn đang có thể chuyển đổi 1 chạm giữa **`🧭 Đồng Hành`** (tối giản 2 cột) và **`📈 Chuyên Sâu`** (đầy đủ 41 chỉ báo) ngay góc trên, hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
                 );
 
                 let chips = vec![
@@ -2111,6 +2230,63 @@ mod tests {
                 .contains(&sumi_core::forensics::PersonalMistakeCode::M01CounterRegimeBuy),
             "Breadth collapse Đổi gác (`16.7% > SMA20` while VNINDEX near 20D high) MUST flag M01_COUNTER_REGIME_BUY! Got {:?}",
             rep.campaigns[0].mistake_codes
+        );
+    }
+
+    #[test]
+    fn g8_ticker_disambiguation_concepts_vs_stocks() {
+        use sumi_data::types::infer_vn_exchange_for_ticker;
+        let resolve = |p: &str| -> String {
+            let intent = classify_companion_intent(p);
+            let tok = extract_vn_ticker_token_for_intent(p, true, intent).unwrap();
+            if tok.contains(':') {
+                return tok;
+            }
+            format!("{}:{tok}", infer_vn_exchange_for_ticker(&tok, false))
+        };
+        for (p, want) in [
+            ("Phân tích HVN", "HOSE:HVN"),
+            ("HOSE:HVN", "HOSE:HVN"),
+            ("mã TMC", "HNX:TMC"),
+            ("mua VPA", "UPCOM:VPA"),
+            ("cổ phiếu VPS", "HOSE:VPS"),
+            ("mã M10", "UPCOM:M10"),
+        ] {
+            assert_eq!(resolve(p), want, "{p}");
+            assert_ne!(
+                classify_companion_intent(p),
+                CompanionIntentKind::OnboardingAndGuide,
+                "{p}"
+            );
+        }
+        for p in [
+            "Vượt cản LVN/HVN là gì?",
+            "TMC cắt TMA20 nghĩa là gì?",
+            "VPA tiết cung là gì?",
+            "Chuyển tiền tài khoản VPS",
+            "Ý nghĩa điểm mua M1/M2/M3?",
+            "Khi nào Action Ruler hiện lên?",
+        ] {
+            assert_eq!(
+                classify_companion_intent(p),
+                CompanionIntentKind::OnboardingAndGuide,
+                "{p}"
+            );
+            let intent = classify_companion_intent(p);
+            assert_eq!(
+                extract_vn_ticker_token_for_intent(p, true, intent),
+                None,
+                "{p}"
+            );
+        }
+        assert_eq!(
+            extract_vn_ticker_token_for_intent(
+                "mã HVN là gì?",
+                true,
+                CompanionIntentKind::OnboardingAndGuide
+            )
+            .as_deref(),
+            Some("HVN")
         );
     }
 }

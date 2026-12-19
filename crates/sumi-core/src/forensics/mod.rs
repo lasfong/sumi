@@ -127,10 +127,10 @@ impl PersonalMistakeCode {
                 "Cài mốc cắt lỗ cứng dưới Keylevel Medio / Điểm 3 ngay lúc mua; thủng Keylevel khi hàng khả dụng là Cắt 1/2 hoặc thoát dứt khoát."
             }
             Self::M05DispositionEarlyExit => {
-                "Khi đạt +15..+28% chỉ chốt tối đa 50% khóa lãi, giữ 50% hàng lõi trượt theo SMA20 / SMA50 để ăn trọn con sóng."
+                "Khi đạt +15..+24% chỉ chốt tối đa 50% khóa lãi, giữ 50% hàng lõi trượt theo SMA20 / SMA50 để ăn trọn con sóng."
             }
             Self::M06PrematureFallingKnife => {
-                "Chờ cổ phiếu tạo xong CHoCH tăng Medio hoặc phân kỳ đáy S2 cạn cung rồi mới giải ngân thăm dò 1/3."
+                "Chờ cổ phiếu tạo xong CHoCH tăng Medio hoặc tín hiệu M2/M3 rồi mới giải ngân 1 Full Slot 12.5% NAV (cấm S2 tiền thật)."
             }
             Self::M07BulltrapT25Breakout => {
                 "Tránh mua cây nổ Vol sát ngay kháng cự lớn hoặc có râu trên dài > 1/3 thân nến; ưu tiên mua tại nền Tiết cung 2A-2."
@@ -139,7 +139,7 @@ impl PersonalMistakeCode {
                 "Chỉ tập trung rổ dẫn dắt DT1/DT2 thị giá >= 10,000đ đạt cổng 5/5 Không được chết."
             }
             Self::M09OversizedSingleBet => {
-                "Chia 3 lô 1/3 – 1/3 – 1/3 chuẩn lô chẵn 100 CP và giữ tỷ trọng mỗi mã <= trần 20% NAV."
+                "Dùng 1 Full Slot 12.5% NAV tại M2/M3 (cấm S2 tiền thật), chuẩn lô chẵn 100 CP và giữ tỷ trọng mỗi mã <= trần 20% NAV."
             }
             Self::M10OvertradingChurn => {
                 "Bật Chế Độ Tĩnh Tâm 09:00–14:45; giới hạn <= 8–10 lệnh chất lượng cao mỗi tháng để không bị phí/thuế bào mòn."

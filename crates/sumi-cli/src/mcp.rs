@@ -274,7 +274,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_export_kt01_verdict",
-            "description": "Xuất gói bằng chứng kỹ thuật KT01GateVerdictV1 + TechnicalEvidenceBundleV1 (.json + .md có ký SHA-256, advisory_only = true) sang kho Sumi và tùy chọn dropzone Yumeko.",
+            "description": "Xuất gói bằng chứng kỹ thuật KT01GateVerdictV1 + TechnicalEvidenceBundleV1 (.json + .md có ký SHA-256, advisory_only = true) sang kho Sumi (kt01_verdicts, đồng bộ một chiều sang Doraemi).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -352,12 +352,12 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_propose_trade_plan_overlay",
-            "description": "Lập kế hoạch lệnh thích ứng sàn (Cơ sở T+2 chia 3 lô 1/3 lô 100 kiểm cổng R:R > 1.0, hoặc VN30F1M/Crypto T+0 1% NAV) kèm Action Chip vẽ lên biểu đồ.",
+            "description": "Lập kế hoạch lệnh thích ứng sàn (Cơ sở T+2 với SUMI_V4: 1 Full Slot 12.5% NAV, cổng R:R ≥ 1.2 neo Flip-Zone/VP60; playbook khác giữ chia lô 1/3 lô 100, R:R > 1.0, hoặc VN30F1M/Crypto T+0 1% NAV) kèm Action Chip vẽ lên biểu đồ.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string" },
-                    "strategy_id": { "type": "string", "default": "S10" },
+                    "strategy_id": { "type": "string", "default": "SUMI_V4" },
                     "side": { "type": "string", "default": "LONG" },
                     "entry_price": { "type": "number" },
                     "stop_loss": { "type": "number" },
@@ -375,7 +375,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string" },
-                    "playbook": { "type": "string", "default": "S10" },
+                    "playbook": { "type": "string", "default": "SUMI_V4" },
                     "interval": { "type": "string", "default": "1D" },
                     "six_part_inventory": { "type": "boolean", "default": false }
                 },
@@ -389,7 +389,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string" },
-                    "playbook": { "type": "string", "default": "S10" },
+                    "playbook": { "type": "string", "default": "SUMI_V4" },
                     "folds": { "type": "integer", "default": 5 },
                     "persist_run": { "type": "boolean", "default": false, "description": "Ghi bản ghi WFO vào sumi_agent_memory.sqlite để thăng cấp Learned Skill (mặc định false: 0-byte ghi đĩa)." }
                 },
@@ -404,7 +404,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "symbol": { "type": "string" },
                     "user_playbook": { "type": "string", "default": "S4" },
-                    "agent_playbook": { "type": "string", "default": "S10" },
+                    "agent_playbook": { "type": "string", "default": "SUMI_V4" },
                     "as_of": { "type": "string" },
                     "use_real_history": { "type": "boolean", "default": true }
                 },
@@ -477,7 +477,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_pit_bctc_and_armed_orders",
-            "description": "Truy vấn BCTC Quý Point-in-Time nhân quả (IAS-33 EPS/ROE YoY, Thông tư 96/2020 +45d/+60d/+90d), cổng U6 chống pha loãng giấy & Tờ Lệnh Sáng T+1 (armedNextSessionOrders) của CAND_Q/CAND_K — bị khóa tuyệt đối khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "description": "Truy vấn BCTC Quý Point-in-Time nhân quả (IAS-33 EPS/ROE YoY, Thông tư 96/2020 +45d/+60d/+90d), cổng U6 chống pha loãng giấy & Tờ Lệnh Sáng T+1 (armedNextSessionOrders) của SUMI_V4 — bị khóa tuyệt đối khi SUMI_BLIND_LOCK=1 (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

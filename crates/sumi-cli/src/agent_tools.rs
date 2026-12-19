@@ -313,7 +313,7 @@ fn load_causal_vnindex_d1_from_store(
     (!vni.is_empty()).then(|| std::sync::Arc::new(vni))
 }
 
-fn attach_vn_daily_context_from_store(
+pub fn attach_vn_daily_context_from_store(
     store: Option<&SqliteMarketStore>,
     sym: &SymbolKey,
     tf: Timeframe,
@@ -3260,7 +3260,29 @@ pub fn dispatch_agent_mcp_tool(
             };
 
             let store = open_market_store(market_db_override);
-            let (candles, _) = load_causal_candles(store.as_ref(), &sym, "1D", None, 120);
+            let is_sumi_v4 = strategy_id.eq_ignore_ascii_case("SUMI_V4") && !is_deriv_t0;
+            let (candles, _) = load_causal_candles(
+                store.as_ref(),
+                &sym,
+                "1D",
+                None,
+                if is_sumi_v4 { 400 } else { 120 },
+            );
+            // SUMI_V4 overlay anchors (Flip-Zone / VP60 HVN) need >= 260 daily bars.
+            let v4_sig = if is_sumi_v4 && candles.len() >= 260 {
+                sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+                    Some(sym_raw),
+                    &candles,
+                    None,
+                    None,
+                    0.07,
+                    None,
+                    false,
+                )
+                .and_then(|d| d.sumi_v4_signature)
+            } else {
+                None
+            };
             let fallback_px = candles.last().map_or(50_000.0, |c| c.close);
             let entry = args
                 .get("entry_price")
@@ -3274,12 +3296,29 @@ pub fn dispatch_agent_mcp_tool(
                 .unwrap_or_else(|| {
                     if side == PositionSide::Short {
                         entry * 1.02
+                    } else if let Some(fz) = v4_sig
+                        .as_ref()
+                        .and_then(|s| s.flip_zone_price)
+                        .map(|p| p * 0.985)
+                        .filter(|p| *p < entry)
+                    {
+                        // Flip-Zone anchor, never wider than -6% from entry.
+                        fz.max(entry * 0.94)
+                    } else if is_sumi_v4 {
+                        entry * 0.94
                     } else {
                         entry * 0.95
                     }
                 });
             let tp1 = args.get("tp1").and_then(Value::as_f64).unwrap_or_else(|| {
                 let r = (entry - sl).abs();
+                if let Some(hvn) = v4_sig
+                    .as_ref()
+                    .and_then(|s| s.vp60_next_hvn_above)
+                    .filter(|h| *h > entry && side == PositionSide::Long)
+                {
+                    return hvn;
+                }
                 if side == PositionSide::Short {
                     (entry - 2.0 * r).max(0.1)
                 } else {
@@ -3297,7 +3336,8 @@ pub fn dispatch_agent_mcp_tool(
                 account_equity: equity,
                 available_cash: equity,
                 risk_pct: 1.2,
-                max_position_pct: 25.0,
+                // SUMI_V4: exactly one Full Slot (12.5% NAV); legacy playbooks keep 25%.
+                max_position_pct: if is_sumi_v4 { 12.5 } else { 25.0 },
                 entry_price: entry,
                 stop_loss: sl,
                 target_price: tp1,
@@ -3336,7 +3376,9 @@ pub fn dispatch_agent_mcp_tool(
             json!({
                 "advisoryOnly": true,
                 "symbol": sym.ticker(),
-                "rrGatePassed": plan.net_r_multiple > 1.0,
+                "rrGatePassed": plan.net_r_multiple >= if is_sumi_v4 { 1.2 } else { 1.0 + f64::EPSILON },
+                "sumiV4Overlay": is_sumi_v4 && v4_sig.is_some(),
+                "maxPositionPct": if is_sumi_v4 { 12.5 } else { 25.0 },
                 "netRMultiple": plan.net_r_multiple,
                 "plannedQuantity": plan.planned_quantity,
                 "trancheTickets": tranches,
@@ -3675,7 +3717,10 @@ pub fn dispatch_agent_mcp_tool(
 
         "sumi_dojo_step_session" => {
             let sym_raw = args.get("symbol").and_then(Value::as_str);
-            let theme = args.get("theme").and_then(Value::as_str);
+            let theme = args
+                .get("theme")
+                .and_then(Value::as_str)
+                .or(Some("unified_tam_hop_123bo"));
             let count = args
                 .get("autonomous_scenarios")
                 .and_then(Value::as_u64)

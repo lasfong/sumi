@@ -440,7 +440,12 @@ pub async fn agent_chat_turn_cmd(
                     target_tp2: tp2,
                     causal_rr: ((tp1 - entry_px).abs() / r_dist).max(0.1),
                 };
-                let steer = mem.select_context_steering(&disp, None, is_t0, blind);
+                let steer = mem.select_context_steering(
+                    &disp,
+                    diag.fox_dna.money_tier_code.as_deref(),
+                    !is_t0 && diag.fox_dna.is_tra_da_under_10k,
+                    blind,
+                );
                 let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
                 let steer_body = steer
                     .iter()
@@ -528,6 +533,15 @@ pub async fn agent_chat_turn_cmd(
             )
             .ok();
 
+        let fox_money_tier: Option<&str> = diag_attempt.as_ref().ok().and_then(|(_, ctx)| {
+            if ctx.fox_tier_label.contains("DT1") {
+                Some("DT1")
+            } else if ctx.fox_tier_label.contains("DT2") {
+                Some("DT2")
+            } else {
+                None
+            }
+        });
         let (diag_val, ctx_opt) = match diag_attempt {
             Ok((dv, ctx)) => (dv, Some(ctx)),
             Err(diag_err) => {
@@ -547,7 +561,8 @@ pub async fn agent_chat_turn_cmd(
             }
         };
 
-        let steer = mem.select_context_steering(&target_ticker, None, fox_is_penny, false);
+        let steer =
+            mem.select_context_steering(&target_ticker, fox_money_tier, fox_is_penny, false);
         let steer_names: Vec<String> = steer.iter().map(|s| s.file_name.clone()).collect();
         let steer_body = steer
             .iter()
@@ -1406,11 +1421,15 @@ pub async fn agent_propose_wfo_skill_cmd(
         }
 
         let preset = parse_preset_flexible(&playbook);
-        let cfg = BacktestConfig {
-            preset,
-            initial_cash: 500_000_000.0,
-            ..BacktestConfig::default()
-        };
+        let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
+        sumi_cli::agent_tools::attach_vn_daily_context_from_store(
+            Some(&store),
+            &sym,
+            Timeframe::D1,
+            &candles,
+            None,
+            &mut cfg,
+        );
         let wf = run_walk_forward_validation(
             sym.ticker(),
             Timeframe::D1,
@@ -1437,7 +1456,7 @@ pub async fn agent_propose_wfo_skill_cmd(
                 playbook_id: playbook_short_code(preset).to_owned(),
                 sample_trades: wf.stitched_oos_tearsheet.num_trades,
                 folds: 5,
-                wfe_pct: wf.wfe_pct.unwrap_or(52.0),
+                wfe_pct: wf.wfe_pct.unwrap_or(0.0),
                 oos_profit_factor: wf.stitched_oos_tearsheet.profit_factor.unwrap_or(1.1),
                 oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
                 plateau_profitable_pct: wf.plateau.profitable_variants_pct,

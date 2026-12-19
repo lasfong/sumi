@@ -212,7 +212,57 @@ pub fn default_qmv_research_docs_dir() -> Option<PathBuf> {
         .parent()
         .and_then(Path::parent)
         .map(|root| root.join("docs").join("qmv_research"));
-    ws_candidate.filter(|p| p.is_dir())
+    if let Some(p) = ws_candidate.filter(|p| p.is_dir()) {
+        return Some(p);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))?;
+    [
+        exe_dir.join("..").join("Resources").join("qmv_research"),
+        exe_dir.join("docs").join("qmv_research"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
+}
+
+/// Writes `bytes` only when the on-disk content differs (avoids needless mtime churn / IO).
+fn write_if_changed(path: &Path, bytes: &str) -> std::io::Result<()> {
+    if let Ok(existing) = fs::read(path)
+        && existing == bytes.as_bytes()
+    {
+        return Ok(());
+    }
+    fs::write(path, bytes)
+}
+
+/// Max mtime (nanos since epoch) over a docs tree; stat-only walk used as cache key.
+fn tree_mtime_stamp(dir: &Path) -> u64 {
+    let mut best = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(md) = fs::metadata(&d)
+            && let Ok(t) = md.modified()
+            && let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH)
+        {
+            best = best.max(u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX));
+        }
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|x| x.to_str()) == Some("md")
+                    && let Ok(md) = e.metadata()
+                    && let Ok(t) = md.modified()
+                    && let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH)
+                {
+                    best = best.max(u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX));
+                }
+            }
+        }
+    }
+    best
 }
 
 // ============================================================================
@@ -426,25 +476,30 @@ impl SumiAgentMemoryStore {
         fs::create_dir_all(brain_dir.join("skills").join("learned"))?;
 
         // Materialize byte-stable CONSTITUTION.md, guides & embedded canonical skills
-        fs::write(brain_dir.join("CONSTITUTION.md"), EMBEDDED_CONSTITUTION_MD)?;
+        write_if_changed(&brain_dir.join("CONSTITUTION.md"), EMBEDDED_CONSTITUTION_MD)?;
         let profile_path = brain_dir.join("TRADER_PROFILE.md");
         let should_write_profile = match fs::read_to_string(&profile_path) {
-            Ok(existing) => !existing.contains("Sumi v4.0"),
+            Ok(existing) => {
+                !existing.contains("Sumi v4.3.1")
+                    && (sha256_str(&existing).starts_with("130c6acfdb1b3b3a")
+                        || existing.contains("(TRADER_PROFILE.md — Sumi v4.0)")
+                        || existing.contains("Sumi v3."))
+            }
             Err(_) => true,
         };
         if should_write_profile {
-            fs::write(&profile_path, EMBEDDED_TRADER_PROFILE_MD)?;
+            write_if_changed(&profile_path, EMBEDDED_TRADER_PROFILE_MD)?;
         }
         for (fname, body) in EMBEDDED_STEERING_DOCS {
-            fs::write(brain_dir.join("steering").join(fname), body)?;
+            write_if_changed(&brain_dir.join("steering").join(fname), body)?;
         }
         for (gid, _, body) in EMBEDDED_GUIDE_DOCS {
-            fs::write(brain_dir.join("guides").join(format!("{gid}.md")), body)?;
+            write_if_changed(&brain_dir.join("guides").join(format!("{gid}.md")), body)?;
         }
         for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
             let dir = brain_dir.join("skills").join("canonical").join(slug);
             fs::create_dir_all(&dir)?;
-            fs::write(dir.join("SKILL.md"), body)?;
+            write_if_changed(&dir.join("SKILL.md"), body)?;
         }
         let ledger_path = brain_dir.join("skills").join(".skill_ledger.jsonl");
         if !ledger_path.is_file() {
@@ -699,10 +754,28 @@ impl SumiAgentMemoryStore {
     }
 
     fn ensure_knowledge_indexed(&self, docs_root: Option<&Path>) -> MemoryResult<()> {
+        static INDEXED: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+        > = std::sync::LazyLock::new(Default::default);
+
+        let resolved_root = docs_root
+            .map(Path::to_path_buf)
+            .filter(|p| p.is_dir())
+            .or_else(default_qmv_research_docs_dir);
+        let stamp = resolved_root.as_deref().map_or(0, tree_mtime_stamp);
         let conn = self.connect()?;
         let existing_cnt: i64 =
             conn.query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))?;
         drop(conn);
+        {
+            let map = INDEXED.lock().unwrap_or_else(|p| p.into_inner());
+            if existing_cnt > 0
+                && map.get(&self.brain_dir) == Some(&stamp)
+                && self.db_path.is_file()
+            {
+                return Ok(());
+            }
+        }
 
         // Always verify/refresh embedded Constitution + Trader Profile + 5 Guides + 14 Canonical Skills + 5 Steering docs
         // (`upsert_markdown_documents` is O(1) no-op per chunk when SHA-256 matches).
@@ -740,18 +813,15 @@ impl SumiAgentMemoryStore {
             ));
         }
 
-        // Only walk `docs/qmv_research/` on cold-start initialization (`existing_cnt <= 14`).
-        if existing_cnt <= 14 {
-            let resolved_root = docs_root
-                .map(Path::to_path_buf)
-                .filter(|p| p.is_dir())
-                .or_else(default_qmv_research_docs_dir);
-            if let Some(root) = resolved_root {
-                collect_markdown_files(&root, &root, &mut docs);
-            }
-        }
-
         self.upsert_markdown_documents(&docs)?;
+        // Reconcile `docs/qmv_research/`: upsert current files, purge chunks of deleted files.
+        if let Some(root) = resolved_root {
+            self.reindex_qmv_research_dir(&root)?;
+        }
+        INDEXED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self.brain_dir.clone(), stamp);
         Ok(())
     }
 
@@ -803,12 +873,36 @@ impl SumiAgentMemoryStore {
         let mut inserted = 0usize;
 
         for (doc_path, module_tag, body) in docs {
-            for (idx, (heading, content)) in split_markdown_sections(body).into_iter().enumerate() {
+            let sections = split_markdown_sections(body);
+            let n_sections = sections.len();
+            let existing_ids: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT chunk_id FROM knowledge_chunks WHERE doc_path = ?1")?;
+                let rows = stmt.query_map(params![doc_path], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for cid in existing_ids {
+                let keep = cid
+                    .rsplit_once('#')
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < n_sections);
+                if !keep {
+                    tx.execute(
+                        "DELETE FROM knowledge_chunks_fts WHERE chunk_id = ?1",
+                        params![cid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM knowledge_chunks WHERE chunk_id = ?1",
+                        params![cid],
+                    )?;
+                }
+            }
+            for (idx, (heading, content)) in sections.into_iter().enumerate() {
                 if content.trim().is_empty() {
                     continue;
                 }
                 let chunk_id = format!("{doc_path}#{idx:03}");
-                let sha = sha256_str(&content);
+                let sha = sha256_str(&format!("{module_tag}\n{heading}\n{content}"));
                 let prev_sha: Option<String> = tx
                     .query_row(
                         "SELECT content_sha256 FROM knowledge_chunks WHERE chunk_id = ?1",
@@ -931,23 +1025,21 @@ impl SumiAgentMemoryStore {
             if out.is_empty() {
                 return Ok(embedded_hits);
             }
-            for hit in embedded_hits {
-                let is_v34_new_doc = hit.doc_path.starts_with("agent_pack/guides/")
-                    || hit.doc_path.contains("sumi-app-onboarding-mentor")
-                    || hit
-                        .doc_path
-                        .contains("sumi-personal-habit-and-mistake-coach");
-                if !out.iter().any(|existing| existing.chunk_id == hit.chunk_id) {
-                    if is_v34_new_doc
-                        && module_filter.is_some_and(|m| m.eq_ignore_ascii_case("guide"))
-                    {
-                        out.insert(0, hit);
-                    } else if out.len() < capped_limit || is_v34_new_doc {
-                        out.push(hit);
-                    }
+            // Embedded `agent_pack/*` is authoritative: rank it first and drop stale on-disk copies.
+            let mut merged: Vec<KnowledgeSearchHit> = embedded_hits
+                .into_iter()
+                .filter(|h| h.doc_path.starts_with("agent_pack/"))
+                .collect();
+            for hit in out {
+                if hit.doc_path.starts_with("agent_pack/") {
+                    continue;
+                }
+                if !merged.iter().any(|m| m.chunk_id == hit.chunk_id) {
+                    merged.push(hit);
                 }
             }
-            out.truncate(capped_limit);
+            merged.truncate(capped_limit);
+            out = merged;
         }
 
         Ok(out)
@@ -2169,13 +2261,21 @@ pub fn search_embedded_knowledge_in_memory(
             let c_folded = crate::routine_scheduler::fold_vn_ascii(&content);
             let mut score = 0.0_f64;
             for tok in &tokens {
-                if h_folded.contains(tok) {
+                let short = tok.len() <= 3;
+                let has = |hay: &str| {
+                    if short {
+                        contains_word(hay, tok)
+                    } else {
+                        hay.contains(tok.as_str())
+                    }
+                };
+                if has(&h_folded) {
                     score += 2.5;
                 }
-                if c_folded.contains(tok) {
+                if has(&c_folded) {
                     score += 1.0;
                 }
-                if mod_folded.contains(tok) {
+                if has(&mod_folded) {
                     score += 0.8;
                 }
             }
@@ -2343,6 +2443,11 @@ fn split_markdown_sections(markdown: &str) -> Vec<(String, String)> {
     sections
 }
 
+fn contains_word(hay: &str, tok: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == tok)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
@@ -2359,7 +2464,15 @@ fn build_safe_fts5_query(raw: &str) -> String {
         .filter(|s| s.chars().count() >= 2)
         .take(10)
     {
-        tokens.push(format!("\"{tok}\"*"));
+        let n = tok.chars().count();
+        if n <= 3
+            && (tok.chars().any(|c| c.is_ascii_digit())
+                || tok.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            tokens.push(format!("\"{tok}\""));
+        } else {
+            tokens.push(format!("\"{tok}\"*"));
+        }
     }
     tokens.join(" OR ")
 }
@@ -3006,5 +3119,74 @@ mod tests {
                 .is_err(),
             "record_lesson MUST enforce FinancialSkillsGuard at candidate lesson staging time!"
         );
+    }
+
+    #[test]
+    fn ws_e1_fts5_hygiene_purge_stale_orphans_and_exact_short_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("qmv_docs");
+        fs::create_dir_all(&docs).unwrap();
+        let mut hp6 = String::from("# HP6\n");
+        for i in 0..9 {
+            hp6.push_str(&format!(
+                "## Section {i}\nnoi dung phan {i} hang rao vi the\n"
+            ));
+        }
+        fs::write(docs.join("16_HP6.md"), &hp6).unwrap();
+        fs::write(docs.join("gone.md"), "# Gone\n## A\nstalechunk marker\n").unwrap();
+        let brain = tmp.path().join("brain");
+        let store = SumiAgentMemoryStore::open(&brain, Some(&docs)).unwrap();
+        let count = |like: &str| -> i64 {
+            store
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM knowledge_chunks WHERE doc_path LIKE ?1",
+                    params![like],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(count("docs/qmv_research/16_HP6.md") >= 8);
+        assert_eq!(count("docs/qmv_research/gone.md"), 1);
+
+        // delete file + shrink HP6 -> stale + orphan trailing chunks purged on reindex
+        fs::remove_file(docs.join("gone.md")).unwrap();
+        store.reindex_qmv_research_dir(&docs).unwrap();
+        assert_eq!(count("docs/qmv_research/gone.md"), 0);
+        fs::write(docs.join("16_HP6.md"), "# HP6\n## One\nonly\n").unwrap();
+        store.reindex_qmv_research_dir(&docs).unwrap();
+        assert_eq!(count("docs/qmv_research/16_HP6.md"), 1);
+        let conn = store.connect().unwrap();
+        let fts_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM knowledge_chunks_fts WHERE chunk_id IN ('docs/qmv_research/16_HP6.md#007','docs/qmv_research/16_HP6.md#008')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_left, 0);
+
+        // exact short-code query + word boundary
+        assert_eq!(build_safe_fts5_query("M1"), "\"M1\"");
+        assert_eq!(build_safe_fts5_query("pullback"), "\"pullback\"*");
+        assert!(contains_word("diem mua m1 la", "m1"));
+        assert!(!contains_word("diem mua m10 la", "m1"));
+    }
+
+    #[test]
+    fn ws_e1_profile_upgrade_only_for_default_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("TRADER_PROFILE.md");
+        fs::create_dir_all(tmp.path()).unwrap();
+        fs::write(&p, "custom user profile Sumi v4.0 edited").unwrap();
+        SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "custom user profile Sumi v4.0 edited"
+        );
+        fs::write(&p, "old (TRADER_PROFILE.md — Sumi v4.0) template").unwrap();
+        SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), EMBEDDED_TRADER_PROFILE_MD);
     }
 }

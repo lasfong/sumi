@@ -875,8 +875,8 @@ pub const HNX_LISTED_SYMBOLS: &[&str] = &[
     "HTP", "HUT", "IDC", "IDJ", "IPA", "ITQ", "IVS", "KSQ", "L14", "L40", "LAS", "LDP", "LIG",
     "MBG", "MBS", "MST", "NAG", "NBC", "NDN", "NRC", "NSH", "NTP", "NVB", "PCH", "PGN", "PHP",
     "PLC", "PPT", "PSD", "PSI", "PV2", "PVB", "PVC", "PVG", "PVL", "PVS", "RCL", "S99", "SCI",
-    "SD6", "SDA", "SHS", "SJE", "SRA", "SVN", "TA9", "TD6", "TIG", "TNG", "TTH", "TV4", "TVC",
-    "TVD", "VC2", "VC3", "VC7", "VCS", "VFS", "VGS", "VHE", "VIG", "VTV", "VTZ", "WSS",
+    "SD6", "SDA", "SHS", "SJE", "SRA", "SVN", "TA9", "TD6", "TIG", "TMC", "TNG", "TTH", "TV4",
+    "TVC", "TVD", "VC2", "VC3", "VC7", "VCS", "VFS", "VGS", "VHE", "VIG", "VTV", "VTZ", "WSS",
 ];
 
 /// Strictly sorted official `UPCOM` (`±15%` daily band, `0.10 kVND` flat tick) ticker registry (`BUG-021`).
@@ -885,11 +885,12 @@ pub const UPCOM_LISTED_SYMBOLS: &[&str] = &[
     "BGE", "BIG", "BMS", "BOT", "C4G", "CKA", "CLI", "CTX", "DCS", "DDG", "DDV", "DFF", "DGT",
     "DHB", "DIC", "DRI", "DTI", "DTP", "DVN", "F88", "FOX", "FTM", "G20", "G36", "GCF", "GDA",
     "GPC", "HBC", "HHG", "HIO", "HKB", "HNG", "HNM", "HSV", "HU4", "HVA", "HWS", "KHD", "KLB",
-    "KSV", "KVC", "LCM", "LMH", "LSG", "LTG", "MCH", "MEC", "MKP", "MML", "MPC", "MPT", "MSR",
-    "MVC", "NED", "OIL", "PAS", "PFL", "PIV", "POM", "POS", "PPH", "PSP", "PTV", "PVO", "PVV",
-    "PVX", "PXI", "PXL", "PXS", "PXT", "QBS", "QNS", "QTP", "RIC", "SBB", "SBS", "SCL", "SDD",
-    "SGP", "SRB", "STH", "TAR", "TCD", "TIN", "TSA", "TT6", "TTN", "TV1", "TVN", "UDJ", "VAB",
-    "VEA", "VGI", "VGT", "VHG", "VIW", "VKC", "VLB", "VLC", "VST", "VTD", "VVS", "XMC",
+    "KSV", "KVC", "LCM", "LMH", "LSG", "LTG", "M10", "MCH", "MEC", "MKP", "MML", "MPC", "MPT",
+    "MSR", "MVC", "NED", "OIL", "PAS", "PFL", "PIV", "POM", "POS", "PPH", "PSP", "PTV", "PVO",
+    "PVV", "PVX", "PXI", "PXL", "PXS", "PXT", "QBS", "QNS", "QTP", "RIC", "SBB", "SBS", "SCL",
+    "SDD", "SGP", "SRB", "STH", "TAR", "TCD", "TIN", "TSA", "TT6", "TTN", "TV1", "TVN", "UDJ",
+    "VAB", "VEA", "VGI", "VGT", "VHG", "VIW", "VKC", "VLB", "VLC", "VPA", "VST", "VTD", "VVS",
+    "XMC",
 ];
 
 /// Acquisitions prior to `2022-08-29` followed the historical `T+3` morning (`09:00 ICT`) settlement cycle.
