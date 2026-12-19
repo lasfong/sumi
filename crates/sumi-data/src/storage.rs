@@ -353,6 +353,27 @@ pub struct VnDailyUniverseBars {
 pub struct SqliteMarketStore {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
+    instance_id: u64,
+}
+
+static NEXT_STORE_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LOCAL_MARKET_WRITE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Process-local monotonic epoch bumped whenever a `SqliteMarketStore` write completes
+/// (lets read caches skip all filesystem syscalls while the epoch is unchanged).
+#[must_use]
+pub fn local_market_write_epoch() -> u64 {
+    LOCAL_MARKET_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Bumps [`local_market_write_epoch`] on drop (i.e. after the guarded write returns).
+struct WriteEpochGuard;
+
+impl Drop for WriteEpochGuard {
+    fn drop(&mut self) {
+        LOCAL_MARKET_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Encodes a filesystem [`Path`] into an RFC 3986 / SQLite `file:///...?immutable=1` URI,
@@ -530,6 +551,7 @@ impl SqliteMarketStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path_buf,
+            instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -542,6 +564,7 @@ impl SqliteMarketStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path_buf,
+            instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -552,7 +575,34 @@ impl SqliteMarketStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: PathBuf::from(":memory:"),
+            instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
+    }
+
+    /// Test-only: backdates every `series_meta.updated_at_ms` (simulates data not yet re-checked post-close).
+    #[cfg(test)]
+    pub(crate) fn test_backdate_series_meta_updated_at(&self, ms: i64) {
+        if let Ok(c) = self.conn.lock() {
+            let _ = c.execute("UPDATE series_meta SET updated_at_ms = ?1", [ms]);
+        }
+    }
+
+    /// `true` for ephemeral `:memory:` stores.
+    #[must_use]
+    pub fn is_in_memory(&self) -> bool {
+        self.db_path.as_os_str() == ":memory:"
+    }
+
+    /// Process-unique monotonic id of this connection (shared by clones; never reused → ABA-free).
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Total rows changed on this connection (`sqlite3_total_changes`), `0` filesystem syscalls.
+    #[must_use]
+    pub fn total_changes(&self) -> u64 {
+        self.conn.lock().map_or(0, |c| c.total_changes())
     }
 
     /// Path to the backing SQLite file (or `":memory:"`).
@@ -1111,6 +1161,7 @@ impl SqliteMarketStore {
         keys: &[SeriesKey],
         checked_at_ms: i64,
     ) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         if keys.is_empty() {
             return Ok(0);
         }
@@ -1748,6 +1799,7 @@ impl SqliteMarketStore {
     /// Public entry point to run the post-GDKHQ `cafef_spliced` self-heal pass on demand
     /// (also invoked automatically inside [`Self::configure_and_migrate`]).
     pub fn heal_post_dividend_spliced_series(&self) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         let conn = self
             .conn
             .lock()
@@ -1932,6 +1984,7 @@ impl SqliteMarketStore {
         source: &str,
         reached_start: Option<bool>,
     ) -> Result<(usize, bool)> {
+        let _write_epoch = WriteEpochGuard;
         if bars.is_empty() {
             if let Some(reached) = reached_start {
                 self.mark_reached_start(key, reached)?;
@@ -2006,6 +2059,7 @@ impl SqliteMarketStore {
 
     /// Upserts a single live-streaming bar into local storage (used for continuous archival).
     pub fn upsert_bar(&self, key: &SeriesKey, bar: &OhlcvBar, source: &str) -> Result<()> {
+        let _write_epoch = WriteEpochGuard;
         let _ = self.upsert_bars(key, std::slice::from_ref(bar), source, None)?;
         Ok(())
     }
@@ -2530,6 +2584,7 @@ impl SqliteMarketStore {
     /// inside `symbols.metadata_json` on `ON CONFLICT(exchange, symbol)` when TradingView re-resolves
     /// metadata without ICB fields (`Upg-5`, `0` physical SQLite DDL changes).
     pub fn upsert_symbol(&self, resolved: &ResolvedSymbol) -> Result<()> {
+        let _write_epoch = WriteEpochGuard;
         let conn = self
             .conn
             .lock()
@@ -3041,8 +3096,8 @@ impl SqliteMarketStore {
             })
             .collect::<Vec<_>>()
             .join("\n                   ");
-        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
-        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 63072000000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms <= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 63072000000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
 
         let sql = if append_only {
             format!(
@@ -4143,6 +4198,7 @@ impl SqliteMarketStore {
     ///
     /// Returns the number of newly inserted OHLCV bars.
     pub fn merge_from_sqlite_path(&self, seed_path: &Path) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         if !seed_path.exists() {
             return Ok(0);
         }
@@ -4573,6 +4629,7 @@ impl SqliteMarketStore {
     ///
     /// Preserves any existing ICB taxonomy metadata inside `symbols.metadata_json` on conflict (`Upg-5`).
     pub fn upsert_symbols_bulk(&self, symbols: &[ResolvedSymbol]) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         if symbols.is_empty() {
             return Ok(0);
         }

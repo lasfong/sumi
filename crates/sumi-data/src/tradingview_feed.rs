@@ -812,14 +812,19 @@ impl MarketDataProvider for TradingViewFeed {
                     status = %r.status(),
                     "vietnam/scan activity preflight returned non-2xx; falling back to WS"
                 );
-                return Ok(None);
+                return Err(DataError::Provider(format!(
+                    "vietnam/scan preflight http status {}",
+                    r.status()
+                )));
             }
             Err(err) => {
                 tracing::debug!(
                     error = %err,
                     "vietnam/scan activity preflight unavailable; falling back to WS"
                 );
-                return Ok(None);
+                return Err(DataError::Provider(format!(
+                    "vietnam/scan preflight network error: {err}"
+                )));
             }
         };
         let payload: Value = match resp.json().await {
@@ -829,7 +834,9 @@ impl MarketDataProvider for TradingViewFeed {
                     error = %err,
                     "vietnam/scan activity preflight invalid JSON; falling back to WS"
                 );
-                return Ok(None);
+                return Err(DataError::Provider(format!(
+                    "vietnam/scan preflight invalid json: {err}"
+                )));
             }
         };
         let total_count = payload

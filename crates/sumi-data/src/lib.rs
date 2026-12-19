@@ -104,7 +104,7 @@ pub use storage::{
     StoreStats, VnFreshnessSummary, canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
     compute_pit_public_visible_ts_ms_with_fye, compute_pit_public_visible_ts_ms_with_fye_and_auth,
     compute_tt96_public_visible_date, encode_sqlite_file_uri_immutable,
-    is_vndirect_db_migration_ts_ms, open_sqlite_readonly_zero_mutation,
+    is_vndirect_db_migration_ts_ms, local_market_write_epoch, open_sqlite_readonly_zero_mutation,
 };
 pub use tradingview_feed::{TradingViewConfig, TradingViewFeed};
 pub use types::{

@@ -56,22 +56,60 @@ impl DataError {
     pub fn is_fallback_eligible(&self) -> bool {
         match self {
             Self::Offline(_) | Self::Timeout(_) => true,
-            Self::Provider(msg) => {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("websocket")
-                    || lower.contains("connection")
-                    || lower.contains("timeout")
-                    || lower.contains("timed out")
-                    || lower.contains("dns")
-                    || lower.contains("network")
-                    || lower.contains("unreachable")
-                    || lower.contains("reset")
-                    || lower.contains("tls")
-                    || lower.contains("closed")
-                    || lower.contains("http")
-                    || lower.contains("eof")
-            }
+            Self::Provider(msg) => is_transport_failure_text(msg),
             _ => false,
         }
+    }
+}
+
+/// `true` when a failure message describes a transport / network / timeout condition
+/// (never `symbol not found:` — delisted shells must not look like an outage).
+#[must_use]
+pub fn is_transport_failure_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("symbol not found") {
+        return false;
+    }
+    [
+        "websocket",
+        "connection",
+        "timeout",
+        "timed out",
+        "dns",
+        "network",
+        "unreachable",
+        "reset",
+        "tls",
+        "closed",
+        "http",
+        "eof",
+        "lookup",
+        "nodename",
+        "no route",
+        "io error",
+        "refused",
+        "broken pipe",
+        "offline",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+#[cfg(test)]
+mod transport_text_tests {
+    use super::*;
+
+    #[test]
+    fn transport_text_excludes_symbol_not_found() {
+        assert!(is_transport_failure_text(
+            "dns error: failed to lookup address information"
+        ));
+        assert!(is_transport_failure_text(
+            "Connection refused (os error 61)"
+        ));
+        assert!(!is_transport_failure_text("symbol not found: UPCOM:BPW"));
+        assert!(
+            DataError::Provider("nodename nor servname provided".into()).is_fallback_eligible()
+        );
     }
 }

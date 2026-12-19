@@ -363,7 +363,6 @@ fn sqlite_family_mtime_ms(db_path: &Path) -> u128 {
     for cand in [
         db_path.to_path_buf(),
         std::path::PathBuf::from(format!("{base}-wal")),
-        std::path::PathBuf::from(format!("{base}-shm")),
     ] {
         if let Ok(meta) = std::fs::metadata(cand)
             && let Ok(mod_t) = meta.modified()

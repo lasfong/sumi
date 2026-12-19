@@ -735,7 +735,8 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
                     ..sumi_core::backtest::AutonomousSimConfig::default()
                 })
             });
-            if let Some(ref rep) = computed
+            if sync_report.master_clock_synced
+                && let Some(ref rep) = computed
                 && let Ok(serialized) = serde_json::to_string(&T1OrderSheetSimCache {
                     fingerprint: sim_cache_fingerprint,
                     report: rep.clone(),
@@ -806,6 +807,12 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
         if let Some(ref rep) = live_sim_opt {
             print_armed_t1_order_sheet(rep);
         }
+    }
+    if !sync_report.master_clock_synced {
+        eprintln!(
+            "CẢNH BÁO: Master Clock (HOSE:VNINDEX) chưa đồng bộ — không ghi t1_order_sheet_cache_v1.json; thử lại khi có mạng."
+        );
+        return ExitCode::from(3);
     }
     ExitCode::SUCCESS
 }

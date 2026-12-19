@@ -435,6 +435,24 @@ where
     .await
 }
 
+/// Backoff for wake-from-sleep Wi-Fi/DNS association (`2s -> 4s -> 8s`; `0` in unit tests).
+fn wake_backoff(attempt: usize) -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(2_u64 << attempt.min(2))
+    }
+}
+
+fn chunk_is_all_transport_failure(batch: &crate::types::BatchBarsResult) -> bool {
+    batch.successful.is_empty()
+        && !batch.failed.is_empty()
+        && batch
+            .failed
+            .iter()
+            .all(|(_, msg)| crate::error::is_transport_failure_text(msg))
+}
+
 async fn run_vn_eod_sync_pipeline_at_ms<P, F>(
     service: &MarketDataService<P>,
     cfg: &EodSyncConfig,
@@ -531,46 +549,73 @@ where
         failed: Vec::new(),
         elapsed_ms: 0,
     };
-    if !delta_master_indices.is_empty() {
-        let b = service
-            .sync_delta_batch_with_overlap_guard(
-                &delta_master_indices,
-                Interval::D1,
-                Adjustment::Splits,
-                10,
-                num_bars.max(300),
-            )
-            .await;
-        master_batch.successful.extend(b.successful);
-        master_batch.failed.extend(b.failed);
-        master_batch.elapsed_ms += b.elapsed_ms;
+    let mut pending_delta = delta_master_indices;
+    let mut pending_full_shallow = full_shallow_master_indices;
+    let mut pending_deep = deep_master_indices;
+    for attempt in 0..3_usize {
+        master_batch.failed.clear();
+        if !pending_delta.is_empty() {
+            let b = service
+                .sync_delta_batch_with_overlap_guard(
+                    &pending_delta,
+                    Interval::D1,
+                    Adjustment::Splits,
+                    10,
+                    num_bars.max(300),
+                )
+                .await;
+            master_batch.successful.extend(b.successful);
+            master_batch.failed.extend(b.failed);
+            master_batch.elapsed_ms += b.elapsed_ms;
+        }
+        if !pending_full_shallow.is_empty() {
+            let b = service
+                .sync_batch(
+                    &pending_full_shallow,
+                    Interval::D1,
+                    Adjustment::Splits,
+                    num_bars,
+                )
+                .await;
+            master_batch.successful.extend(b.successful);
+            master_batch.failed.extend(b.failed);
+            master_batch.elapsed_ms += b.elapsed_ms;
+        }
+        if !pending_deep.is_empty() {
+            let deep_bars = 4_500_usize.max(num_bars);
+            let b = service
+                .sync_batch(&pending_deep, Interval::D1, Adjustment::Splits, deep_bars)
+                .await;
+            master_batch.successful.extend(b.successful);
+            master_batch.failed.extend(b.failed);
+            master_batch.elapsed_ms += b.elapsed_ms;
+        }
+        let vnindex_ok = master_batch
+            .successful
+            .iter()
+            .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
+        let only_transport = !master_batch.failed.is_empty()
+            && master_batch
+                .failed
+                .iter()
+                .all(|(_, m)| crate::error::is_transport_failure_text(m));
+        if vnindex_ok || !only_transport || attempt == 2 {
+            break;
+        }
+        let done: std::collections::HashSet<String> = master_batch
+            .successful
+            .iter()
+            .map(|(k, _)| k.ticker())
+            .collect();
+        pending_delta.retain(|k| !done.contains(&k.ticker()));
+        pending_full_shallow.retain(|k| !done.contains(&k.ticker()));
+        pending_deep.retain(|k| !done.contains(&k.ticker()));
+        tokio::time::sleep(wake_backoff(attempt)).await;
     }
-    if !full_shallow_master_indices.is_empty() {
-        let b = service
-            .sync_batch(
-                &full_shallow_master_indices,
-                Interval::D1,
-                Adjustment::Splits,
-                num_bars,
-            )
-            .await;
-        master_batch.successful.extend(b.successful);
-        master_batch.failed.extend(b.failed);
-        master_batch.elapsed_ms += b.elapsed_ms;
-    }
-    if !deep_master_indices.is_empty() {
-        let deep_bars = 4_500_usize.max(num_bars);
-        let b = service
-            .sync_batch(
-                &deep_master_indices,
-                Interval::D1,
-                Adjustment::Splits,
-                deep_bars,
-            )
-            .await;
-        master_batch.successful.extend(b.successful);
-        master_batch.failed.extend(b.failed);
-        master_batch.elapsed_ms += b.elapsed_ms;
+    if master_batch.successful.is_empty() && !master_batch.failed.is_empty() {
+        return Err(DataError::Offline(
+            "master_clock unreachable after 3 retries".into(),
+        ));
     }
     let master_clock_synced = master_batch
         .successful
@@ -775,12 +820,12 @@ where
                 let u_missing = u_meta.map(|ts| count_missing_vn_sessions(ts, target_session_ms));
 
                 let s_already_checked_0vol = post_close_1505_ready
-                    && s_missing == Some(1)
+                    && s_missing.is_some_and(|m| m >= 1)
                     && s_meta_full
                         .as_ref()
                         .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
                 let u_already_checked_0vol = post_close_1505_ready
-                    && u_missing == Some(1)
+                    && u_missing.is_some_and(|m| m >= 1)
                     && u_meta_full
                         .as_ref()
                         .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
@@ -893,7 +938,15 @@ where
     //       returns `Ok(None)` from `fetch_vn_scan_activity_preflight`.
     let is_explicit_watchlist_scope = matches!(eff_scope.as_str(), "WATCHLIST" | "QMV30" | "QMV60");
     if post_close_1505_ready && (!stale_splits.is_empty() || !stale_unadj.is_empty()) {
-        match service.provider().fetch_vn_scan_activity_preflight().await {
+        let mut preflight_res = service.provider().fetch_vn_scan_activity_preflight().await;
+        for attempt in 0..2_usize {
+            if preflight_res.is_ok() {
+                break;
+            }
+            tokio::time::sleep(wake_backoff(attempt)).await;
+            preflight_res = service.provider().fetch_vn_scan_activity_preflight().await;
+        }
+        match preflight_res {
             Ok(Some(snap)) => {
                 let active_on_target_count = snap.active_on_target_count(target_session_ms);
                 if active_on_target_count < 50 {
@@ -1063,6 +1116,7 @@ where
 
     // 3A. Batch-sync `Adjustment::Splits` (`10`-bar overlap-guarded delta fast-path + full backfill)
     let mut post_close_synced_keys: Vec<SeriesKey> = Vec::new();
+    let mut consecutive_transport_failed_chunks = 0_usize;
     let (delta_splits, full_splits): (Vec<SymbolKey>, Vec<SymbolKey>) =
         stale_splits.into_iter().partition(|sk| {
             splits_meta_by_sym
@@ -1072,7 +1126,7 @@ where
     for (is_delta, group) in [(true, &delta_splits), (false, &full_splits)] {
         for chunk in group.chunks(chunk_size) {
             let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
-            let batch = if is_delta {
+            let mut batch = if is_delta {
                 service
                     .sync_delta_batch_with_overlap_guard(
                         chunk,
@@ -1087,6 +1141,40 @@ where
                     .sync_batch(chunk, Interval::D1, Adjustment::Splits, num_bars)
                     .await
             };
+            if chunk_is_all_transport_failure(&batch) {
+                tokio::time::sleep(if cfg!(test) {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(3)
+                })
+                .await;
+                batch = if is_delta {
+                    service
+                        .sync_delta_batch_with_overlap_guard(
+                            chunk,
+                            Interval::D1,
+                            Adjustment::Splits,
+                            10,
+                            num_bars.max(300),
+                        )
+                        .await
+                } else {
+                    service
+                        .sync_batch(chunk, Interval::D1, Adjustment::Splits, num_bars)
+                        .await
+                };
+            }
+            if chunk_is_all_transport_failure(&batch) {
+                consecutive_transport_failed_chunks += 1;
+                if consecutive_transport_failed_chunks >= 2 {
+                    return Err(DataError::Offline(
+                        "EOD sync aborted: 2 consecutive chunks failed with only transport errors"
+                            .into(),
+                    ));
+                }
+            } else {
+                consecutive_transport_failed_chunks = 0;
+            }
             for (sk, bars) in &batch.successful {
                 if !bars.is_empty() {
                     splits_synced_symbols += 1;
@@ -1131,7 +1219,7 @@ where
     for (is_delta, group) in [(true, &delta_unadj), (false, &full_unadj)] {
         for chunk in group.chunks(chunk_size) {
             let cur_tk = chunk.first().map_or_else(String::new, SymbolKey::ticker);
-            let batch = if is_delta {
+            let mut batch = if is_delta {
                 service
                     .sync_delta_batch_with_overlap_guard(
                         chunk,
@@ -1146,6 +1234,40 @@ where
                     .sync_batch(chunk, Interval::D1, Adjustment::Unadjusted, num_bars)
                     .await
             };
+            if chunk_is_all_transport_failure(&batch) {
+                tokio::time::sleep(if cfg!(test) {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(3)
+                })
+                .await;
+                batch = if is_delta {
+                    service
+                        .sync_delta_batch_with_overlap_guard(
+                            chunk,
+                            Interval::D1,
+                            Adjustment::Unadjusted,
+                            10,
+                            num_bars.max(300),
+                        )
+                        .await
+                } else {
+                    service
+                        .sync_batch(chunk, Interval::D1, Adjustment::Unadjusted, num_bars)
+                        .await
+                };
+            }
+            if chunk_is_all_transport_failure(&batch) {
+                consecutive_transport_failed_chunks += 1;
+                if consecutive_transport_failed_chunks >= 2 {
+                    return Err(DataError::Offline(
+                        "EOD sync aborted: 2 consecutive chunks failed with only transport errors"
+                            .into(),
+                    ));
+                }
+            } else {
+                consecutive_transport_failed_chunks = 0;
+            }
             for (sk, bars) in &batch.successful {
                 if !bars.is_empty() {
                     unadjusted_synced_symbols += 1;
@@ -1456,6 +1578,7 @@ mod tests {
         store
             .bulk_import_series_and_symbols(&seed_batches, &seed_syms, true)
             .unwrap();
+        store.test_backdate_series_meta_updated_at(0);
 
         let provider = Arc::new(MockEodProvider {
             calls: Mutex::new(Vec::new()),
@@ -1539,6 +1662,7 @@ mod tests {
         store
             .bulk_import_series_and_symbols(&batches, &syms, true)
             .unwrap();
+        store.test_backdate_series_meta_updated_at(0);
 
         let provider = Arc::new(MockEodProvider {
             calls: Mutex::new(Vec::new()),
@@ -2511,5 +2635,26 @@ mod tests {
                 .unwrap();
         assert_eq!(rep_after_fin.splits_synced_symbols, 0);
         assert_eq!(rep_after_fin.unadjusted_synced_symbols, 0);
+    }
+}
+
+#[cfg(test)]
+mod wake_resilience_tests {
+    use super::*;
+
+    #[test]
+    fn transport_chunk_detection_excludes_symbol_not_found() {
+        let mk = |msg: &str| crate::types::BatchBarsResult {
+            successful: Vec::new(),
+            failed: vec![(SymbolKey::new("UPCOM", "BPW").unwrap(), msg.to_owned())],
+            elapsed_ms: 0,
+        };
+        assert!(chunk_is_all_transport_failure(&mk(
+            "websocket connection reset"
+        )));
+        assert!(!chunk_is_all_transport_failure(&mk(
+            "symbol not found: UPCOM:BPW"
+        )));
+        assert_eq!(wake_backoff(0), std::time::Duration::ZERO);
     }
 }

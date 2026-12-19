@@ -7,10 +7,12 @@
 //! sectors in microseconds (`~0.002 ms << 0.05 ms`) with `0%` future look-ahead and `0` static
 //! 2026 survivorship leakage.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use sumi_core::data::{civil_from_days, days_from_civil};
 use sumi_core::model::Candle;
@@ -21,12 +23,13 @@ use sumi_core::scanner::{
 };
 
 use crate::cafef_importer::{is_vn_covered_warrant_ticker, is_vn_etf_or_fund_ticker};
-use crate::storage::SqliteMarketStore;
+use crate::storage::{SqliteMarketStore, local_market_write_epoch};
 use crate::types::{Adjustment, BarQueryMode, Interval, ResolvedSymbol, SeriesKey, SymbolKey};
 
 const MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING: usize = 50;
 const QUARTER_WINDOW_BARS: usize = 280;
-const MAX_CACHED_DB_STATES: usize = 4;
+const MAX_CACHED_DB_STATES: usize = 16;
+const DB_STATE_TTL_NS: u64 = 250_000_000;
 const MAX_CACHED_QUARTER_BUCKETS: usize = 24;
 const MAX_CACHED_DAY_MAPS_PER_BUCKET: usize = 64;
 
@@ -34,16 +37,10 @@ const MAX_CACHED_DAY_MAPS_PER_BUCKET: usize = 64;
 /// and its `-wal` sidecar so any write immediately invalidates stale in-RAM caches.
 #[must_use]
 pub fn sqlite_family_mtime_ms(db_path: &Path) -> u64 {
-    let mut latest = 0_u64;
     let canonical = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    let wal_direct = PathBuf::from(format!("{}-wal", db_path.display()));
-    let wal_canon = PathBuf::from(format!("{}-wal", canonical.display()));
-    for cand in [
-        db_path,
-        canonical.as_path(),
-        wal_direct.as_path(),
-        wal_canon.as_path(),
-    ] {
+    let wal = wal_path_of(&canonical);
+    let mut latest = 0_u64;
+    for cand in [canonical.as_path(), wal.as_path()] {
         if let Ok(meta) = std::fs::metadata(cand)
             && let Ok(mod_time) = meta.modified()
             && let Ok(dur) = mod_time.duration_since(SystemTime::UNIX_EPOCH)
@@ -52,6 +49,35 @@ pub fn sqlite_family_mtime_ms(db_path: &Path) -> u64 {
         }
     }
     latest
+}
+
+fn wal_path_of(db: &Path) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// `(mtime_ns, len)` of the DB file and its `-wal` sidecar.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FileStamp {
+    db: (u128, u64),
+    wal: (u128, u64),
+}
+
+fn stat_pair(p: &Path) -> (u128, u64) {
+    std::fs::metadata(p).map_or((0, 0), |m| {
+        let ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        (ns, m.len())
+    })
+}
+
+fn monotonic_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 struct CachedEquitySeries {
@@ -72,7 +98,12 @@ struct QuarterBucketEntry {
 }
 
 struct DbMtimeState {
-    market_mtime_ms: u64,
+    stamp: FileStamp,
+    mem_changes: u64,
+    canon_db: PathBuf,
+    canon_wal: PathBuf,
+    last_checked_ns: AtomicU64,
+    last_epoch: AtomicU64,
     persisted_taxonomy: HashMap<String, (QmvSectorGroup, QmvSector)>,
     quarter_buckets: RwLock<QuarterBucketMap>,
 }
@@ -82,6 +113,7 @@ struct DbMtimeState {
 #[derive(Default)]
 pub struct PitUniverseTierCache {
     by_db: RwLock<HashMap<PathBuf, Arc<DbMtimeState>>>,
+    by_mem: RwLock<HashMap<u64, Arc<DbMtimeState>>>,
 }
 
 static GLOBAL_PIT_TIER_CACHE: OnceLock<Arc<PitUniverseTierCache>> = OnceLock::new();
@@ -91,6 +123,7 @@ impl PitUniverseTierCache {
     pub fn new() -> Self {
         Self {
             by_db: RwLock::new(HashMap::new()),
+            by_mem: RwLock::new(HashMap::new()),
         }
     }
 
@@ -125,17 +158,61 @@ impl PitUniverseTierCache {
     }
 
     fn get_or_init_db_state(&self, store: &SqliteMarketStore) -> Arc<DbMtimeState> {
+        let in_mem = store.is_in_memory();
         let raw_path = store.path();
-        let key_path = std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
-        let mtime = sqlite_family_mtime_ms(raw_path);
+        let epoch = local_market_write_epoch();
+        let now_ns = monotonic_ns();
+        let mem_changes = if in_mem { store.total_changes() } else { 0 };
 
-        if let Ok(guard) = self.by_db.read()
-            && let Some(existing) = guard.get(&key_path)
-            && existing.market_mtime_ms == mtime
-        {
-            return Arc::clone(existing);
+        // Fast path: `0` allocations / `0` syscalls while TTL (`250ms`) + write-epoch are unchanged.
+        let cached: Option<Arc<DbMtimeState>> = if in_mem {
+            self.by_mem
+                .read()
+                .ok()
+                .and_then(|g| g.get(&store.instance_id()).cloned())
+        } else {
+            self.by_db
+                .read()
+                .ok()
+                .and_then(|g| g.get(raw_path).cloned())
+        };
+        let mut fresh_stamp = FileStamp::default();
+        if let Some(existing) = cached {
+            if in_mem {
+                if existing.mem_changes == mem_changes {
+                    return existing;
+                }
+            } else {
+                let fresh_enough = existing.last_epoch.load(Ordering::Acquire) == epoch
+                    && now_ns.saturating_sub(existing.last_checked_ns.load(Ordering::Acquire))
+                        < DB_STATE_TTL_NS;
+                if fresh_enough {
+                    return existing;
+                }
+                fresh_stamp = FileStamp {
+                    db: stat_pair(&existing.canon_db),
+                    wal: stat_pair(&existing.canon_wal),
+                };
+                if fresh_stamp == existing.stamp {
+                    existing.last_epoch.store(epoch, Ordering::Release);
+                    existing.last_checked_ns.store(now_ns, Ordering::Release);
+                    return existing;
+                }
+            }
         }
 
+        let (canon_db, canon_wal) = if in_mem {
+            (PathBuf::new(), PathBuf::new())
+        } else {
+            let c = std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+            let w = wal_path_of(&c);
+            fresh_stamp = FileStamp {
+                db: stat_pair(&c),
+                wal: stat_pair(&w),
+            };
+            (c, w)
+        };
+        let key_path = raw_path.to_path_buf();
         let mut persisted_taxonomy = HashMap::new();
         if let Ok(raw_map) = store.load_vn_symbol_taxonomy_map() {
             for (sym, (icb_code, icb_name, qmv_sec, qmv_sg)) in raw_map {
@@ -158,17 +235,25 @@ impl PitUniverseTierCache {
         }
 
         let fresh = Arc::new(DbMtimeState {
-            market_mtime_ms: mtime,
+            stamp: fresh_stamp,
+            mem_changes,
+            canon_db,
+            canon_wal,
+            last_checked_ns: AtomicU64::new(now_ns),
+            last_epoch: AtomicU64::new(epoch),
             persisted_taxonomy,
             quarter_buckets: RwLock::new(HashMap::new()),
         });
 
-        if let Ok(mut guard) = self.by_db.write() {
-            if let Some(existing) = guard.get(&key_path)
-                && existing.market_mtime_ms == mtime
-            {
-                return Arc::clone(existing);
+        if in_mem {
+            if let Ok(mut guard) = self.by_mem.write() {
+                if guard.len() >= MAX_CACHED_DB_STATES && !guard.contains_key(&store.instance_id())
+                {
+                    guard.clear();
+                }
+                guard.insert(store.instance_id(), Arc::clone(&fresh));
             }
+        } else if let Ok(mut guard) = self.by_db.write() {
             if guard.len() >= MAX_CACHED_DB_STATES && !guard.contains_key(&key_path) {
                 guard.clear();
             }
@@ -256,7 +341,7 @@ impl PitUniverseTierCache {
                 if let (Some(&rpx), Some(last_c)) = (
                     unadj_close_map
                         .get(&s.ticker)
-                        .or_else(|| unadj_close_map.get(&sym_up)),
+                        .or_else(|| unadj_close_map.get(&*sym_up)),
                     candles.last(),
                 ) && rpx > 0.0
                 {
@@ -470,7 +555,7 @@ impl PitUniverseTierCache {
                     && let Some(day_map) = guard.get(&day_key)
                 {
                     let (t, prom) = day_map
-                        .get(&sym_up)
+                        .get(&*sym_up)
                         .copied()
                         .unwrap_or((QmvMoneyTier::Dt3, false));
                     return clamp_penny(t, prom);
@@ -484,7 +569,7 @@ impl PitUniverseTierCache {
                 }
                 if let Some(live_map) = self.resolve_live_tiers_at(st, None) {
                     let (t, prom) = live_map
-                        .get(&sym_up)
+                        .get(&*sym_up)
                         .copied()
                         .unwrap_or((QmvMoneyTier::Dt3, false));
                     return clamp_penny(t, prom);
@@ -514,7 +599,7 @@ impl PitUniverseTierCache {
         }
         if let Some(st) = store {
             let db_state = self.get_or_init_db_state(st);
-            if let Some(&pair) = db_state.persisted_taxonomy.get(&sym_up) {
+            if let Some(&pair) = db_state.persisted_taxonomy.get(&*sym_up) {
                 return pair;
             }
         }
@@ -530,11 +615,16 @@ impl PitUniverseTierCache {
     }
 }
 
-fn strip_prefix_upper(ticker_or_symbol: &str) -> String {
+fn strip_prefix_upper(ticker_or_symbol: &str) -> Cow<'_, str> {
     let trimmed = ticker_or_symbol.trim();
-    match trimmed.rsplit_once(':') {
-        Some((_, s)) => s.trim().to_ascii_uppercase(),
-        None => trimmed.to_ascii_uppercase(),
+    let core = match trimmed.rsplit_once(':') {
+        Some((_, s)) => s.trim(),
+        None => trimmed,
+    };
+    if core.bytes().any(|b| b.is_ascii_lowercase()) {
+        Cow::Owned(core.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(core)
     }
 }
 
@@ -761,5 +851,42 @@ mod tests {
             cache.resolve_pit_tier_fast(Some(&store), "HOSE:VNM", None, None, None);
         assert_eq!(vnm_live_fast, QmvMoneyTier::Dt3);
         assert_eq!(bulk_live.get("VNM").map(|x| x.0), Some(QmvMoneyTier::Dt3));
+    }
+}
+
+#[cfg(test)]
+mod state_cache_tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_stores_never_alias_and_file_state_hits_fast_path() {
+        let cache = PitUniverseTierCache::new();
+        let a = SqliteMarketStore::open_in_memory().unwrap();
+        let b = SqliteMarketStore::open_in_memory().unwrap();
+        assert_ne!(a.instance_id(), b.instance_id());
+        let sa = cache.get_or_init_db_state(&a);
+        let sb = cache.get_or_init_db_state(&b);
+        assert!(!Arc::ptr_eq(&sa, &sb));
+        assert!(Arc::ptr_eq(&sa, &cache.get_or_init_db_state(&a)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let f = SqliteMarketStore::open(tmp.path().join("m.db")).unwrap();
+        let s1 = cache.get_or_init_db_state(&f);
+        let s2 = cache.get_or_init_db_state(&f);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        let resolved = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "AAA", false);
+        f.upsert_symbol(&resolved).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let s3 = cache.get_or_init_db_state(&f);
+        assert!(!Arc::ptr_eq(&s1, &s3), "write must invalidate cached state");
+    }
+
+    #[test]
+    fn strip_prefix_upper_borrows_when_already_upper() {
+        assert!(matches!(
+            strip_prefix_upper("HOSE:FPT"),
+            Cow::Borrowed("FPT")
+        ));
+        assert_eq!(strip_prefix_upper(" hose:fpt "), "FPT");
     }
 }
