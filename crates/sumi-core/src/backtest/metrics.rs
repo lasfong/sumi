@@ -223,6 +223,16 @@ pub struct BacktestTearsheet {
     /// Bailey & López de Prado (2014) Probabilistic / Deflated Sharpe Ratio (`0.0..=100.0%`).
     #[serde(default)]
     pub deflated_sharpe_prob_pct: Option<f64>,
+    /// Ulcer Index: RMS percentage drawdown `sqrt(mean(dd_pct^2))` across all finite equity points
+    /// (`0.0 <= ulcer_index_pct <= max_drawdown_pct`; `0.0` when no points).
+    #[serde(default)]
+    pub ulcer_index_pct: f64,
+    /// Martin Ratio `cagr_pct / ulcer_index_pct` (`None` when CAGR is `None` or Ulcer `<= 1e-9`).
+    #[serde(default)]
+    pub martin_ratio: Option<f64>,
+    /// Bar-level historical CVaR 95% (mean of the worst 5% bar losses, in percent).
+    #[serde(default)]
+    pub bar_cvar_95_pct: Option<f64>,
 }
 
 impl BacktestTearsheet {
@@ -260,6 +270,9 @@ impl BacktestTearsheet {
             gross_profit_before_costs: 0.0,
             cost_to_gross_edge_pct: None,
             deflated_sharpe_prob_pct: None,
+            ulcer_index_pct: 0.0,
+            martin_ratio: None,
+            bar_cvar_95_pct: None,
         }
     }
 }
@@ -292,10 +305,15 @@ pub fn compute_tearsheet(
     let mut cur_dd_bars = 0_usize;
     let mut max_dd_bars = 0_usize;
     let mut bars_in_market = 0_usize;
+    let mut ulcer_sum_sq = 0.0_f64;
+    let mut ulcer_n = 0_usize;
 
     for pt in equity_slice {
         if pt.position_qty.abs() > 0.0 {
             bars_in_market += 1;
+        }
+        if pt.equity.is_finite() {
+            ulcer_n += 1;
         }
         if pt.equity >= peak {
             peak = pt.equity;
@@ -303,6 +321,9 @@ pub fn compute_tearsheet(
         } else if peak > 0.0 {
             let dd_abs = peak - pt.equity;
             let dd_pct = (dd_abs / peak) * 100.0;
+            if dd_pct.is_finite() {
+                ulcer_sum_sq += dd_pct * dd_pct;
+            }
             max_dd_abs = max_dd_abs.max(dd_abs);
             max_dd_pct = max_dd_pct.max(dd_pct);
             cur_dd_bars += 1;
@@ -311,6 +332,11 @@ pub fn compute_tearsheet(
     }
 
     let exposure_pct = (bars_in_market as f64 / equity_slice.len() as f64) * 100.0;
+    let ulcer_index_pct = if ulcer_n == 0 {
+        0.0
+    } else {
+        (ulcer_sum_sq / ulcer_n as f64).sqrt().min(max_dd_pct)
+    };
 
     // Elapsed calendar years & CAGR guard (`>= 7` days prevents intraday powf overflow).
     // Include one bar width (`timeframe.seconds()`) in total calendar span so e.g. 7 `D1` bars = 7 full days,
@@ -366,6 +392,24 @@ pub fn compute_tearsheet(
             calmar.is_finite().then_some(calmar)
         }
         _ => None,
+    };
+
+    let martin_ratio = match cagr_pct {
+        Some(cagr) if ulcer_index_pct > 1.0e-9 => {
+            let m = cagr / ulcer_index_pct;
+            m.is_finite().then_some(m)
+        }
+        _ => None,
+    };
+    let bar_cvar_95_pct = if bar_returns.len() < 2 {
+        None
+    } else {
+        let mut losses: Vec<f64> = bar_returns.iter().map(|r| (-r * 100.0).max(0.0)).collect();
+        losses.sort_by(f64::total_cmp);
+        let n = losses.len();
+        let start_idx = ((0.95 * n as f64).floor() as usize).min(n - 1);
+        let tail_sum: f64 = losses[start_idx..].iter().sum();
+        Some((tail_sum / (n - start_idx) as f64).clamp(0.0, 100.0))
     };
 
     // Closed round-trip trade statistics (`DEC-05`: breakevens stay in `num_trades` denominator).
@@ -482,6 +526,9 @@ pub fn compute_tearsheet(
         gross_profit_before_costs,
         cost_to_gross_edge_pct,
         deflated_sharpe_prob_pct,
+        ulcer_index_pct,
+        martin_ratio,
+        bar_cvar_95_pct,
     }
 }
 

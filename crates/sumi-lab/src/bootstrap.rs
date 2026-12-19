@@ -15,6 +15,10 @@ pub struct StationaryBootstrapReport {
     /// 12-bin drawdown histogram `(bin_start_pct, bin_end_pct, count)` for offline SVG Chart #4.
     pub histogram_bins: Vec<(f64, f64, usize)>,
     pub passed: bool,
+    /// Mean of the worst 5% bootstrap max-drawdowns (`100.0` when `n < 5`); computed after the loop
+    /// with `0` extra RNG draws.
+    #[serde(default)]
+    pub cvar_95_max_dd_pct: f64,
 }
 
 /// Runs `iterations` (default `500x`) Politis & Romano (1994) **Stationary Block Bootstrap**
@@ -44,6 +48,7 @@ pub fn run_stationary_block_bootstrap(
             max_allowed_ruin_prob_pct,
             histogram_bins: Vec::new(),
             passed: false,
+            cvar_95_max_dd_pct: 100.0,
         };
     }
 
@@ -95,6 +100,11 @@ pub fn run_stationary_block_bootstrap(
     let p99 = quantile(0.99);
     let worst = *max_dds.last().unwrap_or(&0.0);
 
+    let cvar_start = ((0.95 * iters as f64).floor() as usize).min(iters - 1);
+    let cvar_95_max_dd_pct = (max_dds[cvar_start..].iter().sum::<f64>()
+        / (iters - cvar_start) as f64)
+        .clamp(p95, worst.max(p95));
+
     let hi_bound = worst.max(40.0);
     let bin_width = (hi_bound / 12.0).max(1.0);
     let mut bins = Vec::with_capacity(12);
@@ -125,5 +135,27 @@ pub fn run_stationary_block_bootstrap(
         max_allowed_ruin_prob_pct,
         histogram_bins: bins,
         passed,
+        cvar_95_max_dd_pct,
+    }
+}
+
+#[cfg(test)]
+mod cvar_tests {
+    use super::*;
+
+    #[test]
+    fn cvar_is_bounded_between_p95_and_worst_and_rng_stream_is_unchanged() {
+        let rets: Vec<f64> = (0..120)
+            .map(|i| if i % 7 == 0 { -0.04 } else { 0.006 })
+            .collect();
+        let rep = run_stationary_block_bootstrap(&rets, 200, 10, 5.0, 42);
+        assert!(rep.cvar_95_max_dd_pct >= rep.p95_max_dd_pct - 1e-9);
+        assert!(rep.cvar_95_max_dd_pct <= rep.worst_max_dd_pct + 1e-9);
+        let rep2 = run_stationary_block_bootstrap(&rets, 200, 10, 5.0, 42);
+        assert_eq!(rep, rep2);
+        assert_eq!(
+            run_stationary_block_bootstrap(&rets[..3], 100, 10, 5.0, 1).cvar_95_max_dd_pct,
+            100.0
+        );
     }
 }

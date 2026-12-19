@@ -846,6 +846,9 @@ export interface BacktestTearsheet {
   gross_profit_before_costs?: number
   cost_to_gross_edge_pct?: number | null
   deflated_sharpe_prob_pct?: number | null
+  ulcer_index_pct?: number
+  martin_ratio?: number | null
+  bar_cvar_95_pct?: number | null
 }
 
 export interface StrategyEquityPointDto {

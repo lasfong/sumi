@@ -4820,3 +4820,45 @@ fn sumi_v4_m2_m3_signature_backtest_parity_and_m1_watch_never_opens_trade() {
         );
     }
 }
+
+#[test]
+fn tail_risk_metrics_ulcer_martin_and_bar_cvar_invariants() {
+    let t0 = 1_700_000_000_i64;
+    let eqs = [
+        100_000.0, 110_000.0, 99_000.0, 104_500.0, 120_000.0, 108_000.0, 130_000.0,
+    ];
+    let curve: Vec<BacktestEquityPoint> = eqs
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| BacktestEquityPoint {
+            bar_index: i,
+            timestamp: t0 + (i as i64) * 86_400 * 60,
+            equity: e,
+            cash: e,
+            drawdown_abs: 0.0,
+            underwater_pct: 0.0,
+            position_qty: 0.0,
+        })
+        .collect();
+    let sheet = compute_tearsheet(100_000.0, 130_000.0, Timeframe::D1, &curve, &[], 0.0);
+    assert!(sheet.ulcer_index_pct > 0.0);
+    assert!(sheet.ulcer_index_pct <= sheet.max_drawdown_pct + 1e-9);
+    if let (Some(m), Some(c), Some(cagr)) = (sheet.martin_ratio, sheet.calmar_ratio, sheet.cagr_pct)
+    {
+        if cagr > 0.0 {
+            assert!(m >= c - 1e-9);
+        }
+    }
+    let cvar = sheet.bar_cvar_95_pct.expect("enough bars");
+    assert!((0.0..=100.0).contains(&cvar));
+    let empty = BacktestTearsheet::empty(1_000.0);
+    assert_eq!(empty.ulcer_index_pct, 0.0);
+    assert!(empty.martin_ratio.is_none() && empty.bar_cvar_95_pct.is_none());
+    // legacy JSON (without new fields) must still deserialize
+    let mut v = serde_json::to_value(&sheet).unwrap();
+    for k in ["ulcer_index_pct", "martin_ratio", "bar_cvar_95_pct"] {
+        v.as_object_mut().unwrap().remove(k);
+    }
+    let back: BacktestTearsheet = serde_json::from_value(v).unwrap();
+    assert_eq!(back.ulcer_index_pct, 0.0);
+}
