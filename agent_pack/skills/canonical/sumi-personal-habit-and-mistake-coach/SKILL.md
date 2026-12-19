@@ -4,26 +4,21 @@ description: Huấn Luyện Viên Kỷ Luật Cá Nhân & Giải Phẫu Lịch S
 triggers: ["danh mục thật", "tài khoản thật", "lịch sử lệnh", "sai lầm", "tật xấu", "học phí", "2021", "M01", "M02", "M03", "M04", "M05", "deja-vu", "nhắc tôi", "đặt lịch", "checklist", "streak", "thói quen"]
 ---
 
-# Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử `2021–2026` (`sumi-personal-habit-and-mistake-coach`)
+# Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử `2021–2026`
+  (`sumi-personal-habit-and-mistake-coach`)
 
 ## 1. Sứ Mệnh: Giải Phẫu Tự Động & Gác Cổng Trước Lệnh
+
 1. **Không tốn 1 phút viết tay nhật ký:**
    Đọc danh mục thật (`Engine A WAC`) và toàn bộ khớp lệnh `2021 → nay`
    qua cổng Read-Only (`personal:read`, tuyệt đối `0` quyền ghi).
-2. **Huấn luyện bằng con số tiền thật của chính người dùng:**
-   Trích dẫn đúng số chiến dịch vi phạm, tỷ lệ thua và tổng học phí rò rỉ
-   kỷ luật (`VND`) giai đoạn `2021–2026` theo tường lửa `PIT <= as_of`.
 
-## 2. Bất Biến Hai Mặt Phẳng Giá (`Dual-Plane Mapping`)
-- Tại ngày khớp $T$, quy đổi nhân quả sang mặt phẳng điều chỉnh:
-  - $k(T) = \text{Close}_{\text{splits}}(T) / \text{Close}_{\text{unadjusted}}(T)$
-  - $\text{Price}_{\text{splits}}(T) = \text{Price}_{\text{vnd}}(T) \times k(T)$
-- Đo khoảng cách tới `Keylevel Medio`, `Đường chạm 123BO`, `SMA20 / SMA50`,
-  `MAE / MFE` và `Post-Exit 20D/40D MFE` trên mặt phẳng `Splits`.
-- Kiểm tra biên độ trần/sàn & thị giá `< 10.000đ` trên `RAW VND`, khử nhiễu
-  độ trễ cổ phiếu thưởng VSD `30–75 ngày`, và tách riêng Chứng quyền (`CW`).
+2. **Huấn luyện bằng con số tiền thật của chính người dùng:**
+   Trích đúng số chiến dịch vi phạm, tỷ lệ thua, học phí rò rỉ
+     (`VND`) `2021–2026` theo `PIT <= as_of`.
 
 ## 3. Bảng 10 Nhãn Tật Xấu (`M01 → M10`) & Thuốc Đặc Trị
+
 ```text
 M01_COUNTER_REGIME_BUY      : Mua mới khi 9 Bóng 0/3 / Đổi gác -> Khóa tay 08:40
 M02_FOMO_CHASE              : Đua trần <= 1.5% / xa SMA20 > +5.5% -> Đặt LO chờ nền
@@ -38,49 +33,51 @@ M10_OVERTRADING_CHURN       : Quay vòng > 15 lệnh/tháng -> Tĩnh Tâm 09:00-
 ```
 
 ## Chốt Chặn Chống Phím Hàng, Kê Lệnh Giả & Bẫy Tin Nội Bộ (`HP1` & `HP6`)
-1. **Quy trình ngược chống Phím Hàng (`Reverse Anti-Trap`):** Khi Chủ nhân hỏi một mã lạ do nghe tin đồn/hội nhóm phím, kiểm tra **`Node / Hộp 0–8` + cụm Vol đỉnh `1D` + `actionStance`** TRƯỚC TIÊN. Nếu mã đang dính `Hard Structural Veto (Node 6/7/8)` hoặc `ChristmasTreeClimax` -> bật còi đỏ từ chối bàn chuyện BCTC để cắt đứt thiên kiến xác nhận (`Confirmation Bias`).
-2. **Giải mã 2 Bẫy Kê Lệnh Bảng Điện (`Level-2 Spoofing`):** (a) *Tường kê mua lớn ở Giá Mua 2–3 nhưng rút hủy ngay khi giá khớp lùi sát tới* = cầu đỡ giả dụ nhỏ lẻ mua đỡ hộ để Cáo xả giá trên; (b) *Chất mua trần triệu cổ nhưng liên tục "nhả trần – đớp lại" khớp Vol khổng lồ* = phân phối trao tay trên đỉnh trần, cấm đua lệnh!
-3. **Đọc ngược Tin Nội Bộ Đăng Ký Bán (`HP1 / DN01`):** Khi lãnh đạo đăng ký **Bán** ở vùng đỉnh cao, trong **1–2 phiên đầu sau tin ra** giá thường vẫn được **kéo xanh giữ nhịp** để hút cầu cho nội bộ xả giá tốt -> cấm thấy "tin nội bộ bán mà giá vẫn xanh" rồi tưởng khỏe nhảy vào FOMO!
+
+1.
+   **Quy trình ngược chống Phím Hàng (`Reverse Anti-Trap`):** Khi Chủ nhân hỏi một mã lạ do nghe tin đồn/hội nhóm phím, kiểm tra **`Node / Hộp 0–8` + cụm Vol đỉnh `1D` + `actionStance`** TRƯỚC TIÊN.
+   Nếu mã đang dính `Hard Structural Veto (Node 6/7/8)` hoặc `ChristmasTreeClimax`
+     -> bật còi đỏ từ chối bàn chuyện BCTC để cắt đứt thiên kiến xác nhận
+       (`Confirmation Bias`).
+2.
+   **Giải mã 2 Bẫy Kê Lệnh Bảng Điện (`Level-2 Spoofing`):**
+     (a) *Tường kê mua lớn ở Giá Mua 2–3 nhưng rút hủy ngay khi giá khớp lùi sát tới* = cầu đỡ giả dụ nhỏ lẻ mua đỡ hộ để Cáo xả giá trên;
+   (b) *Chất mua trần triệu cổ nhưng liên tục "nhả trần – đớp lại" khớp Vol khổng lồ* = phân phối trao tay trên đỉnh trần, cấm đua lệnh!
+3.
+   **Đọc ngược Tin Nội Bộ Đăng Ký Bán (`HP1 / DN01`):** Khi lãnh đạo đăng ký **Bán** ở vùng đỉnh cao,
+     trong **1–2 phiên đầu sau tin ra** giá thường vẫn được **kéo xanh giữ nhịp** để hút cầu cho nội bộ xả giá tốt -> cấm thấy "tin nội bộ bán mà giá vẫn xanh" rồi tưởng khỏe nhảy vào FOMO!
 
 ## 4. Quy Trình Công Cụ MCP Bắt Buộc (`<= 6 KB`)
-1. **Khám sức khỏe Danh mục thật đang nắm giữ:**
-   - Gọi `sumi_user_real_portfolio()`
-     kết hợp `sumi_market_topdown_radar()`.
-   - Đối chiếu tỷ trọng từng mã với trần `20% NAV`,
-     kiểm tra đệm tiền mặt tối thiểu,
-     và đo vị trí giá hiện tại so với `Giá vốn thật` & `Keylevel Medio`
-     (`Giữ nguyên`, `Chốt 50%`, `Dời SL hòa vốn`, hoặc `Cắt cứu hộ 1/2`).
-2. **Gác cổng trước khi định mua mã mới (`< 10ms`):**
-   - Bắt buộc gọi `sumi_pretrade_mistake_guard(symbol=...)`
-     cùng `sumi_symbol_6step_diagnosis`
-     và `sumi_pit_bctc_and_armed_orders`.
-   - Nếu dính `HARD_VETO` hoặc `HIGH_RISK_DEJA_VU`:
-     cảnh báo ngay đầu câu bằng số liệu lịch sử thật
-     (`số lệnh thua`, `học phí VND`, `mã gần nhất`),
-     kèm giá chờ `recommendedWaitPriceVnd`
-     và kích cỡ lô `1/3` theo tiền mặt thật.
-3. **Giải phẫu lỗi cũ & Luyện `Dojo Replay`:**
-   - Gọi `sumi_user_trade_history_forensics(year=..., mistake_code=...)`.
-   - Tách rõ Lãi đúng phương pháp vs. Học phí rò rỉ (`Quarantine`)
-     theo từng năm `2021..2026`
-     và mời bấm `🥋 Đánh Lại Trong Dojo` trên chính chiến dịch sai.
-4. **Lịch nhắc & Thói quen Sàn VN (`VIETNAM_HOLIDAYS_V1`, `UTC+7`):**
-   - Gọi `sumi_routine_and_checklist` cho các nhịp:
-     - `08:40` Sáng (Cà phê sáng & khóa kế hoạch)
-     - `09:00–14:45` Trong phiên (Tĩnh tâm chống nhiễu)
-     - `15:10` Chiều (Đồng bộ EOD, phản tư 5s & 1 ván Dojo)
-     - `20:00` Chủ Nhật (Tổng kết tuần & lên lịch ngôn ngữ tự nhiên)
 
-## 5. Bảng Kiểm Phản Biện Cáo (`Devil's Advocate`)
-- [ ] Đã kiểm tra trần vốn `9 Quả Bóng` và không phạm `M01` ngược bão vĩ mô?
-- [ ] Tỷ trọng mã dự kiến cộng dồn `<= 20% NAV` và còn đủ đệm tiền mặt?
-- [ ] Giá mua không rướn `> +5.5%` trên `SMA20` (`M02`) và có `SL` cứng?
-- [ ] Nếu là vị thế đang lỗ `< -4%`, đã chặn tuyệt đối bình quân giá xuống (`M03`)?
+1.
+   **Khám danh mục thật:** gọi `sumi_user_real_portfolio()` + `sumi_market_topdown_radar()`,
+     đối chiếu trần `20% NAV` và `Giá vốn thật` vs `Keylevel Medio` (`Giữ`, `Chốt 50%`,
+       `Dời SL hòa vốn`,
+     `Cắt cứu hộ 1/2`).
+2.
+   **Gác cổng trước khi mua mã mới (`< 10ms`):** gọi `sumi_pretrade_mistake_guard(symbol=...)` + `sumi_symbol_6step_diagnosis` + `sumi_pit_bctc_and_armed_orders`; nếu `HARD_VETO` / `HIGH_RISK_DEJA_VU` cảnh báo đầu câu bằng số liệu lịch sử thật (`học phí VND`, `mã gần nhất`) kèm `recommendedWaitPriceVnd`.
+3.
+   **Giải phẫu lỗi cũ:** gọi `sumi_user_trade_history_forensics(year=..., mistake_code=...)`,
+     tách Lãi đúng phương pháp vs Học phí rò rỉ (`Quarantine`) và mời `🥋 Đánh Lại Trong Dojo`.
 
-## 6. Rào Chắn Bảo Mật & Thi Mù (`Non-Negotiable`)
-- Khi `SUMI_BLIND_LOCK=1`: Khóa kín 100% dữ liệu danh mục & lịch sử cá nhân.
-- Khi `SUMI_MCP_READONLY=1`: Tuyệt đối không ghi DB.
-- Mọi tư vấn giữ nguyên:
-  - `advisoryOnly = true`
-  - `SQLITE_OPEN_READ_ONLY`
-  - `PIT <= as_of`
+4. **Lịch nhắc sàn VN (`UTC+7`):** gọi `sumi_routine_and_checklist` cho nhịp `08:40`,
+  `09:00–14:45` (Tĩnh tâm), `15:10`, `20:00` Chủ Nhật.
+
+## 5. Bảng Kiểm Phản Biện Cáo
+
+
+- [ ] Trần `9 Quả Bóng`, tỷ trọng `<= 20% NAV`, giá không rướn `> +5.5%` trên `SMA20`,
+  có `SL` cứng,
+  không bình quân giá xuống khi lỗ `< -4%`.
+
+## 6. Rào Chắn Bảo Mật & Thi Mù
+
+- `SUMI_BLIND_LOCK=1`: khóa kín dữ liệu cá nhân; `SUMI_MCP_READONLY=1`: không ghi DB.
+- Luôn giữ `advisoryOnly = true`, `SQLITE_OPEN_READ_ONLY`, `PIT <= as_of`.
+
+## Lớp Phủ `Sumi v4.3.1`
+
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo;
+  mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Plugin 3 Rổ QMV: `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng.
+- Mỗi mã chỉ `1 Full Slot 12.5% NAV` tại `M2/M3`; cấm `S2` bằng tiền thật.

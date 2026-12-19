@@ -1,12 +1,12 @@
 ---
 name: qmv-safe-bottom-s2
-description: Chiến lược S2 — Bắt Đáy An Toàn Đa Khung (`Weekly EMA200` + `Phân Kỳ 3 Đáy MACD / 2 Đáy RSI` + `Kill Nến Đỏ`) & Cấm Bán Non `RSI > 70`.
+description: [DEPRECATED FOR LIVE CAPITAL] Chiến lược S2 — Bắt Đáy An Toàn Đa Khung (`Weekly EMA200` + `Phân Kỳ 3 Đáy MACD / 2 Đáy RSI` + `Kill Nến Đỏ`) & Cấm Bán Non `RSI > 70`.
 triggers: ["S2", "bắt đáy", "phân kỳ 3 đáy", "MACD 3 đáy", "weekly EMA200", "đáy an toàn", "bẫy bắt đáy", "kill nến đỏ"]
 ---
 
 # Chiến Lược S2: Bắt Đáy An Toàn Đa Khung (`qmv-safe-bottom-s2`)
 
-> Bảng đối chiếu Đáy thật `S2` vs Bẫy dao rơi: `references/PLAYBOOK_NOTES.md`.
+> **DEPRECATED FOR LIVE CAPITAL (`Sumi v4.3.1`):** `S2` chỉ còn để nghiên cứu/Dojo. Tiền thật vào `1 Full Slot 12.5% NAV` tại `M2/M3` của `SUMI_V4`; cấm bắt đáy `S2` bằng tiền thật.
 
 ## 1. Khi Nào Được Phép Dùng `S2` (Và Khi Nào Cấm Tuyệt Đối)?
 - `S2` là **NGOẠI LỆ DUY NHẤT** thăm dò `1/3` vị thế cơ sở cuối nhịp giảm sâu (`Node 8`).
@@ -44,11 +44,11 @@ triggers: ["S2", "bắt đáy", "phân kỳ 3 đáy", "MACD 3 đáy", "weekly EM
   - Nếu vượt `SMA50` vào `TrendingUp`: **tắt hoàn toàn bán `RSI >= 70`**;
     thoát khi gặp `ChristmasTreeClimax`,
     `Kill Nến Xanh`, mất `SMA50`,
-    hoặc `Chặn lãi 2/3 sóng` (`>= +28%`).
+    hoặc `Chặn lãi 2/3 sóng` (`>= +24%`).
 
 ## 5. Chuỗi Kiểm Chứng MCP
 1. `sumi_symbol_6step_diagnosis(symbol=...)`
-  -> `BOTTOM_PROBE_S2_1_3`.
+  -> `actionStance` (nhãn đáy S2 chỉ để tham chiếu, không mở vốn thật).
 2. `sumi_backtest_run(symbol=..., playbook="S2")`.
 3. `sumi_propose_trade_plan_overlay(symbol=..., strategy_id="S2")`.
 
@@ -80,3 +80,8 @@ premature_rsi_70_exit: REMOVED (khóa bán non TrendingUp)
 - `WFO 5-Fold >= 50%`
 - `Zero Lookahead`
 - `3 Lô 1/3 + Cut 1/2`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Thay thế `S2`: `M3 · Retest Flip-Zone Tiết Cung` (↔ Signal 3) + `Action Ruler` khóa `R:R >= 1.2`.
+- Kiểm định: `Plateau >= 65%` + `sumi-lab 7-Gate Sealed Holdout` trước khi tin một playbook.

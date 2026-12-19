@@ -6,8 +6,6 @@ triggers: ["S4", "S5", "breakout", "vượt cản", "2/3 thân nến", "Z50_Safe
 
 # Vượt Cản Xác Thực, Retest `2A-2` & `Z50_Safe` (`qmv-validated-breakout-s4`)
 
-> Bảng phân biệt Breakout thật vs Bull-Trap: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Khắc Phục Bẫy Bull-Trap `T+2` Trên HOSE / HNX
 - Tạo lập hay kéo rướn đầu phiên rồi xả cuối phiên tạo `Upthrust` nhốt `T+2`.
 - Mọi lệnh `S4 / S5 / S8` phải vượt qua **4 Bộ Lọc Toán Học Cứng**.
@@ -80,3 +78,8 @@ Protection: SL ~8%/đáy hộp, TP=None, 3 lô 1/3, Time-Stop T+4
 - `3 Lô 1/3 + Cut 1/2`
 - `Hard Structural Veto`
 - `SMA(Vol, 5) Baseline`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- `S4` hợp nhất vào `M2 · Vượt Cản LVN` (↔ Signal 4): thân nến >= 2/3, `RVOL_SMA5 >= 1.25`, mở vào vùng `LVN`.
+- `Action Ruler` (thước R:R) kẻ Entry/SL/TP trên biểu đồ và khóa cổng `R:R >= 1.2`.

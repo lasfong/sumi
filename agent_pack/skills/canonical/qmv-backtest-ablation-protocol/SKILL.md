@@ -6,8 +6,6 @@ triggers: ["backtest", "WFO", "walk-forward", "ablation", "overfitting", "MFE", 
 
 # Chuẩn Kiểm Định WFO 5-Fold & Ablation (`qmv-backtest-ablation-protocol`)
 
-> Các bẫy tự lừa dối trong backtest: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Năm Nguyên Tắc Bất Khả Xâm Phạm Của `sumi-core`
 1. **Zero Lookahead:** Tín hiệu `Close[t]` chỉ khớp tại **`Open[t+1]`**;
    mọi chỉ báo rolling chỉ đọc dữ liệu `<= t`.
@@ -41,7 +39,7 @@ triggers: ["backtest", "WFO", "walk-forward", "ablation", "overfitting", "MFE", 
 
 ## 4. Cổng Kép Tiến Hóa Kỹ Năng (`Dual-Gate Skill Evolution`)
 1. **Cổng 1 — Định Lượng Tự Động:** Có `wfo_run_id` đạt chuẩn WFO và
-   tuân thủ 100% `CONSTITUTION.md` (cấm bỏ SL / trung bình giá xuống).
+   tuân thủ 100% `CONSTITUTION.md` (cấm bỏ SL / bình quân giá xuống).
 2. **Cổng 2 — Duyệt Tay & Ký `SHA-256`:** Chỉ ghi sau khi người dùng duyệt
    trong `Skills WFO`, kèm sổ cái hỗ trợ **Rollback 1 chạm**.
 
@@ -80,3 +78,8 @@ medianMfeR: Trung vị MFE đạt được trước khi chạm SL
 - `WFO 5-Fold >= 50%`
 - `Zero Lookahead`
 - `3 Lô 1/3 + Cut 1/2`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Kiểm định: `Plateau >= 65%` + `sumi-lab 7-Gate Sealed Holdout` trước khi tin một playbook.
+- Backtest cơ sở dùng `BacktestConfig::for_qmv_playbook` (T+2.5, lô 100, VNINDEX gate) để khớp Chart == Screener == MCP.

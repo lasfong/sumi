@@ -6,8 +6,6 @@ triggers: ["S3", "ichimoku", "6-18-36", "kumo", "kijun", "tenkan", "bear-trap", 
 
 # Chiến Lược S3: Ichimoku QMV V7 (`6-18-36-18`) (`qmv-ichimoku-trend-s3`)
 
-> Bảng tra cứu 5 thành phần Ichimoku V7: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Tại Sao Chuẩn Hóa Bộ Số `6 – 18 – 36 – 18` Cho TTCK VN?
 - Việt Nam giao dịch **5 phiên/tuần** kèm thanh toán `T+2`.
 - **`Tenkan=6`, `Kijun=18`,
@@ -41,7 +39,7 @@ triggers: ["S3", "ichimoku", "6-18-36", "kumo", "kijun", "tenkan", "bear-trap", 
   1. Thoát khi đóng đỏ thủng bờ dưới Mây Kumo (`close < cloud_bot`).
   2. Thoát khi đóng **2 phiên liên tiếp dưới `SMA(50)`**.
   3. Thoát khi xuất hiện **`ChristmasTreeClimax`** mất `Kijun(18)`.
-  4. Bật **`Chặn lãi 2/3 sóng`** khi lãi parabolic `>= +28%`.
+  4. Bật **`Chặn lãi 2/3 sóng`** khi lãi parabolic `>= +24%`.
 
 ## 5. Chuỗi Gọi MCP Chuẩn
 1. `sumi_market_topdown_radar()` -> Trần vốn `>= 2/3`.
@@ -55,7 +53,7 @@ ichimoku_params: Tenkan=6, Kijun=18, SenkouB=36, Disp=18
 volume_baseline: SMA(Vol, 5) (3A >= 1.15x, 3B >= 0.95x)
 stop_loss_pct: Some(8.5), take_profit_pct: None
 max_pyramiding: 3 (chia 3 lô 1/3 + Cut 1/2 cứu hộ T+2)
-qmv_wave_trailing_2_3: true (khóa 2/3 sóng ở +28%)
+qmv_wave_trailing_2_3: true (khóa 2/3 sóng ở +24%)
 ```
 
 ## 7. Bảng Kiểm Phản Biện Cáo (`Devil's Advocate`)
@@ -80,3 +78,8 @@ qmv_wave_trailing_2_3: true (khóa 2/3 sóng ở +28%)
 - `SMA(Vol, 5) Baseline`
 - `Quarantine Audit`
 - `SHA-256 Rollback`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- `S3` chỉ là tham chiếu (trễ sóng đi ngang `2025–2026`); mua thật theo `M2/M3`.
+- Kiểm định: `Plateau >= 65%` + `sumi-lab 7-Gate Sealed Holdout` trước khi tin một playbook.

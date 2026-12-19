@@ -21,3 +21,5 @@ Biết lỗi cũ của mình mới là 50% chặng đường; **50% quyết đ�
   1. Hoàn thành kiểm tra nhanh Checklist đầu ngày (`08:40`).
   2. Không vi phạm lệnh cấm mua mới khi vĩ mô báo `0/3` / `Đổi gác`, hoặc hoàn thành phản tư cuối chiều (`15:10`).
 - Bạn cũng có thể nhắn tự nhiên vào khung chat `Sumi Agent` bất cứ lúc nào: *"Nhắc tôi chiều thứ Năm 15:15 kiểm tra mã HPG khi hàng T+2 về"* hoặc *"Sáng mai 08:45 nhắc tôi hạ 1/2 SSI nếu thủng 27"* -> Sumi tự động lưu lịch và gửi thông báo đúng hẹn trên máy Mac (và Telegram cá nhân nếu bạn bật).
+
+> **Mới `v4.3.1`:** Dojo có thêm chủ đề `Sumi v4` và `all_random`; luyện nhận diện `M1/M2/M3` trước khi lật đề.

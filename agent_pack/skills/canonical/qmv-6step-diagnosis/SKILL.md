@@ -6,8 +6,6 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 
 # Quy Trình Khám Bệnh 6 Bước Hợp Nhất (`qmv-6step-diagnosis`)
 
-> Case study kiểm toán `SSI / VCI / VCB`: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Nguyên Tắc Khám Tuần Tự Nhân Quả
 - Đi tuần tự **6 Bước** từ sinh tồn doanh nghiệp xuống điểm bóp cò.
 - Cấm nhìn chỉ báo ngắn hạn hô mua khi cấu trúc trung hạn đang gãy!
@@ -63,7 +61,7 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 
 ## 4. Trường Dữ Liệu Chuẩn MCP
 ```text
-actionStance: STAND_ASIDE_OR_REDUCE | BOTTOM_PROBE_S2_1_3
+actionStance: STAND_ASIDE_OR_REDUCE | DEFENSIVE_TRIM
   | ACCUMULATE_1_3 | TAM_HOP_LONG_TRIGGER | SHORT_TRIGGER_S11
 foxDna.upsideBeta: Beta ngày VNINDEX tăng (civil day UTC)
 foxDna.moneyTierCode: DT1 | DT2 | DT3 (qmv_universe + division)
@@ -82,3 +80,9 @@ recommendedSetup: { playbook, side, entry, stopLoss, tp1, causalRr }
 - Toàn bộ kết quả là cố vấn định lượng nhân quả (`<= as_of`).
 
 - `advisoryOnly = true`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Điểm mua: `M1` Quan sát nền (↔ Signal 1–2) · `M2` Vượt Cản LVN (↔ Signal 4) · `M3` Retest Flip-Zone Tiết Cung (↔ Signal 3); tiền thật chỉ tại `M2/M3` = `1 Full Slot 12.5% NAV`.
+- Bản đồ Chiến thuật 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khi `RS20 < 0%` -> khóa mua mới.
+- `59-col 8-Shard PIT BCTC Forensics`: Beneish M + Dechow F + Altman Z'' + 27-Bank (CASA/NPL/LLR/NIM) + ICB L2–L4.

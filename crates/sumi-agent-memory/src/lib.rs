@@ -3189,4 +3189,45 @@ mod tests {
         SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), EMBEDDED_TRADER_PROFILE_MD);
     }
+
+    #[test]
+    fn agent_pack_v431_canonical_skills_size_lines_and_content_gates() {
+        assert_eq!(EMBEDDED_CANONICAL_SKILLS.len(), 14);
+        for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
+            let lines = body.lines().count();
+            assert!((80..=150).contains(&lines), "{slug}: {lines} lines");
+            assert!(body.len() <= 5_400, "{slug}: {} bytes", body.len());
+            assert!(
+                body.lines().take(12).any(|l| l.starts_with("description:")),
+                "{slug}: description must be within first 12 lines"
+            );
+            assert!(!body.contains("PLAYBOOK_NOTES"), "{slug}");
+            assert!(!body.contains("BOTTOM_PROBE_S2_1_3"), "{slug}");
+            assert!(!body.contains("Sumi v4.0"), "{slug}");
+            assert!(!body.contains("trung bình giá xuống"), "{slug}");
+        }
+        assert!(EMBEDDED_TRADER_PROFILE_MD.contains("Sumi v4.3.1"));
+        assert!(!EMBEDDED_TRADER_PROFILE_MD.contains("Sumi v4.0"));
+        let s2 = EMBEDDED_CANONICAL_SKILLS
+            .iter()
+            .find(|(n, _)| *n == "qmv-safe-bottom-s2")
+            .unwrap()
+            .1;
+        assert!(s2.contains("DEPRECATED FOR LIVE CAPITAL"));
+        for needle in ["M1", "M2", "M3"] {
+            let heading = format!("## {needle} ·");
+            let unified = EMBEDDED_CANONICAL_SKILLS
+                .iter()
+                .find(|(n, _)| *n == "unified-qmv-pa-synthesis")
+                .unwrap()
+                .1;
+            assert!(unified.contains(&heading), "unified {needle}");
+            assert!(
+                EMBEDDED_GUIDE_DOCS
+                    .iter()
+                    .any(|(id, _, b)| *id == "guide_03" && b.contains(&heading))
+            );
+        }
+        check_constitution_compliance(EMBEDDED_CONSTITUTION_MD).unwrap();
+    }
 }

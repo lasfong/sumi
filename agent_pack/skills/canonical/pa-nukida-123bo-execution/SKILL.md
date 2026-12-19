@@ -6,8 +6,6 @@ triggers: ["Nukida", "123BO", "đường chạm", "điểm 3", "ngón tay", "fin
 
 # Mẫu Hình `123BO`, 13 Nhân Tố & Ngón Tay Nukida (`pa-nukida-123bo-execution`)
 
-> Tài liệu đầy đủ & quy trình `S11`: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Bốn Điều Kiện Hình Học Cứng `1 - 1' - 2 - 3 - BO`
 Thiếu 1 điều kiện -> loại bỏ 100%:
 1. **Cân xứng `P1–P2`:** `|P1 - P2| / |P1 - P1'| <= 20%`.
@@ -80,3 +78,7 @@ paNukida.limitOrderState: "working_pending" | "cancelled_runaway"
 - Bật `PA_NUKIDA_123BO` & kiểm chứng qua `sumi_symbol_6step_diagnosis`.
 - Không FOMO mua đuổi khi lệnh `Limit` đã hủy ở `1.5R`.
 
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- `123BO` + `Ngón Tay >= 2.5R` chỉ dành cho Phái sinh `T+0 S11`; cổ phiếu cơ sở vào tại `M2/M3`.
+- `Action Ruler` (thước R:R) kẻ Entry/SL/TP trên biểu đồ và khóa cổng `R:R >= 1.2`.

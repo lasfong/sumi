@@ -28,3 +28,5 @@ Bấm nút **`📈 Chuyên Sâu`** trên thanh trên cùng khi bạn muốn mở
 - **`F1`** (hoặc nút **`? Cẩm Nang`** góc trên): Mở cuốn hướng dẫn sử dụng này bất cứ lúc nào.
 - **`⌘K`** (hoặc ô tìm kiếm lệnh): Gõ tìm nhanh bất kỳ mã cổ phiếu hoặc màn hình chức năng nào.
 - **`⌘J`**: Bật/tắt nhanh ngăn trò chuyện `Sumi Agent` khi bạn đang ở chế độ `📈 Chuyên Sâu`.
+
+> **Mới `v4.3.1`:** Plugin 3 Rổ QMV `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng có ở cả hai chế độ; `Bản đồ 5 Pha` hiển thị hộp số `0/2/4/6 Slot × 12.5% NAV`.

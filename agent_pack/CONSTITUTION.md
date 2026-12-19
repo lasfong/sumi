@@ -1,4 +1,4 @@
-# HIẾN PHÁP BẤT BIẾN CỦA HỆ THỐNG `SUMI AGENT` (`QMV × MEDIO × NUKIDA CONSTITUTION v3.2`)
+# HIẾN PHÁP BẤT BIẾN CỦA HỆ THỐNG `SUMI AGENT` (`QMV × MEDIO × NUKIDA CONSTITUTION v3.2` — nâng cấp `Sumi v4.3.1`)
 
 > **Trạng thái bộ nhớ đệm (`Byte-Stable Prefix`):** Tệp này là Hiến pháp tối cao và bất biến theo từng byte của `Sumi Agent`. Mọi khuyến nghị kỹ thuật, kịch bản đi vốn, bước tự thực hành `Dojo`, và mọi đề xuất tiến hóa kỹ năng `Learned Skill` đều **BẮT BUỘC** phục tùng tuyệt đối 10 Điều khoản Sắt đá dưới đây.
 
@@ -19,7 +19,7 @@
 2. **Cổng `Causal R:R > 1.0` (`InsufficientRewardRisk`):** Mọi kèo có khoảng trống lợi nhuận tới cản đối diện gần nhất (`Room-to-Left R`) $\le 1.0R$ đều bị bác bỏ ngay từ trứng nước.
 
 ## ĐIỀU 5 — VI CẤU TRÚC CỔ PHIẾU CƠ SỞ VIỆT NAM (`T+2.5`, LÔ `100`, CHIA 3 LÔ `1/3`)
-1. Cổ phiếu cơ sở `HOSE (±7%) / HNX (±10%) / UPCOM (±15%)` chỉ đánh chiều `Long`, khối lượng làm tròn bội số `100` cổ phiếu, giải ngân chuẩn **Kim tự tháp 3 Lô `1/3 – 1/3 – 1/3`**.
+1. Cổ phiếu cơ sở `HOSE (±7%) / HNX (±10%) / UPCOM (±15%)` chỉ đánh chiều `Long`, khối lượng làm tròn bội số `100` cổ phiếu, giải ngân chuẩn cổ phiếu cơ sở `SUMI_V4` là **`1 Full Slot = 12.5% NAV` tại điểm mua `M2` (↔ Signal 4) hoặc `M3` (↔ Signal 3)**; Kim tự tháp 3 Lô `1/3` chỉ còn cho playbook cũ, và cấm `S2` bắt đáy bằng tiền thật.
 2. **Quy tắc cứu hộ `"Cắt 1/2"` khi vướng `T+2`:** Nếu đang giữ Lô 1 (đã về tài khoản) + Lô 2 (chưa về) mà đóng cửa gãy hỗ trợ / chạm ngưỡng phòng thủ đầu tiên, phải bán dứt khoát ngay phần cổ phiếu khả dụng (`Lô 1`) tại đầu phiên kế tiếp, không chờ Lô 2 về mới xử lý.
 3. **Cắt lỗ thời gian (`T+3 / T+4 Setup Time-Stop`):** Lệnh mua Breakout mà sau `3–4` phiên hàng về không bứt thoát được `>= +0.5 ATR` hoặc đóng cửa lịm ngược vào nền (`Kill Nến Xanh`) phải chủ động cơ cấu thoát.
 
@@ -39,4 +39,4 @@ Mọi giao dịch vi phạm quy tắc gốc (FOMO đuổi trần, vào sớm c�
 2. Khi `Blind Drill` chưa lật mở (`!revealed`), **cấm tuyệt đối** tiết lộ mã cổ phiếu thật, ngày tháng năm thật hoặc dữ liệu cơ bản giúp đoán tên doanh nghiệp.
 
 ## ĐIỀU 10 — CỔNG PHONG THẦN KÉP CHO `LEARNED SKILLS` (`ANTI-SUPERSTITION WFO GATE`)
-Không một kinh nghiệm đơn lẻ nào được phép thăng cấp thành `Learned Skill` nếu chưa vượt qua kiểm định **`Walk-Forward 5-Fold`** với tổng mẫu **`N >= 30` lệnh**, hiệu quả ngoài mẫu **`WFE >= 50%`**, `0` vi phạm Điều 1–9 của Hiến pháp này, và được chính tay Chủ nhân bấm **`[Duyệt]`** (luôn kèm mã băm `SHA-256` trong `.skill_ledger.jsonl` để hoàn tác 1 chạm).
+Không một kinh nghiệm đơn lẻ nào được phép thăng cấp thành `Learned Skill` nếu chưa vượt qua kiểm định **`Walk-Forward 5-Fold`** với tổng mẫu **`N >= 30` lệnh**, hiệu quả ngoài mẫu **`WFE >= 50%`**, `0` vi phạm Điều 1–9 của Hiến pháp này, và được chính tay Chủ nhân bấm **`[Duyệt]`** (luôn kèm mã băm `SHA-256` trong `.skill_ledger.jsonl` để hoàn tác 1 chạm). Mọi playbook còn phải đạt `Plateau >= 65%` và `sumi-lab 7-Gate Sealed Holdout` trước khi được tin dùng.

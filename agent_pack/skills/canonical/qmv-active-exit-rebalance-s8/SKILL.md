@@ -6,15 +6,13 @@ triggers: ["chốt lời", "cắt lỗ", "phòng thủ", "cắt 1/2", "hộp 7",
 
 # Giao Thức Phòng Thủ, Cắt `1/2` & Kho 6 Phần (`qmv-active-exit-rebalance-s8`)
 
-> Kịch bản xử lý từng tình huống nguy hiểm: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Triết Lý Bảo Toàn Vốn QMV
 - Kẹt `Hộp 7 Tái Phân Phối` hoặc ôm qua đỉnh `Cây Thông Noel` xóa sạch lãi năm.
 - Ưu tiên #1 khi `actionStance == "STAND_ASIDE_OR_REDUCE"` hoặc `guardChangeRedAlert`.
 
 ## 2. Năm Tín Hiệu Báo Động Đỏ Phải Hạ Tỷ Trọng Ngay
 1. **Hard Structural Veto (`Node 6/7/8` hoặc `Medio Downtrend`):**
-   - Cấm mua mới / trung bình giá xuống (trừ đáy dài hạn `S2`).
+   - Cấm mua mới / bình quân giá xuống (trừ đáy dài hạn `S2`).
    - Đang kẹt hàng: canh hồi về `impKeylevel / SMA20` hạ về tiền mặt.
 2. **Đỉnh Cây Thông Noel (`ChristmasTreeClimax`):**
    - Tăng `>= 18%`/20p + tiết cung `1–2`p rồi nổ Vol `>= 1.70*SMA5` đỏ/râu dài
@@ -26,7 +24,7 @@ triggers: ["chốt lời", "cắt lỗ", "phòng thủ", "cắt 1/2", "hộp 7",
    - Tiền rút khỏi `DT1` sang Penny `< 10k`
     -> hạ trần vốn `0/3..1/3`.
 5. **Chặn Lãi `2/3` Sóng Parabolic (`qmv_wave_trailing_2_3`):**
-   - Lãi `>= +28%` (`>= 6*ATR`)
+   - Lãi `>= +24%` (`>= 6*ATR`)
     -> nâng chặn lãi lên **`Entry + 2/3*(Peak-Entry)`**.
 
 ## 3. Quy Tắc Sinh Tử `T+2`: `"Cầm 2/3 Hàng Gãy Nền -> Cắt Ngay 1/2"`
@@ -54,7 +52,7 @@ triggers: ["chốt lời", "cắt lỗ", "phòng thủ", "cắt 1/2", "hộp 7",
 ```text
 Hard Structural Veto: Node 6/7/8 | Medio Downtrend => Cấm Mua Mới
 PartialSupportRescue: Cầm >= 2 lô gãy nền => Bán 50% FIFO T+2
-qmv_wave_trailing_2_3: Lãi >= max(6*ATR, +28%) => Khóa 2/3 sóng
+qmv_wave_trailing_2_3: Lãi >= max(6*ATR, +24%) => Khóa 2/3 sóng
 SixPartInventory: 4/6 giữ dài + 2/6 đảo swing (cooldown >= 5)
 ```
 
@@ -80,3 +78,9 @@ SixPartInventory: 4/6 giữ dài + 2/6 đảo swing (cooldown >= 5)
 - `Hard Structural Veto`
 - `SMA(Vol, 5) Baseline`
 - `Quarantine Audit`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Bản đồ Chiến thuật 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khi `RS20 < 0%` -> khóa mua mới.
+- Chốt `50%` ở `+24%`, nuôi `50% Core` bám `SMA50`; mỗi mã tối đa `1 Slot 12.5% NAV`.
+- `Action Ruler` (thước R:R) kẻ Entry/SL/TP trên biểu đồ và khóa cổng `R:R >= 1.2`.

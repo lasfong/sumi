@@ -6,8 +6,6 @@ triggers: ["top-down", "9 quả bóng", "9-ball", "BBS20", "BBS50", "BBS200", "�
 
 # Quy Trình Top-Down & Ma Trận 9 Quả Bóng (`qmv-topdown-9ball`)
 
-> Case study dòng tiền HOSE & chi tiết 9 ô: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Triết Lý "Thiên Thời Trước — Cổ Phiếu Sau"
 - Tại TTCK VN (`T+2`, biên độ `±7%/±10%/±15%`),
   70% rủi ro đến từ mua ngược pha chung.
@@ -83,3 +81,8 @@ pennyCellInflowPct: % dòng tiền nhóm Trà đá (< 10.000đ)
 - `Rust == TypeScript`
 - `WFO 5-Fold >= 50%`
 - `Zero Lookahead`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- Bản đồ Chiến thuật 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khi `RS20 < 0%` -> khóa mua mới.
+- `59-col 8-Shard PIT BCTC Forensics`: Beneish M + Dechow F + Altman Z'' + 27-Bank (CASA/NPL/LLR/NIM) + ICB L2–L4.

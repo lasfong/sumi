@@ -19,5 +19,17 @@ Mọi thuật ngữ chuyên môn trong Sumi đều phục vụ mục tiêu thự
 ## 3. Nhóm Điểm Bóp Cò & Quản Trị Vốn Sàn Việt Nam (`Nukida & T+2`)
 - **`123BO` & `Đường chạm (Touch Line)`:** Mẫu hình 3 nhịp điều chỉnh gọn gàng (`1-2-3`) rồi bứt phá (`Breakout`) khỏi đường cản chéo với thanh khoản cạn dần trước khi nổ — điểm vào lệnh chuẩn xác có điểm cắt lỗ rất ngắn ngay dưới Điểm 3.
 - **`Tiết cung 2A-2`:** Phiên cổ phiếu chỉnh nhẹ hoặc đi ngang siết chặt với khối lượng sụt giảm cạn kiệt (người muốn bán đã bán hết), báo hiệu sắp có nhịp bật tăng an toàn.
-- **`Chia 3 Lô (1/3 – 1/3 – 1/3)` & `T+2 Cắt 1/2`:** Quy tắc sống còn ở sàn Việt Nam (mua hôm nay chiều ngày kia hàng mới về). Luôn mua thăm dò 1/3 trước; chỉ mua bồi lô 2 khi lô 1 đã về tài khoản và đang có lãi. Nếu hàng về mà gãy nền hỗ trợ, bấm cắt tối thiểu 1/2 ngay để không bao giờ kẹt thành cổ đông bất đắc dĩ.
+- **`1 Full Slot 12.5% NAV` & `T+2 Cắt 1/2`:** Quy tắc sống còn ở sàn Việt Nam (mua hôm nay chiều ngày kia hàng mới về). Cổ phiếu cơ sở vào một Slot đầy tại `M2/M3`; nếu hàng về mà gãy nền hỗ trợ, bấm cắt tối thiểu một nửa.
 - **`Ánh xạ 2 Mặt Phẳng Giá` (`Dual-Plane`) & `Engine A WAC`:** Công nghệ giúp Sumi quy đổi chính xác giá khớp lệnh gốc lúc chưa chia tách cổ tức sang mặt phẳng biểu đồ điều chỉnh, kết hợp sổ kế toán bình quân gia quyền `Engine A` để tính đúng từng đồng lãi/lỗ thật suốt `2021–2026`.
+
+## M1 · Quan Sát Nền (`Signal 1–2`)
+Đáy hộp đi ngang chạm lần 2–3. Chỉ nhìn hoặc thăm dò tay rất nhỏ; **không** nổ lệnh `Full Slot`.
+
+## M2 · Vượt Cản LVN (`Signal 4`)
+Nến thân lớn vượt kháng cự với khối lượng bùng nổ, mở vào vùng thoáng `LVN` (ít người mắc kẹt). Đạt `R:R >= 1.2` trước nút cản `HVN` thì được vào `1 Full Slot 12.5% NAV`.
+
+## M3 · Retest Flip-Zone Tiết Cung (`Signal 3`)
+Giá quay lại kệ đỡ cũ-thành-mới (`Flip-Zone`, chạm tối đa 2 lần) khi khối lượng cạn (`2A-2`) rồi cầu xanh quay lại. Điểm vào an toàn thứ hai, cùng `1 Full Slot 12.5% NAV`.
+
+## Thước `Action Ruler` & `Plateau`
+`Action Ruler` kẻ sẵn `Entry`, `SL`, `Target` và khóa `R:R >= 1.2`. Một playbook chỉ đáng tin khi `Plateau >= 65%` biến thể vẫn có lãi và qua `sumi-lab 7-Gate Sealed Holdout`.

@@ -23,3 +23,5 @@ Sumi tự động gom các lệnh Mua/Bán cùng chu kỳ thành từng **Chiế
 ## 3. Con Số `"Học Phí Rò Rỉ Kỷ Luật"` & Còi Cảnh Báo `Pre-Trade Deja-Vu Guard`
 - Sumi tách bạch rõ **Lãi/Lỗ của những lệnh bạn đánh đúng phương pháp** so với **Tổng số tiền lỗ từ các lệnh phạm quy (`Quarantine`)** theo từng năm `2021..2026`. Bạn sẽ thấy rõ chỉ cần cắt bỏ Top 2–3 tật xấu quen thuộc, hiệu suất tài khoản đã lột xác hoàn toàn!
 - Trước mỗi lệnh định mua mới (trong khung chat `Sumi Agent` hoặc cửa sổ `Lập Kế Hoạch Lệnh`), còi **`Pre-Trade Deja-Vu Guard`** tự động so chiếu mã đó với lịch sử `2021–2026` của bạn trong `< 10ms` để nhắc đích danh số lần thua và số tiền học phí cũ trước khi bạn bấm nút.
+
+> **Mới `v4.3.1`:** Trước khi mua, `59-col 8-Shard PIT BCTC Forensics` (Beneish M + Dechow F + Altman Z'' + ngân hàng `CASA/NPL/LLR/NIM`) cho điểm pháp y; mã đỏ thì chỉ quan sát.

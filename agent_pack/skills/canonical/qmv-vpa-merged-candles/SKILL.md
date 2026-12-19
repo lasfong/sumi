@@ -6,8 +6,6 @@ triggers: ["VPA", "nến ghép", "ghost candle", "1/3", "SMA5", "spring", "upthr
 
 # Nến Ghép Động 2–3 Phiên & VPA `SMA(Vol, 5)` (`qmv-vpa-merged-candles`)
 
-> Chi tiết lớp phủ KLineChart & bẫy đọc VPA: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Luật Nến `1/3` Độc Lập Màu Sắc & Khử Nhiễu Sàn VN
 - **`OneThirdTopBull` (Cầu mạnh):** Toàn bộ thân nằm ở **`1/3` trên cùng** (`>= 0.6667`), kể cả nến ĐỎ!
 - **`OneThirdBottomBear` (Cung xả):** Toàn bộ thân nằm ở **`1/3` dưới cùng** (`<= 0.3333`),
@@ -80,3 +78,8 @@ Badges: 🎄NOEL -> UT✗ -> SPR -> UT -> KILL🔴 -> KILL🟢 -> 2A-2
 - `Z50_Safe Damped`
 - `Civil-Day UTC Beta`
 - `Anti-Delisting Gate`
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- `M3 · Retest Flip-Zone Tiết Cung` (↔ Signal 3) cần `2A-2 / supplyDryupBull` và `RVOL[t-1] <= 0.75`.
+- Plugin 3 Rổ QMV: `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng.

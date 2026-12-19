@@ -6,8 +6,6 @@ triggers: ["Medio", "keylevel", "CHoCH", "hợp lưu kim cương", "fibo", "no-m
 
 # Cấu Trúc Thị Trường & Keylevel Medio (`pa-medio-keylevel-structure`)
 
-> Tài liệu đầy đủ: `references/PLAYBOOK_NOTES.md`.
-
 ## 1. Vai Trò Của Medio Trong Hệ Tam Hợp
 - Xác định vị trí trên bản đồ cấu trúc & chốt chặn sinh tử `Important Keylevel`.
 - Chỉ bám **đáy tạo đỉnh cao mới (`Uptrend`)** và **đỉnh tạo đáy thấp mới (`Downtrend`)**.
@@ -80,3 +78,8 @@ paMedio.lateTrendParadox: true => ⚠ TH4 >= 3 nhịp đẩy
 ## 9. Bất Biến Kỷ Luật
 - Không bán tháo vì 1 râu quét qua `impKeylevel` chưa đóng 2 nến.
 - Luôn giữ `advisoryOnly = true` & khớp `Rust == TypeScript`.
+
+## Lớp Phủ `Sumi v4.3.1`
+- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
+- `Flip-Zone` Medio xác nhận 2 nến, tối đa `2` lần chạm, là kệ đỡ của `M3`; chạm lần 3 = `thirdTouchAlert`.
+- `Action Ruler` (thước R:R) kẻ Entry/SL/TP trên biểu đồ và khóa cổng `R:R >= 1.2`.
