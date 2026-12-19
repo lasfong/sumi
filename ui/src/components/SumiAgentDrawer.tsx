@@ -279,7 +279,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const [arenaUseJournal, setArenaUseJournal] = useState<boolean>(false)
   const [arenaUseRealHistory, setArenaUseRealHistory] = useState<boolean>(true)
   const [userPlaybook, setUserPlaybook] = useState<string>('S4')
-  const [agentPlaybook, setAgentPlaybook] = useState<string>('S10')
+  const [agentPlaybook, setAgentPlaybook] = useState<string>('SUMI_V4')
   const [arenaBusy, setArenaBusy] = useState<boolean>(false)
   const [arenaReport, setArenaReport] = useState<HumanVsAgentArenaReportDto | null>(null)
 
@@ -287,7 +287,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const [skillSnap, setSkillSnap] = useState<AgentSkillLabSnapshotDto | null>(null)
   const [viewingSkill, setViewingSkill] = useState<SkillViewDto | null>(null)
   const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-s10-tight-filter')
-  const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('S10')
+  const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('SUMI_V4')
   const [newSkillMd, setNewSkillMd] = useState<string>(
     '---\ndescription: Tinh chỉnh lọc Room-to-Left >= 2.2R cho S10\n---\n# Quy tắc Thực nghiệm S10\nƯu tiên vào Lô 1 khi Room-to-Left >= 2.2R và đặt Stop-Loss cứng dưới Điểm 3.',
   )
@@ -907,7 +907,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <span className="text-[12px] font-bold truncate">Sumi Agent v4.0.0</span>
+          <span className="text-[12px] font-bold truncate">Sumi Agent v4.3.1</span>
           <span
             className="px-1.5 py-0.5 rounded text-[11px] font-semibold truncate"
             style={{
@@ -1413,7 +1413,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                       border: '1px solid var(--tv-border)',
                     }}
                   >
-                    {['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'].map((p) => (
+                    {['SUMI_V4', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'].map((p) => (
                       <option key={p} value={p}>
                         Playbook {p}
                       </option>
@@ -1432,7 +1432,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                       border: '1px solid var(--tv-border)',
                     }}
                   >
-                    {['S10', 'S9', 'S8', 'S7', 'S3', 'S1'].map((p) => (
+                    {['SUMI_V4', 'S10', 'S9', 'S8', 'S7', 'S3', 'S1'].map((p) => (
                       <option key={p} value={p}>
                         Playbook {p}
                       </option>
@@ -1516,7 +1516,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           >
             <div className="flex items-center gap-1 font-bold">
               <ShieldAlert className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
-              <span>Cổng Phong Thần Kép (WFO 5-Fold · N≥30 · WFE≥50%)</span>
+              <span>Cổng Phong Thần Kép (WFO 5-Fold · N≥30 · WFE≥50% · Plateau≥65%)</span>
             </div>
             <div className="grid grid-cols-3 gap-1">
               <input
@@ -1542,7 +1542,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                   border: '1px solid var(--tv-border)',
                 }}
               >
-                {['S10', 'S9', 'S8', 'S4', 'S1'].map((p) => (
+                {['SUMI_V4', 'S10', 'S9', 'S8', 'S4', 'S1'].map((p) => (
                   <option key={p} value={p}>
                     {p}
                   </option>

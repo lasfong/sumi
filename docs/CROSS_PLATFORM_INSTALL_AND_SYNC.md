@@ -1,6 +1,6 @@
-# Sumi Supercharts v3.4.2 — Hướng Dẫn Cài Đặt Đa Nền Tảng & Đồng Bộ Đa Máy (`macOS ↔ Windows PC`)
+# Sumi Supercharts v4.3.1 — Hướng Dẫn Cài Đặt Đa Nền Tảng & Đồng Bộ Đa Máy (`macOS ↔ Windows PC`)
 
-Sumi `v3.4.2` áp dụng kiến trúc đường dẫn chuẩn đa nền tảng (`crates/sumi-data/src/paths.rs`) và kho phiên mã hóa `VaultEnvelopeV1` (`AES-256-GCM`) tương thích nhị phân 1–1 với **Yumeko `v3.6.1+`**, không phụ thuộc đường dẫn cục bộ trên máy phát triển và chạy sạch ngay trên máy cài mới (`Clean-Slate`).
+Sumi `v4.3.1` áp dụng kiến trúc đường dẫn chuẩn đa nền tảng (`crates/sumi-data/src/paths.rs`) và kho phiên mã hóa `VaultEnvelopeV1` (`AES-256-GCM`) tương thích nhị phân 1–1 với **Yumeko `v3.6.1+`**, không phụ thuộc đường dẫn cục bộ trên máy phát triển và chạy sạch ngay trên máy cài mới (`Clean-Slate`).
 
 ---
 

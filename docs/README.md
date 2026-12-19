@@ -1,6 +1,6 @@
-# Sumi Supercharts — Documentation Index (`v3.5.0` Pure Rust + Tauri v2 + KLineChart v10)
+# Sumi Supercharts — Documentation Index (`v4.3.1` Pure Rust + Tauri v2 + KLineChart v10)
 
-Start with [`../AGENTS.md`](../AGENTS.md) and [`SUMI_CURRENT_PRODUCT_TRUTH.md`](SUMI_CURRENT_PRODUCT_TRUTH.md). `Sumi` (`v3.5.0`, Edition 2024) is a 7-crate Rust + Tauri v2 + React 19 / KLineChart v10 technical analysis, `KT01` confirmation, Walk-Forward (`WFO`), Blind-Drill `Dojo`, and `Sumi Agent` workstation paired bidirectionally with `Yumeko` (`v3.7.0+`).
+Start with [`../AGENTS.md`](../AGENTS.md) and [`SUMI_CURRENT_PRODUCT_TRUTH.md`](SUMI_CURRENT_PRODUCT_TRUTH.md). `Sumi` (`v4.3.1`, Edition 2024) is a 7-crate Rust + Tauri v2 + React 19 / KLineChart v10 technical analysis, `KT01` confirmation, Walk-Forward (`WFO`), Blind-Drill `Dojo`, and `Sumi Agent` workstation paired bidirectionally with `Yumeko` (`v3.7.0+`).
 
 ## Canonical Operational & Doctrine References
 

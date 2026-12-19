@@ -1,4 +1,4 @@
-//! Headless Sumi Supercharts v4.0.0 CLI & 24-Tool MCP Server (`sumi`).
+//! Headless Sumi Supercharts v4.3.1 CLI & 24-Tool MCP Server (`sumi`).
 #![recursion_limit = "256"]
 //!
 //! Usage:

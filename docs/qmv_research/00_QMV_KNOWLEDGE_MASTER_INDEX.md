@@ -1,7 +1,7 @@
 # 00. BẢN ĐỒ TỔNG MỤC KHO TRI THỨC & ĐẶC TẢ HỆ THỐNG GIAO DỊCH HỢP NHẤT (`QMV × MEDIO × NUKIDA 123BO`) TRÊN SUMI
 
 > **Mục đích tài liệu:** Đây là **Cổng Chỉ Mục Trung Tâm (Master Technical Doctrine Index)** cho kho học thuyết kỹ thuật & toán học nhân quả được lập chỉ mục trực tiếp vào `Sumi Agent` `FTS5`: toàn bộ tri thức gốc từ các khóa học **QMV**, hai khóa học Price Action nền tảng **Medio (`Keylevel & Cấu trúc`)** và **Nukida (`123BO & Thống kê Thực chiến`)**, cùng trọn bộ đặc tả chiến lược `S1..S11` và công thức chỉ báo nhân quả.
-> **Lưu ý kiến trúc hiện hành:** Các thông số vận hành hiện tại của sản phẩm (`Sumi v3.4.2`, `7` Rust crates, `14` Canonical Skills, `24` công cụ `sumi mcp`, cầu nối song sinh `Yumeko v3.6.1+` & tuân thủ Google Antigravity ACP) nằm tại [`../SUMI_CURRENT_PRODUCT_TRUTH.md`](../SUMI_CURRENT_PRODUCT_TRUTH.md) và [`../../AGENTS.md`](../../AGENTS.md). Tuyệt đối không đặt tệp `*_PROMPT.md` / `*_PLAN.md` / tài liệu lộ trình cũ vào thư mục `docs/qmv_research/`.
+> **Lưu ý kiến trúc hiện hành:** Các thông số vận hành hiện tại của sản phẩm (`Sumi v4.3.1`, `7` Rust crates, `14` Canonical Skills, `24` công cụ `sumi mcp`, cầu nối song sinh `Yumeko v3.6.1+` & tuân thủ Google Antigravity ACP) nằm tại [`../SUMI_CURRENT_PRODUCT_TRUTH.md`](../SUMI_CURRENT_PRODUCT_TRUTH.md) và [`../../AGENTS.md`](../../AGENTS.md). Tuyệt đối không đặt tệp `*_PROMPT.md` / `*_PLAN.md` / tài liệu lộ trình cũ vào thư mục `docs/qmv_research/`.
 
 ---
 

@@ -117,7 +117,15 @@ export const App: React.FC = () => {
         }
       })
       .catch(() => {
-        // Ignore in single-window or headless harness environments without native event plugin internals
+        // Native event plugin unavailable: still drain any cold-start `sumi://` deep-link
+        void api
+          .takePendingDeepLink()
+          .then((pending) => {
+            if (!disposed && pending?.ticker) {
+              useWorkspaceStore.getState().applyDeepLink(pending)
+            }
+          })
+          .catch(() => {})
       })
 
     return () => {

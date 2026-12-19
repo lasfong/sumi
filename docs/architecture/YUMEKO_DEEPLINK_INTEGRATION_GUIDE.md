@@ -28,7 +28,7 @@ sumi://inspect?symbol=FPT&as_of=2026-11-28&tf=1D&tab=yumeko
 ## 1B. Chiều `Sumi → Yumeko` (`yumeko://ask` & Loopback `X-Yumeko-Nonce`)
 
 Khi bấm nút **`Hỏi Yumeko AI`** trên thanh `TopHeader` (hoặc trong `YumekoQmvPanel`) của Sumi:
-1. Sumi tự động đánh giá và xuất gói bằng chứng `KT01GateVerdictV1` có ký `SHA-256` vào `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/<SYM>_<sha8>.json`.
+1. Sumi tự động đánh giá và xuất gói bằng chứng `KT01GateVerdictV1` có ký `SHA-256` vào `<SUMI_DATA_DIR>/kt01_verdicts/<as_of>/<SYM>_<sha8>.json`.
 2. Sumi gửi lệnh `yumeko://ask?symbol=FPT&tf=1D&as_of=2026-11-28&evidence=...` qua `<YUMEKO_DATA_DIR>/runtime.lock` (`X-Yumeko-Nonce`) để đánh thức cửa sổ `Yumeko.app`, nạp thẻ bằng chứng KT01 cô lập theo đúng phiên & `bound_symbol` (`<= as_of`) tại không gian `⌘1`.
 
 ---
@@ -62,4 +62,3 @@ Tổng cộng **`24` công cụ MCP** (`<= 6 KB` / phản hồi, khớp 1-1 vớ
 
 Mỗi lần bấm **"Lưu Luận Điểm KT01"** trên Sumi (hoặc gọi tool MCP `sumi_export_kt01_verdict`), Sumi tự động ghi bộ tệp bất biến (`.json` + `.md`) tại:
 - Kho gốc của Sumi: `<SUMI_DATA_DIR>/kt01_verdicts/<as_of>/<SYM>_<sha8>.json`
-- Dropzone tự chọn cho Yumeko *(tuyệt đối không ghi vào `yumeko-app.sqlite`)*: `<YUMEKO_DATA_DIR>/sumi_evidence/<as_of>/<SYM>_<sha8>.json`

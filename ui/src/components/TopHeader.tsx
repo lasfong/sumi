@@ -225,7 +225,7 @@ export const TopHeader: React.FC = () => {
               backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
               color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Chế độ Supercharts Chuyên Sâu (Đa biểu đồ, 39 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO)"
+            title="Chế độ Supercharts Chuyên Sâu (Đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO)"
           >
             📈 Chuyên Sâu
           </button>
@@ -554,10 +554,19 @@ export const TopHeader: React.FC = () => {
               }}
             >
               <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
-                04 Mẫu Thực Chiến Chuẩn Tam Hợp (1-Click)
+                05 Mẫu Thực Chiến Chuẩn Sumi v4 & Tam Hợp (1-Click)
               </div>
               <div className="space-y-1 pb-1.5 border-b" style={{ borderColor: 'var(--tv-border)' }}>
                 {[
+                  {
+                    id: 'builtin_sumi_v4_t0',
+                    name: 'T0 · Chuẩn Sumi v4 (Zero-Config Signature: SUMI_V4_PA_STRUCTURE + SUMI_V4_FLOW_PULSE)',
+                    description: 'Lớp phủ M1/M2/M3 + Flip-Zone + VP60 và Flow Pulse dòng tiền (Zero-Config)',
+                    indicators: [
+                      { id: 't0_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't0_fp', name: 'SUMI_V4_FLOW_PULSE', paneId: 'pane_sumi_v4_flow', isMain: false, calcParams: [], visible: true },
+                    ],
+                  },
                   {
                     id: 'builtin_qmv_t1',
                     name: 'T1 · QMV Core VPA & Vùng 3 Chạm',

@@ -1418,7 +1418,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       } else {
         unlisten = fn
       }
-    })
+    }).catch(() => {})
     return () => {
       disposed = true
       if (unlisten) unlisten()

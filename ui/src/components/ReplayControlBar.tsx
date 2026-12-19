@@ -21,11 +21,11 @@ import { useWorkspaceStore } from '../store/workspaceStore'
 const SPEED_OPTIONS = [0.5, 1, 2, 3, 5, 10, 20]
 
 const DOJO_THEME_OPTIONS = [
-  { value: 'all_random', label: 'Đề ngẫu nhiên' },
+  { value: 'all_random', label: 'Đề ngẫu nhiên (all_random)' },
   { value: 'qmv_vpa_spring_accumulation', label: 'S1/S8: Cạn cung & Spring' },
   { value: 'qmv_bb15_trend_pullback', label: 'S3/S7: BB(15,2) & Mây V7' },
   { value: 'pa_medio_pullback_choch', label: 'S9: Medio Keylevel CHoCH' },
-  { value: 'unified_tam_hop_123bo', label: 'S10: Tam Hợp 123BO' },
+  { value: 'unified_tam_hop_123bo', label: 'Sumi v4 · S10: Tam Hợp 123BO' },
   { value: 'distribution_trap_defense', label: 'Phòng thủ Đỉnh / Upthrust' },
 ] as const
 

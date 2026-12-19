@@ -51,6 +51,7 @@ export const CommandPaletteModal: React.FC = () => {
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
   const toggleTheme = useWorkspaceStore((s) => s.toggleTheme)
   const setIndicatorsModalOpen = useWorkspaceStore((s) => s.setIndicatorsModalOpen)
+  const applyIndicatorTemplate = useWorkspaceStore((s) => s.applyIndicatorTemplate)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
   const setRightTab = useWorkspaceStore((s) => s.setRightTab)
@@ -96,7 +97,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-mode-pro',
         category: 'Đồng Hành v3.4',
         title: 'Chuyển sang Chế Độ 📈 Supercharts Chuyên Sâu',
-        subtitle: 'Mở đầy đủ đa biểu đồ, 39 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO',
+        subtitle: 'Mở đầy đủ đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO',
         keywords: 'pro supercharts chuyen sau phan tich ky thuat',
         run: () => {
           close()
@@ -166,11 +167,31 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-kt01-export',
         category: 'Yumeko KT01',
         title: 'Xuất gói bằng chứng kỹ thuật KT01 (SHA-256)',
-        subtitle: 'Chốt TechnicalEvidenceBundleV1 + đồng bộ Yumeko dropzone',
+        subtitle: 'Chốt TechnicalEvidenceBundleV1 + KT01 Doraemi sync (kt01_verdicts, một chiều)',
         keywords: 'yumeko kt01 verdict export sha256',
         run: () => {
           close()
           void exportActiveKt01Verdict(true)
+        },
+      },
+      {
+        id: 'cmd-template-sumi-v4-t0',
+        category: 'Biểu đồ',
+        title: 'Bật mẫu T0 · Chuẩn Sumi v4 (1 chạm)',
+        subtitle: 'Zero-Config Signature: SUMI_V4_PA_STRUCTURE + SUMI_V4_FLOW_PULSE (M1/M2/M3, Flip-Zone, VP60)',
+        keywords: 't0 sumi v4 template chuan zero config signature flip zone vp60 m1 m2 m3',
+        run: () => {
+          close()
+          applyIndicatorTemplate({
+            id: 'builtin_sumi_v4_t0',
+            name: 'T0 · Chuẩn Sumi v4',
+            description: 'SUMI_V4_PA_STRUCTURE + SUMI_V4_FLOW_PULSE',
+            indicators: [
+              { id: 't0_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+              { id: 't0_fp', name: 'SUMI_V4_FLOW_PULSE', paneId: 'pane_sumi_v4_flow', isMain: false, calcParams: [], visible: true },
+            ],
+            updatedAtMs: Date.now(),
+          })
         },
       },
       {
@@ -602,7 +623,7 @@ export const CommandPaletteModal: React.FC = () => {
           style={{ borderTop: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}
         >
           <span>Mẹo: Gõ &gt; để lọc riêng câu lệnh · ↑↓ di chuyển · Enter thực thi</span>
-          <span>Sumi v3.0 Command Palette</span>
+          <span>Sumi v4.3.1 Command Palette</span>
         </div>
       </div>
     </dialog>
