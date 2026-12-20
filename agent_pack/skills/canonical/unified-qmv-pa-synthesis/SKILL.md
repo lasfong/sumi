@@ -19,10 +19,11 @@ triggers: ["sumi v4", "phễu 2 bước", "M1", "M2", "M3", "flip-zone", "VP60",
   - `TienKhoe | TienDuyTri`, `em03 >= -0.05`, `!retailFomoVeto` (`mpicpV4 < 82`).
 - Xếp hạng theo `priorityScore` (`0..100`) trên rổ `PIT DT1/DT2` sạch `U6`.
 
-## 2. Bản Đồ Chiến Thuật 5 Pha (`0 / 2 / 4 / 6 Slot × 12.5% NAV`)
+## 2. Bản Đồ Chiến Thuật 5 Pha (`Phase 1–5 · 0 / 2 / 4 / 6 Slot × 12.5% NAV`)
 
-- Pha 0–3: `0 / 2 / 4 / 6 Slot` theo sức khỏe `VNINDEX`.
-- `Phase 4 · U7`: khi `RS20 < 0%` (yếu hơn `VNINDEX`) -> khóa mua mới, chỉ quản trị vị thế.
+- `Phase 1` (`0→2 Slot` Phục hồi sớm rời đáy) · `Phase 2` (`4 Slot` Mở rộng chọn lọc) · `Phase 3` (`6 Slot` Đại sóng đồng thuận).
+- `Phase 4 · U7` (`0..2 Slot` Đi ngang kéo trụ phân hóa): khóa mã yếu `RS20 < 0%` so với `VNINDEX`.
+- `Phase 5` (`0 Slot` Cơ sở · Phân phối / Downtrend dưới `SMA50`): ưu tiên thoát chủ động & `S11 SHORT (T+0)`.
 - Trần tuyệt đối `20% NAV` mỗi mã; thực tế `1 Full Slot = 12.5% NAV`.
 
 ## M1 · Quan Sát Nền (`WatchM1Support` ↔ Signal 1–2)

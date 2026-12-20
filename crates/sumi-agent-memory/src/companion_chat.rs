@@ -211,8 +211,11 @@ pub fn extract_vn_ticker_token_for_intent(
     )
 }
 
-/// Real listed VN tickers whose names collide with trading-concept jargon (`HVN`, `TMC`, `VPA`, `VPS`).
-pub const AMBIGUOUS_CONCEPT_VN_TICKERS: &[&str] = &["HVN", "TMC", "VPA", "VPS"];
+/// Real listed VN tickers whose names collide with trading-concept / tool jargon.
+pub const AMBIGUOUS_CONCEPT_VN_TICKERS: &[&str] = &[
+    "HVN", "TMC", "VPA", "VPS", "DT4", "BBS", "VMA", "VSA", "ICT", "SMC", "AMD", "DNA", "PRO",
+    "APP", "TAB", "API", "CLI", "LLM",
+];
 
 fn fold_has_word(folded: &str, word: &str) -> bool {
     folded
@@ -232,14 +235,9 @@ fn is_concept_or_feature_question(f: &str) -> bool {
         "hoat dong the nao",
         "bat chi bao nao",
     ];
-    const TOPICS: &[&str] = &[
+    const PHRASE_TOPICS: &[&str] = &[
         "flip-zone",
         "flip zone",
-        "vp60",
-        "lvn",
-        "hvn",
-        "tmc",
-        "vpa",
         "action ruler",
         "thuoc r:r",
         "lop phu sumi v4",
@@ -248,18 +246,23 @@ fn is_concept_or_feature_question(f: &str) -> bool {
         "plugin 3 ro",
         "3 ro qmv",
         "phap y bctc",
-        "beneish",
-        "dechow",
-        "altman",
         "minority leakage",
         "ulcer index",
         "martin ratio",
-        "cvar",
+        "fox dna",
+    ];
+    const WORD_TOPICS: &[&str] = &[
+        "vp60", "lvn", "hvn", "tmc", "vpa", "beneish", "dechow", "altman", "cvar", "bbs", "vsa",
+        "ict", "smc", "dna", "api", "cli", "llm", "app", "tab",
     ];
     let has_cue = CUES.iter().any(|c| f.contains(c));
     let m_code_topic = f.contains("diem mua")
         && (fold_has_word(f, "m1") || fold_has_word(f, "m2") || fold_has_word(f, "m3"));
-    if has_cue && (m_code_topic || TOPICS.iter().any(|t| f.contains(t))) {
+    if has_cue
+        && (m_code_topic
+            || PHRASE_TOPICS.iter().any(|t| f.contains(t))
+            || WORD_TOPICS.iter().any(|t| fold_has_word(f, t)))
+    {
         return true;
     }
     // Brokerage-account / money-transfer phrasing that merely contains a broker-like code (`VPS`).
@@ -267,6 +270,196 @@ fn is_concept_or_feature_question(f: &str) -> bool {
         || f.contains("nap tien")
         || f.contains("rut tien")
         || f.contains("tai khoan vps")
+}
+
+/// Layer-3 Pass-3 disambiguation for [`AMBIGUOUS_CONCEPT_VN_TICKERS`]: blocks indicator / broker /
+/// tool-concept hijack while keeping real stock queries (`"Phân tích HVN"`, `"mua VPA"`, `"mua BBS"`)
+/// resolvable. (Pass 1 `EXCHANGE:SYM` and Pass 2 `"mã <SYM>"` / `"cổ phiếu <SYM>"` bypass this.)
+fn should_suppress_ambiguous_bare_ticker(
+    folded_prompt: &str,
+    folded_words: &[String],
+    idx: usize,
+    up: &str,
+) -> bool {
+    if !AMBIGUOUS_CONCEPT_VN_TICKERS.contains(&up) {
+        return false;
+    }
+    let f = folded_prompt;
+    let general_concept_cue = f.contains("la gi")
+        || f.contains("nghia la")
+        || f.contains("y nghia")
+        || f.contains("giai thich")
+        || f.contains("phan biet")
+        || f.contains("cach doc")
+        || f.contains("hoat dong the nao")
+        || f.contains("bat chi bao");
+    if general_concept_cue {
+        return true;
+    }
+    let specific_concept_cue = match up {
+        "HVN" => {
+            fold_has_word(f, "lvn")
+                || fold_has_word(f, "poc")
+                || fold_has_word(f, "vah")
+                || fold_has_word(f, "val")
+                || f.contains("vp60")
+                || f.contains("vung hvn")
+                || f.contains("nut hvn")
+                || f.contains("can hvn")
+                || f.contains("ke hvn")
+                || f.contains("cum hvn")
+        }
+        "TMC" => {
+            f.contains("tma")
+                || f.contains("dspi")
+                || f.contains("em03")
+                || f.contains("hop tien")
+                || f.contains("chi bao")
+        }
+        "VPA" => {
+            f.contains("nen ghep")
+                || f.contains("tiet cung")
+                || f.contains("can cung")
+                || f.contains("no luc")
+                || f.contains("chi bao")
+                || f.contains("khoi luong")
+        }
+        "VPS" => {
+            f.contains("tai khoan")
+                || f.contains("ctck")
+                || f.contains("app vps")
+                || f.contains("chuyen tien")
+                || f.contains("nap tien")
+                || f.contains("rut tien")
+                || f.contains("smartone")
+        }
+        "DT4" => {
+            f.contains("tang dt")
+                || fold_has_word(f, "dt1")
+                || fold_has_word(f, "dt2")
+                || fold_has_word(f, "dt3")
+                || f.contains("phan tang")
+        }
+        "BBS" => {
+            f.contains("do rong")
+                || f.contains("breadth")
+                || f.contains("bbs20")
+                || f.contains("bbs50")
+                || f.contains("bbs200")
+                || f.contains("thi truong")
+                || f.contains("9 bong")
+                || f.contains("9 qua bong")
+                || f.contains("chi bao")
+        }
+        "VMA" => {
+            f.contains("chi bao")
+                || f.contains("trung binh")
+                || f.contains("duong vma")
+                || f.contains("volume")
+        }
+        "VSA" => {
+            f.contains("wyckoff")
+                || f.contains("tiet cung")
+                || f.contains("can cung")
+                || f.contains("chi bao")
+                || f.contains("phuong phap")
+                || f.contains("do rong")
+                || fold_has_word(f, "ict")
+                || fold_has_word(f, "smc")
+                || f.contains("fox dna")
+                || f.contains("phan tich vsa")
+        }
+        "ICT" | "SMC" => {
+            f.contains("fvg")
+                || fold_has_word(f, "bos")
+                || f.contains("choch")
+                || f.contains("order block")
+                || f.contains("smart money")
+                || f.contains("cau truc")
+                || f.contains("phuong phap")
+                || fold_has_word(f, "vsa")
+                || fold_has_word(f, "smc")
+                || f.contains("fox dna")
+                || f.contains("15:05")
+                || f.contains("utc")
+                || f.contains("phan tich ict")
+                || f.contains("phan tich smc")
+        }
+        "DNA" => {
+            f.contains("fox dna")
+                || f.contains("hanh vi")
+                || f.contains("layer 1b")
+                || f.contains("dac tinh")
+                || f.contains("do rong")
+        }
+        "AMD" => {
+            f.contains("tich luy")
+                || f.contains("manipulation")
+                || f.contains("distribution")
+                || f.contains("power of 3")
+                || f.contains("po3")
+        }
+        "PRO" | "APP" | "TAB" | "API" | "CLI" | "LLM" => {
+            f.contains("che do")
+                || f.contains("sumi")
+                || f.contains("yumeko")
+                || f.contains("giao dien")
+                || f.contains("dong hanh")
+                || f.contains("chuyen sau")
+                || f.contains("mcp")
+                || f.contains("acp")
+                || f.contains("terminal")
+                || f.contains("mo hinh")
+                || f.contains("cong cu")
+        }
+        _ => false,
+    };
+    if specific_concept_cue {
+        return true;
+    }
+    // For heavy tech/indicator acronyms, require an explicit trade verb directly preceding the token
+    // in Pass 3 (Pass 1 `EXCHANGE:SYM` and Pass 2 `"mã <SYM>"` / `"cổ phiếu <SYM>"` always pass).
+    if matches!(
+        up,
+        "DT4"
+            | "BBS"
+            | "VMA"
+            | "VSA"
+            | "ICT"
+            | "SMC"
+            | "AMD"
+            | "DNA"
+            | "PRO"
+            | "APP"
+            | "TAB"
+            | "API"
+            | "CLI"
+            | "LLM"
+    ) {
+        let prev1 = idx
+            .checked_sub(1)
+            .and_then(|i| folded_words.get(i))
+            .map(String::as_str);
+        let prev2 = idx
+            .checked_sub(2)
+            .and_then(|i| folded_words.get(i))
+            .map(String::as_str);
+        let has_direct_trade_cue = matches!(
+            prev1,
+            Some("mua" | "ban" | "giu" | "gia" | "kep" | "chot" | "cam" | "nam" | "chart" | "soi")
+        ) || matches!(
+            prev2.zip(prev1),
+            Some(
+                ("do", "thi")
+                    | ("chieu", "mua")
+                    | ("chieu", "ban")
+                    | ("diem", "mua")
+                    | ("cat", "lo")
+            )
+        );
+        return !has_direct_trade_cue;
+    }
+    false
 }
 
 fn extract_vn_ticker_token_impl(
@@ -334,12 +527,13 @@ fn extract_vn_ticker_token_impl(
     }
 
     // Pass 2: Explicit Vietnamese context `"mã <SYM>"` or `"cổ phiếu <SYM>"` (supports `"mã vnd"`, `"mã hpg"`)
+    let folded_prompt = fold_vn_ascii(user_prompt);
     let raw_words: Vec<&str> = user_prompt
         .split(|c: char| {
             c.is_whitespace()
                 || matches!(
                     c,
-                    ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`'
+                    ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`' | '/' | '*'
                 )
         })
         .filter(|s| !s.is_empty())
@@ -373,7 +567,7 @@ fn extract_vn_ticker_token_impl(
 
     // Pass 3: Standalone uppercase 3-char tickers (including alphanumeric `PC1`, `NT2`, `C4G`, `LPB`),
     // ETFs (`E1VFVN30`, `FUEVFVND`), CWs (`CFPT2401`), or unambiguous lowercase tickers (`hpg`, `fpt`, `ssi`, `pc1`).
-    for raw_word in &raw_words {
+    for (idx, raw_word) in raw_words.iter().enumerate() {
         if !raw_word.is_ascii() {
             continue;
         }
@@ -390,6 +584,7 @@ fn extract_vn_ticker_token_impl(
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             || IGNORE_UPPER.contains(&up.as_str())
             || is_rule_or_playbook_code(&up)
+            || should_suppress_ambiguous_bare_ticker(&folded_prompt, &folded_words, idx, &up)
         {
             continue;
         }
@@ -409,6 +604,94 @@ fn extract_vn_ticker_token_impl(
         }
     }
     None
+}
+
+/// Extracts ALL distinct VN ticker tokens from a full user sentence in order of appearance,
+/// preserving Pass-2 Vietnamese markers (`"mã M10"`, `"mã S99"`) and Layer-3 concept suppression.
+fn extract_all_vn_ticker_tokens(user_prompt: &str, keep_exchange_prefix: bool) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, tk: String| {
+        let bare = tk.split(':').next_back().unwrap_or(&tk).to_owned();
+        if !list
+            .iter()
+            .any(|ex| ex.split(':').next_back().unwrap_or(ex) == bare)
+        {
+            list.push(tk);
+        }
+    };
+
+    let folded_prompt = fold_vn_ascii(user_prompt);
+    let raw_words: Vec<&str> = user_prompt
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`' | '/' | '*'
+                )
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let folded_words: Vec<String> = raw_words.iter().map(|w| fold_vn_ascii(w)).collect();
+
+    for (idx, raw_word) in raw_words.iter().enumerate() {
+        // 1. Explicit `EXCHANGE:SYMBOL`
+        if let Some((ex, right)) = raw_word.split_once(':') {
+            let ex_up = ex.to_ascii_uppercase();
+            let sym_up = right.to_ascii_uppercase();
+            if matches!(ex_up.as_str(), "HOSE" | "HNX" | "UPCOM" | "INDEX")
+                && (3..=10).contains(&sym_up.len())
+                && sym_up.as_bytes()[0].is_ascii_uppercase()
+                && sym_up.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                let tk = if keep_exchange_prefix {
+                    format!("{ex_up}:{sym_up}")
+                } else {
+                    sym_up
+                };
+                push_unique(&mut found, tk);
+                continue;
+            }
+        }
+        // 2. Explicit `"mã <SYM>"` or `"cổ phiếu <SYM>"` (preserves `M10`, `S99`, `DT4`)
+        let after_marker = (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
+            || (idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu");
+        if after_marker {
+            let phrase =
+                if idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu" {
+                    format!("cổ phiếu {}", raw_word)
+                } else {
+                    format!("mã {}", raw_word)
+                };
+            if let Some(tk) = extract_vn_ticker_token_impl(&phrase, keep_exchange_prefix, false) {
+                push_unique(&mut found, tk);
+                continue;
+            }
+        }
+        // 3. Standalone Pass-3 candidate with full-sentence Layer-3 concept suppression
+        if raw_word.is_ascii() {
+            let up = raw_word.to_ascii_uppercase();
+            if should_suppress_ambiguous_bare_ticker(&folded_prompt, &folded_words, idx, &up) {
+                continue;
+            }
+            if AMBIGUOUS_CONCEPT_VN_TICKERS.contains(&up.as_str()) {
+                let was_all_upper = raw_word
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+                let has_digit = up.bytes().any(|b| b.is_ascii_digit());
+                let has_ascii_vowel = up
+                    .bytes()
+                    .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'));
+                if was_all_upper || has_digit || !has_ascii_vowel {
+                    push_unique(&mut found, up);
+                }
+            } else if let Some(tk) =
+                extract_vn_ticker_token_impl(raw_word, keep_exchange_prefix, true)
+            {
+                push_unique(&mut found, tk);
+            }
+        }
+    }
+    found
 }
 
 /// Extracts an explicit ticker mentioned inside `user_prompt` (falling back to `active_symbol`).
@@ -667,24 +950,7 @@ impl SumiAgentMemoryStore {
                     {
                         continue;
                     }
-                    let mut found_tickers: Vec<String> = Vec::new();
-                    for tok in m.content_markdown.split(|c: char| {
-                        c.is_whitespace()
-                            || matches!(
-                                c,
-                                ',' | '.' | ';' | '?' | '!' | '(' | ')' | '"' | '\'' | '`' | '*'
-                            )
-                    }) {
-                        if let Some(tk) = extract_vn_ticker_token(tok, true) {
-                            let bare = tk.split(':').next_back().unwrap_or(&tk).to_owned();
-                            if !found_tickers
-                                .iter()
-                                .any(|ex| ex.split(':').next_back().unwrap_or(ex) == bare)
-                            {
-                                found_tickers.push(tk);
-                            }
-                        }
-                    }
+                    let mut found_tickers = extract_all_vn_ticker_tokens(&m.content_markdown, true);
                     if found_tickers.len() >= 2 {
                         return found_tickers.remove(1);
                     }
@@ -1188,19 +1454,19 @@ impl SumiAgentMemoryStore {
                 let ws_opt = self.load_cached_personal_portfolio()?;
                 let nav_vnd = ws_opt.as_ref().map_or(500_000_000.0, |w| w.nav_vnd);
                 let cash_vnd = ws_opt.as_ref().map_or(nav_vnd, |w| w.cash_vnd);
-                let probe_budget_vnd =
-                    (nav_vnd * (guard.max_symbol_allocation_pct / 300.0)).min(cash_vnd * 0.95);
+                let slot_pct = guard.max_symbol_allocation_pct.min(12.5);
+                let slot_budget_vnd = (nav_vnd * (slot_pct / 100.0)).min(cash_vnd * 0.95);
 
                 let mut md = format!(
                     "### 🛡️ Còi Gác Cổng Ký Ức Cho Mã `{}` (`{}`)\n\n{}\n\n\
-                     - **Sức mua thật tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **Lô 1 thăm dò (`1/3`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
-                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Keylevel` ngay từ Lô 1; nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
+                     - **Sức mua thật tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **1 Full Slot (`12.5% NAV`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
+                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Flip-Zone` / `Keylevel` ngay từ lệnh vào `M2/M3` (cấm bắt đáy `S2` bằng tiền thật); nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
                     guard.symbol,
                     guard.severity,
                     guard.banner_markdown_vi,
                     nav_vnd / 1_000_000.0,
                     cash_vnd / 1_000_000.0,
-                    probe_budget_vnd / 1_000_000.0,
+                    slot_budget_vnd / 1_000_000.0,
                     guard.max_symbol_allocation_pct
                 );
                 if let Some(wait_px) = guard.recommended_wait_price_vnd {
@@ -1218,7 +1484,7 @@ impl SumiAgentMemoryStore {
                     },
                     CompanionActionChipDto {
                         chip_id: "chip_pro".to_owned(),
-                        label: "📈 Soi Chuyên Sâu 39 Chỉ Báo".to_owned(),
+                        label: "📈 Soi Chuyên Sâu 41 Chỉ Báo".to_owned(),
                         action_kind: "switch_ui_mode".to_owned(),
                         target: Some("pro".to_owned()),
                     },
@@ -2287,6 +2553,36 @@ mod tests {
             )
             .as_deref(),
             Some("HVN")
+        );
+
+        // FINDING-04.2: Layer-3 concept suppression for BBS/VSA/ICT/SMC/DNA/PRO/APP/TAB/API/CLI/LLM
+        for p in [
+            "Xem độ rộng BBS hôm nay",
+            "Xem độ rộng BBS / VSA / Fox DNA",
+            "Phân tích VSA / ICT / SMC / Fox DNA",
+            "Bật chế độ PRO trên APP xem API CLI LLM",
+        ] {
+            assert_eq!(extract_vn_ticker_token(p, true), None, "{p}");
+        }
+        // Real stock lookups for newly added HNX/UPCOM ambiguous tickers
+        for (p, want) in [
+            ("mua BBS", "HNX:BBS"),
+            ("cổ phiếu VSA", "HNX:VSA"),
+            ("mã API", "HNX:API"),
+            ("mã DNA", "UPCOM:DNA"),
+            ("mã DT4", "UPCOM:DT4"),
+            ("mã APP", "UPCOM:APP"),
+            ("mã LLM", "UPCOM:LLM"),
+            ("mã PRO", "UPCOM:PRO"),
+            ("mã TAB", "UPCOM:TAB"),
+            ("mã VMA", "UPCOM:VMA"),
+        ] {
+            assert_eq!(resolve(p), want, "{p}");
+        }
+        // Full-sentence multi-ticker extraction preserves `"mã M10"` & `"mã S99"`
+        assert_eq!(
+            extract_all_vn_ticker_tokens("So sánh mã M10 và mã S99", true),
+            vec!["M10".to_owned(), "S99".to_owned()]
         );
     }
 }

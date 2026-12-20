@@ -111,7 +111,7 @@ $QmvDocsSrcDir = Join-Path $RepoRoot "docs\qmv_research"
 if (Test-Path $QmvDocsSrcDir) {
     $StageQmvDir = Join-Path $StageDir "docs\qmv_research"
     New-Item -ItemType Directory -Path $StageQmvDir -Force | Out-Null
-    Copy-Item (Join-Path $QmvDocsSrcDir "*.md") $StageQmvDir -Force -ErrorAction SilentlyContinue
+    Copy-Item -Path (Join-Path $QmvDocsSrcDir "*") -Destination $StageQmvDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $IconIco = Join-Path $RepoRoot "crates\sumi-desktop\icons\icon.ico"

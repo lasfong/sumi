@@ -482,6 +482,8 @@ where
 
     let (expected_session_date, expected_session_ms) =
         latest_expected_vn_trading_session_ms(now_ms);
+    let expected_close_1505_ict_ms = vn_session_close_1505_ict_ms(expected_session_ms);
+    let expected_post_close_ready = now_ms >= expected_close_1505_ict_ms;
 
     // 1. Master Clock First: `HOSE:VNINDEX`, `HOSE:VN30`, `HNX:HNXINDEX`, `UPCOM:UPCOMINDEX`, `HNX:VN30F1!`
     //    (`Adjustment::Splits`, plus symmetric `Adjustment::Unadjusted` mirror for `HNX:VN30F1!`).
@@ -512,37 +514,61 @@ where
     });
 
     let store = service.store().clone();
-    let (deep_master_indices, delta_master_indices, full_shallow_master_indices) =
-        tokio::task::spawn_blocking({
-            let st = store.clone();
-            let all_idx = master_indices.clone();
-            move || {
-                let mut deep = Vec::new();
-                let mut delta = Vec::new();
-                let mut full_shallow = Vec::new();
-                for sk in all_idx {
-                    let meta = st
-                        .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))
+    let (
+        deep_master_indices,
+        delta_master_indices,
+        full_shallow_master_indices,
+        vnindex_already_finalized,
+    ) = tokio::task::spawn_blocking({
+        let st = store.clone();
+        let all_idx = master_indices.clone();
+        move || {
+            let mut deep = Vec::new();
+            let mut delta = Vec::new();
+            let mut full_shallow = Vec::new();
+            let mut vnindex_finalized = false;
+            for sk in all_idx {
+                let meta = st
+                    .series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Splits))
+                    .ok()
+                    .flatten();
+                let vn30f_unadj_ok = if sk.symbol.eq_ignore_ascii_case("VN30F1!") {
+                    st.series_meta(&SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted))
                         .ok()
-                        .flatten();
-                    match meta {
-                        None => deep.push(sk),
-                        Some(m) if m.bar_count < 1_000 && !m.reached_start => deep.push(sk),
-                        Some(m)
-                            if m.bar_count >= 1_000
-                                && count_missing_vn_sessions(m.latest_ms, expected_session_ms)
-                                    <= 5 =>
-                        {
-                            delta.push(sk);
+                        .flatten()
+                        .is_some_and(|u| u.latest_ms == expected_session_ms)
+                } else {
+                    true
+                };
+                match meta {
+                    None => deep.push(sk),
+                    Some(m) if m.bar_count < 1_000 && !m.reached_start => deep.push(sk),
+                    Some(m)
+                        if expected_post_close_ready
+                            && m.latest_ms == expected_session_ms
+                            && m.updated_at_ms >= expected_close_1505_ict_ms
+                            && m.source == "tradingview"
+                            && vn30f_unadj_ok =>
+                    {
+                        // Already finalized post-15:05 ICT for `expected_session_ms` -> 0 WS calls!
+                        if sk.symbol == "VNINDEX" {
+                            vnindex_finalized = true;
                         }
-                        Some(_) => full_shallow.push(sk),
                     }
+                    Some(m)
+                        if m.bar_count >= 1_000
+                            && count_missing_vn_sessions(m.latest_ms, expected_session_ms) <= 5 =>
+                    {
+                        delta.push(sk);
+                    }
+                    Some(_) => full_shallow.push(sk),
                 }
-                (deep, delta, full_shallow)
             }
-        })
-        .await
-        .unwrap_or_else(|_| (master_indices.clone(), Vec::new(), Vec::new()));
+            (deep, delta, full_shallow, vnindex_finalized)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| (master_indices.clone(), Vec::new(), Vec::new(), false));
 
     let mut master_batch = crate::types::BatchBarsResult {
         successful: Vec::new(),
@@ -552,75 +578,97 @@ where
     let mut pending_delta = delta_master_indices;
     let mut pending_full_shallow = full_shallow_master_indices;
     let mut pending_deep = deep_master_indices;
-    for attempt in 0..3_usize {
-        master_batch.failed.clear();
-        if !pending_delta.is_empty() {
-            let b = service
-                .sync_delta_batch_with_overlap_guard(
-                    &pending_delta,
-                    Interval::D1,
-                    Adjustment::Splits,
-                    10,
-                    num_bars.max(300),
-                )
-                .await;
-            master_batch.successful.extend(b.successful);
-            master_batch.failed.extend(b.failed);
-            master_batch.elapsed_ms += b.elapsed_ms;
+    if !pending_delta.is_empty() || !pending_full_shallow.is_empty() || !pending_deep.is_empty() {
+        for attempt in 0..3_usize {
+            master_batch.failed.clear();
+            if !pending_delta.is_empty() {
+                let b = service
+                    .sync_delta_batch_with_overlap_guard(
+                        &pending_delta,
+                        Interval::D1,
+                        Adjustment::Splits,
+                        10,
+                        num_bars.max(300),
+                    )
+                    .await;
+                master_batch.successful.extend(b.successful);
+                master_batch.failed.extend(b.failed);
+                master_batch.elapsed_ms += b.elapsed_ms;
+            }
+            if !pending_full_shallow.is_empty() {
+                let b = service
+                    .sync_batch(
+                        &pending_full_shallow,
+                        Interval::D1,
+                        Adjustment::Splits,
+                        num_bars,
+                    )
+                    .await;
+                master_batch.successful.extend(b.successful);
+                master_batch.failed.extend(b.failed);
+                master_batch.elapsed_ms += b.elapsed_ms;
+            }
+            if !pending_deep.is_empty() {
+                let deep_bars = 4_500_usize.max(num_bars);
+                let b = service
+                    .sync_batch(&pending_deep, Interval::D1, Adjustment::Splits, deep_bars)
+                    .await;
+                master_batch.successful.extend(b.successful);
+                master_batch.failed.extend(b.failed);
+                master_batch.elapsed_ms += b.elapsed_ms;
+            }
+            let vnindex_ok = vnindex_already_finalized
+                || master_batch
+                    .successful
+                    .iter()
+                    .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
+            let only_transport = !master_batch.failed.is_empty()
+                && master_batch
+                    .failed
+                    .iter()
+                    .all(|(_, m)| crate::error::is_transport_failure_text(m));
+            if vnindex_ok || !only_transport || attempt == 2 {
+                break;
+            }
+            let done: std::collections::HashSet<String> = master_batch
+                .successful
+                .iter()
+                .map(|(k, _)| k.ticker())
+                .collect();
+            pending_delta.retain(|k| !done.contains(&k.ticker()));
+            pending_full_shallow.retain(|k| !done.contains(&k.ticker()));
+            pending_deep.retain(|k| !done.contains(&k.ticker()));
+            tokio::time::sleep(wake_backoff(attempt)).await;
         }
-        if !pending_full_shallow.is_empty() {
-            let b = service
-                .sync_batch(
-                    &pending_full_shallow,
-                    Interval::D1,
-                    Adjustment::Splits,
-                    num_bars,
-                )
-                .await;
-            master_batch.successful.extend(b.successful);
-            master_batch.failed.extend(b.failed);
-            master_batch.elapsed_ms += b.elapsed_ms;
-        }
-        if !pending_deep.is_empty() {
-            let deep_bars = 4_500_usize.max(num_bars);
-            let b = service
-                .sync_batch(&pending_deep, Interval::D1, Adjustment::Splits, deep_bars)
-                .await;
-            master_batch.successful.extend(b.successful);
-            master_batch.failed.extend(b.failed);
-            master_batch.elapsed_ms += b.elapsed_ms;
-        }
-        let vnindex_ok = master_batch
+    }
+    let master_clock_synced = vnindex_already_finalized
+        || master_batch
             .successful
             .iter()
             .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
-        let only_transport = !master_batch.failed.is_empty()
-            && master_batch
-                .failed
-                .iter()
-                .all(|(_, m)| crate::error::is_transport_failure_text(m));
-        if vnindex_ok || !only_transport || attempt == 2 {
-            break;
-        }
-        let done: std::collections::HashSet<String> = master_batch
-            .successful
-            .iter()
-            .map(|(k, _)| k.ticker())
-            .collect();
-        pending_delta.retain(|k| !done.contains(&k.ticker()));
-        pending_full_shallow.retain(|k| !done.contains(&k.ticker()));
-        pending_deep.retain(|k| !done.contains(&k.ticker()));
-        tokio::time::sleep(wake_backoff(attempt)).await;
-    }
-    if master_batch.successful.is_empty() && !master_batch.failed.is_empty() {
+    if !master_clock_synced && !master_batch.failed.is_empty() {
         return Err(DataError::Offline(
             "master_clock unreachable after 3 retries".into(),
         ));
     }
-    let master_clock_synced = master_batch
-        .successful
-        .iter()
-        .any(|(k, b)| k.symbol == "VNINDEX" && !b.is_empty());
+    if expected_post_close_ready && !master_batch.successful.is_empty() {
+        let master_stamp_keys: Vec<SeriesKey> = master_batch
+            .successful
+            .iter()
+            .filter(|(_, b)| {
+                b.last()
+                    .is_some_and(|bar| bar.timestamp >= expected_session_ms)
+            })
+            .map(|(k, _)| SeriesKey::new(k, Interval::D1, Adjustment::Splits))
+            .collect();
+        if !master_stamp_keys.is_empty() {
+            let st_m = store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                st_m.stamp_series_meta_checked_at_ms_batch(&master_stamp_keys, now_ms)
+            })
+            .await;
+        }
+    }
     if let Some((vn30f_key, vn30f_bars)) = master_batch
         .successful
         .iter()
@@ -821,14 +869,14 @@ where
 
                 let s_already_checked_0vol = post_close_1505_ready
                     && s_missing.is_some_and(|m| m >= 1)
-                    && s_meta_full
-                        .as_ref()
-                        .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
+                    && s_meta_full.as_ref().is_some_and(|m| {
+                        m.source == "tradingview" && m.updated_at_ms >= target_close_1505_ict_ms
+                    });
                 let u_already_checked_0vol = post_close_1505_ready
                     && u_missing.is_some_and(|m| m >= 1)
-                    && u_meta_full
-                        .as_ref()
-                        .is_some_and(|m| m.updated_at_ms >= target_close_1505_ict_ms);
+                    && u_meta_full.as_ref().is_some_and(|m| {
+                        m.source == "tradingview" && m.updated_at_ms >= target_close_1505_ict_ms
+                    });
 
                 let s_intraday_unfinalized = post_close_1505_ready
                     && s_missing == Some(0)
@@ -1578,7 +1626,6 @@ mod tests {
         store
             .bulk_import_series_and_symbols(&seed_batches, &seed_syms, true)
             .unwrap();
-        store.test_backdate_series_meta_updated_at(0);
 
         let provider = Arc::new(MockEodProvider {
             calls: Mutex::new(Vec::new()),
@@ -1662,7 +1709,6 @@ mod tests {
         store
             .bulk_import_series_and_symbols(&batches, &syms, true)
             .unwrap();
-        store.test_backdate_series_meta_updated_at(0);
 
         let provider = Arc::new(MockEodProvider {
             calls: Mutex::new(Vec::new()),
@@ -2656,5 +2702,191 @@ mod wake_resilience_tests {
             "symbol not found: UPCOM:BPW"
         )));
         assert_eq!(wake_backoff(0), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn finding01_master_clock_short_circuits_post_close_and_forward_backfill_preserves_updated_at()
+     {
+        use crate::cache_service::{CachePolicy, MarketDataService};
+        use crate::provider::{BarSubscription, MarketDataProvider, QuoteSubscription};
+        use crate::types::{BatchBarsResult, HistoryFetchOutput, OhlcvBar, SymbolSearchResult};
+        use async_trait::async_trait;
+        use std::sync::{Arc, Mutex};
+
+        struct CountingProvider {
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl MarketDataProvider for CountingProvider {
+            async fn search_symbols(
+                &self,
+                _q: &str,
+                _ex: Option<&str>,
+                _lim: usize,
+            ) -> Result<Vec<SymbolSearchResult>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_symbol(&self, symbol: &SymbolKey) -> Result<ResolvedSymbol> {
+                Ok(ResolvedSymbol::from_cafef_vn_ticker(
+                    &symbol.exchange,
+                    &symbol.symbol,
+                    false,
+                ))
+            }
+            async fn fetch_history(
+                &self,
+                _key: &SeriesKey,
+                _count: usize,
+                _from_ms: Option<i64>,
+            ) -> Result<HistoryFetchOutput> {
+                Err(DataError::Offline("unused".into()))
+            }
+            async fn fetch_history_batch(
+                &self,
+                symbols: &[SymbolKey],
+                _interval: Interval,
+                _adjustment: Adjustment,
+                _num_bars: usize,
+            ) -> BatchBarsResult {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(symbols.iter().map(SymbolKey::ticker).collect());
+                BatchBarsResult {
+                    successful: Vec::new(),
+                    failed: Vec::new(),
+                    elapsed_ms: 0,
+                }
+            }
+            async fn subscribe_bars(&self, _key: SeriesKey) -> Result<BarSubscription> {
+                Err(DataError::Offline("unused".into()))
+            }
+            async fn subscribe_quotes(
+                &self,
+                _symbols: Vec<SymbolKey>,
+            ) -> Result<QuoteSubscription> {
+                Err(DataError::Offline("unused".into()))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("finding01.db")).unwrap();
+
+        let wed_ms = sumi_core::data::days_from_civil(2026, 12, 16) * 86_400_000;
+        let close_1505_ms = vn_session_close_1505_ict_ms(wed_ms);
+        let post_close_ms = close_1505_ms + 30 * 60_000;
+
+        // 1. Seed all 5 master indices finalized at `wed_ms` + `updated_at_ms >= close_1505_ms`
+        let mut batches = Vec::new();
+        let mut syms = Vec::new();
+        for (ex, sym) in [
+            ("HOSE", "VNINDEX"),
+            ("HOSE", "VN30"),
+            ("HNX", "HNXINDEX"),
+            ("UPCOM", "UPCOMINDEX"),
+            ("HNX", "VN30F1!"),
+        ] {
+            let sk = SymbolKey::new(ex, sym).unwrap();
+            syms.push(ResolvedSymbol::from_cafef_vn_ticker(ex, sym, true));
+            let bar = vec![OhlcvBar::new(
+                wed_ms,
+                1200.0,
+                1210.0,
+                1190.0,
+                1205.0,
+                1_000_000.0,
+            )];
+            batches.push((
+                SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                bar.clone(),
+                "tradingview".to_owned(),
+            ));
+            if sym == "VN30F1!" {
+                batches.push((
+                    SeriesKey::new(&sk, Interval::D1, Adjustment::Unadjusted),
+                    bar,
+                    "tradingview".to_owned(),
+                ));
+            }
+        }
+        store
+            .bulk_import_series_and_symbols(&batches, &syms, true)
+            .unwrap();
+        let all_keys: Vec<SeriesKey> = batches.iter().map(|(k, _, _)| k.clone()).collect();
+        store
+            .stamp_series_meta_checked_at_ms_batch(&all_keys, post_close_ms)
+            .unwrap();
+
+        let provider = Arc::new(CountingProvider {
+            calls: Mutex::new(Vec::new()),
+        });
+        let svc =
+            MarketDataService::new(Arc::clone(&provider), store.clone(), CachePolicy::default());
+        let rep = run_vn_eod_sync_pipeline_at_ms(
+            &svc,
+            &EodSyncConfig {
+                include_pit_bctc_check: false,
+                ..EodSyncConfig::default()
+            },
+            post_close_ms + 60_000,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(rep.master_clock_synced);
+        assert!(
+            provider.calls.lock().unwrap().is_empty(),
+            "Post-close finalized master_clock must short-circuit with 0 WS calls!"
+        );
+
+        // 2. Forward backfill with older bars MUST preserve `updated_at_ms` when `latest_ms` does not advance
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap();
+        let fpt_key = SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits);
+        let tue_ms = wed_ms - 86_400_000;
+        let mon_ms = wed_ms - 2 * 86_400_000;
+        store
+            .bulk_import_series_and_symbols(
+                &[(
+                    fpt_key.clone(),
+                    vec![OhlcvBar::new(
+                        tue_ms,
+                        90_000.0,
+                        91_000.0,
+                        89_000.0,
+                        90_500.0,
+                        1_000_000.0,
+                    )],
+                    "cafef_adjusted".to_owned(),
+                )],
+                &[ResolvedSymbol::from_cafef_vn_ticker("HOSE", "FPT", false)],
+                false,
+            )
+            .unwrap();
+        let m_before = store.series_meta(&fpt_key).unwrap().unwrap();
+        assert_eq!(m_before.updated_at_ms, tue_ms);
+        store
+            .upsert_bars_forward_backfill_with_splice_info(
+                &fpt_key,
+                &[OhlcvBar::new(
+                    mon_ms, 89_000.0, 90_000.0, 88_000.0, 89_500.0, 900_000.0,
+                )],
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+        let m_after = store.series_meta(&fpt_key).unwrap().unwrap();
+        assert_eq!(
+            m_after.updated_at_ms, tue_ms,
+            "Forward backfill with older-only bars must preserve updated_at_ms"
+        );
+        // Empty forward backfill setting reached_start must also preserve updated_at_ms
+        store
+            .upsert_bars_forward_backfill_with_splice_info(&fpt_key, &[], "tradingview", Some(true))
+            .unwrap();
+        assert_eq!(
+            store.series_meta(&fpt_key).unwrap().unwrap().updated_at_ms,
+            tue_ms
+        );
     }
 }

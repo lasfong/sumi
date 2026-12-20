@@ -720,7 +720,7 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
                     .await
                 {
                     Ok(fetched) => {
-                        self.persist_fetch(&req.key, &fetched, "tradingview")
+                        self.persist_forward_backfill_fetch(&req.key, &fetched, "tradingview")
                             .await?;
                         let fresh = self.query_cache(&req.key, req.mode, req.limit).await?;
                         let reached = fetched.reached_start_of_history
@@ -1273,12 +1273,40 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
             .await
     }
 
+    async fn persist_forward_backfill_fetch(
+        &self,
+        key: &SeriesKey,
+        fetched: &crate::types::HistoryFetchOutput,
+        source: &str,
+    ) -> Result<()> {
+        self.persist_fetch_inner(
+            key,
+            fetched,
+            source,
+            Some(fetched.reached_start_of_history),
+            true,
+        )
+        .await
+    }
+
     async fn persist_fetch_with_flag(
         &self,
         key: &SeriesKey,
         fetched: &crate::types::HistoryFetchOutput,
         source: &str,
         reached_start: Option<bool>,
+    ) -> Result<()> {
+        self.persist_fetch_inner(key, fetched, source, reached_start, false)
+            .await
+    }
+
+    async fn persist_fetch_inner(
+        &self,
+        key: &SeriesKey,
+        fetched: &crate::types::HistoryFetchOutput,
+        source: &str,
+        reached_start: Option<bool>,
+        is_forward_backfill: bool,
     ) -> Result<()> {
         let store = self.store.clone();
         let key_owned = key.clone();
@@ -1296,8 +1324,16 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
         let sym_for_ram = sym_info.clone();
         let (updated_meta, spliced_history) =
             tokio::task::spawn_blocking(move || -> Result<(Option<SeriesMeta>, bool)> {
-                let (_, spliced) =
-                    store.upsert_bars_with_splice_info(&key_owned, &bars, &src, reached_start)?;
+                let (_, spliced) = if is_forward_backfill {
+                    store.upsert_bars_forward_backfill_with_splice_info(
+                        &key_owned,
+                        &bars,
+                        &src,
+                        reached_start,
+                    )?
+                } else {
+                    store.upsert_bars_with_splice_info(&key_owned, &bars, &src, reached_start)?
+                };
                 if let Some(info) = sym_info {
                     store.upsert_symbol(&info)?;
                 }

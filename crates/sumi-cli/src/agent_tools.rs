@@ -1336,7 +1336,7 @@ pub fn run_autonomous_dojo_sparring(
 ) -> Result<AutonomousDojoSparringReport, String> {
     let store = open_market_store(market_db_override)
         .ok_or_else(|| "Không mở được sumi_market.db để chạy Dojo Sparring".to_owned())?;
-    let theme = DojoScenarioTheme::from_slug(theme_slug.unwrap_or("pa_medio_pullback_choch"));
+    let theme = DojoScenarioTheme::from_slug(theme_slug.unwrap_or("unified_tam_hop_123bo"));
     let count = scenario_count.clamp(1, 15);
 
     let candidates: Vec<String> = if let Some(tk) = ticker_filter.filter(|s| !s.trim().is_empty()) {
@@ -3353,7 +3353,30 @@ pub fn dispatch_agent_mcp_tool(
                 entry_timestamp: candles.last().map(|c| c.timestamp),
             };
             let plan = compute_trade_plan(&plan_in).map_err(|e| format!("{e:?}"))?;
-            let tranches = compute_qmv_tranche_tickets(&plan);
+            let tranches = if is_sumi_v4 {
+                let qty = if venue.is_vn_cash_equity() {
+                    (plan.planned_quantity / 100.0).floor().max(0.0) * 100.0
+                } else {
+                    plan.planned_quantity.floor().max(0.0)
+                };
+                if qty > 0.0 {
+                    vec![sumi_core::journal::TrancheOrderTicket {
+                        tranche_index: 1,
+                        label_vi: "1 Full Slot · Sumi v4 (12.5% NAV · Lô 100)".to_owned(),
+                        order_type: "LO".to_owned(),
+                        quantity: qty,
+                        trigger_price: plan.snapped_entry,
+                        stop_loss: plan.snapped_stop,
+                        take_profit: plan.snapped_target,
+                        role_note_vi: "Giải ngân 1 Full Slot (12.5% NAV) tại M2 (Vượt Cản LVN) hoặc M3 (Retest Flip-Zone Tiết Cung), SL cứng dưới Flip-Zone / -6% và trần ATO <= +1.5%."
+                            .to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                compute_qmv_tranche_tickets(&plan)
+            };
             let chip = AgentActionChipDto {
                 chip_id: "mcp_draw_chip".to_owned(),
                 kind: "draw_setup_on_chart".to_owned(),
@@ -3534,8 +3557,8 @@ pub fn dispatch_agent_mcp_tool(
                 .unwrap_or(false)
                 && !readonly_mode;
 
-            let wfe_val = wf.wfe_pct.unwrap_or(55.0);
-            let pf_val = wf.stitched_oos_tearsheet.profit_factor.unwrap_or(1.1);
+            let wfe_val = wf.wfe_pct.unwrap_or(0.0);
+            let pf_val = wf.stitched_oos_tearsheet.profit_factor.unwrap_or(0.0);
             let sample_trades = wf.stitched_oos_tearsheet.num_trades;
             let hypothesis_title = format!(
                 "WFO {folds}-Fold {} trên {}",

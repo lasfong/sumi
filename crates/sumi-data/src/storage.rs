@@ -579,14 +579,6 @@ impl SqliteMarketStore {
         })
     }
 
-    /// Test-only: backdates every `series_meta.updated_at_ms` (simulates data not yet re-checked post-close).
-    #[cfg(test)]
-    pub(crate) fn test_backdate_series_meta_updated_at(&self, ms: i64) {
-        if let Ok(c) = self.conn.lock() {
-            let _ = c.execute("UPDATE series_meta SET updated_at_ms = ?1", [ms]);
-        }
-    }
-
     /// `true` for ephemeral `:memory:` stores.
     #[must_use]
     pub fn is_in_memory(&self) -> bool {
@@ -1105,8 +1097,8 @@ impl SqliteMarketStore {
             })
             .collect::<Vec<_>>()
             .join(",\n                ");
-        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
-        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 63072000000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms <= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 63072000000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
         let sql = format!(
             r#"
             INSERT INTO symbol_pit_quarterly_fundamentals (
@@ -1175,7 +1167,8 @@ impl SqliteMarketStore {
             let mut stmt = tx.prepare(
                 r#"
                 UPDATE series_meta
-                SET updated_at_ms = MAX(updated_at_ms, ?5)
+                SET updated_at_ms = MAX(updated_at_ms, ?5),
+                    source = 'tradingview'
                 WHERE exchange = ?1 AND symbol = ?2 AND interval = ?3 AND adjustment = ?4
                 "#,
             )?;
@@ -1203,6 +1196,7 @@ impl SqliteMarketStore {
         &self,
         authoritative_venues: Option<&HashMap<String, String>>,
     ) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         #[inline]
         fn ict_civil_day(ts_ms: i64) -> i64 {
             (ts_ms + 7 * 3_600_000).div_euclid(86_400_000)
@@ -1984,6 +1978,30 @@ impl SqliteMarketStore {
         source: &str,
         reached_start: Option<bool>,
     ) -> Result<(usize, bool)> {
+        self.upsert_bars_with_splice_info_inner(key, bars, source, reached_start, false)
+    }
+
+    /// Upserts historical `BarQueryMode::Forward` scroll-back bars while preserving existing
+    /// `series_meta.updated_at_ms` whenever `latest_ms` does not advance (so scrolling back in
+    /// history after `15:05 ICT` never masquerades as a post-close EOD check).
+    pub fn upsert_bars_forward_backfill_with_splice_info(
+        &self,
+        key: &SeriesKey,
+        bars: &[OhlcvBar],
+        source: &str,
+        reached_start: Option<bool>,
+    ) -> Result<(usize, bool)> {
+        self.upsert_bars_with_splice_info_inner(key, bars, source, reached_start, true)
+    }
+
+    fn upsert_bars_with_splice_info_inner(
+        &self,
+        key: &SeriesKey,
+        bars: &[OhlcvBar],
+        source: &str,
+        reached_start: Option<bool>,
+        preserve_updated_at_when_latest_unchanged: bool,
+    ) -> Result<(usize, bool)> {
         let _write_epoch = WriteEpochGuard;
         if bars.is_empty() {
             if let Some(reached) = reached_start {
@@ -2052,7 +2070,14 @@ impl SqliteMarketStore {
             }
         }
 
-        refresh_series_meta_tx(&tx, key, source, reached_start, now_ms)?;
+        refresh_series_meta_tx(
+            &tx,
+            key,
+            source,
+            reached_start,
+            now_ms,
+            preserve_updated_at_when_latest_unchanged,
+        )?;
         tx.commit()?;
         Ok((bars.len(), spliced_rows > 0))
     }
@@ -2089,6 +2114,7 @@ impl SqliteMarketStore {
         symbols: &[ResolvedSymbol],
         reached_start: bool,
     ) -> Result<(usize, Vec<SeriesKey>)> {
+        let _write_epoch = WriteEpochGuard;
         const CHUNK_SYMBOLS: usize = 25;
 
         let mut conn = self
@@ -2096,6 +2122,7 @@ impl SqliteMarketStore {
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let (_, expected_session_ms) = crate::paths::latest_expected_vn_trading_session_ms(now_ms);
         let mut total_bars = 0_usize;
         let mut spliced_keys = Vec::new();
 
@@ -2341,12 +2368,21 @@ impl SqliteMarketStore {
                         written_this_series += 1;
                     }
                     total_bars = total_bars.saturating_add(written_this_series);
+                    let batch_latest_ms = bars.iter().map(|b| b.timestamp).max().unwrap_or(0);
+                    let meta_updated_at_ms = if effective_source != "tradingview"
+                        || (key.interval == Interval::D1 && batch_latest_ms < expected_session_ms)
+                    {
+                        batch_latest_ms
+                    } else {
+                        now_ms
+                    };
                     refresh_series_meta_tx(
                         &tx,
                         key,
                         effective_source,
                         Some(reached_start),
-                        now_ms,
+                        meta_updated_at_ms,
+                        false,
                     )?;
                 }
             }
@@ -2397,8 +2433,7 @@ impl SqliteMarketStore {
         conn.execute(
             r#"
             UPDATE series_meta
-            SET reached_start = CASE WHEN ?5 THEN 1 ELSE reached_start END,
-                updated_at_ms = ?6
+            SET reached_start = CASE WHEN ?5 THEN 1 ELSE reached_start END
             WHERE exchange = ?1 AND symbol = ?2 AND interval = ?3 AND adjustment = ?4
             "#,
             params![
@@ -2407,7 +2442,6 @@ impl SqliteMarketStore {
                 key.interval.as_str(),
                 key.adjustment.as_str(),
                 reached,
-                chrono::Utc::now().timestamp_millis(),
             ],
         )?;
         Ok(())
@@ -2908,8 +2942,8 @@ impl SqliteMarketStore {
         let canon_ex_map = Self::resolve_canonical_vn_exchange_map_on_conn(&tx)?;
         let mut consolidated_syms = std::collections::HashSet::new();
         let mut count = 0_usize;
-        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
-        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 63072000000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+        let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms <= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 63072000000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
         {
             let sql_15 = format!(
                 r#"
@@ -4355,8 +4389,8 @@ impl SqliteMarketStore {
                     })
                     .collect::<Vec<_>>()
                     .join("\n                       ");
-                let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
-                let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+                let ex_pub_ok = "(symbol_pit_quarterly_fundamentals.published_at_ms IS NOT NULL AND symbol_pit_quarterly_fundamentals.published_at_ms >= symbol_pit_quarterly_fundamentals.period_end_ms + 259200000 AND symbol_pit_quarterly_fundamentals.published_at_ms <= symbol_pit_quarterly_fundamentals.period_end_ms + 63072000000 AND symbol_pit_quarterly_fundamentals.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
+                let inc_pub_ok = "(excluded.published_at_ms IS NOT NULL AND excluded.published_at_ms >= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 259200000 AND excluded.published_at_ms <= COALESCE(excluded.period_end_ms, symbol_pit_quarterly_fundamentals.period_end_ms) + 63072000000 AND excluded.published_at_ms NOT BETWEEN 1575158400000 AND 1575331199999)";
 
                 let sql = format!(
                     r#"
@@ -4770,6 +4804,7 @@ impl SqliteMarketStore {
         &self,
         entries: &[(String, String, Option<String>, Option<String>)],
     ) -> Result<usize> {
+        let _write_epoch = WriteEpochGuard;
         if entries.is_empty() {
             return Ok(0);
         }
@@ -5337,6 +5372,7 @@ fn refresh_series_meta_tx(
     source: &str,
     reached_start: Option<bool>,
     now_ms: i64,
+    preserve_updated_at_when_latest_unchanged: bool,
 ) -> Result<()> {
     let iv = key.interval.as_str();
     let adj = key.adjustment.as_str();
@@ -5359,6 +5395,7 @@ fn refresh_series_meta_tx(
 
     if let Some((earliest_ms, latest_ms, count)) = agg {
         let reached_flag = i64::from(reached_start.unwrap_or(false));
+        let preserve_flag = i64::from(preserve_updated_at_when_latest_unchanged);
         tx.execute(
             r#"
             INSERT INTO series_meta (
@@ -5372,7 +5409,11 @@ fn refresh_series_meta_tx(
                 bar_count     = excluded.bar_count,
                 reached_start = MAX(series_meta.reached_start, excluded.reached_start),
                 source        = excluded.source,
-                updated_at_ms = excluded.updated_at_ms
+                updated_at_ms = CASE
+                    WHEN ?11 != 0 AND excluded.latest_ms <= series_meta.latest_ms
+                    THEN series_meta.updated_at_ms
+                    ELSE excluded.updated_at_ms
+                END
             "#,
             params![
                 &key.exchange,
@@ -5385,6 +5426,7 @@ fn refresh_series_meta_tx(
                 reached_flag,
                 source,
                 now_ms,
+                preserve_flag,
             ],
         )?;
     }

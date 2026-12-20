@@ -161,7 +161,7 @@ fi
 QMV_DOCS_SRC_DIR="${REPO_ROOT}/docs/qmv_research"
 if [[ -d "${QMV_DOCS_SRC_DIR}" ]]; then
   mkdir -p "${STAGE_APP}/Contents/Resources/qmv_research"
-  cp "${QMV_DOCS_SRC_DIR}"/*.md "${STAGE_APP}/Contents/Resources/qmv_research/" 2>/dev/null || true
+  cp -R "${QMV_DOCS_SRC_DIR}/." "${STAGE_APP}/Contents/Resources/qmv_research/" 2>/dev/null || true
 fi
 
 BCTC_SRC_DIR="${REPO_ROOT}/data/raw/bctc"
