@@ -1873,8 +1873,11 @@ fn build_causal_vnindex_macro_map(
 fn resolve_companion_yumeko_bridge_for_memory_db(
     memory_db_path: &std::path::Path,
 ) -> Option<YumekoReadOnlyBridge> {
-    let p_str = memory_db_path.to_string_lossy();
-    let is_temp = p_str.contains("/tmp/") || p_str.contains("/var/folders/");
+    let p_norm = memory_db_path.to_string_lossy().replace('\\', "/");
+    let is_temp = memory_db_path.starts_with(std::env::temp_dir())
+        || p_norm.contains("/tmp/")
+        || p_norm.contains("/var/folders/")
+        || p_norm.to_ascii_lowercase().contains("/appdata/local/temp/");
     if is_temp {
         // 1. Prefer sibling `yumeko-app.sqlite` inside the same TempDir when present
         if let Some(parent) = memory_db_path.parent() {

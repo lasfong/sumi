@@ -72,16 +72,62 @@ try {
 Write-Host "==> [2/4] Building Rust release binaries (sumi-desktop + sumi CLI)..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    cargo build --release --package sumi-desktop --features custom-protocol
-    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-desktop failed" }
-    cargo build --release --package sumi-cli --package sumi-lab
-    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-cli/sumi-lab failed" }
-
     $CargoMetaJson = cargo metadata --format-version=1 --no-deps
     $TargetDir = if ($LASTEXITCODE -eq 0 -and $CargoMetaJson) {
         ($CargoMetaJson | ConvertFrom-Json).target_directory
     } else {
         Join-Path $RepoRoot "target"
+    }
+
+    # Tauri 2 Cargo OUT_DIR ACL & frontendDist freshness self-healing (prevents 0-capability WebView builds)
+    $RelBuildDir = Join-Path $TargetDir "release\build"
+    if (Test-Path $RelBuildDir) {
+        Get-ChildItem -Path $RelBuildDir -Directory -Filter "libsqlite3-sys-*" -ErrorAction SilentlyContinue | ForEach-Object {
+            $OutDir = Join-Path $_.FullName "out"
+            if ((Test-Path $OutDir) -and -not (Test-Path (Join-Path $OutDir "bindgen.rs"))) {
+                Remove-Item (Join-Path $RelBuildDir "libsqlite3-sys-*") -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item (Join-Path $TargetDir "release\.fingerprint\libsqlite3-sys-*") -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Get-ChildItem -Path $RelBuildDir -Directory -Filter "tauri-*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^tauri-[0-9a-f]{16}$' } | ForEach-Object {
+            $OutDir = Join-Path $_.FullName "out"
+            $PermFiles = if (Test-Path $OutDir) { @(Get-ChildItem -Path $OutDir -Filter "tauri-core-*-permission-files" -ErrorAction SilentlyContinue) } else { @() }
+            if ((Test-Path $OutDir) -and ((-not (Test-Path (Join-Path $OutDir "checked_features"))) -or ($PermFiles.Count -eq 0))) {
+                Remove-Item (Join-Path $RelBuildDir "tauri-*") -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item (Join-Path $TargetDir "release\.fingerprint\tauri-*") -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $UiIndex = Join-Path $RepoRoot "ui\dist\index.html"
+        $NeedTauriRebuild = -not (Test-Path (Join-Path $TargetDir "release\sumi-desktop.exe"))
+        Get-ChildItem -Path $RelBuildDir -Directory -Filter "sumi-desktop-*" -ErrorAction SilentlyContinue | ForEach-Object {
+            $OutDir = Join-Path $_.FullName "out"
+            $StampFile = Join-Path $_.FullName "invoked.timestamp"
+            if (Test-Path $OutDir) {
+                if ((-not (Test-Path (Join-Path $OutDir "acl-manifests.json"))) -or (-not (Test-Path (Join-Path $OutDir "capabilities.json")))) {
+                    $NeedTauriRebuild = $true
+                } elseif ((Test-Path $UiIndex) -and (Test-Path $StampFile) -and ((Get-Item $UiIndex).LastWriteTimeUtc -gt (Get-Item $StampFile).LastWriteTimeUtc)) {
+                    $NeedTauriRebuild = $true
+                }
+            }
+        }
+        if ($NeedTauriRebuild) {
+            Remove-Item (Join-Path $RelBuildDir "sumi-desktop-*") -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path $TargetDir "release\.fingerprint\sumi-desktop-*") -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path $TargetDir "release\deps\*sumi_desktop*") -Force -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path $TargetDir "release\sumi-desktop.exe") -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    cargo build --release --package sumi-desktop --features custom-protocol
+    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-desktop failed" }
+    cargo build --release --package sumi-cli --package sumi-lab
+    if ($LASTEXITCODE -ne 0) { throw "cargo build sumi-cli/sumi-lab failed" }
+
+    # Fail-closed Tauri 2 ACL binary verification (`core:event allow-listen` must be embedded)
+    $BuiltDesktopExe = Join-Path $TargetDir "release\sumi-desktop.exe"
+    $ExeAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($BuiltDesktopExe))
+    if (-not $ExeAscii.Contains("allow-listen")) {
+        throw "FATAL: Compiled sumi-desktop.exe is missing embedded Tauri 2 ACL capabilities (allow-listen)!"
     }
 } finally {
     Pop-Location
@@ -139,14 +185,15 @@ $LauncherCmd = @"
 setlocal
 start "" "%~dp0sumi-desktop.exe" %*
 "@
-Set-Content -Path (Join-Path $StageDir "sumi.cmd") -Value $LauncherCmd -Encoding ASCII
+Set-Content -Path (Join-Path $StageDir "sumi-desktop.cmd") -Value $LauncherCmd -Encoding ASCII
 
 $ReadmeWin = @"
 Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi Agent)
 ============================================================================
 - Double-click "sumi-desktop.exe" (or use the "Sumi" Desktop/Start Menu shortcut).
-- Headless CLI & 24-tool MCP server: "sumi.exe" (kept in the same folder).
-- Local data directory: %LOCALAPPDATA%\sumi\data
+- Headless CLI & 24-tool MCP server: "sumi.exe" (in the same folder, unshadowed by .cmd).
+- First-time Clean-Slate Bootstrap: click Database icon -> "Dong Bo Chot Phien 15:05" (auto-fetches ~1,500 VN symbols + multi-year 8-Shard PIT BCTC online).
+- Local data directory: %LOCALAPPDATA%\sumi
 - Local config directory: %APPDATA%\sumi
 - Cross-device sync: Open Database icon -> "Dong Bo Da May" (Doraemi 0-Login or Cloud Folder).
 "@
@@ -161,13 +208,20 @@ if (-not $SkipZip) {
 
 $ActiveExe = Join-Path $StageDir "sumi-desktop.exe"
 if ($InstallToLocalAppData) {
+    $RunningProcs = @(Get-Process -Name @("sumi-desktop", "sumi", "sumi-lab") -ErrorAction SilentlyContinue)
+    if ($RunningProcs.Count -gt 0) {
+        $Names = ($RunningProcs | Select-Object -ExpandProperty ProcessName -Unique) -join ", "
+        throw "Please close running Sumi process(es) before upgrading in place ($Names) so Windows NTFS does not lock executables."
+    }
+
     # Clean up any legacy duplicate install directories
     $LegacyDir = Join-Path $env:LOCALAPPDATA "Programs\Sumi Supercharts"
     if (Test-Path $LegacyDir) { Remove-Item $LegacyDir -Recurse -Force -ErrorAction SilentlyContinue }
 
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Sumi"
     if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force }
-    Copy-Item $StageDir $InstallDir -Recurse -Force
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Copy-Item (Join-Path $StageDir "*") $InstallDir -Recurse -Force
     $ActiveExe = Join-Path $InstallDir "sumi-desktop.exe"
     Write-Host "==> Installed single canonical app to $InstallDir\sumi-desktop.exe" -ForegroundColor Green
 }

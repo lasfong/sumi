@@ -5,7 +5,9 @@
   - Zero LLM / `agy acp` calls (100% Google Antigravity ToS compliant)
   - Zero VPS / R2 / cloud calls (writes solely to local `~/.local/share/sumi/sumi_market.db`)
 
-  Operator installation:
+  OPTIONAL TEMPLATE ONLY — DO NOT INSTALL BY AI AGENTS ON THE DEV MAC (`/Users/mizuhara/workspace`).
+  Sumi operates 100% on-demand in-app on both Windows PC and macOS (`Đồng Bộ Chốt Phiên 15:05`).
+  Only a human operator whose primary daily trading workstation is macOS may manually install this:
     sed "s|__HOME__|$HOME|g" scripts/vn.qmv.sumi.eod-sync.plist.example \
       > "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist"
     launchctl unload "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist" 2>/dev/null || true

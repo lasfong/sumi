@@ -242,10 +242,14 @@ pub fn vn_session_close_1505_ict_ms(target_session_ms: i64) -> i64 {
 }
 
 /// Determines whether `sumi sync-eod` / `"Đồng Bộ Chốt Phiên 15:05"` should automatically trigger
-/// an incremental online `PIT BCTC` check today (`Circular 96/2020/TT-BTC` disclosure windows or
-/// `> 14` days since last update, at most once per ICT civil day).
+/// an incremental online `PIT BCTC` check today (`Clean-Slate < 5,000 rows`, `Circular 96/2020/TT-BTC`
+/// disclosure windows, or `> 14` days since last update, at most once per ICT civil day).
 #[must_use]
 pub fn should_auto_sync_seasonal_pit_bctc(store: &SqliteMarketStore, now_utc_ms: i64) -> bool {
+    let existing_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
+    if existing_rows < 5_000 {
+        return true;
+    }
     let ict_ms = now_utc_ms.saturating_add(7 * 3_600_000);
     let ict_day = ict_ms.div_euclid(86_400_000);
     let today_00_ict_utc_ms = ict_day.saturating_mul(86_400_000) - 7 * 3_600_000;
@@ -1406,12 +1410,17 @@ where
         ));
         if std::fs::create_dir_all(&stage_dir).is_ok() {
             let stage_csv = stage_dir.join("pit_bctc_incremental.csv");
+            let is_clean_slate_bctc = total_pit_before_online < 5_000;
             let bctc_cfg = PitBctcSyncConfig {
-                from_year: (cur_year - 1).max(2024),
+                from_year: if is_clean_slate_bctc {
+                    2018
+                } else {
+                    (cur_year - 1).max(2024)
+                },
                 to_year: cur_year,
                 out_csv_path: stage_csv,
                 enable_targeted_gap_fill: true,
-                max_gap_fill_symbols: 90,
+                max_gap_fill_symbols: if is_clean_slate_bctc { 240 } else { 90 },
                 concurrency: 6,
             };
             match sync_pit_bctc_online(&store, &bctc_cfg).await {

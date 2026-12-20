@@ -422,13 +422,21 @@ impl YumekoReadOnlyBridge {
                 cand.is_file().then_some(cand)
             })
             .or_else(|| {
-                // Avoid leaking host workspace DB into isolated temp-dir unit tests (`YUMEKO_CONFIG_DIR` / `YUMEKO_SQLITE_PATH` in `/tmp`)
+                // Avoid leaking host workspace DB into isolated temp-dir unit tests (`YUMEKO_CONFIG_DIR` / `YUMEKO_SQLITE_PATH` in temp dir on Unix or Windows)
+                let is_tmp_env = |val: &str| {
+                    let norm = val.replace('\\', "/");
+                    let p = Path::new(val);
+                    p.starts_with(std::env::temp_dir())
+                        || norm.contains("/tmp/")
+                        || norm.contains("/var/folders/")
+                        || norm.to_ascii_lowercase().contains("/appdata/local/temp/")
+                };
                 let isolated_test = std::env::var("YUMEKO_SQLITE_PATH")
                     .ok()
-                    .is_some_and(|p| p.contains("/tmp/") || p.contains("/var/folders/"))
+                    .is_some_and(|p| is_tmp_env(&p))
                     || std::env::var("YUMEKO_CONFIG_DIR")
                         .ok()
-                        .is_some_and(|p| p.contains("/tmp/") || p.contains("/var/folders/"));
+                        .is_some_and(|p| is_tmp_env(&p));
                 if isolated_test {
                     return None;
                 }
@@ -489,8 +497,11 @@ impl YumekoReadOnlyBridge {
     }
 
     fn resolve_sumi_agent_memory_ro_path(&self) -> Option<PathBuf> {
-        let s_str = self.sqlite_path.to_string_lossy();
-        let is_temp_bridge = s_str.contains("/tmp/") || s_str.contains("/var/folders/");
+        let s_norm = self.sqlite_path.to_string_lossy().replace('\\', "/");
+        let is_temp_bridge = self.sqlite_path.starts_with(std::env::temp_dir())
+            || s_norm.contains("/tmp/")
+            || s_norm.contains("/var/folders/")
+            || s_norm.to_ascii_lowercase().contains("/appdata/local/temp/");
         if is_temp_bridge {
             // 1. Prefer sibling `agent_brain/sumi_agent_memory.sqlite` inside the same TempDir when present
             if let Some(parent) = self.sqlite_path.parent() {

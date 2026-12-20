@@ -788,6 +788,12 @@ pub fn find_agy_in_path(binary_name: &str) -> Option<PathBuf> {
                     .join("bin"),
             );
         }
+        if let Some(prog_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            candidate_dirs.push(prog_files.join("Antigravity").join("bin"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidate_dirs.push(appdata.join("npm"));
+        }
     }
     let home = sumi_data::paths::user_home_dir();
     for rel in [
@@ -803,10 +809,15 @@ pub fn find_agy_in_path(binary_name: &str) -> Option<PathBuf> {
         candidate_dirs.push(p);
     }
 
-    let names = if cfg!(target_os = "windows") && !binary_name.ends_with(".exe") {
+    let names = if cfg!(target_os = "windows")
+        && !binary_name.to_ascii_lowercase().ends_with(".exe")
+        && !binary_name.to_ascii_lowercase().ends_with(".cmd")
+        && !binary_name.to_ascii_lowercase().ends_with(".bat")
+    {
         vec![
             format!("{binary_name}.exe"),
             format!("{binary_name}.cmd"),
+            format!("{binary_name}.bat"),
             binary_name.to_owned(),
         ]
     } else {
@@ -830,10 +841,12 @@ pub fn probe_agy_binary(explicit_binary: Option<&Path>) -> AgyProbeStatus {
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
 
-    let candidate = explicit_binary
-        .map(PathBuf::from)
-        .or(env_override)
-        .or_else(|| find_agy_in_path("agy"));
+    let raw_candidate = explicit_binary.map(PathBuf::from).or(env_override);
+    let candidate = match raw_candidate {
+        Some(p) if p.is_file() => Some(p),
+        Some(p) => find_agy_in_path(&p.to_string_lossy()).or(Some(p)),
+        None => find_agy_in_path("agy"),
+    };
 
     let Some(bin_path) = candidate else {
         return AgyProbeStatus::BinaryNotFound {
@@ -976,22 +989,27 @@ impl AcpSubprocessConfig {
 
     pub fn spawn(&self) -> Result<Child, AcpError> {
         self.validate_safety()?;
-        if !self.binary.exists() && find_agy_in_path(&self.binary.to_string_lossy()).is_none() {
+        let resolved_bin = if self.binary.is_file() {
+            self.binary.clone()
+        } else if let Some(found) = find_agy_in_path(&self.binary.to_string_lossy()) {
+            found
+        } else if self.binary.exists() {
+            self.binary.clone()
+        } else {
             return Err(AcpError::BinaryNotFound(self.binary.display().to_string()));
-        }
+        };
         let _ = std::fs::create_dir_all(&self.cwd);
         let is_win_cmd = cfg!(target_os = "windows")
-            && self
-                .binary
+            && resolved_bin
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
         let mut cmd = if is_win_cmd {
             let mut c = Command::new("cmd.exe");
-            c.arg("/C").arg(&self.binary).args(&self.args);
+            c.arg("/C").arg(&resolved_bin).args(&self.args);
             c
         } else {
-            let mut c = Command::new(&self.binary);
+            let mut c = Command::new(&resolved_bin);
             c.args(&self.args);
             c
         };
@@ -1494,6 +1512,16 @@ where
             .await
             .is_err()
     {
+        #[cfg(target_os = "windows")]
+        if let Some(pid) = child.id() {
+            let mut tk = Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = tokio::time::timeout(Duration::from_secs(2), tk.status()).await;
+        }
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     }

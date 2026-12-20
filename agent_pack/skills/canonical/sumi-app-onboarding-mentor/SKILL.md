@@ -54,6 +54,9 @@ triggers: ["hướng dẫn", "cách dùng", "bắt đầu từ đâu", "cẩm na
 
 ```text
 Sumi Native BB v4.1   : Đo Tiền Cầu (VND thực) vs Hàng Cung T+2 & khóa FOMO Veto
+M1 / M2 / M3 Sumi v4  : M1 Quan sát nền · M2 Vượt Cản LVN · M3 Retest Flip-Zone Tiết Cung
+Hộp Số Vốn 5 Pha      : 0 / 2 / 4 / 6 Slot × 12.5% NAV (Phase 4 khóa mã RS20 < 0%)
+Pháp Y BCTC 59 Cột    : Beneish M + Dechow F + Altman Z'' + 27-Bank CASA/NPL/LLR/NIM
 ```
 
 ## 5. Chuỗi Công Cụ MCP Khi Hướng Dẫn (`<= 6 KB`)
@@ -77,7 +80,5 @@ Sumi Native BB v4.1   : Đo Tiền Cầu (VND thực) vs Hàng Cung T+2 & khóa 
 
 ## Lớp Phủ `Sumi v4.3.1`
 
-- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
-- Điểm mua: `M1` Quan sát nền (↔ Signal 1–2) · `M2` Vượt Cản LVN (↔ Signal 4) · `M3` Retest Flip-Zone Tiết Cung (↔ Signal 3); tiền thật chỉ tại `M2/M3` = `1 Full Slot 12.5% NAV`.
-- `Action Ruler` (thước R:R) kẻ Entry/SL/TP trên biểu đồ và khóa cổng `R:R >= 1.2`.
-- Plugin 3 Rổ QMV: `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng.
+- `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu `T0 · Chuẩn Sumi v4`).
+- `Action Ruler` kẻ Entry/SL/TP trên biểu đồ (`R:R >= 1.2`); Plugin 3 Rổ QMV (`💼 · ⭐ · 💡`).

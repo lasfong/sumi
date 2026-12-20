@@ -121,10 +121,12 @@ export const QmvPaCopilotPanel: React.FC = () => {
 
   useEffect(() => {
     if (replay?.active || !activePane?.ticker) return
+    const expectedSlotId = activePane.slotId
     const expectedTicker = activePane.ticker.trim().toUpperCase()
     const expectedInterval = activePane.interval
     return subscribeLiveBarPulse((pulse) => {
       if (
+        (expectedSlotId && pulse.slotId && pulse.slotId !== expectedSlotId) ||
         pulse.ticker.trim().toUpperCase() !== expectedTicker ||
         pulse.interval !== expectedInterval
       ) {
@@ -148,7 +150,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
         void refresh({ silent: true })
       }
     })
-  }, [activePane?.ticker, activePane?.interval, replay?.active, refresh])
+  }, [activePane?.slotId, activePane?.ticker, activePane?.interval, replay?.active, refresh])
 
   const diag = data?.diagnosis ?? null
   const isBlind = Boolean(

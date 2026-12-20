@@ -2191,11 +2191,11 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         )
     } else {
         let user_preset = parse_preset_flexible(user_playbook_opt.unwrap_or("S4"));
-        let mut user_cfg = BacktestConfig {
-            preset: user_preset,
-            initial_cash: 500_000_000.0,
-            ..BacktestConfig::default()
-        };
+        let mut user_cfg = BacktestConfig::for_qmv_playbook(user_preset, 500_000_000.0);
+        if user_preset != StrategyPresetKind::SumiV4PaFlipzoneVp {
+            user_cfg.risk.min_pretrade_rr = Some(1.05);
+            user_cfg.risk.setup_time_stop_bars = Some(4);
+        }
         attach_vn_daily_context_from_store(Some(&store), &sym, tf, &candles, as_of, &mut user_cfg);
         let user_run = run_backtest_with_options(
             sym.ticker(),
@@ -3243,7 +3243,7 @@ pub fn dispatch_agent_mcp_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Thiếu tham số `symbol`".to_owned())?;
             let sym = parse_symbol_key_flexible(sym_raw)?;
-            let (venue, _, is_deriv_t0) = venue_for_symbol(&sym);
+            let (venue, venue_limit_pct, is_deriv_t0) = venue_for_symbol(&sym);
             let strategy_id = args
                 .get("strategy_id")
                 .and_then(Value::as_str)
@@ -3268,14 +3268,28 @@ pub fn dispatch_agent_mcp_tool(
                 None,
                 if is_sumi_v4 { 400 } else { 120 },
             );
-            // SUMI_V4 overlay anchors (Flip-Zone / VP60 HVN) need >= 260 daily bars.
-            let v4_sig = if is_sumi_v4 && candles.len() >= 260 {
+            // SUMI_V4 overlay anchors (Flip-Zone / VP60 HVN) work across both 200-bar Clean-Slate
+            // EOD databases (`>= 65` bars) and full 400+ bar historical CafeF databases.
+            let v4_sig = if is_sumi_v4 && candles.len() >= 65 {
+                let vni_candles = SymbolKey::parse("HOSE:VNINDEX")
+                    .ok()
+                    .map(|vni_key| {
+                        load_causal_candles(
+                            store.as_ref(),
+                            &vni_key,
+                            "1D",
+                            None,
+                            candles.len().max(260),
+                        )
+                        .0
+                    })
+                    .unwrap_or_default();
                 sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
                     Some(sym_raw),
                     &candles,
+                    (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
                     None,
-                    None,
-                    0.07,
+                    venue_limit_pct,
                     None,
                     false,
                 )

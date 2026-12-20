@@ -286,10 +286,10 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   // WFO Skill Lab state (M6 & M7)
   const [skillSnap, setSkillSnap] = useState<AgentSkillLabSnapshotDto | null>(null)
   const [viewingSkill, setViewingSkill] = useState<SkillViewDto | null>(null)
-  const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-s10-tight-filter')
+  const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-sumi-v4-tight-retest')
   const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('SUMI_V4')
   const [newSkillMd, setNewSkillMd] = useState<string>(
-    '---\ndescription: Tinh chỉnh lọc Room-to-Left >= 2.2R cho S10\n---\n# Quy tắc Thực nghiệm S10\nƯu tiên vào Lô 1 khi Room-to-Left >= 2.2R và đặt Stop-Loss cứng dưới Điểm 3.',
+    '---\ndescription: Tinh chỉnh lọc M3 Retest Flip-Zone Tiết Cung cho Sumi v4\n---\n# Quy tắc Thực nghiệm Sumi v4\nƯu tiên giải ngân 1 Full Slot (12.5% NAV) tại M3 Retest Flip-Zone khi VPA Tiết cung và đặt Stop-Loss cứng dưới đáy Flip-Zone.',
   )
   const [skillBusy, setSkillBusy] = useState<boolean>(false)
 
@@ -768,7 +768,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           taxSellBps: 10,
           slippageBps: 3,
           lotStep: 100,
-          positionSizePct: 25,
+          positionSizePct: preset === 'sumi_v4_pa_vp_vpa' ? 12.5 : 25,
         })
         setBacktestOverlay({
           visible: true,

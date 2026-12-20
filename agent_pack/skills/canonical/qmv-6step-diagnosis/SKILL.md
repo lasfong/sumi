@@ -11,10 +11,9 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 - Cấm nhìn chỉ báo ngắn hạn hô mua khi cấu trúc trung hạn đang gãy!
 
 ## 2. Sáu Bước Khám Bệnh Định Lượng
-### Bước 1 — Cổng "Không Được Chết", `Beneish` & Bo Cung
-- Đọc Read-Only từ `Yumeko Bridge` (khóa PIT ngày công bố luật định):
-  - Loại mã lỗ liên tiếp,
-    CFO âm kéo dài, `Beneish M-Score > -1.78`.
+### Bước 1 — Cổng "Không Được Chết", Pháp Y BCTC 3 Bảng & Bo Cung
+- Kho `59` cột `symbol_pit_quarterly_fundamentals <= as_of` (`8-Shard VNDirect + Vietcap`):
+  - Kiểm `Beneish M`, `Dechow F`, `Altman Z''`, `minority_leakage_pct`, `27` ngân hàng (`CASA/NPL/LLR/NIM`) & `ICB L2–L4`.
   - Bỏ qua BCTC chỉ với `VN30F1M / Crypto` hoặc `Blind Drill`.
 - Nếu `isBoCung == true` -> **CẤM GIAO DỊCH** (`AVOID`).
 
@@ -30,10 +29,9 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 - Tách bạch **`Hộp 2 (Node2Reaccum)`** (trên `SMA50` dốc lên) với
   **`Hộp 7 (Node7Redistrib)`** (hồi ngang sau khi gãy `Node 6`).
 - **CỔNG CHẶN CỨNG (`HARD STRUCTURAL VETO`):**
-  - Cơ sở `T+2` ở **`Node 6/7/8`** HOẶC **`paMedio.trend == "downtrend"`**:
-    - **KHÓA CỨNG NÚT MUA MỚI** (`⛔ Hard Veto`)!
-    - Ngoại lệ duy nhất: Đủ 4 điều kiện đáy dài hạn **`S2`**.
-    - Còn lại trả về **`STAND_ASIDE_OR_REDUCE`** (`DEFENSE_S8`).
+  - Cơ sở `T+2` ở **`Node 6/7/8`** HOẶC **`paMedio.trend == "downtrend"`** HOẶC **`0/3 CashZero`**:
+    - **KHÓA CỨNG NÚT MUA MỚI** (`⛔ Hard Veto` — đã khai tử ngoại lệ bắt đáy `S2` cho tiền thật)!
+    - Trả về **`STAND_ASIDE_OR_REDUCE`** (`DEFENSE_S8`).
     - Tài sản `T+0` (`VN30F1M`)
     -> chuyển trục canh **`SHORT S11`**.
 
@@ -50,8 +48,8 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 - `paNukida`: `active123bo`,
   `roomToOppR >= 2.0R`, sạch `wickSweepPenalty`.
 
-### Bước 6 — Chốt Playbook (`S1..S11`), 3 Lô `1/3` & `R:R > 1.0`
-- Chặn cứng thiết lập `causalRr <= 1.0`; đính kèm phản biện Cáo.
+### Bước 6 — Chốt Điểm Mua `Sumi v4` (`M2 / M3`), `1 Full Slot 12.5% NAV` & `R:R >= 1.2`
+- `M1` Quan sát nền; tiền thật chỉ tại **`M2` Vượt Cản LVN** hoặc **`M3` Retest Flip-Zone Tiết Cung** (`12.5% NAV`, lô `100`); chặn `causalRr <= 1.0` & kèm phản biện Cáo.
 
 ## 3. Chuỗi Gọi Công Cụ MCP Chuẩn
 1. `sumi_market_topdown_radar()` -> Trần vốn `0/3..3/3`.
@@ -62,7 +60,7 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
 ## 4. Trường Dữ Liệu Chuẩn MCP
 ```text
 actionStance: STAND_ASIDE_OR_REDUCE | DEFENSIVE_TRIM
-  | ACCUMULATE_1_3 | TAM_HOP_LONG_TRIGGER | SHORT_TRIGGER_S11
+  | SUMI_V4_M2_LVN_BREAKOUT | SUMI_V4_M3_FLIPZONE_RETEST | SHORT_TRIGGER_S11
 foxDna.upsideBeta: Beta ngày VNINDEX tăng (civil day UTC)
 foxDna.moneyTierCode: DT1 | DT2 | DT3 (qmv_universe + division)
 paMedio.trend / impKeylevel: uptrend | downtrend + Keylevel QT
@@ -82,7 +80,5 @@ recommendedSetup: { playbook, side, entry, stopLoss, tp1, causalRr }
 - `advisoryOnly = true`
 
 ## Lớp Phủ `Sumi v4.3.1`
-- `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
-- Điểm mua: `M1` Quan sát nền (↔ Signal 1–2) · `M2` Vượt Cản LVN (↔ Signal 4) · `M3` Retest Flip-Zone Tiết Cung (↔ Signal 3); tiền thật chỉ tại `M2/M3` = `1 Full Slot 12.5% NAV`.
-- Bản đồ Chiến thuật 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khi `RS20 < 0%` -> khóa mua mới.
-- `59-col 8-Shard PIT BCTC Forensics`: Beneish M + Dechow F + Altman Z'' + 27-Bank (CASA/NPL/LLR/NIM) + ICB L2–L4.
+- `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu `T0 · Chuẩn Sumi v4`).
+- Bản đồ 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khóa mua mới khi `RS20 < 0%`.

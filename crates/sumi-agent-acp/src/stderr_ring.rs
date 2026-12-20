@@ -111,10 +111,10 @@ fn redact_key_values(input: &str) -> String {
             let start = search_from + rel;
             let after_key = start + key.len();
             search_from = after_key;
-            // key must start at a token boundary (not inside e.g. `quotaToken`).
+            // key must start at a token boundary (not inside e.g. `quotaToken` or `error_code`).
             if start > 0 {
                 let prev = line[..start].chars().next_back().unwrap_or(' ');
-                if prev.is_ascii_alphanumeric() {
+                if prev.is_ascii_alphanumeric() || prev == '_' {
                     continue;
                 }
             }
@@ -140,8 +140,10 @@ fn redact_key_values(input: &str) -> String {
             if value.is_empty() || value == "[REDACTED]" {
                 continue;
             }
-            // Keep numeric status codes (`"code": 429`) so quota classification survives.
-            if (*key == "code" || *key == "state") && value.chars().all(|c| c.is_ascii_digit()) {
+            // Keep numeric status codes (`"code": 429`) and diagnostic gRPC/HTTP status enums
+            // (`code = ResourceExhausted`, `"code":"RESOURCE_EXHAUSTED"`, `code = Unauthenticated`)
+            // so 429 quota & auth circuit-breakers survive while OAuth codes/PKCE states stay redacted.
+            if (*key == "code" || *key == "state") && is_safe_diagnostic_status_value(value) {
                 continue;
             }
             line.replace_range(i..val_end, "[REDACTED]");
@@ -149,6 +151,112 @@ fn redact_key_values(input: &str) -> String {
         }
     }
     line
+}
+
+fn is_safe_diagnostic_status_value(value: &str) -> bool {
+    if value.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "ok" | "canceled"
+            | "cancelled"
+            | "unknown"
+            | "invalidargument"
+            | "invalid_argument"
+            | "deadlineexceeded"
+            | "deadline_exceeded"
+            | "notfound"
+            | "not_found"
+            | "alreadyexists"
+            | "already_exists"
+            | "permissiondenied"
+            | "permission_denied"
+            | "resourceexhausted"
+            | "resource_exhausted"
+            | "quotaexhausted"
+            | "quota_exhausted"
+            | "failedprecondition"
+            | "failed_precondition"
+            | "aborted"
+            | "outofrange"
+            | "out_of_range"
+            | "unimplemented"
+            | "internal"
+            | "unavailable"
+            | "dataloss"
+            | "data_loss"
+            | "unauthenticated"
+            | "unauthorized"
+            | "forbidden"
+            | "too_many_requests"
+            | "toomanyrequests"
+            | "rate_limit_exceeded"
+    )
+}
+
+fn is_path_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '\t' | '\r' | '\n'
+    )
+}
+
+/// Redacts Unix & Windows user/AppData/home paths before whitespace splitting so Windows user
+/// folders containing spaces (e.g. `C:\Users\Nguyen Van A\AppData\Local\...`) never leak segments.
+fn redact_user_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let win_drive_users = bytes[i].is_ascii_alphabetic()
+            && rest.get(1..8).is_some_and(|s| {
+                s.eq_ignore_ascii_case(":\\users") || s.eq_ignore_ascii_case(":/users")
+            })
+            && rest
+                .as_bytes()
+                .get(8)
+                .is_some_and(|&b| b == b'\\' || b == b'/');
+        let unix_or_appdata = rest.starts_with("/Users/")
+            || rest.starts_with("/home/")
+            || rest.starts_with("~/.gemini")
+            || rest.starts_with("~/.config")
+            || rest.starts_with("~/.local")
+            || rest.get(..9).is_some_and(|s| {
+                s.eq_ignore_ascii_case("\\appdata\\") || s.eq_ignore_ascii_case("/appdata/")
+            });
+        if win_drive_users || unix_or_appdata {
+            out.push_str("[REDACTED_PATH]");
+            let mut end = rest.len();
+            for (off, ch) in rest.char_indices() {
+                if is_path_terminator(ch) {
+                    end = off;
+                    break;
+                }
+                // Stop on whitespace unless inside `C:\Users\<First Last>\...` before next `\` or `/`
+                if ch == ' ' {
+                    let after = &rest[off + 1..];
+                    let looks_like_win_subpath = win_drive_users
+                        && after
+                            .find(['\\', '/', '"', '\'', '\n'])
+                            .is_some_and(|sep_idx| {
+                                matches!(after.as_bytes()[sep_idx], b'\\' | b'/') && sep_idx <= 24
+                            });
+                    if !looks_like_win_subpath {
+                        end = off;
+                        break;
+                    }
+                }
+            }
+            i += end.max(1);
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_token_shapes(input: &str) -> String {
@@ -183,7 +291,16 @@ fn redact_token_shapes(input: &str) -> String {
             out.push("[REDACTED_EMAIL]".to_owned());
             continue;
         }
-        let path_markers = ["/Users/", "/home/", "~/.gemini", "~/.config", "~/.local"];
+        let path_markers = [
+            "/Users/",
+            "/home/",
+            "~/.gemini",
+            "~/.config",
+            "~/.local",
+            "\\.gemini",
+            "\\.config",
+            "\\.local",
+        ];
         let mut replaced = None;
         for m in path_markers {
             if let Some(p) = raw.find(m) {
@@ -206,6 +323,7 @@ pub fn sanitize_stderr_line(raw: &str) -> String {
     let s = strip_ansi(raw);
     let s = redact_url_queries(&s);
     let s = redact_key_values(&s);
+    let s = redact_user_paths(&s);
     let s = redact_token_shapes(&s);
     let s = s.trim();
     if s.chars().count() > STDERR_LINE_MAX_CHARS {
@@ -385,20 +503,44 @@ mod tests {
 
     #[tokio::test]
     async fn drains_over_128kb_without_deadlock() {
+        #[cfg(unix)]
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
-            .arg("i=0; while [ $i -lt 3000 ]; do echo \"noise noise noise noise noise noise noise noise noise noise line $i\" >&2; i=$((i+1)); done; echo 'RESOURCE_EXHAUSTED quotaResetDelay: 2h30m0s' >&2")
+            .arg("i=0; while [ $i -lt 3000 ]; do echo \"noise noise noise noise noise noise noise noise noise noise line $i\" >&2; i=$((i+1)); done; echo 'rpc error: code = ResourceExhausted desc = quotaResetDelay: 2h30m0s' >&2")
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = tokio::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "(for /L %i in (1,1,3000) do @echo noise noise noise noise noise noise noise noise noise noise line %i 1>&2) & @echo rpc error: code = ResourceExhausted desc = quotaResetDelay: 2h30m0s 1>&2",
+            ])
             .stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let (ring, handle) = spawn_sanitized_stderr_drain(child.stderr.take().unwrap(), None);
-        tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        tokio::time::timeout(std::time::Duration::from_secs(15), child.wait())
             .await
             .expect("child must not deadlock on stderr")
             .unwrap();
         let tail = join_stderr_drain(&ring, handle).await.unwrap();
+        assert!(tail.contains("ResourceExhausted"));
         assert!(tail.contains("quotaResetDelay: 2h30m0s"));
         assert!(ring.lock().unwrap().len() <= STDERR_RING_MAX_LINES);
+    }
+
+    #[test]
+    fn preserves_grpc_status_codes_and_redacts_windows_paths() {
+        let s = sanitize_stderr_line(
+            r#"rpc error: code = ResourceExhausted error_code="RESOURCE_EXHAUSTED" path=C:\Users\Minh Hieu\AppData\Local\sumi\secret.json code=4/0AanRR123secret"#,
+        );
+        assert!(s.contains("code = ResourceExhausted"), "got: {s}");
+        assert!(s.contains(r#"error_code="RESOURCE_EXHAUSTED""#), "got: {s}");
+        assert!(!s.contains("Minh Hieu"), "got: {s}");
+        assert!(!s.contains("4/0AanRR123secret"), "got: {s}");
+        assert!(s.contains("[REDACTED_PATH]"), "got: {s}");
     }
 }

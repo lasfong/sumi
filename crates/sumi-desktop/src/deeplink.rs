@@ -165,17 +165,22 @@ pub fn is_pid_alive(pid: u32) -> bool {
                 b_inherit_handle: i32,
                 dw_process_id: u32,
             ) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(h_process: *mut core::ffi::c_void, lp_exit_code: *mut u32)
+            -> i32;
             fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             false
         } else {
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 };
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            true
+            ok && exit_code == STILL_ACTIVE
         }
     }
     #[cfg(not(any(unix, target_os = "windows")))]

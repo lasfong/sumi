@@ -9,11 +9,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{LabError, LabResult};
 
-pub const DEFAULT_SUMI_LAB_HOME: &str = "/Users/mizuhara/workspace/research/quant-lab";
 pub const GENESIS_PREV_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Resolves `SUMI_LAB_HOME` (`explicit --lab-dir` > `SUMI_LAB_HOME` env > `/Users/mizuhara/workspace/research/quant-lab`).
+/// Resolves `SUMI_LAB_HOME` cross-platform (`explicit --lab-dir` > `SUMI_LAB_HOME` env >
+/// sibling workspace `research/quant-lab` > `<HOME>/workspace/research/quant-lab` > `<SUMI_DATA_DIR>/quant-lab`),
+/// avoiding any hardcoded developer username on Windows PC or Linux/macOS.
 #[must_use]
 pub fn resolve_lab_home(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -25,7 +26,23 @@ pub fn resolve_lab_home(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    PathBuf::from(DEFAULT_SUMI_LAB_HOME)
+    if let Some(ws_research) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(|ws| ws.join("research").join("quant-lab"))
+        && ws_research.exists()
+    {
+        return ws_research;
+    }
+    let home_ws = sumi_data::user_home_dir()
+        .join("workspace")
+        .join("research")
+        .join("quant-lab");
+    if home_ws.exists() {
+        return home_ws;
+    }
+    sumi_data::sumi_data_dir().join("quant-lab")
 }
 
 /// Computes lowercase hex `SHA-256` of raw bytes.

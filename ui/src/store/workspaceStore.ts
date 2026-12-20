@@ -566,7 +566,11 @@ export interface WorkspaceState {
   importCafeFDirectory: (dir: string, includeRaw?: boolean) => Promise<void>
   refreshSyncStatus: () => Promise<void>
   syncVnUniverseCatalog: () => Promise<void>
-  syncUniverseEod: (scope?: string, maxSymbols?: number, syncPitBctc?: boolean) => Promise<void>
+  syncUniverseEod: (
+    scope?: string,
+    maxSymbols?: number,
+    syncPitBctc?: boolean | null,
+  ) => Promise<void>
 
   // Replay actions
   setReplaySelectingCut: (selecting: boolean) => void
@@ -682,7 +686,7 @@ let inFlightBrokerKey: string | null = null
 let inFlightBrokerPromise: Promise<void> | null = null
 let yumekoRequestSeq = 0
 let brokerRequestSeq = 0
-const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1600
+const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1800
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   initialized: false,
@@ -1661,7 +1665,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       })
       void get().refreshExportedVerdicts()
       if (api.isTauriRuntime() && !get().dataStatus?.offlineMode) {
-        void api.syncDoraemiPushNow().catch(() => {})
+        void api
+          .syncDoraemiPushNow()
+          .then((res) => {
+            if (res.pulledAndMergedBeforePush) {
+              return get().bootstrap()
+            }
+          })
+          .catch(() => {})
       }
       get().pushToast(
         'success',
@@ -2117,8 +2128,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 1500, syncPitBctc) => {
     if (get().syncingEod) return
-    const effectiveSyncPitBctc =
-      syncPitBctc !== undefined ? Boolean(syncPitBctc) : get().eodSyncIncludePitBctc
+    const explicitOrChecked =
+      syncPitBctc !== undefined ? syncPitBctc : get().eodSyncIncludePitBctc ? true : null
+    const effectiveSyncPitBctc: boolean | null = explicitOrChecked === true ? true : null
     set({
       syncingEod: true,
       eodSyncProgress: {
@@ -2738,13 +2750,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setSumiAgentOpen: (open) =>
     set((s) => {
       if (open) {
-        if (isCompactViewport() && s.rightPanelOpen) {
-          return {
-            sumiAgentOpen: true,
-            rightPanelOpen: false,
-            restoreRightPanelAfterAgent: true,
-          }
-        }
         return { sumiAgentOpen: true }
       }
       return {
@@ -2757,13 +2762,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => {
       const nextOpen = !s.sumiAgentOpen
       if (nextOpen) {
-        if (isCompactViewport() && s.rightPanelOpen) {
-          return {
-            sumiAgentOpen: true,
-            rightPanelOpen: false,
-            restoreRightPanelAfterAgent: true,
-          }
-        }
         return { sumiAgentOpen: true }
       }
       return {

@@ -303,7 +303,12 @@ export async function syncVnUniverseCatalog(): Promise<VnUniverseSyncSummary> {
 }
 
 export async function syncUniverseEod(
-  opts: { scope?: string; tickers?: string[]; maxSymbols?: number; syncPitBctc?: boolean },
+  opts: {
+    scope?: string
+    tickers?: string[]
+    maxSymbols?: number
+    syncPitBctc?: boolean | null
+  },
   onProgress: (payload: SyncProgressPayload) => void,
 ): Promise<SyncProgressPayload> {
   if (!isTauriRuntime()) {
@@ -331,7 +336,7 @@ export async function syncUniverseEod(
       scope: opts.scope ?? 'ALL_VN',
       tickers: opts.tickers ?? null,
       maxSymbols: opts.maxSymbols ?? 1500,
-      syncPitBctc: opts.syncPitBctc ?? false,
+      syncPitBctc: opts.syncPitBctc ?? null,
       onProgress: channel,
     })
   } finally {
