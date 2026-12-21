@@ -25,31 +25,31 @@ use sumi_core::scanner::PrecomputedCatalogMatrix;
 
 use super::{SandboxBarSignal, SandboxHypothesis, SandboxSignalSeries, SandboxSleeveBarMeta};
 
-struct CachedV4SymbolContext {
-    sma20: Vec<Option<f64>>,
-    sma50: Vec<Option<f64>>,
-    ema50: Vec<Option<f64>>,
-    atr14: Vec<Option<f64>>,
-    rvol_sma5: Vec<f64>,
-    rsi7: Vec<Option<f64>>,
-    rsi10: Vec<Option<f64>>,
-    macd: MacdOutput,
-    bb20_2: BollingerOutput,
-    ichi_6_18_36: IchimokuOutput,
-    ichi_raw_sb_36: Vec<Option<f64>>,
-    ichi_10_30_60: IchimokuOutput,
-    ichi_raw_sb_60: Vec<Option<f64>>,
-    pa_medio: Vec<MedioStructureBarPoint>,
-    qmv_zones: Vec<QmvZoneBarPoint>,
-    qmv_vpa: Vec<QmvVpaBarPoint>,
-    qmv_cycle: Vec<QmvCycleBarPoint>,
-    qmv_regime_div: Vec<QmvRegimeDivBarPoint>,
-    rolling_vp60: Vec<CausalRollingVp60Point>,
-    native_bb: NativeBbV41Series,
-    stock_dna: Vec<CausalStockDnaBarPoint>,
-    vni_sideways_days: Arc<BTreeSet<i64>>,
-    vni_above_sma50_days: Arc<BTreeSet<i64>>,
-    vni_bear_breakdown_days: Arc<BTreeSet<i64>>,
+pub(super) struct CachedV4SymbolContext {
+    pub(super) sma20: Vec<Option<f64>>,
+    pub(super) sma50: Vec<Option<f64>>,
+    pub(super) ema50: Vec<Option<f64>>,
+    pub(super) atr14: Vec<Option<f64>>,
+    pub(super) rvol_sma5: Vec<f64>,
+    pub(super) rsi7: Vec<Option<f64>>,
+    pub(super) rsi10: Vec<Option<f64>>,
+    pub(super) macd: MacdOutput,
+    pub(super) bb20_2: BollingerOutput,
+    pub(super) ichi_6_18_36: IchimokuOutput,
+    pub(super) ichi_raw_sb_36: Vec<Option<f64>>,
+    pub(super) ichi_10_30_60: IchimokuOutput,
+    pub(super) ichi_raw_sb_60: Vec<Option<f64>>,
+    pub(super) pa_medio: Vec<MedioStructureBarPoint>,
+    pub(super) qmv_zones: Vec<QmvZoneBarPoint>,
+    pub(super) qmv_vpa: Vec<QmvVpaBarPoint>,
+    pub(super) qmv_cycle: Vec<QmvCycleBarPoint>,
+    pub(super) qmv_regime_div: Vec<QmvRegimeDivBarPoint>,
+    pub(super) rolling_vp60: Vec<CausalRollingVp60Point>,
+    pub(super) native_bb: NativeBbV41Series,
+    pub(super) stock_dna: Vec<CausalStockDnaBarPoint>,
+    pub(super) vni_sideways_days: Arc<BTreeSet<i64>>,
+    pub(super) vni_above_sma50_days: Arc<BTreeSet<i64>>,
+    pub(super) vni_bear_breakdown_days: Arc<BTreeSet<i64>>,
 }
 
 #[inline]
@@ -128,7 +128,7 @@ fn get_cached_vni_regime_days(vnindex_candles: Option<&[Candle]>) -> VniRegimeCa
     val
 }
 
-fn get_cached_v4_context(
+pub(super) fn get_cached_v4_context(
     symbol: &str,
     candles: &[Candle],
     raw_unadjusted_candles: Option<&[Candle]>,
@@ -295,7 +295,7 @@ fn causal_top_warning_exit(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn eval_cand_v4_1_bar(
+pub(super) fn eval_cand_v4_1_bar(
     ctx: &CachedV4SymbolContext,
     candles: &[Candle],
     t: usize,
@@ -441,6 +441,7 @@ fn eval_cand_v4_1_bar(
         size_multiplier: 1.0,
         tp_scale_multiplier: 0.0,
         diagnostic_score: prio.clamp(0.0, 100.0),
+        ..SandboxBarSignal::default()
     }
 }
 
@@ -825,6 +826,7 @@ fn eval_cand_v4_2_bar(
         size_multiplier: 1.0,
         tp_scale_multiplier: 0.0,
         diagnostic_score: prio.clamp(0.0, 100.0),
+        ..SandboxBarSignal::default()
     };
     let meta = SandboxSleeveBarMeta {
         entry_sleeve_id: u8::from(long_entry),
@@ -1131,6 +1133,7 @@ fn eval_cand_v4_3_bar(
         size_multiplier: 1.0,
         tp_scale_multiplier: 0.0,
         diagnostic_score: prio.clamp(0.0, 100.0),
+        ..SandboxBarSignal::default()
     };
     let meta = SandboxSleeveBarMeta {
         entry_sleeve_id: u8::from(long_entry),
@@ -1300,6 +1303,7 @@ fn combine_multi_sleeve_bar(
         size_multiplier: 1.0,
         tp_scale_multiplier: 0.0,
         diagnostic_score: max_prio.clamp(0.0, 100.0),
+        ..SandboxBarSignal::default()
     };
     let meta = SandboxSleeveBarMeta {
         entry_sleeve_id,

@@ -301,6 +301,7 @@ impl SandboxHypothesis for PaTouchDecay3DayPlugin {
                 size_multiplier,
                 tp_scale_multiplier,
                 diagnostic_score,
+                ..SandboxBarSignal::default()
             });
         }
 

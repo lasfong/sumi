@@ -192,6 +192,7 @@ impl SandboxHypothesis for B3RsiPullbackSma50Plugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: r_cur.unwrap_or(50.0),
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -274,6 +275,7 @@ impl SandboxHypothesis for SingleProxyBbV2Plugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: f64::from(cur.stars) * 10.0 + cur.z50_safe_t05 * 0.1,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -400,6 +402,7 @@ impl SandboxHypothesis for SingleOscillatorDuelPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: diag,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -500,6 +503,7 @@ impl SandboxHypothesis for SingleIchimokuDuelPlugin {
                 } else {
                     0.0
                 },
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -600,6 +604,7 @@ impl SandboxHypothesis for SingleBollingerDuelPlugin {
                 } else {
                     0.0
                 },
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -697,6 +702,7 @@ impl SandboxHypothesis for SingleDivergenceDuelPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: f64::from(cnt),
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -779,6 +785,7 @@ impl SandboxHypothesis for PureVpaPillarPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: rvol5,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -852,6 +859,7 @@ impl SandboxHypothesis for PureMedioPaPillarPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: f64::from(5_u8.saturating_sub(mp.keylevel_touches.min(5))),
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -921,6 +929,7 @@ impl SandboxHypothesis for PureNukida123BoPillarPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: np.room_to_opp_r.min(10.0),
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1040,6 +1049,7 @@ impl SandboxHypothesis for AblateS1SupportVpaPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: rvol5,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1146,6 +1156,7 @@ impl SandboxHypothesis for AblateS2BottomDivPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: dd_pct,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1250,6 +1261,7 @@ impl SandboxHypothesis for AblateS6MultiGatePlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: f64::from(bb.stars) + rvol5,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1349,6 +1361,7 @@ impl SandboxHypothesis for AblateS8Retest2A2Plugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: rvol5,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1429,6 +1442,7 @@ impl SandboxHypothesis for AblateS9MedioChochPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: if choch { 2.0 } else { 1.0 },
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -1531,6 +1545,7 @@ impl SandboxHypothesis for AblateS10TamHopPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: f64::from(bb.stars) + rvol5,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }

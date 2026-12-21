@@ -1461,6 +1461,7 @@ pub(crate) fn simulate_vn_cash_symbol_with_signals(
     let mut pos: Option<OpenLot> = None;
     let mut pending_entry: Option<(usize, u8, f64, f64, f64)> = None; // (sig_bar, sleeve_id, size_mult, tp_mult, priority_score)
     let mut pending_exit: Option<BacktestExitReason> = None;
+    let mut pending_partial_exit: Option<f64> = None;
 
     let mut entry_priority_scores = BTreeMap::new();
     let mut trades = Vec::new();
@@ -1490,6 +1491,7 @@ pub(crate) fn simulate_vn_cash_symbol_with_signals(
         {
             let p = pos.take().expect("checked Some");
             pending_exit = None;
+            pending_partial_exit = None;
             let exec_px =
                 quantize_symbol_exec_px(bar.open * (1.0 - slip_rate), OrderSide::Sell, anc_band);
             let gross_proceeds = p.qty * exec_px;
@@ -1524,6 +1526,72 @@ pub(crate) fn simulate_vn_cash_symbol_with_signals(
                 exit_reason: reason,
             });
             next_id += 1;
+        }
+
+        // 1b. Execute pending 1-time partial exit at Open[i] if settled and not white-bid floor-locked!
+        if let Some(trim_frac) = pending_partial_exit
+            && let Some(p) = pos.as_mut()
+            && i >= p.unlock_bar
+            && !is_floor_locked
+            && bar.open.is_finite()
+            && bar.open > 0.0
+        {
+            pending_partial_exit = None;
+            if !p.trimmed_half {
+                let lot_unit = 100.0 * px_to_vnd;
+                let clamped_frac = trim_frac.clamp(0.10, 0.90);
+                let trim_lots = ((clamped_frac * p.qty) / lot_unit).round().max(1.0);
+                let trim_qty = trim_lots * lot_unit;
+                if trim_qty >= lot_unit && (p.qty - trim_qty) >= lot_unit {
+                    let old_qty = p.qty;
+                    let frac = trim_qty / old_qty;
+                    let entry_fee_part = p.entry_fee * frac;
+                    let prev_mark_part = p.prev_mark_val * frac;
+                    let exec_px = quantize_symbol_exec_px(
+                        bar.open * (1.0 - slip_rate),
+                        OrderSide::Sell,
+                        anc_band,
+                    );
+                    let gross_proceeds = trim_qty * exec_px;
+                    let exit_fee = gross_proceeds * comm_rate;
+                    let exit_tax = gross_proceeds * sell_tax_rate;
+                    let net_proceeds = gross_proceeds - exit_fee - exit_tax;
+
+                    p.qty -= trim_qty;
+                    p.entry_fee = (p.entry_fee - entry_fee_part).max(0.0);
+                    p.prev_mark_val -= prev_mark_part;
+                    p.trimmed_half = true;
+                    p.wave_2_3_stop_px = None;
+                    day_delta += net_proceeds - prev_mark_part;
+
+                    let gross_pnl = (exec_px - p.entry_px) * trim_qty;
+                    let net_pnl = gross_pnl - entry_fee_part - exit_fee - exit_tax;
+                    let ret_pct = (net_pnl / (p.entry_px * trim_qty).max(1.0e-9)) * 100.0;
+                    trades.push(BacktestTrade {
+                        trade_id: next_id,
+                        side: PositionSide::Long,
+                        quantity: trim_qty,
+                        entry_bar_index: p.entry_bar,
+                        exit_bar_index: i,
+                        entry_timestamp: p.entry_ts,
+                        exit_timestamp: ts,
+                        entry_price: p.entry_px,
+                        exit_price: exec_px,
+                        bars_held: i.saturating_sub(p.entry_bar),
+                        gross_pnl,
+                        entry_fee: entry_fee_part,
+                        exit_fee,
+                        exit_tax,
+                        net_pnl,
+                        return_pct: ret_pct,
+                        r_multiple: None,
+                        mae_pct: 0.0,
+                        mfe_pct: 0.0,
+                        exit_reason: BacktestExitReason::SignalExit,
+                    });
+                    next_id += 1;
+                }
+            }
         }
 
         // 2. Execute pending entry at Open[i] if flat and not ceiling-locked!
@@ -1636,6 +1704,7 @@ pub(crate) fn simulate_vn_cash_symbol_with_signals(
                 };
                 let p_done = pos.take().expect("checked Some");
                 pending_exit = None;
+                pending_partial_exit = None;
                 let exec_px = quantize_symbol_exec_px(
                     raw_exit * (1.0 - slip_rate),
                     OrderSide::Sell,
@@ -1836,6 +1905,25 @@ pub(crate) fn simulate_vn_cash_symbol_with_signals(
                         {
                             // Article 5.3 T+4+ stagnant breakout time-stop protection
                             pending_exit = Some(BacktestExitReason::SetupExpiredTimeStop);
+                        }
+                    }
+
+                    if pending_exit.is_some() {
+                        pending_partial_exit = None;
+                    } else if !open_p.trimmed_half
+                        && sig.partial_exit_fraction.is_finite()
+                        && sig.partial_exit_fraction > 0.05
+                        && open_p.entry_px > 1.0e-9
+                    {
+                        let min_gain_pct = if sig.partial_exit_min_gain_pct.is_finite() {
+                            sig.partial_exit_min_gain_pct
+                        } else {
+                            0.0
+                        };
+                        let unrealized_gain_pct =
+                            ((bar.close - open_p.entry_px) / open_p.entry_px) * 100.0;
+                        if unrealized_gain_pct >= min_gain_pct {
+                            pending_partial_exit = Some(sig.partial_exit_fraction);
                         }
                     }
                 }

@@ -425,6 +425,7 @@ impl SandboxHypothesis for OneBarLookaheadCheaterPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: if next_up { 1.0 } else { 0.0 },
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -567,6 +568,7 @@ impl SandboxHypothesis for PureNoiseChurnPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: t as f64,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -753,6 +755,7 @@ impl SandboxHypothesis for IsolatedSpikeTrapPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: (up_run as f64) - (dn_run as f64),
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -883,6 +886,7 @@ impl SandboxHypothesis for RobustPlateauTrendPlugin {
                 size_multiplier: 1.0,
                 tp_scale_multiplier: 1.0,
                 diagnostic_score: up_run as f64,
+                ..SandboxBarSignal::default()
             });
         }
         SandboxSignalSeries { bars }
@@ -2349,6 +2353,7 @@ fn test_unified_unadjusted_tick_execution_zero_drift_between_sandbox_and_declara
                     size_multiplier: 1.0,
                     tp_scale_multiplier: 1.0,
                     diagnostic_score: 50.0,
+                    ..SandboxBarSignal::default()
                 })
                 .collect();
             SandboxSignalSeries { bars }
@@ -2604,6 +2609,7 @@ fn test_portfolio_allocator_priority_tie_breaker_and_zero_byte_sqlite_mutation()
                     size_multiplier: 1.0,
                     tp_scale_multiplier: 1.0,
                     diagnostic_score: score,
+                    ..SandboxBarSignal::default()
                 })
                 .collect();
             SandboxSignalSeries { bars }
@@ -2883,5 +2889,245 @@ fn test_v411_multi_sleeve_30_cut_prefix_and_uncompressed_slot_deployed_nav_pct()
     assert!(
         (dep - 18.75).abs() < 1.0e-9,
         "Expected exact 18.75% average deployed equity NAV pct (12.5% & 25.0%), got {dep}"
+    );
+}
+
+#[test]
+fn hp6_and_dm01_plugins_pass_30_cut_baseline_parity_and_1time_partial_exit_mtm_conservation() {
+    let mut candles = Vec::with_capacity(260);
+    let mut vni = Vec::with_capacity(260);
+    let mut px = 28_000.0_f64;
+    let mut vpx = 1_180.0_f64;
+    let base_ts = days_from_civil(2023, 1, 2) * 86_400;
+    for i in 0..260_usize {
+        let ts = base_ts + (i as i64) * 86_400;
+        let swing = if i % 19 == 0 {
+            0.058
+        } else {
+            ((i as f64) * 0.23).sin() * 0.015
+        };
+        px *= 1.002 + swing;
+        vpx *= 1.001 + ((i as f64) * 0.11).cos() * 0.005;
+        candles.push(Candle {
+            timestamp: ts,
+            date_label: format!("S{i:03}"),
+            open: px * 0.994,
+            high: px * 1.014,
+            low: px * 0.986,
+            close: px,
+            volume: 850_000.0 + ((i % 5) as f64) * 90_000.0,
+        });
+        vni.push(Candle {
+            timestamp: ts,
+            date_label: format!("V{i:03}"),
+            open: vpx * 0.997,
+            high: vpx * 1.005,
+            low: vpx * 0.994,
+            close: vpx,
+            volume: 450_000_000.0,
+        });
+    }
+
+    let reg = SandboxRegistry::with_builtins();
+    let base_pl = reg
+        .get("cand_v4_1_pa_flipzone_vp")
+        .expect("cand_v4_1_pa_flipzone_vp");
+    let hp6_pl = reg
+        .get("hp6_high_vol_day_filter")
+        .expect("hp6_high_vol_day_filter");
+    let dm01_pl = reg
+        .get("dm01_resistance_stall_trim")
+        .expect("dm01_resistance_stall_trim");
+
+    // 1. When `(active_rule_mask & 0b01) == 0`, both plugins MUST emit bit-exact pure `SUMI_V4_PA_VP_VPA` baseline signals!
+    let base_sig = base_pl.evaluate_series_with_unadjusted(
+        "HOSE:FPT",
+        sumi_core::data::Timeframe::D1,
+        &candles,
+        Some(&candles),
+        Some(&vni),
+        None,
+        0b111,
+        &[0.75, 1.25],
+    );
+    let hp6_mask0 = hp6_pl.evaluate_series_with_unadjusted(
+        "HOSE:FPT",
+        sumi_core::data::Timeframe::D1,
+        &candles,
+        Some(&candles),
+        Some(&vni),
+        None,
+        0,
+        &[5.0, 3.0],
+    );
+    let dm01_mask0 = dm01_pl.evaluate_series_with_unadjusted(
+        "HOSE:FPT",
+        sumi_core::data::Timeframe::D1,
+        &candles,
+        Some(&candles),
+        Some(&vni),
+        None,
+        0,
+        &[3.0, 0.33, 8.0],
+    );
+    assert_eq!(
+        hp6_mask0, base_sig,
+        "hp6 mask=0 must match pure SUMI_V4 baseline"
+    );
+    assert_eq!(
+        dm01_mask0, base_sig,
+        "dm01 mask=0 must match pure SUMI_V4 baseline"
+    );
+
+    // Dial `99` disable sentinel must also match pure baseline
+    let hp6_dial99 = hp6_pl.evaluate_series_with_unadjusted(
+        "HOSE:FPT",
+        sumi_core::data::Timeframe::D1,
+        &candles,
+        Some(&candles),
+        Some(&vni),
+        None,
+        1,
+        &[5.0, 99.0],
+    );
+    let dm01_dial99 = dm01_pl.evaluate_series_with_unadjusted(
+        "HOSE:FPT",
+        sumi_core::data::Timeframe::D1,
+        &candles,
+        Some(&candles),
+        Some(&vni),
+        None,
+        1,
+        &[99.0, 0.33, 8.0],
+    );
+    assert_eq!(hp6_dial99, base_sig);
+    assert_eq!(dm01_dial99, base_sig);
+
+    // 2. Gate 0: 30-Random-Cut Bit-Exact Causal Prefix Invariance on both plugins (`mask = 0` & `mask = 1`)
+    for (pl, mask, dials) in [
+        (hp6_pl.as_ref(), 0_u64, &[5.0, 4.0][..]),
+        (hp6_pl.as_ref(), 1_u64, &[4.5, 3.0][..]),
+        (dm01_pl.as_ref(), 0_u64, &[3.0, 0.33, 12.0][..]),
+        (dm01_pl.as_ref(), 1_u64, &[3.0, 0.33, 8.0][..]),
+    ] {
+        let cuts = crate::sandbox::verify_30_cut_causal_prefix_with_unadjusted(
+            pl,
+            "HOSE:FPT",
+            sumi_core::data::Timeframe::D1,
+            &candles,
+            Some(&candles),
+            Some(&vni),
+            mask,
+            dials,
+            0x2026_1221,
+        )
+        .unwrap();
+        assert_eq!(cuts, 30);
+    }
+
+    // 3. Direct 1-time partial exit harness & MTM conservation test at `Open[i + 1]`
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("partial_exit_mtm.db");
+    let n_bars = 240_usize;
+    let vni_sim = build_synthetic_equity_candles((2022, 6, 1), n_bars, 505);
+    let mut aaa = build_synthetic_equity_candles((2022, 6, 1), n_bars, 606);
+    for (idx, c) in aaa.iter_mut().enumerate() {
+        c.open *= 1_000.0;
+        c.high *= 1_000.0;
+        c.low *= 1_000.0;
+        c.close *= 1_000.0;
+        c.volume *= 4.0 + ((idx % 7) as f64) * 0.6;
+    }
+    let anchor = aaa[179].close;
+    for (offset, mult) in [
+        (0_usize, 1.00), // bar 180: signal long_entry
+        (1, 1.00),       // bar 181: fills at Open[181] ~= anchor
+        (2, 1.02),       // bar 182
+        (3, 1.045),      // bar 183: +4.5% (< 12% threshold -> must NOT arm partial exit!)
+        (4, 1.06),       // bar 184
+        (5, 1.08),       // bar 185
+        (6, 1.11),       // bar 186: +11% (>= 8% threshold -> arms 1/3 partial exit for Open[187]!)
+        (7, 1.115),      // bar 187: executes 1/3 trim at Open[187]
+        (8, 1.13), // bar 188: second partial exit signal -> ignored because `trimmed_half == true`!
+        (9, 1.14), // bar 189
+        (10, 1.15), // bar 190: signal full long_exit
+        (11, 1.155), // bar 191: remaining 2/3 closed at Open[191]
+    ] {
+        let idx = 180 + offset;
+        aaa[idx].open = anchor * mult;
+        aaa[idx].close = anchor * mult;
+        aaa[idx].high = anchor * mult * 1.012;
+        aaa[idx].low = anchor * mult * 0.988;
+    }
+
+    seed_checkpointed_test_sqlite(
+        &db_path,
+        &[("HOSE", "VNINDEX", vni_sim), ("HOSE", "AAA", aaa)],
+        false,
+    );
+    let vault =
+        LabDataVault::open_cash_discovery(&db_path, Some(SEALED_EQUITY_HOLDOUT_START_MS)).unwrap();
+    let ds = vault.load_vn_cash_dataset(Interval::D1).unwrap();
+    let uni = crate::funnel::PreparedEquityUniverse::build(ds, Interval::D1, false);
+    let sym = uni
+        .symbols
+        .iter()
+        .find(|s| s.company_symbol == "AAA")
+        .expect("AAA symbol");
+
+    let mut sigs = vec![SandboxBarSignal::default(); sym.adjusted_candles.len()];
+    sigs[180].long_entry = true;
+    sigs[180].tp_scale_multiplier = 0.0;
+    // Bar 183: gain ~4.5% < min_gain 12.0% -> must NOT trim
+    sigs[183].partial_exit_fraction = 0.33;
+    sigs[183].partial_exit_min_gain_pct = 12.0;
+    // Bar 186: gain ~11% >= min_gain 8.0% -> MUST trim 1/3 at Open[187]
+    sigs[186].partial_exit_fraction = 0.33;
+    sigs[186].partial_exit_min_gain_pct = 8.0;
+    // Bar 188: already trimmed -> MUST NOT trim again
+    sigs[188].partial_exit_fraction = 0.50;
+    sigs[188].partial_exit_min_gain_pct = 5.0;
+    // Bar 190: full exit -> closes remaining 2/3 at Open[191]
+    sigs[190].long_exit = true;
+
+    let sim_out = crate::funnel::simulate_vn_cash_symbol_with_signals(
+        sym,
+        &sigs,
+        None,
+        &uni.vnindex_non_downtrend_days,
+        false,
+        crate::spec::ExitHarnessMode::NativePlaybook,
+        sym.adjusted_candles[0].timestamp,
+        sym.adjusted_candles.last().unwrap().timestamp,
+        crate::funnel::PitScopeFilter::Dt1AndDt2,
+        5.0,
+    );
+
+    assert_eq!(
+        sim_out.trades.len(),
+        2,
+        "Expected exactly 2 trades (1 partial trim at bar 187 + 1 final exit at bar 191), got {:?}",
+        sim_out
+            .trades
+            .iter()
+            .map(|t| (t.entry_bar_index, t.exit_bar_index, t.quantity))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(sim_out.trades[0].entry_bar_index, 181);
+    assert_eq!(sim_out.trades[0].exit_bar_index, 187);
+    assert_eq!(sim_out.trades[1].entry_bar_index, 181);
+    assert_eq!(sim_out.trades[1].exit_bar_index, 191);
+    let total_qty = sim_out.trades[0].quantity + sim_out.trades[1].quantity;
+    let trimmed_ratio = sim_out.trades[0].quantity / total_qty;
+    assert!(
+        (0.25..=0.42).contains(&trimmed_ratio),
+        "Expected ~1/3 lot-rounded trim ratio, got {trimmed_ratio:.3}"
+    );
+
+    let sum_trade_net_pnl: f64 = sim_out.trades.iter().map(|t| t.net_pnl).sum();
+    let sum_mtm_deltas: f64 = sim_out.daily_mtm_deltas.iter().map(|(_, d)| *d).sum();
+    assert!(
+        (sum_trade_net_pnl - sum_mtm_deltas).abs() < 1.0e-4,
+        "MTM delta sum ({sum_mtm_deltas:.4}) must equal realized trade net PnL sum ({sum_trade_net_pnl:.4})"
     );
 }

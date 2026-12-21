@@ -1,4 +1,5 @@
 pub mod audit_suite;
+pub mod hp6_dm01_experiments;
 pub mod pa_touch_decay_3day;
 pub mod v4_minimalist;
 
@@ -27,6 +28,10 @@ pub struct SandboxBarSignal {
     pub tp_scale_multiplier: f64,
     /// Continuous causal diagnostic score verified bit-for-bit (`f64::to_bits()`) by Gate 0's 30-cut test.
     pub diagnostic_score: f64,
+    /// Causal 1-time partial trim fraction (`0.0` = disabled, `0.33` = 1/3, `0.50` = 1/2) executed at `Open[i + 1]`.
+    pub partial_exit_fraction: f64,
+    /// Minimum unrealized gain `%` from `entry_px` required at `Close[i]` to arm the 1-time partial trim.
+    pub partial_exit_min_gain_pct: f64,
 }
 
 impl Default for SandboxBarSignal {
@@ -39,6 +44,8 @@ impl Default for SandboxBarSignal {
             size_multiplier: 1.0,
             tp_scale_multiplier: 1.0,
             diagnostic_score: 0.0,
+            partial_exit_fraction: 0.0,
+            partial_exit_min_gain_pct: 0.0,
         }
     }
 }
@@ -186,6 +193,10 @@ impl SandboxRegistry {
         reg.register(Arc::new(v4_minimalist::CandV43ClassicalPullbackPlugin));
         reg.register(Arc::new(v4_minimalist::PortfolioV412PaIchimokuPlugin));
         reg.register(Arc::new(v4_minimalist::PortfolioV4123FullTrioPlugin));
+        reg.register(Arc::new(hp6_dm01_experiments::Hp6HighVolDayFilterPlugin));
+        reg.register(Arc::new(
+            hp6_dm01_experiments::Dm01ResistanceStallTrimPlugin,
+        ));
         reg
     }
 
@@ -378,7 +389,9 @@ pub fn verify_30_cut_causal_prefix_with_unadjusted(
                 && a.short_exit == b.short_exit;
             let same_floats = a.size_multiplier.to_bits() == b.size_multiplier.to_bits()
                 && a.tp_scale_multiplier.to_bits() == b.tp_scale_multiplier.to_bits()
-                && a.diagnostic_score.to_bits() == b.diagnostic_score.to_bits();
+                && a.diagnostic_score.to_bits() == b.diagnostic_score.to_bits()
+                && a.partial_exit_fraction.to_bits() == b.partial_exit_fraction.to_bits()
+                && a.partial_exit_min_gain_pct.to_bits() == b.partial_exit_min_gain_pct.to_bits();
             let same_meta = match (&prefix_meta, &full_meta) {
                 (Some(pm), Some(fm)) => pm[k] == fm[k],
                 (None, None) => true,
