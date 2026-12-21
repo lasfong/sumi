@@ -1649,6 +1649,7 @@ mod tests {
             episodic_theses: Vec::new(),
             dnse_pit_available: false,
             dn01_safety_audit: None,
+            active_weekly_scenario_plan: None,
             gaps: Vec::new(),
         };
         let verdict =

@@ -726,6 +726,7 @@ pub fn maybe_run_auto_sync_on_launch(
 
 pub const DORAEMI_SUMI_WORKSPACE_ENTITY_KIND: &str = "sumi_workspace_bundle";
 pub const DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND: &str = "sumi_kt01_verdict";
+pub const DORAEMI_WEEKLY_SCENARIO_PLAN_ENTITY_KIND: &str = "weekly_scenario_plan";
 pub const DORAEMI_VAULT_AAD: &str = "doraemi_sync";
 pub const DORAEMI_DEFAULT_BASE_URL: &str = "https://ai.hieupb.io.vn";
 pub const DORAEMI_SUMI_OAUTH_SCOPES: &[&str] = &[
@@ -1758,13 +1759,31 @@ impl DoraemiSyncTransport {
         &self,
         since_seq: i64,
     ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
+        self.pull_by_entity_kind_raw(since_seq, 20, DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+            .await
+    }
+
+    async fn pull_weekly_scenario_plans_raw(
+        &self,
+        since_seq: i64,
+    ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
+        self.pull_by_entity_kind_raw(since_seq, 30, DORAEMI_WEEKLY_SCENARIO_PLAN_ENTITY_KIND)
+            .await
+    }
+
+    async fn pull_by_entity_kind_raw(
+        &self,
+        since_seq: i64,
+        limit: usize,
+        entity_kind: &str,
+    ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
         let mut parsed = url::Url::parse(&format!("{}/sync/v1/pull", self.base_url))
             .map_err(|e| (None, DesktopError::Validation(e.to_string())))?;
         parsed
             .query_pairs_mut()
             .append_pair("since_seq", &since_seq.max(0).to_string())
-            .append_pair("limit", "20")
-            .append_pair("entity_kind", DORAEMI_SUMI_WORKSPACE_ENTITY_KIND);
+            .append_pair("limit", &limit.max(1).to_string())
+            .append_pair("entity_kind", entity_kind);
         let headers = self.auth_headers().map_err(|e| (None, e))?;
         let resp = self
             .http
@@ -2014,6 +2033,9 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
             pulled_and_merged_before_push = true;
         }
     }
+    if let Ok(plan_resp) = transport.pull_weekly_scenario_plans_raw(0).await {
+        let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
+    }
 
     // 2. Build merged canonical bundle & push atomically alongside recent KT01 verdicts
     let mut cfg = load_sync_config(config_dir);
@@ -2185,6 +2207,18 @@ pub async fn doraemi_cloud_pull_workspace(
         merged = true;
     }
 
+    // Also pull & cache SHA-256-verified `weekly_scenario_plan` revisions into `<SUMI_DATA_DIR>/weekly_scenario_plans/`
+    let active_transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(15),
+    );
+    if let Ok(tp) = active_transport
+        && let Ok(plan_resp) = tp.pull_weekly_scenario_plans_raw(0).await
+    {
+        let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
+    }
+
     Ok(DoraemiCloudPullResultDto {
         ok: true,
         base_url: session.creds.base_url,
@@ -2195,6 +2229,62 @@ pub async fn doraemi_cloud_pull_workspace(
         merge_report,
         synced_at_ms: now_ms,
     })
+}
+
+pub(crate) fn cache_pulled_weekly_scenario_plans_to_disk(
+    pull_resp: &Value,
+    data_dir: &Path,
+) -> DesktopResult<usize> {
+    let Some(items) = pull_resp.get("items").and_then(Value::as_array) else {
+        return Ok(0);
+    };
+    let plans_dir = data_dir.join("weekly_scenario_plans");
+    let mut written = 0usize;
+    for item in items {
+        if item.get("entity_kind").and_then(Value::as_str)
+            != Some(DORAEMI_WEEKLY_SCENARIO_PLAN_ENTITY_KIND)
+        {
+            continue;
+        }
+        let Some(payload_val) = item.get("payload_json") else {
+            continue;
+        };
+        if let Some(expected_sha) = item.get("payload_sha256").and_then(Value::as_str) {
+            let computed = canonical_sha256_value(payload_val)?;
+            if computed != expected_sha.trim().to_ascii_lowercase() {
+                continue;
+            }
+        }
+        let Ok(remote_plan) =
+            serde_json::from_value::<sumi_yumeko_bridge::WeeklyScenarioPlanV1>(payload_val.clone())
+        else {
+            continue;
+        };
+        if remote_plan.verify_sha256().is_err() {
+            continue;
+        }
+        fs::create_dir_all(&plans_dir)?;
+        let file_path = plans_dir.join(format!("{}.json", remote_plan.week_id));
+        if file_path.is_file()
+            && let Ok(local_raw) = fs::read_to_string(&file_path)
+            && let Ok(local_plan) =
+                serde_json::from_str::<sumi_yumeko_bridge::WeeklyScenarioPlanV1>(&local_raw)
+            && local_plan.verify_sha256().is_ok()
+        {
+            if local_plan.status == "sealed" && remote_plan.status != "sealed" {
+                continue;
+            }
+            if local_plan.status == remote_plan.status
+                && local_plan.updated_at_utc > remote_plan.updated_at_utc
+            {
+                continue;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&remote_plan)?;
+        write_private_file_0600(&file_path, &bytes)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 async fn wait_for_oauth_loopback_callback(

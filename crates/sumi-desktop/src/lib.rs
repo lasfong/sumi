@@ -240,6 +240,7 @@ pub fn run() {
             commands::companion::companion_dismiss_reminder_cmd,
             commands::companion::companion_update_routine_prefs_cmd,
             commands::companion::companion_list_guides_cmd,
+            commands::companion::companion_get_weekly_scenario_plan_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sumi Supercharts Tauri application");

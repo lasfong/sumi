@@ -101,6 +101,7 @@ import type {
   WalkForwardResponse,
   WatchlistGroup,
   WatchlistQuoteSnapshot,
+  WeeklyScenarioPlanV1,
   WorkspaceBootstrapResponse,
   WorkspaceMergeReport,
   YumekoBridgeStatus,
@@ -1712,4 +1713,13 @@ export async function companionUpdateRoutinePrefs(params: {
 export async function companionListGuides(): Promise<CompanionGuideChapterDto[]> {
   if (!isTauriRuntime()) return webFallbackApi.companionListGuides()
   return invoke<CompanionGuideChapterDto[]>('companion_list_guides_cmd')
+}
+
+export async function companionGetWeeklyScenarioPlan(
+  asOf?: string | null,
+): Promise<WeeklyScenarioPlanV1 | null> {
+  if (!isTauriRuntime()) return webFallbackApi.companionGetWeeklyScenarioPlan(asOf)
+  return invoke<WeeklyScenarioPlanV1 | null>('companion_get_weekly_scenario_plan_cmd', {
+    asOf: asOf ?? null,
+  })
 }

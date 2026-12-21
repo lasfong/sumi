@@ -14,10 +14,15 @@ vi.mock('klinecharts', () => ({
 }))
 
 import * as api from '../api/tauri'
-import { buildRealHoldingOverlaySpecs } from '../chart/KLineViewport'
+import {
+  buildRealHoldingOverlaySpecs,
+  buildWeeklyScenarioPlanOverlaySpecs,
+} from '../chart/KLineViewport'
+import { weeklyScenarioBand } from '../chart/overlays/tradingViewOverlays'
 import { BottomTradingDock } from '../components/BottomTradingDock'
 import { CompanionHomePanel } from '../components/CompanionHomePanel'
 import { RightWidgetBar } from '../components/RightWidgetBar'
+import { TopDownContextStrip } from '../components/TopDownContextStrip'
 import { RealPortfolioAndForensicsTab } from '../components/dock/RealPortfolioAndForensicsTab'
 import { HelpAndGuideModal } from '../components/modals/HelpAndGuideModal'
 import { buildTradePlannerPretradeGuardQuery } from '../components/modals/TradePlannerModal'
@@ -668,5 +673,243 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(restored.curatorState).toBe('active')
     expect(restored.postApprovalEvalCount).toBe(0)
     expect(restored.lastUsedAsOf).toBe('2026-12-11')
+  })
+
+  it('builds 2nd-Touch Buy / SL / -1/3 Haircut TP overlays on 1D & 30m and enforces PIT <= yumekoAsOf', () => {
+    const samplePlan = {
+      schema_version: 'weekly_scenario_plan_v1',
+      week_id: '2026-W51',
+      as_of: '2026-12-18',
+      status: 'sealed',
+      active_scenario_code: 'sideway_box',
+      title_vi: 'Kế hoạch 2026-W51',
+      gate_summary_vi: 'Sideway Box',
+      scenarios: [
+        {
+          scenario_code: 'sideway_box',
+          badge_vi: '🟡 Đi ngang Phân hóa (Sideway Box)',
+          vnindex_trigger_vi: 'VNINDEX 1240–1275',
+          tm_ts_mbz_trigger_vi: 'MB20 45',
+          max_equity_exposure_pct: 50,
+          max_slots: 3,
+          forbid_breakout_entries: true,
+          focus_symbols: [
+            {
+              symbol: 'FPT',
+              sector: 'Công nghệ',
+              money_tier: 'DT1',
+              role_tag: 'rebalance_t0',
+              second_touch_buy_low_vnd: 98_000,
+              second_touch_buy_high_vnd: 100_000,
+              stop_loss_vnd: 94_500,
+              tranche_fraction_label: '1/3',
+              tranche_fraction: 0.3333,
+              raw_consensus_tp_vnd: 130_000,
+              haircut_tp_minus_one_third_vnd: 120_000,
+              rebalance_t0_buy_support_vnd: 98_000,
+              rebalance_t0_sell_resist_vnd: 106_000,
+              rebalance_t0_note_vi: 'Đảo T+0',
+            },
+          ],
+          sector_rotations: [],
+          vn30f1m_t2_hedge: {
+            locked_t2_notional_vnd: 0,
+            portfolio_beta: 1,
+            vn30f1m_ref_points: 1350,
+            hedge_coverage_ratio_min: 0.3,
+            hedge_coverage_ratio_max: 0.5,
+            recommended_short_contracts_min: 0,
+            recommended_short_contracts_max: 0,
+            trigger_and_unwind_rule_vi: '0đ',
+          },
+          action_playbook_vi: 'Khóa BO',
+        },
+      ],
+      source_device_id: 'macos-dev',
+      updated_at_utc: '2026-12-18T10:00:00Z',
+      sealed_at_utc: '2026-12-18T10:00:00Z',
+      plan_sha256: 'a'.repeat(64),
+    }
+
+    const specs1D = buildWeeklyScenarioPlanOverlaySpecs({
+      plan: samplePlan,
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      isAdj: true,
+      splitFactorK: 0.5,
+      yumekoAsOf: '2026-12-19',
+    })
+    expect(specs1D).toHaveLength(4)
+    expect(specs1D[0].name).toBe('weeklyScenarioBand')
+    expect(specs1D[0].points).toEqual([{ value: 49_000 }, { value: 50_000 }])
+    expect(specs1D[1].points).toEqual([{ value: 47_250 }])
+    expect(specs1D[2].name).toBe('weeklyScenarioBand')
+    expect(specs1D[2].points).toEqual([{ value: 60_000 }, { value: 65_000 }])
+    expect(specs1D[3].points).toEqual([{ value: 53_000 }])
+
+    const specs30m = buildWeeklyScenarioPlanOverlaySpecs({
+      plan: samplePlan,
+      ticker: 'HOSE:FPT',
+      interval: '30m',
+      isAdj: false,
+      splitFactorK: 0.5,
+      yumekoAsOf: '2026-12-18',
+    })
+    expect(specs30m).toHaveLength(4)
+    expect(specs30m[0].points).toEqual([{ value: 98_000 }, { value: 100_000 }])
+
+    // 5m interval and historical PIT (< plan.as_of) return empty specs
+    expect(
+      buildWeeklyScenarioPlanOverlaySpecs({
+        plan: samplePlan,
+        ticker: 'HOSE:FPT',
+        interval: '5m',
+        isAdj: false,
+        yumekoAsOf: '2026-12-19',
+      }),
+    ).toEqual([])
+    expect(
+      buildWeeklyScenarioPlanOverlaySpecs({
+        plan: samplePlan,
+        ticker: 'HOSE:FPT',
+        interval: '1D',
+        isAdj: false,
+        yumekoAsOf: '2026-12-15',
+      }),
+    ).toEqual([])
+
+    // TopDownContextStrip renders active scenario badge when PIT <= yumekoAsOf
+    const initRef = useWorkspaceStore.getInitialState() as unknown as Record<string, unknown>
+    const prevInitAsOf = initRef.yumekoAsOf
+    const prevInitCtx = initRef.yumekoContext
+    initRef.yumekoAsOf = '2026-12-19'
+    initRef.yumekoContext = {
+      symbol: 'FPT',
+      requestedAsOf: '2026-12-19',
+      effectiveAsOf: '2026-12-18',
+      bridgeAvailable: true,
+      flowProvenance: 'qmv_real',
+      vm01Market: {
+        effectiveAsOf: '2026-12-18',
+        marketSentiment: 52,
+        marketBbm05: 48,
+        marketBbm20: 45,
+        marketBbmz05: 0.1,
+        marketBbmz20: 0.0,
+        marketForeignNetValue: null,
+        topSectors: [],
+        macroHighlights: [],
+      },
+      hp01Blackbox: null,
+      dn01Valuations: [],
+      dm01RealHolding: null,
+      dm01YumekoWatchlist: null,
+      activeWeeklyScenarioPlan: samplePlan,
+      episodicTheses: [],
+      dnsePitAvailable: false,
+      gaps: [],
+    }
+    let stripHtml = ''
+    try {
+      stripHtml = renderToStaticMarkup(React.createElement(TopDownContextStrip))
+    } finally {
+      initRef.yumekoAsOf = prevInitAsOf
+      initRef.yumekoContext = prevInitCtx
+    }
+    expect(stripHtml).toContain('2026-W51')
+    expect(stripHtml).toContain('Cấm BO')
+
+    // Off-screen vs visible `weeklyScenarioBand` rendering guard (never draws wasted off-screen figures)
+    const mkOverlayArg = (y0: number, y1: number) =>
+      ({
+        coordinates: [{ x: 0, y: y0 }, { x: 0, y: y1 }],
+        bounding: { width: 800, height: 480, left: 0, right: 800, top: 0, bottom: 480 },
+        overlay: {
+          extendData: {
+            label: 'KH 2026-W51 · Mua Chạm 2',
+            borderColor: '#089981',
+            fillColor: 'rgba(8,153,129,0.13)',
+            badgeBgColor: '#089981',
+          },
+        },
+      }) as unknown as Parameters<NonNullable<typeof weeklyScenarioBand.createPointFigures>>[0]
+
+    expect(weeklyScenarioBand.createPointFigures!(mkOverlayArg(-180, -140))).toEqual([])
+    expect(weeklyScenarioBand.createPointFigures!(mkOverlayArg(540, 590))).toEqual([])
+    const visibleFigs = weeklyScenarioBand.createPointFigures!(mkOverlayArg(200, 230))
+    expect(Array.isArray(visibleFigs) && visibleFigs.length).toBe(2)
+
+    // `TopDownContextStrip` recognizes `sector_rotations.rotate_to_dt1_symbol` as in-plan ("Dịch ngồi 1/3 (DT1)")
+    // and excludes `HNXINDEX` from "· Ngoài KH"
+    const planWithRot = {
+      ...samplePlan,
+      scenarios: [
+        {
+          ...samplePlan.scenarios[0],
+          sector_rotations: [
+            {
+              trim_from_sector: 'Thép',
+              trim_from_symbol: 'HSG',
+              rotate_to_sector: 'Ngân hàng',
+              rotate_to_dt1_symbol: 'VCB',
+              tranche_label: 'Dịch ngồi 1/3',
+              rationale_vi: 'Xoay sang DT1',
+            },
+          ],
+        },
+      ],
+    }
+    const prevPanes = initRef.panes as Array<{ id: string; ticker: string }> | undefined
+    const prevActivePaneId = initRef.activePaneId
+    initRef.yumekoAsOf = '2026-12-19'
+    initRef.yumekoContext = {
+      ...(initRef.yumekoContext ?? {}),
+      symbol: 'VCB',
+      requestedAsOf: '2026-12-19',
+      effectiveAsOf: '2026-12-18',
+      bridgeAvailable: true,
+      flowProvenance: 'qmv_real',
+      vm01Market: {
+        effectiveAsOf: '2026-12-18',
+        marketSentiment: 52,
+        marketBbm05: 48,
+        marketBbm20: 45,
+        marketBbmz05: 0.1,
+        marketBbmz20: 0.0,
+        marketForeignNetValue: null,
+        topSectors: [],
+        macroHighlights: [],
+      },
+      hp01Blackbox: null,
+      dn01Valuations: [],
+      dm01RealHolding: null,
+      dm01YumekoWatchlist: null,
+      activeWeeklyScenarioPlan: planWithRot,
+      episodicTheses: [],
+      dnsePitAvailable: false,
+      gaps: [],
+    }
+    if (Array.isArray(prevPanes) && prevPanes.length > 0) {
+      initRef.panes = [{ ...prevPanes[0], ticker: 'HOSE:VCB' }, ...prevPanes.slice(1)]
+      initRef.activePaneId = prevPanes[0].id
+    }
+    let rotStripHtml = ''
+    let hnxStripHtml = ''
+    try {
+      rotStripHtml = renderToStaticMarkup(React.createElement(TopDownContextStrip))
+      if (Array.isArray(prevPanes) && prevPanes.length > 0) {
+        initRef.panes = [{ ...prevPanes[0], ticker: 'HNX:HNXINDEX' }, ...prevPanes.slice(1)]
+      }
+      hnxStripHtml = renderToStaticMarkup(React.createElement(TopDownContextStrip))
+    } finally {
+      initRef.yumekoAsOf = prevInitAsOf
+      initRef.yumekoContext = prevInitCtx
+      initRef.panes = prevPanes
+      initRef.activePaneId = prevActivePaneId
+    }
+    expect(rotStripHtml).toContain('@VCB')
+    expect(rotStripHtml).toContain('Dịch ngồi 1/3 (DT1)')
+    expect(rotStripHtml).not.toContain('Ngoài KH')
+    expect(hnxStripHtml).not.toContain('Ngoài KH')
   })
 })

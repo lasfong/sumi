@@ -13,6 +13,7 @@ import type {
   RealHoldingShieldItemDto,
   SavedDrawingRecord,
   VnBandLevels,
+  WeeklyScenarioPlanV1,
 } from '../types/market'
 import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
 import { crosshairBus, timeRangeBus } from './crosshairBus'
@@ -110,6 +111,176 @@ export function buildRealHoldingOverlaySpecs(
       })
     }
   }
+  return out
+}
+
+export type WeeklyScenarioOverlaySpec =
+  | {
+      name: 'weeklyScenarioBand'
+      groupId: 'weekly_scenario_plan_overlay'
+      paneId: 'candle_pane'
+      lock: true
+      points: Array<{ value: number }>
+      extendData: {
+        label: string
+        borderColor: string
+        fillColor: string
+        badgeBgColor: string
+      }
+    }
+  | {
+      name: 'brokerOrderLine'
+      groupId: 'weekly_scenario_plan_overlay'
+      paneId: 'candle_pane'
+      lock: true
+      points: Array<{ value: number }>
+      extendData: {
+        label: string
+        color: string
+        dashed: boolean
+      }
+    }
+
+/**
+ * Pure builder for `WeeklyScenarioPlanV1` price zones on `1D` & `30m` charts (`200`-bar EOD store & intraday):
+ * - Uses value-only horizontal coordinates (`x: 0..bounding.width`) so overlays work identically on `200`-bar EOD
+ *   and `30m` series without depending on bar timestamps or flickering on `liveBarPulseBus.ts` pulses.
+ * - Strictly enforces `plan.as_of <= yumekoAsOf` Point-in-Time gate.
+ */
+export function buildWeeklyScenarioPlanOverlaySpecs(params: {
+  plan: WeeklyScenarioPlanV1 | null | undefined
+  ticker: string
+  interval: IntervalKey | string
+  isAdj: boolean
+  splitFactorK?: number | null
+  yumekoAsOf?: string | null
+}): WeeklyScenarioOverlaySpec[] {
+  const { plan, ticker, interval, isAdj, splitFactorK, yumekoAsOf } = params
+  if (!plan) return []
+  if (interval !== '1D' && interval !== '30m') return []
+  if (yumekoAsOf && plan.as_of > yumekoAsOf) return []
+
+  const activeBranch =
+    plan.scenarios.find((s) => s.scenario_code === plan.active_scenario_code) ?? plan.scenarios[0]
+  if (!activeBranch) return []
+
+  const symBare = (ticker.split(':').pop() ?? ticker).trim().toUpperCase()
+  if (!symBare) return []
+  const focus = activeBranch.focus_symbols.find((f) => f.symbol.toUpperCase() === symBare)
+  if (!focus) return []
+
+  const k = isAdj && splitFactorK && Number.isFinite(splitFactorK) && splitFactorK > 0 ? splitFactorK : 1
+  const fmtPx = (v: number) => `${Math.round(v).toLocaleString('en-US')}đ`
+  const out: WeeklyScenarioOverlaySpec[] = []
+
+  // 1. 2nd-Touch Buy Zone (`second_touch_buy_low_vnd .. second_touch_buy_high_vnd`, 1/3 tranche)
+  if (
+    focus.second_touch_buy_low_vnd &&
+    focus.second_touch_buy_high_vnd &&
+    focus.second_touch_buy_low_vnd > 0 &&
+    focus.second_touch_buy_high_vnd >= focus.second_touch_buy_low_vnd
+  ) {
+    const loPlot = focus.second_touch_buy_low_vnd * k
+    const hiPlot = focus.second_touch_buy_high_vnd * k
+    if (Math.abs(hiPlot - loPlot) > 1e-3) {
+      out.push({
+        name: 'weeklyScenarioBand',
+        groupId: 'weekly_scenario_plan_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: loPlot }, { value: hiPlot }],
+        extendData: {
+          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}–${fmtPx(focus.second_touch_buy_high_vnd)}`,
+          borderColor: '#089981',
+          fillColor: 'rgba(8, 153, 129, 0.13)',
+          badgeBgColor: '#089981',
+        },
+      })
+    } else {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'weekly_scenario_plan_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: loPlot }],
+        extendData: {
+          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}`,
+          color: '#089981',
+          dashed: false,
+        },
+      })
+    }
+  }
+
+  // 2. Weekly Plan Stop-Loss (`stop_loss_vnd`)
+  if (focus.stop_loss_vnd && focus.stop_loss_vnd > 0) {
+    out.push({
+      name: 'brokerOrderLine',
+      groupId: 'weekly_scenario_plan_overlay',
+      paneId: 'candle_pane',
+      lock: true,
+      points: [{ value: focus.stop_loss_vnd * k }],
+      extendData: {
+        label: `🛡️ KH ${plan.week_id} · SL Kịch bản (${fmtPx(focus.stop_loss_vnd)})`,
+        color: '#F23645',
+        dashed: true,
+      },
+    })
+  }
+
+  // 3. -1/3 Haircut Profit Target (`haircut_tp_minus_one_third_vnd` vs `raw_consensus_tp_vnd`)
+  if (focus.haircut_tp_minus_one_third_vnd && focus.haircut_tp_minus_one_third_vnd > 0) {
+    const tpHaircut = focus.haircut_tp_minus_one_third_vnd
+    if (focus.raw_consensus_tp_vnd && focus.raw_consensus_tp_vnd > tpHaircut * 1.005) {
+      out.push({
+        name: 'weeklyScenarioBand',
+        groupId: 'weekly_scenario_plan_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: tpHaircut * k }, { value: focus.raw_consensus_tp_vnd * k }],
+        extendData: {
+          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)} (gốc ${fmtPx(focus.raw_consensus_tp_vnd)})`,
+          borderColor: '#2962FF',
+          fillColor: 'rgba(41, 98, 255, 0.11)',
+          badgeBgColor: '#2962FF',
+        },
+      })
+    } else {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'weekly_scenario_plan_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: tpHaircut * k }],
+        extendData: {
+          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)}`,
+          color: '#2962FF',
+          dashed: false,
+        },
+      })
+    }
+  }
+
+  // 4. Rebalancing T+0 Resistance (`rebalance_t0_sell_resist_vnd` when active in Sideway Box)
+  if (
+    focus.role_tag === 'rebalance_t0' &&
+    focus.rebalance_t0_sell_resist_vnd &&
+    focus.rebalance_t0_sell_resist_vnd > 0
+  ) {
+    out.push({
+      name: 'brokerOrderLine',
+      groupId: 'weekly_scenario_plan_overlay',
+      paneId: 'candle_pane',
+      lock: true,
+      points: [{ value: focus.rebalance_t0_sell_resist_vnd * k }],
+      extendData: {
+        label: `🔄 KH ${plan.week_id} · Bán trả T+0 (${fmtPx(focus.rebalance_t0_sell_resist_vnd)})`,
+        color: '#FF9800',
+        dashed: true,
+      },
+    })
+  }
+
   return out
 }
 
@@ -383,6 +554,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const tradePlannerOpen = useWorkspaceStore((s) => s.tradePlannerOpen)
   const tradePlannerDraft = useWorkspaceStore((s) => s.tradePlannerDraft)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const yumekoContextPlan = useWorkspaceStore((s) => s.yumekoContext?.activeWeeklyScenarioPlan ?? null)
+  const [fallbackWeeklyPlan, setFallbackWeeklyPlan] = useState<WeeklyScenarioPlanV1 | null>(null)
   const yumekoSeriesVersion = useWorkspaceStore((s) => s.yumekoSeriesVersion)
   const fundamentalsVersion = useWorkspaceStore((s) => s.fundamentalsVersion)
   const [paneQmvNonce, setPaneQmvNonce] = useState(0)
@@ -2344,6 +2517,82 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     isThisPaneReplaying,
     replay?.active,
     replay?.cutoffTimestampMs,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    yumekoAsOf,
+  ])
+
+  useEffect(() => {
+    if (yumekoContextPlan) {
+      setFallbackWeeklyPlan(yumekoContextPlan)
+      return
+    }
+    let cancelled = false
+    api
+      .companionGetWeeklyScenarioPlan(yumekoAsOf)
+      .then((p) => {
+        if (!cancelled) setFallbackWeeklyPlan(p)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [yumekoContextPlan, yumekoAsOf])
+
+  const effectiveWeeklyPlan = yumekoContextPlan ?? fallbackWeeklyPlan
+  const weeklyPlanOverlaySig = effectiveWeeklyPlan
+    ? `${effectiveWeeklyPlan.week_id}|${effectiveWeeklyPlan.as_of}|${effectiveWeeklyPlan.active_scenario_code}|${effectiveWeeklyPlan.plan_sha256}`
+    : ''
+
+  // 13d. 3-Scenario Weekend Trading Plan Overlays (`weekly_scenario_plan_overlay` on `1D` & `30m`):
+  // Keyed strictly by `weeklyPlanOverlaySig` + `dataReadyNonce` (completely decoupled from `liveBarPulseBus.ts`
+  // so live ticks never tear down or flicker the 2nd-Touch Buy / SL / -1/3 TP bands!).
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    chart.removeOverlay({ groupId: 'weekly_scenario_plan_overlay' })
+
+    const isBlindUnrevealed = Boolean(
+      replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+    )
+    if (isBlindUnrevealed || isThisPaneReplaying) return
+    if (pane.interval !== '1D' && pane.interval !== '30m') return
+    const dataList = chart.getDataList()
+    if (dataList.length === 0) return
+
+    const isAdj = curAdj === 'splits'
+    const paneSym = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+    const openHolding = realPortfolioOverview?.shield.holdings.find(
+      (h) => h.symbol.toUpperCase() === paneSym && h.quantity > 0,
+    )
+    const kLatest = isAdj
+      ? openHolding?.splitFactorK && openHolding.splitFactorK > 0
+        ? openHolding.splitFactorK
+        : openHolding?.currentCloseSplits && openHolding.marketPriceVnd > 0
+          ? openHolding.currentCloseSplits / openHolding.marketPriceVnd
+          : 1
+      : 1
+
+    const specs = buildWeeklyScenarioPlanOverlaySpecs({
+      plan: effectiveWeeklyPlan,
+      ticker: pane.ticker,
+      interval: pane.interval,
+      isAdj,
+      splitFactorK: kLatest,
+      yumekoAsOf,
+    })
+    for (const spec of specs) {
+      chart.createOverlay(spec)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    weeklyPlanOverlaySig,
+    pane.ticker,
+    pane.interval,
+    curAdj,
+    dataReadyNonce,
+    isThisPaneReplaying,
+    replay?.active,
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
     yumekoAsOf,

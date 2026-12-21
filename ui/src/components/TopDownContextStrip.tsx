@@ -41,6 +41,28 @@ export const TopDownContextStrip: React.FC = () => {
   const wl = yumekoContext?.dm01YumekoWatchlist ?? null
   const vm01 = yumekoContext?.vm01Market ?? null
   const asOfDates = yumekoStatus?.latestAsOfDates ?? []
+  const weeklyPlanRaw = yumekoContext?.activeWeeklyScenarioPlan ?? null
+  const weeklyPlan =
+    weeklyPlanRaw && (!yumekoAsOf || weeklyPlanRaw.as_of <= yumekoAsOf) ? weeklyPlanRaw : null
+  const activeBranch =
+    weeklyPlan?.scenarios.find((s) => s.scenario_code === weeklyPlan.active_scenario_code) ??
+    weeklyPlan?.scenarios[0] ??
+    null
+  const activeSymBare = (activePane?.ticker.split(':').pop() ?? activePane?.ticker ?? '')
+    .trim()
+    .toUpperCase()
+  const focusSymPlan =
+    activeBranch?.focus_symbols.find((f) => f.symbol.toUpperCase() === activeSymBare) ?? null
+  const rotationDt1Plan =
+    activeBranch?.sector_rotations.find(
+      (r) => r.rotate_to_dt1_symbol.toUpperCase() === activeSymBare,
+    ) ?? null
+  const isMarketIndexTicker =
+    activeSymBare.startsWith('VNINDEX') ||
+    activeSymBare.startsWith('VN30') ||
+    activeSymBare.startsWith('HNXINDEX') ||
+    activeSymBare.startsWith('HNX30') ||
+    activeSymBare.startsWith('UPCOMINDEX')
 
   return (
     <div
@@ -71,6 +93,53 @@ export const TopDownContextStrip: React.FC = () => {
           <Database className="w-3 h-3 shrink-0" />
           <span>{yumekoStatus?.available ? 'Yumeko RO' : 'Standalone'}</span>
         </button>
+
+        {/* 3-Scenario Weekend Plan Active Badge (PIT <= yumekoAsOf) */}
+        {weeklyPlan && activeBranch && (
+          <button
+            type="button"
+            data-testid="topdown-weekly-scenario-badge"
+            onClick={() => setRightTab('yumeko')}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+            style={{
+              backgroundColor:
+                activeBranch.scenario_code === 'bull'
+                  ? 'rgba(8, 153, 129, 0.16)'
+                  : activeBranch.scenario_code === 'risk_off'
+                    ? 'rgba(242, 54, 69, 0.16)'
+                    : 'rgba(251, 192, 45, 0.16)',
+              color:
+                activeBranch.scenario_code === 'bull'
+                  ? '#089981'
+                  : activeBranch.scenario_code === 'risk_off'
+                    ? '#F23645'
+                    : 'var(--tv-warn-text)',
+            }}
+            title={`${weeklyPlan.title_vi} (${weeklyPlan.status === 'sealed' ? `Niêm phong #${weeklyPlan.plan_sha256.slice(0, 8)}` : 'Bản nháp'}) · ${activeBranch.vnindex_trigger_vi} · ${activeBranch.tm_ts_mbz_trigger_vi}`}
+          >
+            <span>
+              {weeklyPlan.week_id} {activeBranch.badge_vi}
+            </span>
+            <span>
+              · ≤{Math.round(activeBranch.max_equity_exposure_pct)}%/{activeBranch.max_slots}mã
+            </span>
+            {activeBranch.forbid_breakout_entries && <span>· Cấm BO</span>}
+            {focusSymPlan ? (
+              <span>
+                · @{focusSymPlan.symbol}{' '}
+                {focusSymPlan.second_touch_buy_low_vnd && focusSymPlan.second_touch_buy_high_vnd
+                  ? `Chạm 2: ${Math.round(focusSymPlan.second_touch_buy_low_vnd).toLocaleString('en-US')}–${Math.round(focusSymPlan.second_touch_buy_high_vnd).toLocaleString('en-US')}đ`
+                  : focusSymPlan.role_tag}
+              </span>
+            ) : rotationDt1Plan ? (
+              <span>
+                · @{rotationDt1Plan.rotate_to_dt1_symbol} {rotationDt1Plan.tranche_label || 'Dịch ngồi 1/3'} (DT1)
+              </span>
+            ) : (
+              activeSymBare && !isMarketIndexTicker && <span>· Ngoài KH</span>
+            )}
+          </button>
+        )}
 
         {/* VM01 Market Sentiment & BBM */}
         {vm01 && (vm01.marketSentiment !== null || vm01.marketBbm05 !== null) && (

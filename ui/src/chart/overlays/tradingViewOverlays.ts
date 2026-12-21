@@ -1052,6 +1052,87 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
   },
 }
 
+export interface WeeklyScenarioBandExtendData {
+  label: string
+  borderColor: string
+  fillColor: string
+  badgeBgColor: string
+}
+
+export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> = {
+  name: 'weeklyScenarioBand',
+  totalStep: 3,
+  lock: true,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ coordinates, bounding, overlay }) => {
+    if (coordinates.length < 2) return []
+    const y0 = coordinates[0].y
+    const y1 = coordinates[1].y
+    if (!Number.isFinite(y0) || !Number.isFinite(y1)) return []
+    const topY = Math.min(y0, y1)
+    const bottomY = Math.max(y0, y1)
+    // Skip canvas draw figures completely when the planned band lies outside the visible 200-bar price scale
+    if (bounding.height > 0 && (bottomY < 0 || topY > bounding.height)) {
+      return []
+    }
+    const bandHeight = Math.max(2, bottomY - topY)
+    const rawCenterY = topY + bandHeight / 2
+    const labelY =
+      bounding.height > 24
+        ? Math.max(topY, Math.min(topY + bandHeight, Math.max(12, Math.min(bounding.height - 12, rawCenterY))))
+        : rawCenterY
+    const ext = overlay.extendData
+    const borderColor = ext?.borderColor ?? '#089981'
+    const fillColor = ext?.fillColor ?? 'rgba(8, 153, 129, 0.13)'
+    const badgeBgColor = ext?.badgeBgColor ?? borderColor
+    const label = ext?.label ?? 'Kế hoạch Tuần'
+
+    return [
+      {
+        type: 'rect',
+        ignoreEvent: true,
+        attrs: {
+          x: 0,
+          y: topY,
+          width: bounding.width,
+          height: bandHeight,
+        },
+        styles: {
+          style: 'stroke_fill',
+          color: fillColor,
+          borderColor,
+          borderSize: 1,
+        },
+      },
+      {
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: Math.max(8, bounding.width - 14),
+          y: labelY,
+          text: label,
+          align: 'right',
+          baseline: 'middle',
+        },
+        styles: {
+          style: 'fill',
+          color: '#FFFFFF',
+          backgroundColor: badgeBgColor,
+          borderRadius: 3,
+          paddingLeft: 6,
+          paddingRight: 6,
+          paddingTop: 2.5,
+          paddingBottom: 2.5,
+          size: 11,
+          weight: '600',
+        },
+      },
+    ]
+  },
+}
+
 export const TRADINGVIEW_CUSTOM_OVERLAYS: OverlayTemplate[] = [
   longPosition,
   shortPosition,
@@ -1064,4 +1145,5 @@ export const TRADINGVIEW_CUSTOM_OVERLAYS: OverlayTemplate[] = [
   autonomousCampaignZone as OverlayTemplate,
   autonomousSlRatchetLine as OverlayTemplate,
   autonomousEventPin as OverlayTemplate,
+  weeklyScenarioBand as OverlayTemplate,
 ]

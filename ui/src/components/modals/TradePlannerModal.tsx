@@ -744,6 +744,45 @@ export const TradePlannerModal: React.FC = () => {
             <div style={{ color: 'var(--tv-text-primary)' }}>
               <FormattedAgentMarkdown text={dejaVuVerdict.bannerMarkdownVi} />
             </div>
+            {dejaVuVerdict.triggeredWarnings.some((w) =>
+              w.warningMessageVi.includes('[Kế hoạch Tuần'),
+            ) && (
+              <div
+                data-testid="weekly-plan-fomo-warnings"
+                className="pt-1.5 mt-1.5 space-y-1"
+                style={{ borderTop: '1px dashed rgba(242, 54, 69, 0.35)' }}
+              >
+                {dejaVuVerdict.triggeredWarnings
+                  .filter((w) => w.warningMessageVi.includes('[Kế hoạch Tuần'))
+                  .map((w, idx) => (
+                    <div
+                      key={`${w.shortCode}-${idx}`}
+                      className="flex items-start justify-between gap-2 text-[11px]"
+                    >
+                      <span className="inline-flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F23645]" />
+                        <span>
+                          <strong>[{w.shortCode}] {w.titleVi}:</strong> {w.warningMessageVi}
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                {typeof dejaVuVerdict.recommendedWaitPriceVnd === 'number' &&
+                  dejaVuVerdict.recommendedWaitPriceVnd > 0 && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        className="tv-btn h-6 px-2 text-[11px] text-[#089981]"
+                        onClick={() =>
+                          setEntryPrice(String(Math.round(dejaVuVerdict.recommendedWaitPriceVnd!)))
+                        }
+                      >
+                        Áp giá chờ Chạm 2 ({fmtMoney(dejaVuVerdict.recommendedWaitPriceVnd, true)})
+                      </button>
+                    </div>
+                  )}
+              </div>
+            )}
           </div>
         )}
       </div>

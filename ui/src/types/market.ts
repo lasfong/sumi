@@ -1654,6 +1654,85 @@ export interface EpisodicThesisDto {
   thesisSummary: string
 }
 
+export interface WeeklyFocusSymbolPlanV1 {
+  symbol: string
+  sector?: string
+  money_tier?: string
+  role_tag: string
+  second_touch_buy_low_vnd?: number | null
+  second_touch_buy_high_vnd?: number | null
+  stop_loss_vnd?: number | null
+  tranche_fraction_label: string
+  tranche_fraction: number
+  raw_consensus_tp_vnd?: number | null
+  haircut_tp_minus_one_third_vnd?: number | null
+  rebalance_t0_buy_support_vnd?: number | null
+  rebalance_t0_sell_resist_vnd?: number | null
+  rebalance_t0_note_vi?: string
+}
+
+export interface WeeklySectorRotationPairV1 {
+  trim_from_sector: string
+  trim_from_symbol?: string | null
+  rotate_to_sector: string
+  rotate_to_dt1_symbol: string
+  tranche_label: string
+  rationale_vi: string
+}
+
+export interface WeeklyVn30f1mHedgePlanV1 {
+  locked_t2_notional_vnd: number
+  portfolio_beta: number
+  vn30f1m_ref_points: number
+  hedge_coverage_ratio_min: number
+  hedge_coverage_ratio_max: number
+  recommended_short_contracts_min: number
+  recommended_short_contracts_max: number
+  trigger_and_unwind_rule_vi: string
+}
+
+export interface WeeklyScenarioBranchV1 {
+  scenario_code: 'bull' | 'sideway_box' | 'risk_off' | string
+  badge_vi: string
+  vnindex_trigger_vi: string
+  vnindex_floor?: number | null
+  vnindex_ceiling?: number | null
+  tm_ts_mbz_trigger_vi: string
+  max_equity_exposure_pct: number
+  max_slots: number
+  forbid_breakout_entries: boolean
+  focus_symbols: WeeklyFocusSymbolPlanV1[]
+  sector_rotations: WeeklySectorRotationPairV1[]
+  vn30f1m_t2_hedge: WeeklyVn30f1mHedgePlanV1
+  action_playbook_vi?: string
+}
+
+export interface WeeklyPlanAdherenceScoreV1 {
+  prior_week_id: string
+  prior_as_of: string
+  score_pct: number
+  grade_label_vi: string
+  in_plan_actions: number
+  fomo_or_drift_count: number
+  summary_vi: string
+}
+
+export interface WeeklyScenarioPlanV1 {
+  schema_version: string
+  week_id: string
+  as_of: string
+  status: 'draft' | 'sealed' | string
+  active_scenario_code: 'bull' | 'sideway_box' | 'risk_off' | string
+  title_vi: string
+  gate_summary_vi?: string
+  scenarios: WeeklyScenarioBranchV1[]
+  prior_week_adherence?: WeeklyPlanAdherenceScoreV1 | null
+  source_device_id: string
+  updated_at_utc: string
+  sealed_at_utc?: string | null
+  plan_sha256: string
+}
+
 export interface TopDownSymbolContextDto {
   symbol: string
   requestedAsOf: string | null
@@ -1666,6 +1745,7 @@ export interface TopDownSymbolContextDto {
   dm01RealHolding: Dm01HoldingDto | null
   dm01YumekoWatchlist: Dm01WatchlistEntryDto | null
   dn01SafetyAudit?: CorporateSafetyAuditDto | null
+  activeWeeklyScenarioPlan?: WeeklyScenarioPlanV1 | null
   episodicTheses: EpisodicThesisDto[]
   dnsePitAvailable: boolean
   gaps: string[]

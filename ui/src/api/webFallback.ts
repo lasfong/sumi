@@ -4568,4 +4568,7 @@ export const webFallbackApi = {
       },
     ]
   },
+  companionGetWeeklyScenarioPlan(_asOf?: string | null) {
+    return null
+  },
 }

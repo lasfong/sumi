@@ -216,6 +216,8 @@ pub struct TopDownSymbolContextDto {
     pub dnse_pit_available: bool,
     #[serde(default)]
     pub dn01_safety_audit: Option<CorporateSafetyAuditDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_weekly_scenario_plan: Option<crate::weekly_plan::WeeklyScenarioPlanV1>,
     pub gaps: Vec<String>,
 }
 
@@ -525,6 +527,65 @@ impl YumekoReadOnlyBridge {
             .join("agent_brain")
             .join("sumi_agent_memory.sqlite");
         cand.is_file().then_some(cand)
+    }
+
+    fn resolve_sumi_weekly_plans_ro_dir(
+        &self,
+        explicit_sumi_data_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = explicit_sumi_data_dir {
+            let p = dir.join("weekly_scenario_plans");
+            return p.is_dir().then_some(p);
+        }
+        let s_norm = self.sqlite_path.to_string_lossy().replace('\\', "/");
+        let is_temp_bridge = self.sqlite_path.starts_with(std::env::temp_dir())
+            || s_norm.contains("/tmp/")
+            || s_norm.contains("/var/folders/")
+            || s_norm.to_ascii_lowercase().contains("/appdata/local/temp/");
+        if is_temp_bridge {
+            if let Some(parent) = self.sqlite_path.parent() {
+                let sib = parent.join("weekly_scenario_plans");
+                if sib.is_dir() {
+                    return Some(sib);
+                }
+            }
+            std::env::var_os("SUMI_DATA_DIR")?;
+        }
+        let cand = sumi_data::sumi_data_dir().join("weekly_scenario_plans");
+        cand.is_dir().then_some(cand)
+    }
+
+    /// Reads the Point-in-Time (`plan.as_of <= as_of`), `SHA-256`-verified `WeeklyScenarioPlanV1`
+    /// strictly read-only (`0-byte WAL`) from `yumeko-app.sqlite` (`yr_knowledge_meta`) and/or
+    /// `<SUMI_DATA_DIR>/weekly_scenario_plans/*.json` synced via Doraemi.
+    pub fn read_active_weekly_scenario_plan_as_of(
+        &self,
+        as_of: Option<&str>,
+    ) -> BridgeResult<Option<crate::weekly_plan::WeeklyScenarioPlanV1>> {
+        self.read_active_weekly_scenario_plan_with_sumi_dir_as_of(as_of, None)
+    }
+
+    pub fn read_active_weekly_scenario_plan_with_sumi_dir_as_of(
+        &self,
+        as_of: Option<&str>,
+        explicit_sumi_data_dir: Option<&Path>,
+    ) -> BridgeResult<Option<crate::weekly_plan::WeeklyScenarioPlanV1>> {
+        let as_of_clean = as_of
+            .map(str::trim)
+            .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+        let from_yumeko = self.open_readonly_conn()?.and_then(|conn| {
+            crate::weekly_plan::read_weekly_scenario_plan_from_yumeko_ro_conn(&conn, as_of_clean)
+        });
+        let from_sumi_cache = self
+            .resolve_sumi_weekly_plans_ro_dir(explicit_sumi_data_dir)
+            .and_then(|dir| {
+                crate::weekly_plan::read_weekly_scenario_plan_from_cache_dir(&dir, as_of_clean)
+            });
+        Ok(crate::weekly_plan::merge_best_weekly_scenario_plan(
+            from_yumeko,
+            from_sumi_cache,
+            as_of_clean,
+        ))
     }
 
     /// Unified Read-Only Portfolio Resolver (`0` `personal:write`, Guardrail #6 & Spec §6.2):
@@ -908,6 +969,10 @@ impl YumekoReadOnlyBridge {
         let shared_conn = self.open_readonly_qmv_shared_conn()?;
         let standalone_holding =
             self.read_unified_symbol_holding_as_of(&sym, as_of_clean.as_deref())?;
+        let active_weekly_scenario_plan = self
+            .read_active_weekly_scenario_plan_as_of(as_of_clean.as_deref())
+            .ok()
+            .flatten();
         if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(TopDownSymbolContextDto {
                 symbol: sym,
@@ -935,6 +1000,7 @@ impl YumekoReadOnlyBridge {
                 episodic_theses: Vec::new(),
                 dnse_pit_available: false,
                 dn01_safety_audit: None,
+                active_weekly_scenario_plan,
                 gaps: vec![
                     "yumeko_db_absent_clean_slate: Sử dụng dữ liệu biểu đồ cục bộ & chỉ báo OHLCV Proxy."
                         .to_owned(),
@@ -1083,6 +1149,7 @@ impl YumekoReadOnlyBridge {
             episodic_theses,
             dnse_pit_available,
             dn01_safety_audit,
+            active_weekly_scenario_plan,
             gaps,
         })
     }

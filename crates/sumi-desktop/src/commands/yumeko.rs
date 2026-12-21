@@ -36,14 +36,26 @@ pub async fn yumeko_get_bridge_status() -> DesktopResult<YumekoBridgeStatus> {
 /// Loads full Top-Down context (`VM01 -> HP01 -> DN01 -> DM01`) for `ticker` at optional PIT `as_of`.
 #[tauri::command]
 pub async fn yumeko_get_topdown_context(
+    state: State<'_, AppState>,
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<TopDownSymbolContextDto> {
+    let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
-        bridge
+        let mut ctx = bridge
             .load_topdown_context(&ticker, as_of.as_deref())
-            .map_err(|e| DesktopError::Internal(e.to_string()))
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if let Ok(Some(plan)) = bridge
+            .read_active_weekly_scenario_plan_with_sumi_dir_as_of(as_of.as_deref(), Some(&data_dir))
+        {
+            ctx.active_weekly_scenario_plan = sumi_yumeko_bridge::merge_best_weekly_scenario_plan(
+                ctx.active_weekly_scenario_plan.take(),
+                Some(plan),
+                as_of.as_deref(),
+            );
+        }
+        Ok(ctx)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?

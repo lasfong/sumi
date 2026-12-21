@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use sumi_core::data::days_from_civil;
 use sumi_core::forensics::{
-    ForensicAdvisorPolicy, ForensicDividendInput, ForensicInstrumentKind, ForensicMacroDayState,
-    ForensicOpeningPositionInput, ForensicSymbolContributionInput, ForensicSymbolMarketSeries,
-    ForensicTransactionInput, PersonalForensicsFullReport, PreTradeCandidateInput,
-    PreTradeDejaVuGuardVerdictDto, UserMistakeFingerprintDto, candle_ymd_string,
-    compute_dual_plane_price_mapping, evaluate_pretrade_deja_vu_guard, parse_iso_ymd_days,
-    run_personal_trade_forensics,
+    DejaVuWarningItemDto, ForensicAdvisorPolicy, ForensicDividendInput, ForensicInstrumentKind,
+    ForensicMacroDayState, ForensicOpeningPositionInput, ForensicSymbolContributionInput,
+    ForensicSymbolMarketSeries, ForensicTransactionInput, PersonalForensicsFullReport,
+    PersonalMistakeCode, PreTradeCandidateInput, PreTradeDejaVuGuardVerdictDto,
+    UserMistakeFingerprintDto, candle_ymd_string, compute_dual_plane_price_mapping,
+    evaluate_pretrade_deja_vu_guard, parse_iso_ymd_days, run_personal_trade_forensics,
 };
 use sumi_core::fox_dna::detect_bo_cung_volume_painting;
 use sumi_core::indicators::moving_averages::compute_sma_slices;
@@ -1253,6 +1253,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let mut in_no_mans_land = false;
     let mut medio_downtrend = false;
     let mut is_bo_cung = false;
+    let mut prior_20d_high_unadj_vnd: Option<f64> = None;
 
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
@@ -1351,6 +1352,31 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 .map(|kl_s| kl_s / dp.split_factor_k.max(1e-6));
             in_no_mans_land = dp.in_no_mans_land;
             medio_downtrend = dp.medio_trend == MedioTrendState::Downtrend;
+            if series.unadjusted_candles.len() >= 5 {
+                let end_idx = series.unadjusted_candles.len();
+                let start_idx = end_idx.saturating_sub(21);
+                let slice = if end_idx > 1 {
+                    &series.unadjusted_candles[start_idx..end_idx - 1]
+                } else {
+                    &series.unadjusted_candles[start_idx..end_idx]
+                };
+                let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
+                if max_h > 0.0 {
+                    prior_20d_high_unadj_vnd = Some(max_h);
+                }
+            } else if series.splits_candles.len() >= 5 {
+                let end_idx = series.splits_candles.len();
+                let start_idx = end_idx.saturating_sub(21);
+                let slice = if end_idx > 1 {
+                    &series.splits_candles[start_idx..end_idx - 1]
+                } else {
+                    &series.splits_candles[start_idx..end_idx]
+                };
+                let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
+                if max_h > 0.0 {
+                    prior_20d_high_unadj_vnd = Some(max_h / dp.split_factor_k.max(1e-6));
+                }
+            }
         }
     }
 
@@ -1500,11 +1526,199 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         current_month_fill_count: month_fills,
     };
 
-    Ok(evaluate_pretrade_deja_vu_guard(
-        &cand,
-        &policy,
-        fp_opt.as_ref(),
-    ))
+    let mut verdict = evaluate_pretrade_deja_vu_guard(&cand, &policy, fp_opt.as_ref());
+
+    if cand.side.trim().eq_ignore_ascii_case("BUY") {
+        let sumi_dir_opt = mem_opt.and_then(|m| m.brain_dir.parent());
+        let active_plan_opt = yumeko_bridge
+            .and_then(|b| {
+                b.read_active_weekly_scenario_plan_with_sumi_dir_as_of(Some(as_of), sumi_dir_opt)
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                sumi_dir_opt
+                    .map(|d| d.join("weekly_scenario_plans"))
+                    .and_then(|dir| {
+                        sumi_yumeko_bridge::read_weekly_scenario_plan_from_cache_dir(
+                            &dir,
+                            Some(as_of),
+                        )
+                    })
+            });
+        if let Some(ref plan) = active_plan_opt {
+            apply_weekly_scenario_plan_fomo_guard(
+                &mut verdict,
+                &cand,
+                plan,
+                prior_20d_high_unadj_vnd,
+            );
+        }
+    }
+
+    Ok(verdict)
+}
+
+fn apply_weekly_scenario_plan_fomo_guard(
+    verdict: &mut PreTradeDejaVuGuardVerdictDto,
+    cand: &PreTradeCandidateInput,
+    plan: &sumi_yumeko_bridge::WeeklyScenarioPlanV1,
+    prior_20d_high_vnd: Option<f64>,
+) {
+    let Some(branch) = plan.active_branch() else {
+        return;
+    };
+    let escalate_severity = |cur: &mut String, target: &str| {
+        let rank = |s: &str| -> u8 {
+            match s {
+                "HARD_VETO" => 3,
+                "HIGH_RISK_DEJA_VU" => 2,
+                "CAUTION" => 1,
+                _ => 0,
+            }
+        };
+        if rank(target) > rank(cur.as_str()) {
+            *cur = target.to_owned();
+        }
+    };
+
+    let in_focus = branch
+        .focus_symbols
+        .iter()
+        .find(|f| f.symbol.eq_ignore_ascii_case(&cand.symbol));
+    let in_rotation = branch
+        .sector_rotations
+        .iter()
+        .any(|r| r.rotate_to_dt1_symbol.eq_ignore_ascii_case(&cand.symbol));
+
+    // 1. Out-of-plan FOMO ticker warning (`M02`)
+    if in_focus.is_none() && !in_rotation && !branch.focus_symbols.is_empty() {
+        let allowed_list: Vec<String> = branch
+            .focus_symbols
+            .iter()
+            .map(|f| format!("@{}", f.symbol))
+            .chain(
+                branch
+                    .sector_rotations
+                    .iter()
+                    .map(|r| format!("@{} (DT1 xoay ngành)", r.rotate_to_dt1_symbol)),
+            )
+            .collect();
+        let msg = format!(
+            "[Kế hoạch Tuần {} · {}] @{} nằm NGOÀI danh sách mã trọng tâm đã lập ({}). Chặn giải ngân ngẫu hứng FOMO ngoài Kế hoạch Cuối tuần!",
+            plan.week_id,
+            branch.badge_vi,
+            cand.symbol,
+            allowed_list.join(", ")
+        );
+        verdict.triggered_warnings.push(DejaVuWarningItemDto {
+            mistake_code: PersonalMistakeCode::M02FomoChase,
+            short_code: "M02".to_owned(),
+            title_vi: format!(
+                "FOMO Ngoài Kế Hoạch Tuần {} ({})",
+                plan.week_id, branch.badge_vi
+            ),
+            historical_occurrences: 0,
+            historical_losses: 0,
+            historical_damage_vnd: 0.0,
+            recent_example_symbol: None,
+            recent_example_date: Some(plan.as_of.clone()),
+            warning_message_vi: msg.clone(),
+        });
+        verdict.passed_clean = false;
+        escalate_severity(
+            &mut verdict.severity,
+            if plan.status == "sealed" {
+                "HIGH_RISK_DEJA_VU"
+            } else {
+                "CAUTION"
+            },
+        );
+        verdict
+            .banner_markdown_vi
+            .push_str(&format!("\n- **⚠️ [M02 · Kế hoạch Tuần]**: {msg}"));
+    }
+
+    // 2. Trim-only / slot ceiling guard in active scenario (`M01`)
+    if let Some(fs) = in_focus
+        && fs.role_tag == "trim_or_exit"
+    {
+        let msg = format!(
+            "[Kế hoạch Tuần {} · {}] @{} đang gắn vai trò Ưu tiên Tỉa / Hạ tỷ trọng (`trim_or_exit`) — không mở vị thế mua mới ngược kịch bản!",
+            plan.week_id, branch.badge_vi, cand.symbol
+        );
+        verdict.triggered_warnings.push(DejaVuWarningItemDto {
+            mistake_code: PersonalMistakeCode::M01CounterRegimeBuy,
+            short_code: "M01".to_owned(),
+            title_vi: format!("Mua Ngược Vai Trò Hạ Tỷ Trọng ({})", branch.badge_vi),
+            historical_occurrences: 0,
+            historical_losses: 0,
+            historical_damage_vnd: 0.0,
+            recent_example_symbol: Some(cand.symbol.clone()),
+            recent_example_date: Some(plan.as_of.clone()),
+            warning_message_vi: msg.clone(),
+        });
+        verdict.passed_clean = false;
+        escalate_severity(&mut verdict.severity, "HIGH_RISK_DEJA_VU");
+        verdict
+            .banner_markdown_vi
+            .push_str(&format!("\n- **🛑 [M01 · Kế hoạch Tuần]**: {msg}"));
+    }
+
+    // 3. Mandatory Breakout Lock in `sideway_box` / `risk_off` (`forbid_breakout_entries == true`, `M07`)
+    if branch.forbid_breakout_entries && cand.intended_entry_price_vnd > 0.0 {
+        let planned_buy_cap = in_focus.and_then(|fs| {
+            fs.second_touch_buy_high_vnd
+                .or(fs.rebalance_t0_buy_support_vnd)
+                .or(fs.second_touch_buy_low_vnd)
+        });
+        let exceeds_planned_touch2 = planned_buy_cap
+            .is_some_and(|cap| cap > 0.0 && cand.intended_entry_price_vnd > cap * 1.008);
+        let chases_20d_breakout = prior_20d_high_vnd
+            .is_some_and(|h20| h20 > 0.0 && cand.intended_entry_price_vnd >= h20 * 0.998);
+        let chases_extended_sma20 = cand.dist_to_sma20_pct.is_some_and(|d| d >= 4.5);
+
+        if exceeds_planned_touch2 || chases_20d_breakout || chases_extended_sma20 {
+            let zone_hint = if let Some(fs) = in_focus
+                && let (Some(lo), Some(hi)) =
+                    (fs.second_touch_buy_low_vnd, fs.second_touch_buy_high_vnd)
+            {
+                format!(
+                    " (vùng Mua Chạm 2 đã khóa: {lo:.0}đ – {hi:.0}đ, nhịp {})",
+                    fs.tranche_fraction_label
+                )
+            } else if let Some(cap) = planned_buy_cap {
+                format!(" (trần vùng Mua Chạm 2: <= {cap:.0}đ)")
+            } else if let Some(h20) = prior_20d_high_vnd {
+                format!(" (đỉnh hộp 20 phiên: {h20:.0}đ)")
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "[Kế hoạch Tuần {} · {}] KHÓA CẤM MUA BREAKOUT đang bật! Giá đặt mua {:.0}đ vượt vùng hỗ trợ Lần chạm thứ 2{} — dễ dính bẫy nổ xịt T+2.5.",
+                plan.week_id, branch.badge_vi, cand.intended_entry_price_vnd, zone_hint
+            );
+            verdict.triggered_warnings.push(DejaVuWarningItemDto {
+                mistake_code: PersonalMistakeCode::M07BulltrapT25Breakout,
+                short_code: "M07".to_owned(),
+                title_vi: format!("Khóa Cấm Mua Breakout — {}", branch.badge_vi),
+                historical_occurrences: 0,
+                historical_losses: 0,
+                historical_damage_vnd: 0.0,
+                recent_example_symbol: Some(cand.symbol.clone()),
+                recent_example_date: Some(plan.as_of.clone()),
+                warning_message_vi: msg.clone(),
+            });
+            if verdict.recommended_wait_price_vnd.is_none() {
+                verdict.recommended_wait_price_vnd = planned_buy_cap;
+            }
+            verdict.passed_clean = false;
+            escalate_severity(&mut verdict.severity, "HIGH_RISK_DEJA_VU");
+            verdict
+                .banner_markdown_vi
+                .push_str(&format!("\n- **🛑 [M07 · Khóa Breakout Tuần]**: {msg}"));
+        }
+    }
 }
 
 // ============================================================================
@@ -2523,5 +2737,197 @@ mod tests {
         assert_eq!(fresher_shield.holdings.len(), 1);
         assert_eq!(fresher_shield.holdings[0].symbol, "VCB");
         assert!((fresher_shield.holdings[0].avg_cost_vnd - 66_600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pretrade_guard_blocks_fomo_out_of_weekly_plan_and_sideway_breakout_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain");
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+
+        let mk_branch =
+            |code: &str, badge: &str, forbid_bo: bool| sumi_yumeko_bridge::WeeklyScenarioBranchV1 {
+                scenario_code: code.to_owned(),
+                badge_vi: badge.to_owned(),
+                vnindex_trigger_vi: "VNINDEX 1240-1275".to_owned(),
+                vnindex_floor: Some(1_240.0),
+                vnindex_ceiling: Some(1_275.0),
+                tm_ts_mbz_trigger_vi: "MB20 45".to_owned(),
+                max_equity_exposure_pct: 50.0,
+                max_slots: 3,
+                forbid_breakout_entries: forbid_bo,
+                focus_symbols: vec![sumi_yumeko_bridge::WeeklyFocusSymbolPlanV1 {
+                    symbol: "FPT".to_owned(),
+                    sector: "Công nghệ".to_owned(),
+                    money_tier: "DT1".to_owned(),
+                    role_tag: "second_touch_buy".to_owned(),
+                    second_touch_buy_low_vnd: Some(98_000.0),
+                    second_touch_buy_high_vnd: Some(100_000.0),
+                    stop_loss_vnd: Some(94_500.0),
+                    tranche_fraction_label: "1/3".to_owned(),
+                    tranche_fraction: 0.3333,
+                    raw_consensus_tp_vnd: Some(130_000.0),
+                    haircut_tp_minus_one_third_vnd: Some(120_000.0),
+                    rebalance_t0_buy_support_vnd: Some(98_500.0),
+                    rebalance_t0_sell_resist_vnd: Some(106_000.0),
+                    rebalance_t0_note_vi: "Đảo T+0".to_owned(),
+                }],
+                sector_rotations: vec![sumi_yumeko_bridge::WeeklySectorRotationPairV1 {
+                    trim_from_sector: "Thép".to_owned(),
+                    trim_from_symbol: Some("HSG".to_owned()),
+                    rotate_to_sector: "Công nghệ".to_owned(),
+                    rotate_to_dt1_symbol: "FPT".to_owned(),
+                    tranche_label: "Dịch ngồi 1/3".to_owned(),
+                    rationale_vi: "Xoay sang DT1".to_owned(),
+                }],
+                vn30f1m_t2_hedge: sumi_yumeko_bridge::WeeklyVn30f1mHedgePlanV1 {
+                    locked_t2_notional_vnd: 0.0,
+                    portfolio_beta: 1.0,
+                    vn30f1m_ref_points: 1_350.0,
+                    hedge_coverage_ratio_min: 0.30,
+                    hedge_coverage_ratio_max: 0.50,
+                    recommended_short_contracts_min: 0,
+                    recommended_short_contracts_max: 0,
+                    trigger_and_unwind_rule_vi: "0đ".to_owned(),
+                },
+                action_playbook_vi: "Cấm mua BO".to_owned(),
+            };
+
+        let mut plan = sumi_yumeko_bridge::WeeklyScenarioPlanV1 {
+            schema_version: sumi_yumeko_bridge::WEEKLY_SCENARIO_PLAN_SCHEMA_V1.to_owned(),
+            week_id: "2026-W51".to_owned(),
+            as_of: "2026-12-18".to_owned(),
+            status: "sealed".to_owned(),
+            active_scenario_code: "sideway_box".to_owned(),
+            title_vi: "Kế hoạch 2026-W51".to_owned(),
+            gate_summary_vi: "Sideway".to_owned(),
+            scenarios: vec![
+                mk_branch("bull", "🟢 Thuận lợi (Bull)", false),
+                mk_branch("sideway_box", "🟡 Đi ngang Phân hóa (Sideway Box)", true),
+                mk_branch("risk_off", "🔴 Phòng thủ Đổi gác (Risk-Off)", true),
+            ],
+            prior_week_adherence: None,
+            source_device_id: "macos-test".to_owned(),
+            updated_at_utc: "2026-12-18T10:00:00Z".to_owned(),
+            sealed_at_utc: Some("2026-12-18T10:00:00Z".to_owned()),
+            plan_sha256: String::new(),
+        };
+        plan.plan_sha256 = plan.compute_canonical_plan_sha256().unwrap();
+        plan.verify_sha256().unwrap();
+
+        let plans_dir = tmp.path().join("weekly_scenario_plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        std::fs::write(
+            plans_dir.join("2026-W51.json"),
+            serde_json::to_string_pretty(&plan).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Out-of-plan ticker (@DIG) -> triggers M02 FOMO warning in `triggered_warnings`
+        let fomo_verdict = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:DIG",
+                "BUY",
+                Some(22_000.0),
+                Some(20_500.0),
+                Some(26_000.0),
+                Some(1_000.0),
+                "2/3",
+                false,
+                "2026-12-19",
+                false,
+            )
+            .unwrap();
+        assert!(!fomo_verdict.passed_clean);
+        assert!(
+            fomo_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M02" && w.warning_message_vi.contains("NGOÀI danh sách")),
+            "expected out-of-plan M02 FOMO warning, got: {:?}",
+            fomo_verdict.triggered_warnings
+        );
+
+        // 2. In-plan ticker (@FPT) chasing Breakout at 105,500 (> 100,000 2nd-touch cap) in Sideway Box -> triggers M07 Breakout Lock!
+        let bo_verdict = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(105_500.0),
+                Some(98_000.0),
+                Some(120_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                "2026-12-19",
+                false,
+            )
+            .unwrap();
+        assert!(!bo_verdict.passed_clean);
+        assert_eq!(bo_verdict.recommended_wait_price_vnd, Some(100_000.0));
+        assert!(
+            bo_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M07"
+                    && w.warning_message_vi.contains("KHÓA CẤM MUA BREAKOUT")),
+            "expected M07 breakout lock warning, got: {:?}",
+            bo_verdict.triggered_warnings
+        );
+
+        // 3. In-plan ticker (@FPT) at 2nd-touch zone (99,000 <= 100,000) -> 0 Weekly Plan FOMO warnings!
+        let touch2_verdict = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(99_000.0),
+                Some(94_500.0),
+                Some(120_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                "2026-12-19",
+                false,
+            )
+            .unwrap();
+        assert!(
+            !touch2_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.warning_message_vi.contains("[Kế hoạch Tuần")),
+            "2nd-touch entry inside plan must not emit Weekly Plan FOMO warnings: {:?}",
+            touch2_verdict.triggered_warnings
+        );
+
+        // 4. Strict PIT gate: querying 2026-12-15 (< plan.as_of 2026-12-18) must NOT leak future weekly plan!
+        let pit_verdict = mem
+            .evaluate_pretrade_guard_for_symbol(
+                None,
+                None,
+                "HOSE:DIG",
+                "BUY",
+                Some(22_000.0),
+                Some(20_500.0),
+                Some(26_000.0),
+                Some(1_000.0),
+                "2/3",
+                false,
+                "2026-12-15",
+                false,
+            )
+            .unwrap();
+        assert!(
+            !pit_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.warning_message_vi.contains("[Kế hoạch Tuần")),
+            "PIT gate must not apply future 2026-12-18 weekly plan on 2026-12-15!"
+        );
     }
 }

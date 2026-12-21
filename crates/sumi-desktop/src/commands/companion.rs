@@ -494,6 +494,33 @@ pub fn companion_list_guides_cmd() -> Vec<CompanionGuideChapterDto> {
     list_embedded_guides()
 }
 
+#[tauri::command]
+pub async fn companion_get_weekly_scenario_plan_cmd(
+    state: State<'_, AppState>,
+    as_of: Option<String>,
+) -> DesktopResult<Option<sumi_yumeko_bridge::WeeklyScenarioPlanV1>> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let eff_as_of = as_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        bridge
+            .read_active_weekly_scenario_plan_with_sumi_dir_as_of(Some(&eff_as_of), Some(&data_dir))
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
 fn send_macos_notification_nonblocking(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {

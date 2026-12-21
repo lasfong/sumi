@@ -4,6 +4,7 @@ pub mod contract;
 pub mod corporate_safety;
 pub mod evidence;
 pub mod reader;
+pub mod weekly_plan;
 
 pub use contract::{
     BacktestRequestV1, BacktestSummaryV1, Basis, BridgeError, BridgeResult, CandleBarV1,
@@ -38,4 +39,11 @@ pub use reader::{
     ResearchExportVerificationDto, SectorBreadthSnapshotDto, TopDownSymbolContextDto,
     ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus, YumekoPracticalBasketsDto,
     YumekoReadOnlyBridge,
+};
+pub use weekly_plan::{
+    WEEKLY_SCENARIO_META_PREFIX, WEEKLY_SCENARIO_PLAN_SCHEMA_V1, WeeklyFocusSymbolPlanV1,
+    WeeklyPlanAdherenceScoreV1, WeeklyScenarioBranchV1, WeeklyScenarioPlanV1,
+    WeeklySectorRotationPairV1, WeeklyVn30f1mHedgePlanV1, is_valid_iso_week_id,
+    merge_best_weekly_scenario_plan, read_weekly_scenario_plan_from_cache_dir,
+    read_weekly_scenario_plan_from_yumeko_ro_conn, weekly_plan_canonical_sha256,
 };
