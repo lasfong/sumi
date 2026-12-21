@@ -1941,6 +1941,10 @@ pub struct RealHoldingItemDto {
     pub instrument_kind: RealInstrumentKind,
     pub state: String,
     pub quantity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sellable_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_t2_qty: Option<f64>,
     pub avg_cost_vnd: f64,
     pub cost_basis_vnd: f64,
     pub market_price_vnd: f64,
@@ -2162,12 +2166,70 @@ pub fn reconstruct_pit_holdings_from_ledger_as_of(
         } else {
             None
         };
+        let cutoff_date = NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").ok();
+        let unsettled_buy_vol = if let Some(cut_dt) = cutoff_date {
+            use chrono::Datelike;
+            let is_vn_trading_day = |d: NaiveDate| -> bool {
+                let wd = d.weekday().number_from_monday();
+                wd < 6
+                    && !sumi_core::journal::is_vn_exchange_holiday_ymd(d.year(), d.month(), d.day())
+            };
+            let mut sum_unsettled = 0.0_f64;
+            for t in transactions {
+                if !t.order_side.trim().eq_ignore_ascii_case("BUY") || t.quantity <= 0.0 {
+                    continue;
+                }
+                let t_sym = t.symbol.trim().to_ascii_uppercase();
+                if t_sym != acc.symbol && t_sym != acc.canonical_ticker {
+                    continue;
+                }
+                let t_dt_str = t.trade_date.trim();
+                if t_dt_str > cutoff || t_dt_str < open_dt {
+                    continue;
+                }
+                let Ok(mut eff) = NaiveDate::parse_from_str(t_dt_str, "%Y-%m-%d") else {
+                    continue;
+                };
+                if (cut_dt - eff).num_days() > 45 {
+                    continue;
+                }
+                for _ in 0..20 {
+                    if is_vn_trading_day(eff) || eff > cut_dt {
+                        break;
+                    }
+                    eff += chrono::Duration::days(1);
+                }
+                if eff > cut_dt {
+                    sum_unsettled += t.quantity;
+                    continue;
+                }
+                let mut elapsed = 0_u32;
+                let mut cur = eff + chrono::Duration::days(1);
+                while cur <= cut_dt && elapsed < 2 {
+                    if is_vn_trading_day(cur) {
+                        elapsed += 1;
+                    }
+                    cur += chrono::Duration::days(1);
+                }
+                if elapsed < 2 {
+                    sum_unsettled += t.quantity;
+                }
+            }
+            sum_unsettled
+        } else {
+            0.0
+        };
+        let locked_t2_qty = acc.qty.min(unsettled_buy_vol.max(0.0));
+        let sellable_qty = (acc.qty - locked_t2_qty).max(0.0);
+
         out.push(RealHoldingItemDto {
             symbol: acc.symbol,
             canonical_ticker: acc.canonical_ticker,
             instrument_kind: acc.instrument_kind,
             state: "pit_reconstructed".to_owned(),
             quantity: acc.qty,
+            sellable_qty: Some(sellable_qty),
+            locked_t2_qty: Some(locked_t2_qty),
             avg_cost_vnd,
             cost_basis_vnd: acc.cost_basis_vnd,
             market_price_vnd,
@@ -2549,12 +2611,16 @@ pub fn parse_portfolio_workspace_payload(
             let inst_kind = classify_vn_personal_instrument(&sym);
             let canon = resolve_and_stitch_migrated_vn_symbol(&sym, store);
 
+            let sellable_qty = parse_finite_json_f64(h.get("sellable_qty"));
+            let locked_t2_qty = parse_finite_json_f64(h.get("locked_t2_qty"));
             holdings.push(RealHoldingItemDto {
                 symbol: sym,
                 canonical_ticker: canon.ticker(),
                 instrument_kind: inst_kind,
                 state,
                 quantity: qty,
+                sellable_qty,
+                locked_t2_qty,
                 avg_cost_vnd: avg_cost,
                 cost_basis_vnd: basis,
                 market_price_vnd: mkt_px,
@@ -4630,5 +4696,94 @@ mod tests {
         // HNX last bar (idx 78, 30,000 * 0.5 = 15,000) MUST match HOSE first bar (idx 79, 15,000)!
         assert!((stitched[78].close - 15_000.0).abs() < 1.0);
         assert!((stitched[79].close - 15_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn pit_reconstruct_vsd_t25_respects_vietnam_holidays_and_hp6_t0_cycling() {
+        let ws = RealPortfolioWorkspaceSnapshotDto {
+            workspace_revision: "rev-t25".to_owned(),
+            as_of: "2026-05-10".to_owned(),
+            nav_vnd: 200_000_000.0,
+            cash_vnd: 100_000_000.0,
+            market_value_vnd: 100_000_000.0,
+            opening_date: Some("2026-01-01".to_owned()),
+            opening_cash_vnd: Some(200_000_000.0),
+            performance_start: Some("2026-01-01".to_owned()),
+            period_start: Some("2026-01-01".to_owned()),
+            opening_positions: Vec::new(),
+            holdings: Vec::new(),
+            annual_table: Vec::new(),
+            contributions: Vec::new(),
+            advisor_profile: AdvisorProfileSyncDto::default(),
+            synced_at_ms: 1_765_000_000_000,
+            borrowed_from_yumeko: false,
+        };
+        let txs = vec![
+            // Settled base lot bought 2026-04-10 (2,000 shares)
+            RealBrokerTransactionRecord {
+                tx_uid: "t1".to_owned(),
+                upstream_id: Some(1),
+                trade_date: "2026-04-10".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 2_000.0,
+                price_vnd: 100_000.0,
+                gross_amount_vnd: 200_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_765_000_000_000,
+            },
+            // Pre-holiday buy on Wed 2026-04-29 (1,000 shares); 30/04 & 01/05 are VIETNAM_HOLIDAYS_V1!
+            RealBrokerTransactionRecord {
+                tx_uid: "t2".to_owned(),
+                upstream_id: Some(2),
+                trade_date: "2026-04-29".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "BUY".to_owned(),
+                quantity: 1_000.0,
+                price_vnd: 105_000.0,
+                gross_amount_vnd: 105_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_765_000_000_000,
+            },
+            // HP6 T+0 cycling: sell 1,500 settled shares on 2026-04-29 -> current qty = 1,500
+            RealBrokerTransactionRecord {
+                tx_uid: "t3".to_owned(),
+                upstream_id: Some(3),
+                trade_date: "2026-04-29".to_owned(),
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                order_side: "SELL".to_owned(),
+                quantity: 1_500.0,
+                price_vnd: 106_000.0,
+                gross_amount_vnd: 159_000_000.0,
+                fee_vnd: 0.0,
+                tax_pit_vnd: 0.0,
+                external_value_vnd: None,
+                synced_at_ms: 1_765_000_000_000,
+            },
+        ];
+
+        // On Mon 2026-05-04 (only T+1 post 30/04–01/05 holiday + weekend): 1,000 still locked, 500 sellable!
+        let (_, may4) =
+            reconstruct_pit_holdings_from_ledger_as_of(&ws, &txs, &[], None, Some("2026-05-04"));
+        assert_eq!(may4.len(), 1);
+        assert_eq!(may4[0].quantity, 1_500.0);
+        assert_eq!(may4[0].locked_t2_qty, Some(1_000.0));
+        assert_eq!(may4[0].sellable_qty, Some(500.0));
+
+        // On Tue 2026-05-05 (T+2 afternoon): all 1,500 unlocked!
+        let (_, may5) =
+            reconstruct_pit_holdings_from_ledger_as_of(&ws, &txs, &[], None, Some("2026-05-05"));
+        assert_eq!(may5[0].locked_t2_qty, Some(0.0));
+        assert_eq!(may5[0].sellable_qty, Some(1_500.0));
     }
 }

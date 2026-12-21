@@ -2003,6 +2003,8 @@ mod tests {
                 instrument_kind: RealInstrumentKind::Equity,
                 state: "open".to_owned(),
                 quantity: 12_800.0,
+                sellable_qty: Some(12_800.0),
+                locked_t2_qty: Some(0.0),
                 avg_cost_vnd: 27_174.0,
                 cost_basis_vnd: 347_826_000.0,
                 market_price_vnd: 25_000.0,

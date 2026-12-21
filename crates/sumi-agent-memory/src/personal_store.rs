@@ -78,6 +78,14 @@ pub struct RealHoldingShieldItemDto {
     pub canonical_ticker: String,
     pub instrument_kind: RealInstrumentKind,
     pub quantity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sellable_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_t2_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bctc_game_basket: Option<String>,
     pub avg_cost_vnd: f64,
     pub market_price_vnd: f64,
     pub market_value_vnd: f64,
@@ -546,6 +554,18 @@ impl SumiAgentMemoryStore {
                     .flatten()
             });
 
+        let mut yumeko_ro_meta: BTreeMap<String, (Option<String>, Option<String>)> =
+            BTreeMap::new();
+        if let Some((_, ref y_items)) = yumeko_ro_snap {
+            for (sym, dto) in y_items {
+                if dto.sleeve_style.is_some() || dto.bctc_game_basket.is_some() {
+                    yumeko_ro_meta.insert(
+                        sym.trim().to_ascii_uppercase(),
+                        (dto.sleeve_style.clone(), dto.bctc_game_basket.clone()),
+                    );
+                }
+            }
+        }
         let Some(ws) = self.load_cached_personal_portfolio()? else {
             if let Some((y_eff_as_of, y_items)) = yumeko_ro_snap {
                 let converted = dm01_holdings_to_real_holding_items(&y_items);
@@ -558,7 +578,7 @@ impl SumiAgentMemoryStore {
                     if h.quantity <= 0.0 {
                         continue;
                     }
-                    let item = build_holding_shield_item(
+                    let mut item = build_holding_shield_item(
                         h,
                         nav,
                         max_sym_pct,
@@ -566,6 +586,16 @@ impl SumiAgentMemoryStore {
                         as_of,
                         &y_eff_as_of,
                     );
+                    if let Some((sl, bk)) = yumeko_ro_meta.get(&item.symbol) {
+                        item.sleeve_style = sl.clone();
+                        item.bctc_game_basket = bk.clone();
+                        if let Some(s) = sl {
+                            item.shield_note_vi.push_str(&format!(
+                                " [Khẩu quyết #4: rổ {s}{}]",
+                                bk.as_deref().map(|b| format!(" · {b}")).unwrap_or_default()
+                            ));
+                        }
+                    }
                     if matches!(
                         item.shield_stance.as_str(),
                         "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
@@ -660,7 +690,7 @@ impl SumiAgentMemoryStore {
             if h.quantity <= 0.0 {
                 continue;
             }
-            let item = build_holding_shield_item(
+            let mut item = build_holding_shield_item(
                 h,
                 nav,
                 max_sym_pct,
@@ -668,6 +698,16 @@ impl SumiAgentMemoryStore {
                 as_of,
                 &pit_effective_as_of,
             );
+            if let Some((sl, bk)) = yumeko_ro_meta.get(&item.symbol) {
+                item.sleeve_style = sl.clone();
+                item.bctc_game_basket = bk.clone();
+                if let Some(s) = sl {
+                    item.shield_note_vi.push_str(&format!(
+                        " [Khẩu quyết #4: rổ {s}{}]",
+                        bk.as_deref().map(|b| format!(" · {b}")).unwrap_or_default()
+                    ));
+                }
+            }
             if matches!(
                 item.shield_stance.as_str(),
                 "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
@@ -1578,7 +1618,7 @@ fn build_holding_shield_item(
         .filter(|&kl| kl > 0.0 && cur_px > 0.0)
         .map(|kl| ((cur_px - kl) / kl) * 100.0);
 
-    let (shield_stance, shield_note_vi) = if let Some(d_sl) = dist_to_sl_pct
+    let (shield_stance, mut shield_note_vi) = if let Some(d_sl) = dist_to_sl_pct
         && d_sl < 0.0
     {
         (
@@ -1627,11 +1667,27 @@ fn build_holding_shield_item(
         )
     };
 
+    if let Some(locked) = h.locked_t2_qty
+        && locked > 0.0
+        && matches!(
+            shield_stance.as_str(),
+            "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
+        )
+    {
+        shield_note_vi.push_str(&format!(
+            " | Kẹt T+2.5: {locked:.0} CP — cân nhắc rào chắn Short VN30F1M nếu thị trường gãy nền."
+        ));
+    }
+
     RealHoldingShieldItemDto {
         symbol: h.symbol.clone(),
         canonical_ticker: h.canonical_ticker.clone(),
         instrument_kind: h.instrument_kind,
         quantity: h.quantity,
+        sellable_qty: h.sellable_qty,
+        locked_t2_qty: h.locked_t2_qty,
+        sleeve_style: None,
+        bctc_game_basket: None,
         avg_cost_vnd: h.avg_cost_vnd,
         market_price_vnd: cur_px,
         market_value_vnd: h.market_value_vnd,
@@ -1914,6 +1970,8 @@ fn dm01_holdings_to_real_holding_items(
                 instrument_kind: sumi_data::classify_vn_personal_instrument(&sym_up),
                 state: "yumeko_ro_snapshot".to_owned(),
                 quantity: h.quantity,
+                sellable_qty: h.sellable_qty,
+                locked_t2_qty: h.locked_t2_qty,
                 avg_cost_vnd: h.avg_cost_vnd,
                 cost_basis_vnd,
                 market_price_vnd: h.current_price_vnd,
@@ -2326,6 +2384,8 @@ mod tests {
                 instrument_kind: RealInstrumentKind::Equity,
                 state: "live".to_owned(),
                 quantity: 4_000.0,
+                sellable_qty: Some(4_000.0),
+                locked_t2_qty: Some(0.0),
                 avg_cost_vnd: 62_500.0,
                 cost_basis_vnd: 250_000_000.0,
                 market_price_vnd: 62_500.0,

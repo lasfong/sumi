@@ -157,6 +157,14 @@ pub struct Dm01HoldingDto {
     pub effective_as_of: String,
     pub sha256_verified: bool,
     pub quantity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sellable_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_t2_qty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bctc_game_basket: Option<String>,
     pub avg_cost_vnd: f64,
     pub current_price_vnd: f64,
     pub current_value_vnd: f64,
@@ -3006,11 +3014,17 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
         .filter(|h| h.quantity > 1e-6)
         .map(|h| {
             let sym = h.symbol.trim().to_ascii_uppercase();
+            let (sleeve_style, bctc_game_basket) =
+                load_symbol_sleeve_and_basket_ro(&conn, &sym, Some(&req_as_of));
             let dto = Dm01HoldingDto {
                 as_of: req_as_of.clone(),
                 effective_as_of: eff_as_of.clone(),
                 sha256_verified: true,
                 quantity: h.quantity,
+                sellable_qty: h.sellable_qty,
+                locked_t2_qty: h.locked_t2_qty,
+                sleeve_style,
+                bctc_game_basket,
                 avg_cost_vnd: h.avg_cost_vnd,
                 current_price_vnd: h.market_price_vnd,
                 current_value_vnd: h.market_value_vnd,
@@ -3105,6 +3119,10 @@ fn load_dm01_all_holdings(
             v.as_i64()
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         });
+        let sellable_qty = parse_json_f64_or_decimal_str(h.get("sellable_qty"));
+        let locked_t2_qty = parse_json_f64_or_decimal_str(h.get("locked_t2_qty"));
+        let (sleeve_style, bctc_game_basket) =
+            load_symbol_sleeve_and_basket_ro(conn, &sym, Some(&eff_as_of));
         out.push((
             sym,
             Dm01HoldingDto {
@@ -3112,6 +3130,10 @@ fn load_dm01_all_holdings(
                 effective_as_of: eff_as_of.clone(),
                 sha256_verified: sha_ok,
                 quantity: qty,
+                sellable_qty,
+                locked_t2_qty,
+                sleeve_style,
+                bctc_game_basket,
                 avg_cost_vnd,
                 current_price_vnd,
                 current_value_vnd,
@@ -3157,6 +3179,80 @@ fn watchlist_kvnd_to_sumi_vnd(raw: f64, sym: &str) -> f64 {
     } else {
         raw
     }
+}
+
+fn normalize_sumi_sleeve_style(raw: &str) -> Option<String> {
+    let low = raw.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low == "value" || low.contains("tích sản") || low.contains("giá trị") || low == "core"
+    {
+        Some("value".to_owned())
+    } else if low == "growth" || low.contains("tăng trưởng") || low.contains("chu kỳ") {
+        Some("growth".to_owned())
+    } else if low == "trading"
+        || low.contains("ngắn hạn")
+        || low.contains("lướt")
+        || low.contains("swing")
+        || low.contains("t+")
+    {
+        Some("trading".to_owned())
+    } else {
+        None
+    }
+}
+
+fn load_symbol_sleeve_and_basket_ro(
+    conn: &Connection,
+    sym: &str,
+    as_of: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut sleeve: Option<String> = None;
+    let mut basket: Option<String> = None;
+    if table_exists(conn, "yr_symbol_theses").unwrap_or(false) {
+        let cat_opt: Option<String> = if let Some(cut) = as_of {
+            conn.query_row(
+                "SELECT catalysts_json FROM yr_symbol_theses
+                 WHERE UPPER(symbol) = ?1 AND as_of <= ?2 AND status <> 'superseded'
+                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                 LIMIT 1",
+                params![sym, cut],
+                |r| r.get(0),
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT catalysts_json FROM yr_symbol_theses
+                 WHERE UPPER(symbol) = ?1 AND status <> 'superseded'
+                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                 LIMIT 1",
+                params![sym],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        if let Some(cat_str) = cat_opt
+            && let Ok(val) = serde_json::from_str::<Value>(&cat_str)
+        {
+            sleeve = val
+                .get("sleeve_style")
+                .and_then(Value::as_str)
+                .and_then(normalize_sumi_sleeve_style);
+            basket = val
+                .get("bctc_game_basket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+    }
+    if sleeve.is_none()
+        && let Ok(Some(wl)) = load_dm01_watchlist_entry(conn, sym)
+    {
+        sleeve = normalize_sumi_sleeve_style(&wl.strategy_tag);
+    }
+    (sleeve, basket)
 }
 
 fn load_dm01_watchlist_entry(
@@ -3812,6 +3908,8 @@ mod tests {
                     instrument_kind: sumi_data::RealInstrumentKind::Equity,
                     state: "live".to_owned(),
                     quantity: 5_000.0,
+                    sellable_qty: Some(5_000.0),
+                    locked_t2_qty: Some(0.0),
                     avg_cost_vnd: 60_000.0,
                     cost_basis_vnd: 300_000_000.0,
                     market_price_vnd: 60_000.0,
