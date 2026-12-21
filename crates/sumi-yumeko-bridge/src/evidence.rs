@@ -606,6 +606,26 @@ pub fn evaluate_kt01_gate_with_store_and_pit_context(
     {
         caveats.push(reason.clone());
     }
+    if let Some(h) = topdown.and_then(|t| t.dm01_real_holding.as_ref()) {
+        if h.sleeve_style.is_some() || h.bctc_game_basket.is_some() {
+            let sl_lbl = h.sleeve_style.as_deref().unwrap_or("trading");
+            let bk_sfx = h
+                .bctc_game_basket
+                .as_deref()
+                .map(|b| format!(" · {b}"))
+                .unwrap_or_default();
+            caveats.push(format!(
+                "[Khẩu quyết #4]: Vị thế thuộc rổ {sl_lbl}{bk_sfx} — giữ đúng kỷ luật rổ (không biến lướt sóng T+ thành gồng lỗ dài hạn)."
+            ));
+        }
+        if let Some(locked) = h.locked_t2_qty.filter(|&q| q > 0.0) {
+            let sellable = h.sellable_qty.unwrap_or((h.quantity - locked).max(0.0));
+            caveats.push(format!(
+                "Cảnh báo VSD T+2.5: Đang kẹt {locked:.0} CP chưa về (khả dụng {sellable:.0}/{:.0} CP) — cân nhắc rào chắn Short VN30F1M tạm thời (30%–50% quy mô kẹt T+) nếu thị trường/cổ phiếu gãy hỗ trợ và đóng ngay chiều T+2.",
+                h.quantity
+            ));
+        }
+    }
 
     let mut invalidation_triggers = vec![format!(
         "Đóng cửa ngày thủng mốc cắt lỗ {:.0} VND ({:.2} kVND)",
@@ -840,6 +860,16 @@ pub fn render_kt01_markdown(v: &KT01GateVerdictV1) -> String {
             "- **Tín hiệu KT01 kích hoạt:** {}\n",
             v.mtf_alignment.active_signals.join(" · ")
         ));
+    }
+    let position_guard_caveats: Vec<&String> = v
+        .caveats
+        .iter()
+        .filter(|c| c.contains("[Khẩu quyết #4]") || c.contains("T+2.5") || c.contains("VN30F1M"))
+        .collect();
+    if !position_guard_caveats.is_empty() {
+        for pc in position_guard_caveats {
+            md.push_str(&format!("- **Kỷ luật vị thế & Rào chắn T+2.5:** {pc}\n"));
+        }
     }
     if !v.invalidation_triggers.is_empty() {
         md.push_str("\n### Điểm Gãy Luận Điểm (Invalidation)\n");
@@ -1555,5 +1585,89 @@ mod tests {
             "KT01 must never issue Pass on DT1 during 9-Ball 0/3 CashZero, got {v_cash_zero:?}"
         );
         assert!(!v_cash_zero.u3_technical_gate.as_ref().unwrap().u3_passed);
+    }
+
+    #[test]
+    fn kt01_verdict_propagates_khau_quyet_4_sleeve_and_locked_t2_vn30f1m_warning_to_markdown() {
+        let base_ms = NaiveDate::from_ymd_opt(2026, 5, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let bars: Vec<OhlcvBar> = (0..70_i64)
+            .map(|i| {
+                let p = 100_000.0 + (i as f64) * 250.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    p - 200.0,
+                    p + 500.0,
+                    p - 500.0,
+                    p,
+                    1_100_000.0,
+                )
+            })
+            .collect();
+        let topdown = crate::TopDownSymbolContextDto {
+            symbol: "FPT".to_owned(),
+            requested_as_of: Some("2026-07-09".to_owned()),
+            effective_as_of: Some("2026-07-09".to_owned()),
+            bridge_available: true,
+            flow_provenance: "local_proxy".to_owned(),
+            vm01_market: crate::Vm01MarketContextDto {
+                effective_as_of: Some("2026-07-09".to_owned()),
+                market_sentiment: None,
+                market_bbm_05: None,
+                market_bbm_20: None,
+                market_bbmz_05: None,
+                market_bbmz_20: None,
+                market_foreign_net_value: None,
+                top_sectors: Vec::new(),
+                macro_highlights: Vec::new(),
+            },
+            hp01_blackbox: None,
+            dn01_valuations: Vec::new(),
+            dm01_real_holding: Some(crate::Dm01HoldingDto {
+                as_of: "2026-07-09".to_owned(),
+                effective_as_of: "2026-07-09".to_owned(),
+                sha256_verified: true,
+                quantity: 2_000.0,
+                sellable_qty: Some(500.0),
+                locked_t2_qty: Some(1_500.0),
+                sleeve_style: Some("trading".to_owned()),
+                bctc_game_basket: Some("momentum_swing".to_owned()),
+                avg_cost_vnd: 112_000.0,
+                current_price_vnd: 115_000.0,
+                current_value_vnd: 230_000_000.0,
+                unrealized_pnl_vnd: 6_000_000.0,
+                unrealized_pnl_pct: 2.68,
+                weight_pct: 18.0,
+                days_held: Some(2),
+                sector: Some("Công nghệ".to_owned()),
+            }),
+            dm01_yumeko_watchlist: None,
+            episodic_theses: Vec::new(),
+            dnse_pit_available: false,
+            dn01_safety_audit: None,
+            gaps: Vec::new(),
+        };
+        let verdict =
+            evaluate_kt01_gate("HOSE:FPT", &bars, None, None, Some(&topdown), None).unwrap();
+        assert!(verdict.dm01_is_real_holding);
+        assert!(
+            verdict
+                .caveats
+                .iter()
+                .any(|c| c.contains("[Khẩu quyết #4]") && c.contains("momentum_swing"))
+        );
+        assert!(
+            verdict
+                .caveats
+                .iter()
+                .any(|c| c.contains("1500 CP") && c.contains("Short VN30F1M"))
+        );
+        let md = render_kt01_markdown(&verdict);
+        assert!(md.contains("[Khẩu quyết #4]"));
+        assert!(md.contains("Short VN30F1M"));
     }
 }

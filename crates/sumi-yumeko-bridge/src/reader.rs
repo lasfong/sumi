@@ -547,12 +547,13 @@ impl YumekoReadOnlyBridge {
             .and_then(|p| load_pit_holdings_from_sumi_agent_memory_ro(&p, as_of_clean).ok())
             .flatten();
 
-        let yumeko_snap = self
-            .open_readonly_conn()?
-            .and_then(|c| load_dm01_all_holdings(&c, as_of_clean).ok())
+        let yumeko_conn = self.open_readonly_conn()?;
+        let yumeko_snap = yumeko_conn
+            .as_ref()
+            .and_then(|c| load_dm01_all_holdings(c, as_of_clean).ok())
             .flatten();
 
-        Ok(match (sumi_snap, yumeko_snap) {
+        let mut chosen = match (sumi_snap, yumeko_snap) {
             (Some(s), Some(y)) => {
                 // Prefer Sumi's standalone Doraemi-synced ledger unless Yumeko has a strictly newer `effective_as_of <= as_of`.
                 if y.0 > s.0 { Some(y) } else { Some(s) }
@@ -560,7 +561,24 @@ impl YumekoReadOnlyBridge {
             (Some(s), None) => Some(s),
             (None, Some(y)) => Some(y),
             (None, None) => None,
-        })
+        };
+
+        if let (Some((eff_dt, list)), Some(yc)) = (&mut chosen, yumeko_conn.as_ref()) {
+            let lookup_as_of = as_of_clean.unwrap_or(eff_dt.as_str());
+            for (sym, dto) in list.iter_mut() {
+                if dto.sleeve_style.is_none() || dto.bctc_game_basket.is_none() {
+                    let (sl, bk) = load_symbol_sleeve_and_basket_ro(yc, sym, Some(lookup_as_of));
+                    if dto.sleeve_style.is_none() {
+                        dto.sleeve_style = sl;
+                    }
+                    if dto.bctc_game_basket.is_none() {
+                        dto.bctc_game_basket = bk;
+                    }
+                }
+            }
+        }
+
+        Ok(chosen)
     }
 
     /// Resolves a single symbol's PIT `Dm01HoldingDto` (`<= as_of`) via the Unified Read-Only Portfolio Resolver.
@@ -1019,7 +1037,7 @@ impl YumekoReadOnlyBridge {
         // 4. DM01 Personal Portfolio Holding vs Watchlist (Strictly separated F01 via Unified Read-Only Portfolio Resolver!)
         let dm01_real_holding = standalone_holding;
         let dm01_yumeko_watchlist = match primary_conn.as_ref() {
-            Some(c) => load_dm01_watchlist_entry(c, &sym)?,
+            Some(c) => load_dm01_watchlist_entry(c, &sym, as_of_ref)?,
             None => None,
         };
 
@@ -2939,19 +2957,11 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
         return Ok(None);
     };
 
-    let (eff_as_of, items) = if as_of.is_none_or(|cut| cut >= ws.as_of.as_str()) {
-        let live: Vec<sumi_data::RealHoldingItemDto> = ws
-            .holdings
-            .iter()
-            .filter(|h| h.quantity > 1e-6)
-            .cloned()
-            .collect();
-        (ws.as_of.clone(), live)
-    } else {
-        let cut = as_of.unwrap();
-        let mut txs = Vec::new();
-        if table_exists(&conn, "real_broker_transactions")? {
-            let mut stmt = conn.prepare(
+    let load_txs_up_to =
+        |cut_dt: &str| -> BridgeResult<Vec<sumi_data::RealBrokerTransactionRecord>> {
+            let mut txs = Vec::new();
+            if table_exists(&conn, "real_broker_transactions")? {
+                let mut stmt = conn.prepare(
                 "SELECT tx_uid, upstream_id, trade_date, symbol, canonical_ticker, instrument_kind,
                         order_side, quantity, price_vnd, gross_amount_vnd, fee_vnd, tax_pit_vnd,
                         external_value_vnd, synced_at_ms
@@ -2959,29 +2969,52 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
                  WHERE trade_date <= ?1
                  ORDER BY trade_date ASC, tx_uid ASC",
             )?;
-            let rows = stmt.query_map(params![cut], |r| {
-                let kind_raw: String = r.get(5)?;
-                Ok(sumi_data::RealBrokerTransactionRecord {
-                    tx_uid: r.get(0)?,
-                    upstream_id: r.get(1)?,
-                    trade_date: r.get(2)?,
-                    symbol: r.get(3)?,
-                    canonical_ticker: r.get(4)?,
-                    instrument_kind: sumi_data::RealInstrumentKind::from_code(&kind_raw),
-                    order_side: r.get(6)?,
-                    quantity: r.get(7)?,
-                    price_vnd: r.get(8)?,
-                    gross_amount_vnd: r.get(9)?,
-                    fee_vnd: r.get(10)?,
-                    tax_pit_vnd: r.get(11)?,
-                    external_value_vnd: r.get(12)?,
-                    synced_at_ms: r.get(13)?,
-                })
-            })?;
-            for item in rows.flatten() {
-                txs.push(item);
+                let rows = stmt.query_map(params![cut_dt], |r| {
+                    let kind_raw: String = r.get(5)?;
+                    Ok(sumi_data::RealBrokerTransactionRecord {
+                        tx_uid: r.get(0)?,
+                        upstream_id: r.get(1)?,
+                        trade_date: r.get(2)?,
+                        symbol: r.get(3)?,
+                        canonical_ticker: r.get(4)?,
+                        instrument_kind: sumi_data::RealInstrumentKind::from_code(&kind_raw),
+                        order_side: r.get(6)?,
+                        quantity: r.get(7)?,
+                        price_vnd: r.get(8)?,
+                        gross_amount_vnd: r.get(9)?,
+                        fee_vnd: r.get(10)?,
+                        tax_pit_vnd: r.get(11)?,
+                        external_value_vnd: r.get(12)?,
+                        synced_at_ms: r.get(13)?,
+                    })
+                })?;
+                for item in rows.flatten() {
+                    txs.push(item);
+                }
             }
+            Ok(txs)
+        };
+
+    let (eff_as_of, items) = if as_of.is_none_or(|cut| cut >= ws.as_of.as_str()) {
+        let mut live: Vec<sumi_data::RealHoldingItemDto> = ws
+            .holdings
+            .iter()
+            .filter(|h| h.quantity > 1e-6)
+            .cloned()
+            .collect();
+        let eff_cut = as_of.unwrap_or(ws.as_of.as_str());
+        if eff_cut > ws.as_of.as_str()
+            || live
+                .iter()
+                .any(|h| h.sellable_qty.is_none() || h.locked_t2_qty.is_none())
+        {
+            let txs = load_txs_up_to(eff_cut)?;
+            sumi_data::refresh_pit_vsd_t2_split_for_holdings(&ws, &mut live, &txs, eff_cut);
         }
+        (ws.as_of.clone(), live)
+    } else {
+        let cut = as_of.unwrap();
+        let txs = load_txs_up_to(cut)?;
         let mut divs = Vec::new();
         if table_exists(&conn, "real_broker_dividends")? {
             let mut stmt = conn.prepare(
@@ -3122,7 +3155,7 @@ fn load_dm01_all_holdings(
         let sellable_qty = parse_json_f64_or_decimal_str(h.get("sellable_qty"));
         let locked_t2_qty = parse_json_f64_or_decimal_str(h.get("locked_t2_qty"));
         let (sleeve_style, bctc_game_basket) =
-            load_symbol_sleeve_and_basket_ro(conn, &sym, Some(&eff_as_of));
+            load_symbol_sleeve_and_basket_ro(conn, &sym, as_of.or(Some(eff_as_of.as_str())));
         out.push((
             sym,
             Dm01HoldingDto {
@@ -3186,10 +3219,24 @@ fn normalize_sumi_sleeve_style(raw: &str) -> Option<String> {
     if low.is_empty() {
         return None;
     }
-    if low == "value" || low.contains("tích sản") || low.contains("giá trị") || low == "core"
+    if low == "value"
+        || low == "investment"
+        || low.contains("tích sản")
+        || low.contains("tich_san")
+        || low.contains("giá trị")
+        || low.contains("gia_tri")
+        || low == "core"
+        || low.contains("cổ tức")
     {
         Some("value".to_owned())
-    } else if low == "growth" || low.contains("tăng trưởng") || low.contains("chu kỳ") {
+    } else if low == "growth"
+        || low.contains("tăng trưởng")
+        || low.contains("tang_truong")
+        || low.contains("compounder")
+        || low.contains("chu kỳ")
+        || low.contains("chu_ky")
+        || low.contains("cyclical")
+    {
         Some("growth".to_owned())
     } else if low == "trading"
         || low.contains("ngắn hạn")
@@ -3211,44 +3258,56 @@ fn load_symbol_sleeve_and_basket_ro(
     let mut sleeve: Option<String> = None;
     let mut basket: Option<String> = None;
     if table_exists(conn, "yr_symbol_theses").unwrap_or(false) {
-        let cat_opt: Option<String> = if let Some(cut) = as_of {
-            conn.query_row(
+        let mut cat_rows: Vec<String> = Vec::new();
+        if let Some(cut) = as_of {
+            if let Ok(mut stmt) = conn.prepare(
                 "SELECT catalysts_json FROM yr_symbol_theses
                  WHERE UPPER(symbol) = ?1 AND as_of <= ?2 AND status <> 'superseded'
                  ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-                 LIMIT 1",
-                params![sym, cut],
-                |r| r.get(0),
-            )
-            .ok()
-        } else {
-            conn.query_row(
-                "SELECT catalysts_json FROM yr_symbol_theses
-                 WHERE UPPER(symbol) = ?1 AND status <> 'superseded'
-                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-                 LIMIT 1",
-                params![sym],
-                |r| r.get(0),
-            )
-            .ok()
-        };
-        if let Some(cat_str) = cat_opt
-            && let Ok(val) = serde_json::from_str::<Value>(&cat_str)
+                 LIMIT 24",
+            ) && let Ok(rows) = stmt.query_map(params![sym, cut], |r| r.get::<_, String>(0))
+            {
+                cat_rows.extend(rows.flatten());
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
+            "SELECT catalysts_json FROM yr_symbol_theses
+             WHERE UPPER(symbol) = ?1 AND status <> 'superseded'
+             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+             LIMIT 24",
+        ) && let Ok(rows) = stmt.query_map(params![sym], |r| r.get::<_, String>(0))
         {
-            sleeve = val
-                .get("sleeve_style")
-                .and_then(Value::as_str)
-                .and_then(normalize_sumi_sleeve_style);
-            basket = val
-                .get("bctc_game_basket")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+            cat_rows.extend(rows.flatten());
+        }
+        for cat_str in cat_rows {
+            let trimmed = cat_str.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val.is_object()
+            {
+                if sleeve.is_none() {
+                    sleeve = val
+                        .get("sleeve_style")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_sumi_sleeve_style);
+                }
+                if basket.is_none() {
+                    basket = val
+                        .get("bctc_game_basket")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                if sleeve.is_some() && basket.is_some() {
+                    break;
+                }
+            }
         }
     }
     if sleeve.is_none()
-        && let Ok(Some(wl)) = load_dm01_watchlist_entry(conn, sym)
+        && let Ok(Some(wl)) = load_dm01_watchlist_entry(conn, sym, as_of)
     {
         sleeve = normalize_sumi_sleeve_style(&wl.strategy_tag);
     }
@@ -3258,36 +3317,69 @@ fn load_symbol_sleeve_and_basket_ro(
 fn load_dm01_watchlist_entry(
     conn: &Connection,
     sym: &str,
+    as_of: Option<&str>,
 ) -> BridgeResult<Option<Dm01WatchlistEntryDto>> {
     if !table_exists(conn, "yr_personal_watchlist")? {
         return Ok(None);
     }
     let has_deleted = table_has_column(conn, "yr_personal_watchlist", "deleted_at");
-    let sql = if has_deleted {
-        "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-         FROM yr_personal_watchlist
-         WHERE UPPER(symbol) = ?1 AND deleted_at IS NULL
-         ORDER BY updated_at DESC LIMIT 1"
-    } else {
-        "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-         FROM yr_personal_watchlist
-         WHERE UPPER(symbol) = ?1
-         ORDER BY updated_at DESC LIMIT 1"
-    };
-    let row = conn
-        .query_row(sql, params![sym], |r| {
-            let target_buy: Option<f64> = r.get(3)?;
-            let inv_level: Option<f64> = r.get(4)?;
-            Ok(Dm01WatchlistEntryDto {
-                symbol: r.get(0)?,
-                strategy_tag: r.get(1)?,
-                note: r.get(2)?,
-                target_buy_vnd: target_buy.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
-                invalidation_level_vnd: inv_level.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
-                updated_at: r.get(5)?,
-            })
+    let map_wl = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Dm01WatchlistEntryDto> {
+        let target_buy: Option<f64> = r.get(3)?;
+        let inv_level: Option<f64> = r.get(4)?;
+        Ok(Dm01WatchlistEntryDto {
+            symbol: r.get(0)?,
+            strategy_tag: r.get(1)?,
+            note: r.get(2)?,
+            target_buy_vnd: target_buy.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
+            invalidation_level_vnd: inv_level.map(|v| watchlist_kvnd_to_sumi_vnd(v, sym)),
+            updated_at: r.get(5)?,
         })
-        .ok();
+    };
+    let row = match (has_deleted, as_of) {
+        (true, Some(cut)) => conn
+            .query_row(
+                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+                 FROM yr_personal_watchlist
+                 WHERE UPPER(symbol) = ?1
+                   AND deleted_at IS NULL
+                   AND (TRIM(COALESCE(updated_at, '')) = '' OR substr(TRIM(updated_at), 1, 10) <= ?2)
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![sym, cut],
+                map_wl,
+            )
+            .ok(),
+        (true, None) => conn
+            .query_row(
+                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+                 FROM yr_personal_watchlist
+                 WHERE UPPER(symbol) = ?1 AND deleted_at IS NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![sym],
+                map_wl,
+            )
+            .ok(),
+        (false, Some(cut)) => conn
+            .query_row(
+                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+                 FROM yr_personal_watchlist
+                 WHERE UPPER(symbol) = ?1
+                   AND (TRIM(COALESCE(updated_at, '')) = '' OR substr(TRIM(updated_at), 1, 10) <= ?2)
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![sym, cut],
+                map_wl,
+            )
+            .ok(),
+        (false, None) => conn
+            .query_row(
+                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+                 FROM yr_personal_watchlist
+                 WHERE UPPER(symbol) = ?1
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![sym],
+                map_wl,
+            )
+            .ok(),
+    };
     Ok(row)
 }
 
@@ -4092,5 +4184,185 @@ mod tests {
                 .unwrap()
                 .contains("ONLY_IN_SHARED")
         );
+    }
+
+    #[test]
+    fn unified_portfolio_enriches_sleeve_past_array_catalysts_and_computes_live_t2_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let yumeko_path = dir.path().join("yumeko-app.sqlite");
+        let sumi_mem_dir = dir.path().join("agent_brain");
+        std::fs::create_dir_all(&sumi_mem_dir).unwrap();
+        let sumi_mem_path = sumi_mem_dir.join("sumi_agent_memory.sqlite");
+
+        {
+            let yc = Connection::open(&yumeko_path).unwrap();
+            yc.execute_batch(
+                "CREATE TABLE yr_symbol_theses (
+                    symbol TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    catalysts_json TEXT NOT NULL
+                );
+                CREATE TABLE yr_personal_watchlist (
+                    symbol TEXT NOT NULL,
+                    strategy_tag TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    target_buy REAL,
+                    invalidation_level REAL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );",
+            )
+            .unwrap();
+            // Newer legacy `'[]'` array MUST NOT mask older `{...}` object carrying sleeve_style & bctc_game_basket!
+            yc.execute(
+                "INSERT INTO yr_symbol_theses VALUES ('FPT', '2026-05-04', 'open', '2026-05-04T10:00:00Z', '[]')",
+                [],
+            )
+            .unwrap();
+            yc.execute(
+                "INSERT INTO yr_symbol_theses VALUES ('FPT', '2026-05-03', 'open', '2026-05-03T10:00:00Z', '{\"sleeve_style\":\"growth\",\"bctc_game_basket\":\"core_compounder\"}')",
+                [],
+            )
+            .unwrap();
+            // Future watchlist row (`2026-05-10`) MUST NOT leak into historical PIT queries (`2026-05-04`)!
+            yc.execute(
+                "INSERT INTO yr_personal_watchlist VALUES ('VCB', 'Tích sản', 'Future pin', 88.0, 82.0, '2026-05-10T09:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        {
+            let mc = Connection::open(&sumi_mem_path).unwrap();
+            mc.execute_batch(
+                "CREATE TABLE real_portfolio_workspace_state (
+                    id INTEGER PRIMARY KEY,
+                    workspace_json TEXT NOT NULL
+                );
+                CREATE TABLE real_broker_transactions (
+                    tx_uid TEXT PRIMARY KEY,
+                    upstream_id INTEGER,
+                    trade_date TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    canonical_ticker TEXT NOT NULL,
+                    instrument_kind TEXT NOT NULL,
+                    order_side TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    price_vnd REAL NOT NULL,
+                    gross_amount_vnd REAL NOT NULL,
+                    fee_vnd REAL NOT NULL,
+                    tax_pit_vnd REAL NOT NULL,
+                    external_value_vnd REAL,
+                    synced_at_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            // Snapshot on 2026-05-04 with sellable_qty = None, locked_t2_qty = None, total qty = 1500
+            // Bought 1000 shares on Wed 2026-04-29 (30/04 & 01/05 are VIETNAM_HOLIDAYS_V1!).
+            let ws_dto = sumi_data::RealPortfolioWorkspaceSnapshotDto {
+                workspace_revision: "rev1".to_owned(),
+                as_of: "2026-05-04".to_owned(),
+                nav_vnd: 300_000_000.0,
+                cash_vnd: 120_000_000.0,
+                market_value_vnd: 180_000_000.0,
+                opening_date: Some("2021-01-01".to_owned()),
+                opening_cash_vnd: Some(0.0),
+                performance_start: None,
+                period_start: None,
+                opening_positions: vec![sumi_data::RealOpeningPositionDto {
+                    symbol: "FPT".to_owned(),
+                    canonical_ticker: "HOSE:FPT".to_owned(),
+                    quantity: 500.0,
+                    basis_vnd: Some(55_000_000.0),
+                    avg_cost_vnd: Some(110_000.0),
+                }],
+                holdings: vec![
+                    sumi_data::RealHoldingItemDto {
+                        symbol: "FPT".to_owned(),
+                        canonical_ticker: "HOSE:FPT".to_owned(),
+                        instrument_kind: sumi_data::RealInstrumentKind::Equity,
+                        state: "live".to_owned(),
+                        quantity: 1_500.0,
+                        sellable_qty: None,
+                        locked_t2_qty: None,
+                        avg_cost_vnd: 116_667.0,
+                        cost_basis_vnd: 175_000_000.0,
+                        market_price_vnd: 120_000.0,
+                        market_value_vnd: 180_000_000.0,
+                        unrealized_pnl_vnd: Some(5_000_000.0),
+                        unrealized_pnl_pct: Some(2.85),
+                        realized_pnl_vnd: Some(0.0),
+                        nav_weight_pct: Some(60.0),
+                    },
+                    sumi_data::RealHoldingItemDto {
+                        symbol: "VCB".to_owned(),
+                        canonical_ticker: "HOSE:VCB".to_owned(),
+                        instrument_kind: sumi_data::RealInstrumentKind::Equity,
+                        state: "live".to_owned(),
+                        quantity: 1_000.0,
+                        sellable_qty: Some(1_000.0),
+                        locked_t2_qty: Some(0.0),
+                        avg_cost_vnd: 90_000.0,
+                        cost_basis_vnd: 90_000_000.0,
+                        market_price_vnd: 92_000.0,
+                        market_value_vnd: 92_000_000.0,
+                        unrealized_pnl_vnd: Some(2_000_000.0),
+                        unrealized_pnl_pct: Some(2.22),
+                        realized_pnl_vnd: Some(0.0),
+                        nav_weight_pct: Some(30.0),
+                    },
+                ],
+                annual_table: Vec::new(),
+                contributions: Vec::new(),
+                advisor_profile: sumi_data::AdvisorProfileSyncDto::default(),
+                synced_at_ms: 1,
+                borrowed_from_yumeko: false,
+            };
+            mc.execute(
+                "INSERT INTO real_portfolio_workspace_state VALUES (1, ?1)",
+                params![serde_json::to_string(&ws_dto).unwrap()],
+            )
+            .unwrap();
+            mc.execute(
+                "INSERT INTO real_broker_transactions VALUES ('tx1', 1, '2026-04-29', 'FPT', 'HOSE:FPT', 'vn_equity', 'BUY', 1000.0, 120000.0, 120000000.0, 0.0, 0.0, null, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let bridge = YumekoReadOnlyBridge::new(yumeko_path, None);
+
+        // 1. On 2026-05-04 (`as_of == ws.as_of`, missing sellable/locked): 29/04 -> 04/05 is only T+1 (30/04 & 01/05 holidays) -> locked = 1000, sellable = 500!
+        let h_may4 = bridge
+            .read_unified_symbol_holding_as_of("HOSE:FPT", Some("2026-05-04"))
+            .unwrap()
+            .expect("FPT holding on May 4");
+        assert_eq!(h_may4.locked_t2_qty, Some(1_000.0));
+        assert_eq!(h_may4.sellable_qty, Some(500.0));
+        assert_eq!(h_may4.sleeve_style.as_deref(), Some("growth"));
+        assert_eq!(h_may4.bctc_game_basket.as_deref(), Some("core_compounder"));
+
+        // 2. On 2026-05-05 (`as_of > ws.as_of`): T+2 reached -> locked = 0, sellable = 1500!
+        let h_may5 = bridge
+            .read_unified_symbol_holding_as_of("HOSE:FPT", Some("2026-05-05"))
+            .unwrap()
+            .expect("FPT holding on May 5");
+        assert_eq!(h_may5.locked_t2_qty, Some(0.0));
+        assert_eq!(h_may5.sellable_qty, Some(1_500.0));
+
+        // 3. PIT gate on `yr_personal_watchlist` fallback: VCB's `2026-05-10` watchlist tag MUST NOT leak on `2026-05-04`,
+        //    and MUST enrich to `"value"` on/after `2026-05-10`!
+        let vcb_may4 = bridge
+            .read_unified_symbol_holding_as_of("HOSE:VCB", Some("2026-05-04"))
+            .unwrap()
+            .expect("VCB holding on May 4");
+        assert_eq!(vcb_may4.sleeve_style, None);
+        let vcb_may10 = bridge
+            .read_unified_symbol_holding_as_of("HOSE:VCB", Some("2026-05-10"))
+            .unwrap()
+            .expect("VCB holding on May 10");
+        assert_eq!(vcb_may10.sleeve_style.as_deref(), Some("value"));
     }
 }

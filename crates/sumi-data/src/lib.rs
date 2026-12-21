@@ -58,13 +58,14 @@ pub use personal_gateway::{
     RealHoldingItemDto, RealInstrumentKind, RealOpeningPositionDto,
     RealPortfolioWorkspaceSnapshotDto, RealSymbolContributionRowDto, SharedDoraemiCredentials,
     SharedResolvedSession, SumiPersonalGatewayClient, classify_vn_personal_instrument,
-    default_doraemi_credential_paths, ensure_fresh_personal_session, inspect_personal_scope_status,
+    compute_unsettled_vsd_t2_buy_volume_as_of, default_doraemi_credential_paths,
+    ensure_fresh_personal_session, inspect_personal_scope_status,
     inspect_personal_scope_status_with_paths, normalize_personal_price_to_vnd,
     parse_advisor_profile_payload, parse_dividends_payload, parse_portfolio_workspace_payload,
     parse_transactions_page, query_stitched_d1_bars_readonly, read_shared_vault_json_readonly,
-    reconstruct_pit_holdings_from_ledger_as_of, resolve_and_stitch_migrated_vn_symbol,
-    resolve_shared_doraemi_session_with_paths, sync_personal_portfolio_from_doraemi,
-    write_shared_vault_json,
+    reconstruct_pit_holdings_from_ledger_as_of, refresh_pit_vsd_t2_split_for_holdings,
+    resolve_and_stitch_migrated_vn_symbol, resolve_shared_doraemi_session_with_paths,
+    sync_personal_portfolio_from_doraemi, write_shared_vault_json,
 };
 pub use pit_bctc_importer::{
     CANONICAL_VN_27_COMMERCIAL_BANKS, DEFAULT_PIT_BCTC_CSV_FILENAME,

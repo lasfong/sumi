@@ -661,7 +661,16 @@ impl SumiAgentMemoryStore {
         let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 
         let (mut pit_effective_as_of, mut pit_holdings) = if as_of >= ws.as_of.as_str() {
-            (ws.as_of.clone(), ws.holdings.clone())
+            let mut live = ws.holdings.clone();
+            if as_of > ws.as_of.as_str()
+                || live
+                    .iter()
+                    .any(|h| h.sellable_qty.is_none() || h.locked_t2_qty.is_none())
+            {
+                let txs = self.load_cached_broker_transactions(None, Some(as_of), None)?;
+                sumi_data::refresh_pit_vsd_t2_split_for_holdings(&ws, &mut live, &txs, as_of);
+            }
+            (ws.as_of.clone(), live)
         } else {
             let txs = self.load_cached_broker_transactions(None, Some(as_of), None)?;
             let divs = self.load_cached_broker_dividends(Some(as_of))?;

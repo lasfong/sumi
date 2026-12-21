@@ -1973,21 +1973,34 @@ pub fn reconstruct_pit_holdings_from_ledger_as_of(
         .map(str::trim)
         .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
     let Some(cutoff) = as_of_clean else {
-        let live: Vec<RealHoldingItemDto> = ws
+        let mut live: Vec<RealHoldingItemDto> = ws
             .holdings
             .iter()
             .filter(|h| h.quantity > 1e-6)
             .cloned()
             .collect();
+        if live
+            .iter()
+            .any(|h| h.sellable_qty.is_none() || h.locked_t2_qty.is_none())
+        {
+            refresh_pit_vsd_t2_split_for_holdings(ws, &mut live, transactions, &ws.as_of);
+        }
         return (ws.as_of.clone(), live);
     };
     if cutoff >= ws.as_of.as_str() {
-        let live: Vec<RealHoldingItemDto> = ws
+        let mut live: Vec<RealHoldingItemDto> = ws
             .holdings
             .iter()
             .filter(|h| h.quantity > 1e-6)
             .cloned()
             .collect();
+        if cutoff > ws.as_of.as_str()
+            || live
+                .iter()
+                .any(|h| h.sellable_qty.is_none() || h.locked_t2_qty.is_none())
+        {
+            refresh_pit_vsd_t2_split_for_holdings(ws, &mut live, transactions, cutoff);
+        }
         return (ws.as_of.clone(), live);
     }
 
@@ -2166,59 +2179,13 @@ pub fn reconstruct_pit_holdings_from_ledger_as_of(
         } else {
             None
         };
-        let cutoff_date = NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").ok();
-        let unsettled_buy_vol = if let Some(cut_dt) = cutoff_date {
-            use chrono::Datelike;
-            let is_vn_trading_day = |d: NaiveDate| -> bool {
-                let wd = d.weekday().number_from_monday();
-                wd < 6
-                    && !sumi_core::journal::is_vn_exchange_holiday_ymd(d.year(), d.month(), d.day())
-            };
-            let mut sum_unsettled = 0.0_f64;
-            for t in transactions {
-                if !t.order_side.trim().eq_ignore_ascii_case("BUY") || t.quantity <= 0.0 {
-                    continue;
-                }
-                let t_sym = t.symbol.trim().to_ascii_uppercase();
-                if t_sym != acc.symbol && t_sym != acc.canonical_ticker {
-                    continue;
-                }
-                let t_dt_str = t.trade_date.trim();
-                if t_dt_str > cutoff || t_dt_str < open_dt {
-                    continue;
-                }
-                let Ok(mut eff) = NaiveDate::parse_from_str(t_dt_str, "%Y-%m-%d") else {
-                    continue;
-                };
-                if (cut_dt - eff).num_days() > 45 {
-                    continue;
-                }
-                for _ in 0..20 {
-                    if is_vn_trading_day(eff) || eff > cut_dt {
-                        break;
-                    }
-                    eff += chrono::Duration::days(1);
-                }
-                if eff > cut_dt {
-                    sum_unsettled += t.quantity;
-                    continue;
-                }
-                let mut elapsed = 0_u32;
-                let mut cur = eff + chrono::Duration::days(1);
-                while cur <= cut_dt && elapsed < 2 {
-                    if is_vn_trading_day(cur) {
-                        elapsed += 1;
-                    }
-                    cur += chrono::Duration::days(1);
-                }
-                if elapsed < 2 {
-                    sum_unsettled += t.quantity;
-                }
-            }
-            sum_unsettled
-        } else {
-            0.0
-        };
+        let unsettled_buy_vol = compute_unsettled_vsd_t2_buy_volume_as_of(
+            &acc.symbol,
+            &acc.canonical_ticker,
+            transactions,
+            open_dt,
+            cutoff,
+        );
         let locked_t2_qty = acc.qty.min(unsettled_buy_vol.max(0.0));
         let sellable_qty = (acc.qty - locked_t2_qty).max(0.0);
 
@@ -2247,6 +2214,98 @@ pub fn reconstruct_pit_holdings_from_ledger_as_of(
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
     (cutoff.to_owned(), out)
+}
+
+/// Computes unsettled VSD `T+2.5` buy volume strictly `<= cutoff` using `VIETNAM_HOLIDAYS_V1`.
+#[must_use]
+pub fn compute_unsettled_vsd_t2_buy_volume_as_of(
+    symbol: &str,
+    canonical_ticker: &str,
+    transactions: &[RealBrokerTransactionRecord],
+    open_dt: &str,
+    cutoff: &str,
+) -> f64 {
+    let Ok(cut_dt) = NaiveDate::parse_from_str(cutoff.trim(), "%Y-%m-%d") else {
+        return 0.0;
+    };
+    use chrono::Datelike;
+    let is_vn_trading_day = |d: NaiveDate| -> bool {
+        let wd = d.weekday().number_from_monday();
+        wd < 6 && !sumi_core::journal::is_vn_exchange_holiday_ymd(d.year(), d.month(), d.day())
+    };
+    let sym_up = symbol.trim().to_ascii_uppercase();
+    let canon_up = canonical_ticker.trim().to_ascii_uppercase();
+    let mut sum_unsettled = 0.0_f64;
+    for t in transactions {
+        if !t.order_side.trim().eq_ignore_ascii_case("BUY") || t.quantity <= 0.0 {
+            continue;
+        }
+        let t_sym = t.symbol.trim().to_ascii_uppercase();
+        if t_sym != sym_up && t_sym != canon_up {
+            continue;
+        }
+        let t_dt_str = t.trade_date.trim();
+        if t_dt_str > cutoff || t_dt_str < open_dt {
+            continue;
+        }
+        let Ok(mut eff) = NaiveDate::parse_from_str(t_dt_str, "%Y-%m-%d") else {
+            continue;
+        };
+        if (cut_dt - eff).num_days() > 45 {
+            continue;
+        }
+        for _ in 0..20 {
+            if is_vn_trading_day(eff) || eff > cut_dt {
+                break;
+            }
+            eff += chrono::Duration::days(1);
+        }
+        if eff > cut_dt {
+            sum_unsettled += t.quantity;
+            continue;
+        }
+        let mut elapsed = 0_u32;
+        let mut cur = eff + chrono::Duration::days(1);
+        while cur <= cut_dt && elapsed < 2 {
+            if is_vn_trading_day(cur) {
+                elapsed += 1;
+            }
+            cur += chrono::Duration::days(1);
+        }
+        if elapsed < 2 {
+            sum_unsettled += t.quantity;
+        }
+    }
+    sum_unsettled
+}
+
+/// Refreshes `(sellable_qty, locked_t2_qty)` in-place on live holdings when `as_of > ws.as_of`
+/// or when upstream snapshot omitted `sellable_qty` / `locked_t2_qty`, strictly respecting
+/// `real_broker_transactions <= cutoff` and `VIETNAM_HOLIDAYS_V1`.
+pub fn refresh_pit_vsd_t2_split_for_holdings(
+    ws: &RealPortfolioWorkspaceSnapshotDto,
+    holdings: &mut [RealHoldingItemDto],
+    transactions: &[RealBrokerTransactionRecord],
+    cutoff: &str,
+) {
+    let open_dt = ws.opening_date.as_deref().unwrap_or("2021-01-01");
+    let force_recompute = cutoff > ws.as_of.as_str();
+    for h in holdings.iter_mut() {
+        if !force_recompute && h.sellable_qty.is_some() && h.locked_t2_qty.is_some() {
+            continue;
+        }
+        let unsettled = compute_unsettled_vsd_t2_buy_volume_as_of(
+            &h.symbol,
+            &h.canonical_ticker,
+            transactions,
+            open_dt,
+            cutoff,
+        );
+        let locked = h.quantity.max(0.0).min(unsettled.max(0.0));
+        let sellable = (h.quantity.max(0.0) - locked).max(0.0);
+        h.sellable_qty = Some(sellable);
+        h.locked_t2_qty = Some(locked);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
