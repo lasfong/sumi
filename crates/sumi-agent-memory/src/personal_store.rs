@@ -885,6 +885,7 @@ impl SumiAgentMemoryStore {
                 staged_order_fraction: ws.advisor_profile.staged_order_fraction,
                 averaging_down_policy: ws.advisor_profile.averaging_down_policy.clone(),
                 current_holding_quantities,
+                ..ForensicAdvisorPolicy::default()
             };
         }
 
@@ -1197,6 +1198,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
             staged_order_fraction: ws.advisor_profile.staged_order_fraction,
             averaging_down_policy: ws.advisor_profile.averaging_down_policy.clone(),
             current_holding_quantities: BTreeMap::new(),
+            ..ForensicAdvisorPolicy::default()
         })
         .unwrap_or_default();
 
@@ -1524,6 +1526,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         in_no_mans_land,
         medio_downtrend,
         current_month_fill_count: month_fills,
+        ..PreTradeCandidateInput::default()
     };
 
     let mut verdict = evaluate_pretrade_deja_vu_guard(&cand, &policy, fp_opt.as_ref());
@@ -2141,6 +2144,7 @@ fn build_causal_vnindex_macro_map(
                     exposure_ceiling_code: ceiling.to_owned(),
                     guard_change_alert: guard_change,
                     vnindex_downtrend: c < m50 && m20 < m50,
+                    ..ForensicMacroDayState::default()
                 },
             );
         }
