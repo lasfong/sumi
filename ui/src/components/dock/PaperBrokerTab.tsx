@@ -215,13 +215,7 @@ export const PaperBrokerTab: React.FC = () => {
 
   // Pre-Trade Deja-Vu Guard (< 10ms) inside Paper Broker Order Ticket
   useEffect(() => {
-    if (
-      side !== 'BUY' ||
-      isIndexTicker ||
-      isBlindUnrevealed ||
-      Boolean(broker?.replayLinked) ||
-      Boolean(replay?.active)
-    ) {
+    if (side !== 'BUY' || isIndexTicker || isBlindUnrevealed) {
       setDejaVuVerdict(null)
       return
     }
@@ -229,7 +223,8 @@ export const PaperBrokerTab: React.FC = () => {
     const pNum = vnOrderType === 'LO' || vnOrderType === 'STOP' ? Number(price) : (broker?.markPrice ?? 0)
     const slNum = stopLoss.trim() ? Number(stopLoss) : null
     const tpNum = takeProfit.trim() ? Number(takeProfit) : null
-    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(routineStatus, yumekoAsOf)
+    const effGuardAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(routineStatus, effGuardAsOf)
     let cancelled = false
     const timer = window.setTimeout(() => {
       void api
@@ -242,7 +237,7 @@ export const PaperBrokerTab: React.FC = () => {
           quantity: Number.isFinite(qNum) && qNum > 0 ? qNum : null,
           nineBallCeiling: macroOverrides.nineBallCeiling,
           guardChangeAlert: macroOverrides.guardChangeAlert,
-          asOf: yumekoAsOf ?? null,
+          asOf: effGuardAsOf,
         })
         .then((res) => {
           if (!cancelled) setDejaVuVerdict(res)
@@ -262,6 +257,7 @@ export const PaperBrokerTab: React.FC = () => {
     broker?.replayLinked,
     broker?.markPrice,
     replay?.active,
+    replay?.cutoffTimestampMs,
     activePane.ticker,
     vnOrderType,
     qty,

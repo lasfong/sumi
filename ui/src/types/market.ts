@@ -3525,6 +3525,10 @@ export interface RealHoldingShieldItemDto {
   canonicalTicker: string
   instrumentKind: 'equity' | 'etf' | 'covered_warrant' | string
   quantity: number
+  sellableQty?: number | null
+  lockedT2Qty?: number | null
+  sleeveStyle?: string | null
+  bctcGameBasket?: string | null
   avgCostVnd: number
   marketPriceVnd: number
   marketValueVnd: number
@@ -3671,6 +3675,16 @@ export interface RealTradeCampaignDto {
   isQuarantinedRuleViolation: boolean
   summaryNoteVi: string
   legs: RealCampaignLegDto[]
+  realizedPartialPnlVnd?: number
+  openUnrealizedPnlVnd?: number
+  remainingQtyNominal?: number
+  remainingWacVnd?: number
+  peakUnrealizedPnlVnd?: number
+  isRoundTripGiveback?: boolean
+  isTimeStopT5Violation?: boolean
+  isCutFlowersWaterWeeds?: boolean
+  isLuckyQuarantineWin?: boolean
+  isAdministrativeSeeded?: boolean
 }
 
 export interface MistakeSummaryBucketDto {
@@ -3754,6 +3768,21 @@ export interface DejaVuWarningItemDto {
   warningMessageVi: string
 }
 
+export interface MatchedSymbolPastLossDto {
+  campaignId: string
+  symbol: string
+  status: string
+  entryDate: string
+  exitDate: string | null
+  realizedNetPnlVnd: number
+  realizedReturnPct: number
+  maePct: number
+  mfePct: number
+  peakUnrealizedPnlVnd: number
+  isRoundTripGiveback: boolean
+  mistakeCodes: string[]
+}
+
 export interface PreTradeDejaVuGuardVerdictDto {
   symbol: string
   severity: 'CLEAR' | 'CAUTION' | 'HIGH_RISK_DEJA_VU' | 'HARD_VETO' | string
@@ -3766,6 +3795,7 @@ export interface PreTradeDejaVuGuardVerdictDto {
   recommendedWaitPriceVnd: number | null
   triggeredWarnings: DejaVuWarningItemDto[]
   bannerMarkdownVi: string
+  matchedSymbolPastLosses?: MatchedSymbolPastLossDto[]
 }
 
 export interface PreTradeGuardQueryDto {

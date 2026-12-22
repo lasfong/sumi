@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   Bell,
@@ -18,7 +18,11 @@ import {
 import * as api from '../api/tauri'
 import { KLineViewport } from '../chart/KLineViewport'
 import { useWorkspaceStore } from '../store/workspaceStore'
-import type { CompanionFocusCard } from '../types/market'
+import type {
+  CompanionFocusCard,
+  MatchedSymbolPastLossDto,
+  PreTradeDejaVuGuardVerdictDto,
+} from '../types/market'
 import { ReplayControlBar } from './ReplayControlBar'
 import { SumiAgentDrawer } from './SumiAgentDrawer'
 
@@ -46,6 +50,7 @@ export const CompanionHomePanel: React.FC = () => {
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
   const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
 
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
@@ -60,11 +65,63 @@ export const CompanionHomePanel: React.FC = () => {
   const [reminderInput, setReminderInput] = useState<string>('')
   const [oauthBusy, setOauthBusy] = useState<boolean>(false)
   const [mistakeFilter, setMistakeFilter] = useState<string>('ALL')
+  const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
 
   const mainPane = panes[0]
   const isBlindMasked = Boolean(
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
+
+  useEffect(() => {
+    const tk = mainPane?.ticker?.trim()
+    if (
+      !tk ||
+      isBlindMasked ||
+      tk.startsWith('MÃ ẨN') ||
+      tk.toUpperCase().includes('VNINDEX') ||
+      tk.toUpperCase().includes('VN30F')
+    ) {
+      setPretradeGuard(null)
+      return
+    }
+    const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(
+      companionRoutineStatus,
+      effAsOf,
+    )
+    let cancelled = false
+    void api
+      .companionEvaluatePretradeGuard({
+        symbol: tk,
+        side: 'BUY',
+        nineBallCeiling: macroOverrides.nineBallCeiling,
+        guardChangeAlert: macroOverrides.guardChangeAlert,
+        asOf: effAsOf,
+      })
+      .then((res) => {
+        if (!cancelled) setPretradeGuard(res)
+      })
+      .catch(() => {
+        if (!cancelled) setPretradeGuard(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    mainPane?.ticker,
+    isBlindMasked,
+    yumekoAsOf,
+    replay?.active,
+    replay?.cutoffTimestampMs,
+    companionRoutineStatus,
+  ])
+
+  const handleInspectCompanionPastLoss = (loss: MatchedSymbolPastLossDto) => {
+    const found = personalForensics?.campaigns.find((c) => c.campaignId === loss.campaignId)
+    if (found) {
+      inspectRealCampaignOnChart(found)
+    }
+  }
   const shield = realPortfolioOverview?.shield ?? null
   const fp = personalForensics?.fingerprint ?? null
   const routine = companionRoutineStatus
@@ -716,11 +773,21 @@ export const CompanionHomePanel: React.FC = () => {
                                   {mc.slice(0, 3)}
                                 </span>
                               ))}
+                              {c.isRoundTripGiveback && (
+                                <span className="px-1 rounded text-[11px] bg-[#FF9800]/20 text-[#FF9800]">
+                                  🎢 Tàu lượn
+                                </span>
+                              )}
+                              {c.isLuckyQuarantineWin && (
+                                <span className="px-1 rounded text-[11px] bg-[#FF9800]/20 text-[#FF9800]">
+                                  🍀 Ăn may Node 6–7 (Quarantine)
+                                </span>
+                              )}
                               {c.mistakeCodes.length === 0 && (
                                 <CheckCircle2 className="w-3 h-3 text-[#089981]" />
                               )}
                             </div>
-                            <div className="text-[9.5px] opacity-80">
+                            <div className="text-[11px] opacity-85">
                               Lãi/Lỗ thật:{' '}
                               <strong
                                 style={{ color: c.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645' }}
@@ -728,6 +795,21 @@ export const CompanionHomePanel: React.FC = () => {
                                 {c.realizedNetPnlVnd >= 0 ? '+' : ''}
                                 {fmtMillionVnd(c.realizedNetPnlVnd)} ({c.realizedReturnPct.toFixed(1)}%)
                               </strong>
+                              {c.status === 'open' &&
+                                (c.totalSellQtyNominal > 0 ||
+                                  (c.openUnrealizedPnlVnd ?? 0) !== 0) && (
+                                  <span style={{ color: 'var(--tv-text-secondary)' }}>
+                                    {' '}
+                                    · Đã chốt:{' '}
+                                    {fmtMillionVnd(
+                                      c.realizedPartialPnlVnd ?? c.realizedNetPnlVnd,
+                                    )}{' '}
+                                    · Đang cầm: {fmtMillionVnd(c.openUnrealizedPnlVnd ?? 0)}
+                                    {c.cashDividendsVnd > 0
+                                      ? ` · Cổ tức: +${fmtMillionVnd(c.cashDividendsVnd)}`
+                                      : ''}
+                                  </span>
+                                )}
                             </div>
                           </button>
                           <button
@@ -750,6 +832,71 @@ export const CompanionHomePanel: React.FC = () => {
             )}
           </div>
         )}
+
+        {/* < 10ms Pre-Trade Deja-Vu + Matched Symbol Past Losses Banner */}
+        {!isBlindMasked &&
+          pretradeGuard &&
+          ((pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 ||
+            !pretradeGuard.passedClean) && (
+            <div
+              data-testid="companion-pretrade-dejavu-banner"
+              className="mx-2 mt-1.5 p-2 rounded text-[11px] space-y-1 shrink-0"
+              style={{
+                backgroundColor:
+                  pretradeGuard.severity === 'HARD_VETO'
+                    ? 'rgba(242, 54, 69, 0.14)'
+                    : 'rgba(251, 192, 45, 0.12)',
+                border: `1px solid ${
+                  pretradeGuard.severity === 'HARD_VETO'
+                    ? 'rgba(242, 54, 69, 0.5)'
+                    : 'rgba(180, 83, 9, 0.45)'
+                }`,
+              }}
+            >
+              <div className="flex items-center justify-between gap-1.5 font-bold text-[11px]">
+                <span>
+                  ⚠️ Gác Cổng Deja-Vu ({pretradeGuard.symbol} · {pretradeGuard.severity})
+                </span>
+                {(pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleInspectCompanionPastLoss(pretradeGuard.matchedSymbolPastLosses![0])
+                    }
+                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/20 text-[#60A5FA] border-0 cursor-pointer shrink-0"
+                  >
+                    🪞 Xem vết xe đổ trên Chart
+                  </button>
+                )}
+              </div>
+              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => (
+                <div key={loss.campaignId} className="text-[11px] leading-snug">
+                  <strong>
+                    {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
+                  </strong>{' '}
+                  <span className="text-[#F23645] font-semibold">
+                    {fmtMillionVnd(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                  </span>
+                  {loss.isRoundTripGiveback && (
+                    <span>
+                      {' '}
+                      · 🎢 Bỏ lỡ đỉnh +{fmtMillionVnd(loss.peakUnrealizedPnlVnd)} (+
+                      {loss.mfePct.toFixed(1)}%)
+                    </span>
+                  )}
+                </div>
+              ))}
+              {pretradeGuard.triggeredWarnings.slice(0, 1).map((w) => (
+                <div
+                  key={w.shortCode}
+                  className="text-[11px] leading-snug"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  <strong>[{w.shortCode}]</strong> {w.warningMessageVi}
+                </div>
+              ))}
+            </div>
+          )}
 
         {/* Persistent Sumi Agent Chat (Fills Remaining Height of Left Column) */}
         <div className="flex-1 min-h-0 overflow-hidden flex flex-col">

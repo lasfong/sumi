@@ -1622,6 +1622,36 @@ export async function companionGetForensicsReport(params?: {
   })
 }
 
+export function resolveReplayClampedCompanionAsOf(
+  yumekoAsOf: string | null | undefined,
+  replay:
+    | {
+        active?: boolean
+        cutoffTimestampMs?: number | null
+        blindDrill?: { enabled?: boolean; revealed?: boolean } | null
+      }
+    | null
+    | undefined,
+): string | null {
+  const baseAsOf = yumekoAsOf?.trim() || null
+  if (!replay?.active) {
+    return baseAsOf
+  }
+  if (replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
+    return null
+  }
+  const cutoffMs = replay.cutoffTimestampMs
+  if (typeof cutoffMs !== 'number' || !Number.isFinite(cutoffMs) || cutoffMs <= 0) {
+    return baseAsOf
+  }
+  const ictDate = new Date(cutoffMs + 7 * 3_600_000)
+  const replayIctYmd = ictDate.toISOString().slice(0, 10)
+  if (!baseAsOf) {
+    return replayIctYmd
+  }
+  return baseAsOf <= replayIctYmd ? baseAsOf : replayIctYmd
+}
+
 export function resolvePretradeRoutineMacroOverrides(
   routineStatus:
     | Pick<CompanionRoutineStatusDto, 'tradingDate' | 'nineBallCeilingCode' | 'guardChangeAlert'>

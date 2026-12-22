@@ -4335,6 +4335,16 @@ export const webFallbackApi = {
           mistakeCodes: ['M02_FOMO_CHASE'],
           isQuarantinedRuleViolation: true,
           summaryNoteVi: 'Phạm 1 lỗi kỷ luật: M02: Đua Lệnh FOMO Giá Xanh/Trần (+8.4% trên SMA20)',
+          realizedPartialPnlVnd: 0,
+          openUnrealizedPnlVnd: 0,
+          remainingQtyNominal: 0,
+          remainingWacVnd: 0,
+          peakUnrealizedPnlVnd: 1_788_000,
+          isRoundTripGiveback: false,
+          isTimeStopT5Violation: true,
+          isCutFlowersWaterWeeds: false,
+          isLuckyQuarantineWin: false,
+          isAdministrativeSeeded: false,
           legs: [
             {
               txUid: 'tx_ssi_b1',
@@ -4378,12 +4388,15 @@ export const webFallbackApi = {
     symbol: string
     side?: string
     entryPrice?: number | null
+    stopLoss?: number | null
+    targetPrice?: number | null
     quantity?: number | null
     accountEquityVnd?: number | null
     maxPositionPct?: number | null
     pricePlane?: string | null
     nineBallCeiling?: string
     guardChangeAlert?: boolean
+    asOf?: string | null
   }) {
     const sym = (query.symbol.split(':').pop() ?? query.symbol).toUpperCase()
     const nav =
@@ -4444,6 +4457,25 @@ export const webFallbackApi = {
       bannerMarkdownVi: passed
         ? `✅ Cổng kỷ luật cho mã \`${sym}\` thông thoáng (Tỷ trọng dự kiến ${projWeightPct.toFixed(1)}% <= 20% NAV).`
         : `⚠️ **CẢNH BÁO TỪ LỊCH SỬ 2021–2026:** ${warnings.map((w) => w.warningMessageVi).join(' ')}`,
+      matchedSymbolPastLosses:
+        sym === 'SSI' && (!query.asOf || query.asOf >= '2025-09-18')
+          ? [
+              {
+                campaignId: 'camp_SSI_20250918_1',
+                symbol: 'SSI',
+                status: 'closed',
+                entryDate: '2025-09-18',
+                exitDate: '2025-09-26',
+                realizedNetPnlVnd: -12_560_000,
+                realizedReturnPct: -8.43,
+                maePct: -9.1,
+                mfePct: 1.2,
+                peakUnrealizedPnlVnd: 1_788_000,
+                isRoundTripGiveback: false,
+                mistakeCodes: ['M02'],
+              },
+            ]
+          : [],
     }
   },
 

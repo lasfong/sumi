@@ -476,14 +476,38 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                       className="py-1.5 px-2 text-right font-bold"
                       style={{ color: c.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645' }}
                     >
-                      {c.realizedNetPnlVnd >= 0 ? '+' : ''}
-                      {fmtMillion(c.realizedNetPnlVnd)} ({c.realizedReturnPct.toFixed(1)}%)
+                      <div>
+                        {c.realizedNetPnlVnd >= 0 ? '+' : ''}
+                        {fmtMillion(c.realizedNetPnlVnd)} ({c.realizedReturnPct.toFixed(1)}%)
+                      </div>
+                      {c.status === 'open' &&
+                        (c.totalSellQtyNominal > 0 || (c.openUnrealizedPnlVnd ?? 0) !== 0) && (
+                          <div
+                            className="text-[11px] font-normal"
+                            style={{ color: 'var(--tv-text-secondary)' }}
+                          >
+                            Đã chốt: {fmtMillion(c.realizedPartialPnlVnd ?? c.realizedNetPnlVnd)} ·
+                            Đang cầm: {fmtMillion(c.openUnrealizedPnlVnd ?? 0)}
+                            {c.cashDividendsVnd > 0
+                              ? ` · Cổ tức: +${fmtMillion(c.cashDividendsVnd)}`
+                              : ''}
+                          </div>
+                        )}
                     </td>
                     <td className="py-1.5 px-2 text-right">
-                      {c.maePct.toFixed(1)}% / +{c.mfePct.toFixed(1)}%
+                      <div>
+                        {c.maePct.toFixed(1)}% / +{c.mfePct.toFixed(1)}%
+                      </div>
+                      {c.isRoundTripGiveback && (c.peakUnrealizedPnlVnd ?? 0) > 0 && (
+                        <div className="text-[11px] text-[#FF9800] font-semibold">
+                          🎢 Đỉnh bỏ lỡ +{fmtMillion(c.peakUnrealizedPnlVnd ?? 0)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-1.5 px-2">
-                      {c.mistakeCodes.length === 0 ? (
+                      {c.mistakeCodes.length === 0 &&
+                      !c.isRoundTripGiveback &&
+                      !c.isLuckyQuarantineWin ? (
                         <span className="inline-flex items-center gap-1 text-[#089981] font-semibold">
                           <CheckCircle2 className="w-3 h-3" /> Chuẩn kỷ luật
                         </span>
@@ -492,11 +516,21 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                           {c.mistakeCodes.map((mc) => (
                             <span
                               key={mc}
-                              className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-[#F23645]/20 text-[#F23645]"
+                              className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645]"
                             >
                               {mc}
                             </span>
                           ))}
+                          {c.isRoundTripGiveback && (
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#FF9800]/20 text-[#FF9800]">
+                              🎢 Tàu lượn
+                            </span>
+                          )}
+                          {c.isLuckyQuarantineWin && (
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#FF9800]/20 text-[#FF9800]">
+                              🍀 Ăn may Node 6–7 (Quarantine)
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>

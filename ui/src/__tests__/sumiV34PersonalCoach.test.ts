@@ -912,4 +912,42 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(rotStripHtml).not.toContain('Ngoài KH')
     expect(hnxStripHtml).not.toContain('Ngoài KH')
   })
+
+  it('[v4.3 Gói A] clamps Companion/Pre-Trade Guard asOf to Replay cursor ICT date, suppresses in Blind Dojo, and returns matchedSymbolPastLosses PIT <= asOf', async () => {
+    // 1. Live mode returns yumekoAsOf as-is
+    expect(api.resolveReplayClampedCompanionAsOf('2026-12-11', null)).toBe('2026-12-11')
+
+    // 2. Blind Dojo unrevealed returns null (spoiler-free)
+    expect(
+      api.resolveReplayClampedCompanionAsOf('2026-12-11', {
+        active: true,
+        cutoffTimestampMs: Date.parse('2025-10-01T07:00:00Z'),
+        blindDrill: { enabled: true, revealed: false },
+      }),
+    ).toBeNull()
+
+    // 3. Regular Replay (or revealed Blind Dojo) clamps yumekoAsOf down to replay cursor ICT date
+    const replayClamped = api.resolveReplayClampedCompanionAsOf('2026-12-11', {
+      active: true,
+      cutoffTimestampMs: Date.parse('2025-09-10T07:00:00Z'),
+      blindDrill: { enabled: false, revealed: false },
+    })
+    expect(replayClamped).toBe('2025-09-10')
+
+    // 4. PIT <= asOf on matchedSymbolPastLosses: SSI loss on 2025-09-18 must NOT leak on 2025-09-10, and MUST appear on 2026-12-11
+    const guardBefore = await api.companionEvaluatePretradeGuard({
+      symbol: 'HOSE:SSI',
+      side: 'BUY',
+      asOf: replayClamped,
+    })
+    expect(guardBefore.matchedSymbolPastLosses ?? []).toHaveLength(0)
+
+    const guardAfter = await api.companionEvaluatePretradeGuard({
+      symbol: 'HOSE:SSI',
+      side: 'BUY',
+      asOf: '2026-12-11',
+    })
+    expect(guardAfter.matchedSymbolPastLosses ?? []).toHaveLength(1)
+    expect(guardAfter.matchedSymbolPastLosses![0].campaignId).toBe('camp_SSI_20250918_1')
+  })
 })

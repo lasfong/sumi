@@ -1,27 +1,24 @@
-# Cẩm Nang 4: Cách Đọc Danh Mục Thật & Gương Sai Lầm `2021–2026` Để Sửa Tật Giao Dịch
+# Cẩm Nang 4: Cách Đọc Danh Mục Thật, Bậc Khóa Lãi `+12% / +24%` & Gương Sai Lầm `2021–2026` (`Sumi v4.3.1`)
 
-Điểm mạnh đột phá của `Sumi v3.4.2` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc lịch sử khớp lệnh thật từ `2021 → nay` (chế độ chỉ đọc an toàn 100%) và đối chiếu từng lệnh với biểu đồ lịch sử đúng ngày hôm đó.
+Điểm mạnh đột phá của `Sumi v4.3.1` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc lịch sử khớp lệnh thật từ `2021 → nay` (`100%` chỉ đọc, miễn trừ chấm lỗi điểm vào cho lô tồn đầu kỳ và quyền mua PHT) rồi đối chiếu nhân quả từng lệnh trên 2 mặt phẳng giá (`Raw VND` & `Splits`).
 
-## 1. Cách Đọc Thẻ `💼 Danh Mục Thật` Hàng Ngày
-- **Tổng tài sản `NAV`, Tiền mặt thật & Đệm an toàn:** Cho bạn biết ngay sức mua thực tế và liệu tỷ lệ tiền mặt có đang đảm bảo quy tắc phòng thủ hay không.
-- **Tỷ trọng từng mã (`% NAV`):** Theo quy tắc chuẩn, mỗi mã cổ phiếu không nên vượt quá **`20% NAV`** (hoặc ngưỡng riêng trong hồ sơ Advisor của bạn). Nếu một mã phình quá lớn, Sumi sẽ tô màu nhắc nhở.
-- **Đường `Giá vốn thật` & `Stop-Loss Keylevel` trên biểu đồ:** Khi bạn bấm vào bất kỳ cổ phiếu nào đang nắm giữ, biểu đồ bên phải tự vẽ vạch ngang giá vốn của bạn và mốc chặn lỗ cấu trúc gần nhất để bạn ra quyết định chỉ trong vài giây.
+## 1. Cách Đọc Thẻ `💼 Danh Mục Thật` & Khiên Bảo Vệ (`RealPortfolioShield`)
+- **Tổng tài sản `NAV` thực tế, Tiền mặt & Chuẩn 2 cấp `12.5% / 20.0%`:** Sumi luôn chấm trên `NAV` thực hiện hành (`1 Full Slot = 12.5%`, trần cứng đơn lẻ `20.0%`), tự loại bỏ trần mặc định cũ `25%`.
+- **Chặn lỗ cơ học `-6.0%` & `Stop-Loss Keylevel`:** Ngay khi phần hàng khả dụng (`sellableQty`) lùi tới `-6.0%` hoặc gãy `Keylevel Medio`, khiên báo `VI_PHAM_SL_CAT_1_2` (cắt cứu hộ tối thiểu `1/2`; phần kẹt `T+2.5` gợi ý rào chắn `Short VN30F1M`).
+- **Hai bậc khóa lãi chống "đi tàu lượn":** Đạt **`+12.0%`** $\rightarrow$ dời chặn lỗ lên Hòa vốn **`BE +0.6%`** (`avgCost * 1.006`, đủ bù phí + thuế); đạt **`+24.0%`** $\rightarrow$ chốt `50%` thu tiền mặt bỏ túi, giữ `50%` Core trượt theo `SMA50` (hoặc định giá `DN01` với rổ `core_fundamental`).
 
 ## 2. Ý Nghĩa 10 Nhãn Căn Bệnh Cảm Tính (`M01 → M10`) Trong `🪞 Gương Sai Lầm`
-Sumi tự động gom các lệnh Mua/Bán cùng chu kỳ thành từng **Chiến dịch (`Campaign`)**, xử lý chính xác cả các đợt chia cổ tức tiền/cổ phiếu và tách riêng Chứng quyền (`CW`), sau đó gắn nhãn nếu phát hiện vi phạm:
-1. **`M01` — Mua Ngược Bão Vĩ Mô:** Giải ngân mua mới khi `9 Quả Bóng` đang khóa `0/3` hoặc báo động Đỏ `"Đổi gác"`.
-2. **`M02` — Đua Lệnh FOMO Giá Xanh/Trần:** Mua sát giá Trần `<= 1.5%` hoặc mua đuổi xa nền `SMA20 / Keylevel > +5.5%` ở vùng lưng chừng `R:R` thấp.
-3. **`M03` — Cưa Chân Bàn:** Mua nhồi bình quân giá xuống khi vị thế đang lỗ `< -4%` và đã gãy nền hỗ trợ.
-4. **`M04` — Gồng Lỗ Không Cắt (`Bag-holding`):** Để cổ phiếu thủng cả `Keylevel` lẫn `SMA50` mà không cắt khi hàng `T+2` đã về, làm khoản lỗ phình quá `-12%`.
-5. **`M05` — Chốt Non Cảm Tính:** Vội bán hết cổ phiếu ăn non `+2%..+7%` khi xu hướng tăng chưa hề gãy, bỏ lỡ con sóng tăng `>= +20%` ngay sau đó.
-6. **`M06` — Bắt Dao Rơi Sớm:** Mua khi cổ phiếu đang cắm đầu giảm dưới `SMA50` (`Hộp 6–7–8`) chưa có đáy xác nhận.
-7. **`M07` — Dính Bẫy Nổ Xịt `T+2.5` (`Bull-trap`):** Đua cây nổ khối lượng râu trên dài ngay dưới cản mạnh, hàng về lỗ ngay.
-8. **`M08` — Đánh Hàng Trà Đá `< 10k` / Bo Cung / Rủi Ro BCTC:** Đổ tiền vào mã thị giá nhỏ, làm giá thanh khoản hoặc sức khỏe tài chính yếu.
-9. **`M09` — Đi Vốn Quá Tay (`All-in 1 Cục`):** Không chia 3 lô thăm dò hoặc dồn vượt trần `20% NAV` vào một mã ngay từ đầu.
-10. **`M10` — Quay Vòng Quá Dày (`Overtrading`):** Mua bán liên miên `> 15` lệnh/tháng hoặc vào lệnh gỡ gạc ngay sau phiên vừa cắt lỗ lớn.
+Sumi tính **`True Causal Running-WAC MFE/MAE`** (đỉnh lãi nổi thực tế từng cầm trong tay, không dùng giá vốn tương lai chiếu ngược) và tách bạch **3 lớp PnL** (`Đã chốt` · `Đang cầm` · `Cổ tức`) cho các chiến dịch `open` có chốt lời từng phần:
+1. **`M01` — Mua Ngược Hộp Số Vĩ Mô:** Mở vị thế khi `Đồng hồ Hộp số Vốn` khóa `0 Slot` (`Pha 5` / `VNINDEX < SMA50` / `9 Bóng 0/3` / `"Đổi gác"`) hoặc mở vượt tổng số Slot `0/2/4/6` cho phép.
+2. **`M02` — Đua Lệnh FOMO / Tường Cung `VP60 HVN`:** Mua khi `MPICP >= 82` (`Retail FOMO Veto`), `Tiền Bão Hòa` kéo rướn xa `SMA20`, kéo nóng 3 phiên `>= 2*ATR14`, hoặc mua sát dưới cản `VP60 nextHVN` khiến `Causal R:R < 1.2`.
+3. **`M03` — Cưa Chân Bàn & *"Cắt Hoa Tưới Cỏ Dại"*:** Bình quân giá xuống khi vị thế âm `<= -4%`, hoặc bán chốt mã khỏe đang lãi trên `SMA50` rồi trong `0..3` ngày lấy tiền mua nhồi mã yếu đang lỗ dưới `SMA50`.
+4. **`M04` — Gồng Lỗ Quá `-6%`, `Time-Stop T+5` & *"Đi Tàu Lượn"*:** Gồng quá `-6%` sau khóa `T+2.5`, giữ hàng ỳ quá `T+5` phiên không chạy (`MFE < +4%`), hoặc từng đạt lãi nổi `>= +12%` nhưng không khóa `BE +0.6%` để đảo chiều thành lỗ.
+5. **`M05` — Chốt Non Cảm Tính:** Bán sạch ăn non `+2%..+7%` khi cấu trúc tăng chưa gãy, bỏ lỡ sóng `>= +20%` sau đó.
+6. **`M06` — Bắt Dao Rơi `Nút 6–7` / Dưới `VP60 VAL`:** Vào sớm trong pha tái phân phối sau gãy nền; kể cả lệnh thắng may mắn sai luật cũng bị gắn cờ **`🍀 Ăn may Node 6–7 (Quarantine)`** để cấm nhân bản.
+7. **`M07` — Bẫy Nổ Xịt `T+2.5` (`Bull-trap`):** Đua cây nổ khối lượng râu trên dài sát cản hoặc mua Breakout trái kịch bản Kế hoạch Tuần.
+8. **`M08` — Hàng `< 10k` / Bo Cung / Pháp Y BCTC `59` Cột:** Dính cờ thao túng thanh khoản hoặc cờ đỏ `Beneish M / Dechow F / Altman Z''` (tôn trọng miễn trừ `exempt_financial` cho Ngân hàng/CK/Bảo hiểm và `"insufficient_data"`).
+9. **`M09` — Đi Vốn Quá Tay:** Vượt chuẩn `1 Slot (12.5%)` hoặc trần cứng `20.0%` tài sản ròng trên một mã.
+10. **`M10` — Quay Vòng Quá Dày & Trả Thù `< 48h`:** Chỉ gắn nhân quả từ lần khớp thứ `11+` trở đi trong tháng (bảo vệ `10` lệnh chất lượng đầu tháng) hoặc giao dịch gỡ gạc `< 48h` sau lệnh đóng lỗ (kể cả mua mở lại chính mã vừa bán).
 
-## 3. Con Số `"Học Phí Rò Rỉ Kỷ Luật"` & Còi Cảnh Báo `Pre-Trade Deja-Vu Guard`
-- Sumi tách bạch rõ **Lãi/Lỗ của những lệnh bạn đánh đúng phương pháp** so với **Tổng số tiền lỗ từ các lệnh phạm quy (`Quarantine`)** theo từng năm `2021..2026`. Bạn sẽ thấy rõ chỉ cần cắt bỏ Top 2–3 tật xấu quen thuộc, hiệu suất tài khoản đã lột xác hoàn toàn!
-- Trước mỗi lệnh định mua mới (trong khung chat `Sumi Agent` hoặc cửa sổ `Lập Kế Hoạch Lệnh`), còi **`Pre-Trade Deja-Vu Guard`** tự động so chiếu mã đó với lịch sử `2021–2026` của bạn trong `< 10ms` để nhắc đích danh số lần thua và số tiền học phí cũ trước khi bạn bấm nút.
-
-> **Mới `v4.3.1`:** Trước khi mua, `59-col 8-Shard PIT BCTC Forensics` (Beneish M + Dechow F + Altman Z'' + ngân hàng `CASA/NPL/LLR/NIM`) cho điểm pháp y; mã đỏ thì chỉ quan sát.
+## 3. Banner `< 10ms` `Pre-Trade Deja-Vu Guard` & Chưng Cất Bài Học Tự Động
+- Ngay khi mở biểu đồ ở cả chế độ **Pro (`Co-Pilot`)** lẫn **Companion**, Sumi tự kiểm tra `< 3ms` trong RAM để bật Banner cảnh báo tiền sử thua lỗ đích danh trên chính mã đó (`matchedSymbolPastLosses`) kèm nút **`🪞 Xem vết xe đổ trên Chart`** (ẩn `100%` khi thi mù Blind Dojo và tự kẹp theo ngày con trỏ Replay mà không ghi đè dữ liệu sống).

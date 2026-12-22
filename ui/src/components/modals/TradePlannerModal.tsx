@@ -143,7 +143,8 @@ export const TradePlannerModal: React.FC = () => {
     setEquity(String(Math.round(baseEq)))
     setAvailableCash(String(Math.round(baseCash > 0 ? baseCash : baseEq)))
     if (realShield && realShield.maxSymbolAllocationPct > 0) {
-      setMaxPosPct(String(Math.round(realShield.maxSymbolAllocationPct)))
+      const rawCap = realShield.maxSymbolAllocationPct
+      setMaxPosPct(String(Number.isInteger(rawCap) ? rawCap : Number(rawCap.toFixed(2))))
     } else {
       setMaxPosPct('20')
     }
@@ -290,10 +291,11 @@ export const TradePlannerModal: React.FC = () => {
 
   // Evaluate Pre-Trade Deja-Vu Guard (< 10ms) against 2021–2026 real trade history + real portfolio
   useEffect(() => {
-    if (!open || isBlindUnrevealed || replay?.active) {
+    if (!open || isBlindUnrevealed) {
       setDejaVuVerdict(null)
       return
     }
+    const effGuardAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
     const eqNum = Number(equity)
     const entNum = Number(entryPrice)
     const planMatchesCurrentSizing = Boolean(
@@ -318,7 +320,7 @@ export const TradePlannerModal: React.FC = () => {
       maxPosPct,
       paneAdjustment: activePane?.adjustment,
       routineStatus,
-      yumekoAsOf,
+      yumekoAsOf: effGuardAsOf,
     })
     let cancelled = false
     const timer = window.setTimeout(() => {
@@ -339,6 +341,7 @@ export const TradePlannerModal: React.FC = () => {
     open,
     isBlindUnrevealed,
     replay?.active,
+    replay?.cutoffTimestampMs,
     ticker,
     side,
     entryPrice,

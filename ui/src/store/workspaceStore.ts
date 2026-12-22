@@ -2797,7 +2797,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   refreshCompanionData: async (dispatchDueNotifications = false) => {
     try {
-      const asOf = get().yumekoAsOf
+      const stateNow = get()
+      const asOf = api.resolveReplayClampedCompanionAsOf(stateNow.yumekoAsOf, stateNow.replay)
       let pfOk = false
       let routineOk = false
       const [pf, forensics, routine] = await Promise.all([

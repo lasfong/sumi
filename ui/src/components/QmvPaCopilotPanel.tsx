@@ -18,7 +18,18 @@ import * as api from '../api/tauri'
 import { LEGACY_FRAGMENTED_V4_OVERLAY_NAMES } from '../chart/indicators/sumiV4SignatureIndicators'
 import { subscribeLiveBarPulse } from '../chart/liveBarPulseBus'
 import { useWorkspaceStore } from '../store/workspaceStore'
-import type { QmvPaCopilotResponseDto } from '../types/market'
+import type {
+  MatchedSymbolPastLossDto,
+  PreTradeDejaVuGuardVerdictDto,
+  QmvPaCopilotResponseDto,
+} from '../types/market'
+
+function fmtMillionShort(vnd: number | null | undefined): string {
+  if (vnd === null || vnd === undefined || !Number.isFinite(vnd)) return '—'
+  const m = vnd / 1_000_000
+  if (Math.abs(m) >= 1_000) return `${(m / 1_000).toFixed(2)} tỷ`
+  return `${m.toFixed(1)}tr`
+}
 
 function fmtPrice(v: number | null | undefined, isBlind: boolean): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -39,10 +50,14 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
+  const personalForensics = useWorkspaceStore((s) => s.personalForensics)
+  const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const [data, setData] = useState<QmvPaCopilotResponseDto | null>(null)
+  const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [loading, setLoading] = useState(false)
   const [sealing, setSealing] = useState(false)
   const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
@@ -156,6 +171,66 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const isBlind = Boolean(
     data?.blindMasked || (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed),
   )
+
+  useEffect(() => {
+    const tk = activePane?.ticker?.trim()
+    if (
+      !tk ||
+      isBlind ||
+      tk.startsWith('MÃ ẨN') ||
+      tk.toUpperCase().includes('VNINDEX') ||
+      tk.toUpperCase().includes('VN30F')
+    ) {
+      setPretradeGuard(null)
+      return
+    }
+    const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+    const macroOverrides = api.resolvePretradeRoutineMacroOverrides(companionRoutineStatus, effAsOf)
+    let cancelled = false
+    void api
+      .companionEvaluatePretradeGuard({
+        symbol: tk,
+        side: 'BUY',
+        nineBallCeiling: macroOverrides.nineBallCeiling,
+        guardChangeAlert: macroOverrides.guardChangeAlert,
+        asOf: effAsOf,
+      })
+      .then((res) => {
+        if (!cancelled) setPretradeGuard(res)
+      })
+      .catch(() => {
+        if (!cancelled) setPretradeGuard(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activePane?.ticker,
+    isBlind,
+    yumekoAsOf,
+    replay?.active,
+    replay?.cutoffTimestampMs,
+    companionRoutineStatus,
+    eodSyncCompletedNonce,
+  ])
+
+  const handleInspectPastLossOnChart = async (loss: MatchedSymbolPastLossDto) => {
+    const existing = personalForensics?.campaigns.find((c) => c.campaignId === loss.campaignId)
+    if (existing) {
+      inspectRealCampaignOnChart(existing)
+      return
+    }
+    try {
+      const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+      const rep = await api.companionGetForensicsReport({ asOf: effAsOf })
+      const found = rep.campaigns.find((c) => c.campaignId === loss.campaignId)
+      if (found) {
+        inspectRealCampaignOnChart(found)
+      }
+    } catch {
+      // non-fatal
+    }
+  }
   const isHardVeto =
     diag?.actionStance === 'STAND_ASIDE_OR_REDUCE' || diag?.actionStance === 'AVOID'
   const isShortS11 = Boolean(diag?.actionStance?.includes('SHORT'))
@@ -260,8 +335,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
       diag.paMedio.impKeylevel ??
       diag.qmvZones.supportZoneMid ??
       diag.lastClose * 0.95
-    // v3.2.1 Calibration: cap 1D swing structural SL <= 7.5% & realistic TP1 1.5..2.2R
-    const cappedSl = Math.max(rawSl < entry ? rawSl : entry * 0.96, entry * 0.925)
+    // Sumi v4.3.1 Calibration: cap 1D swing structural SL <= 6.0% & realistic TP1 1.5..2.2R
+    const cappedSl = Math.max(rawSl < entry ? rawSl : entry * 0.96, entry * 0.94)
     const sl = Math.min(cappedSl, entry * 0.985)
     const oneR = Math.max(Math.abs(entry - sl), entry * 0.015)
     const swingR = Math.min(2.2, Math.max(1.5, diag.foxDna.optimalFixedR))
@@ -431,6 +506,93 @@ export const QmvPaCopilotPanel: React.FC = () => {
             </div>
           </div>
         )}
+
+        {!isBlind &&
+          pretradeGuard &&
+          ((pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 ||
+            !pretradeGuard.passedClean) && (
+            <div
+              data-testid="copilot-pretrade-dejavu-banner"
+              className="p-2 rounded text-[11px] space-y-1.5"
+              style={{
+                backgroundColor:
+                  pretradeGuard.severity === 'HARD_VETO'
+                    ? 'rgba(242, 54, 69, 0.14)'
+                    : 'rgba(251, 192, 45, 0.12)',
+                border: `1px solid ${
+                  pretradeGuard.severity === 'HARD_VETO'
+                    ? 'rgba(242, 54, 69, 0.5)'
+                    : 'rgba(180, 83, 9, 0.45)'
+                }`,
+              }}
+            >
+              <div className="flex items-center justify-between gap-1.5 font-bold text-[11px]">
+                <span className="flex items-center gap-1">
+                  <ShieldAlert
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{
+                      color:
+                        pretradeGuard.severity === 'HARD_VETO'
+                          ? '#F23645'
+                          : 'var(--tv-warn-text)',
+                    }}
+                  />
+                  <span>
+                    Gác Cổng Deja-Vu ({pretradeGuard.symbol} · {pretradeGuard.severity})
+                  </span>
+                </span>
+                {(pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleInspectPastLossOnChart(
+                        pretradeGuard.matchedSymbolPastLosses![0],
+                      )
+                    }
+                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/20 text-[#60A5FA] border-0 cursor-pointer shrink-0"
+                  >
+                    🪞 Xem vết xe đổ trên Chart
+                  </button>
+                )}
+              </div>
+              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => (
+                <div
+                  key={loss.campaignId}
+                  className="text-[11px] leading-snug"
+                  style={{ color: 'var(--tv-text-primary)' }}
+                >
+                  <strong>
+                    Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
+                  </strong>{' '}
+                  <span className="text-[#F23645] font-semibold">
+                    {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                  </span>
+                  {loss.isRoundTripGiveback && (
+                    <span>
+                      {' '}
+                      · 🎢 Tàu lượn (bỏ lỡ đỉnh +{fmtMillionShort(loss.peakUnrealizedPnlVnd)} / +
+                      {loss.mfePct.toFixed(1)}%)
+                    </span>
+                  )}
+                  {loss.mistakeCodes.length > 0 && (
+                    <span style={{ color: 'var(--tv-text-secondary)' }}>
+                      {' '}
+                      [{loss.mistakeCodes.join(', ')}]
+                    </span>
+                  )}
+                </div>
+              ))}
+              {pretradeGuard.triggeredWarnings.slice(0, 2).map((w) => (
+                <div
+                  key={`${w.shortCode}-${w.titleVi}`}
+                  className="text-[11px] leading-snug"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  <strong>[{w.shortCode}]</strong> {w.warningMessageVi}
+                </div>
+              ))}
+            </div>
+          )}
 
         {!isBlind &&
           (data?.corporateSafety ||
