@@ -1506,6 +1506,9 @@ impl SumiAgentMemoryStore {
              (lesson_id, decision_id, symbol, pattern_tag, created_date, resolved_date, lesson_markdown, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(lesson_id) DO UPDATE SET
+                symbol = excluded.symbol,
+                pattern_tag = excluded.pattern_tag,
+                created_date = excluded.created_date,
                 resolved_date = excluded.resolved_date,
                 lesson_markdown = excluded.lesson_markdown,
                 status = excluded.status",
@@ -1537,6 +1540,10 @@ impl SumiAgentMemoryStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_uppercase);
+        let sym_bare = sym_upper
+            .as_deref()
+            .map(|s| s.split(':').next_back().unwrap_or(s).trim().to_owned())
+            .filter(|s| !s.is_empty());
         let lim = limit.clamp(1, 50) as i64;
         let conn = self.connect()?;
 
@@ -1609,11 +1616,15 @@ impl SumiAgentMemoryStore {
             let mut stmt = conn.prepare(
                 "SELECT lesson_id, decision_id, symbol, pattern_tag, created_date, resolved_date, lesson_markdown, status
                  FROM agent_lessons
-                 WHERE resolved_date <= ?1 AND (?2 IS NULL OR symbol IS NULL OR symbol = ?2)
+                 WHERE resolved_date <= ?1
+                   AND (?2 IS NULL
+                        OR symbol IS NULL
+                        OR symbol = ?2
+                        OR (?3 IS NOT NULL AND (symbol = ?3 OR symbol LIKE '%:' || ?3)))
                  ORDER BY resolved_date DESC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )?;
-            let rows = stmt.query_map(params![clean_as_of, sym_upper, lim], |r| {
+            let rows = stmt.query_map(params![clean_as_of, sym_upper, sym_bare, lim], |r| {
                 Ok(AgentLessonRecord {
                     lesson_id: r.get(0)?,
                     decision_id: r.get(1)?,

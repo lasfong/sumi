@@ -2573,6 +2573,32 @@ impl SqliteMarketStore {
         }
     }
 
+    /// Fast `< 0.1ms` read-only watermark (`max_ts:total_bars` `<= cutoff`) of `1D` candles in `sumi_market.db`
+    /// so `personal_forensics_cache` invalidates automatically whenever `sumi sync-eod` or backfill lands newer bars.
+    pub fn d1_candles_watermark_as_of(&self, as_of_cutoff_ms: Option<i64>) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let cutoff = as_of_cutoff_ms.unwrap_or(i64::MAX);
+        let (meta_max, meta_cnt): (Option<i64>, i64) = conn.query_row(
+            "SELECT MAX(latest_ms), COALESCE(SUM(bar_count), 0) FROM series_meta WHERE interval = '1D'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some(m) = meta_max
+            && m <= cutoff
+        {
+            return Ok(format!("{m}:{meta_cnt}"));
+        }
+        let (bar_max, bar_cnt): (Option<i64>, i64) = conn.query_row(
+            "SELECT MAX(timestamp_ms), COUNT(*) FROM bars WHERE interval = '1D' AND timestamp_ms <= ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(format!("{}:{bar_cnt}", bar_max.unwrap_or(0)))
+    }
+
     /// Reads cached metadata (`earliest_ms`, `latest_ms`, `bar_count`, `reached_start`) for a series.
     pub fn series_meta(&self, key: &SeriesKey) -> Result<Option<SeriesMeta>> {
         let conn = self

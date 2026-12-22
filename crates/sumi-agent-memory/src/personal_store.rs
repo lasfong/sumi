@@ -186,14 +186,55 @@ pub(crate) const PERSONAL_STORE_DDL: &str = "
 ";
 
 /// Schema/engine cache version tag embedded into `personal_forensics_cache` revision keys (`[N3]`).
-pub const PERSONAL_FORENSICS_CACHE_ENGINE_VERSION: &str = "forensics_v3.4.2";
+pub const PERSONAL_FORENSICS_CACHE_ENGINE_VERSION: &str = "forensics_v4.3";
 
 #[must_use]
-fn build_forensics_cache_key(workspace_revision: &str, has_yumeko_corp_safety: bool) -> String {
+fn build_forensics_cache_key_prefix(
+    workspace_revision: &str,
+    has_yumeko_corp_safety: bool,
+) -> String {
     format!(
         "{workspace_revision}|{PERSONAL_FORENSICS_CACHE_ENGINE_VERSION}|has_yumeko_corp_safety={}",
         u8::from(has_yumeko_corp_safety)
     )
+}
+
+#[must_use]
+fn build_forensics_cache_key(
+    workspace_revision: &str,
+    has_yumeko_corp_safety: bool,
+    candles_watermark: Option<&str>,
+) -> String {
+    let prefix = build_forensics_cache_key_prefix(workspace_revision, has_yumeko_corp_safety);
+    match candles_watermark {
+        Some(wm) if !wm.is_empty() => format!("{prefix}|candles_wm={wm}"),
+        _ => prefix,
+    }
+}
+
+fn resolve_market_candles_watermark_as_of(
+    market_store: Option<&SqliteMarketStore>,
+    as_of: &str,
+) -> Option<String> {
+    let st = market_store?;
+    let cutoff_ms = parse_iso_ymd_days(as_of).map(|(_, _, _, d)| (d + 1) * 86_400_000 - 1);
+    st.d1_candles_watermark_as_of(cutoff_ms).ok()
+}
+
+fn normalize_effective_portfolio_nav_and_cap(ws: &RealPortfolioWorkspaceSnapshotDto) -> (f64, f64) {
+    let nav = if ws.nav_vnd > 0.0 {
+        ws.nav_vnd
+    } else {
+        ws.advisor_profile.nav_vnd.unwrap_or(500_000_000.0)
+    }
+    .max(1.0);
+    let raw_cap = ws.advisor_profile.max_symbol_allocation_pct;
+    let max_sym_pct = if raw_cap >= 24.9 {
+        20.0
+    } else {
+        raw_cap.clamp(5.0, 100.0)
+    };
+    (nav, max_sym_pct)
 }
 
 fn yumeko_bridge_has_corporate_safety_rows(bridge: &YumekoReadOnlyBridge) -> bool {
@@ -401,12 +442,18 @@ impl SumiAgentMemoryStore {
         {
             tx.execute("DELETE FROM personal_forensics_cache", [])?;
         } else {
-            let key_with_yumeko = build_forensics_cache_key(&ws.workspace_revision, true);
-            let key_without_yumeko = build_forensics_cache_key(&ws.workspace_revision, false);
+            let like_with_yumeko = format!(
+                "{}%",
+                build_forensics_cache_key_prefix(&ws.workspace_revision, true)
+            );
+            let like_without_yumeko = format!(
+                "{}%",
+                build_forensics_cache_key_prefix(&ws.workspace_revision, false)
+            );
             tx.execute(
                 "DELETE FROM personal_forensics_cache
-                 WHERE workspace_revision != ?1 AND workspace_revision != ?2",
-                params![key_with_yumeko, key_without_yumeko],
+                 WHERE workspace_revision NOT LIKE ?1 AND workspace_revision NOT LIKE ?2",
+                params![like_with_yumeko, like_without_yumeko],
             )?;
         }
         tx.commit()?;
@@ -578,6 +625,9 @@ impl SumiAgentMemoryStore {
                     if h.quantity <= 0.0 {
                         continue;
                     }
+                    let sym_up = h.symbol.trim().to_ascii_uppercase();
+                    let ro_meta = yumeko_ro_meta.get(&sym_up);
+                    let sleeve_ref = ro_meta.and_then(|(sl, _)| sl.as_deref());
                     let mut item = build_holding_shield_item(
                         h,
                         nav,
@@ -585,8 +635,9 @@ impl SumiAgentMemoryStore {
                         market_store,
                         as_of,
                         &y_eff_as_of,
+                        sleeve_ref,
                     );
-                    if let Some((sl, bk)) = yumeko_ro_meta.get(&item.symbol) {
+                    if let Some((sl, bk)) = ro_meta {
                         item.sleeve_style = sl.clone();
                         item.bctc_game_basket = bk.clone();
                         if let Some(s) = sl {
@@ -651,13 +702,9 @@ impl SumiAgentMemoryStore {
             });
         };
 
-        let nav = ws.nav_vnd.max(1.0);
+        let (nav, max_sym_pct) = normalize_effective_portfolio_nav_and_cap(&ws);
         let cash_ratio_pct = ((ws.cash_vnd / nav) * 100.0).clamp(0.0, 100.0);
         let min_cash_pct = ws.advisor_profile.min_cash_buffer_pct.clamp(0.0, 90.0);
-        let max_sym_pct = ws
-            .advisor_profile
-            .max_symbol_allocation_pct
-            .clamp(5.0, 100.0);
         let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 
         let (mut pit_effective_as_of, mut pit_holdings) = if as_of >= ws.as_of.as_str() {
@@ -699,6 +746,9 @@ impl SumiAgentMemoryStore {
             if h.quantity <= 0.0 {
                 continue;
             }
+            let sym_up = h.symbol.trim().to_ascii_uppercase();
+            let ro_meta = yumeko_ro_meta.get(&sym_up);
+            let sleeve_ref = ro_meta.and_then(|(sl, _)| sl.as_deref());
             let mut item = build_holding_shield_item(
                 h,
                 nav,
@@ -706,8 +756,9 @@ impl SumiAgentMemoryStore {
                 market_store,
                 as_of,
                 &pit_effective_as_of,
+                sleeve_ref,
             );
-            if let Some((sl, bk)) = yumeko_ro_meta.get(&item.symbol) {
+            if let Some((sl, bk)) = ro_meta {
                 item.sleeve_style = sl.clone();
                 item.bctc_game_basket = bk.clone();
                 if let Some(s) = sl {
@@ -785,7 +836,9 @@ impl SumiAgentMemoryStore {
     ) -> MemoryResult<PersonalForensicsFullReport> {
         let (rev_opt, _, tx_cnt) = self.last_synced_personal_meta()?;
         let cur_rev = rev_opt.clone().unwrap_or_else(|| "empty".to_owned());
-        let key_with_yumeko = build_forensics_cache_key(&cur_rev, true);
+        let candles_wm_opt = resolve_market_candles_watermark_as_of(market_store, as_of);
+        let prefix_with_yumeko = build_forensics_cache_key_prefix(&cur_rev, true);
+        let key_with_yumeko = build_forensics_cache_key(&cur_rev, true, candles_wm_opt.as_deref());
 
         let local_pit_bctc_ready = market_store
             .and_then(|st| st.count_pit_quarterly_fundamentals().ok())
@@ -794,18 +847,30 @@ impl SumiAgentMemoryStore {
         let has_any_safety_source = local_pit_bctc_ready
             || yumeko_bridge.is_some_and(yumeko_bridge_has_corporate_safety_rows);
         // 1. Always prefer an already-cached `has_yumeko_corp_safety=1` report first (so even unbridged callers keep `M08` consistency).
+        //    When `market_store.is_none()`, accept prefix match on `workspace_revision` so offline/unbridged callers reuse fresh cache.
         // 2. Accept a `has_yumeko_corp_safety=0` cache row ONLY when Yumeko corporate safety BCTC rows are genuinely unavailable.
         {
             let conn = self.connect()?;
             if sqlite_table_exists(&conn, "personal_forensics_cache")? {
-                if let Some(cached_json) = conn
-                    .query_row(
+                let cached_yumeko = if candles_wm_opt.is_some() {
+                    conn.query_row(
                         "SELECT report_json FROM personal_forensics_cache
                          WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
                         params![key_with_yumeko, as_of, tx_cnt as i64],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?
+                } else {
+                    let like_pat = format!("{prefix_with_yumeko}%");
+                    conn.query_row(
+                        "SELECT report_json FROM personal_forensics_cache
+                         WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
+                        params![like_pat, as_of, tx_cnt as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                };
+                if let Some(cached_json) = cached_yumeko
                     && let Ok(parsed) =
                         serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
                 {
@@ -813,15 +878,28 @@ impl SumiAgentMemoryStore {
                 }
 
                 if !has_any_safety_source {
-                    let key_without_yumeko = build_forensics_cache_key(&cur_rev, false);
-                    if let Some(cached_json) = conn
-                        .query_row(
+                    let prefix_without_yumeko = build_forensics_cache_key_prefix(&cur_rev, false);
+                    let key_without_yumeko =
+                        build_forensics_cache_key(&cur_rev, false, candles_wm_opt.as_deref());
+                    let cached_no_yumeko = if candles_wm_opt.is_some() {
+                        conn.query_row(
                             "SELECT report_json FROM personal_forensics_cache
                              WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
                             params![key_without_yumeko, as_of, tx_cnt as i64],
                             |r| r.get::<_, String>(0),
                         )
                         .optional()?
+                    } else {
+                        let like_pat = format!("{prefix_without_yumeko}%");
+                        conn.query_row(
+                            "SELECT report_json FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![like_pat, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    };
+                    if let Some(cached_json) = cached_no_yumeko
                         && let Ok(parsed) =
                             serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
                     {
@@ -857,6 +935,7 @@ impl SumiAgentMemoryStore {
             // Never pass `ws.contributions` when evaluating an earlier `as_of < ws.as_of`
             // so future 2025/2026 gains/dividends cannot leak backward into 2021..2023 campaigns!
             let mut current_holding_quantities = BTreeMap::new();
+            let mut current_holding_prices_vnd = BTreeMap::new();
             if as_of >= ws.as_of.as_str() {
                 for c in &ws.contributions {
                     contributions.push(ForensicSymbolContributionInput {
@@ -869,23 +948,37 @@ impl SumiAgentMemoryStore {
                 }
                 for h in &ws.holdings {
                     if h.quantity > 0.0 {
-                        current_holding_quantities
-                            .insert(h.symbol.trim().to_ascii_uppercase(), h.quantity);
+                        let sym_up = h.symbol.trim().to_ascii_uppercase();
+                        current_holding_quantities.insert(sym_up.clone(), h.quantity);
+                        if h.market_price_vnd > 0.0 {
+                            current_holding_prices_vnd.insert(sym_up, h.market_price_vnd);
+                        }
                     }
                 }
             }
+            let as_of_year = parse_iso_ymd_days(as_of).map_or(2026, |(y, _, _, _)| y);
+            let mut annual_nav_by_year = BTreeMap::new();
+            for row in &ws.annual_table {
+                if row.year <= as_of_year
+                    && let Some(y_nav) = row
+                        .nav_open_vnd
+                        .or(row.nav_end_vnd)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    annual_nav_by_year.insert(row.year, y_nav);
+                }
+            }
+            let (eff_nav, eff_max_sym_pct) = normalize_effective_portfolio_nav_and_cap(ws);
             policy = ForensicAdvisorPolicy {
-                reference_nav_vnd: ws
-                    .advisor_profile
-                    .nav_vnd
-                    .unwrap_or(ws.nav_vnd)
-                    .max(100_000_000.0),
-                max_symbol_allocation_pct: ws.advisor_profile.max_symbol_allocation_pct,
+                reference_nav_vnd: eff_nav.max(100_000_000.0),
+                max_symbol_allocation_pct: eff_max_sym_pct,
                 min_cash_buffer_pct: ws.advisor_profile.min_cash_buffer_pct,
                 staged_order_fraction: ws.advisor_profile.staged_order_fraction,
                 averaging_down_policy: ws.advisor_profile.averaging_down_policy.clone(),
                 current_holding_quantities,
-                ..ForensicAdvisorPolicy::default()
+                current_holding_prices_vnd,
+                opening_date: ws.opening_date.clone(),
+                annual_nav_by_year,
             };
         }
 
@@ -992,9 +1085,25 @@ impl SumiAgentMemoryStore {
                         .map(|b| b.to_core_candle(Interval::D1))
                         .collect()
                 };
-                let corp_safe = corp_safety_map
-                    .get(sym)
-                    .is_none_or(|audit| !audit.data_available || audit.allow_swing_trading);
+                let corp_safe = corp_safety_map.get(sym).is_none_or(|audit| {
+                    !audit.data_available
+                        || audit.forensic_tier == "exempt_financial"
+                        || audit.allow_swing_trading
+                });
+                if let Some(ws) = &ws_opt
+                    && as_of >= ws.as_of.as_str()
+                    && policy.current_holding_quantities.contains_key(sym)
+                    && let Some(last_u) = unadj_bars.iter().rfind(|b| {
+                        let d = candle_ymd_string(b.timestamp.div_euclid(1_000));
+                        d.as_str() <= as_of && b.close > 0.0
+                    })
+                    && candle_ymd_string(last_u.timestamp.div_euclid(1_000)).as_str()
+                        > ws.as_of.as_str()
+                {
+                    policy
+                        .current_holding_prices_vnd
+                        .insert(sym.clone(), last_u.close);
+                }
 
                 market_series.push(ForensicSymbolMarketSeries {
                     symbol: sym.clone(),
@@ -1021,10 +1130,13 @@ impl SumiAgentMemoryStore {
         );
 
         // `[N3]` Never persist a cache entry when caller omitted `yumeko_bridge` (`yumeko_bridge.is_none()`),
-        // and even when `yumeko_bridge` is provided without an available Yumeko DB (`has_yumeko_corp_safety == false`),
-        // NEVER overwrite an existing `has_yumeko_corp_safety=1` entry for the current `workspace_revision`!
-        let effective_cache_write =
-            allow_cache_write && (local_pit_bctc_ready || yumeko_bridge.is_some());
+        // never overwrite live `personal_forensics_cache (id=1)` or `agent_lessons` during historical/Replay
+        // `as_of < ws.as_of` queries, and even when `yumeko_bridge` is provided without an available Yumeko DB
+        // (`has_yumeko_corp_safety == false`), NEVER overwrite an existing `has_yumeko_corp_safety=1` entry!
+        let is_live_or_newer_as_of = ws_opt.as_ref().is_none_or(|ws| as_of >= ws.as_of.as_str());
+        let effective_cache_write = allow_cache_write
+            && is_live_or_newer_as_of
+            && (local_pit_bctc_ready || yumeko_bridge.is_some());
         if effective_cache_write
             && !self.is_readonly()
             && market_store.is_some()
@@ -1032,8 +1144,12 @@ impl SumiAgentMemoryStore {
             && let Ok(conn) = self.connect()
             && sqlite_table_exists(&conn, "personal_forensics_cache").unwrap_or(false)
         {
-            let write_cache_key = build_forensics_cache_key(&cur_rev, has_yumeko_corp_safety);
-            let protected_yumeko_key = build_forensics_cache_key(&cur_rev, true);
+            let write_cache_key = build_forensics_cache_key(
+                &cur_rev,
+                has_yumeko_corp_safety,
+                candles_wm_opt.as_deref(),
+            );
+            let protected_yumeko_like = format!("{prefix_with_yumeko}%");
             let _ = conn.execute(
                 "INSERT INTO personal_forensics_cache (
                     id, workspace_revision, as_of, tx_count, computed_at_ms, report_json
@@ -1045,7 +1161,7 @@ impl SumiAgentMemoryStore {
                     computed_at_ms     = excluded.computed_at_ms,
                     report_json        = excluded.report_json
                  WHERE ?6 != 0
-                    OR personal_forensics_cache.workspace_revision != ?7",
+                    OR personal_forensics_cache.workspace_revision NOT LIKE ?7",
                 params![
                     write_cache_key,
                     as_of,
@@ -1053,9 +1169,15 @@ impl SumiAgentMemoryStore {
                     Utc::now().timestamp_millis(),
                     json_str,
                     i32::from(has_yumeko_corp_safety),
-                    protected_yumeko_key,
+                    protected_yumeko_like,
                 ],
             );
+        }
+        if effective_cache_write
+            && !self.is_readonly()
+            && ws_opt.as_ref().is_some_and(|ws| as_of >= ws.as_of.as_str())
+        {
+            self.distill_forensic_v4_lessons(&report, as_of);
         }
 
         Ok(report)
@@ -1187,18 +1309,17 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     };
     let mut policy = ws_opt
         .as_ref()
-        .map(|ws| ForensicAdvisorPolicy {
-            reference_nav_vnd: ws
-                .advisor_profile
-                .nav_vnd
-                .unwrap_or(ws.nav_vnd)
-                .max(100_000_000.0),
-            max_symbol_allocation_pct: ws.advisor_profile.max_symbol_allocation_pct,
-            min_cash_buffer_pct: ws.advisor_profile.min_cash_buffer_pct,
-            staged_order_fraction: ws.advisor_profile.staged_order_fraction,
-            averaging_down_policy: ws.advisor_profile.averaging_down_policy.clone(),
-            current_holding_quantities: BTreeMap::new(),
-            ..ForensicAdvisorPolicy::default()
+        .map(|ws| {
+            let (eff_nav, eff_max_sym_pct) = normalize_effective_portfolio_nav_and_cap(ws);
+            ForensicAdvisorPolicy {
+                reference_nav_vnd: eff_nav.max(100_000_000.0),
+                max_symbol_allocation_pct: eff_max_sym_pct,
+                min_cash_buffer_pct: ws.advisor_profile.min_cash_buffer_pct,
+                staged_order_fraction: ws.advisor_profile.staged_order_fraction,
+                averaging_down_policy: ws.advisor_profile.averaging_down_policy.clone(),
+                current_holding_quantities: BTreeMap::new(),
+                ..ForensicAdvisorPolicy::default()
+            }
         })
         .unwrap_or_default();
 
@@ -1256,9 +1377,46 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let mut medio_downtrend = false;
     let mut is_bo_cung = false;
     let mut prior_20d_high_unadj_vnd: Option<f64> = None;
+    let mut slot_gearbox_max: Option<u8> = None;
+    let mut vnindex_below_sma50 = false;
+    let mut native_bb_state: Option<String> = None;
+    let mut native_bb_fomo_veto = false;
+    let mut cycle_node: Option<u8> = None;
+    let mut vp60_val_vnd: Option<f64> = None;
+    let mut vp60_next_hvn_vnd: Option<f64> = None;
+    let mut vp60_causal_rr: Option<f64> = None;
 
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+        for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
+            if let Ok(vni_sk) = SymbolKey::parse(cand_vni)
+                && let Ok(page) = st.query_bars(
+                    &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                    BarQueryMode::Init,
+                    250,
+                )
+            {
+                let vni_c: Vec<_> = page
+                    .bars
+                    .into_iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
+                    .collect();
+                if vni_c.len() >= 50 {
+                    let gb = sumi_core::indicators::compute_causal_market_slot_gearbox(
+                        Some(&vni_c),
+                        None,
+                    );
+                    slot_gearbox_max = if nine_ball_ceiling.trim() == "0/3" {
+                        Some(0)
+                    } else {
+                        Some(gb.max_slots)
+                    };
+                    vnindex_below_sma50 = !gb.vni_above_sma50;
+                    break;
+                }
+            }
+        }
         let mut splits_candles: Vec<_> =
             query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Splits, 5_000)
                 .into_iter()
@@ -1283,23 +1441,29 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 is_bo_cung = detect_bo_cung_volume_painting(&splits_candles).0;
             }
             let last_splits = splits_candles.last().map_or(0.0, |c| c.close);
+            let k_prelim = sumi_core::forensics::causal_same_day_split_factor_k(
+                &splits_candles,
+                &unadj_candles,
+                cutoff_days,
+            );
             let last_unadj = unadj_candles
                 .last()
+                .filter(|u| {
+                    let du = candle_ict_civil_days(u.timestamp);
+                    let ds = splits_candles
+                        .last()
+                        .map_or(du, |s| candle_ict_civil_days(s.timestamp));
+                    u.close > 0.0 && (ds - du).abs() <= 5
+                })
                 .map(|c| c.close)
-                .filter(|&v| v > 0.0)
-                .unwrap_or(last_splits);
+                .unwrap_or_else(|| {
+                    if k_prelim > 1e-6 {
+                        last_splits / k_prelim
+                    } else {
+                        last_splits
+                    }
+                });
             raw_unadj_px = Some(last_unadj);
-
-            let k_prelim = if last_splits > 1e-6 && last_unadj > 1e-6 {
-                let r = last_splits / last_unadj;
-                if r.is_finite() && (0.01..=20.0).contains(&r) {
-                    r
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            };
 
             if resolved_entry_vnd <= 0.0 {
                 resolved_entry_vnd = last_unadj;
@@ -1354,6 +1518,55 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 .map(|kl_s| kl_s / dp.split_factor_k.max(1e-6));
             in_no_mans_land = dp.in_no_mans_land;
             medio_downtrend = dp.medio_trend == MedioTrendState::Downtrend;
+            if series.splits_candles.len() >= 35 {
+                let raw_opt = (!series.unadjusted_candles.is_empty())
+                    .then_some(series.unadjusted_candles.as_slice());
+                let nbb = sumi_core::indicators::compute_sumi_native_bb_v41(
+                    &series.splits_candles,
+                    raw_opt,
+                );
+                if let Some(last_bb) = nbb.bars.last() {
+                    native_bb_fomo_veto =
+                        last_bb.mpicp_v4 >= sumi_core::indicators::NATIVE_BB_V41_FOMO_VETO_MPICP;
+                    native_bb_state = Some(
+                        match last_bb.bb_status {
+                            sumi_core::indicators::QmvBbStatus::TienKhoe => "TienKhoe",
+                            sumi_core::indicators::QmvBbStatus::TienDuyTri => "TienDuyTri",
+                            sumi_core::indicators::QmvBbStatus::TienBaoHoa => "TienBaoHoa",
+                            sumi_core::indicators::QmvBbStatus::TienYeu => "TienYeu",
+                        }
+                        .to_owned(),
+                    );
+                }
+                let cyc =
+                    sumi_core::indicators::compute_qmv_smart_money_cycle(&series.splits_candles);
+                if let Some(last_cyc) = cyc.last() {
+                    cycle_node = Some(last_cyc.node_number);
+                }
+                let last_idx = series.splits_candles.len() - 1;
+                let vp60 = sumi_core::indicators::compute_causal_rolling_vp60_at(
+                    &series.splits_candles,
+                    last_idx,
+                );
+                if vp60.valid {
+                    let k_ref = split_k_at_as_of.max(1e-6);
+                    if vp60.val_price > 0.0 {
+                        vp60_val_vnd = Some(vp60.val_price / k_ref);
+                    }
+                    if let Some(hvn_s) = vp60.next_hvn_above {
+                        let hvn_vnd = hvn_s / k_ref;
+                        vp60_next_hvn_vnd = Some(hvn_vnd);
+                        let eff_sl_vnd = resolved_sl_vnd
+                            .or(keylevel_vnd)
+                            .unwrap_or(resolved_entry_vnd * 0.94);
+                        if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
+                            let risk_vnd =
+                                (resolved_entry_vnd - eff_sl_vnd).max(resolved_entry_vnd * 0.025);
+                            vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
+                        }
+                    }
+                }
+            }
             if series.unadjusted_candles.len() >= 5 {
                 let end_idx = series.unadjusted_candles.len();
                 let start_idx = end_idx.saturating_sub(21);
@@ -1493,15 +1706,64 @@ pub fn evaluate_pretrade_guard_with_optional_store(
             sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of)).ok()
         })
         .filter(|a| a.data_available);
-    let corporate_safe = standalone_audit
-        .or_else(|| {
-            yumeko_bridge
-                .filter(|b| b.is_available())
-                .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
-        })
-        .is_none_or(|audit| !audit.data_available || audit.allow_swing_trading);
+    let corp_audit_opt = standalone_audit.or_else(|| {
+        yumeko_bridge
+            .filter(|b| b.is_available())
+            .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
+    });
+    let beneish_manipulation_risk = corp_audit_opt.as_ref().is_some_and(|audit| {
+        audit.data_available
+            && audit.forensic_tier != "exempt_financial"
+            && audit.beneish.m_score.is_some_and(|m| m > -1.78)
+    });
+    let corporate_safe = corp_audit_opt.as_ref().is_none_or(|audit| {
+        !audit.data_available
+            || audit.forensic_tier == "exempt_financial"
+            || audit.allow_swing_trading
+    });
 
-    let fp_opt = forensics_rep_opt.map(|r| r.fingerprint);
+    let mut recent_winner_sold_within_3d: Option<String> = None;
+    let mut recent_same_symbol_closed_within_2d: Option<String> = None;
+    if let (Some(rep), Some((_, _, _, cur_d))) = (&forensics_rep_opt, parse_iso_ymd_days(as_of)) {
+        for c in &rep.campaigns {
+            if c.is_administrative_seeded {
+                continue;
+            }
+            if c.symbol.eq_ignore_ascii_case(&bare)
+                && c.status == "closed"
+                && recent_same_symbol_closed_within_2d.is_none()
+                && let Some(ex_dt) = &c.exit_date
+                && parse_iso_ymd_days(ex_dt)
+                    .is_some_and(|(_, _, _, ed)| cur_d >= ed && cur_d - ed <= 2)
+                && (c.realized_net_pnl_vnd < 0.0
+                    || c.mistake_codes
+                        .contains(&PersonalMistakeCode::M05DispositionEarlyExit))
+            {
+                recent_same_symbol_closed_within_2d = Some(format!(
+                    "{} (vừa tất toán ngày {ex_dt}, PnL {:+.1}tr)",
+                    c.symbol,
+                    c.realized_net_pnl_vnd / 1_000_000.0
+                ));
+            }
+            if !c.symbol.eq_ignore_ascii_case(&bare)
+                && recent_winner_sold_within_3d.is_none()
+                && (c.realized_net_pnl_vnd > 0.0 || c.realized_partial_pnl_vnd > 0.0)
+            {
+                for leg in &c.legs {
+                    if leg.order_side == "SELL"
+                        && parse_iso_ymd_days(&leg.trade_date)
+                            .is_some_and(|(_, _, _, ld)| cur_d >= ld && cur_d - ld <= 3)
+                    {
+                        recent_winner_sold_within_3d =
+                            Some(format!("{} (bán ngày {})", c.symbol, leg.trade_date));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let fp_opt = forensics_rep_opt.as_ref().map(|r| &r.fingerprint);
 
     let cand = PreTradeCandidateInput {
         symbol: bare,
@@ -1526,10 +1788,30 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         in_no_mans_land,
         medio_downtrend,
         current_month_fill_count: month_fills,
-        ..PreTradeCandidateInput::default()
+        slot_gearbox_max,
+        vnindex_below_sma50,
+        native_bb_state,
+        native_bb_fomo_veto,
+        cycle_node,
+        vp60_val_vnd,
+        vp60_next_hvn_vnd,
+        vp60_causal_rr,
+        beneish_manipulation_risk,
+        recent_winner_sold_within_3d,
+        recent_same_symbol_closed_within_2d,
+        has_custom_max_position_override: overrides.max_position_pct.is_some(),
     };
 
-    let mut verdict = evaluate_pretrade_deja_vu_guard(&cand, &policy, fp_opt.as_ref());
+    let mut verdict = evaluate_pretrade_deja_vu_guard(&cand, &policy, fp_opt);
+    if let Some(ref rep) = forensics_rep_opt {
+        verdict.matched_symbol_past_losses =
+            sumi_core::forensics::extract_matched_symbol_past_losses(
+                &rep.campaigns,
+                &cand.symbol,
+                as_of,
+                3,
+            );
+    }
 
     if cand.side.trim().eq_ignore_ascii_case("BUY") {
         let sumi_dir_opt = mem_opt.and_then(|m| m.brain_dir.parent());
@@ -1735,12 +2017,8 @@ fn build_holding_shield_item(
     market_store: Option<&SqliteMarketStore>,
     as_of: &str,
     ws_as_of: &str,
+    sleeve_style: Option<&str>,
 ) -> RealHoldingShieldItemDto {
-    let nav_weight_pct = h
-        .nav_weight_pct
-        .unwrap_or_else(|| (h.market_value_vnd / nav_vnd.max(1.0)) * 100.0);
-    let exceeds_max_weight_cap = nav_weight_pct > max_sym_pct + 0.25;
-
     let mut cur_px = h.market_price_vnd;
     let mut repriced_from_store = false;
     let mut close_splits_opt: Option<f64> = None;
@@ -1783,21 +2061,25 @@ fn build_holding_shield_item(
 
         if let Some(last_s) = splits.last() {
             close_splits_opt = Some(last_s.close);
-            let last_u = unadj.last().map_or(last_s.close, |u| u.close);
+            let k =
+                sumi_core::forensics::causal_same_day_split_factor_k(&splits, &unadj, cutoff_days);
+            let ds = candle_ict_civil_days(last_s.timestamp);
+            let last_u = unadj
+                .last()
+                .filter(|u| u.close > 0.0 && (ds - candle_ict_civil_days(u.timestamp)).abs() <= 5)
+                .map(|u| u.close)
+                .unwrap_or_else(|| {
+                    if k > 1e-6 {
+                        last_s.close / k
+                    } else {
+                        last_s.close
+                    }
+                });
             let bar_dt = candle_ymd_string(last_s.timestamp);
-            if cur_px <= 0.0
-                || (!unadj.is_empty()
-                    && last_u > 0.0
-                    && (as_of < ws_as_of || bar_dt.as_str() > ws_as_of))
-            {
+            if cur_px <= 0.0 || (last_u > 0.0 && (as_of < ws_as_of || bar_dt.as_str() > ws_as_of)) {
                 cur_px = last_u;
                 repriced_from_store = true;
             }
-            let k = if last_u > 1e-6 {
-                (last_s.close / last_u).clamp(0.05, 20.0)
-            } else {
-                1.0
-            };
             split_factor_k_opt = Some(k);
             let closes: Vec<f64> = splits.iter().map(|c| c.close).collect();
             sma20_vnd_opt = compute_sma_slices(&closes, 20)
@@ -1818,6 +2100,14 @@ fn build_holding_shield_item(
                 .or_else(|| sma50_vnd_opt.map(|m| m * 0.97));
         }
     }
+
+    let eff_market_value_vnd = if repriced_from_store || h.market_value_vnd <= 0.0 {
+        cur_px * h.quantity
+    } else {
+        h.market_value_vnd
+    };
+    let nav_weight_pct = (eff_market_value_vnd / nav_vnd.max(1.0)) * 100.0;
+    let exceeds_max_weight_cap = nav_weight_pct > max_sym_pct + 0.05;
 
     let unrl_pnl_vnd = if repriced_from_store {
         (cur_px - h.avg_cost_vnd) * h.quantity
@@ -1843,6 +2133,11 @@ fn build_holding_shield_item(
     let dist_to_sl_pct = kl_vnd_opt
         .filter(|&kl| kl > 0.0 && cur_px > 0.0)
         .map(|kl| ((cur_px - kl) / kl) * 100.0);
+    let has_sellable = h.sellable_qty.unwrap_or(h.quantity) > 0.0;
+    let mech_sl6_px = h.avg_cost_vnd * 0.94;
+    let breached_mech_sl6 =
+        has_sellable && h.avg_cost_vnd > 0.0 && cur_px > 0.0 && cur_px <= mech_sl6_px;
+    let is_core_fundamental = sleeve_style.is_some_and(|s| s == "core_fundamental");
 
     let (shield_stance, mut shield_note_vi) = if let Some(d_sl) = dist_to_sl_pct
         && d_sl < 0.0
@@ -1856,6 +2151,13 @@ fn build_holding_shield_item(
                 d_sl
             ),
         )
+    } else if breached_mech_sl6 {
+        (
+            "VI_PHAM_SL_CAT_1_2".to_owned(),
+            format!(
+                "Vị thế khả dụng đã chạm ngưỡng cắt lỗ cơ học -6.0% ({unrl_pnl_pct:.1}%, giá {cur_px:.0}đ <= {mech_sl6_px:.0}đ) -> Kỷ luật Cắt cứu hộ tối thiểu 1/2 phần hàng đã về!"
+            ),
+        )
     } else if let Some(d_sl) = dist_to_sl_pct
         && d_sl <= 2.2
     {
@@ -1867,19 +2169,29 @@ fn build_holding_shield_item(
                 d_sl
             ),
         )
-    } else if unrl_pnl_pct >= 28.0 {
+    } else if unrl_pnl_pct >= 24.0 {
+        let core_tail = if is_core_fundamental {
+            "giữ 50% Core bám SMA50 / định giá DN01"
+        } else {
+            "giữ 50% Core trượt theo SMA50"
+        };
+        let sma50_warn = if sma50_vnd_opt.is_some_and(|m50| cur_px < m50) {
+            " (Cảnh báo: giá đang chớm lùi dưới SMA50 — khóa lãi ngay!)"
+        } else {
+            ""
+        };
         (
             "CHOT_50_KHOA_LAI".to_owned(),
             format!(
-                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +24%) -> Xem xét chốt 50% khóa lãi, giữ 50% hàng lõi trượt theo SMA50."
+                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +24%) -> Chốt 50% thu tiền thật bỏ túi, {core_tail}.{sma50_warn}"
             ),
         )
-    } else if unrl_pnl_pct >= 18.0 {
+    } else if unrl_pnl_pct >= 12.0 {
+        let be_px = h.avg_cost_vnd * 1.006;
         (
             "DOI_SL_HOA_VON".to_owned(),
             format!(
-                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +18%) -> Nâng điểm chặn lỗ lên Hòa vốn ({:.0}đ), nuôi tiếp theo sóng.",
-                h.avg_cost_vnd
+                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +12%) -> Dời chặn lỗ toàn bộ vị thế lên Hòa vốn BE +0.6% ({be_px:.0}đ, đủ bù phí+thuế)."
             ),
         )
     } else {
@@ -1892,6 +2204,16 @@ fn build_holding_shield_item(
             ),
         )
     };
+
+    if exceeds_max_weight_cap {
+        shield_note_vi.push_str(&format!(
+            " | Vượt trần cứng {max_sym_pct:.1}% NAV ({nav_weight_pct:.1}%) — Cấm mua thêm, ưu tiên tỉa bớt về chuẩn Slot!"
+        ));
+    } else if nav_weight_pct > 12.55 {
+        shield_note_vi.push_str(&format!(
+            " | Tỷ trọng {nav_weight_pct:.1}% (> 1 Slot chuẩn 12.5%)."
+        ));
+    }
 
     if let Some(locked) = h.locked_t2_qty
         && locked > 0.0
@@ -1916,7 +2238,7 @@ fn build_holding_shield_item(
         bctc_game_basket: None,
         avg_cost_vnd: h.avg_cost_vnd,
         market_price_vnd: cur_px,
-        market_value_vnd: h.market_value_vnd,
+        market_value_vnd: eff_market_value_vnd,
         nav_weight_pct,
         exceeds_max_weight_cap,
         unrealized_pnl_vnd: unrl_pnl_vnd,
@@ -2138,13 +2460,65 @@ fn build_causal_vnindex_macro_map(
         };
 
         if used_dates.insert(dt.clone()) {
+            let pct20_opt =
+                breadth_opt.map(|(tot, a20, _)| (f64::from(a20) / f64::from(tot)) * 100.0);
+            let pct50_opt =
+                breadth_opt.map(|(tot, _, a50)| (f64::from(a50) / f64::from(tot)) * 100.0);
+            let gearbox = sumi_core::indicators::compute_causal_market_slot_gearbox(
+                Some(&candles[..=i]),
+                pct50_opt,
+            );
+            let eff_b20 = pct20_opt.unwrap_or(if c >= m20 { 58.0 } else { 32.0 });
+            let eff_b50 =
+                gearbox
+                    .pit_breadth_above_sma50_pct
+                    .unwrap_or(if c >= m50 { 56.0 } else { 34.0 });
+            let slope_5d = prev5_breadth_pct20.map_or(0.0, |p5| eff_b20 - p5);
+            let u7_div = recent_20d_high > 0.0
+                && closes[i.saturating_sub(5)].max(c) >= recent_20d_high * 0.97
+                && eff_b20 < 38.0
+                && slope_5d <= -12.0;
+            let sentiment = if guard_change {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::PostDistributionBullTrap
+            } else if eff_b20 < 18.0 && eff_b50 < 24.0 {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::ExtremePanicWashout
+            } else if c < m50 {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::BearishContraction
+            } else if eff_b20 >= 78.0 {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::OverheatedSaturation
+            } else if eff_b50 >= 55.0 {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::BroadExpansion
+            } else {
+                sumi_core::scanner::qmv_breadth::MarketSentimentState::HealthyAccumulation
+            };
+            let tac =
+                sumi_core::scanner::tactical_phase::classify_market_tactical_phase_from_inputs(
+                    sumi_core::scanner::tactical_phase::TacticalMacroInputs {
+                        gearbox,
+                        bbs20_pct: eff_b20,
+                        bbs50_pct: eff_b50,
+                        bbs200_pct: eff_b50,
+                        bbs20_slope_5d: slope_5d,
+                        dt1_inflow_pct: eff_b20,
+                        sentiment,
+                        index_breadth_divergence: u7_div,
+                        guard_change_red_alert: guard_change,
+                        post_distribution_bull_trap: guard_change && c >= m50,
+                    },
+                );
+            let eff_slots = if guard_change || ceiling == "0/3" {
+                0
+            } else {
+                gearbox.max_slots
+            };
             out.insert(
                 dt,
                 ForensicMacroDayState {
                     exposure_ceiling_code: ceiling.to_owned(),
                     guard_change_alert: guard_change,
                     vnindex_downtrend: c < m50 && m20 < m50,
-                    ..ForensicMacroDayState::default()
+                    slot_gearbox_max: Some(eff_slots),
+                    tactical_phase_num: Some(tac.phase_number),
                 },
             );
         }
@@ -2180,6 +2554,272 @@ fn resolve_companion_yumeko_bridge_for_memory_db(
         }
     }
     Some(YumekoReadOnlyBridge::discover_default())
+}
+
+impl SumiAgentMemoryStore {
+    /// Distills quantitative `forensic_v4_*` lessons into `agent_lessons` via `record_lesson()`
+    /// (passing all 4 `FinancialSkillsGuard::validate` filters, each with a distinct `pattern_tag`
+    /// so `search_pit_session_history` lineage deduplication never drops lessons).
+    fn distill_forensic_v4_lessons(&self, report: &PersonalForensicsFullReport, as_of: &str) {
+        if report.campaigns.is_empty() {
+            return;
+        }
+        let clamp_dt = |d: &str| -> String {
+            if d <= as_of {
+                d.to_owned()
+            } else {
+                as_of.to_owned()
+            }
+        };
+
+        let push_lesson = |lesson_id: String,
+                           symbol: Option<String>,
+                           pattern_tag: &str,
+                           created_date: String,
+                           resolved_date: String,
+                           markdown: String| {
+            let rec = crate::AgentLessonRecord {
+                lesson_id,
+                decision_id: None,
+                symbol,
+                pattern_tag: pattern_tag.to_owned(),
+                created_date: clamp_dt(&created_date),
+                resolved_date: clamp_dt(&resolved_date),
+                lesson_markdown: markdown,
+                status: "approved".to_owned(),
+            };
+            let _ = self.record_lesson(&rec);
+        };
+
+        // 1. Portfolio-level top mistake buckets (distinct `pattern_tag` per mistake code)
+        for bucket in report.fingerprint.top_mistakes.iter().take(6) {
+            let tag = match bucket.mistake_code {
+                PersonalMistakeCode::M01CounterRegimeBuy => "forensic_v4_m01_gearbox",
+                PersonalMistakeCode::M02FomoChase => "forensic_v4_m02_vp60_hvn",
+                PersonalMistakeCode::M03AveragingDownLoser => "forensic_v4_m03_averaging_down",
+                PersonalMistakeCode::M04BagholdingNoSl => "forensic_v4_m04_sl6_t5",
+                PersonalMistakeCode::M05DispositionEarlyExit => "forensic_v4_m05_early_exit",
+                PersonalMistakeCode::M06PrematureFallingKnife => "forensic_v4_m06_quarantine_node7",
+                PersonalMistakeCode::M07BulltrapT25Breakout => "forensic_v4_m07_breakout_base",
+                PersonalMistakeCode::M08PennyBoCungCorpRisk => "forensic_v4_m08_forensic_bctc",
+                PersonalMistakeCode::M09OversizedSingleBet => "forensic_v4_m09_slot_cap",
+                PersonalMistakeCode::M10OvertradingChurn => "forensic_v4_m10_churn_revenge",
+            };
+            let ev_dt = bucket
+                .most_recent_date
+                .as_deref()
+                .unwrap_or(as_of)
+                .to_owned();
+            let ex_sym = bucket.most_recent_symbol.as_deref().unwrap_or("danh mục");
+            let rule_note = match bucket.mistake_code {
+                PersonalMistakeCode::M09OversizedSingleBet => {
+                    "Kỷ luật Sumi v4.3.1: Giới hạn quy mô 1 Slot chuẩn ở mức 12.5% và trần cứng đơn lẻ 20.0% tính trên tổng giá trị ròng."
+                }
+                PersonalMistakeCode::M03AveragingDownLoser => {
+                    "Kỷ luật Sumi v4.3.1: Tuyệt đối cấm cưa chân bàn vị thế âm hoặc lấy tiền chốt mã khỏe trên SMA50 đem nuôi mã yếu dưới SMA50."
+                }
+                PersonalMistakeCode::M04BagholdingNoSl => {
+                    "Kỷ luật Sumi v4.3.1: Chặn lỗ cơ học -6.0% trên phần khả dụng, kiểm tra Time-Stop T+5 và dời hòa vốn +0.6% ngay khi lãi nổi chạm +12.0%."
+                }
+                PersonalMistakeCode::M02FomoChase => {
+                    "Kỷ luật Sumi v4.3.1: Tránh rướn giá khi Tiền Bão Hòa xa SMA20 hoặc sát dưới tường cung VP60 HVN có tỷ lệ lợi nhuận trên rủi ro dưới 1.2."
+                }
+                PersonalMistakeCode::M01CounterRegimeBuy => {
+                    "Kỷ luật Sumi v4.3.1: Khi Đồng hồ Hộp số Vốn khóa 0 Slot (Pha 5 hoặc VNINDEX dưới SMA50), đứng ngoài bảo toàn tiền mặt."
+                }
+                PersonalMistakeCode::M06PrematureFallingKnife => {
+                    "Kỷ luật Sumi v4.3.1: Không bắt đáy sớm trong Nút 6-7 tái phân phối hoặc dưới biên VP60 VAL khi cấu trúc chưa xác nhận đảo chiều."
+                }
+                PersonalMistakeCode::M10OvertradingChurn => {
+                    "Kỷ luật Sumi v4.3.1: Giới hạn tối đa 10 lần khớp lệnh chất lượng mỗi tháng và nghỉ tĩnh tâm 48 giờ sau khi đóng chiến dịch thua lỗ."
+                }
+                _ => "Kỷ luật Sumi v4.3.1: Tuân thủ trọn vẹn danh sách kiểm tra trước giao dịch.",
+            };
+            let md = format!(
+                "Gương soi thực chứng {} ({}): Ghi nhận {} chiến dịch vi phạm ({} chiến dịch âm, tổng học phí -{:.2} triệu VND, ví dụ gần nhất tại mã {}). {}",
+                bucket.short_code,
+                bucket.title_vi,
+                bucket.campaign_count,
+                bucket.losing_count,
+                bucket.financial_damage_vnd / 1_000_000.0,
+                ex_sym,
+                rule_note
+            );
+            push_lesson(
+                format!(
+                    "forensic_v4_bucket_{}",
+                    bucket.short_code.to_ascii_lowercase()
+                ),
+                None,
+                tag,
+                ev_dt.clone(),
+                ev_dt,
+                md,
+            );
+        }
+
+        // 2. Round-trip giveback aggregate lesson (`>= +12%` True Causal MFE turned negative)
+        let round_trips: Vec<_> = report
+            .campaigns
+            .iter()
+            .filter(|c| !c.is_administrative_seeded && c.is_round_trip_giveback)
+            .collect();
+        if !round_trips.is_empty() {
+            let latest_dt = round_trips
+                .iter()
+                .filter_map(|c| c.exit_date.as_deref().or(Some(c.entry_date.as_str())))
+                .max()
+                .unwrap_or(as_of)
+                .to_owned();
+            let names: Vec<String> = round_trips
+                .iter()
+                .take(5)
+                .map(|c| {
+                    format!(
+                        "{} (đỉnh lãi nổi +{:.1}tr -> kết thúc {:.1}tr)",
+                        c.symbol,
+                        c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                        c.realized_net_pnl_vnd / 1_000_000.0
+                    )
+                })
+                .collect();
+            let md = format!(
+                "Hồ sơ đi tàu lượn chuyển lãi thành lỗ ({} chiến dịch): {}. Quy tắc bắt buộc Sumi v4.3.1: Khi đệm lãi nổi chạm +12.0% phải dời chặn lỗ lên Hòa vốn +0.6%, và khi chạm +24.0% thu 50% lợi nhuận về tiền mặt.",
+                round_trips.len(),
+                names.join("; ")
+            );
+            push_lesson(
+                "forensic_v4_portfolio_round_trip_giveback".to_owned(),
+                None,
+                "forensic_v4_m04_round_trip",
+                latest_dt.clone(),
+                latest_dt,
+                md,
+            );
+        }
+
+        // 3. "Cắt hoa tưới cỏ dại" aggregate lesson
+        let cut_flowers: Vec<_> = report
+            .campaigns
+            .iter()
+            .filter(|c| !c.is_administrative_seeded && c.is_cut_flowers_water_weeds)
+            .collect();
+        if !cut_flowers.is_empty() {
+            let latest_dt = cut_flowers
+                .iter()
+                .map(|c| c.entry_date.as_str())
+                .max()
+                .unwrap_or(as_of)
+                .to_owned();
+            let syms: Vec<&str> = cut_flowers
+                .iter()
+                .take(5)
+                .map(|c| c.symbol.as_str())
+                .collect();
+            let md = format!(
+                "Cảnh báo hành vi Cắt hoa tưới cỏ dại ({} chiến dịch: {}): Đóng sớm mã khỏe đang sinh lời trên SMA50 rồi trong 3 ngày chuyển vốn sang bồi thêm vị thế yếu dưới SMA50. Phải giữ phần lõi mã dẫn dắt và dừng hẳn việc nuôi mã gãy nền.",
+                cut_flowers.len(),
+                syms.join(", ")
+            );
+            push_lesson(
+                "forensic_v4_portfolio_cut_flowers".to_owned(),
+                None,
+                "forensic_v4_m03_cut_flowers",
+                latest_dt.clone(),
+                latest_dt,
+                md,
+            );
+        }
+
+        // 4. Per-symbol lessons for top losing / round-trip / lucky-quarantine campaigns (`symbol = Some("HOSE:VCI")`)
+        let mut sym_candidates: Vec<_> = report
+            .campaigns
+            .iter()
+            .filter(|c| {
+                !c.is_administrative_seeded
+                    && (c.is_round_trip_giveback
+                        || c.is_lucky_quarantine_win
+                        || c.realized_net_pnl_vnd <= -15_000_000.0)
+            })
+            .collect();
+        sym_candidates.sort_by(|a, b| {
+            b.is_round_trip_giveback
+                .cmp(&a.is_round_trip_giveback)
+                .then_with(|| a.realized_net_pnl_vnd.total_cmp(&b.realized_net_pnl_vnd))
+        });
+
+        let mut seen_sym_tags = BTreeSet::new();
+        for c in sym_candidates.into_iter().take(12) {
+            let canon = if c.canonical_ticker.contains(':') {
+                c.canonical_ticker.to_ascii_uppercase()
+            } else {
+                format!("HOSE:{}", c.symbol.to_ascii_uppercase())
+            };
+            let (ptag, md) = if c.is_lucky_quarantine_win {
+                (
+                    "forensic_v4_symbol_lucky_quarantine",
+                    format!(
+                        "Cách ly thống kê Nukida tại {} (mở ngày {}): Chiến dịch lãi +{:.2} triệu VND nhưng điểm vào nằm trong vùng Nút 6-7 tái phân phối / dưới biên VP60 VAL. Đây là kết quả may mắn sai quy tắc, tuyệt đối không dùng làm mẫu hình chuẩn để lặp lại.",
+                        canon,
+                        c.entry_date,
+                        c.realized_net_pnl_vnd / 1_000_000.0
+                    ),
+                )
+            } else if c.is_round_trip_giveback {
+                (
+                    "forensic_v4_symbol_round_trip",
+                    format!(
+                        "Vết xe đổ tàu lượn tại {} ({} -> {}): Chiến dịch từng đạt lãi nổi nhân quả +{:.1}% (+{:.2} triệu VND) nhưng không dời điểm bảo vệ hòa vốn +0.6% ở mốc +12%, dẫn tới đảo chiều lỗ ròng {:.2} triệu VND.",
+                        canon,
+                        c.entry_date,
+                        c.exit_date.as_deref().unwrap_or(as_of),
+                        c.mfe_pct,
+                        c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                        c.realized_net_pnl_vnd / 1_000_000.0
+                    ),
+                )
+            } else {
+                let codes: Vec<&str> = c.mistake_codes.iter().map(|m| m.short_code()).collect();
+                (
+                    "forensic_v4_symbol_loss_mirror",
+                    format!(
+                        "Tiền sử thua lỗ tại {} (mở ngày {}, đóng ngày {}): Lỗ ròng {:.2} triệu VND ({:.1}%), ghi nhận lỗi {}. Kiểm tra kỹ cấu trúc Keylevel, tường cung VP60 HVN và kỷ luật chặn lỗ -6.0% trước khi mở vị thế mới.",
+                        canon,
+                        c.entry_date,
+                        c.exit_date.as_deref().unwrap_or(as_of),
+                        c.realized_net_pnl_vnd / 1_000_000.0,
+                        c.realized_return_pct,
+                        if codes.is_empty() {
+                            "quản trị rủi ro".to_owned()
+                        } else {
+                            codes.join(", ")
+                        }
+                    ),
+                )
+            };
+            let dedup_k = format!("{canon}:{ptag}");
+            if !seen_sym_tags.insert(dedup_k) {
+                continue;
+            }
+            let res_dt = c
+                .exit_date
+                .as_deref()
+                .unwrap_or(c.entry_date.as_str())
+                .to_owned();
+            push_lesson(
+                format!(
+                    "forensic_v4_sym_{}_{}",
+                    c.symbol.to_ascii_lowercase(),
+                    ptag.strip_prefix("forensic_v4_symbol_").unwrap_or(ptag)
+                ),
+                Some(canon),
+                ptag,
+                c.entry_date.clone(),
+                res_dt,
+                md,
+            );
+        }
+    }
 }
 
 fn dm01_holdings_to_real_holding_items(
@@ -2381,9 +3021,10 @@ mod tests {
             "Yumeko BCTC unsafe COOK campaign MUST be tagged M08 even after prior no-Yumeko / empty-Yumeko runs!"
         );
 
-        let expected_yumeko_key = format!(
-            "rev_n3_m08|{PERSONAL_FORENSICS_CACHE_ENGINE_VERSION}|has_yumeko_corp_safety=1"
-        );
+        let expected_wm = resolve_market_candles_watermark_as_of(Some(&mkt), "2026-06-01");
+        assert!(expected_wm.is_some());
+        let expected_yumeko_key =
+            build_forensics_cache_key("rev_n3_m08", true, expected_wm.as_deref());
         let cached_rev_after_yumeko: String = mem
             .connect()
             .unwrap()
@@ -2394,6 +3035,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cached_rev_after_yumeko, expected_yumeko_key);
+
+        // 2b. Unbridged + no-market-store call (`None, None`) MUST hit the prefix-matched protected cache!
+        let rep_no_store_no_bridge = mem
+            .compute_personal_forensics(None, None, "2026-06-01", false)
+            .unwrap();
+        assert!(
+            rep_no_store_no_bridge.campaigns[0]
+                .mistake_codes
+                .iter()
+                .any(|m| m.short_code() == "M08"),
+            "Prefix fallback when market_store.is_none() must preserve cached M08 report!"
+        );
 
         // 3. Subsequent calls with `None` or `absent_bridge` (`allow_cache_write = true`) MUST BOTH preserve
         // `has_yumeko_corp_safety=1` in SQLite AND serve the cached `M08`-enriched report consistently!
@@ -2932,6 +3585,241 @@ mod tests {
                 .iter()
                 .any(|w| w.warning_message_vi.contains("[Kế hoạch Tuần")),
             "PIT gate must not apply future 2026-12-18 weekly plan on 2026-12-15!"
+        );
+    }
+
+    #[test]
+    fn forensics_v43_shield_tiers_guarded_lessons_recall_and_replay_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain"), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+        let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+
+        // Seed 75 bars of HOSE:VCI so a buy at day 20 rallies +18% (> +12% round-trip threshold) and crashes to -10% at day 55
+        let vci_key = SymbolKey::new("HOSE", "VCI").unwrap();
+        let start_day = days_from_civil(2026, 1, 5);
+        let bars: Vec<OhlcvBar> = (0..75)
+            .map(|i| {
+                let ts_ms = (start_day + i) * 86_400_000;
+                let px = if i < 20 {
+                    30_000.0
+                } else if i <= 35 {
+                    30_000.0 + ((i - 20) as f64) * 400.0 // reaches 36_000 (+20% MFE!)
+                } else {
+                    36_000.0 - ((i - 35) as f64) * 450.0 // drops below 27_000 (-10%)
+                };
+                OhlcvBar::new(ts_ms, px, px + 300.0, px - 300.0, px, 1_500_000.0)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&vci_key, Interval::D1, adj),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+        let buy_dt = candle_ymd_string((start_day + 20) * 86_400);
+        let sell_dt = candle_ymd_string((start_day + 55) * 86_400);
+
+        // Legacy advisor_profile (`nav_vnd = 1B`, `max_symbol_allocation_pct = 25%`) MUST normalize to actual `ws.nav_vnd = 500M` & `20%`!
+        let mut ws = sample_workspace("rev_v43_test");
+        ws.as_of = "2026-06-01".to_owned();
+        ws.nav_vnd = 500_000_000.0;
+        ws.cash_vnd = 150_000_000.0;
+        ws.advisor_profile.nav_vnd = Some(1_000_000_000.0);
+        ws.advisor_profile.max_symbol_allocation_pct = 25.0;
+        ws.holdings = vec![
+            RealHoldingItemDto {
+                symbol: "VCB".to_owned(),
+                canonical_ticker: "HOSE:VCB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 1_200.0,
+                sellable_qty: Some(1_200.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 72_000.0,
+                cost_basis_vnd: 86_400_000.0,
+                market_price_vnd: 86_400.0, // +20.0% (>= +12% -> DOI_SL_HOA_VON) and 103.68M / 500M = 20.74% (> 20% cap!)
+                market_value_vnd: 103_680_000.0,
+                unrealized_pnl_vnd: Some(17_280_000.0),
+                unrealized_pnl_pct: Some(20.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(10.368), // stale 1B denominator from legacy profile
+            },
+            RealHoldingItemDto {
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 500.0,
+                sellable_qty: Some(500.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 100_000.0,
+                cost_basis_vnd: 50_000_000.0,
+                market_price_vnd: 126_000.0, // +26.0% (>= +24% -> CHOT_50_KHOA_LAI)
+                market_value_vnd: 63_000_000.0,
+                unrealized_pnl_vnd: Some(13_000_000.0),
+                unrealized_pnl_pct: Some(26.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+            RealHoldingItemDto {
+                symbol: "SSI".to_owned(),
+                canonical_ticker: "HOSE:SSI".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 1_000.0,
+                sellable_qty: Some(1_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 30_000.0,
+                cost_basis_vnd: 30_000_000.0,
+                market_price_vnd: 27_900.0, // -7.0% (<= -6.0% mech SL on sellable_qty -> VI_PHAM_SL_CAT_1_2)
+                market_value_vnd: 27_900_000.0,
+                unrealized_pnl_vnd: Some(-2_100_000.0),
+                unrealized_pnl_pct: Some(-7.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+        ];
+
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: vec![
+                RealBrokerTransactionRecord {
+                    tx_uid: "vci_buy_1".to_owned(),
+                    upstream_id: Some(10),
+                    trade_date: buy_dt,
+                    symbol: "VCI".to_owned(),
+                    canonical_ticker: "HOSE:VCI".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 4_000.0,
+                    price_vnd: 30_000.0, // 120M = 24% of 500M (> 20% M09!)
+                    gross_amount_vnd: 120_000_000.0,
+                    fee_vnd: 180_000.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "vci_sell_1".to_owned(),
+                    upstream_id: Some(11),
+                    trade_date: sell_dt,
+                    symbol: "VCI".to_owned(),
+                    canonical_ticker: "HOSE:VCI".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 4_000.0,
+                    price_vnd: 26_500.0,
+                    gross_amount_vnd: 106_000_000.0,
+                    fee_vnd: 159_000.0,
+                    tax_pit_vnd: 106_000.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+            ],
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // 1. Shield check: +12%, +24%, -6% mech SL, and 20.0% normalized cap on actual 500M NAV!
+        let shield = mem
+            .evaluate_personal_holding_shield(Some(&mkt), "2026-06-01")
+            .unwrap();
+        assert!((shield.max_symbol_allocation_pct - 20.0).abs() < 1e-6);
+        let vcb = shield.holdings.iter().find(|h| h.symbol == "VCB").unwrap();
+        assert_eq!(vcb.shield_stance, "DOI_SL_HOA_VON");
+        assert!(vcb.shield_note_vi.contains("BE +0.6%"));
+        assert!(vcb.exceeds_max_weight_cap);
+        assert!((vcb.nav_weight_pct - 20.736).abs() < 0.05);
+
+        let fpt = shield.holdings.iter().find(|h| h.symbol == "FPT").unwrap();
+        assert_eq!(fpt.shield_stance, "CHOT_50_KHOA_LAI");
+
+        let ssi = shield.holdings.iter().find(|h| h.symbol == "SSI").unwrap();
+        assert_eq!(ssi.shield_stance, "VI_PHAM_SL_CAT_1_2");
+
+        // 2. Forensics & guarded lesson distillation check
+        let rep = mem
+            .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2026-06-01", true)
+            .unwrap();
+        assert!(rep.campaigns[0].is_round_trip_giveback);
+
+        // Both `"HOSE:VCI"` and bare `"VCI"` MUST recall the VCI round-trip lesson + portfolio lessons!
+        let recall_full = mem
+            .recall_pit_memory(Some("HOSE:VCI"), "2026-06-01", 20)
+            .unwrap();
+        let recall_bare = mem
+            .recall_pit_memory(Some("VCI"), "2026-06-01", 20)
+            .unwrap();
+        assert!(
+            recall_full
+                .lessons
+                .iter()
+                .any(|l| l.symbol.as_deref() == Some("HOSE:VCI")),
+            "recall_pit_memory(HOSE:VCI) must match HOSE:VCI lesson!"
+        );
+        assert!(
+            recall_bare
+                .lessons
+                .iter()
+                .any(|l| l.symbol.as_deref() == Some("HOSE:VCI")),
+            "recall_pit_memory(VCI) must match HOSE:VCI lesson!"
+        );
+
+        // FTS5 `search_pit_session_history` must find >= 2 distinct portfolio lessons (0 lineage_key dedup loss!)
+        let fts_hits = mem
+            .search_pit_session_history("Kỷ luật Sumi", "2026-06-01", 10)
+            .unwrap();
+        assert!(
+            fts_hits.len() >= 2,
+            "Distinct pattern_tags must prevent lineage_key deduplication in search_pit_session_history, got {}",
+            fts_hits.len()
+        );
+
+        // 3. Pre-Trade Guard must attach `matched_symbol_past_losses` (`<= 3ms`)
+        let guard = mem
+            .evaluate_pretrade_guard_for_symbol(
+                Some(&mkt),
+                Some(&absent_bridge),
+                "HOSE:VCI",
+                "BUY",
+                Some(27_000.0),
+                Some(25_500.0),
+                Some(31_000.0),
+                Some(1_000.0),
+                "2/3",
+                false,
+                "2026-06-01",
+                false,
+            )
+            .unwrap();
+        assert_eq!(guard.matched_symbol_past_losses.len(), 1);
+        assert!(guard.matched_symbol_past_losses[0].is_round_trip_giveback);
+
+        // 4. Replay / historical query (`as_of = "2025-06-01" < ws.as_of`) even with `allow_cache_write = true`
+        // MUST NOT overwrite `personal_forensics_cache (id=1)` (`as_of = "2026-06-01"`)!
+        let _ = mem
+            .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2025-06-01", true)
+            .unwrap();
+        let cached_as_of: String = mem
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT as_of FROM personal_forensics_cache WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_as_of, "2026-06-01",
+            "Historical/Replay query must NEVER overwrite live personal_forensics_cache!"
         );
     }
 }

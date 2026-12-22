@@ -4798,6 +4798,27 @@ pub fn dispatch_agent_mcp_tool(
             )
             .map_err(|e| e.to_string())?;
 
+            let compact_past_losses: Vec<Value> = verdict
+                .matched_symbol_past_losses
+                .iter()
+                .take(3)
+                .map(|m| {
+                    json!({
+                        "campaignId": m.campaign_id,
+                        "symbol": m.symbol,
+                        "status": m.status,
+                        "entryDate": m.entry_date,
+                        "exitDate": m.exit_date,
+                        "realizedNetPnlVnd": m.realized_net_pnl_vnd.round(),
+                        "realizedReturnPct": (m.realized_return_pct * 100.0).round() / 100.0,
+                        "mfePct": (m.mfe_pct * 100.0).round() / 100.0,
+                        "peakUnrealizedPnlVnd": m.peak_unrealized_pnl_vnd.round(),
+                        "isRoundTripGiveback": m.is_round_trip_giveback,
+                        "mistakeCodes": m.mistake_codes,
+                    })
+                })
+                .collect();
+
             let mut out = json!({
                 "advisoryOnly": true,
                 "asOf": as_of,
@@ -4811,9 +4832,10 @@ pub fn dispatch_agent_mcp_tool(
                 "nineBallMaxHoldings": verdict.nine_ball_max_holdings,
                 "recommendedWaitPriceVnd": verdict.recommended_wait_price_vnd.map(f64::round),
                 "triggeredWarnings": verdict.triggered_warnings,
-                "bannerMarkdownVi": verdict.banner_markdown_vi,
+                "matchedSymbolPastLosses": compact_past_losses,
+                "bannerMarkdownVi": truncate_utf8_bytes_clean(&verdict.banner_markdown_vi, 1_400),
             });
-            shrink_inner_mcp_json(&mut out, "triggeredWarnings", 2_400);
+            shrink_pretrade_guard_mcp_json(&mut out, 3_600);
             out
         }
 
@@ -5039,6 +5061,62 @@ fn open_personal_memory_store(
         SumiAgentMemoryStore::open(mem_dir, None)
             .map(Some)
             .map_err(|e| e.to_string())
+    }
+}
+
+fn truncate_utf8_bytes_clean(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let target = max_bytes.saturating_sub(3);
+    let mut cut = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > target {
+            break;
+        }
+        cut = idx + ch.len_utf8();
+    }
+    format!("{}...", s[..cut].trim_end())
+}
+
+fn shrink_pretrade_guard_mcp_json(v: &mut Value, max_bytes: usize) {
+    while serde_json::to_string(v).map_or(0, |s| s.len()) > max_bytes {
+        if v.get("triggeredWarnings")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 2)
+            && let Some(arr) = v.get_mut("triggeredWarnings").and_then(Value::as_array_mut)
+        {
+            arr.pop();
+            continue;
+        }
+        if v.get("matchedSymbolPastLosses")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 1)
+            && let Some(arr) = v
+                .get_mut("matchedSymbolPastLosses")
+                .and_then(Value::as_array_mut)
+        {
+            arr.pop();
+            continue;
+        }
+        if let Some(cur_banner) = v
+            .get("bannerMarkdownVi")
+            .and_then(Value::as_str)
+            .filter(|b| b.len() > 420)
+            .map(|b| truncate_utf8_bytes_clean(b, (b.len() * 3) / 4))
+        {
+            v["bannerMarkdownVi"] = Value::String(cur_banner);
+            continue;
+        }
+        if v.get("triggeredWarnings")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 1)
+            && let Some(arr) = v.get_mut("triggeredWarnings").and_then(Value::as_array_mut)
+        {
+            arr.pop();
+            continue;
+        }
+        break;
     }
 }
 

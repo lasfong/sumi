@@ -2158,7 +2158,12 @@ pub fn reconstruct_pit_holdings_from_ledger_as_of(
     let unadj_close_map = market_store
         .and_then(|st| st.load_vn_unadjusted_close_map(cutoff_eod_ms).ok())
         .unwrap_or_default();
-    let ref_nav = ws.advisor_profile.nav_vnd.unwrap_or(ws.nav_vnd).max(1.0);
+    let ref_nav = if ws.nav_vnd > 0.0 {
+        ws.nav_vnd
+    } else {
+        ws.advisor_profile.nav_vnd.unwrap_or(1.0)
+    }
+    .max(1.0);
 
     let mut out = Vec::new();
     for acc in acc_map.into_values() {
@@ -3333,6 +3338,11 @@ async fn backfill_missing_historical_1d_candles(
             .or_insert_with(|| tx.trade_date.clone());
     }
 
+    let tail_req_ts_ms = NaiveDate::parse_from_str(workspace.as_of.trim(), "%Y-%m-%d")
+        .ok()
+        .and_then(|d| (d - TimeDelta::days(7)).and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp_millis());
+
     let mut backfilled = Vec::new();
     for (canon_tk, earliest_dt) in earliest_by_ticker {
         let Ok(sym_key) = SymbolKey::parse(&canon_tk) else {
@@ -3354,7 +3364,12 @@ async fn backfill_missing_historical_1d_candles(
             let needs_backfill = existing.len() < 60
                 || existing
                     .first()
-                    .is_none_or(|first_bar| first_bar.timestamp > req_ts_ms + 45 * 86_400_000);
+                    .is_none_or(|first_bar| first_bar.timestamp > req_ts_ms + 45 * 86_400_000)
+                || tail_req_ts_ms.is_some_and(|tail_ms| {
+                    existing
+                        .last()
+                        .is_none_or(|last_bar| last_bar.timestamp < tail_ms)
+                });
             if !needs_backfill {
                 continue;
             }

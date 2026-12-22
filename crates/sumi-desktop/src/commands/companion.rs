@@ -62,6 +62,77 @@ fn default_buy_side() -> String {
     "BUY".to_owned()
 }
 
+struct CompanionReplayGuardrail {
+    blind_locked: bool,
+    replay_active: bool,
+    replay_cursor_ict_ymd: Option<String>,
+}
+
+async fn inspect_companion_replay_guardrail(state: &AppState) -> CompanionReplayGuardrail {
+    let env_blind = std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let rg = state.replay.lock().await;
+    if let Some(rt) = rg.as_ref().filter(|rt| rt.controller.is_active()) {
+        let blind_unrevealed = rt
+            .blind_drill
+            .as_ref()
+            .is_some_and(|b| b.enabled && !b.revealed);
+        let idx = rt
+            .controller
+            .base_cursor_index
+            .min(rt.base_bars.len().saturating_sub(1));
+        let ts_ms = rt
+            .raw_base_bars
+            .as_ref()
+            .and_then(|raw| raw.get(idx))
+            .or_else(|| rt.base_bars.get(idx))
+            .map(|b| b.timestamp);
+        let cursor_ymd = ts_ms.map(|ms| {
+            utc_ms_to_ict_datetime(ms)
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+        CompanionReplayGuardrail {
+            blind_locked: env_blind || blind_unrevealed,
+            replay_active: true,
+            replay_cursor_ict_ymd: cursor_ymd,
+        }
+    } else {
+        CompanionReplayGuardrail {
+            blind_locked: env_blind,
+            replay_active: false,
+            replay_cursor_ict_ymd: None,
+        }
+    }
+}
+
+fn resolve_replay_clamped_as_of(
+    requested: Option<&str>,
+    guard: &CompanionReplayGuardrail,
+) -> String {
+    let req_clean = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match (req_clean, &guard.replay_cursor_ict_ymd) {
+        (Some(req), Some(cur)) => {
+            if req.as_str() <= cur.as_str() {
+                req
+            } else {
+                cur.clone()
+            }
+        }
+        (None, Some(cur)) => cur.clone(),
+        (Some(req), None) => req,
+        (None, None) => utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string(),
+    }
+}
+
 #[tauri::command]
 pub async fn companion_sync_real_portfolio_cmd(
     state: State<'_, AppState>,
@@ -129,6 +200,35 @@ pub async fn companion_get_real_portfolio_shield_cmd(
     state: State<'_, AppState>,
     as_of: Option<String>,
 ) -> DesktopResult<CompanionPortfolioOverviewDto> {
+    let guard = inspect_companion_replay_guardrail(&state).await;
+    if guard.blind_locked {
+        return Ok(CompanionPortfolioOverviewDto {
+            shield: RealPortfolioShieldReportDto {
+                synced: false,
+                workspace_revision: None,
+                as_of: "blind_locked".to_owned(),
+                nav_vnd: 0.0,
+                cash_vnd: 0.0,
+                cash_ratio_pct: 0.0,
+                min_cash_buffer_pct: 10.0,
+                max_symbol_allocation_pct: 20.0,
+                cash_buffer_ok: true,
+                borrowed_from_yumeko_vault: false,
+                synced_at_ms: None,
+                total_transactions_2021_2026: 0,
+                holdings: Vec::new(),
+                urgent_alert_count: 0,
+                summary_vi: "Đang ở chế độ Blind Dojo chưa lật đề — ẩn danh mục và dữ liệu định danh cá nhân 100% để chống lộ đáp án.".to_owned(),
+            },
+            workspace: None,
+            doraemi_connected: false,
+            has_personal_read_scope: false,
+            personal_scope_upgrade_required: false,
+            borrowed_from_yumeko_vault: false,
+        });
+    }
+    let eff_as_of = resolve_replay_clamped_as_of(as_of.as_deref(), &guard);
+    let replay_active = guard.replay_active;
     let doraemi_st = crate::sync::inspect_doraemi_transport_status();
     let data_dir = state.data_dir.clone();
     let mkt_db = state.market_store.path().to_path_buf();
@@ -136,24 +236,16 @@ pub async fn companion_get_real_portfolio_shield_cmd(
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let eff_as_of = as_of
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
-                    .date_naive()
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let shield = mem
             .evaluate_personal_holding_shield(st_ro.as_ref(), &eff_as_of)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let workspace = mem
-            .load_cached_personal_portfolio()
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let workspace = if replay_active {
+            None
+        } else {
+            mem.load_cached_personal_portfolio()
+                .map_err(|e| DesktopError::Internal(e.to_string()))?
+        };
 
         Ok(CompanionPortfolioOverviewDto {
             borrowed_from_yumeko_vault: shield.borrowed_from_yumeko_vault
@@ -176,27 +268,38 @@ pub async fn companion_get_forensics_report_cmd(
     year_filter: Option<i32>,
     mistake_code_filter: Option<String>,
 ) -> DesktopResult<PersonalForensicsFullReport> {
+    let guard = inspect_companion_replay_guardrail(&state).await;
+    if guard.blind_locked {
+        let mut empty = sumi_core::forensics::run_personal_trade_forensics(
+            "1970-01-01",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        empty.as_of = "blind_locked".to_owned();
+        return Ok(empty);
+    }
+    let eff_as_of = resolve_replay_clamped_as_of(as_of.as_deref(), &guard);
+    let allow_cache_write = !guard.replay_active;
     let data_dir = state.data_dir.clone();
     let mkt_db = state.market_store.path().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let eff_as_of = as_of
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
-                    .date_naive()
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let bridge = YumekoReadOnlyBridge::discover_default();
         let mut rep = mem
-            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &eff_as_of, true)
+            .compute_personal_forensics(
+                st_ro.as_ref(),
+                Some(&bridge),
+                &eff_as_of,
+                allow_cache_write,
+            )
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
         if year_filter.is_some() || mistake_code_filter.is_some() {
@@ -232,24 +335,31 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
     state: State<'_, AppState>,
     query: PreTradeGuardQueryDto,
 ) -> DesktopResult<PreTradeDejaVuGuardVerdictDto> {
+    let guard = inspect_companion_replay_guardrail(&state).await;
+    if guard.blind_locked {
+        return Ok(PreTradeDejaVuGuardVerdictDto {
+            symbol: "BLIND".to_owned(),
+            severity: "CLEAR".to_owned(),
+            passed_clean: true,
+            current_symbol_weight_pct: 0.0,
+            projected_symbol_weight_pct: 0.0,
+            max_symbol_allocation_pct: 20.0,
+            open_holdings_count: 0,
+            nine_ball_max_holdings: 0,
+            recommended_wait_price_vnd: None,
+            triggered_warnings: Vec::new(),
+            banner_markdown_vi: String::new(),
+            matched_symbol_past_losses: Vec::new(),
+        });
+    }
+    let eff_as_of = resolve_replay_clamped_as_of(query.as_of.as_deref(), &guard);
+    let allow_cache_write = !guard.replay_active;
     let data_dir = state.data_dir.clone();
     let mkt_db = state.market_store.path().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let eff_as_of = query
-            .as_of
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
-                    .date_naive()
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let (live_ceiling, live_guard_alert, _) =
             sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
@@ -281,7 +391,7 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             eff_ceiling,
             eff_guard_alert,
             &eff_as_of,
-            true,
+            allow_cache_write,
             &overrides,
         )
         .map_err(|e| DesktopError::Internal(e.to_string()))
