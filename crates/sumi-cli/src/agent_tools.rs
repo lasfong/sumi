@@ -4575,6 +4575,64 @@ pub fn dispatch_agent_mcp_tool(
                 })
                 .unwrap_or_default();
 
+            let holdings_compact: Vec<Value> = shield
+                .holdings
+                .iter()
+                .map(|h| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("symbol".to_owned(), json!(h.symbol));
+                    obj.insert("quantity".to_owned(), json!(h.quantity.round()));
+                    if let Some(sq) = h.sellable_qty {
+                        obj.insert("sellableQty".to_owned(), json!(sq.round()));
+                    }
+                    if let Some(lq) = h.locked_t2_qty.filter(|&q| q > 0.0) {
+                        obj.insert("lockedT2Qty".to_owned(), json!(lq.round()));
+                    }
+                    if let Some(ref sl) = h.sleeve_style {
+                        obj.insert("sleeveStyle".to_owned(), json!(sl));
+                    }
+                    if let Some(ref bk) = h.bctc_game_basket {
+                        obj.insert("bctcGameBasket".to_owned(), json!(bk));
+                    }
+                    obj.insert("avgCostVnd".to_owned(), json!(h.avg_cost_vnd.round()));
+                    obj.insert(
+                        "marketPriceVnd".to_owned(),
+                        json!(h.market_price_vnd.round()),
+                    );
+                    obj.insert(
+                        "marketValueVnd".to_owned(),
+                        json!(h.market_value_vnd.round()),
+                    );
+                    obj.insert(
+                        "navWeightPct".to_owned(),
+                        json!((h.nav_weight_pct * 100.0).round() / 100.0),
+                    );
+                    obj.insert(
+                        "exceedsMaxWeightCap".to_owned(),
+                        json!(h.exceeds_max_weight_cap),
+                    );
+                    obj.insert(
+                        "unrealizedPnlVnd".to_owned(),
+                        json!(h.unrealized_pnl_vnd.round()),
+                    );
+                    obj.insert(
+                        "unrealizedPnlPct".to_owned(),
+                        json!((h.unrealized_pnl_pct * 100.0).round() / 100.0),
+                    );
+                    obj.insert(
+                        "stopLossKeylevelVnd".to_owned(),
+                        json!(h.stop_loss_keylevel_vnd.map(f64::round)),
+                    );
+                    obj.insert("sma50Vnd".to_owned(), json!(h.sma50_vnd.map(f64::round)));
+                    obj.insert("shieldStance".to_owned(), json!(h.shield_stance));
+                    obj.insert(
+                        "shieldNoteVi".to_owned(),
+                        json!(truncate_utf8_bytes_clean(&h.shield_note_vi, 220)),
+                    );
+                    Value::Object(obj)
+                })
+                .collect();
+
             let mut out = json!({
                 "advisoryOnly": true,
                 "synced": shield.synced,
@@ -4587,11 +4645,12 @@ pub fn dispatch_agent_mcp_tool(
                 "borrowedFromYumekoVault": shield.borrowed_from_yumeko_vault,
                 "totalTransactions2021To2026": shield.total_transactions_2021_2026,
                 "urgentAlertCount": shield.urgent_alert_count,
+                "holdingsCount": shield.holdings.len(),
                 "summaryVi": shield.summary_vi,
-                "holdings": shield.holdings,
+                "holdings": holdings_compact,
                 "annualTable": annual_compact,
             });
-            shrink_inner_mcp_json(&mut out, "holdings", 2_400);
+            shrink_inner_mcp_json(&mut out, "holdings", 4_700);
             out
         }
 
@@ -4673,10 +4732,16 @@ pub fn dispatch_agent_mcp_tool(
                         "avgEntryPriceVnd": c.avg_entry_price_vnd.round(),
                         "avgEntryPriceSplits": (c.avg_entry_price_splits * 10.0).round() / 10.0,
                         "realizedNetPnlVnd": c.realized_net_pnl_vnd.round(),
+                        "realizedPartialPnlVnd": c.realized_partial_pnl_vnd.round(),
+                        "openUnrealizedPnlVnd": c.open_unrealized_pnl_vnd.round(),
                         "realizedReturnPct": (c.realized_return_pct * 100.0).round() / 100.0,
                         "maePct": (c.mae_pct * 100.0).round() / 100.0,
                         "mfePct": (c.mfe_pct * 100.0).round() / 100.0,
-                        "postExit40dMfePct": c.post_exit_40d_mfe_pct,
+                        "peakUnrealizedPnlVnd": c.peak_unrealized_pnl_vnd.round(),
+                        "postExit40dMfePct": c.post_exit_40d_mfe_pct.map(|v| (v * 100.0).round() / 100.0),
+                        "isRoundTripGiveback": c.is_round_trip_giveback,
+                        "isCutFlowersWaterWeeds": c.is_cut_flowers_water_weeds,
+                        "isLuckyQuarantineWin": c.is_lucky_quarantine_win,
                         "mistakeCodes": codes,
                         "quarantined": c.is_quarantined_rule_violation,
                     })
@@ -4701,6 +4766,24 @@ pub fn dispatch_agent_mcp_tool(
                     })
                 })
                 .collect();
+            let annual_compact: Vec<Value> = fp
+                .annual_breakdown
+                .iter()
+                .map(|a| {
+                    json!({
+                        "year": a.year,
+                        "campaignCount": a.campaign_count,
+                        "compliantCampaignCount": a.compliant_campaign_count,
+                        "quarantinedCampaignCount": a.quarantined_campaign_count,
+                        "complianceRatePct": (a.compliance_rate_pct * 100.0).round() / 100.0,
+                        "realizedNetPnlVnd": a.realized_net_pnl_vnd.round(),
+                        "validMethodPnlVnd": a.valid_method_pnl_vnd.round(),
+                        "disciplineLeakCostVnd": a.discipline_leak_cost_vnd.round(),
+                        "feeAndTaxDragVnd": a.fee_and_tax_drag_vnd.round(),
+                        "topMistakeCode": a.top_mistake_code,
+                    })
+                })
+                .collect();
 
             let mut out = json!({
                 "advisoryOnly": true,
@@ -4713,10 +4796,10 @@ pub fn dispatch_agent_mcp_tool(
                 "totalMissedUpsideM05Vnd": fp.total_missed_upside_m05_vnd.round(),
                 "improvementTrendVi": fp.improvement_trend_vi,
                 "topMistakes": top_compact,
-                "annualBreakdown": fp.annual_breakdown,
+                "annualBreakdown": annual_compact,
                 "campaigns": filtered_camps,
             });
-            shrink_inner_mcp_json(&mut out, "campaigns", 2_400);
+            shrink_inner_mcp_json(&mut out, "campaigns", 4_700);
             out
         }
 
@@ -5120,18 +5203,54 @@ fn shrink_pretrade_guard_mcp_json(v: &mut Value, max_bytes: usize) {
     }
 }
 
+fn exceeds_mcp_budget(v: &Value, max_inner_bytes: usize) -> bool {
+    let Ok(s) = serde_json::to_string(v) else {
+        return false;
+    };
+    let escaped_extra = s.bytes().filter(|&b| b == b'"' || b == b'\\').count();
+    s.len() > max_inner_bytes || (s.len() + escaped_extra + 140) > 5_900
+}
+
 fn shrink_inner_mcp_json(v: &mut Value, array_key: &str, max_bytes: usize) {
-    while serde_json::to_string(v).map_or(0, |s| s.len()) > max_bytes {
+    while exceeds_mcp_budget(v, max_bytes) {
+        if v.get("annualTable")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 2)
+            && let Some(ann) = v.get_mut("annualTable").and_then(Value::as_array_mut)
+        {
+            ann.remove(0);
+            continue;
+        }
+        if v.get("annualBreakdown")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 2)
+            && let Some(ann) = v.get_mut("annualBreakdown").and_then(Value::as_array_mut)
+        {
+            ann.remove(0);
+            continue;
+        }
         if let Some(arr) = v.get_mut(array_key).and_then(Value::as_array_mut)
-            && !arr.is_empty()
+            && arr.len() > 1
         {
             arr.pop();
             continue;
         }
-        if let Some(ann) = v.get_mut("annualBreakdown").and_then(Value::as_array_mut)
-            && ann.len() > 2
+        if let Some(ann) = v.get_mut("annualTable").and_then(Value::as_array_mut)
+            && !ann.is_empty()
         {
             ann.pop();
+            continue;
+        }
+        if let Some(ann) = v.get_mut("annualBreakdown").and_then(Value::as_array_mut)
+            && !ann.is_empty()
+        {
+            ann.pop();
+            continue;
+        }
+        if let Some(arr) = v.get_mut(array_key).and_then(Value::as_array_mut)
+            && !arr.is_empty()
+        {
+            arr.pop();
             continue;
         }
         break;

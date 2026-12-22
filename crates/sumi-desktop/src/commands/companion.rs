@@ -407,19 +407,76 @@ pub async fn companion_get_routine_status_cmd(
     guard_change_alert: Option<bool>,
     dispatch_due_notifications: Option<bool>,
 ) -> DesktopResult<CompanionRoutineStatusDto> {
+    let guard = inspect_companion_replay_guardrail(&state).await;
+    if guard.blind_locked {
+        let phase = sumi_agent_memory::VietnamRoutinePhase::IntradayCalmMode;
+        return Ok(CompanionRoutineStatusDto {
+            now_ict_iso: "blind_locked".to_owned(),
+            trading_date: "blind_locked".to_owned(),
+            is_vn_trading_day: true,
+            is_vn_holiday: false,
+            phase_code: phase.code().to_owned(),
+            phase_label_vi: "Chế độ Thi Mù Dojo — Khóa Lộ Đáp Án".to_owned(),
+            phase,
+            suppress_non_urgent_alerts: true,
+            urgent_override_active: false,
+            urgent_override_reason_vi: None,
+            nine_ball_ceiling_code: "2/3".to_owned(),
+            guard_change_alert: false,
+            checklist: sumi_agent_memory::CompanionDailyChecklistDto {
+                trading_date: "blind_locked".to_owned(),
+                is_vn_trading_day: true,
+                step1_macro_9ball_done: false,
+                step2_portfolio_sl_done: false,
+                step3_top_mistake_pledge_done: false,
+                top_mistake_code: None,
+                top_mistake_title_vi: None,
+                today_new_fills_count: 0,
+                eod_5s_choice: None,
+                dojo_replay_done: false,
+                suggested_dojo_replay: None,
+                completed_steps_count: 0,
+                total_required_steps: 3,
+                day_completed: false,
+                updated_at_ms: 0,
+            },
+            prefs: sumi_agent_memory::CompanionRoutinePrefsDto {
+                calm_mode_intraday: true,
+                macos_notifications_enabled: false,
+                telegram_notifications_enabled: false,
+                current_streak_days: 0,
+                best_streak_days: 0,
+                last_completed_trading_date: None,
+                updated_at_ms: 0,
+            },
+            pending_reminders: Vec::new(),
+            due_reminders: Vec::new(),
+            weekly_compliance_pct: None,
+            coach_headline_vi: "Đang ở chế độ Thi Mù Dojo chưa lật đề — ẩn gợi ý Replay & lịch nhắc cá nhân để chống lộ mã.".to_owned(),
+        });
+    }
+
     let data_dir = state.data_dir.clone();
     let config_dir = state.config_dir.clone();
     let mkt_db = state.market_store.path().to_path_buf();
     let now_ms = Utc::now().timestamp_millis();
-    let do_dispatch = dispatch_due_notifications.unwrap_or(false);
+    let replay_active = guard.replay_active;
+    let clamped_as_of = resolve_replay_clamped_as_of(None, &guard);
+    let allow_cache_write = !replay_active;
+    let do_dispatch = dispatch_due_notifications.unwrap_or(false) && !replay_active;
 
     let (status, popped_due) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let as_of = utc_ms_to_ict_datetime(now_ms)
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string();
+        let as_of = clamped_as_of;
+        let eff_eval_ms = if replay_active {
+            chrono::NaiveDate::parse_from_str(&as_of, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(8, 10, 0))
+                .map_or(now_ms, |dt| dt.and_utc().timestamp_millis())
+        } else {
+            now_ms
+        };
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let (live_ceiling, live_guard_alert, _) =
             sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(st_ro.as_ref(), Some(&as_of));
@@ -434,7 +491,7 @@ pub async fn companion_get_routine_status_cmd(
             .map_or(0, |s| s.urgent_alert_count);
         let bridge = YumekoReadOnlyBridge::discover_default();
         let rep_opt = mem
-            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &as_of, true)
+            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &as_of, allow_cache_write)
             .ok();
         let top_hint = rep_opt
             .as_ref()
@@ -451,7 +508,7 @@ pub async fn companion_get_routine_status_cmd(
 
         let mut st = mem
             .evaluate_companion_routine_status(
-                now_ms,
+                eff_eval_ms,
                 eff_ceiling,
                 eff_guard_alert,
                 shield_alerts,
@@ -460,6 +517,10 @@ pub async fn companion_get_routine_status_cmd(
                 false,
             )
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if replay_active {
+            st.pending_reminders.clear();
+            st.due_reminders.clear();
+        }
         merge_popped_due_reminders(&mut st, &due_fired);
         Ok((st, due_fired))
     })

@@ -116,10 +116,21 @@ export const CompanionHomePanel: React.FC = () => {
     companionRoutineStatus,
   ])
 
-  const handleInspectCompanionPastLoss = (loss: MatchedSymbolPastLossDto) => {
+  const handleInspectCompanionPastLoss = async (loss: MatchedSymbolPastLossDto) => {
     const found = personalForensics?.campaigns.find((c) => c.campaignId === loss.campaignId)
     if (found) {
       inspectRealCampaignOnChart(found)
+      return
+    }
+    try {
+      const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+      const rep = await api.companionGetForensicsReport({ asOf: effAsOf })
+      const fetched = rep.campaigns.find((c) => c.campaignId === loss.campaignId)
+      if (fetched) {
+        inspectRealCampaignOnChart(fetched)
+      }
+    } catch {
+      // non-fatal
     }
   }
   const shield = realPortfolioOverview?.shield ?? null
@@ -861,7 +872,9 @@ export const CompanionHomePanel: React.FC = () => {
                   <button
                     type="button"
                     onClick={() =>
-                      handleInspectCompanionPastLoss(pretradeGuard.matchedSymbolPastLosses![0])
+                      void handleInspectCompanionPastLoss(
+                        pretradeGuard.matchedSymbolPastLosses![0],
+                      )
                     }
                     className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/20 text-[#60A5FA] border-0 cursor-pointer shrink-0"
                   >

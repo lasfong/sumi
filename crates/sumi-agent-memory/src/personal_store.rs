@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use sumi_core::data::days_from_civil;
 use sumi_core::forensics::{
-    DejaVuWarningItemDto, ForensicAdvisorPolicy, ForensicDividendInput, ForensicInstrumentKind,
-    ForensicMacroDayState, ForensicOpeningPositionInput, ForensicSymbolContributionInput,
-    ForensicSymbolMarketSeries, ForensicTransactionInput, PersonalForensicsFullReport,
-    PersonalMistakeCode, PreTradeCandidateInput, PreTradeDejaVuGuardVerdictDto,
-    UserMistakeFingerprintDto, candle_ymd_string, compute_dual_plane_price_mapping,
-    evaluate_pretrade_deja_vu_guard, parse_iso_ymd_days, run_personal_trade_forensics,
+    DejaVuWarningItemDto, ForensicAdvisorPolicy, ForensicAnnualNavSpan, ForensicDividendInput,
+    ForensicInstrumentKind, ForensicMacroDayState, ForensicOpeningPositionInput,
+    ForensicSymbolContributionInput, ForensicSymbolMarketSeries, ForensicTransactionInput,
+    PersonalForensicsFullReport, PersonalMistakeCode, PreTradeCandidateInput,
+    PreTradeDejaVuGuardVerdictDto, UserMistakeFingerprintDto, candle_ymd_string,
+    compute_dual_plane_price_mapping, evaluate_pretrade_deja_vu_guard, parse_iso_ymd_days,
+    run_personal_trade_forensics,
 };
 use sumi_core::fox_dna::detect_bo_cung_volume_painting;
 use sumi_core::indicators::moving_averages::compute_sma_slices;
@@ -219,6 +220,59 @@ fn resolve_market_candles_watermark_as_of(
     let st = market_store?;
     let cutoff_ms = parse_iso_ymd_days(as_of).map(|(_, _, _, d)| (d + 1) * 86_400_000 - 1);
     st.d1_candles_watermark_as_of(cutoff_ms).ok()
+}
+
+fn build_annual_nav_maps(
+    ws: &RealPortfolioWorkspaceSnapshotDto,
+    as_of: &str,
+) -> (BTreeMap<i32, f64>, BTreeMap<i32, ForensicAnnualNavSpan>) {
+    let as_of_year = parse_iso_ymd_days(as_of).map_or(2026, |(y, _, _, _)| y);
+    let mut annual_nav_by_year = BTreeMap::new();
+    let mut spans = BTreeMap::new();
+    for row in &ws.annual_table {
+        if row.year <= as_of_year {
+            if let Some(y_nav) = row
+                .nav_open_vnd
+                .or(row.nav_end_vnd)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                annual_nav_by_year.insert(row.year, y_nav);
+            }
+            if row.nav_open_vnd.is_some() || row.nav_end_vnd.is_some() {
+                spans.insert(
+                    row.year,
+                    ForensicAnnualNavSpan {
+                        nav_open_vnd: row.nav_open_vnd,
+                        nav_end_vnd: row.nav_end_vnd,
+                    },
+                );
+            }
+        }
+    }
+    (annual_nav_by_year, spans)
+}
+
+fn interpolate_workspace_nav_at_date(
+    ws: &RealPortfolioWorkspaceSnapshotDto,
+    date_ymd: &str,
+) -> f64 {
+    if date_ymd >= ws.as_of.as_str() && ws.nav_vnd > 0.0 {
+        return ws.nav_vnd.max(1.0);
+    }
+    let (eff_nav, eff_max_sym_pct) = normalize_effective_portfolio_nav_and_cap(ws);
+    let (annual_nav_by_year, annual_nav_spans_by_year) = build_annual_nav_maps(ws, date_ymd);
+    if annual_nav_spans_by_year.is_empty() && annual_nav_by_year.is_empty() {
+        return ws.opening_cash_vnd.unwrap_or(eff_nav).max(1.0);
+    }
+    let pol = ForensicAdvisorPolicy {
+        reference_nav_vnd: ws.opening_cash_vnd.unwrap_or(eff_nav).max(100_000_000.0),
+        max_symbol_allocation_pct: eff_max_sym_pct,
+        annual_nav_by_year,
+        annual_nav_spans_by_year,
+        workspace_as_of: Some(ws.as_of.clone()),
+        ..ForensicAdvisorPolicy::default()
+    };
+    pol.interpolate_nav_at_ymd(date_ymd)
 }
 
 fn normalize_effective_portfolio_nav_and_cap(ws: &RealPortfolioWorkspaceSnapshotDto) -> (f64, f64) {
@@ -702,10 +756,8 @@ impl SumiAgentMemoryStore {
             });
         };
 
-        let (nav, max_sym_pct) = normalize_effective_portfolio_nav_and_cap(&ws);
-        let cash_ratio_pct = ((ws.cash_vnd / nav) * 100.0).clamp(0.0, 100.0);
+        let (live_nav, max_sym_pct) = normalize_effective_portfolio_nav_and_cap(&ws);
         let min_cash_pct = ws.advisor_profile.min_cash_buffer_pct.clamp(0.0, 90.0);
-        let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 
         let (mut pit_effective_as_of, mut pit_holdings) = if as_of >= ws.as_of.as_str() {
             let mut live = ws.holdings.clone();
@@ -739,6 +791,18 @@ impl SumiAgentMemoryStore {
             borrowed_from_yumeko = true;
         }
 
+        let prelim_nav = if as_of >= ws.as_of.as_str() {
+            live_nav
+        } else {
+            let pit_mkt_est: f64 = pit_holdings
+                .iter()
+                .map(|h| h.market_value_vnd.max(0.0))
+                .sum();
+            interpolate_workspace_nav_at_date(&ws, as_of)
+                .max(pit_mkt_est)
+                .max(1.0)
+        };
+
         let mut shield_items = Vec::with_capacity(pit_holdings.len());
         let mut urgent_alert_count = 0usize;
 
@@ -751,7 +815,7 @@ impl SumiAgentMemoryStore {
             let sleeve_ref = ro_meta.and_then(|(sl, _)| sl.as_deref());
             let mut item = build_holding_shield_item(
                 h,
-                nav,
+                prelim_nav,
                 max_sym_pct,
                 market_store,
                 as_of,
@@ -778,6 +842,19 @@ impl SumiAgentMemoryStore {
             shield_items.push(item);
         }
 
+        let (eff_nav_out, eff_cash_out) = if as_of >= ws.as_of.as_str() {
+            (ws.nav_vnd, ws.cash_vnd)
+        } else {
+            let mkt_sum: f64 = shield_items
+                .iter()
+                .map(|i| i.market_value_vnd.max(0.0))
+                .sum();
+            let nav_i = prelim_nav.max(mkt_sum);
+            (nav_i, (nav_i - mkt_sum).max(0.0))
+        };
+        let cash_ratio_pct = ((eff_cash_out / eff_nav_out.max(1.0)) * 100.0).clamp(0.0, 100.0);
+        let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
+
         shield_items.sort_by(|a, b| {
             b.market_value_vnd
                 .partial_cmp(&a.market_value_vnd)
@@ -787,7 +864,7 @@ impl SumiAgentMemoryStore {
         let summary_vi = if shield_items.is_empty() {
             format!(
                 "Danh mục thật đang cầm 100% tiền mặt ({:.1} triệu VND) · Tổng cộng {} giao dịch lịch sử 2021–2026 đã đồng bộ.",
-                ws.cash_vnd / 1_000_000.0,
+                eff_cash_out / 1_000_000.0,
                 total_tx
             )
         } else if urgent_alert_count == 0 {
@@ -809,8 +886,8 @@ impl SumiAgentMemoryStore {
             synced: true,
             workspace_revision: Some(ws.workspace_revision),
             as_of: pit_effective_as_of,
-            nav_vnd: ws.nav_vnd,
-            cash_vnd: ws.cash_vnd,
+            nav_vnd: eff_nav_out,
+            cash_vnd: eff_cash_out,
             cash_ratio_pct,
             min_cash_buffer_pct: min_cash_pct,
             max_symbol_allocation_pct: max_sym_pct,
@@ -955,19 +1032,25 @@ impl SumiAgentMemoryStore {
                         }
                     }
                 }
-            }
-            let as_of_year = parse_iso_ymd_days(as_of).map_or(2026, |(y, _, _, _)| y);
-            let mut annual_nav_by_year = BTreeMap::new();
-            for row in &ws.annual_table {
-                if row.year <= as_of_year
-                    && let Some(y_nav) = row
-                        .nav_open_vnd
-                        .or(row.nav_end_vnd)
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                {
-                    annual_nav_by_year.insert(row.year, y_nav);
+            } else {
+                let (_, pit_holdings) = sumi_data::reconstruct_pit_holdings_from_ledger_as_of(
+                    ws,
+                    &raw_txs,
+                    &raw_divs,
+                    market_store,
+                    Some(as_of),
+                );
+                for h in &pit_holdings {
+                    if h.quantity > 0.0 {
+                        let sym_up = h.symbol.trim().to_ascii_uppercase();
+                        current_holding_quantities.insert(sym_up.clone(), h.quantity);
+                        if h.market_price_vnd > 0.0 {
+                            current_holding_prices_vnd.insert(sym_up, h.market_price_vnd);
+                        }
+                    }
                 }
             }
+            let (annual_nav_by_year, annual_nav_spans_by_year) = build_annual_nav_maps(ws, as_of);
             let (eff_nav, eff_max_sym_pct) = normalize_effective_portfolio_nav_and_cap(ws);
             policy = ForensicAdvisorPolicy {
                 reference_nav_vnd: eff_nav.max(100_000_000.0),
@@ -979,6 +1062,8 @@ impl SumiAgentMemoryStore {
                 current_holding_prices_vnd,
                 opening_date: ws.opening_date.clone(),
                 annual_nav_by_year,
+                annual_nav_spans_by_year,
+                workspace_as_of: Some(ws.as_of.clone()),
             };
         }
 
@@ -1070,11 +1155,11 @@ impl SumiAgentMemoryStore {
                 let unadj_bars =
                     query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Unadjusted, 5_000);
 
-                let splits_candles = splits_bars
+                let splits_candles: Vec<_> = splits_bars
                     .iter()
                     .map(|b| b.to_core_candle(Interval::D1))
                     .collect();
-                let unadjusted_candles = if unadj_bars.is_empty() {
+                let unadjusted_candles: Vec<_> = if unadj_bars.is_empty() {
                     splits_bars
                         .iter()
                         .map(|b| b.to_core_candle(Interval::D1))
@@ -1091,18 +1176,46 @@ impl SumiAgentMemoryStore {
                         || audit.allow_swing_trading
                 });
                 if let Some(ws) = &ws_opt
-                    && as_of >= ws.as_of.as_str()
                     && policy.current_holding_quantities.contains_key(sym)
-                    && let Some(last_u) = unadj_bars.iter().rfind(|b| {
-                        let d = candle_ymd_string(b.timestamp.div_euclid(1_000));
-                        d.as_str() <= as_of && b.close > 0.0
-                    })
-                    && candle_ymd_string(last_u.timestamp.div_euclid(1_000)).as_str()
-                        > ws.as_of.as_str()
                 {
-                    policy
-                        .current_holding_prices_vnd
-                        .insert(sym.clone(), last_u.close);
+                    let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+                    if let Some(last_s) = splits_candles
+                        .iter()
+                        .rfind(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
+                    {
+                        let bar_dt = candle_ymd_string(last_s.timestamp);
+                        if as_of < ws.as_of.as_str() || bar_dt.as_str() > ws.as_of.as_str() {
+                            let ds = candle_ict_civil_days(last_s.timestamp);
+                            let k = sumi_core::forensics::causal_same_day_split_factor_k(
+                                &splits_candles,
+                                &unadjusted_candles,
+                                ds,
+                            );
+                            let exact_px = if !unadj_bars.is_empty() {
+                                unadjusted_candles
+                                    .iter()
+                                    .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
+                                    .filter(|u| {
+                                        u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds
+                                    })
+                                    .map(|u| u.close)
+                            } else {
+                                None
+                            }
+                            .unwrap_or_else(|| {
+                                if k > 1e-6 {
+                                    last_s.close / k
+                                } else {
+                                    last_s.close
+                                }
+                            });
+                            if exact_px > 0.0 {
+                                policy
+                                    .current_holding_prices_vnd
+                                    .insert(sym.clone(), exact_px);
+                            }
+                        }
+                    }
                 }
 
                 market_series.push(ForensicSymbolMarketSeries {
@@ -1348,18 +1461,51 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         None
     };
 
-    // Count current-month fills (`<= as_of`)
+    // Count current-month equity/ETF non-administrative fills (`<= as_of`)
     let month_prefix = as_of.get(..7).unwrap_or("2026-12");
     let month_start = format!("{month_prefix}-01");
+    let ws_open_dt = ws_opt.as_ref().and_then(|w| w.opening_date.as_deref());
     let month_fills = mem_opt
         .and_then(|m| {
             m.load_cached_broker_transactions(Some(&month_start), Some(as_of), None)
                 .ok()
         })
         .map(|v| {
-            v.iter()
-                .filter(|t| matches!(t.order_side.as_str(), "BUY" | "SELL"))
-                .count()
+            let mut distinct_orders = BTreeSet::new();
+            for t in &v {
+                if t.instrument_kind == RealInstrumentKind::CoveredWarrant
+                    || !matches!(t.order_side.as_str(), "BUY" | "SELL")
+                {
+                    continue;
+                }
+                if t.order_side == "BUY" && t.fee_vnd == 0.0 {
+                    if ws_open_dt.is_some_and(|od| t.trade_date == od) {
+                        continue;
+                    }
+                    if let Some(st) = market_store
+                        && let Some((_, _, _, tx_d)) = parse_iso_ymd_days(&t.trade_date)
+                    {
+                        let sk = resolve_and_stitch_migrated_vn_symbol(&t.symbol, Some(st));
+                        let u_bars =
+                            query_stitched_d1_bars_readonly(st, &sk, Adjustment::Unadjusted, 5_000);
+                        if let Some(ub) = u_bars
+                            .iter()
+                            .rfind(|b| candle_ict_civil_days(b.timestamp.div_euclid(1_000)) <= tx_d)
+                            && ub.low > 0.0
+                            && t.price_vnd > 0.0
+                            && t.price_vnd < ub.low * 0.90
+                        {
+                            continue;
+                        }
+                    }
+                }
+                distinct_orders.insert((
+                    t.trade_date.clone(),
+                    t.symbol.trim().to_ascii_uppercase(),
+                    t.order_side.clone(),
+                ));
+            }
+            distinct_orders.len()
         })
         .unwrap_or(0);
 
@@ -1446,15 +1592,13 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 &unadj_candles,
                 cutoff_days,
             );
-            let last_unadj = unadj_candles
+            let ds = splits_candles
                 .last()
-                .filter(|u| {
-                    let du = candle_ict_civil_days(u.timestamp);
-                    let ds = splits_candles
-                        .last()
-                        .map_or(du, |s| candle_ict_civil_days(s.timestamp));
-                    u.close > 0.0 && (ds - du).abs() <= 5
-                })
+                .map_or(cutoff_days, |s| candle_ict_civil_days(s.timestamp));
+            let last_unadj = unadj_candles
+                .iter()
+                .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
+                .filter(|u| u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds)
                 .map(|c| c.close)
                 .unwrap_or_else(|| {
                     if k_prelim > 1e-6 {
@@ -1616,25 +1760,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 let cnt = ws.holdings.iter().filter(|h| h.quantity > 0.0).count();
                 (ws.nav_vnd, ws.cash_vnd, ex_val, ex_unrl, cnt)
             } else {
-                let as_of_year = as_of
-                    .get(..4)
-                    .and_then(|y| y.parse::<i32>().ok())
-                    .unwrap_or(2026);
-                let hist_nav = ws
-                    .annual_table
-                    .iter()
-                    .filter(|r| r.year <= as_of_year)
-                    .max_by_key(|r| r.year)
-                    .and_then(|r| {
-                        if r.year == as_of_year {
-                            r.nav_open_vnd.or(r.nav_end_vnd)
-                        } else {
-                            r.nav_end_vnd.or(r.nav_open_vnd)
-                        }
-                    })
-                    .or(ws.opening_cash_vnd)
-                    .unwrap_or(policy.reference_nav_vnd)
-                    .max(100_000_000.0);
+                let hist_nav = interpolate_workspace_nav_at_date(ws, as_of).max(100_000_000.0);
 
                 let open_camps: Vec<_> = forensics_rep_opt
                     .as_ref()
@@ -1724,6 +1850,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
 
     let mut recent_winner_sold_within_3d: Option<String> = None;
     let mut recent_same_symbol_closed_within_2d: Option<String> = None;
+    let mut recent_cross_symbol_heavy_loss_within_2d: Option<String> = None;
     if let (Some(rep), Some((_, _, _, cur_d))) = (&forensics_rep_opt, parse_iso_ymd_days(as_of)) {
         for c in &rep.campaigns {
             if c.is_administrative_seeded {
@@ -1737,12 +1864,30 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                     .is_some_and(|(_, _, _, ed)| cur_d >= ed && cur_d - ed <= 2)
                 && (c.realized_net_pnl_vnd < 0.0
                     || c.mistake_codes
-                        .contains(&PersonalMistakeCode::M05DispositionEarlyExit))
+                        .contains(&PersonalMistakeCode::M05DispositionEarlyExit)
+                    || (c.realized_return_pct > 0.0
+                        && c.realized_return_pct <= 8.5
+                        && c.holding_bars <= 15))
             {
                 recent_same_symbol_closed_within_2d = Some(format!(
-                    "{} (vừa tất toán ngày {ex_dt}, PnL {:+.1}tr)",
+                    "ngày {ex_dt}, PnL {:+.1}tr / {:+.1}%",
+                    c.realized_net_pnl_vnd / 1_000_000.0,
+                    c.realized_return_pct
+                ));
+            }
+            if !c.symbol.eq_ignore_ascii_case(&bare)
+                && c.status == "closed"
+                && recent_cross_symbol_heavy_loss_within_2d.is_none()
+                && let Some(ex_dt) = &c.exit_date
+                && parse_iso_ymd_days(ex_dt)
+                    .is_some_and(|(_, _, _, ed)| cur_d >= ed && cur_d - ed <= 2)
+                && (c.realized_return_pct <= -4.5 || c.realized_net_pnl_vnd <= -15_000_000.0)
+            {
+                recent_cross_symbol_heavy_loss_within_2d = Some(format!(
+                    "`{}` ngày {ex_dt} ({:+.1}tr / {:+.1}%)",
                     c.symbol,
-                    c.realized_net_pnl_vnd / 1_000_000.0
+                    c.realized_net_pnl_vnd / 1_000_000.0,
+                    c.realized_return_pct
                 ));
             }
             if !c.symbol.eq_ignore_ascii_case(&bare)
@@ -1799,6 +1944,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         beneish_manipulation_risk,
         recent_winner_sold_within_3d,
         recent_same_symbol_closed_within_2d,
+        recent_cross_symbol_heavy_loss_within_2d,
         has_custom_max_position_override: overrides.max_position_pct.is_some(),
     };
 
@@ -2065,8 +2211,9 @@ fn build_holding_shield_item(
                 sumi_core::forensics::causal_same_day_split_factor_k(&splits, &unadj, cutoff_days);
             let ds = candle_ict_civil_days(last_s.timestamp);
             let last_u = unadj
-                .last()
-                .filter(|u| u.close > 0.0 && (ds - candle_ict_civil_days(u.timestamp)).abs() <= 5)
+                .iter()
+                .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
+                .filter(|u| u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds)
                 .map(|u| u.close)
                 .unwrap_or_else(|| {
                     if k > 1e-6 {
@@ -2564,6 +2711,12 @@ impl SumiAgentMemoryStore {
         if report.campaigns.is_empty() {
             return;
         }
+        if let Ok(conn) = self.connect() {
+            let _ = conn.execute(
+                "DELETE FROM agent_lessons WHERE lesson_id LIKE 'forensic_v4_%'",
+                [],
+            );
+        }
         let clamp_dt = |d: &str| -> String {
             if d <= as_of {
                 d.to_owned()
@@ -2731,15 +2884,58 @@ impl SumiAgentMemoryStore {
             );
         }
 
-        // 4. Per-symbol lessons for top losing / round-trip / lucky-quarantine campaigns (`symbol = Some("HOSE:VCI")`)
+        // 4a. Per-symbol lessons for top `3` `is_lucky_quarantine_win` sorted DESCENDING by `realized_net_pnl_vnd`
+        // so large lucky wins (e.g. `HDC +35.94tr`) are never truncated by ascending loss sorting!
+        let mut seen_sym_tags = BTreeSet::new();
+        let mut lucky_candidates: Vec<_> = report
+            .campaigns
+            .iter()
+            .filter(|c| !c.is_administrative_seeded && c.is_lucky_quarantine_win)
+            .collect();
+        lucky_candidates.sort_by(|a, b| b.realized_net_pnl_vnd.total_cmp(&a.realized_net_pnl_vnd));
+        for c in lucky_candidates.into_iter().take(3) {
+            let canon = if c.canonical_ticker.contains(':') {
+                c.canonical_ticker.to_ascii_uppercase()
+            } else {
+                format!("HOSE:{}", c.symbol.to_ascii_uppercase())
+            };
+            let ptag = "forensic_v4_symbol_lucky_quarantine";
+            let dedup_k = format!("{canon}:{ptag}");
+            if !seen_sym_tags.insert(dedup_k) {
+                continue;
+            }
+            let md = format!(
+                "Cách ly thống kê Nukida tại {} (mở ngày {}): Chiến dịch lãi +{:.2} triệu VND nhưng điểm vào nằm trong vùng Nút 6-7 tái phân phối / dưới biên VP60 VAL. Đây là kết quả may mắn sai quy tắc, tuyệt đối không dùng làm mẫu hình chuẩn để lặp lại.",
+                canon,
+                c.entry_date,
+                c.realized_net_pnl_vnd / 1_000_000.0
+            );
+            let res_dt = c
+                .exit_date
+                .as_deref()
+                .unwrap_or(c.entry_date.as_str())
+                .to_owned();
+            push_lesson(
+                format!(
+                    "forensic_v4_sym_{}_lucky_quarantine",
+                    c.symbol.to_ascii_lowercase()
+                ),
+                Some(canon),
+                ptag,
+                c.entry_date.clone(),
+                res_dt,
+                md,
+            );
+        }
+
+        // 4b. Per-symbol lessons for top losing / round-trip giveback campaigns (`symbol = Some("HOSE:VCI")`)
         let mut sym_candidates: Vec<_> = report
             .campaigns
             .iter()
             .filter(|c| {
                 !c.is_administrative_seeded
-                    && (c.is_round_trip_giveback
-                        || c.is_lucky_quarantine_win
-                        || c.realized_net_pnl_vnd <= -15_000_000.0)
+                    && !c.is_lucky_quarantine_win
+                    && (c.is_round_trip_giveback || c.realized_net_pnl_vnd <= -15_000_000.0)
             })
             .collect();
         sym_candidates.sort_by(|a, b| {
@@ -2748,24 +2944,13 @@ impl SumiAgentMemoryStore {
                 .then_with(|| a.realized_net_pnl_vnd.total_cmp(&b.realized_net_pnl_vnd))
         });
 
-        let mut seen_sym_tags = BTreeSet::new();
-        for c in sym_candidates.into_iter().take(12) {
+        for c in sym_candidates.into_iter().take(10) {
             let canon = if c.canonical_ticker.contains(':') {
                 c.canonical_ticker.to_ascii_uppercase()
             } else {
                 format!("HOSE:{}", c.symbol.to_ascii_uppercase())
             };
-            let (ptag, md) = if c.is_lucky_quarantine_win {
-                (
-                    "forensic_v4_symbol_lucky_quarantine",
-                    format!(
-                        "Cách ly thống kê Nukida tại {} (mở ngày {}): Chiến dịch lãi +{:.2} triệu VND nhưng điểm vào nằm trong vùng Nút 6-7 tái phân phối / dưới biên VP60 VAL. Đây là kết quả may mắn sai quy tắc, tuyệt đối không dùng làm mẫu hình chuẩn để lặp lại.",
-                        canon,
-                        c.entry_date,
-                        c.realized_net_pnl_vnd / 1_000_000.0
-                    ),
-                )
-            } else if c.is_round_trip_giveback {
+            let (ptag, md) = if c.is_round_trip_giveback {
                 (
                     "forensic_v4_symbol_round_trip",
                     format!(
@@ -3820,6 +4005,274 @@ mod tests {
         assert_eq!(
             cached_as_of, "2026-06-01",
             "Historical/Replay query must NEVER overwrite live personal_forensics_cache!"
+        );
+    }
+
+    #[test]
+    fn goi_a1_nav_interpolation_m06_only_lucky_win_and_revenge_precision() {
+        use sumi_data::personal_gateway::RealAnnualPerformanceRowDto;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain"), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+        let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+
+        // 1. Verify linear intra-year NAV interpolation across -1.27B withdrawal (`2.28B` Jan 1 -> `803M` Dec 11)
+        let mut ws = sample_workspace("rev_goi_a1");
+        ws.as_of = "2026-12-11".to_owned();
+        ws.opening_date = Some("2021-06-21".to_owned());
+        ws.nav_vnd = 803_000_000.0;
+        ws.cash_vnd = 200_000_000.0;
+        ws.annual_table = vec![RealAnnualPerformanceRowDto {
+            year: 2026,
+            state: "active".to_owned(),
+            nav_open_vnd: Some(2_280_000_000.0),
+            nav_end_vnd: Some(803_000_000.0),
+            external_flow_vnd: -1_270_000_000.0,
+            pnl_vnd: None,
+            realized_pnl_vnd: None,
+            cash_dividends_vnd: None,
+            broker_costs_vnd: None,
+            twr_pct: None,
+            mwr_pct: None,
+            benchmark_pct: None,
+            excess_pp: None,
+        }];
+        let nav_jan = interpolate_workspace_nav_at_date(&ws, "2026-01-02");
+        let nav_mid = interpolate_workspace_nav_at_date(&ws, "2026-06-22");
+        let nav_dec = interpolate_workspace_nav_at_date(&ws, "2026-12-10");
+        assert!(nav_jan > 2_250_000_000.0, "Jan NAV={nav_jan}");
+        assert!(
+            (1_450_000_000.0..=1_650_000_000.0).contains(&nav_mid),
+            "Mid-year interpolated NAV={nav_mid}"
+        );
+        assert!(
+            (800_000_000.0..=820_000_000.0).contains(&nav_dec),
+            "Dec interpolated NAV={nav_dec}"
+        );
+
+        // 2. Seed uptrend STB (profitable oversized M09 winner — MUST NOT be tagged `is_lucky_quarantine_win`!),
+        //    downtrend HDC (profitable M06 falling-knife winner — MUST be tagged `is_lucky_quarantine_win` and distilled!),
+        //    and heavy loser DGC (closed 2026-12-09 with -20M -> triggers cross-symbol <48h revenge M10 on 2026-12-10!).
+        let start_day = days_from_civil(2026, 9, 1);
+        for (sym, slope) in [("STB", 250.0_f64), ("HDC", -350.0_f64), ("DGC", 0.0_f64)] {
+            let sk = SymbolKey::new("HOSE", sym).unwrap();
+            let bars: Vec<OhlcvBar> = (0..85)
+                .map(|i| {
+                    let ts_ms = (start_day + i) * 86_400_000;
+                    let base = if sym == "HDC" && i >= 65 {
+                        24_000.0 + ((i - 65) as f64) * 900.0
+                    } else {
+                        45_000.0 + (i as f64) * slope
+                    };
+                    let px = base.max(15_000.0);
+                    OhlcvBar::new(ts_ms, px, px + 300.0, px - 300.0, px, 1_200_000.0)
+                })
+                .collect();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                mkt.upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, adj),
+                    &bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+            }
+        }
+        let dt_stb_buy = candle_ymd_string((start_day + 55) * 86_400);
+        let dt_stb_sell = candle_ymd_string((start_day + 70) * 86_400);
+        let dt_hdc_buy = candle_ymd_string((start_day + 60) * 86_400); // deep downtrend below SMA20 < SMA50 -> M06!
+        let dt_hdc_sell = candle_ymd_string((start_day + 78) * 86_400); // bounce -> +36M lucky win!
+        let dt_dgc_buy = candle_ymd_string((start_day + 62) * 86_400);
+        let dt_dgc_sell = candle_ymd_string((start_day + 80) * 86_400);
+        let dt_guard_next_day = candle_ymd_string((start_day + 81) * 86_400);
+
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: vec![
+                // STB: oversized (>20% of interpolated ~1.05B NAV) profitable winner -> M09, NOT lucky_quarantine_win!
+                RealBrokerTransactionRecord {
+                    tx_uid: "stb_b".to_owned(),
+                    upstream_id: Some(1),
+                    trade_date: dt_stb_buy,
+                    symbol: "STB".to_owned(),
+                    canonical_ticker: "HOSE:STB".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 6_000.0,
+                    price_vnd: 58_000.0,
+                    gross_amount_vnd: 348_000_000.0,
+                    fee_vnd: 300_000.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "stb_s".to_owned(),
+                    upstream_id: Some(2),
+                    trade_date: dt_stb_sell,
+                    symbol: "STB".to_owned(),
+                    canonical_ticker: "HOSE:STB".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 6_000.0,
+                    price_vnd: 63_000.0,
+                    gross_amount_vnd: 378_000_000.0,
+                    fee_vnd: 300_000.0,
+                    tax_pit_vnd: 378_000.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                // HDC: M06 falling knife that won +35.9M -> MUST be `is_lucky_quarantine_win`!
+                RealBrokerTransactionRecord {
+                    tx_uid: "hdc_b".to_owned(),
+                    upstream_id: Some(3),
+                    trade_date: dt_hdc_buy,
+                    symbol: "HDC".to_owned(),
+                    canonical_ticker: "HOSE:HDC".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 4_000.0,
+                    price_vnd: 24_000.0,
+                    gross_amount_vnd: 96_000_000.0,
+                    fee_vnd: 144_000.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "hdc_s".to_owned(),
+                    upstream_id: Some(4),
+                    trade_date: dt_hdc_sell,
+                    symbol: "HDC".to_owned(),
+                    canonical_ticker: "HOSE:HDC".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 4_000.0,
+                    price_vnd: 33_200.0,
+                    gross_amount_vnd: 132_800_000.0,
+                    fee_vnd: 199_200.0,
+                    tax_pit_vnd: 132_800.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                // DGC: heavy loss (-20M) closed 1 day before `dt_guard_next_day`
+                RealBrokerTransactionRecord {
+                    tx_uid: "dgc_b".to_owned(),
+                    upstream_id: Some(5),
+                    trade_date: dt_dgc_buy,
+                    symbol: "DGC".to_owned(),
+                    canonical_ticker: "HOSE:DGC".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "BUY".to_owned(),
+                    quantity: 2_000.0,
+                    price_vnd: 45_000.0,
+                    gross_amount_vnd: 90_000_000.0,
+                    fee_vnd: 135_000.0,
+                    tax_pit_vnd: 0.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+                RealBrokerTransactionRecord {
+                    tx_uid: "dgc_s".to_owned(),
+                    upstream_id: Some(6),
+                    trade_date: dt_dgc_sell,
+                    symbol: "DGC".to_owned(),
+                    canonical_ticker: "HOSE:DGC".to_owned(),
+                    instrument_kind: RealInstrumentKind::Equity,
+                    order_side: "SELL".to_owned(),
+                    quantity: 2_000.0,
+                    price_vnd: 34_500.0,
+                    gross_amount_vnd: 69_000_000.0,
+                    fee_vnd: 103_500.0,
+                    tax_pit_vnd: 69_000.0,
+                    external_value_vnd: None,
+                    synced_at_ms: 1_765_000_000_000,
+                },
+            ],
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        let rep = mem
+            .compute_personal_forensics(Some(&mkt), Some(&absent_bridge), "2026-12-11", true)
+            .unwrap();
+        let stb = rep.campaigns.iter().find(|c| c.symbol == "STB").unwrap();
+        assert!(
+            !stb.is_lucky_quarantine_win,
+            "STB M09 winner MUST NOT be tagged lucky_quarantine_win!"
+        );
+        let hdc = rep.campaigns.iter().find(|c| c.symbol == "HDC").unwrap();
+        assert!(
+            hdc.is_lucky_quarantine_win,
+            "HDC M06 winner MUST be tagged lucky_quarantine_win!"
+        );
+
+        let hdc_recall = mem
+            .recall_pit_memory(Some("HDC"), "2026-12-11", 20)
+            .unwrap();
+        assert!(
+            hdc_recall
+                .lessons
+                .iter()
+                .any(|l| l.pattern_tag == "forensic_v4_symbol_lucky_quarantine"
+                    && l.symbol.as_deref() == Some("HOSE:HDC")),
+            "HDC lucky quarantine lesson must be distilled cleanly!"
+        );
+
+        // Cross-symbol <48h revenge check (`STB` buy 1 day after `DGC` -21M loss) + no duplicate `ngày` on same-symbol (`DGC`)
+        let cross_guard = mem
+            .evaluate_pretrade_guard_for_symbol(
+                Some(&mkt),
+                Some(&absent_bridge),
+                "HOSE:STB",
+                "BUY",
+                Some(62_000.0),
+                Some(59_000.0),
+                Some(70_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                &dt_guard_next_day,
+                false,
+            )
+            .unwrap();
+        let m10_cross = cross_guard
+            .triggered_warnings
+            .iter()
+            .find(|w| w.short_code == "M10")
+            .expect("Cross-symbol <48h revenge after -21M loss must trigger M10!");
+        assert!(m10_cross.warning_message_vi.contains("DGC"));
+
+        let same_guard = mem
+            .evaluate_pretrade_guard_for_symbol(
+                Some(&mkt),
+                Some(&absent_bridge),
+                "HOSE:DGC",
+                "BUY",
+                Some(35_000.0),
+                Some(33_000.0),
+                Some(40_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                &dt_guard_next_day,
+                false,
+            )
+            .unwrap();
+        let m10_same = same_guard
+            .triggered_warnings
+            .iter()
+            .find(|w| w.short_code == "M10")
+            .expect("Same-symbol <48h re-entry must trigger M10!");
+        assert!(
+            !m10_same.warning_message_vi.contains("ngày `DGC"),
+            "Must not duplicate symbol/ngày in M10 warning: {}",
+            m10_same.warning_message_vi
         );
     }
 }
