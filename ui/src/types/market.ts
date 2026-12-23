@@ -1633,6 +1633,8 @@ export interface Dm01HoldingDto {
   weightPct: number
   daysHeld: number | null
   sector: string | null
+  portfolioNavVnd?: number | null
+  portfolioCashVnd?: number | null
 }
 
 export interface Dm01WatchlistEntryDto {
@@ -3387,7 +3389,9 @@ export interface AutonomousInspectorBundleDto {
   startDate: string
   endDate: string
   vnindexLatestDate?: string | null
+  latestStoreVnindexDate?: string | null
   isLiveAutoRefreshed?: boolean
+  isRevalidatingLive?: boolean
   totalSessions: number
   initialCashVnd: number
   finalNavVnd: number
@@ -3551,6 +3555,15 @@ export interface RealHoldingShieldItemDto {
     | 'VI_PHAM_SL_CAT_1_2'
     | string
   shieldNoteVi: string
+  actionTier?:
+    | 'ACTION_BREACH_SL'
+    | 'ACTION_OVERWEIGHT_TRIM'
+    | 'ACTION_PROFIT_LOCK'
+    | 'ACTION_HOLD_OR_T2_LOCKED'
+    | string
+  actionTierLabelVi?: string
+  latestCandleDate?: string | null
+  candleLagsVnindex?: boolean
 }
 
 export interface RealPortfolioShieldReportDto {
@@ -3782,6 +3795,10 @@ export interface MatchedSymbolPastLossDto {
   peakUnrealizedPnlVnd: number
   isRoundTripGiveback: boolean
   mistakeCodes: string[]
+  realizedPartialPnlVnd?: number
+  cashDividendsVnd?: number
+  openUnrealizedPnlVnd?: number
+  openUnrealizedReturnPct?: number
 }
 
 export interface PreTradeDejaVuGuardVerdictDto {

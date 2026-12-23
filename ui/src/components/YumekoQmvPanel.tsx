@@ -15,6 +15,7 @@ import {
 import * as api from '../api/tauri'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { Kt01GateVerdict, ResearchExportVerificationDto } from '../types/market'
+import { isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 function fmtVnd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -77,7 +78,7 @@ export const YumekoQmvPanel: React.FC = () => {
   }, [activePane?.ticker, yumekoAsOf, replay?.active, loadYumekoForActiveTicker])
 
   const handleAskYumekoAi = async () => {
-    if (askingYumeko || !activePane) return
+    if (askingYumeko || !activePane || isSyntheticFormulaTicker(activePane.ticker)) return
     if (activePane.ticker.startsWith('MÃ ẨN') && !replay?.active) return
     const seq = ++requestSeqRef.current
     setAskingYumeko(true)
@@ -118,13 +119,23 @@ export const YumekoQmvPanel: React.FC = () => {
       </div>
     )
   }
-  const bb = yumekoContext?.hp01Blackbox ?? null
-  const isReal = yumekoContext?.flowProvenance === 'qmv_real' && Boolean(bb?.isProviderProprietary)
-  const vm01 = yumekoContext?.vm01Market ?? null
-  const holding = yumekoContext?.dm01RealHolding ?? null
-  const wl = yumekoContext?.dm01YumekoWatchlist ?? null
-  const vals = yumekoContext?.dn01Valuations ?? []
-  const theses = yumekoContext?.episodicTheses ?? []
+  const isFormulaTicker = Boolean(activePane?.ticker && isSyntheticFormulaTicker(activePane.ticker))
+  const activeSymBare = isFormulaTicker
+    ? ''
+    : (activePane?.ticker.split(':').pop() ?? activePane?.ticker ?? '').trim().toUpperCase()
+  const ctxMatchesSymbol =
+    !isFormulaTicker &&
+    Boolean(yumekoContext?.symbol && yumekoContext.symbol.trim().toUpperCase() === activeSymBare)
+  const bb = ctxMatchesSymbol ? (yumekoContext?.hp01Blackbox ?? null) : null
+  const isReal =
+    ctxMatchesSymbol &&
+    yumekoContext?.flowProvenance === 'qmv_real' &&
+    Boolean(bb?.isProviderProprietary)
+  const vm01 = ctxMatchesSymbol ? (yumekoContext?.vm01Market ?? null) : null
+  const holding = ctxMatchesSymbol ? (yumekoContext?.dm01RealHolding ?? null) : null
+  const wl = ctxMatchesSymbol ? (yumekoContext?.dm01YumekoWatchlist ?? null) : null
+  const vals = ctxMatchesSymbol ? (yumekoContext?.dn01Valuations ?? []) : []
+  const theses = ctxMatchesSymbol ? (yumekoContext?.episodicTheses ?? []) : []
 
   const handleCopyMarkdown = async () => {
     const md = lastExportedReceipt?.markdownSummary
@@ -191,7 +202,13 @@ export const YumekoQmvPanel: React.FC = () => {
               style={{ color: yumekoStatus?.available ? '#089981' : 'var(--tv-warn-text)' }}
             />
             <span className="font-semibold text-[11.5px] truncate">
-              Yumeko Top-Down ({yumekoContext?.symbol ?? activePane.ticker.split(':')[1] ?? activePane.ticker})
+              Yumeko Top-Down (
+              {isFormulaTicker
+                ? `📐 ${activePane.ticker}`
+                : ctxMatchesSymbol
+                  ? yumekoContext?.symbol
+                  : activeSymBare || activePane.ticker}
+              )
             </span>
           </div>
           <button
@@ -390,9 +407,11 @@ export const YumekoQmvPanel: React.FC = () => {
                   <Briefcase className="w-3 h-3" />
                   <span>DM01 · Nắm Giữ Thật</span>
                 </span>
-                <span className="text-[9.5px]">{holding.sha256Verified ? 'SHA-256 ✓' : 'Chưa xác thực'}</span>
+                <span className="text-[11px]">
+                  {holding.sha256Verified ? 'DM01 · SHA-256 ✓' : 'Chưa xác thực'}
+                </span>
               </div>
-              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Khối lượng:</span>
                 <span className="text-right font-semibold">{holding.quantity.toLocaleString('en-US')} cp</span>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Giá vốn TB:</span>

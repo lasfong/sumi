@@ -23,8 +23,15 @@ import type {
   MatchedSymbolPastLossDto,
   PreTradeDejaVuGuardVerdictDto,
 } from '../types/market'
+import {
+  formatMatchedPastLossOpenSummaryVi,
+  formatMistakeChipVi,
+  formatYmdShortDdMm,
+  isSyntheticFormulaTicker,
+  resolveHoldingActionTierMeta,
+} from '../utils/vnMarket'
 import { ReplayControlBar } from './ReplayControlBar'
-import { SumiAgentDrawer } from './SumiAgentDrawer'
+import { FormattedAgentMarkdown, SumiAgentDrawer } from './SumiAgentDrawer'
 
 function fmtMillionVnd(vnd: number | null | undefined): string {
   if (vnd === null || vnd === undefined || !Number.isFinite(vnd)) return '—'
@@ -49,14 +56,17 @@ export const CompanionHomePanel: React.FC = () => {
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
+  const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const theme = useWorkspaceStore((s) => s.theme)
 
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const refreshCompanionData = useWorkspaceStore((s) => s.refreshCompanionData)
   const dismissDueCompanionReminder = useWorkspaceStore((s) => s.dismissDueCompanionReminder)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
@@ -77,6 +87,7 @@ export const CompanionHomePanel: React.FC = () => {
     if (
       !tk ||
       isBlindMasked ||
+      isSyntheticFormulaTicker(tk) ||
       tk.startsWith('MÃ ẨN') ||
       tk.toUpperCase().includes('VNINDEX') ||
       tk.toUpperCase().includes('VN30F')
@@ -578,12 +589,12 @@ export const CompanionHomePanel: React.FC = () => {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="font-bold text-[11px] flex items-center gap-1">
+                      <div className="font-bold text-[11.5px] flex items-center gap-1">
                         <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
-                        <span>Khiên Danh Mục Thật (Read-Only 100%)</span>
+                        <span>Khiên Danh Mục Thật (Read-Only 100% · 4 Tầng QMV)</span>
                       </div>
                       {shield?.synced && (
-                        <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                           NAV: <strong>{fmtMillionVnd(shield.navVnd)}</strong> · Tiền mặt:{' '}
                           <strong>
                             {fmtMillionVnd(shield.cashVnd)} ({shield.cashRatioPct.toFixed(1)}%)
@@ -592,12 +603,30 @@ export const CompanionHomePanel: React.FC = () => {
                       )}
                     </div>
                     <div className="flex items-center gap-1">
+                      {!replay?.active &&
+                        shield?.holdings.some((h) => Boolean(h.candleLagsVnindex)) && (
+                          <button
+                            type="button"
+                            disabled={syncingEod}
+                            onClick={() => void syncUniverseEod()}
+                            className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                              borderColor: 'var(--tv-warn-text)',
+                              color: 'var(--tv-warn-text)',
+                            }}
+                            title="Một số mã trong danh mục đang trễ nến EOD so với VNINDEX — bấm để đồng bộ ngay"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
+                            <span>Sync EOD</span>
+                          </button>
+                        )}
                       {realPortfolioOverview?.personalScopeUpgradeRequired && (
                         <button
                           type="button"
                           disabled={oauthBusy}
                           onClick={() => void handleUpgradePersonalScopeOauth()}
-                          className="px-2 py-1 rounded text-[10px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer flex items-center gap-1"
+                          className="px-2 py-1 rounded text-[11px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer flex items-center gap-1"
                         >
                           <LogIn className="w-3 h-3" />
                           <span>Cấp quyền personal:read</span>
@@ -607,7 +636,7 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         disabled={syncingRealPortfolio}
                         onClick={() => void syncRealPortfolioNow(false)}
-                        className="px-2 py-1 rounded text-[10px] font-semibold bg-[#089981] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3 h-3 ${syncingRealPortfolio ? 'animate-spin' : ''}`} />
                         <span>{syncingRealPortfolio ? 'Đang tải...' : 'Đồng bộ'}</span>
@@ -616,77 +645,131 @@ export const CompanionHomePanel: React.FC = () => {
                   </div>
 
                   {!shield?.synced ? (
-                    <div className="p-2 rounded text-[10.5px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div className="p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
                       {shield?.summaryVi ??
                         'Bấm Đồng bộ để tải Danh mục thật & toàn bộ lịch sử khớp lệnh 2021–2026 từ Doraemi/Yumeko.'}
                     </div>
                   ) : shield.holdings.length === 0 ? (
-                    <div className="p-2 rounded text-[10.5px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
+                    <div className="p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
                       Đang cầm 100% tiền mặt ({fmtMillionVnd(shield.cashVnd)}) · Đã đồng bộ{' '}
                       {shield.totalTransactions20212026} lệnh 2021–2026.
                     </div>
                   ) : (
-                    <div className="space-y-1">
-                      {shield.holdings.map((h) => {
-                        const isDanger =
-                          h.shieldStance === 'VI_PHAM_SL_CAT_1_2' || h.shieldStance === 'CANH_BAO_SAT_SL'
-                        const isTrailingProfitWarn = h.shieldStance === 'VI_PHAM_CHAN_LAI'
+                    <>
+                      {/* Pinned 1-line 4-Tier Action Summary */}
+                      {(() => {
+                        const counts = { 1: 0, 2: 0, 3: 0, 4: 0 }
+                        for (const h of shield.holdings) {
+                          const meta = resolveHoldingActionTierMeta(h, theme)
+                          counts[meta.tierNumber] += 1
+                        }
                         return (
-                          <button
-                            key={h.symbol}
-                            type="button"
-                            title={h.shieldNoteVi}
-                            onClick={() => {
-                              inspectRealCampaignOnChart(null)
-                              setActiveTicker(h.canonicalTicker, 'pane-0')
-                            }}
-                            className="w-full text-left p-2 rounded cursor-pointer flex items-center justify-between gap-2"
+                          <div
+                            data-testid="companion-holding-tier-summary"
+                            className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded text-[11px] tabular-nums"
                             style={{
-                              backgroundColor: 'var(--tv-bg-panel)',
-                              border: isDanger
-                                ? '1px solid #F23645'
-                                : isTrailingProfitWarn
-                                  ? '1px solid #FF9800'
-                                  : '1px solid var(--tv-border)',
-                              color: 'var(--tv-text-primary)',
+                              backgroundColor: 'var(--tv-bg-elevated)',
+                              border: '1px solid var(--tv-border)',
+                              color: 'var(--tv-text-secondary)',
                             }}
                           >
-                            <div className="min-w-0">
-                              <div className="font-bold text-[11px] flex items-center gap-1.5">
-                                <span>{h.symbol}</span>
-                                <span className="text-[9.5px] font-normal opacity-75">
-                                  {h.quantity.toLocaleString('en-US')} CP · {h.navWeightPct.toFixed(1)}% NAV
-                                </span>
-                                {isTrailingProfitWarn && (
-                                  <span className="text-[9px] px-1 rounded bg-[#FF9800]/20 text-[#FF9800]">
-                                    CHẶN LÃI
-                                  </span>
-                                )}
-                                {h.exceedsMaxWeightCap && (
-                                  <span className="text-[9px] px-1 rounded bg-[#FF9800]/20 text-[#FF9800]">
-                                    &gt;{shield.maxSymbolAllocationPct}% NAV
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
-                                Giá vốn: {fmtPriceVnd(h.avgCostVnd)} · SL Keylevel:{' '}
-                                <strong>{fmtPriceVnd(h.stopLossKeylevelVnd)}</strong>
-                              </div>
-                            </div>
-                            <div className="text-right shrink-0 tabular-nums">
-                              <div
-                                className="font-bold text-[11px]"
-                                style={{ color: h.unrealizedPnlPct >= 0 ? '#089981' : '#F23645' }}
-                              >
-                                {h.unrealizedPnlPct >= 0 ? '+' : ''}
-                                {h.unrealizedPnlPct.toFixed(1)}%
-                              </div>
-                              <div className="text-[9.5px] opacity-80">{fmtMillionVnd(h.unrealizedPnlVnd)}</div>
-                            </div>
-                          </button>
+                            <span>
+                              <strong>{shield.holdings.length} mã:</strong>
+                            </span>
+                            <span style={{ color: counts[1] > 0 ? '#DC2626' : undefined }}>
+                              🔴 T1 Gãy SL: <strong>{counts[1]}</strong>
+                            </span>
+                            <span style={{ color: counts[2] > 0 ? 'var(--tv-warn-text)' : undefined }}>
+                              🟠 T2 Quá trần: <strong>{counts[2]}</strong>
+                            </span>
+                            <span style={{ color: counts[3] > 0 ? '#089981' : undefined }}>
+                              🟢 T3 Khóa lãi: <strong>{counts[3]}</strong>
+                            </span>
+                            <span>
+                              🔵 T4 Giữ/T+2.5: <strong>{counts[4]}</strong>
+                            </span>
+                          </div>
                         )
-                      })}
-                    </div>
+                      })()}
+
+                      <div
+                        data-testid="companion-holdings-scroll-region"
+                        className="max-h-[32vh] overflow-y-auto tv-scroll pr-1 space-y-1.5"
+                      >
+                        {shield.holdings.map((h) => {
+                          const tierMeta = resolveHoldingActionTierMeta(h, theme)
+                          const hasLockedT2 = (h.lockedT2Qty ?? 0) > 0
+                          return (
+                            <button
+                              key={h.symbol}
+                              type="button"
+                              title={`${tierMeta.fullLabelVi} — ${h.shieldNoteVi}`}
+                              onClick={() => {
+                                inspectRealCampaignOnChart(null)
+                                setActiveTicker(h.canonicalTicker, 'pane-0')
+                              }}
+                              className="w-full text-left p-2 rounded cursor-pointer flex items-center justify-between gap-2"
+                              style={{
+                                backgroundColor: 'var(--tv-bg-panel)',
+                                border: `1px solid ${tierMeta.borderColor}`,
+                                color: 'var(--tv-text-primary)',
+                              }}
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-bold text-[11.5px] flex items-center gap-1.5 flex-wrap">
+                                  <span>{h.symbol}</span>
+                                  <span
+                                    className="text-[11px] px-1.5 py-0 rounded font-semibold"
+                                    style={{
+                                      backgroundColor: tierMeta.badgeBg,
+                                      color: tierMeta.badgeFg,
+                                    }}
+                                  >
+                                    {tierMeta.shortBadgeVi}
+                                  </span>
+                                  <span className="text-[11px] font-normal opacity-80 tabular-nums">
+                                    {h.quantity.toLocaleString('en-US')} CP · {h.navWeightPct.toFixed(1)}% NAV
+                                  </span>
+                                  {h.candleLagsVnindex && !replay?.active && (
+                                    <span
+                                      className="text-[11px] px-1 rounded font-semibold"
+                                      style={{
+                                        backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)',
+                                        color: 'var(--tv-warn-text)',
+                                      }}
+                                      title={`Dữ liệu nến đang dừng ở ${formatYmdShortDdMm(h.latestCandleDate)}, trễ so với HOSE:VNINDEX`}
+                                    >
+                                      ⚠ Nến {formatYmdShortDdMm(h.latestCandleDate)}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                                  Giá vốn: {fmtPriceVnd(h.avgCostVnd)} · SL Keylevel:{' '}
+                                  <strong>{fmtPriceVnd(h.stopLossKeylevelVnd)}</strong>
+                                  {hasLockedT2 && (
+                                    <span>
+                                      {' '}
+                                      · Khả dụng {(h.sellableQty ?? 0).toLocaleString('en-US')} / Chờ T+2.5{' '}
+                                      {(h.lockedT2Qty ?? 0).toLocaleString('en-US')}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0 tabular-nums">
+                                <div
+                                  className="font-bold text-[11.5px]"
+                                  style={{ color: h.unrealizedPnlPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                                >
+                                  {h.unrealizedPnlPct >= 0 ? '+' : ''}
+                                  {h.unrealizedPnlPct.toFixed(1)}%
+                                </div>
+                                <div className="text-[11px] opacity-85">{fmtMillionVnd(h.unrealizedPnlVnd)}</div>
+                              </div>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </>
                   )}
                 </div>
               )
@@ -780,17 +863,17 @@ export const CompanionHomePanel: React.FC = () => {
                             className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0"
                             style={{ color: 'var(--tv-text-primary)' }}
                           >
-                            <div className="font-bold text-[10.5px] flex items-center gap-1 flex-wrap">
+                            <div className="font-bold text-[11px] flex items-center gap-1 flex-wrap">
                               <span>{c.symbol}</span>
-                              <span className="font-normal opacity-75 text-[9.5px]">
+                              <span className="font-normal opacity-75 text-[11px] whitespace-nowrap">
                                 {c.entryDate} → {c.exitDate ?? 'Đang giữ'}
                               </span>
                               {c.mistakeCodes.map((mc) => (
                                 <span
                                   key={mc}
-                                  className="px-1 rounded text-[9px] bg-[#F23645]/20 text-[#F23645]"
+                                  className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645]"
                                 >
-                                  {mc.slice(0, 3)}
+                                  {formatMistakeChipVi(mc)}
                                 </span>
                               ))}
                               {c.isRoundTripGiveback && (
@@ -891,30 +974,39 @@ export const CompanionHomePanel: React.FC = () => {
                   </button>
                 )}
               </div>
-              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => (
-                <div key={loss.campaignId} className="text-[11px] leading-snug">
-                  <strong>
-                    {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
-                  </strong>{' '}
-                  <span className="text-[#F23645] font-semibold">
-                    {fmtMillionVnd(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
-                  </span>
-                  {loss.isRoundTripGiveback && (
-                    <span>
-                      {' '}
-                      · 🎢 Bỏ lỡ đỉnh +{fmtMillionVnd(loss.peakUnrealizedPnlVnd)} (+
-                      {loss.mfePct.toFixed(1)}%)
-                    </span>
-                  )}
-                </div>
-              ))}
+              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
+                const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionVnd)
+                return (
+                  <div key={loss.campaignId} className="text-[11px] leading-snug">
+                    {openSummary ? (
+                      <span>{openSummary}</span>
+                    ) : (
+                      <>
+                        <strong>
+                          {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
+                        </strong>{' '}
+                        <span className="text-[#F23645] font-semibold">
+                          {fmtMillionVnd(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                        </span>
+                      </>
+                    )}
+                    {loss.isRoundTripGiveback && (
+                      <span>
+                        {' '}
+                        · 🎢 Bỏ lỡ đỉnh +{fmtMillionVnd(loss.peakUnrealizedPnlVnd)} (+
+                        {loss.mfePct.toFixed(1)}%)
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
               {pretradeGuard.triggeredWarnings.slice(0, 1).map((w) => (
                 <div
                   key={w.shortCode}
                   className="text-[11px] leading-snug"
                   style={{ color: 'var(--tv-text-secondary)' }}
                 >
-                  <strong>[{w.shortCode}]</strong> {w.warningMessageVi}
+                  <FormattedAgentMarkdown text={`**[${w.shortCode}]** ${w.warningMessageVi}`} />
                 </div>
               ))}
             </div>

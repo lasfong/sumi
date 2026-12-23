@@ -1,5 +1,5 @@
-import React from 'react'
-import { Briefcase, ChevronDown, ChevronUp, Compass, FlaskConical, History, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { Briefcase, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, FlaskConical, History, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { BottomDockTab } from '../types/market'
 import { AutonomousInspectorTab } from './dock/AutonomousInspectorTab'
@@ -30,11 +30,37 @@ export const BottomTradingDock: React.FC = () => {
   const setBottomDockMaximized = useWorkspaceStore((s) => s.setBottomDockMaximized)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
 
-  const heightStyle = !bottomDockOpen
+  const tabListRef = useRef<HTMLDivElement | null>(null)
+  const [hasScrollLeft, setHasScrollLeft] = useState(false)
+  const [hasScrollRight, setHasScrollRight] = useState(false)
+
+  const updateTabScrollState = useCallback(() => {
+    const el = tabListRef.current
+    if (!el) return
+    setHasScrollLeft(el.scrollLeft > 2)
+    setHasScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
+  }, [])
+
+  useEffect(() => {
+    updateTabScrollState()
+    const el = tabListRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => updateTabScrollState())
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [updateTabScrollState])
+
+  const scrollTabsBy = (deltaPx: number) => {
+    const el = tabListRef.current
+    if (!el) return
+    el.scrollBy({ left: deltaPx, behavior: 'smooth' })
+  }
+
+  const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
     : bottomDockMaximized
-      ? { height: '62vh' }
-      : { height: bottomDockHeight }
+      ? { height: 'min(62vh, calc(100vh - 300px))' }
+      : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
 
   return (
     <section
@@ -48,47 +74,96 @@ export const BottomTradingDock: React.FC = () => {
     >
       {/* Dock Tab Bar */}
       <div
-        className="flex items-center justify-between px-2 shrink-0"
+        className="flex items-center justify-between px-2 shrink-0 gap-1"
         style={{ height: 32, borderBottom: bottomDockOpen ? '1px solid var(--tv-border)' : 'none' }}
       >
-        <div
-          role="tablist"
-          aria-label="Các công cụ giao dịch"
-          className="flex items-center h-full gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar"
-          onKeyDown={(e) => {
-            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
-            e.preventDefault()
-            const idx = DOCK_TABS.findIndex((t) => t.id === bottomDockTab)
-            const nextIdx =
-              e.key === 'Home'
-                ? 0
-                : e.key === 'End'
-                  ? DOCK_TABS.length - 1
-                  : (idx + (e.key === 'ArrowRight' ? 1 : -1) + DOCK_TABS.length) % DOCK_TABS.length
-            const nextTab = DOCK_TABS[nextIdx]
-            if (!nextTab) return
-            setBottomDockTab(nextTab.id)
-            if (typeof document !== 'undefined') {
-              document.getElementById(`dock-tab-${nextTab.id}`)?.focus()
-            }
-          }}
-        >
-          {DOCK_TABS.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              id={`dock-tab-${id}`}
-              tabIndex={bottomDockTab === id ? 0 : -1}
-              aria-selected={bottomDockOpen && bottomDockTab === id}
-              className="tv-tab text-[12px]"
-              onClick={() => setBottomDockTab(id)}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{label}</span>
-            </button>
-          ))}
+        {hasScrollLeft && (
+          <button
+            type="button"
+            aria-label="Cuộn thanh công cụ sang trái"
+            title="Cuộn sang các tab bên trái"
+            onClick={() => scrollTabsBy(-220)}
+            className="tv-icon-btn w-5 h-6 shrink-0"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+        )}
+        <div className="relative flex-1 min-w-0 h-full flex items-center">
+          <div
+            ref={tabListRef}
+            role="tablist"
+            aria-label="Các công cụ giao dịch"
+            onScroll={updateTabScrollState}
+            className="flex items-center h-full gap-1 w-full min-w-0 overflow-x-auto no-scrollbar"
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
+              e.preventDefault()
+              const idx = DOCK_TABS.findIndex((t) => t.id === bottomDockTab)
+              const nextIdx =
+                e.key === 'Home'
+                  ? 0
+                  : e.key === 'End'
+                    ? DOCK_TABS.length - 1
+                    : (idx + (e.key === 'ArrowRight' ? 1 : -1) + DOCK_TABS.length) % DOCK_TABS.length
+              const nextTab = DOCK_TABS[nextIdx]
+              if (!nextTab) return
+              setBottomDockTab(nextTab.id)
+              if (typeof document !== 'undefined') {
+                const btn = document.getElementById(`dock-tab-${nextTab.id}`)
+                btn?.focus()
+                btn?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+              }
+            }}
+          >
+            {DOCK_TABS.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                id={`dock-tab-${id}`}
+                tabIndex={bottomDockTab === id ? 0 : -1}
+                aria-selected={bottomDockOpen && bottomDockTab === id}
+                className="tv-tab text-[12px] shrink-0"
+                onClick={(e) => {
+                  setBottomDockTab(id)
+                  e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+                }}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+          {hasScrollLeft && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 top-0 bottom-0 w-5"
+              style={{
+                background: 'linear-gradient(to right, var(--tv-bg-panel), transparent)',
+              }}
+            />
+          )}
+          {hasScrollRight && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute right-0 top-0 bottom-0 w-6"
+              style={{
+                background: 'linear-gradient(to left, var(--tv-bg-panel), transparent)',
+              }}
+            />
+          )}
         </div>
+        {hasScrollRight && (
+          <button
+            type="button"
+            aria-label="Cuộn thanh công cụ sang phải"
+            title="Xem tiếp Sổ Tiền Kiểm & Đài Khảo Nghiệm 16 Năm"
+            onClick={() => scrollTabsBy(220)}
+            className="tv-icon-btn w-5 h-6 shrink-0"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         <div className="flex items-center gap-0.5 shrink-0">
           {bottomDockOpen && (

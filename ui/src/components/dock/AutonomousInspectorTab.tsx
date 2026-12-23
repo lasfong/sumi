@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import {
   Activity,
   Award,
@@ -86,7 +87,7 @@ function actionBadgeStyle(actionKind: string, pnlVnd?: number | null): {
     case 'HOLD_SL_RATCHET':
       return { bg: 'rgba(59, 130, 246, 0.18)', fg: '#93C5FD', label: 'GIỮ & DỜI SL' }
     case 'T_PLUS_LOCKED_EXIT_ALERT':
-      return { bg: 'rgba(245, 158, 11, 0.22)', fg: '#FCD34D', label: 'CHỜ HÀNG T+' }
+      return { bg: 'rgba(245, 158, 11, 0.22)', fg: 'var(--tv-warn-text)', label: 'CHỜ HÀNG T+' }
     case 'EXIT_ALL': {
       const win = (pnlVnd ?? 0) >= 0
       return {
@@ -395,6 +396,11 @@ export const AutonomousInspectorTab: React.FC = () => {
 
   const [bundle, setBundle] = useState<AutonomousInspectorBundleDto | null>(null)
   const [profileId, setProfileId] = useState<string>('winning_unified')
+  const profileIdRef = useRef<string>('winning_unified')
+  profileIdRef.current = profileId
+  const qmvRealPrefRef = useRef<boolean | null>(inspectorUseYumekoQmvReal)
+  qmvRealPrefRef.current = inspectorUseYumekoQmvReal
+  const loadReqSeqRef = useRef<number>(0)
   const [loading, setLoading] = useState<boolean>(false)
   const [runningLive, setRunningLive] = useState<boolean>(false)
   const [capitalInputText, setCapitalInputText] = useState<string>(() =>
@@ -424,18 +430,23 @@ export const AutonomousInspectorTab: React.FC = () => {
 
   const loadBundle = useCallback(
     async (targetProfile: string, useQmvRealOverride?: boolean) => {
+      const seq = ++loadReqSeqRef.current
       setLoading(true)
       try {
         const effQmv =
           useQmvRealOverride !== undefined ? useQmvRealOverride : inspectorUseYumekoQmvReal
         const res = await api.autonomousInspectorLoad(targetProfile, effQmv)
+        if (seq !== loadReqSeqRef.current) return
         setBundle(res)
         setProfileId(res.profileId)
         setLastInspectorSimNavVnd(res.finalNavVnd)
       } catch (err) {
+        if (seq !== loadReqSeqRef.current) return
         pushToast('error', `Không tải được Đài Khảo Nghiệm 16 Năm: ${String(err)}`)
       } finally {
-        setLoading(false)
+        if (seq === loadReqSeqRef.current) {
+          setLoading(false)
+        }
       }
     },
     [inspectorUseYumekoQmvReal, pushToast, setLastInspectorSimNavVnd],
@@ -445,6 +456,29 @@ export const AutonomousInspectorTab: React.FC = () => {
     void loadBundle(profileId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Subscribe to background SWR live revalidation events (`< 20ms` initial preview -> live EOD update)
+  useEffect(() => {
+    if (!api.isTauriRuntime()) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listen<AutonomousInspectorBundleDto>('sumi://autonomous-inspector-updated', (ev) => {
+      if (disposed || !ev.payload) return
+      if (ev.payload.profileId !== profileIdRef.current) return
+      if (qmvRealPrefRef.current === false && ev.payload.qmvRealEnabled === true) return
+      setBundle(ev.payload)
+      setLastInspectorSimNavVnd(ev.payload.finalNavVnd)
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [setLastInspectorSimNavVnd])
 
   const prevEodNonceRef = useRef<number>(eodSyncCompletedNonce)
   useEffect(() => {
@@ -812,7 +846,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                   resetScrollPosition()
                 }}
                 title={`${cs.cycleLabelVi}\nSumi: ${fmtSignedPct(cs.cycleReturnPct)} (DD ${cs.maxDrawdownPct.toFixed(1)}%) vs VNI ${fmtSignedPct(cs.vnindexReturnPct)} | Alpha ${fmtSignedPct(cs.alphaVsVnindexPct)}`}
-                className="h-6 px-1.5 rounded text-[10.5px] border cursor-pointer tabular-nums flex items-center gap-1"
+                className="h-6 px-1.5 rounded text-[11px] border cursor-pointer tabular-nums flex items-center gap-1"
                 style={{
                   backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                   borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -820,12 +854,32 @@ export const AutonomousInspectorTab: React.FC = () => {
                 }}
               >
                 <span className="font-semibold">{CYCLE_SHORT_LABELS[cs.cycleCode] ?? cs.cycleCode}</span>
-                <span style={{ color: pos ? '#10B981' : '#F87171', fontWeight: 700 }}>
+                <span style={{ color: pos ? '#089981' : '#F23645', fontWeight: 700 }}>
                   {fmtSignedPct(cs.cycleReturnPct, 1)}
                 </span>
               </button>
             )
           })}
+
+          {bundle?.isRevalidatingLive && (
+            <span
+              data-testid="inspector-swr-revalidating-badge"
+              className="inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] font-semibold"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 14%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--tv-warn-text) 45%, transparent)',
+                color: 'var(--tv-warn-text)',
+              }}
+              title={
+                bundle.latestStoreVnindexDate
+                  ? `Đang tính toán nền từ ${bundle.endDate} lên phiên EOD ${bundle.latestStoreVnindexDate}`
+                  : 'Đang tính toán nền theo nến EOD mới nhất'
+              }
+            >
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              <span>⚡ Đang cập nhật nền Tờ Lệnh Sáng T+1 theo nến EOD mới nhất...</span>
+            </span>
+          )}
         </div>
 
         {/* Right: Filters & View Mode Switcher */}

@@ -84,7 +84,7 @@ export const CommandPaletteModal: React.FC = () => {
     return [
       {
         id: 'cmd-mode-companion',
-        category: 'Đồng Hành v3.4',
+        category: 'Đồng Hành v4.3',
         title: 'Chuyển sang Chế Độ 🧭 Đồng Hành Hàng Ngày (15 phút/ngày)',
         subtitle: 'Không gian 2 cột thoáng đãng: Sumi Agent + Checklist + Danh mục thật + 1 Biểu đồ sạch',
         keywords: 'companion dong hanh hang ngay che do toi gian',
@@ -95,7 +95,7 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-mode-pro',
-        category: 'Đồng Hành v3.4',
+        category: 'Đồng Hành v4.3',
         title: 'Chuyển sang Chế Độ 📈 Supercharts Chuyên Sâu',
         subtitle: 'Mở đầy đủ đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO',
         keywords: 'pro supercharts chuyen sau phan tich ky thuat',
@@ -462,8 +462,10 @@ export const CommandPaletteModal: React.FC = () => {
       onClick={(e) => {
         if (e.target === dialogRef.current) setCommandPaletteOpen(false)
       }}
-      className="p-0 rounded-lg shadow-2xl w-[620px] max-w-[94vw] max-h-[78vh] overflow-hidden backdrop:bg-black/60"
+      className="tv-dialog p-0 rounded-lg shadow-2xl w-[620px] overflow-hidden backdrop:bg-black/60"
       style={{
+        maxWidth: 'min(94vw, 620px)',
+        maxHeight: '78vh',
         backgroundColor: 'var(--tv-bg-elevated)',
         color: 'var(--tv-text-primary)',
         border: '1px solid var(--tv-border)',
@@ -619,11 +621,11 @@ export const CommandPaletteModal: React.FC = () => {
         </div>
 
         <div
-          className="flex items-center justify-between px-3 py-1.5 text-[10px] shrink-0"
+          className="flex items-center justify-between px-3 py-1.5 text-[11px] shrink-0"
           style={{ borderTop: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}
         >
           <span>Mẹo: Gõ &gt; để lọc riêng câu lệnh · ↑↓ di chuyển · Enter thực thi</span>
-          <span>Sumi v4.3.1 Command Palette</span>
+          <span>Sumi v4.3.2 Command Palette</span>
         </div>
       </div>
     </dialog>

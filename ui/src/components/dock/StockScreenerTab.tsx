@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -233,7 +233,9 @@ const VOL_SPIKE_SIGNAL_IDS = new Set([
   'qmv.new_high_50',
 ])
 
-export const StockScreenerTab: React.FC = () => {
+export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse | null }> = ({
+  initialResult = null,
+}) => {
   const watchlists = useWorkspaceStore((s) => s.watchlists)
   const activeWatchlistId = useWorkspaceStore((s) => s.activeWatchlistId)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
@@ -296,7 +298,7 @@ export const StockScreenerTab: React.FC = () => {
   const [selectedSavedId, setSelectedSavedId] = useState<string>('')
 
   const [scanning, setScanning] = useState(false)
-  const [result, setResult] = useState<StockScreenerResponse | null>(null)
+  const [result, setResult] = useState<StockScreenerResponse | null>(initialResult)
   const [sortCol, setSortCol] = useState<SortKey>('nativeBbPriorityScore')
   const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('descending')
   const [liveStatus, setLiveStatus] = useState('')
@@ -716,8 +718,56 @@ export const StockScreenerTab: React.FC = () => {
     return rows
   }, [result, sortCol, sortDir])
 
-  const renderSortHeader = (col: SortKey, label: string, alignRight = false, title?: string) => (
-    <th scope="col" aria-sort={sortCol === col ? sortDir : undefined} title={title}>
+  const tableScrollRef = useRef<HTMLDivElement | null>(null)
+  const [hasScrollLeft, setHasScrollLeft] = useState<boolean>(false)
+  const [hasScrollRight, setHasScrollRight] = useState<boolean>(false)
+
+  const updateTableScrollShadows = useCallback(() => {
+    const el = tableScrollRef.current
+    if (!el) return
+    setHasScrollLeft(el.scrollLeft > 2)
+    setHasScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
+  }, [])
+
+  useEffect(() => {
+    updateTableScrollShadows()
+    const el = tableScrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => updateTableScrollShadows())
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [updateTableScrollShadows, sortedRows.length])
+
+  const renderSortHeader = (
+    col: SortKey,
+    label: string,
+    alignRight = false,
+    title?: string,
+    stickySide?: 'left' | 'right',
+  ) => (
+    <th
+      scope="col"
+      aria-sort={sortCol === col ? sortDir : undefined}
+      title={title}
+      className={
+        stickySide === 'left'
+          ? 'sticky left-0 tv-sticky-col-left'
+          : stickySide === 'right'
+            ? 'sticky right-0 tv-sticky-col-right'
+            : undefined
+      }
+      style={
+        stickySide === 'left'
+          ? {
+              boxShadow: hasScrollLeft ? '8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+            }
+          : stickySide === 'right'
+            ? {
+                boxShadow: hasScrollRight ? '-8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+              }
+            : undefined
+      }
+    >
       <button
         type="button"
         onClick={() => handleSort(col)}
@@ -1888,11 +1938,13 @@ export const StockScreenerTab: React.FC = () => {
 
       {/* Semantic Sortable QMV Screener Table (`>= 145px` scrollRegion / `>= 115px` tbody at 276px dock!) */}
       <div
+        ref={tableScrollRef}
         role="region"
         aria-labelledby="screener-table-caption"
         tabIndex={0}
         className="flex-1 min-h-0 overflow-auto tv-scroll"
         onScroll={(e) => {
+          updateTableScrollShadows()
           const el = e.currentTarget
           if (renderLimit < sortedRows.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
             setRenderLimit((prev) => Math.min(sortedRows.length, prev + 100))
@@ -1920,13 +1972,16 @@ export const StockScreenerTab: React.FC = () => {
             </p>
           </div>
         ) : (
-        <table className="tv-table tabular-nums min-w-[940px]">
+        <table
+          className="tv-table tabular-nums min-w-[940px]"
+          style={{ borderCollapse: 'separate', borderSpacing: 0 }}
+        >
           <caption id="screener-table-caption" className="sr-only-live">
             Bảng lọc kỹ thuật chuẩn QMV (475 mã Việt Nam · Phân nhóm Ngành & Dòng tiền DT1/DT2/DT3)
           </caption>
           <thead>
             <tr>
-              {renderSortHeader('symbol', 'Mã')}
+              {renderSortHeader('symbol', 'Mã', false, undefined, 'left')}
               <th scope="col">Ngành QMV</th>
               <th scope="col" title="Phân nhóm Dòng tiền QMV: DT1 (Tạo lập/Trụ) · DT2 (Mid-cap) · DT3 (Đầu cơ)">
                 DT
@@ -1949,12 +2004,18 @@ export const StockScreenerTab: React.FC = () => {
                 'OHLCV Proxy Z-50 [0..100]: <=30 Duy trì (xanh) · >=70 Bão hòa (đỏ)',
               )}
               {renderSortHeader('rsi14', 'RSI(14)', true)}
-              {renderSortHeader('pe', 'P/E · ROE · An toàn', true, 'Định giá DN01 + Cổng Không được chết / Beneish M-Score')}
               {hasYumekoPlugin &&
                 renderSortHeader('qmvRealTmc', 'QMV TMC', true, 'Hộp đen QMV Thật từ Yumeko (TTL cờ dòng tiền ≤ 5 phiên)')}
               <th scope="col">1W / 1D / 1H</th>
               {renderSortHeader('healthScore', 'Điểm SK', true)}
               <th scope="col">Tín hiệu QMV kích hoạt</th>
+              {renderSortHeader(
+                'pe',
+                'P/E · ROE · An toàn & Pháp y',
+                true,
+                'Cột ghim cố định bên phải: Định giá PIT 59-Cột + Pháp y BCTC (Dechow F / Altman Z″ / CĐTS) + Cổng U6 + Tín hiệu M2/M3',
+                'right',
+              )}
             </tr>
           </thead>
           <tbody>
@@ -1979,7 +2040,13 @@ export const StockScreenerTab: React.FC = () => {
                     onClick={() => setActiveTicker(row.ticker)}
                     title={`Nhấp để mở biểu đồ ${row.ticker} (${row.qmvSectorLabel ?? row.exchange})`}
                   >
-                    <td>
+                    <td
+                      data-testid="screener-sticky-symbol-col"
+                      className="sticky left-0 tv-sticky-col-left"
+                      style={{
+                        boxShadow: hasScrollLeft ? '8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+                      }}
+                    >
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -2247,105 +2314,6 @@ export const StockScreenerTab: React.FC = () => {
                     >
                       {row.rsi14 != null ? row.rsi14.toFixed(1) : '—'}
                     </td>
-                    <td className="text-right text-[10.5px]">
-                      <div className="inline-flex items-center gap-1 justify-end">
-                        {row.pe != null || row.roe != null ? (
-                          <span
-                            title={`Live P/E ${row.pe != null ? `${row.pe.toFixed(2)}x` : '—'} · P/B ${row.pb != null ? `${row.pb.toFixed(2)}x` : '—'} · Vốn hóa ${row.marketCapBn != null ? `${row.marketCapBn.toFixed(0)} tỷ` : '—'}`}
-                          >
-                            <span>{row.pe != null ? `${row.pe.toFixed(1)}x` : '—'}</span>
-                            <span style={{ color: 'var(--tv-text-muted)' }}> · </span>
-                            <span style={{ color: (row.roe ?? 0) >= 15 ? 'var(--tv-up)' : 'var(--tv-text-secondary)' }}>
-                              {row.roe != null ? `${row.roe.toFixed(0)}%` : '—'}
-                            </span>
-                          </span>
-                        ) : (
-                          <span>—</span>
-                        )}
-                        {row.valuationAnomalyFlag && (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
-                            title="Cảnh báo dị biệt định giá PIT (Lỗ TTM, VCSH âm hoặc P/E < 1.8x / > 120x / P/B < 0.20x)"
-                          >
-                            ⚠ ĐG
-                          </span>
-                        )}
-                        {row.minorityLeakagePct != null && row.minorityLeakagePct >= 30 && (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{
-                              backgroundColor:
-                                row.minorityLeakagePct >= 50
-                                  ? 'rgba(242, 54, 69, 0.2)'
-                                  : 'rgba(251, 192, 45, 0.18)',
-                              color: row.minorityLeakagePct >= 50 ? '#F23645' : 'var(--tv-warn-text)',
-                            }}
-                            title={`Cảnh báo rò rỉ lợi nhuận cổ đông thiểu số TTM = ${row.minorityLeakagePct.toFixed(1)}% (≥ 30%)`}
-                          >
-                            CĐTS {row.minorityLeakagePct.toFixed(0)}%
-                          </span>
-                        )}
-                        {(row.forensicTier === 'severe' || row.forensicTier === 'watch') && (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{
-                              backgroundColor:
-                                row.forensicTier === 'severe'
-                                  ? 'rgba(242, 54, 69, 0.2)'
-                                  : 'rgba(251, 192, 45, 0.18)',
-                              color: row.forensicTier === 'severe' ? '#F23645' : 'var(--tv-warn-text)',
-                            }}
-                            title={`Pháp y BCTC (${row.forensicTier}): Dechow F=${row.dechowFScore != null ? row.dechowFScore.toFixed(2) : '—'} · Altman Z''=${row.altmanZDoublePrime != null ? row.altmanZDoublePrime.toFixed(2) : '—'}`}
-                          >
-                            {row.forensicTier === 'severe' ? 'PHÁP Y!' : 'F/Z″'}
-                          </span>
-                        )}
-                        {row.safetyPassed === false || row.beneishManipulatorRisk ? (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: '#F23645' }}
-                            title={row.safetySummary ?? 'Cảnh báo rủi ro BCTC / M-Score'}
-                          >
-                            RỦI RO
-                          </span>
-                        ) : row.safetyPassed === true ? (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
-                            title={`${row.safetySummary ?? 'Đạt Không được chết'}${row.beneishMScore != null ? ` · M=${row.beneishMScore.toFixed(2)}` : ''}`}
-                          >
-                            SAFE
-                          </span>
-                        ) : null}
-                        {row.u6QualityPassed === false ? (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: '#F87171' }}
-                            title={row.u6VetoReasonVi ?? 'Chặn cứng Cổng U6 BCTC PIT'}
-                          >
-                            CHẶN U6
-                          </span>
-                        ) : row.pitQuarterLabel ? (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#10B981' }}
-                            title={`PIT ${row.pitQuarterLabel} · ROE ${row.pitRoePct != null ? `${row.pitRoePct.toFixed(1)}%` : '—'} · EPS YoY ${row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(1)}%` : '—'} · Pha loãng IAS-33 ${row.pitDilutionPct != null ? `${row.pitDilutionPct.toFixed(1)}%` : '0%'}`}
-                          >
-                            U6 {row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(0)}%` : '✓'}
-                          </span>
-                        ) : null}
-                        {row.u3GatePassed && (
-                          <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#60A5FA' }}
-                            title={`Đạt Cổng U3 RS · RS20 ${row.rs20Pct != null ? `${row.rs20Pct >= 0 ? '+' : ''}${row.rs20Pct.toFixed(1)}%` : '—'} · Ext SMA50 ${row.extSma50Pct != null ? `${row.extSma50Pct >= 0 ? '+' : ''}${row.extSma50Pct.toFixed(1)}%` : '—'}`}
-                          >
-                            U3
-                          </span>
-                        )}
-                      </div>
-                    </td>
                     {hasYumekoPlugin && (
                       <td className="text-right text-[10.5px]">
                         {row.qmvRealProvenance ? (
@@ -2463,6 +2431,127 @@ export const StockScreenerTab: React.FC = () => {
                     </td>
                     <td className="max-w-[270px] truncate text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                       {row.matchedSignals.length > 0 ? row.matchedSignals.join(' · ') : '—'}
+                    </td>
+                    <td
+                      data-testid="screener-sticky-forensic-col"
+                      className="sticky right-0 tv-sticky-col-right text-right text-[11px]"
+                      style={{
+                        boxShadow: hasScrollRight ? '-8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+                      }}
+                    >
+                      <div className="inline-flex items-center gap-1 justify-end">
+                        {row.v4BuySignalKind === 'm2_breakout_lvn' && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#059669] text-white"
+                            title="M2 · Nổ Breakout 2/3 LVN (Điểm mua hành động Sumi v4)"
+                          >
+                            M2
+                          </span>
+                        )}
+                        {row.v4BuySignalKind === 'm3_flip_retest' && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#0284C7] text-white"
+                            title="M3 · Retest Tiết Cung Flip-Zone (Điểm mua hành động Sumi v4)"
+                          >
+                            M3
+                          </span>
+                        )}
+                        {row.pe != null || row.roe != null ? (
+                          <span
+                            title={`Live P/E ${row.pe != null ? `${row.pe.toFixed(2)}x` : '—'} · P/B ${row.pb != null ? `${row.pb.toFixed(2)}x` : '—'} · Vốn hóa ${row.marketCapBn != null ? `${row.marketCapBn.toFixed(0)} tỷ` : '—'}`}
+                          >
+                            <span>{row.pe != null ? `${row.pe.toFixed(1)}x` : '—'}</span>
+                            <span style={{ color: 'var(--tv-text-muted)' }}> · </span>
+                            <span style={{ color: (row.roe ?? 0) >= 15 ? 'var(--tv-up)' : 'var(--tv-text-secondary)' }}>
+                              {row.roe != null ? `${row.roe.toFixed(0)}%` : '—'}
+                            </span>
+                          </span>
+                        ) : (
+                          <span>—</span>
+                        )}
+                        {row.valuationAnomalyFlag && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
+                            title="Cảnh báo dị biệt định giá PIT (Lỗ TTM, VCSH âm hoặc P/E < 1.8x / > 120x / P/B < 0.20x)"
+                          >
+                            ⚠ ĐG
+                          </span>
+                        )}
+                        {row.minorityLeakagePct != null && row.minorityLeakagePct >= 30 && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{
+                              backgroundColor:
+                                row.minorityLeakagePct >= 50
+                                  ? 'rgba(242, 54, 69, 0.2)'
+                                  : 'rgba(251, 192, 45, 0.18)',
+                              color: row.minorityLeakagePct >= 50 ? '#F23645' : 'var(--tv-warn-text)',
+                            }}
+                            title={`Cảnh báo rò rỉ lợi nhuận cổ đông thiểu số TTM = ${row.minorityLeakagePct.toFixed(1)}% (≥ 30%)`}
+                          >
+                            CĐTS {row.minorityLeakagePct.toFixed(0)}%
+                          </span>
+                        )}
+                        {(row.forensicTier === 'severe' || row.forensicTier === 'watch') && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{
+                              backgroundColor:
+                                row.forensicTier === 'severe'
+                                  ? 'rgba(242, 54, 69, 0.2)'
+                                  : 'rgba(251, 192, 45, 0.18)',
+                              color: row.forensicTier === 'severe' ? '#F23645' : 'var(--tv-warn-text)',
+                            }}
+                            title={`Pháp y BCTC (${row.forensicTier}): Dechow F=${row.dechowFScore != null ? row.dechowFScore.toFixed(2) : '—'} · Altman Z''=${row.altmanZDoublePrime != null ? row.altmanZDoublePrime.toFixed(2) : '—'}`}
+                          >
+                            {row.forensicTier === 'severe' ? 'PHÁP Y!' : 'F/Z″'}
+                          </span>
+                        )}
+                        {row.safetyPassed === false || row.beneishManipulatorRisk ? (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: '#F23645' }}
+                            title={row.safetySummary ?? 'Cảnh báo rủi ro BCTC / M-Score'}
+                          >
+                            RỦI RO
+                          </span>
+                        ) : row.safetyPassed === true ? (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
+                            title={`${row.safetySummary ?? 'Đạt Không được chết'}${row.beneishMScore != null ? ` · M=${row.beneishMScore.toFixed(2)}` : ''}`}
+                          >
+                            SAFE
+                          </span>
+                        ) : null}
+                        {row.u6QualityPassed === false ? (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: '#F23645' }}
+                            title={row.u6VetoReasonVi ?? 'Chặn cứng Cổng U6 BCTC PIT'}
+                          >
+                            CHẶN U6
+                          </span>
+                        ) : row.pitQuarterLabel ? (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#089981' }}
+                            title={`PIT ${row.pitQuarterLabel} · ROE ${row.pitRoePct != null ? `${row.pitRoePct.toFixed(1)}%` : '—'} · EPS YoY ${row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(1)}%` : '—'} · Pha loãng IAS-33 ${row.pitDilutionPct != null ? `${row.pitDilutionPct.toFixed(1)}%` : '0%'}`}
+                          >
+                            U6 {row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(0)}%` : '✓'}
+                          </span>
+                        ) : null}
+                        {row.u3GatePassed && (
+                          <span
+                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent)' }}
+                            title={`Đạt Cổng U3 RS · RS20 ${row.rs20Pct != null ? `${row.rs20Pct >= 0 ? '+' : ''}${row.rs20Pct.toFixed(1)}%` : '—'} · Ext SMA50 ${row.extSma50Pct != null ? `${row.extSma50Pct >= 0 ? '+' : ''}${row.extSma50Pct.toFixed(1)}%` : '—'}`}
+                          >
+                            U3
+                          </span>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 )

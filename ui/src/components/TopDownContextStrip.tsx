@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react'
 import { Briefcase, CalendarClock, CheckCircle2, Database, FileCheck2, Star } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
+import { isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 export const TopDownContextStrip: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
@@ -34,23 +35,32 @@ export const TopDownContextStrip: React.FC = () => {
     return null
   }
 
-  const bb = yumekoContext?.hp01Blackbox ?? null
-  const isReal = yumekoContext?.flowProvenance === 'qmv_real' && Boolean(bb?.isProviderProprietary)
-  const latestVal = yumekoContext?.dn01Valuations?.[0] ?? null
-  const holding = yumekoContext?.dm01RealHolding ?? null
-  const wl = yumekoContext?.dm01YumekoWatchlist ?? null
-  const vm01 = yumekoContext?.vm01Market ?? null
+  const activeTickerRaw = activePane?.ticker ?? ''
+  const isFormulaTicker = isSyntheticFormulaTicker(activeTickerRaw)
+  const activeSymBare = isFormulaTicker
+    ? ''
+    : (activeTickerRaw.split(':').pop() ?? activeTickerRaw).trim().toUpperCase()
+  const contextMatchesSymbol =
+    !isFormulaTicker &&
+    Boolean(yumekoContext?.symbol && yumekoContext.symbol.trim().toUpperCase() === activeSymBare)
+
+  const bb = contextMatchesSymbol ? (yumekoContext?.hp01Blackbox ?? null) : null
+  const isReal =
+    contextMatchesSymbol &&
+    yumekoContext?.flowProvenance === 'qmv_real' &&
+    Boolean(bb?.isProviderProprietary)
+  const latestVal = contextMatchesSymbol ? (yumekoContext?.dn01Valuations?.[0] ?? null) : null
+  const holding = contextMatchesSymbol ? (yumekoContext?.dm01RealHolding ?? null) : null
+  const wl = contextMatchesSymbol ? (yumekoContext?.dm01YumekoWatchlist ?? null) : null
+  const vm01 = contextMatchesSymbol ? (yumekoContext?.vm01Market ?? null) : null
   const asOfDates = yumekoStatus?.latestAsOfDates ?? []
-  const weeklyPlanRaw = yumekoContext?.activeWeeklyScenarioPlan ?? null
+  const weeklyPlanRaw = contextMatchesSymbol ? (yumekoContext?.activeWeeklyScenarioPlan ?? null) : null
   const weeklyPlan =
     weeklyPlanRaw && (!yumekoAsOf || weeklyPlanRaw.as_of <= yumekoAsOf) ? weeklyPlanRaw : null
   const activeBranch =
     weeklyPlan?.scenarios.find((s) => s.scenario_code === weeklyPlan.active_scenario_code) ??
     weeklyPlan?.scenarios[0] ??
     null
-  const activeSymBare = (activePane?.ticker.split(':').pop() ?? activePane?.ticker ?? '')
-    .trim()
-    .toUpperCase()
   const focusSymPlan =
     activeBranch?.focus_symbols.find((f) => f.symbol.toUpperCase() === activeSymBare) ?? null
   const rotationDt1Plan =
@@ -162,28 +172,42 @@ export const TopDownContextStrip: React.FC = () => {
           </button>
         )}
 
-        {/* HP01 QMV Blackbox vs Proxy Provenance Pill */}
-        <button
-          type="button"
-          onClick={() => setRightTab('yumeko')}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
-          style={{
-            backgroundColor: isReal ? 'rgba(8, 153, 129, 0.13)' : 'rgba(251, 192, 45, 0.12)',
-            color: isReal ? '#089981' : 'var(--tv-warn-text)',
-          }}
-          title={
-            isReal
-              ? 'HP01: Dữ liệu QMV Blackbox thật đọc Chỉ Đọc từ Yumeko SQLite'
-              : 'HP01: Không có dòng QMV Blackbox cho mã này — đang dùng OHLCV Proxy của Sumi'
-          }
-        >
-          <span className="font-semibold">{isReal ? '✓ QMV Thật' : '⚠ OHLCV Proxy'}</span>
-          {bb?.tmc != null && <span>TMC {bb.tmc.toFixed(1)}</span>}
-          {bb?.dspi != null && <span>· DSPI {bb.dspi.toFixed(1)}</span>}
-          {bb?.moneyInToday && (
-            <span className="px-1 rounded text-[11px] font-bold bg-[#089981] text-white">TIỀN VÀO</span>
-          )}
-        </button>
+        {/* HP01 QMV Blackbox vs Proxy Provenance Pill (or Synthetic Spread/Ratio Formula Pill) */}
+        {isFormulaTicker ? (
+          <span
+            data-testid="topdown-formula-pill"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0"
+            style={{
+              backgroundColor: 'var(--tv-accent-soft)',
+              color: 'var(--tv-accent)',
+            }}
+            title="Biểu đồ tổng hợp tỷ số / chênh lệch OHLCV — tự động ẩn thông số riêng lẻ của mã cũ"
+          >
+            <span>📐 Biểu đồ Công thức Tỷ số / Spread ({activeTickerRaw})</span>
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setRightTab('yumeko')}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
+            style={{
+              backgroundColor: isReal ? 'rgba(8, 153, 129, 0.13)' : 'rgba(251, 192, 45, 0.12)',
+              color: isReal ? '#089981' : 'var(--tv-warn-text)',
+            }}
+            title={
+              isReal
+                ? 'HP01: Dữ liệu QMV Blackbox thật đọc Chỉ Đọc từ Yumeko SQLite'
+                : 'HP01: Không có dòng QMV Blackbox cho mã này — đang dùng OHLCV Proxy của Sumi'
+            }
+          >
+            <span className="font-semibold">{isReal ? '✓ QMV Thật' : '⚠ OHLCV Proxy'}</span>
+            {bb?.tmc != null && <span>TMC {bb.tmc.toFixed(1)}</span>}
+            {bb?.dspi != null && <span>· DSPI {bb.dspi.toFixed(1)}</span>}
+            {bb?.moneyInToday && (
+              <span className="px-1 rounded text-[11px] font-bold bg-[#089981] text-white">TIỀN VÀO</span>
+            )}
+          </button>
+        )}
 
         {/* DN01 Latest Valuation */}
         {latestVal && (latestVal.pe !== null || latestVal.pb !== null) && (
@@ -206,6 +230,7 @@ export const TopDownContextStrip: React.FC = () => {
         {holding && (
           <button
             type="button"
+            data-testid="topdown-dm01-holding-pill"
             onClick={() => setRightTab('yumeko')}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
@@ -219,6 +244,11 @@ export const TopDownContextStrip: React.FC = () => {
               Đang nắm {holding.weightPct.toFixed(1)}% ({holding.unrealizedPnlPct >= 0 ? '+' : ''}
               {holding.unrealizedPnlPct.toFixed(1)}%)
             </span>
+            {holding.sha256Verified && (
+              <span className="px-1 rounded text-[11px] font-bold bg-[#089981]/20">
+                DM01 · SHA-256 ✓
+              </span>
+            )}
           </button>
         )}
         {wl && (

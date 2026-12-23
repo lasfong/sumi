@@ -132,7 +132,7 @@ export const IndicatorsModal: React.FC = () => {
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="font-semibold text-[12.5px]">{item.titleVi}</span>
           <span
-            className="text-[10px] px-1.5 py-0 rounded font-medium"
+            className="text-[11px] px-1.5 py-0 rounded font-medium"
             style={{
               backgroundColor: item.category === 'QMV Cốt lõi' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
               color: item.category === 'QMV Cốt lõi' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
@@ -142,24 +142,31 @@ export const IndicatorsModal: React.FC = () => {
           </span>
           {item.tier === 'yumeko' && (
             <span
-              className="text-[9.5px] px-1.5 py-0 rounded font-semibold"
+              className="text-[11px] px-1.5 py-0 rounded font-semibold"
               style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
-              title="Đọc trực tiếp Chỉ Đọc từ Yumeko v3.0 SQLite (QMV Blackbox thật); tự động fallback OHLCV Proxy khi máy mới chưa có Yumeko DB"
+              title="Tính nhân quả từ kho 59-Cột PIT BCTC của Sumi hoặc đọc Chỉ Đọc từ Yumeko v3.0 SQLite"
             >
-              ✓ Yumeko QMV Thật
+              {item.category === 'Cơ bản DN01' ? '✓ Sumi 59-Cột PIT' : '✓ Yumeko QMV Thật'}
             </span>
           )}
           {item.isOhlcvProxy && (
             <span
-              className="text-[9.5px] px-1.5 py-0 rounded font-semibold"
-              style={{ backgroundColor: 'rgba(251, 192, 45, 0.16)', color: '#FBC02D' }}
+              className="text-[11px] px-1.5 py-0 rounded font-semibold"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                color: 'var(--tv-warn-text)',
+              }}
               title="Tính toán nhân quả từ dữ liệu OHLCV của Sumi (không phải Blackbox nội bộ trên QMV Webapp)"
             >
               OHLCV Proxy
             </span>
           )}
         </div>
-        <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+        <div
+          className="text-[11px] line-clamp-2 leading-snug"
+          style={{ color: 'var(--tv-text-secondary)' }}
+          title={item.description}
+        >
           {item.description}
         </div>
       </div>
@@ -262,7 +269,7 @@ export const IndicatorsModal: React.FC = () => {
         >
           {signatureItems.length > 0 && (
             <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
-              <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#10B981]">
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#089981]">
                 ★ Chỉ Báo Đặc Trưng Sumi v4 — Zero-Config ({signatureItems.length})
               </div>
               {signatureItems.map(renderCatalogRow)}
@@ -271,8 +278,8 @@ export const IndicatorsModal: React.FC = () => {
 
           {yumekoItems.length > 0 && (
             <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
-              <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#089981]">
-                Yumeko QMV Blackbox — Dữ liệu Thật ({yumekoItems.length})
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#089981]">
+                BCTC PIT 59-Cột &amp; Yumeko QMV Blackbox ({yumekoItems.length})
               </div>
               {yumekoItems.map(renderCatalogRow)}
             </div>
@@ -280,7 +287,7 @@ export const IndicatorsModal: React.FC = () => {
 
           {coreItems.length > 0 && (
             <>
-              <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-bold uppercase tracking-wider text-[#2962FF]">
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#2962FF]">
                 Trụ cột Kỹ thuật QMV ({coreItems.length})
               </div>
               {coreItems.map(renderCatalogRow)}
@@ -299,7 +306,7 @@ export const IndicatorsModal: React.FC = () => {
                   {effectiveShowAux ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                   <span>Phụ trợ Định lượng — Nâng cao ({auxItems.length})</span>
                 </span>
-                <span className="text-[10px] font-normal">VRVP · TPO · SuperTrend · PSAR · Keltner · Stoch · MFI · CVD · Nến</span>
+                <span className="text-[11px] font-normal">VRVP · TPO · SuperTrend · PSAR · Keltner · Stoch · MFI · CVD · Nến</span>
               </button>
               {effectiveShowAux && <div className="mt-1 space-y-1">{auxItems.map(renderCatalogRow)}</div>}
             </div>
@@ -311,7 +318,7 @@ export const IndicatorsModal: React.FC = () => {
           <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             Đang bật trên biểu đồ ({activePane.indicators.length})
           </div>
-          <div className="text-[10px]" style={{ color: 'var(--tv-text-muted)' }}>
+          <div className="text-[11px]" style={{ color: 'var(--tv-text-muted)' }}>
             Mẹo QMV: Dùng menu Mẫu chỉ báo trên thanh công cụ để chuyển nhanh giữa 4 bộ thiết lập QMV chuẩn.
           </div>
           {activePane.indicators.length === 0 ? (
@@ -349,7 +356,7 @@ export const IndicatorsModal: React.FC = () => {
                             </span>
                           )}
                         </div>
-                        <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                           {ind.isMain ? 'Chồng trên nến' : 'Khung phụ'}
                         </div>
                       </div>
@@ -399,7 +406,7 @@ export const IndicatorsModal: React.FC = () => {
                     <div className="pt-1.5 border-t space-y-1.5" style={{ borderColor: 'var(--tv-border)' }}>
                       <div className="grid grid-cols-2 gap-1.5">
                         {draftParams.map((val, idx) => (
-                          <label key={idx} className="flex flex-col gap-0.5 text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <label key={idx} className="flex flex-col gap-0.5 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                             <span>{meta?.paramLabels[idx] ?? `P${idx + 1}`}</span>
                             <input
                               type="number"

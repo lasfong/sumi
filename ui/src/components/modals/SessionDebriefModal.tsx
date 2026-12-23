@@ -3,6 +3,7 @@ import { Award, CheckCircle2, AlertTriangle, Info, ShieldAlert, X } from 'lucide
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { DojoDisciplineScorecardDto, SessionDebriefReport } from '../../types/market'
+import { formatWorkstationSignedMoney, isBlindDrillMoneyContext } from '../../utils/vnMarket'
 
 export const SessionDebriefModal: React.FC = () => {
   const open = useWorkspaceStore((s) => s.debriefModalOpen)
@@ -66,14 +67,19 @@ export const SessionDebriefModal: React.FC = () => {
     return () => dlg.removeEventListener('close', onClose)
   }, [setOpen])
 
-  const isVnd = (report?.symbol ?? activePane.ticker).startsWith('HOSE:') ||
-    (report?.symbol ?? activePane.ticker).startsWith('HNX:') ||
-    (report?.symbol ?? activePane.ticker).startsWith('UPCOM:')
+  const symForCurrency = report?.symbol ?? activePane.ticker
+  const isBlindMoney = isBlindDrillMoneyContext(
+    Boolean(replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed),
+    symForCurrency,
+  )
+  const isVnd =
+    !isBlindMoney &&
+    (symForCurrency.startsWith('HOSE:') ||
+      symForCurrency.startsWith('HNX:') ||
+      symForCurrency.startsWith('UPCOM:'))
 
   const fmtPnl = (v: number) =>
-    isVnd
-      ? `${v >= 0 ? '+' : ''}${Math.round(v).toLocaleString('en-US')} ₫`
-      : `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(2)}`
+    formatWorkstationSignedMoney(v, { isVnd, isBlind: isBlindMoney })
 
   return (
     <dialog

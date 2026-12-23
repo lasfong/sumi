@@ -48,7 +48,7 @@ import * as api from '../api/tauri'
 import { setFundamentalsCache } from '../chart/indicators/fundamentalIndicators'
 import { setQmvRealSeriesCache } from '../chart/indicators/qmvRealIndicators'
 import { notifyAlertTriggered, setOsNotificationEnabled } from '../utils/alertSound'
-import { snapPriceToVenueTick } from '../utils/vnMarket'
+import { isSyntheticFormulaTicker, snapPriceToVenueTick } from '../utils/vnMarket'
 
 const SETTINGS_SCHEMA_VERSION = 2
 
@@ -1620,6 +1620,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
     if (!activePane) return
     const ticker = activePane.ticker
+    if (isSyntheticFormulaTicker(ticker)) {
+      ++yumekoRequestSeq
+      set({ yumekoContext: null, yumekoQmvSeries: null, yumekoLoading: false })
+      return
+    }
     if (ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
     if (state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed) return
     const asOf = state.yumekoAsOf
@@ -1735,7 +1740,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ bottomDockMaximized, bottomDockOpen: true })
   },
   setBottomDockHeight: (height) => {
-    set({ bottomDockHeight: Math.max(150, Math.min(540, Math.round(height))) })
+    const maxAllowed =
+      typeof window !== 'undefined' && window.innerHeight > 0
+        ? Math.max(180, Math.min(540, window.innerHeight - 300))
+        : 540
+    set({ bottomDockHeight: Math.max(150, Math.min(maxAllowed, Math.round(height))) })
     schedulePersistSettings(get())
   },
   setBottomDockTab: (bottomDockTab) => {
@@ -1759,13 +1768,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   refreshWatchlistQuotes: async () => {
     const state = get()
-    const allTickers = Array.from(
+    const baseTickers = Array.from(
       new Set([
         ...state.watchlists.flatMap((w) => w.tickers),
         ...state.panes.map((p) => p.ticker),
       ]),
-    ).filter((t) => Boolean(t) && !t.trim().startsWith('###'))
-    if (allTickers.length === 0) return
+    ).filter((t) => Boolean(t) && !t.trim().startsWith('###') && !isSyntheticFormulaTicker(t))
+    if (baseTickers.length === 0) return
+    const allTickers = baseTickers.some((t) => t.toUpperCase() === 'HOSE:VNINDEX')
+      ? baseTickers
+      : [...baseTickers, 'HOSE:VNINDEX']
     try {
       const snaps = await api.getWatchlistSnapshots(allTickers)
       const nextMap: Record<string, WatchlistQuoteSnapshot> = { ...state.quotesMap }
@@ -2595,6 +2607,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const state = get()
     const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
     if (activePane.ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
+    if (isSyntheticFormulaTicker(activePane.ticker)) {
+      ++brokerRequestSeq
+      return
+    }
     const key = `${activePane.ticker.toUpperCase()}|${activePane.interval}`
     if (inFlightBrokerKey === key && inFlightBrokerPromise) {
       return inFlightBrokerPromise

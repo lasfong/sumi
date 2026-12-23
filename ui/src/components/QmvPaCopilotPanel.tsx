@@ -23,6 +23,12 @@ import type {
   PreTradeDejaVuGuardVerdictDto,
   QmvPaCopilotResponseDto,
 } from '../types/market'
+import {
+  formatMatchedPastLossOpenSummaryVi,
+  formatMistakeChipVi,
+  isSyntheticFormulaTicker,
+} from '../utils/vnMarket'
+import { FormattedAgentMarkdown } from './SumiAgentDrawer'
 
 function fmtMillionShort(vnd: number | null | undefined): string {
   if (vnd === null || vnd === undefined || !Number.isFinite(vnd)) return '—'
@@ -50,6 +56,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
+  const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
@@ -70,6 +78,13 @@ export const QmvPaCopilotPanel: React.FC = () => {
     async (opts?: { silent?: boolean }) => {
       const tk = activePane?.ticker
       if (!tk) return
+      if (isSyntheticFormulaTicker(tk)) {
+        ++requestSeqRef.current
+        hasDataRef.current = false
+        setData(null)
+        setLoading(false)
+        return
+      }
       if (tk.startsWith('MÃ ẨN') && !replay?.active) return
       const seq = ++requestSeqRef.current
       if (!opts?.silent || !hasDataRef.current) {
@@ -172,11 +187,14 @@ export const QmvPaCopilotPanel: React.FC = () => {
     data?.blindMasked || (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed),
   )
 
+  const isFormulaTicker = Boolean(activePane?.ticker && isSyntheticFormulaTicker(activePane.ticker))
+
   useEffect(() => {
     const tk = activePane?.ticker?.trim()
     if (
       !tk ||
       isBlind ||
+      isSyntheticFormulaTicker(tk) ||
       tk.startsWith('MÃ ẨN') ||
       tk.toUpperCase().includes('VNINDEX') ||
       tk.toUpperCase().includes('VN30F')
@@ -407,6 +425,20 @@ export const QmvPaCopilotPanel: React.FC = () => {
           </button>
         </div>
 
+        {isFormulaTicker && (
+          <div
+            data-testid="copilot-formula-banner"
+            className="p-2 rounded text-[11px] leading-relaxed"
+            style={{
+              backgroundColor: 'var(--tv-accent-soft)',
+              border: '1px solid var(--tv-accent)',
+              color: 'var(--tv-text-primary)',
+            }}
+          >
+            <strong>📐 Biểu đồ Công thức Tỷ số / Spread ({activePane.ticker}):</strong> Đã tự động ẩn thông số chẩn đoán của mã cũ. Chọn một cổ phiếu hoặc hợp đồng đơn lẻ để chạy Phễu Co-Pilot QMV × Medio × Nukida.
+          </div>
+        )}
+
         {isBlind && (
           <div
             className="flex items-start gap-1.5 p-1.5 rounded text-[11px]"
@@ -423,20 +455,38 @@ export const QmvPaCopilotPanel: React.FC = () => {
           </div>
         )}
 
-        {!isBlind && (data?.staleSessionsBehindVnindex ?? 0) >= 2 && (
+        {!isBlind && !replay?.active && (data?.staleSessionsBehindVnindex ?? 0) >= 1 && (
           <div
-            className="flex items-start gap-1.5 p-1.5 rounded text-[11px]"
+            className="flex items-center justify-between gap-2 p-1.5 rounded text-[11px]"
             style={{
-              backgroundColor: 'rgba(242, 54, 69, 0.14)',
-              border: '1px solid rgba(242, 54, 69, 0.5)',
-              color: '#F23645',
+              backgroundColor:
+                (data?.staleSessionsBehindVnindex ?? 0) >= 2
+                  ? 'rgba(242, 54, 69, 0.14)'
+                  : 'color-mix(in srgb, var(--tv-warn-text) 14%, transparent)',
+              border: `1px solid ${
+                (data?.staleSessionsBehindVnindex ?? 0) >= 2
+                  ? 'rgba(242, 54, 69, 0.5)'
+                  : 'color-mix(in srgb, var(--tv-warn-text) 45%, transparent)'
+              }`,
+              color:
+                (data?.staleSessionsBehindVnindex ?? 0) >= 2 ? '#F23645' : 'var(--tv-warn-text)',
             }}
           >
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-            <span>
-              <strong>Cổng Dữ Liệu Nến Trễ:</strong> Chuỗi 1D của mã này đang trễ{' '}
-              <strong>{data?.staleSessionsBehindVnindex} phiên</strong> so với <code>HOSE:VNINDEX</code>. Hãy đồng bộ mới trước khi ra quyết định!
+            <span className="flex items-start gap-1.5 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                <strong>⚠ Nến 1D trễ {data?.staleSessionsBehindVnindex} phiên</strong> so với{' '}
+                <code>HOSE:VNINDEX</code>.
+              </span>
             </span>
+            <button
+              type="button"
+              disabled={syncingEod}
+              onClick={() => void syncUniverseEod()}
+              className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              {syncingEod ? 'Đang tải...' : 'Sync EOD'}
+            </button>
           </div>
         )}
 
@@ -555,40 +605,49 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   </button>
                 )}
               </div>
-              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => (
-                <div
-                  key={loss.campaignId}
-                  className="text-[11px] leading-snug"
-                  style={{ color: 'var(--tv-text-primary)' }}
-                >
-                  <strong>
-                    Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
-                  </strong>{' '}
-                  <span className="text-[#F23645] font-semibold">
-                    {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
-                  </span>
-                  {loss.isRoundTripGiveback && (
-                    <span>
-                      {' '}
-                      · 🎢 Tàu lượn (bỏ lỡ đỉnh +{fmtMillionShort(loss.peakUnrealizedPnlVnd)} / +
-                      {loss.mfePct.toFixed(1)}%)
-                    </span>
-                  )}
-                  {loss.mistakeCodes.length > 0 && (
-                    <span style={{ color: 'var(--tv-text-secondary)' }}>
-                      {' '}
-                      [{loss.mistakeCodes.join(', ')}]
-                    </span>
-                  )}
-                </div>
-              ))}
+              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
+                const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
+                return (
+                  <div
+                    key={loss.campaignId}
+                    className="text-[11px] leading-snug"
+                    style={{ color: 'var(--tv-text-primary)' }}
+                  >
+                    {openSummary ? (
+                      <span>{openSummary}</span>
+                    ) : (
+                      <>
+                        <strong>
+                          Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
+                        </strong>{' '}
+                        <span className="text-[#F23645] font-semibold">
+                          {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                        </span>
+                      </>
+                    )}
+                    {loss.isRoundTripGiveback && (
+                      <span>
+                        {' '}
+                        · 🎢 Tàu lượn (bỏ lỡ đỉnh +{fmtMillionShort(loss.peakUnrealizedPnlVnd)} / +
+                        {loss.mfePct.toFixed(1)}%)
+                      </span>
+                    )}
+                    {loss.mistakeCodes.length > 0 && (
+                      <span style={{ color: 'var(--tv-text-secondary)' }}>
+                        {' '}
+                        [{loss.mistakeCodes.map(formatMistakeChipVi).join(', ')}]
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
               {pretradeGuard.triggeredWarnings.slice(0, 2).map((w) => (
                 <div
                   key={`${w.shortCode}-${w.titleVi}`}
                   className="text-[11px] leading-snug"
                   style={{ color: 'var(--tv-text-secondary)' }}
                 >
-                  <strong>[{w.shortCode}]</strong> {w.warningMessageVi}
+                  <FormattedAgentMarkdown text={`**[${w.shortCode}]** ${w.warningMessageVi}`} />
                 </div>
               ))}
             </div>

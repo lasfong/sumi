@@ -39,6 +39,8 @@ export const App: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const toasts = useWorkspaceStore((s) => s.toasts)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
+  const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const sumiAgentWidth = useWorkspaceStore((s) => s.sumiAgentWidth)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
@@ -458,13 +460,20 @@ export const App: React.FC = () => {
       <TradePlannerModal />
       <SessionDebriefModal />
 
-      {/* Non-intrusive Toast Stack (top-right below header so bottom dock & order forms stay clear) */}
+      {/* Non-intrusive Toast Stack (top-right below header, auto-shifting left of SumiAgentDrawer ⌘J) */}
       {toasts.length > 0 && (
         <div
           role="region"
           aria-label="Thông báo hệ thống"
           aria-live="polite"
-          className="fixed top-12 right-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none"
+          data-testid="workstation-toast-stack"
+          className="fixed top-12 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-[right] duration-150"
+          style={{
+            right:
+              uiMode === 'pro' && sumiAgentOpen
+                ? `calc(min(${sumiAgentWidth}px, 420px, 46vw) + 16px)`
+                : '16px',
+          }}
         >
           {toasts.map((t) => (
             <div

@@ -1,4 +1,10 @@
-import type { IntervalKey, OhlcvBar } from '../types/market'
+import type {
+  IntervalKey,
+  MatchedSymbolPastLossDto,
+  OhlcvBar,
+  RealHoldingShieldItemDto,
+  ThemeMode,
+} from '../types/market'
 
 export type TimeframeVisibilityPreset = 'all' | 'intraday' | 'swing' | 'current'
 
@@ -117,4 +123,267 @@ export function computeVnSessionBreaks(
   }
 
   return out.length > maxMarkers ? out.slice(out.length - maxMarkers) : out
+}
+
+/**
+ * Returns true if `ticker` is a synthetic spread / ratio arithmetic formula
+ * (e.g. `"HOSE:SSI / HOSE:VNINDEX"`, `"HOSE:FPT - HOSE:CMG"`, `"(HOSE:SSI+HOSE:VCI)/2"`).
+ */
+export function isSyntheticFormulaTicker(ticker: string): boolean {
+  const trimmed = ticker.trim()
+  if (!trimmed || trimmed.startsWith('###') || trimmed.startsWith('MÃ ẨN')) return false
+  if (/[/*+()]/.test(trimmed)) return true
+  if (/\s-\s/.test(trimmed)) return true
+  return /:[A-Z0-9._!]+\s*-\s*(?:[A-Z]+:|\d)/i.test(trimmed)
+}
+
+/**
+ * Returns true when money/PnL values should be rendered in neutral Blind-Drill Dojo units (`đv`)
+ * without exposing `$` USD or `₫` VND currency clues.
+ */
+export function isBlindDrillMoneyContext(
+  isBlindUnrevealed: boolean,
+  symbolOrTicker?: string | null,
+  venue?: string | null,
+): boolean {
+  if (isBlindUnrevealed) return true
+  const sym = (symbolOrTicker ?? '').trim().toUpperCase()
+  if (sym.startsWith('MÃ ẨN') || sym.startsWith('BLIND:')) return true
+  return (venue ?? '').trim().toUpperCase() === 'BLIND'
+}
+
+export function formatWorkstationMoney(
+  v: number,
+  opts: { isVnd: boolean; isBlind?: boolean },
+): string {
+  if (!Number.isFinite(v)) return '—'
+  if (opts.isBlind) {
+    return `${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} đv`
+  }
+  if (opts.isVnd) {
+    return `${Math.round(v).toLocaleString('en-US')} ₫`
+  }
+  return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+export function formatWorkstationSignedMoney(
+  v: number,
+  opts: { isVnd: boolean; isBlind?: boolean },
+): string {
+  if (!Number.isFinite(v)) return '—'
+  const sign = v >= 0 ? '+' : '-'
+  const abs = Math.abs(v)
+  if (opts.isBlind) {
+    return `${sign}${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} đv`
+  }
+  if (opts.isVnd) {
+    return `${v >= 0 ? '+' : ''}${Math.round(v).toLocaleString('en-US')} ₫`
+  }
+  return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+/**
+ * Converts a bar/quote epoch millisecond timestamp to ICT (`UTC+7`) `YYYY-MM-DD`.
+ */
+export function timestampMsToIctYmd(timestampMs: number | null | undefined): string | null {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return null
+  }
+  const d = new Date(timestampMs + 7 * 3_600_000)
+  const yyyy = d.getUTCFullYear()
+  if (yyyy < 1995 || yyyy > 2100) return null
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const dd = String(d.getUTCDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
+
+export function formatYmdShortDdMm(ymd: string | null | undefined): string {
+  if (!ymd) return '—'
+  const parts = ymd.trim().slice(0, 10).split('-')
+  if (parts.length === 3) return `${parts[2]}/${parts[1]}`
+  return ymd
+}
+
+export const MISTAKE_SHORT_LABEL_VI: Record<string, string> = {
+  M01: 'M01 · Mua ngược bão 0-Slot',
+  M02: 'M02 · Mua đuổi FOMO / Cản HVN',
+  M03: 'M03 · Bình quân giá xuống',
+  M04: 'M04 · Gồng lỗ không SL / Quá T+5',
+  M05: 'M05 · Chốt non bán sớm',
+  M06: 'M06 · Bắt dao rơi Nút 6–8',
+  M07: 'M07 · Đu Bulltrap nổ T+2.5',
+  M08: 'M08 · Hàng <10k / Bo cung / Rủi ro BCTC',
+  M09: 'M09 · Quá trần tỷ trọng Slot',
+  M10: 'M10 · Quá 10 lệnh/tháng · Trả thù <48h',
+}
+
+export function formatMistakeChipVi(rawCode: string): string {
+  const clean = rawCode.trim()
+  const prefix = clean.toUpperCase().slice(0, 3)
+  return MISTAKE_SHORT_LABEL_VI[prefix] ?? clean
+}
+
+export type HoldingActionTierCode =
+  | 'ACTION_BREACH_SL'
+  | 'ACTION_OVERWEIGHT_TRIM'
+  | 'ACTION_PROFIT_LOCK'
+  | 'ACTION_HOLD_OR_T2_LOCKED'
+
+export interface HoldingActionTierUiMeta {
+  tierCode: HoldingActionTierCode
+  tierNumber: 1 | 2 | 3 | 4
+  shortBadgeVi: string
+  fullLabelVi: string
+  borderColor: string
+  badgeBg: string
+  badgeFg: string
+}
+
+export function resolveHoldingActionTierMeta(
+  item: Pick<
+    RealHoldingShieldItemDto,
+    'actionTier' | 'actionTierLabelVi' | 'shieldStance' | 'exceedsMaxWeightCap' | 'sellableQty' | 'quantity'
+  >,
+  theme: ThemeMode = 'dark',
+): HoldingActionTierUiMeta {
+  const isLight = theme === 'light'
+  const hasSellable = (item.sellableQty ?? item.quantity) > 0
+  let code: HoldingActionTierCode
+  if (
+    item.actionTier === 'ACTION_BREACH_SL' ||
+    item.actionTier === 'ACTION_OVERWEIGHT_TRIM' ||
+    item.actionTier === 'ACTION_PROFIT_LOCK' ||
+    item.actionTier === 'ACTION_HOLD_OR_T2_LOCKED'
+  ) {
+    code = item.actionTier
+  } else if (
+    hasSellable &&
+    (item.shieldStance === 'VI_PHAM_SL_CAT_1_2' || item.shieldStance === 'VI_PHAM_CHAN_LAI')
+  ) {
+    code = 'ACTION_BREACH_SL'
+  } else if (item.exceedsMaxWeightCap) {
+    code = 'ACTION_OVERWEIGHT_TRIM'
+  } else if (item.shieldStance === 'CHOT_50_KHOA_LAI' || item.shieldStance === 'DOI_SL_HOA_VON') {
+    code = 'ACTION_PROFIT_LOCK'
+  } else {
+    code = 'ACTION_HOLD_OR_T2_LOCKED'
+  }
+
+  switch (code) {
+    case 'ACTION_BREACH_SL':
+      return {
+        tierCode: code,
+        tierNumber: 1,
+        shortBadgeVi: 'Tầng 1 · Gãy SL',
+        fullLabelVi: item.actionTierLabelVi || 'Tầng 1 · Ưu tiên xử lý SL trên hàng T+2.5',
+        borderColor: isLight ? '#DC2626' : '#F23645',
+        badgeBg: isLight ? 'rgba(220, 38, 38, 0.14)' : 'rgba(242, 54, 69, 0.22)',
+        badgeFg: isLight ? '#B91C1C' : '#FCA5A5',
+      }
+    case 'ACTION_OVERWEIGHT_TRIM':
+      return {
+        tierCode: code,
+        tierNumber: 2,
+        shortBadgeVi: 'Tầng 2 · Quá trần >20%',
+        fullLabelVi: item.actionTierLabelVi || 'Tầng 2 · Vượt trần 20% NAV · Canh hồi tỉa gọn',
+        borderColor: isLight ? '#B45309' : '#F59E0B',
+        badgeBg: isLight ? 'rgba(180, 83, 9, 0.14)' : 'rgba(245, 158, 11, 0.22)',
+        badgeFg: isLight ? '#92400E' : '#FCD34D',
+      }
+    case 'ACTION_PROFIT_LOCK':
+      return {
+        tierCode: code,
+        tierNumber: 3,
+        shortBadgeVi: 'Tầng 3 · Khóa lãi',
+        fullLabelVi: item.actionTierLabelVi || 'Tầng 3 · Đang khóa lãi chống tàu lượn',
+        borderColor: isLight ? 'rgba(4, 120, 87, 0.45)' : 'rgba(16, 185, 129, 0.45)',
+        badgeBg: isLight ? 'rgba(4, 120, 87, 0.13)' : 'rgba(16, 185, 129, 0.20)',
+        badgeFg: isLight ? '#047857' : '#34D399',
+      }
+    default:
+      return {
+        tierCode: 'ACTION_HOLD_OR_T2_LOCKED',
+        tierNumber: 4,
+        shortBadgeVi: !hasSellable ? 'Tầng 4 · Chờ T+2.5' : 'Tầng 4 · Giữ ổn định',
+        fullLabelVi:
+          item.actionTierLabelVi ||
+          (!hasSellable
+            ? 'Tầng 4 · Đang chờ hàng T+2.5 về tài khoản'
+            : 'Tầng 4 · Giữ ổn định trên hỗ trợ Keylevel'),
+        borderColor: 'var(--tv-border)',
+        badgeBg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(59, 130, 246, 0.18)',
+        badgeFg: isLight ? '#1D4ED8' : '#93C5FD',
+      }
+  }
+}
+
+export function formatFundamentalProvenanceBadge(
+  source: string | null | undefined,
+  theme: ThemeMode = 'dark',
+): { label: string; bg: string; fg: string } {
+  const isLight = theme === 'light'
+  switch (source) {
+    case 'sumi_pit_bctc':
+      return {
+        label: 'Sumi PIT BCTC (59 cột)',
+        bg: isLight ? 'rgba(4, 120, 87, 0.14)' : 'rgba(8, 153, 129, 0.18)',
+        fg: isLight ? '#047857' : '#089981',
+      }
+    case 'yumeko_dn01':
+      return {
+        label: 'Yumeko DN01',
+        bg: isLight ? 'rgba(4, 120, 87, 0.14)' : 'rgba(8, 153, 129, 0.16)',
+        fg: isLight ? '#047857' : '#089981',
+      }
+    case 'tradingview_fundamental':
+      return {
+        label: 'TV Fundamental',
+        bg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(41, 98, 255, 0.16)',
+        fg: isLight ? '#1D4ED8' : '#5B8DEF',
+      }
+    default:
+      return {
+        label: 'TV Cache',
+        bg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(41, 98, 255, 0.14)',
+        fg: isLight ? '#1D4ED8' : '#5B8DEF',
+      }
+  }
+}
+
+export function formatMatchedPastLossOpenSummaryVi(
+  loss: Pick<
+    MatchedSymbolPastLossDto,
+    | 'status'
+    | 'entryDate'
+    | 'realizedNetPnlVnd'
+    | 'realizedReturnPct'
+    | 'realizedPartialPnlVnd'
+    | 'cashDividendsVnd'
+    | 'openUnrealizedPnlVnd'
+    | 'openUnrealizedReturnPct'
+  >,
+  fmtMillionFn: (vnd: number) => string,
+): string | null {
+  if (loss.status !== 'open') return null
+  const fmtSigned = (val: number) => {
+    const cleanMag = fmtMillionFn(Math.abs(val)).trim().replace(/^[+-]/, '')
+    return `${val >= 0 ? '+' : '-'}${cleanMag}`
+  }
+  const partial = loss.realizedPartialPnlVnd ?? 0
+  const div = loss.cashDividendsVnd ?? 0
+  const openUnrl = loss.openUnrealizedPnlVnd ?? 0
+  const openRet = loss.openUnrealizedReturnPct ?? 0
+  const parts: string[] = []
+  if (Math.abs(partial) >= 1) {
+    parts.push(`đã chốt từng phần ${fmtSigned(partial)}`)
+  }
+  if (div >= 1) {
+    const divClean = fmtMillionFn(Math.abs(div)).trim().replace(/^[+-]/, '')
+    parts.push(`đã nhận +${divClean} cổ tức tiền mặt`)
+  }
+  const openStr = `lô còn nắm giữ ${fmtSigned(openUnrl)} (${openRet >= 0 ? '+' : ''}${openRet.toFixed(1)}%)`
+  if (parts.length > 0) {
+    return `Chiến dịch đang mở từ ${loss.entryDate}: ${parts.join(', ')}; riêng ${openStr}`
+  }
+  return `Chiến dịch đang mở từ ${loss.entryDate}: ${openStr}`
 }

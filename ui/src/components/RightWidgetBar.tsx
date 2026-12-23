@@ -31,6 +31,13 @@ import type {
   WatchlistQuoteSnapshot,
 } from '../types/market'
 import { playAlertChime } from '../utils/alertSound'
+import {
+  formatFundamentalProvenanceBadge,
+  formatYmdShortDdMm,
+  isSyntheticFormulaTicker,
+  isVietnamTicker,
+  timestampMsToIctYmd,
+} from '../utils/vnMarket'
 import { QmvPaCopilotPanel } from './QmvPaCopilotPanel'
 import { YumekoQmvPanel } from './YumekoQmvPanel'
 
@@ -115,6 +122,8 @@ interface WatchlistRowProps {
   quote: WatchlistQuoteSnapshot | undefined
   flash: { dir: 'up' | 'down'; nonce: number } | undefined
   flagColor?: string
+  staleCandleDdMm?: string | null
+  vniSessionDdMm?: string | null
   isSelected: boolean
   isBlindMasked: boolean
   onSelect: () => void
@@ -136,6 +145,8 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
     quote,
     flash,
     flagColor,
+    staleCandleDdMm,
+    vniSessionDdMm,
     isSelected,
     isBlindMasked,
     onSelect,
@@ -231,6 +242,18 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
             <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               {ex}
             </span>
+            {staleCandleDdMm && !isBlindMasked && (
+              <span
+                className="px-1 rounded text-[11px] font-semibold shrink-0"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                  color: 'var(--tv-warn-text)',
+                }}
+                title={`Dữ liệu nến đang dừng ở ${staleCandleDdMm}, trễ so với VNINDEX (${vniSessionDdMm ?? 'mới nhất'})`}
+              >
+                ⚠ {staleCandleDdMm}
+              </span>
+            )}
             {isBlindMasked && (
               <span className="px-1 rounded text-[11px] font-bold bg-[#2962FF] text-white">R</span>
             )}
@@ -294,13 +317,30 @@ export const RightWidgetBar: React.FC = () => {
   const drawingsVersion = useWorkspaceStore((s) => s.drawingsVersion)
   const fundamentalsByTicker = useWorkspaceStore((s) => s.fundamentalsByTicker)
   const loadFundamentalsForTicker = useWorkspaceStore((s) => s.loadFundamentalsForTicker)
+  const theme = useWorkspaceStore((s) => s.theme)
+  const dataStatus = useWorkspaceStore((s) => s.dataStatus)
+  const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const syncingEod = useWorkspaceStore((s) => s.syncingEod)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const activeWatchlist = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0]
   const activeFunda = fundamentalsByTicker[activePane.ticker.trim().toUpperCase()]
+  const vniSessionYmd =
+    timestampMsToIctYmd(quotesMap['HOSE:VNINDEX']?.timestampMs) ??
+    dataStatus?.freshness?.newest_latest_date ??
+    null
+
+  const resolveWatchlistStaleYmd = (tk: string, q?: WatchlistQuoteSnapshot): string | null => {
+    if (replay?.active || !vniSessionYmd || !isVietnamTicker(tk)) return null
+    const upper = tk.trim().toUpperCase()
+    if (upper.includes('VNINDEX')) return null
+    const qYmd = timestampMsToIctYmd(q?.timestampMs)
+    if (qYmd && qYmd < vniSessionYmd) return qYmd
+    return null
+  }
 
   useEffect(() => {
-    if (!activePane.ticker || /[/*+()]/.test(activePane.ticker)) return
+    if (!activePane.ticker || isSyntheticFormulaTicker(activePane.ticker)) return
     void loadFundamentalsForTicker(activePane.ticker)
   }, [activePane.ticker, loadFundamentalsForTicker])
 
@@ -922,6 +962,35 @@ export const RightWidgetBar: React.FC = () => {
             <span />
           </div>
 
+          {/* Stale-EOD 1-Click Sync Banner when any Watchlist stock lags HOSE:VNINDEX */}
+          {!replay?.active &&
+            Boolean(vniSessionYmd) &&
+            (activeWatchlist?.tickers ?? []).some(
+              (tk) => !tk.startsWith('###') && resolveWatchlistStaleYmd(tk, quotesMap[tk]) !== null,
+            ) && (
+              <div
+                data-testid="watchlist-stale-eod-banner"
+                className="flex items-center justify-between gap-1.5 px-2 py-1 text-[11px] shrink-0"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 13%, var(--tv-bg-elevated))',
+                  borderBottom: '1px solid var(--tv-border)',
+                  color: 'var(--tv-warn-text)',
+                }}
+              >
+                <span className="truncate">
+                  ⚠ Một số mã trễ nến so với VNI ({formatYmdShortDdMm(vniSessionYmd)})
+                </span>
+                <button
+                  type="button"
+                  disabled={syncingEod}
+                  onClick={() => void syncUniverseEod()}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {syncingEod ? 'Đang đồng bộ...' : 'Đồng bộ EOD ngay'}
+                </button>
+              </div>
+            )}
+
           {/* Watchlist Rows with Section Headers, Color Flags, Drag Reorder & Blind Mode */}
           <div className="flex-1 overflow-y-auto tv-scroll">
             {(() => {
@@ -994,13 +1063,17 @@ export const RightWidgetBar: React.FC = () => {
                   )
                 }
                 const isBlindRow = Boolean(replayMaskTicker && ticker.toUpperCase() === replayMaskTicker)
+                const effQuote = buildEffectiveQuote(ticker)
+                const staleYmd = resolveWatchlistStaleYmd(ticker, effQuote)
                 return (
                   <WatchlistRow
                     key={ticker}
                     ticker={ticker}
-                    quote={buildEffectiveQuote(ticker)}
+                    quote={effQuote}
                     flash={quoteFlashMap[ticker]}
                     flagColor={symbolFlags[ticker.toUpperCase()]}
+                    staleCandleDdMm={staleYmd ? formatYmdShortDdMm(staleYmd) : null}
+                    vniSessionDdMm={vniSessionYmd ? formatYmdShortDdMm(vniSessionYmd) : null}
                     isSelected={activePane.ticker === ticker}
                     isBlindMasked={isBlindRow}
                     onSelect={() => setActiveTicker(ticker)}
@@ -1141,18 +1214,21 @@ export const RightWidgetBar: React.FC = () => {
                   <span className="font-semibold uppercase tracking-wide text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                     Cơ bản &amp; Định giá
                   </span>
-                  <span
-                    className="px-1.5 py-0 rounded text-[11px] font-semibold"
-                    style={{
-                      backgroundColor:
-                        activeFunda.source === 'yumeko_dn01'
-                          ? 'rgba(8, 153, 129, 0.16)'
-                          : 'rgba(41, 98, 255, 0.14)',
-                      color: activeFunda.source === 'yumeko_dn01' ? '#089981' : '#5B8DEF',
-                    }}
-                  >
-                    {activeFunda.source === 'yumeko_dn01' ? 'Yumeko DN01' : 'TV Cache'}
-                  </span>
+                  {(() => {
+                    const prov = formatFundamentalProvenanceBadge(activeFunda.source, theme)
+                    return (
+                      <span
+                        data-testid="rightbar-fundamental-provenance-badge"
+                        className="px-1.5 py-0 rounded text-[11px] font-semibold"
+                        style={{
+                          backgroundColor: prov.bg,
+                          color: prov.fg,
+                        }}
+                      >
+                        {prov.label}
+                      </span>
+                    )
+                  })()}
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   <div className="rounded px-1.5 py-0.5" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>

@@ -40,6 +40,8 @@ import {
 import { ChartContextMenu, type ChartContextMenuState } from '../components/ChartContextMenu'
 import {
   computeVnSessionBreaks,
+  formatMistakeChipVi,
+  isBlindDrillMoneyContext,
   isDrawingVisibleOnInterval,
   isVietnamTicker,
   snapPriceToVenueTick,
@@ -522,11 +524,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const maximizedSlotId = useWorkspaceStore((s) => s.maximizedSlotId)
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
   const [loading, setLoading] = useState<boolean>(false)
+  const [loadedBarState, setLoadedBarState] = useState<{ key: string; count: number } | null>(null)
+  const [candlePaneAnchor, setCandlePaneAnchor] = useState<{
+    mainBottomPx: number
+    yAxisWidthPx: number
+  }>({ mainBottomPx: 0, yAxisWidthPx: 56 })
   const [dataReadyNonce, setDataReadyNonce] = useState<number>(0)
   const [selectedDrawing, setSelectedDrawing] = useState<SelectedDrawingState | null>(null)
   const [contextMenu, setContextMenu] = useState<ChartContextMenuState | null>(null)
 
   const theme = useWorkspaceStore((s) => s.theme)
+  const offlineMode = useWorkspaceStore((s) => Boolean(s.dataStatus?.offlineMode))
+  const toggleOfflineMode = useWorkspaceStore((s) => s.toggleOfflineMode)
   const timezoneMode = useWorkspaceStore((s) => s.timezoneMode)
   const activeDrawingTool = useWorkspaceStore((s) => s.activeDrawingTool)
   const magnetMode = useWorkspaceStore((s) => s.magnetMode)
@@ -596,14 +605,38 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   selectedDrawingRef.current = selectedDrawing
   const consumedScrollNonceRef = useRef<number>(0)
 
+  const syncCandlePaneAnchor = useCallback(() => {
+    const chart = chartRef.current
+    if (!chart || typeof chart.getSize !== 'function') return
+    const mainSz = chart.getSize('candle_pane', 'main')
+    const yAxisSz = chart.getSize('candle_pane', 'yAxis')
+    if (!mainSz || mainSz.height <= 0) return
+    const mainBottomPx = Math.round((mainSz.top ?? 0) + mainSz.height)
+    const yAxisWidthPx = Math.round(
+      mainSz.right && mainSz.right > 0
+        ? mainSz.right
+        : yAxisSz?.width && yAxisSz.width > 0
+          ? yAxisSz.width
+          : 56,
+    )
+    setCandlePaneAnchor((prev) =>
+      prev.mainBottomPx === mainBottomPx && prev.yAxisWidthPx === yAxisWidthPx
+        ? prev
+        : { mainBottomPx, yAxisWidthPx },
+    )
+  }, [])
+
   const scheduleSafeResize = useCallback(() => {
+    if (typeof window === 'undefined') return
     window.requestAnimationFrame(() => {
       chartRef.current?.resize()
+      syncCandlePaneAnchor()
       window.requestAnimationFrame(() => {
         chartRef.current?.resize()
+        syncCandlePaneAnchor()
       })
     })
-  }, [])
+  }, [syncCandlePaneAnchor])
 
   const persistOverlayToDb = useCallback((event: OverlayEvent<unknown>) => {
     const ov = event.overlay
@@ -731,7 +764,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: { top: 0.24, bottom: 0.12 },
+      gap: { top: 0.28, bottom: 0.14 },
     })
     chart.setBarSpace(8)
     chart.scrollToRealTime(200)
@@ -744,7 +777,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: { top: 0.24, bottom: 0.12 },
+      gap: { top: 0.28, bottom: 0.14 },
     })
     chart.resize()
   }, [])
@@ -891,7 +924,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       layout: {
         barSpaceLimit: { min: 2, max: 46 },
         pane: { height: 112, minHeight: 54 },
-        yAxis: { position: 'right', inside: false, scrollZoomEnabled: true, gap: { top: 0.24, bottom: 0.12 } },
+        yAxis: { position: 'right', inside: false, scrollZoomEnabled: true, gap: { top: 0.28, bottom: 0.14 } },
       },
       thousandsSeparator: { sign: ',' },
       formatter: {
@@ -899,9 +932,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           const rep = useWorkspaceStore.getState().replay
           if (rep?.active && rep.blindDrill?.enabled && !rep.blindDrill.revealed) {
             const list = chartRef.current?.getDataList() ?? []
-            const idx = list.findIndex((b) => b.timestamp === timestamp)
+            let lo = 0
+            let hi = list.length - 1
+            let idx = -1
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1
+              const midTs = list[mid]!.timestamp
+              if (midTs === timestamp) {
+                idx = mid
+                break
+              }
+              if (midTs < timestamp) lo = mid + 1
+              else hi = mid - 1
+            }
+            if (idx < 0) {
+              idx = list.findIndex((b) => b.timestamp === timestamp)
+            }
             if (idx < 0) return 'ẨN'
-            return type === 'xAxis' ? `#${idx + 1}` : `Phiên #${idx + 1}`
+            return type === 'xAxis' ? `Bar #${idx + 1}` : `Phiên #${idx + 1}`
           }
           const isDailyOrCoarser = ['1D', '1W', '1M'].includes(paneRef.current.interval)
           const parts = dateTimeFormat.formatToParts(new Date(timestamp))
@@ -1022,6 +1070,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           callback(bars, { forward: page.hasOlder, backward: page.hasNewer })
 
           if (type === 'init') {
+            setLoadedBarState({
+              key: `${cur.ticker}|${cur.interval}|${cur.adjustment ?? 'splits'}`,
+              count: page.bars.length,
+            })
             setDataReadyNonce((n) => n + 1)
             // Guarantee post-layout paint & non-blank Y-axis in multi-chart grids (fixes BUG-006!)
             scheduleSafeResize()
@@ -1073,6 +1125,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             }
           }
         } catch {
+          if (type === 'init') {
+            setLoadedBarState({
+              key: `${cur.ticker}|${cur.interval}|${cur.adjustment ?? 'splits'}`,
+              count: 0,
+            })
+          }
           callback([], { forward: false, backward: false })
         } finally {
           if (type === 'init') setLoading(false)
@@ -1106,6 +1164,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }
             }
             callback(bar)
+            setLoadedBarState((prev) =>
+              prev && prev.count === 0 ? { ...prev, count: 1 } : prev,
+            )
             const isNewBar = payload.bar.timestamp > lastLiveBarTsRef.current
             if (payload.bar.timestamp > lastLiveBarTsRef.current) {
               lastLiveBarTsRef.current = payload.bar.timestamp
@@ -1233,13 +1294,26 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       const { width, height } = entry.contentRect
       if (width > 10 && height > 10) {
         chartRef.current?.resize()
+        syncCandlePaneAnchor()
       }
     })
     ro.observe(el)
 
+    const candleMainDom =
+      typeof chart.getDom === 'function' ? chart.getDom('candle_pane', 'main') : null
+    const candlePaneRo = candleMainDom
+      ? new ResizeObserver(() => {
+          syncCandlePaneAnchor()
+        })
+      : null
+    if (candlePaneRo && candleMainDom) {
+      candlePaneRo.observe(candleMainDom)
+    }
+
     return () => {
       disposed = true
       ro.disconnect()
+      candlePaneRo?.disconnect()
       crosshairBus.unregister(initialPane.slotId)
       timeRangeBus.unregister(initialPane.slotId)
       void api.unsubscribeBars(streamId)
@@ -1547,7 +1621,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         activeMap.set(spec.id, { ...existing, signature })
       }
     }
+    syncCandlePaneAnchor()
   }, [
+    syncCandlePaneAnchor,
     pane.indicators,
     pane.ticker,
     pane.interval,
@@ -1715,7 +1791,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
     scheduleSafeResize()
-  }, [isMultiPane, gridLayout, scheduleSafeResize])
+  }, [isMultiPane, gridLayout, pane.indicators.length, dataReadyNonce, scheduleSafeResize])
 
   // 6. Load & restore persistent SQLite drawings (filtering future-anchored drawings in Blind Replay — `BUG-042`).
   // Depends on `replayResetNonce` (start/cut/rewind/stop) instead of per-step `cutoffTimestampMs` so
@@ -1844,10 +1920,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     chart.removeOverlay({ groupId: 'vn_bands' })
     if (!pane.showVnBands || !vnBand) return
 
+    const isLight = theme === 'light'
     const lines: Array<{ id: string; tag: 'TRẦN' | 'THAM CHIẾU' | 'SÀN'; value: number; color: string }> = [
-      { id: `vn_ceil_${pane.slotId}`, tag: 'TRẦN', value: vnBand.ceiling, color: '#CE93D8' },
-      { id: `vn_ref_${pane.slotId}`, tag: 'THAM CHIẾU', value: vnBand.reference, color: '#FBC02D' },
-      { id: `vn_floor_${pane.slotId}`, tag: 'SÀN', value: vnBand.floor, color: '#26C6DA' },
+      { id: `vn_ceil_${pane.slotId}`, tag: 'TRẦN', value: vnBand.ceiling, color: isLight ? '#7E22CE' : '#CE93D8' },
+      { id: `vn_ref_${pane.slotId}`, tag: 'THAM CHIẾU', value: vnBand.reference, color: isLight ? '#B45309' : '#FBC02D' },
+      { id: `vn_floor_${pane.slotId}`, tag: 'SÀN', value: vnBand.floor, color: isLight ? '#0E7490' : '#26C6DA' },
     ]
     for (const line of lines) {
       chart.createOverlay({
@@ -1860,7 +1937,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         extendData: { tag: line.tag, color: line.color },
       })
     }
-  }, [pane.showVnBands, pane.slotId, vnBand])
+  }, [pane.showVnBands, pane.slotId, vnBand, theme])
 
   // 10b. Render Vietnam Intraday Session Breaks (`09:00` Morning / `13:00` Afternoon / `14:30` ATC, includes `30m` Audit Fix #3)
   useEffect(() => {
@@ -1943,13 +2020,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (!broker || broker.ticker !== pane.ticker) return
 
     const brokerIv = (broker.interval as IntervalKey) || pane.interval
-    const isVnd = ['Hose', 'Hnx', 'Upcom', 'Vn30Futures'].includes(broker.venue)
+    const isBlindBroker = isBlindDrillMoneyContext(
+      Boolean(isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed),
+      pane.ticker,
+      broker.venue,
+    )
+    const isVnd =
+      !isBlindBroker && ['Hose', 'Hnx', 'Upcom', 'Vn30Futures'].includes(broker.venue)
 
     if (broker.openPosition) {
       const pos = broker.openPosition
       const mult = pos.contract_multiplier || broker.contractMultiplier || 1
       const unreal = (broker.markPrice - pos.avg_entry_price) * pos.quantity * mult * (pos.side === 'Long' ? 1 : -1)
       const sign = unreal >= 0 ? '+' : ''
+      const unrealLabel = isBlindBroker
+        ? `${sign}${unreal.toFixed(2)} đv`
+        : isVnd
+          ? `${sign}${Math.round(unreal).toLocaleString('en-US')} đ`
+          : `${sign}$${unreal.toFixed(2)}`
       chart.createOverlay({
         id: `pos_entry_${pane.slotId}`,
         name: 'brokerOrderLine',
@@ -1958,9 +2046,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         lock: true,
         points: [{ value: pos.avg_entry_price }],
         extendData: {
-          label: `${pos.side === 'Long' ? 'LONG' : 'SHORT'} ${pos.quantity.toLocaleString('en-US')} @ ${pos.avg_entry_price.toLocaleString('en-US')} (${sign}${Math.round(unreal).toLocaleString('en-US')})`,
+          label: `${pos.side === 'Long' ? 'LONG' : 'SHORT'} ${pos.quantity.toLocaleString('en-US')} @ ${pos.avg_entry_price.toLocaleString('en-US')} (${unrealLabel})`,
           color: unreal >= 0 ? '#089981' : '#F23645',
           dashed: false,
+          isBlind: isBlindBroker,
         },
       })
       if (pos.stop_loss) {
@@ -1984,6 +2073,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             qty: pos.quantity,
             mult,
             isVnd,
+            isBlind: isBlindBroker,
           },
           onPressedMoveEnd: (ev) => {
             const rawVal = ev.overlay.points[0]?.value
@@ -2025,6 +2115,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             qty: pos.quantity,
             mult,
             isVnd,
+            isBlind: isBlindBroker,
           },
           onPressedMoveEnd: (ev) => {
             const rawVal = ev.overlay.points[0]?.value
@@ -3234,9 +3325,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   {inspectedRealCampaign.mistakeCodes.map((mc) => (
                     <span
                       key={mc}
-                      className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-[#F23645]/20 text-[#F23645]"
+                      title={mc}
+                      className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-[#F23645]/20 text-[#F23645]"
                     >
-                      {mc}
+                      {formatMistakeChipVi(mc)}
                     </span>
                   ))}
                 </div>
@@ -3560,8 +3652,89 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {/* Bottom-Right TradingView ADJ/RAW & Corporate Events Bar (v3.0 Wave 1, `BUG-V32-013` >=10px gap) */}
-        <div className="absolute bottom-7 right-16 z-10 flex items-center gap-2.5 text-[10px]">
+        {!loading &&
+          loadedBarState?.key === `${pane.ticker}|${pane.interval}|${curAdj}` &&
+          loadedBarState.count === 0 && (
+            <div
+              data-testid="kline-empty-bars-overlay"
+              className="absolute inset-0 z-10 flex items-center justify-center p-4 pointer-events-none"
+            >
+              <div
+                className="pointer-events-auto max-w-md rounded-md p-3.5 shadow-xl space-y-2 text-center text-[11.5px]"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-elevated) 95%, transparent)',
+                  border: '1px solid var(--tv-border)',
+                  color: 'var(--tv-text-primary)',
+                }}
+              >
+                <div className="font-semibold text-[12.5px]">
+                  Chưa có dữ liệu nến khung {pane.interval} cho {pane.ticker}
+                </div>
+                <div className="text-[11px] leading-relaxed" style={{ color: 'var(--tv-text-secondary)' }}>
+                  {offlineMode
+                    ? `Chưa có dữ liệu nến khung ${pane.interval} trong bộ nhớ đệm cục bộ cho ${pane.ticker} khi đang bật Chế độ Ngoại tuyến.`
+                    : ['1m', '5m', '15m', '30m', '1h', '4h'].includes(pane.interval)
+                      ? `Khung intraday ${pane.interval} chưa có nến lưu cục bộ hoặc mã đang tạm dừng giao dịch trong phiên này.`
+                      : `Không tìm thấy chuỗi nến ${pane.interval} cho mã hoặc biểu thức ${pane.ticker}.`}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {pane.interval !== '1D' && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setActiveInterval('1D', pane.slotId)
+                      }}
+                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer"
+                    >
+                      Chuyển về Khung Ngày (1D)
+                    </button>
+                  )}
+                  {offlineMode ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void toggleOfflineMode().then(() => {
+                          chartRef.current?.resetData()
+                        })
+                      }}
+                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer"
+                    >
+                      Tắt Chế độ Ngoại tuyến &amp; Tải nến
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        chartRef.current?.resetData()
+                      }}
+                      className="tv-btn h-6 px-2.5 text-[11px]"
+                    >
+                      Thử tải lại nến
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* Bottom-Right TradingView ADJ/RAW & Corporate Events Bar anchored strictly inside `candle_pane` */}
+        <div
+          data-testid="candle-pane-adj-bar"
+          className={`absolute z-10 flex items-center gap-2 text-[11px] ${
+            candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-7 right-16'
+          }`}
+          style={
+            candlePaneAnchor.mainBottomPx > 40
+              ? {
+                  top: `${Math.max(36, candlePaneAnchor.mainBottomPx - 26)}px`,
+                  right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
+                }
+              : undefined
+          }
+        >
           {corpEvents.length > 0 && ['1D', '1W', '1M'].includes(pane.interval) && (
             <button
               type="button"
@@ -3608,8 +3781,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         {activeCorpEvent && (
           <div
-            className="absolute bottom-14 right-16 z-20 max-w-xs p-2.5 rounded-md shadow-2xl text-[11px] space-y-1"
+            className={`absolute z-20 max-w-xs p-2.5 rounded-md shadow-2xl text-[11px] space-y-1 ${
+              candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-14 right-16'
+            }`}
             style={{
+              ...(candlePaneAnchor.mainBottomPx > 40
+                ? {
+                    top: `${Math.max(8, candlePaneAnchor.mainBottomPx - 196)}px`,
+                    right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
+                  }
+                : {}),
               backgroundColor: 'var(--tv-bg-elevated)',
               border: '1px solid var(--tv-border)',
               color: 'var(--tv-text-primary)',

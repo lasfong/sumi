@@ -199,8 +199,8 @@ export function buildSuperchartsStyles(
         last: {
           show: true,
           compareRule: 'current_open',
-          upColor,
-          downColor,
+          upColor: isDark ? upColor : '#047857',
+          downColor: isDark ? downColor : '#C81E1E',
           noChangeColor: textSecondary,
           line: {
             show: true,
@@ -324,7 +324,7 @@ export function buildSuperchartsStyles(
           ]
         : [
             { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#2962FF' },
-            { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#D97706' },
+            { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#B45309' },
             { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#9333EA' },
             { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#0E7490' },
             { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#B45309' },

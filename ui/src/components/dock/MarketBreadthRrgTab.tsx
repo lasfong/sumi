@@ -15,28 +15,173 @@ const SCOPES = [
   { id: 'UPCOM', label: 'UPCOM' },
 ] as const
 
-const QUAD_COLORS: Record<RrgQuadrant, string> = {
+const QUAD_COLORS_DARK: Record<RrgQuadrant, string> = {
   Leading: '#089981',
   Weakening: '#FBC02D',
   Lagging: '#F23645',
   Improving: '#2962FF',
 }
 
-function heatTileBg(mode: 'change' | 'flow', changePct: number, buyFlowPct: number): string {
-  if (mode === 'flow') {
-    if (buyFlowPct >= 68) return 'rgba(8, 153, 129, 0.72)'
-    if (buyFlowPct >= 56) return 'rgba(8, 153, 129, 0.42)'
-    if (buyFlowPct <= 32) return 'rgba(242, 54, 69, 0.72)'
-    if (buyFlowPct <= 44) return 'rgba(242, 54, 69, 0.42)'
-    return 'rgba(120, 123, 134, 0.28)'
+const QUAD_COLORS_LIGHT: Record<RrgQuadrant, string> = {
+  Leading: '#047857',
+  Weakening: '#B45309',
+  Lagging: '#DC2626',
+  Improving: '#1D4ED8',
+}
+
+export function resolveRrgQuadrantColors(theme: 'dark' | 'light'): Record<RrgQuadrant, string> {
+  return theme === 'light' ? QUAD_COLORS_LIGHT : QUAD_COLORS_DARK
+}
+
+export function heatTileStyle(
+  theme: 'dark' | 'light',
+  mode: 'change' | 'flow',
+  changePct: number,
+  buyFlowPct: number,
+): { backgroundColor: string; color: string } {
+  if (theme === 'light') {
+    if (mode === 'flow') {
+      if (buyFlowPct >= 68) return { backgroundColor: '#047857', color: '#FFFFFF' }
+      if (buyFlowPct >= 56) return { backgroundColor: '#D1FAE5', color: '#065F46' }
+      if (buyFlowPct <= 32) return { backgroundColor: '#C81E1E', color: '#FFFFFF' }
+      if (buyFlowPct <= 44) return { backgroundColor: '#FEE2E2', color: '#991B1B' }
+      return { backgroundColor: '#E2E8F0', color: '#1E293B' }
+    }
+    if (changePct >= 6.5) return { backgroundColor: '#7E22CE', color: '#FFFFFF' } // Trần tím VN
+    if (changePct >= 2.5) return { backgroundColor: '#047857', color: '#FFFFFF' }
+    if (changePct > 0.05) return { backgroundColor: '#D1FAE5', color: '#065F46' }
+    if (changePct <= -6.5) return { backgroundColor: '#0E7490', color: '#FFFFFF' } // Sàn xanh lơ VN
+    if (changePct <= -2.5) return { backgroundColor: '#C81E1E', color: '#FFFFFF' }
+    if (changePct < -0.05) return { backgroundColor: '#FEE2E2', color: '#991B1B' }
+    return { backgroundColor: '#FEF3C7', color: '#92400E' } // Tham chiếu vàng
   }
-  if (changePct >= 6.5) return 'rgba(186, 85, 211, 0.78)' // Trần tím VN
-  if (changePct >= 2.5) return 'rgba(8, 153, 129, 0.72)'
-  if (changePct > 0.05) return 'rgba(8, 153, 129, 0.40)'
-  if (changePct <= -6.5) return 'rgba(0, 188, 212, 0.75)' // Sàn xanh lơ VN
-  if (changePct <= -2.5) return 'rgba(242, 54, 69, 0.72)'
-  if (changePct < -0.05) return 'rgba(242, 54, 69, 0.40)'
-  return 'rgba(251, 192, 45, 0.30)' // Tham chiếu vàng
+
+  if (mode === 'flow') {
+    if (buyFlowPct >= 68) return { backgroundColor: 'rgba(8, 153, 129, 0.72)', color: '#FFFFFF' }
+    if (buyFlowPct >= 56) return { backgroundColor: 'rgba(8, 153, 129, 0.42)', color: '#FFFFFF' }
+    if (buyFlowPct <= 32) return { backgroundColor: 'rgba(242, 54, 69, 0.72)', color: '#FFFFFF' }
+    if (buyFlowPct <= 44) return { backgroundColor: 'rgba(242, 54, 69, 0.42)', color: '#FFFFFF' }
+    return { backgroundColor: 'rgba(120, 123, 134, 0.28)', color: '#FFFFFF' }
+  }
+  if (changePct >= 6.5) return { backgroundColor: 'rgba(186, 85, 211, 0.78)', color: '#FFFFFF' } // Trần tím VN
+  if (changePct >= 2.5) return { backgroundColor: 'rgba(8, 153, 129, 0.72)', color: '#FFFFFF' }
+  if (changePct > 0.05) return { backgroundColor: 'rgba(8, 153, 129, 0.40)', color: '#FFFFFF' }
+  if (changePct <= -6.5) return { backgroundColor: 'rgba(0, 188, 212, 0.75)', color: '#FFFFFF' } // Sàn xanh lơ VN
+  if (changePct <= -2.5) return { backgroundColor: 'rgba(242, 54, 69, 0.72)', color: '#FFFFFF' }
+  if (changePct < -0.05) return { backgroundColor: 'rgba(242, 54, 69, 0.40)', color: '#FFFFFF' }
+  return { backgroundColor: 'rgba(251, 192, 45, 0.30)', color: '#FFFFFF' } // Tham chiếu vàng
+}
+
+export interface RrgLabelPlacement {
+  show: boolean
+  x: number
+  y: number
+  textAnchor: 'start' | 'end' | 'middle'
+}
+
+export function computeRrgLabelPlacements(
+  points: ReadonlyArray<{ id: string; px: number; py: number }>,
+  hoveredId: string | null,
+  bounds: { minX: number; maxX: number; minY: number; maxY: number },
+): Map<string, RrgLabelPlacement> {
+  const BOX_W = 44
+  const BOX_H = 13
+  const occupied: Array<{ left: number; top: number; right: number; bottom: number }> = []
+  const result = new Map<string, RrgLabelPlacement>()
+
+  const buildCandidates = (px: number, py: number) => [
+    { x: px + 6, y: py + 3.5, textAnchor: 'start' as const, left: px + 5, top: py - 6 },
+    { x: px - 6, y: py + 3.5, textAnchor: 'end' as const, left: px - 5 - BOX_W, top: py - 6 },
+    { x: px, y: py - 6, textAnchor: 'middle' as const, left: px - BOX_W / 2, top: py - 18 },
+    { x: px, y: py + 13, textAnchor: 'middle' as const, left: px - BOX_W / 2, top: py + 3 },
+  ]
+
+  const overlaps = (a: { left: number; top: number; right: number; bottom: number }) =>
+    occupied.some(
+      (b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top,
+    )
+
+  const dotBoxes = points.map((p) => ({
+    id: p.id,
+    left: p.px - 4,
+    top: p.py - 4,
+    right: p.px + 4,
+    bottom: p.py + 4,
+  }))
+
+  if (hoveredId) {
+    const hov = points.find((p) => p.id === hoveredId)
+    if (hov) {
+      const cands = buildCandidates(hov.px, hov.py)
+      const inBounds =
+        cands.find(
+          (c) =>
+            c.left >= bounds.minX &&
+            c.left + BOX_W <= bounds.maxX &&
+            c.top >= bounds.minY &&
+            c.top + BOX_H <= bounds.maxY,
+        ) ?? cands[0]!
+      occupied.push({
+        left: inBounds.left,
+        top: inBounds.top,
+        right: inBounds.left + BOX_W,
+        bottom: inBounds.top + BOX_H,
+      })
+      result.set(hov.id, {
+        show: true,
+        x: inBounds.x,
+        y: inBounds.y,
+        textAnchor: inBounds.textAnchor,
+      })
+    }
+  }
+
+  for (const pt of points) {
+    if (result.has(pt.id)) continue
+    const cands = buildCandidates(pt.px, pt.py)
+    let chosen: (typeof cands)[number] | null = null
+    for (const c of cands) {
+      const rect = { left: c.left, top: c.top, right: c.left + BOX_W, bottom: c.top + BOX_H }
+      if (
+        rect.left < bounds.minX ||
+        rect.right > bounds.maxX ||
+        rect.top < bounds.minY ||
+        rect.bottom > bounds.maxY
+      ) {
+        continue
+      }
+      const hitsOtherDot = dotBoxes.some(
+        (d) =>
+          d.id !== pt.id &&
+          rect.left < d.right &&
+          rect.right > d.left &&
+          rect.top < d.bottom &&
+          rect.bottom > d.top,
+      )
+      if (!hitsOtherDot && !overlaps(rect)) {
+        chosen = c
+        occupied.push(rect)
+        break
+      }
+    }
+    if (chosen) {
+      result.set(pt.id, {
+        show: true,
+        x: chosen.x,
+        y: chosen.y,
+        textAnchor: chosen.textAnchor,
+      })
+    } else {
+      result.set(pt.id, {
+        show: false,
+        x: pt.px + 6,
+        y: pt.py + 3.5,
+        textAnchor: 'start',
+      })
+    }
+  }
+
+  return result
 }
 
 function fmtBillion(vnd: number): string {
@@ -49,9 +194,11 @@ function fmtBillion(vnd: number): string {
 const RrgScatterPlot: React.FC<{
   rotations: SymbolBreadthRotation[]
   selectedQuad: RrgQuadrant | 'ALL'
+  theme: 'dark' | 'light'
   onSelectSymbol: (ticker: string) => void
-}> = ({ rotations, selectedQuad, onSelectSymbol }) => {
+}> = ({ rotations, selectedQuad, theme, onSelectSymbol }) => {
   const [hovered, setHovered] = useState<SymbolBreadthRotation | null>(null)
+  const quadColors = resolveRrgQuadrantColors(theme)
 
   const visible = useMemo(() => {
     const filtered =
@@ -93,6 +240,20 @@ const RrgScatterPlot: React.FC<{
   const cx = toX(100)
   const cy = toY(100)
 
+  const labelPlacements = useMemo(() => {
+    const pts = visible.map((r) => ({
+      id: r.instrument_id,
+      px: pad + ((r.rs_ratio - minX) / Math.max(1e-6, maxX - minX)) * (W - pad * 2),
+      py: H - pad - ((r.rs_momentum - minY) / Math.max(1e-6, maxY - minY)) * (H - pad * 2),
+    }))
+    return computeRrgLabelPlacements(pts, hovered?.instrument_id ?? null, {
+      minX: pad,
+      maxX: W - pad,
+      minY: pad + 12,
+      maxY: H - pad - 12,
+    })
+  }, [visible, hovered?.instrument_id, minX, maxX, minY, maxY])
+
   return (
     <div
       className="relative rounded overflow-hidden h-full min-h-[180px]"
@@ -110,25 +271,26 @@ const RrgScatterPlot: React.FC<{
         <line x1={pad} y1={cy} x2={W - pad} y2={cy} stroke="var(--tv-border)" strokeDasharray="3 3" />
 
         {/* Quadrant corner labels */}
-        <text x={W - pad - 4} y={pad + 11} textAnchor="end" fontSize="9.5" fontWeight="700" fill="#089981">
+        <text x={W - pad - 4} y={pad + 11} textAnchor="end" fontSize="9.5" fontWeight="700" fill={quadColors.Leading}>
           LEADING (Dẫn dắt)
         </text>
-        <text x={W - pad - 4} y={H - pad - 4} textAnchor="end" fontSize="9.5" fontWeight="700" fill="#FBC02D">
+        <text x={W - pad - 4} y={H - pad - 4} textAnchor="end" fontSize="9.5" fontWeight="700" fill={quadColors.Weakening}>
           WEAKENING (Suy yếu)
         </text>
-        <text x={pad + 4} y={H - pad - 4} textAnchor="start" fontSize="9.5" fontWeight="700" fill="#F23645">
+        <text x={pad + 4} y={H - pad - 4} textAnchor="start" fontSize="9.5" fontWeight="700" fill={quadColors.Lagging}>
           LAGGING (Tụt hậu)
         </text>
-        <text x={pad + 4} y={pad + 11} textAnchor="start" fontSize="9.5" fontWeight="700" fill="#2962FF">
+        <text x={pad + 4} y={pad + 11} textAnchor="start" fontSize="9.5" fontWeight="700" fill={quadColors.Improving}>
           IMPROVING (Cải thiện)
         </text>
 
         {/* Trails & Dots */}
         {visible.map((r) => {
-          const color = QUAD_COLORS[r.quadrant] ?? '#94A3B8'
+          const color = quadColors[r.quadrant] ?? '#64748B'
           const px = toX(r.rs_ratio)
           const py = toY(r.rs_momentum)
           const isHov = hovered?.instrument_id === r.instrument_id
+          const lbl = labelPlacements.get(r.instrument_id)
           const pts =
             r.trail.length >= 2
               ? r.trail.map(([tx, ty]) => `${toX(tx).toFixed(1)},${toY(ty).toFixed(1)}`).join(' ')
@@ -150,16 +312,26 @@ const RrgScatterPlot: React.FC<{
                   strokeWidth={isHov ? 1.8 : 1.1}
                 />
               )}
-              <circle cx={px} cy={py} r={isHov ? 5 : 3.4} fill={color} stroke="#0D111A" strokeWidth="1" />
-              <text
-                x={px + 5}
-                y={py + 3}
-                fontSize={isHov ? '10' : '8.5'}
-                fontWeight={isHov ? '700' : '600'}
-                fill={isHov ? '#FFFFFF' : 'var(--tv-text-primary)'}
-              >
-                {r.symbol}
-              </text>
+              <circle
+                cx={px}
+                cy={py}
+                r={isHov ? 5 : 3.4}
+                fill={color}
+                stroke={theme === 'light' ? '#FFFFFF' : '#0D111A'}
+                strokeWidth="1"
+              />
+              {(isHov || lbl?.show) && (
+                <text
+                  x={lbl?.x ?? px + 6}
+                  y={lbl?.y ?? py + 3.5}
+                  textAnchor={lbl?.textAnchor ?? 'start'}
+                  fontSize={isHov ? '10' : '8.5'}
+                  fontWeight={isHov ? '700' : '600'}
+                  fill={isHov ? (theme === 'light' ? '#1E3A8A' : '#FFFFFF') : 'var(--tv-text-primary)'}
+                >
+                  {r.symbol}
+                </text>
+              )}
             </g>
           )
         })}
@@ -181,7 +353,7 @@ const RrgScatterPlot: React.FC<{
         >
           <div className="font-bold">
             {hovered.symbol}{' '}
-            <span style={{ color: QUAD_COLORS[hovered.quadrant] }}>({hovered.quadrant})</span>
+            <span style={{ color: quadColors[hovered.quadrant] }}>({hovered.quadrant})</span>
           </div>
           <div>
             Giá: {hovered.last_close.toLocaleString('en-US')} (
@@ -205,7 +377,9 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const replay = useWorkspaceStore((s) => s.replay)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
+  const theme = useWorkspaceStore((s) => s.theme)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
+  const quadColors = resolveRrgQuadrantColors(theme)
 
   const [scope, setScope] = useState<string>('QMV60')
   const [subMode, setSubMode] = useState<'rrg' | 'heatmap'>('rrg')
@@ -316,20 +490,26 @@ export const MarketBreadthRrgTab: React.FC = () => {
           )}
           {bb && (
             <span
-              className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+              className="px-1.5 py-0.5 rounded text-[11px] font-bold"
               style={{
                 backgroundColor:
                   bb.exposureCode === '0/3'
-                    ? 'rgba(242, 54, 69, 0.2)'
+                    ? 'rgba(242, 54, 69, 0.16)'
                     : bb.exposureCode === '3/3'
-                      ? 'rgba(16, 185, 129, 0.2)'
-                      : 'rgba(59, 130, 246, 0.18)',
+                      ? 'rgba(16, 185, 129, 0.16)'
+                      : 'rgba(59, 130, 246, 0.16)',
                 color:
                   bb.exposureCode === '0/3'
-                    ? '#F87171'
+                    ? theme === 'light'
+                      ? '#B91C1C'
+                      : '#F87171'
                     : bb.exposureCode === '3/3'
-                      ? '#10B981'
-                      : '#60A5FA',
+                      ? theme === 'light'
+                        ? '#047857'
+                        : '#10B981'
+                      : theme === 'light'
+                        ? '#1D4ED8'
+                        : '#60A5FA',
               }}
               title={`${bb.headlineVi}${nb?.leadingBallId ? ` · Bóng dẫn dắt: ${nb.leadingBallId}` : ''}`}
             >
@@ -393,22 +573,23 @@ export const MarketBreadthRrgTab: React.FC = () => {
             <RrgScatterPlot
               rotations={snap.rotations}
               selectedQuad={selectedQuad}
+              theme={theme}
               onSelectSymbol={(t) => setActiveTicker(t)}
             />
 
             <div className="flex flex-col min-h-0 overflow-hidden rounded" style={{ border: '1px solid var(--tv-border)' }}>
               {/* Quadrant filter pills */}
               <div
-                className="flex items-center gap-1 px-2 py-1 text-[10.5px] shrink-0 flex-wrap"
+                className="flex items-center gap-1 px-2 py-1 text-[11px] shrink-0 flex-wrap"
                 style={{ backgroundColor: 'var(--tv-bg-elevated)', borderBottom: '1px solid var(--tv-border)' }}
               >
                 {(
                   [
                     { id: 'ALL', label: `Tất cả (${snap.participating_count})`, color: 'var(--tv-text-primary)' },
-                    { id: 'Leading', label: `Leading (${snap.quadrant_counts[0]})`, color: '#089981' },
-                    { id: 'Weakening', label: `Weak (${snap.quadrant_counts[1]})`, color: '#FBC02D' },
-                    { id: 'Lagging', label: `Lagging (${snap.quadrant_counts[2]})`, color: '#F23645' },
-                    { id: 'Improving', label: `Impr (${snap.quadrant_counts[3]})`, color: '#2962FF' },
+                    { id: 'Leading', label: `Leading (${snap.quadrant_counts[0]})`, color: quadColors.Leading },
+                    { id: 'Weakening', label: `Weak (${snap.quadrant_counts[1]})`, color: quadColors.Weakening },
+                    { id: 'Lagging', label: `Lagging (${snap.quadrant_counts[2]})`, color: quadColors.Lagging },
+                    { id: 'Improving', label: `Impr (${snap.quadrant_counts[3]})`, color: quadColors.Improving },
                   ] as const
                 ).map((q) => (
                   <button
@@ -463,10 +644,10 @@ export const MarketBreadthRrgTab: React.FC = () => {
                           </td>
                           <td>
                             <span
-                              className="px-1.5 py-0 rounded text-[9.5px] font-bold"
+                              className="px-1.5 py-0 rounded text-[11px] font-bold"
                               style={{
-                                backgroundColor: `${QUAD_COLORS[r.quadrant]}22`,
-                                color: QUAD_COLORS[r.quadrant],
+                                backgroundColor: `${quadColors[r.quadrant]}22`,
+                                color: quadColors[r.quadrant],
                               }}
                             >
                               {r.quadrant}
@@ -528,13 +709,10 @@ export const MarketBreadthRrgTab: React.FC = () => {
                       onClick={() => setActiveTicker(st.ticker)}
                       title={`${st.ticker}: ${st.lastClose.toLocaleString('en-US')} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%) · Flow Mua ${st.buyFlowRatioPct.toFixed(0)}% · RRG ${st.quadrant}`}
                       className="rounded px-1 py-1 text-center border-0 cursor-pointer transition-opacity hover:opacity-90"
-                      style={{
-                        backgroundColor: heatTileBg(heatMetric, st.changePct, st.buyFlowRatioPct),
-                        color: '#FFFFFF',
-                      }}
+                      style={heatTileStyle(theme, heatMetric, st.changePct, st.buyFlowRatioPct)}
                     >
-                      <div className="text-[10.5px] font-bold leading-tight truncate">{st.symbol}</div>
-                      <div className="text-[9.5px] tabular-nums leading-tight">
+                      <div className="text-[11px] font-bold leading-tight truncate">{st.symbol}</div>
+                      <div className="text-[10.5px] tabular-nums leading-tight">
                         {heatMetric === 'flow'
                           ? `${st.buyFlowRatioPct.toFixed(0)}%`
                           : `${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(1)}%`}

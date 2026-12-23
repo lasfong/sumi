@@ -364,6 +364,48 @@ export const ichimokuIndicator: IndicatorTemplate<IchimokuPoint, number> = {
     { key: 'senkouB', title: 'SpanB: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 3, 'rgba(242, 54, 69, 0.88)', 1.05) },
     { key: 'chikou', title: 'Chikou: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 4, '#9C27B0', 1, 'dashed') },
   ],
+  createTooltipDataSource: ({ indicator, crosshair }) => {
+    const [rawT = 6, rawK = 18, rawB = 36, rawD] = indicator.calcParams
+    const t = Math.max(1, Math.round(Number(rawT) || 6))
+    const k = Math.max(1, Math.round(Number(rawK) || 18))
+    const b = Math.max(1, Math.round(Number(rawB) || 36))
+    const disp = Math.max(1, Math.round(Number(rawD ?? k) || k))
+    const isQmvPreset = t === 6 && k === 18 && b === 36 && disp === 18
+    const res = indicator.result
+    const idx =
+      typeof crosshair.dataIndex === 'number' &&
+      crosshair.dataIndex >= 0 &&
+      crosshair.dataIndex < res.length
+        ? crosshair.dataIndex
+        : res.length - 1
+    const pt = res[idx]
+    const fmt = (v?: number) =>
+      typeof v === 'number' && Number.isFinite(v)
+        ? v >= 1000
+          ? Math.round(v).toLocaleString('en-US')
+          : v.toFixed(2)
+        : '—'
+    const defs: Array<{ key: keyof IchimokuPoint; title: string; idx: number; fallback: string }> = [
+      { key: 'tenkan', title: 'Tenkan: ', idx: 0, fallback: '#2962FF' },
+      { key: 'kijun', title: 'Kijun: ', idx: 1, fallback: '#E91E63' },
+      { key: 'senkouA', title: 'SpanA: ', idx: 2, fallback: 'rgba(8, 153, 129, 0.88)' },
+      { key: 'senkouB', title: 'SpanB: ', idx: 3, fallback: 'rgba(242, 54, 69, 0.88)' },
+      { key: 'chikou', title: 'Chikou: ', idx: 4, fallback: '#9C27B0' },
+    ]
+    const legends: TooltipLegend[] = defs.map((d) => {
+      const col = userLineStyle(indicator, d.idx, d.fallback, 1.2).color ?? d.fallback
+      return {
+        title: { text: d.title, color: col },
+        value: { text: fmt(pt?.[d.key]), color: col },
+      }
+    })
+    return {
+      name: isQmvPreset ? 'Ichimoku QMV' : 'Ichimoku',
+      calcParamsText: `(${t}, ${k}, ${b}, ${disp})`,
+      features: extractTooltipFeatures(indicator),
+      legends,
+    }
+  },
   calc: (dataList, indicator) => {
     const [tenkanP = 6, kijunP = 18, senkouBP = 36, dispParam] = indicator.calcParams
     const displacement = Math.max(1, Math.round(dispParam ?? kijunP))

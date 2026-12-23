@@ -1,13 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Calculator, Send, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
-import { useWorkspaceStore } from '../../store/workspaceStore'
+import { useWorkspaceStore, type TradePlannerDraft } from '../../store/workspaceStore'
 import type {
   CompanionRoutineStatusDto,
   PreTradeDejaVuGuardVerdictDto,
   PreTradeGuardQueryDto,
+  RealPortfolioShieldReportDto,
   TradePlanResponseDto,
 } from '../../types/market'
+import {
+  formatMatchedPastLossOpenSummaryVi,
+  formatWorkstationMoney,
+  isBlindDrillMoneyContext,
+  isVn30FuturesTicker,
+  snapPriceToVenueTick,
+} from '../../utils/vnMarket'
 import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
 
 export function buildTradePlannerPretradeGuardQuery(params: {
@@ -48,11 +56,127 @@ export function buildTradePlannerPretradeGuardQuery(params: {
   }
 }
 
-function fmtMoney(v: number, isVnd: boolean): string {
-  if (!Number.isFinite(v)) return '—'
-  return isVnd
-    ? `${Math.round(v).toLocaleString('en-US')} ₫`
-    : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+function isSameBareSymbol(a: string, b: string): boolean {
+  const lhs = (a.split(':').pop() ?? a).trim().toUpperCase()
+  const rhs = (b.split(':').pop() ?? b).trim().toUpperCase()
+  return Boolean(lhs) && lhs === rhs
+}
+
+function fmtMillionShort(vnd: number): string {
+  const abs = Math.abs(vnd)
+  if (abs >= 1_000_000_000) return `${(abs / 1_000_000_000).toFixed(2)} tỷ`
+  if (abs >= 1_000_000) return `${(abs / 1_000_000).toFixed(1)}tr`
+  return `${Math.round(abs).toLocaleString('en-US')}đ`
+}
+
+export interface TradePlannerHydrationDefaults {
+  side: 'LONG' | 'SHORT'
+  equity: string
+  availableCash: string
+  maxPosPct: string
+  entryPrice: string
+  stopLoss: string
+  targetPrice: string
+  isVn30Futures: boolean
+}
+
+export function resolveTradePlannerHydrationDefaults(params: {
+  ticker: string
+  draft: TradePlannerDraft | null | undefined
+  realShield: Pick<RealPortfolioShieldReportDto, 'navVnd' | 'cashVnd' | 'maxSymbolAllocationPct'> | null
+  userActualCapitalVnd: number | null | undefined
+  brokerEquity: number | null | undefined
+  brokerCash: number | null | undefined
+  matchedMarkPrice: number | null | undefined
+  quoteLastPrice: number | null | undefined
+  isBlindUnrevealed: boolean
+}): TradePlannerHydrationDefaults {
+  const {
+    ticker,
+    draft,
+    realShield,
+    userActualCapitalVnd,
+    brokerEquity,
+    brokerCash,
+    matchedMarkPrice,
+    quoteLastPrice,
+    isBlindUnrevealed,
+  } = params
+  const side: 'LONG' | 'SHORT' = draft?.side ?? 'LONG'
+  const isDeriv = !isBlindUnrevealed && isVn30FuturesTicker(ticker)
+
+  const customCap =
+    draft?.accountEquity && draft.accountEquity > 0
+      ? draft.accountEquity
+      : realShield && realShield.navVnd > 0
+        ? realShield.navVnd
+        : userActualCapitalVnd
+  const baseEq =
+    customCap && customCap > 0
+      ? customCap
+      : brokerEquity && brokerEquity > 0
+        ? brokerEquity
+        : isBlindUnrevealed
+          ? 100_000
+          : 500_000_000
+
+  // Never overwrite real cash (`realShield.cashVnd`, including `0 ₫` or `74.20M`) with `draft.accountEquity` or `baseEq`!
+  const baseCash =
+    realShield && realShield.navVnd > 0
+      ? Math.max(0, Math.round(realShield.cashVnd))
+      : userActualCapitalVnd && userActualCapitalVnd > 0
+        ? Math.round(userActualCapitalVnd)
+        : typeof brokerCash === 'number' && Number.isFinite(brokerCash) && brokerCash >= 0
+          ? Math.round(brokerCash)
+          : Math.round(baseEq)
+
+  const defaultMark =
+    draft?.entryPrice ??
+    (matchedMarkPrice && matchedMarkPrice > 0 ? matchedMarkPrice : null) ??
+    (quoteLastPrice && quoteLastPrice > 0 ? quoteLastPrice : null) ??
+    (isBlindUnrevealed ? 100 : isDeriv ? 1350 : 100_000)
+
+  const snapDeriv = (v: number) => Number((Math.round(v * 10) / 10).toFixed(1))
+  const fmtDefaultLevel = (v: number) => {
+    if (isDeriv) return snapDeriv(v)
+    if (isBlindUnrevealed || defaultMark < 1_000) return Number(v.toFixed(2))
+    return snapPriceToVenueTick(ticker, v)
+  }
+
+  const ent = isDeriv ? snapDeriv(defaultMark) : defaultMark
+  const defaultSl = isDeriv
+    ? snapDeriv(ent * (side === 'SHORT' ? 1.008 : 0.992))
+    : fmtDefaultLevel(ent * (side === 'SHORT' ? 1.05 : 0.94))
+  const defaultTp = isDeriv
+    ? snapDeriv(ent * (side === 'SHORT' ? 0.982 : 1.018))
+    : fmtDefaultLevel(ent * (side === 'SHORT' ? 0.90 : 1.15))
+
+  return {
+    side,
+    equity: String(Math.round(baseEq)),
+    availableCash: String(Math.max(0, Math.round(baseCash))),
+    maxPosPct: '12.5',
+    entryPrice: String(ent),
+    stopLoss: String(draft?.stopLoss ?? defaultSl),
+    targetPrice: String(draft?.targetPrice ?? defaultTp),
+    isVn30Futures: isDeriv,
+  }
+}
+
+export function resolveEffectiveComputePlanCash(
+  equity: number,
+  availableCash: number,
+  allowSimulatedOverCash: boolean,
+  minOneLotCash = 0,
+): number {
+  if (
+    allowSimulatedOverCash ||
+    availableCash <= 0 ||
+    (minOneLotCash > 0 && availableCash < minOneLotCash)
+  ) {
+    return equity
+  }
+  return availableCash
 }
 
 export const TradePlannerModal: React.FC = () => {
@@ -62,6 +186,7 @@ export const TradePlannerModal: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const broker = useWorkspaceStore((s) => s.broker)
+  const quotesMap = useWorkspaceStore((s) => s.quotesMap)
   const userActualCapitalVnd = useWorkspaceStore((s) => s.userActualCapitalVnd)
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const routineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
@@ -87,8 +212,9 @@ export const TradePlannerModal: React.FC = () => {
   const [side, setSide] = useState<'LONG' | 'SHORT'>('LONG')
   const [equity, setEquity] = useState('500000000')
   const [availableCash, setAvailableCash] = useState('500000000')
-  const [riskPct, setRiskPct] = useState('1.5')
-  const [maxPosPct, setMaxPosPct] = useState('20')
+  const [allowSimulatedOverCash, setAllowSimulatedOverCash] = useState(false)
+  const [riskPct, setRiskPct] = useState('1.0')
+  const [maxPosPct, setMaxPosPct] = useState('12.5')
   const [entryPrice, setEntryPrice] = useState('')
   const [stopLoss, setStopLoss] = useState('')
   const [targetPrice, setTargetPrice] = useState('')
@@ -96,6 +222,8 @@ export const TradePlannerModal: React.FC = () => {
   const [dejaVuVerdict, setDejaVuVerdict] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  const quoteLastPrice = quotesMap[ticker]?.lastPrice ?? null
 
   useEffect(() => {
     const dlg = dialogRef.current
@@ -119,54 +247,36 @@ export const TradePlannerModal: React.FC = () => {
     if (hydratedDraftKeyRef.current === draftKey) return
     hydratedDraftKeyRef.current = draftKey
 
-    const customCap =
-      draft?.accountEquity ??
-      (realShield && realShield.navVnd > 0 ? realShield.navVnd : userActualCapitalVnd)
-    const baseEq =
-      customCap && customCap > 0
-        ? customCap
-        : broker?.metrics.equity && broker.metrics.equity > 0
-          ? broker.metrics.equity
-          : 500_000_000
-    const baseCash =
-      draft?.accountEquity && draft.accountEquity > 0
-        ? draft.accountEquity
-        : realShield && realShield.cashVnd >= 0 && realShield.navVnd > 0
-          ? Math.max(realShield.cashVnd, 0)
-          : userActualCapitalVnd && userActualCapitalVnd > 0
-            ? userActualCapitalVnd
-            : broker?.metrics.cash_balance && broker.metrics.cash_balance > 0
-              ? broker.metrics.cash_balance
-              : baseEq
-
-    setSide(draft?.side ?? 'LONG')
-    setEquity(String(Math.round(baseEq)))
-    setAvailableCash(String(Math.round(baseCash > 0 ? baseCash : baseEq)))
-    if (realShield && realShield.maxSymbolAllocationPct > 0) {
-      const rawCap = realShield.maxSymbolAllocationPct
-      setMaxPosPct(String(Number.isInteger(rawCap) ? rawCap : Number(rawCap.toFixed(2))))
-    } else {
-      setMaxPosPct('20')
-    }
-
     const matchedMark =
       brokerMatchesTicker && broker?.markPrice && broker.markPrice > 0
         ? broker.markPrice
         : null
-    if (draft?.entryPrice == null && matchedMark === null) {
+    if (draft?.entryPrice == null && matchedMark === null && !quoteLastPrice) {
       awaitingBrokerPriceTickerRef.current = ticker.toUpperCase()
     } else {
       awaitingBrokerPriceTickerRef.current = null
     }
-    const ent = draft?.entryPrice ?? matchedMark ?? 100_000
-    const fmtDefaultLevel = (v: number) => (ent < 1_000 ? Number(v.toFixed(2)) : Math.round(v))
-    setEntryPrice(String(ent))
-    setStopLoss(
-      String(draft?.stopLoss ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 1.05 : 0.94))),
-    )
-    setTargetPrice(
-      String(draft?.targetPrice ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 0.90 : 1.15))),
-    )
+
+    const defaults = resolveTradePlannerHydrationDefaults({
+      ticker,
+      draft,
+      realShield,
+      userActualCapitalVnd,
+      brokerEquity: broker?.metrics.equity,
+      brokerCash: broker?.metrics.cash_balance,
+      matchedMarkPrice: matchedMark,
+      quoteLastPrice,
+      isBlindUnrevealed,
+    })
+
+    setSide(defaults.side)
+    setEquity(defaults.equity)
+    setAvailableCash(defaults.availableCash)
+    setAllowSimulatedOverCash(Boolean(replay?.active))
+    setMaxPosPct(defaults.maxPosPct)
+    setEntryPrice(defaults.entryPrice)
+    setStopLoss(defaults.stopLoss)
+    setTargetPrice(defaults.targetPrice)
   }, [
     open,
     ticker,
@@ -177,6 +287,9 @@ export const TradePlannerModal: React.FC = () => {
     broker?.metrics.equity,
     broker?.metrics.cash_balance,
     broker?.markPrice,
+    quoteLastPrice,
+    isBlindUnrevealed,
+    replay?.active,
   ])
 
   // When opened via cross-symbol chip without explicit `draft.entryPrice`, populate `markPrice` once `broker` switches to `ticker`
@@ -191,16 +304,33 @@ export const TradePlannerModal: React.FC = () => {
       return
     }
     awaitingBrokerPriceTickerRef.current = null
-    const ent = broker.markPrice
-    const fmtDefaultLevel = (v: number) => (ent < 1_000 ? Number(v.toFixed(2)) : Math.round(v))
-    setEntryPrice(String(ent))
-    setStopLoss(
-      String(draft?.stopLoss ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 1.05 : 0.94))),
-    )
-    setTargetPrice(
-      String(draft?.targetPrice ?? fmtDefaultLevel(ent * (draft?.side === 'SHORT' ? 0.90 : 1.15))),
-    )
-  }, [open, ticker, brokerMatchesTicker, broker?.markPrice, draft?.side, draft?.stopLoss, draft?.targetPrice])
+    const defaults = resolveTradePlannerHydrationDefaults({
+      ticker,
+      draft,
+      realShield,
+      userActualCapitalVnd,
+      brokerEquity: broker?.metrics.equity,
+      brokerCash: broker?.metrics.cash_balance,
+      matchedMarkPrice: broker.markPrice,
+      quoteLastPrice,
+      isBlindUnrevealed,
+    })
+    setEntryPrice(defaults.entryPrice)
+    setStopLoss(defaults.stopLoss)
+    setTargetPrice(defaults.targetPrice)
+  }, [
+    open,
+    ticker,
+    brokerMatchesTicker,
+    broker?.markPrice,
+    broker?.metrics.equity,
+    broker?.metrics.cash_balance,
+    draft,
+    realShield,
+    userActualCapitalVnd,
+    quoteLastPrice,
+    isBlindUnrevealed,
+  ])
 
   useEffect(() => {
     const dlg = dialogRef.current
@@ -211,6 +341,7 @@ export const TradePlannerModal: React.FC = () => {
   }, [closeTradePlanner])
 
   // Recompute plan via `sumi-core::journal::compute_trade_plan` whenever inputs change
+  // (`cash >= 0` is allowed so `cash === 0` NEVER blanks out the 1-Slot Net R:R & Breakeven table!)
   useEffect(() => {
     if (!open) return
     const eq = Number(equity)
@@ -220,10 +351,30 @@ export const TradePlannerModal: React.FC = () => {
     const ent = Number(entryPrice)
     const sl = Number(stopLoss)
     const tp = Number(targetPrice)
-    if (![eq, cash, rPct, ent, sl, tp].every((v) => Number.isFinite(v) && v > 0)) {
+    if (
+      ![eq, rPct, ent, sl, tp].every((v) => Number.isFinite(v) && v > 0) ||
+      !Number.isFinite(cash) ||
+      cash < 0
+    ) {
       setPlan(null)
       return
     }
+    const isDerivNow = !isBlindUnrevealed && isVn30FuturesTicker(ticker)
+    const isVnCashEqNow =
+      !isBlindUnrevealed &&
+      !isDerivNow &&
+      (ticker.startsWith('HOSE:') || ticker.startsWith('HNX:') || ticker.startsWith('UPCOM:'))
+    const minOneLotCash = isDerivNow
+      ? ent * 100_000 * 0.17 * 1.003
+      : isVnCashEqNow
+        ? ent * 100 * 1.003
+        : ent
+    const effectivePlanCash = resolveEffectiveComputePlanCash(
+      eq,
+      cash,
+      allowSimulatedOverCash,
+      minOneLotCash,
+    )
     const effectiveEntryTimestampMs =
       replay?.active && replay.cutoffTimestampMs
         ? replay.blindDrill?.enabled && !replay.blindDrill.revealed
@@ -240,9 +391,9 @@ export const TradePlannerModal: React.FC = () => {
           ticker,
           side,
           accountEquity: eq,
-          availableCash: cash,
+          availableCash: effectivePlanCash,
           riskPct: rPct,
-          maxPositionPct: Number.isFinite(mpPct) && mpPct > 0 ? mpPct : 100,
+          maxPositionPct: Number.isFinite(mpPct) && mpPct > 0 ? mpPct : 12.5,
           entryPrice: ent,
           stopLoss: sl,
           targetPrice: tp,
@@ -275,6 +426,7 @@ export const TradePlannerModal: React.FC = () => {
     side,
     equity,
     availableCash,
+    allowSimulatedOverCash,
     riskPct,
     maxPosPct,
     entryPrice,
@@ -355,35 +507,64 @@ export const TradePlannerModal: React.FC = () => {
     yumekoAsOf,
   ])
 
-  const isVnd = ['HOSE', 'HNX', 'UPCOM', 'VN30F'].includes((plan?.venue ?? '').toUpperCase()) ||
-    ticker.startsWith('HOSE:') || ticker.startsWith('HNX:') || ticker.startsWith('UPCOM:')
+  // 0ms stale-ticker firewall: never flash previous ticker's sizing or Deja-Vu verdict during 120ms debounce!
+  const activePlan =
+    plan && plan.ticker.trim().toUpperCase() === ticker.trim().toUpperCase() ? plan : null
+  const activeDejaVu =
+    dejaVuVerdict && isSameBareSymbol(dejaVuVerdict.symbol, ticker) ? dejaVuVerdict : null
+
+  const isVn30Futures =
+    !isBlindUnrevealed &&
+    (isVn30FuturesTicker(ticker) || (activePlan?.venue ?? '').toUpperCase() === 'VN30F')
+  const isBlindMoney = isBlindDrillMoneyContext(isBlindUnrevealed, ticker, activePlan?.venue)
+  const isVnd =
+    !isBlindMoney &&
+    (['HOSE', 'HNX', 'UPCOM', 'VN30F'].includes((activePlan?.venue ?? '').toUpperCase()) ||
+      ticker.startsWith('HOSE:') ||
+      ticker.startsWith('HNX:') ||
+      ticker.startsWith('UPCOM:'))
+  const fmtMoney = (v: number, forceVnd = false) =>
+    formatWorkstationMoney(v, { isVnd: forceVnd || isVnd, isBlind: !forceVnd && isBlindMoney })
+
+  const numericCash = Math.max(0, Number(availableCash) || 0)
+  const numericEq = Math.max(0, Number(equity) || 0)
+  const numericMaxPosPct = Math.max(0, Number(maxPosPct) || 12.5)
+  const slotTargetNotional = numericEq * (numericMaxPosPct / 100)
+  const requiredCashNow = activePlan?.marginRequired ?? slotTargetNotional
+  const cashShortfallVnd = activePlan ? Math.max(0, activePlan.marginRequired - numericCash) : Math.max(0, slotTargetNotional - numericCash)
+  const cashCappedBelowTargetSlot =
+    !allowSimulatedOverCash && numericCash > 0 && numericCash + 1 < slotTargetNotional
+  const cashCoveragePct =
+    requiredCashNow > 0 ? Math.min(100, Math.max(0, (numericCash / requiredCashNow) * 100)) : 100
+  const sendBlockedByCashShortfall =
+    !replay?.active && !allowSimulatedOverCash && cashShortfallVnd > 0
 
   const handleSendToPaperBroker = async () => {
-    if (!plan || plan.plannedQuantity <= 0) return
+    if (!activePlan || activePlan.plannedQuantity <= 0 || sendBlockedByCashShortfall) return
     setSubmitting(true)
     try {
       const updated = await api.brokerSubmitOrder({
         ticker,
         interval: activePane.interval,
-        side: plan.side === 'SHORT' ? 'SELL' : 'BUY',
+        side: activePlan.side === 'SHORT' ? 'SELL' : 'BUY',
         vnOrderType: 'LO',
-        quantity: plan.plannedQuantity,
-        price: plan.snappedEntry,
-        stopLoss: plan.snappedStop,
-        takeProfit: plan.snappedTarget,
+        quantity: activePlan.plannedQuantity,
+        price: activePlan.snappedEntry,
+        stopLoss: activePlan.snappedStop,
+        takeProfit: activePlan.snappedTarget,
       })
       setBrokerSnapshot(updated)
-      if (plan.breakeven1rTriggerPrice && plan.venue === 'VN30F') {
+      if (activePlan.breakeven1rTriggerPrice && activePlan.venue === 'VN30F') {
         await createNewAlert(
           ticker,
-          plan.side === 'SHORT' ? 'cross_below' : 'cross_above',
-          plan.breakeven1rTriggerPrice,
-          `S11 Phái sinh đạt +1.0R (${plan.breakeven1rTriggerPrice.toFixed(1)}) — Dời SL về Hòa vốn!`,
+          activePlan.side === 'SHORT' ? 'cross_below' : 'cross_above',
+          activePlan.breakeven1rTriggerPrice,
+          `S11 Phái sinh đạt +1.0R (${activePlan.breakeven1rTriggerPrice.toFixed(1)}) — Dời SL về Hòa vốn!`,
         )
       }
       pushToast(
         'success',
-        `Đã gửi lệnh ${plan.side === 'SHORT' ? 'BÁN' : 'MUA'} LO ${plan.plannedQuantity.toLocaleString('en-US')} ${ticker} @ ${plan.snappedEntry.toLocaleString('en-US')} (SL ${plan.snappedStop.toLocaleString('en-US')} / TP ${plan.snappedTarget.toLocaleString('en-US')})`,
+        `Đã gửi lệnh ${activePlan.side === 'SHORT' ? 'BÁN' : 'MUA'} LO ${activePlan.plannedQuantity.toLocaleString('en-US')} ${isVn30Futures ? 'HĐ' : ''} ${ticker} @ ${activePlan.snappedEntry.toLocaleString('en-US')} (SL ${activePlan.snappedStop.toLocaleString('en-US')} / TP ${activePlan.snappedTarget.toLocaleString('en-US')})`,
       )
       closeTradePlanner()
     } catch (err) {
@@ -394,16 +575,23 @@ export const TradePlannerModal: React.FC = () => {
   }
 
   const handleSendThreeTranches = async () => {
-    if (!plan || !plan.trancheTickets || plan.trancheTickets.length === 0) return
+    if (
+      !activePlan ||
+      !activePlan.trancheTickets ||
+      activePlan.trancheTickets.length === 0 ||
+      sendBlockedByCashShortfall
+    ) {
+      return
+    }
     setSubmitting(true)
     try {
       let latestSnap = null
-      for (const tk of plan.trancheTickets) {
+      for (const tk of activePlan.trancheTickets) {
         if (tk.quantity <= 0) continue
         latestSnap = await api.brokerSubmitOrder({
           ticker,
           interval: activePane.interval,
-          side: plan.side === 'SHORT' ? 'SELL' : 'BUY',
+          side: activePlan.side === 'SHORT' ? 'SELL' : 'BUY',
           vnOrderType: tk.orderType as 'LO' | 'STOP',
           quantity: tk.quantity,
           price: tk.triggerPrice,
@@ -419,13 +607,13 @@ export const TradePlannerModal: React.FC = () => {
         await createNewAlert(
           ticker,
           'cross_below',
-          plan.snappedStop,
-          `Chuông kiểm định T+3 / Keylevel SL (${plan.snappedStop.toLocaleString('en-US')}) — đánh giá giữ kho hay Time-Stop!`,
+          activePlan.snappedStop,
+          `Chuông kiểm định T+3 / Keylevel SL (${activePlan.snappedStop.toLocaleString('en-US')}) — đánh giá giữ kho hay Time-Stop!`,
         )
       }
       pushToast(
         'success',
-        `Đã rải ${plan.trancheTickets.length} phiếu đi vốn 1/3 QMV (${plan.plannedQuantity.toLocaleString('en-US')} CP) + cài chuông T+3 / SL`,
+        `Đã rải ${activePlan.trancheTickets.length} phiếu đi vốn 1/3 QMV (${activePlan.plannedQuantity.toLocaleString('en-US')} CP) + cài chuông T+3 / SL`,
       )
       closeTradePlanner()
     } catch (err) {
@@ -450,11 +638,20 @@ export const TradePlannerModal: React.FC = () => {
         <div className="flex items-center gap-2">
           <Calculator className="w-4 h-4 text-[#2962FF]" />
           <div>
-            <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold">
-              Kế Hoạch Đi Vốn & Quản Trị Rủi Ro — {ticker}
+            <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold flex items-center gap-2 flex-wrap">
+              <span>Kế Hoạch Đi Vốn &amp; Quản Trị Rủi Ro — {ticker}</span>
+              {isVn30Futures && (
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-[#2962FF]/15 text-[#2962FF]">
+                  Phái sinh VN30F · T+0
+                </span>
+              )}
             </h2>
             <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-              Tự động làm tròn bước giá, lô chẵn 100, trừ phí/thuế/trượt giá và tính Net R:R chuẩn sàn Việt Nam
+              {isVn30Futures
+                ? 'Hợp đồng tương lai VN30 · Hệ số nhân: 100,000 ₫/điểm · Bước giá 0.1 điểm · Thanh toán & Ký quỹ T+0'
+                : isBlindMoney
+                  ? 'Chế độ Luyện Mù Dojo · Đơn vị trung tính (Điểm / đv) · Tính Net R:R chuẩn kỷ luật QMV'
+                  : 'Chuẩn 1 Full Slot = 12.5% NAV · Lô chẵn 100 CP · Trừ phí/thuế/trượt giá T+2.5 và đối chiếu Tiền mặt thật'}
             </div>
           </div>
         </div>
@@ -482,20 +679,21 @@ export const TradePlannerModal: React.FC = () => {
             </span>
             <button
               type="button"
-              className="tv-btn h-5 px-2 text-[10.5px] text-[#2962FF]"
+              className="tv-btn h-6 px-2 text-[11px] text-[#2962FF]"
               onClick={() => {
                 setEquity(String(Math.round(realShield.navVnd)))
                 setAvailableCash(String(Math.round(Math.max(realShield.cashVnd, 0))))
-                setMaxPosPct(String(Math.round(realShield.maxSymbolAllocationPct || 20)))
+                setAllowSimulatedOverCash(false)
+                setMaxPosPct('12.5')
               }}
             >
-              Áp lại vốn thật
+              Áp lại vốn thật (1 Slot 12.5%)
             </button>
           </div>
         )}
 
         {/* Direction & Capital Inputs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11.5px]">
           <label className="space-y-1">
             <span style={{ color: 'var(--tv-text-secondary)' }}>Chiều vị thế</span>
             <select
@@ -509,11 +707,25 @@ export const TradePlannerModal: React.FC = () => {
             </select>
           </label>
           <label className="space-y-1">
-            <span style={{ color: 'var(--tv-text-secondary)' }}>Vốn NAV ({isVnd ? 'VND' : 'USD'})</span>
+            <span style={{ color: 'var(--tv-text-secondary)' }}>
+              Vốn NAV ({isBlindMoney ? 'đv' : isVnd ? 'VND' : 'USD'})
+            </span>
             <input
               type="number"
               value={equity}
               onChange={(e) => setEquity(e.target.value)}
+              className="w-full px-2 py-1 rounded tabular-nums no-spinner"
+              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+            />
+          </label>
+          <label className="space-y-1">
+            <span style={{ color: 'var(--tv-text-secondary)' }}>Tiền mặt khả dụng</span>
+            <input
+              type="number"
+              min={0}
+              aria-label="Tiền mặt khả dụng"
+              value={availableCash}
+              onChange={(e) => setAvailableCash(e.target.value)}
               className="w-full px-2 py-1 rounded tabular-nums no-spinner"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             />
@@ -530,10 +742,46 @@ export const TradePlannerModal: React.FC = () => {
             />
           </label>
           <label className="space-y-1">
-            <span style={{ color: 'var(--tv-text-secondary)' }}>Trần tỷ trọng (%)</span>
+            <div className="flex items-center justify-between gap-1">
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Trần Slot (%)</span>
+              <span className="inline-flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMaxPosPct('12.5')}
+                  className="px-1 rounded text-[10px] font-semibold border-0 cursor-pointer"
+                  style={{
+                    backgroundColor: Number(maxPosPct) === 12.5 ? 'var(--tv-accent-soft)' : 'var(--tv-hover)',
+                    color: Number(maxPosPct) === 12.5 ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  }}
+                  title="Chuẩn 1 Full Slot = 12.5% NAV (8 Slot tối đa)"
+                >
+                  12.5%
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMaxPosPct(String(Math.round(realShield?.maxSymbolAllocationPct ?? 20)))
+                  }
+                  className="px-1 rounded text-[10px] font-semibold border-0 cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      Number(maxPosPct) === Math.round(realShield?.maxSymbolAllocationPct ?? 20)
+                        ? 'var(--tv-accent-soft)'
+                        : 'var(--tv-hover)',
+                    color:
+                      Number(maxPosPct) === Math.round(realShield?.maxSymbolAllocationPct ?? 20)
+                        ? 'var(--tv-accent)'
+                        : 'var(--tv-text-secondary)',
+                  }}
+                  title="Trần tối đa trên 1 mã (20% NAV)"
+                >
+                  {Math.round(realShield?.maxSymbolAllocationPct ?? 20)}%
+                </button>
+              </span>
+            </div>
             <input
               type="number"
-              step="5"
+              step="2.5"
               value={maxPosPct}
               onChange={(e) => setMaxPosPct(e.target.value)}
               className="w-full px-2 py-1 rounded tabular-nums no-spinner"
@@ -542,10 +790,73 @@ export const TradePlannerModal: React.FC = () => {
           </label>
         </div>
 
+        {/* Live Cash-Sufficiency Bar (never blanks R:R when cash === 0, never silently inflates real cash to NAV!) */}
+        <div
+          data-testid="trade-planner-cash-bar"
+          className="px-2.5 py-2 rounded space-y-1.5 text-[11px] tabular-nums"
+          style={{
+            backgroundColor:
+              cashShortfallVnd > 0 || cashCappedBelowTargetSlot
+                ? 'color-mix(in srgb, var(--tv-warn-text) 11%, var(--tv-bg-elevated))'
+                : 'var(--tv-bg-elevated)',
+            border: `1px solid ${
+              cashShortfallVnd > 0 || cashCappedBelowTargetSlot
+                ? 'color-mix(in srgb, var(--tv-warn-text) 45%, var(--tv-border))'
+                : 'var(--tv-border)'
+            }`,
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Tiền mặt khả dụng: <strong>{fmtMoney(numericCash)}</strong> / Cần giải ngân:{' '}
+              <strong>{fmtMoney(requiredCashNow)}</strong>
+              {cashShortfallVnd > 0 && (
+                <span style={{ color: 'var(--tv-warn-text)' }}>
+                  {' '}
+                  · Thiếu hụt <strong>{fmtMoney(cashShortfallVnd)}</strong> — cần hạ tỷ trọng mã cũ trước khi mua tiền thật
+                </span>
+              )}
+              {cashShortfallVnd <= 0 && cashCappedBelowTargetSlot && (
+                <span style={{ color: 'var(--tv-warn-text)' }}>
+                  {' '}
+                  · Đang kẹp khối lượng theo tiền mặt thật (1 Slot {maxPosPct}% = {fmtMoney(slotTargetNotional)})
+                </span>
+              )}
+            </span>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-medium">
+              <input
+                type="checkbox"
+                checked={allowSimulatedOverCash}
+                onChange={(e) => setAllowSimulatedOverCash(e.target.checked)}
+              />
+              <span>Mô phỏng Paper / Cơ cấu đảo mã</span>
+            </label>
+          </div>
+          <div
+            className="w-full h-1.5 rounded overflow-hidden"
+            style={{ backgroundColor: 'var(--tv-bg-panel)' }}
+          >
+            <div
+              className="h-full rounded transition-all duration-150"
+              style={{
+                width: `${Math.max(3, cashCoveragePct)}%`,
+                backgroundColor:
+                  cashShortfallVnd > 0
+                    ? '#F23645'
+                    : cashCappedBelowTargetSlot
+                      ? '#B45309'
+                      : '#089981',
+              }}
+            />
+          </div>
+        </div>
+
         {/* Entry / Stop Loss / Take Profit */}
         <div className="grid grid-cols-3 gap-2 text-[11.5px]">
           <label className="space-y-1">
-            <span className="font-semibold text-[#2962FF]">Giá vào (Entry)</span>
+            <span className="font-semibold text-[#2962FF]">
+              Giá vào (Entry){isBlindMoney || isVn30Futures ? ' · Điểm' : ''}
+            </span>
             <input
               type="number"
               step="any"
@@ -585,7 +896,7 @@ export const TradePlannerModal: React.FC = () => {
           </div>
         )}
 
-        {plan && (
+        {activePlan && (
           <>
             {/* Key Sizing Metrics */}
             <div
@@ -593,52 +904,71 @@ export const TradePlannerModal: React.FC = () => {
               style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
             >
               <div>
-                <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Khối lượng chuẩn ({plan.venue})</div>
-                <div className="text-[16px] font-bold text-[#2962FF]">
-                  {plan.plannedQuantity.toLocaleString('en-US')}
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  {isVn30Futures
+                    ? 'Khối lượng chuẩn (Hợp đồng)'
+                    : `Khối lượng chuẩn (${isBlindMoney ? 'Dojo' : activePlan.venue})`}
                 </div>
+                <div className="text-[16px] font-bold text-[#2962FF]">
+                  {activePlan.plannedQuantity.toLocaleString('en-US')}{' '}
+                  <span className="text-[11px] font-semibold">
+                    {isVn30Futures ? 'HĐ' : isBlindMoney ? 'đv' : 'CP'}
+                  </span>
+                </div>
+                {isVn30Futures && (
+                  <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    100,000 ₫/điểm · T+0
+                  </div>
+                )}
               </div>
               <div>
-                <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Net R:R (sau phí/thuế)</div>
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>Net R:R (sau phí/thuế)</div>
                 <div
                   className="text-[16px] font-bold"
-                  style={{ color: plan.netRMultiple >= 2 ? 'var(--tv-up)' : plan.netRMultiple >= 1.2 ? '#FBC02D' : 'var(--tv-down)' }}
+                  style={{
+                    color:
+                      activePlan.netRMultiple >= 2
+                        ? 'var(--tv-up)'
+                        : activePlan.netRMultiple >= 1.2
+                          ? 'var(--tv-warn-text)'
+                          : 'var(--tv-down)',
+                  }}
                 >
-                  {plan.netRMultiple.toFixed(2)}R
+                  {activePlan.netRMultiple.toFixed(2)}R
                 </div>
-                <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                  Gross {plan.grossRMultiple.toFixed(2)}R · Min Win {plan.requiredWinRatePct.toFixed(0)}%
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  Gross {activePlan.grossRMultiple.toFixed(2)}R · Min Win {activePlan.requiredWinRatePct.toFixed(0)}%
                 </div>
               </div>
               <div>
-                <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Rủi ro thực tế</div>
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>Rủi ro thực tế</div>
                 <div className="text-[13.5px] font-bold text-[#F23645]">
-                  -{fmtMoney(plan.plannedRiskAmount, isVnd)}
+                  -{fmtMoney(activePlan.plannedRiskAmount)}
                 </div>
-                <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                  {plan.plannedRiskPctActual.toFixed(2)}% NAV
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  {activePlan.plannedRiskPctActual.toFixed(2)}% NAV
                 </div>
               </div>
               <div>
-                <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Lợi nhuận ròng dự kiến</div>
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>Lợi nhuận ròng dự kiến</div>
                 <div className="text-[13.5px] font-bold text-[#089981]">
-                  +{fmtMoney(plan.estimatedNetProfit, isVnd)}
+                  +{fmtMoney(activePlan.estimatedNetProfit)}
                 </div>
-                <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                  Phí/Thuế: {fmtMoney(plan.estimatedRoundTripFriction, isVnd)}
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  Phí/Thuế: {fmtMoney(activePlan.estimatedRoundTripFriction)}
                 </div>
               </div>
             </div>
 
             {/* Tick-snapped prices & Notional detail */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums px-1" style={{ color: 'var(--tv-text-secondary)' }}>
-              <div>Entry làm tròn: <strong style={{ color: 'var(--tv-text-primary)' }}>{plan.snappedEntry.toLocaleString('en-US')}</strong></div>
-              <div>SL làm tròn: <strong style={{ color: 'var(--tv-down)' }}>{plan.snappedStop.toLocaleString('en-US')}</strong></div>
-              <div>Hòa vốn (BE): <strong style={{ color: 'var(--tv-text-primary)' }}>{plan.breakevenPrice.toLocaleString('en-US')}</strong></div>
-              <div>Giá trị giải ngân: <strong style={{ color: 'var(--tv-text-primary)' }}>{fmtMoney(plan.positionNotional, isVnd)}</strong></div>
+              <div>Entry làm tròn: <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.snappedEntry.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
+              <div>SL làm tròn: <strong style={{ color: 'var(--tv-down)' }}>{activePlan.snappedStop.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
+              <div>Hòa vốn (BE): <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.breakevenPrice.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
+              <div>{isVn30Futures ? 'Ký quỹ yêu cầu:' : 'Giá trị giải ngân:'} <strong style={{ color: 'var(--tv-text-primary)' }}>{fmtMoney(isVn30Futures ? activePlan.marginRequired : activePlan.positionNotional)}</strong></div>
             </div>
 
-            {/* Milestone M5: Mandatory RR > 1.0 Gate + 3-Tranche QMV / VN30F 1R Breakdown */}
+            {/* Milestone M5: Mandatory RR > 1.0 Gate + Optional Collapsed 3-Tranche Disclosure */}
             <div
               className="p-2.5 rounded space-y-1.5 text-[11px] tabular-nums"
               style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
@@ -646,38 +976,62 @@ export const TradePlannerModal: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold">
                   Cổng Tiền Kiểm QMV × Nukida:{' '}
-                  <strong style={{ color: plan.netRMultiple > 1 ? '#089981' : '#F23645' }}>
-                    {plan.netRMultiple > 1 ? 'ĐẠT CỔNG RR > 1.0 ✓' : 'KHÔNG ĐẠT RR > 1.0 (BẮT BUỘC ĐIỀU CHỈNH ENTRY/SL)'}
+                  <strong style={{ color: activePlan.netRMultiple > 1 ? '#089981' : '#F23645' }}>
+                    {activePlan.netRMultiple > 1 ? 'ĐẠT CỔNG RR > 1.0 ✓' : 'KHÔNG ĐẠT RR > 1.0 (BẮT BUỘC ĐIỀU CHỈNH ENTRY/SL)'}
                   </strong>
                 </span>
-                {plan.breakeven1rTriggerPrice != null && (
+                {activePlan.breakeven1rTriggerPrice != null && (
                   <span style={{ color: 'var(--tv-text-secondary)' }}>
-                    Mốc +1R dời BE: <strong>{plan.breakeven1rTriggerPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong>
-                    {plan.runaway15rCancelPrice != null && (
-                      <> · Hủy Limit ≥1.5R: <strong>{plan.runaway15rCancelPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></>
+                    Mốc +1R dời BE: <strong>{activePlan.breakeven1rTriggerPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong>
+                    {activePlan.runaway15rCancelPrice != null && (
+                      <> · Hủy Limit ≥1.5R: <strong>{activePlan.runaway15rCancelPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></>
                     )}
                   </span>
                 )}
               </div>
-              {plan.trancheTickets && plan.trancheTickets.length > 0 && (
-                <div className="space-y-1 pt-1" style={{ borderTop: '1px solid var(--tv-border)' }}>
-                  {plan.trancheTickets.map((tk) => (
-                    <div key={tk.trancheIndex} className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong className="text-[#2962FF]">{tk.labelVi}</strong>:{' '}
-                        <strong>{tk.quantity.toLocaleString('en-US')}</strong> ({tk.orderType} @{' '}
-                        {tk.triggerPrice.toLocaleString('en-US')})
-                      </span>
-                      <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                        {tk.roleNoteVi}
-                      </span>
+              {!isVn30Futures && activePlan.trancheTickets && activePlan.trancheTickets.length >= 2 && (
+                <details className="pt-1" style={{ borderTop: '1px solid var(--tv-border)' }}>
+                  <summary
+                    className="cursor-pointer select-none font-medium text-[11px]"
+                    style={{ color: 'var(--tv-text-secondary)' }}
+                  >
+                    Tùy chọn nâng cao: Xem &amp; rải Chia 3 Lô 1/3 thăm dò (+1.5% / +3.0%)
+                  </summary>
+                  <div className="space-y-1.5 pt-1.5">
+                    {activePlan.trancheTickets.map((tk) => (
+                      <div key={tk.trancheIndex} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <strong className="text-[#2962FF]">{tk.labelVi}</strong>:{' '}
+                          <strong>{tk.quantity.toLocaleString('en-US')}</strong> ({tk.orderType} @{' '}
+                          {tk.triggerPrice.toLocaleString('en-US')})
+                        </span>
+                        <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                          {tk.roleNoteVi}
+                        </span>
+                      </div>
+                    ))}
+                    <div className="pt-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={
+                          activePlan.plannedQuantity <= 0 ||
+                          activePlan.netRMultiple <= 1 ||
+                          submitting ||
+                          sendBlockedByCashShortfall
+                        }
+                        onClick={() => void handleSendThreeTranches()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>Rải 3 Lô 1/3 + Chuông T+3</span>
+                      </button>
                     </div>
-                  ))}
-                </div>
+                  </div>
+                </details>
               )}
             </div>
 
-            {plan.warnings.length > 0 && (
+            {activePlan.warnings.length > 0 && (
               <div
                 className="p-2.5 rounded space-y-1 text-[11px]"
                 style={{
@@ -686,7 +1040,7 @@ export const TradePlannerModal: React.FC = () => {
                   color: 'var(--tv-warn-text)',
                 }}
               >
-                {plan.warnings.map((w, i) => (
+                {activePlan.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span>{w}</span>
@@ -698,56 +1052,80 @@ export const TradePlannerModal: React.FC = () => {
         )}
 
         {/* Pre-Trade Deja-Vu Guard (2021–2026 Personal Mistake & Allocation Gate) */}
-        {dejaVuVerdict && (
+        {activeDejaVu && (
           <div
             data-testid="pretrade-deja-vu-banner"
             className="p-2.5 rounded space-y-1.5 text-[11px]"
             style={{
               backgroundColor:
-                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
                   ? 'rgba(242, 54, 69, 0.11)'
-                  : dejaVuVerdict.severity === 'CAUTION'
+                  : activeDejaVu.severity === 'CAUTION'
                     ? 'rgba(251, 192, 45, 0.12)'
                     : 'rgba(8, 153, 129, 0.10)',
               border:
-                dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
                   ? '1px solid rgba(242, 54, 69, 0.45)'
-                  : dejaVuVerdict.severity === 'CAUTION'
+                  : activeDejaVu.severity === 'CAUTION'
                     ? '1px solid rgba(251, 192, 45, 0.45)'
                     : '1px solid rgba(8, 153, 129, 0.40)',
             }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold">
-                {dejaVuVerdict.passedClean ? (
+                {activeDejaVu.passedClean ? (
                   <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
                 ) : (
                   <ShieldAlert
                     className="w-3.5 h-3.5"
                     style={{
                       color:
-                        dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
+                        activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
                           ? '#F23645'
-                          : '#FBC02D',
+                          : 'var(--tv-warn-text)',
                     }}
                   />
                 )}
-                <span>Còi Gác Cổng Vết Xe Đổ 2021–2026 ({dejaVuVerdict.severity})</span>
+                <span>Còi Gác Cổng Vết Xe Đổ 2021–2026 ({activeDejaVu.severity})</span>
               </span>
-              <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
-                Tỷ trọng mã: <strong>{dejaVuVerdict.currentSymbolWeightPct.toFixed(1)}%</strong> →{' '}
-                <strong>{dejaVuVerdict.projectedSymbolWeightPct.toFixed(1)}%</strong> / trần{' '}
-                {dejaVuVerdict.maxSymbolAllocationPct.toFixed(0)}% · Đang giữ{' '}
+              <span className="text-[11px] tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                Tỷ trọng mã: <strong>{activeDejaVu.currentSymbolWeightPct.toFixed(1)}%</strong> →{' '}
+                <strong>{activeDejaVu.projectedSymbolWeightPct.toFixed(1)}%</strong> / trần{' '}
+                {activeDejaVu.maxSymbolAllocationPct.toFixed(0)}% · Đang giữ{' '}
                 <strong>
-                  {dejaVuVerdict.openHoldingsCount}/{dejaVuVerdict.nineBallMaxHoldings}
+                  {activeDejaVu.openHoldingsCount}/{activeDejaVu.nineBallMaxHoldings}
                 </strong>{' '}
                 mã
               </span>
             </div>
             <div style={{ color: 'var(--tv-text-primary)' }}>
-              <FormattedAgentMarkdown text={dejaVuVerdict.bannerMarkdownVi} />
+              <FormattedAgentMarkdown text={activeDejaVu.bannerMarkdownVi} />
             </div>
-            {dejaVuVerdict.triggeredWarnings.some((w) =>
+            {(activeDejaVu.matchedSymbolPastLosses ?? []).length > 0 && (
+              <div className="space-y-1 pt-1" style={{ borderTop: '1px dashed var(--tv-border)' }}>
+                {(activeDejaVu.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
+                  const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
+                  return (
+                    <div key={loss.campaignId} className="text-[11px] leading-snug">
+                      {openSummary ? (
+                        <span>{openSummary}</span>
+                      ) : (
+                        <span>
+                          <strong>
+                            {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
+                          </strong>{' '}
+                          <span className="text-[#F23645] font-semibold">
+                            {loss.realizedNetPnlVnd >= 0 ? '+' : '-'}
+                            {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {activeDejaVu.triggeredWarnings.some((w) =>
               w.warningMessageVi.includes('[Kế hoạch Tuần'),
             ) && (
               <div
@@ -755,7 +1133,7 @@ export const TradePlannerModal: React.FC = () => {
                 className="pt-1.5 mt-1.5 space-y-1"
                 style={{ borderTop: '1px dashed rgba(242, 54, 69, 0.35)' }}
               >
-                {dejaVuVerdict.triggeredWarnings
+                {activeDejaVu.triggeredWarnings
                   .filter((w) => w.warningMessageVi.includes('[Kế hoạch Tuần'))
                   .map((w, idx) => (
                     <div
@@ -764,23 +1142,21 @@ export const TradePlannerModal: React.FC = () => {
                     >
                       <span className="inline-flex items-start gap-1.5">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F23645]" />
-                        <span>
-                          <strong>[{w.shortCode}] {w.titleVi}:</strong> {w.warningMessageVi}
-                        </span>
+                        <FormattedAgentMarkdown text={`**[${w.shortCode}] ${w.titleVi}:** ${w.warningMessageVi}`} />
                       </span>
                     </div>
                   ))}
-                {typeof dejaVuVerdict.recommendedWaitPriceVnd === 'number' &&
-                  dejaVuVerdict.recommendedWaitPriceVnd > 0 && (
+                {typeof activeDejaVu.recommendedWaitPriceVnd === 'number' &&
+                  activeDejaVu.recommendedWaitPriceVnd > 0 && (
                     <div className="pt-1">
                       <button
                         type="button"
                         className="tv-btn h-6 px-2 text-[11px] text-[#089981]"
                         onClick={() =>
-                          setEntryPrice(String(Math.round(dejaVuVerdict.recommendedWaitPriceVnd!)))
+                          setEntryPrice(String(Math.round(activeDejaVu.recommendedWaitPriceVnd!)))
                         }
                       >
-                        Áp giá chờ Chạm 2 ({fmtMoney(dejaVuVerdict.recommendedWaitPriceVnd, true)})
+                        Áp giá chờ Chạm 2 ({fmtMoney(activeDejaVu.recommendedWaitPriceVnd, true)})
                       </button>
                     </div>
                   )}
@@ -797,26 +1173,31 @@ export const TradePlannerModal: React.FC = () => {
         <button type="button" className="tv-btn px-3 py-1.5 text-[12px]" onClick={closeTradePlanner}>
           Đóng
         </button>
-        {plan?.trancheTickets && plan.trancheTickets.length >= 2 && (
-          <button
-            type="button"
-            disabled={!plan || plan.plannedQuantity <= 0 || plan.netRMultiple <= 1 || submitting}
-            onClick={() => void handleSendThreeTranches()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
-            title="Rải tự động 3 phiếu lệnh 1/3 (LO + STOP gia tăng) chẵn lô 100 + cài chuông T+3"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>Chia 3 Lô 1/3 + Chuông T+3</span>
-          </button>
-        )}
         <button
           type="button"
-          disabled={!plan || plan.plannedQuantity <= 0 || plan.netRMultiple <= 1 || submitting}
+          disabled={
+            !activePlan ||
+            activePlan.plannedQuantity <= 0 ||
+            activePlan.netRMultiple <= 1 ||
+            submitting ||
+            sendBlockedByCashShortfall
+          }
           onClick={() => void handleSendToPaperBroker()}
+          title={
+            sendBlockedByCashShortfall
+              ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
+              : undefined
+          }
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
         >
           <Send className="w-3.5 h-3.5" />
-          <span>{submitting ? 'Đang gửi...' : 'Gửi lệnh LO + SL/TP'}</span>
+          <span>
+            {submitting
+              ? 'Đang gửi...'
+              : isVn30Futures
+                ? 'Gửi Lệnh Hợp Đồng T+0 + SL/TP'
+                : 'Gửi Lệnh LO Chuẩn 1 Slot + SL/TP'}
+          </span>
         </button>
       </div>
     </dialog>

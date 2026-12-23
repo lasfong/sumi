@@ -11,6 +11,11 @@ import {
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
+import {
+  formatMistakeChipVi,
+  formatYmdShortDdMm,
+  resolveHoldingActionTierMeta,
+} from '../../utils/vnMarket'
 
 function fmtVnd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -29,6 +34,9 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const syncingEod = useWorkspaceStore((s) => s.syncingEod)
+  const theme = useWorkspaceStore((s) => s.theme)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
@@ -187,67 +195,131 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                 <div>{shield?.summaryVi ?? 'Chưa đồng bộ Danh mục thật từ Doraemi/Yumeko.'}</div>
               </div>
             ) : (
-              <table className="w-full border-collapse text-left tabular-nums">
-                <thead>
-                  <tr className="text-[10.5px] uppercase opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-                    <th className="py-1.5 px-2">Mã</th>
-                    <th className="py-1.5 px-2 text-right">Khối lượng</th>
-                    <th className="py-1.5 px-2 text-right">Giá vốn Engine A</th>
-                    <th className="py-1.5 px-2 text-right">Thị giá</th>
-                    <th className="py-1.5 px-2 text-right">% NAV</th>
-                    <th className="py-1.5 px-2 text-right">SL Keylevel</th>
-                    <th className="py-1.5 px-2 text-right">Lãi / Lỗ</th>
-                    <th className="py-1.5 px-2">Khuyến nghị Khiên Bảo Vệ</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {shield.holdings.map((h) => (
-                    /* unslop-anything-ignore clickable-div */
-                    <tr
-                      key={h.symbol}
-                      onClick={() => {
-                        inspectRealCampaignOnChart(null)
-                        setActiveTicker(h.canonicalTicker)
-                      }}
-                      className="cursor-pointer hover:opacity-90"
-                      style={{ borderBottom: '1px solid var(--tv-border)' }}
+              <>
+                {!replay?.active && shield.holdings.some((h) => Boolean(h.candleLagsVnindex)) && (
+                  <div
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-[11px]"
+                    style={{
+                      backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 14%, var(--tv-bg-elevated))',
+                      border: '1px solid color-mix(in srgb, var(--tv-warn-text) 45%, var(--tv-border))',
+                      color: 'var(--tv-warn-text)',
+                    }}
+                  >
+                    <span>
+                      ⚠ Một số mã đang nắm giữ bị trễ nến EOD so với HOSE:VNINDEX — hãy đồng bộ để mốc SL Keylevel cập nhật phiên mới nhất.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={syncingEod}
+                      onClick={() => void syncUniverseEod()}
+                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
                     >
-                      <td className="py-1.5 px-2 font-bold">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
+                      {syncingEod ? 'Đang đồng bộ...' : 'Đồng bộ EOD ngay'}
+                    </button>
+                  </div>
+                )}
+                <table className="w-full border-collapse text-left tabular-nums text-[11px]">
+                  <thead>
+                    <tr className="text-[11px] uppercase opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                      <th className="py-1.5 px-2 whitespace-nowrap">Mã</th>
+                      <th className="py-1.5 px-2 whitespace-nowrap">Tầng Hành Động QMV</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">Khối lượng</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">Giá vốn Engine A</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">Thị giá</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">% NAV</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">SL Keylevel</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">Lãi / Lỗ</th>
+                      <th className="py-1.5 px-2">Khuyến nghị Khiên Bảo Vệ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shield.holdings.map((h) => {
+                      const tierMeta = resolveHoldingActionTierMeta(h, theme)
+                      return (
+                        /* unslop-anything-ignore clickable-div */
+                        <tr
+                          key={h.symbol}
+                          onClick={() => {
                             inspectRealCampaignOnChart(null)
                             setActiveTicker(h.canonicalTicker)
                           }}
-                          className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                          className="cursor-pointer hover:opacity-90"
+                          style={{ borderBottom: '1px solid var(--tv-border)' }}
                         >
-                          {h.symbol}
-                        </button>
-                      </td>
-                      <td className="py-1.5 px-2 text-right">{h.quantity.toLocaleString('en-US')}</td>
-                      <td className="py-1.5 px-2 text-right">{fmtVnd(h.avgCostVnd)}</td>
-                      <td className="py-1.5 px-2 text-right">{fmtVnd(h.marketPriceVnd)}</td>
-                      <td className="py-1.5 px-2 text-right">
-                        <span className={h.exceedsMaxWeightCap ? 'text-[#FF9800] font-bold' : ''}>
-                          {h.navWeightPct.toFixed(1)}%
-                        </span>
-                      </td>
-                      <td className="py-1.5 px-2 text-right font-semibold text-[#F23645]">
-                        {fmtVnd(h.stopLossKeylevelVnd)}
-                      </td>
-                      <td
-                        className="py-1.5 px-2 text-right font-bold"
-                        style={{ color: h.unrealizedPnlPct >= 0 ? '#089981' : '#F23645' }}
-                      >
-                        {h.unrealizedPnlPct >= 0 ? '+' : ''}
-                        {h.unrealizedPnlPct.toFixed(2)}% ({fmtMillion(h.unrealizedPnlVnd)})
-                      </td>
-                      <td className="py-1.5 px-2 text-[10.5px]">{h.shieldNoteVi}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                          <td className="py-1.5 px-2 font-bold whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  inspectRealCampaignOnChart(null)
+                                  setActiveTicker(h.canonicalTicker)
+                                }}
+                                className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                              >
+                                {h.symbol}
+                              </button>
+                              {h.candleLagsVnindex && !replay?.active && (
+                                <span
+                                  className="px-1 rounded text-[11px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)',
+                                    color: 'var(--tv-warn-text)',
+                                  }}
+                                  title={`Dữ liệu nến dừng ở ${formatYmdShortDdMm(h.latestCandleDate)}, trễ so với VNINDEX`}
+                                >
+                                  ⚠ Nến {formatYmdShortDdMm(h.latestCandleDate)}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 whitespace-nowrap">
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                              style={{
+                                backgroundColor: tierMeta.badgeBg,
+                                color: tierMeta.badgeFg,
+                              }}
+                              title={tierMeta.fullLabelVi}
+                            >
+                              {tierMeta.shortBadgeVi}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                            <div>{h.quantity.toLocaleString('en-US')}</div>
+                            {(h.lockedT2Qty ?? 0) > 0 && (
+                              <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                                KD {(h.sellableQty ?? 0).toLocaleString('en-US')} / T+2.5 {(h.lockedT2Qty ?? 0).toLocaleString('en-US')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">{fmtVnd(h.avgCostVnd)}</td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">{fmtVnd(h.marketPriceVnd)}</td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                            <span
+                              className={h.exceedsMaxWeightCap ? 'font-bold' : ''}
+                              style={h.exceedsMaxWeightCap ? { color: 'var(--tv-warn-text)' } : undefined}
+                            >
+                              {h.navWeightPct.toFixed(1)}%
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-semibold text-[#F23645] whitespace-nowrap">
+                            {fmtVnd(h.stopLossKeylevelVnd)}
+                          </td>
+                          <td
+                            className="py-1.5 px-2 text-right font-bold whitespace-nowrap"
+                            style={{ color: h.unrealizedPnlPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                          >
+                            {h.unrealizedPnlPct >= 0 ? '+' : ''}
+                            {h.unrealizedPnlPct.toFixed(2)}% ({fmtMillion(h.unrealizedPnlVnd)})
+                          </td>
+                          <td className="py-1.5 px-2 text-[11px]">{h.shieldNoteVi}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </>
             )}
           </div>
         )}
@@ -453,28 +525,28 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
             <table className="w-full border-collapse text-left tabular-nums text-[11px]">
               <thead>
                 <tr className="opacity-75" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-                  <th className="py-1.5 px-2">Mã</th>
-                  <th className="py-1.5 px-2">Ngày Mua → Bán</th>
-                  <th className="py-1.5 px-2 text-right">Giá mua gốc (Splits)</th>
-                  <th className="py-1.5 px-2 text-right">Lãi/Lỗ ròng</th>
-                  <th className="py-1.5 px-2 text-right">MAE / MFE</th>
+                  <th className="py-1.5 px-2 whitespace-nowrap">Mã</th>
+                  <th className="py-1.5 px-2 whitespace-nowrap">Ngày Mua → Bán</th>
+                  <th className="py-1.5 px-2 text-right whitespace-nowrap">Giá mua gốc (Splits)</th>
+                  <th className="py-1.5 px-2 text-right whitespace-nowrap">Lãi/Lỗ ròng</th>
+                  <th className="py-1.5 px-2 text-right whitespace-nowrap">MAE / MFE</th>
                   <th className="py-1.5 px-2">Nhãn Tật Xấu</th>
-                  <th className="py-1.5 px-2 text-right">Thao tác</th>
+                  <th className="py-1.5 px-2 text-right whitespace-nowrap">Thao tác</th>
                 </tr>
               </thead>
               <tbody>
                 {campaigns.map((c) => (
                   <tr key={c.campaignId} style={{ borderBottom: '1px solid var(--tv-border)' }}>
-                    <td className="py-1.5 px-2 font-bold">{c.symbol}</td>
-                    <td className="py-1.5 px-2">
+                    <td className="py-1.5 px-2 font-bold whitespace-nowrap">{c.symbol}</td>
+                    <td className="py-1.5 px-2 whitespace-nowrap">
                       {c.entryDate} → {c.exitDate ?? 'Đang mở'}
                     </td>
-                    <td className="py-1.5 px-2 text-right">
+                    <td className="py-1.5 px-2 text-right whitespace-nowrap">
                       {fmtVnd(c.avgEntryPriceVnd)} ({Math.round(c.avgEntryPriceSplits).toLocaleString('en-US')})
                     </td>
                     <td
-                      className="py-1.5 px-2 text-right font-bold"
-                      style={{ color: c.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645' }}
+                      className="py-1.5 px-2 text-right font-bold whitespace-nowrap"
+                      style={{ color: c.realizedNetPnlVnd >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
                     >
                       <div>
                         {c.realizedNetPnlVnd >= 0 ? '+' : ''}
@@ -516,9 +588,10 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                           {c.mistakeCodes.map((mc) => (
                             <span
                               key={mc}
+                              title={mc}
                               className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645]"
                             >
-                              {mc}
+                              {formatMistakeChipVi(mc)}
                             </span>
                           ))}
                           {c.isRoundTripGiveback && (
@@ -534,12 +607,12 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                         </div>
                       )}
                     </td>
-                    <td className="py-1.5 px-2 text-right">
+                    <td className="py-1.5 px-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
                           onClick={() => inspectRealCampaignOnChart(c)}
-                          className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer inline-flex items-center gap-1"
+                          className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer inline-flex items-center gap-1"
                         >
                           <MapPin className="w-3 h-3" />
                           <span>Xem Chart</span>
@@ -549,7 +622,7 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                           onClick={() =>
                             void startRealCampaignDojoReplay(c.canonicalTicker, c.entryDate)
                           }
-                          className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1"
+                          className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1"
                         >
                           <Play className="w-3 h-3" />
                           <span>🥋 Dojo</span>

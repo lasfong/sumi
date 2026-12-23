@@ -775,6 +775,11 @@ export function formatSumiV4FlowHudLabel(
   const srcLong = pt.bbProvenance === 'qmv_real' ? '🟢 BB Thật' : '⚡ BB v4.1'
   const rs = Number.isFinite(pt.rs20VsVnindexPct) ? pt.rs20VsVnindexPct : 0
   const rsTxt = `${rs >= 0 ? '+' : ''}${rs.toFixed(1)}%`
+  const isMedium = typeof opts.paneWidth === 'number' && opts.paneWidth < 880
+  if (isMedium) {
+    const fomoShort = pt.retailFomoVeto ? ` · ⚠ FOMO ${Math.round(pt.mpicpV4)}` : ''
+    return `${srcLong} · ${bbStatusLabelVi(pt.bbStatus)} · ${slots}/6 Slot (${navPct}%) · P${prio} · RS ${rsTxt}${fomoShort}`
+  }
   const estTxt = est ? ' ~ước tính' : ''
   const fomoLong = pt.retailFomoVeto ? ` · ⚠ FOMO ${Math.round(pt.mpicpV4)}≥82` : ''
   return `${srcLong} · ${bbStatusLabelVi(pt.bbStatus)} · Hộp số TT: ${slots}/6 Slot (${navPct}% NAV${estTxt}) · Ưu tiên: ${prio}/100 · RS20: ${rsTxt}${fomoLong}`
@@ -1628,7 +1633,7 @@ export const sumiV4PaStructureIndicator: IndicatorTemplate<SumiV4PaChartPt> = {
           ctx.font = '700 9.5px Inter, sans-serif'
           ctx.textAlign = 'center'
           ctx.fillStyle = '#EF4444'
-          ctx.fillText(exLbl, x, Math.max(24, yHi - 9))
+          ctx.fillText(exLbl, x, Math.max(38, yHi - 11))
           lastExitTagX = x
         }
       }
@@ -1889,9 +1894,9 @@ export const sumiV4FlowPulseIndicator: IndicatorTemplate<SumiV4FlowChartPt> = {
       })
       ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
       const tw = ctx.measureText(hudLabel).width
-      const bw = Math.min(bounding.width - 10, tw + 14)
-      const bx = Math.max(5, bounding.width - bw - 6)
-      const by = 4
+      const bw = Math.min(bounding.width - 18, tw + 14)
+      const bx = Math.max(6, bounding.width - bw - 12)
+      const by = bounding.width < 720 ? 19 : 4
 
       const isFomo = lastPt.retailFomoVeto
       const isReal = !isBlind && lastPt.bbProvenance === 'qmv_real'

@@ -413,6 +413,23 @@ table.tv-table tbody tr:hover {
   background-color: var(--tv-hover);
 }
 
+table.tv-table th.tv-sticky-col-left,
+table.tv-table th.tv-sticky-col-right {
+  z-index: 4;
+  background-color: var(--tv-bg-panel);
+}
+
+table.tv-table td.tv-sticky-col-left,
+table.tv-table td.tv-sticky-col-right {
+  z-index: 1;
+  background-color: var(--tv-bg-panel);
+}
+
+table.tv-table tbody tr:hover td.tv-sticky-col-left,
+table.tv-table tbody tr:hover td.tv-sticky-col-right {
+  background-color: var(--tv-hover);
+}
+
 /* Visually hidden status announcements */
 .sr-only-live {
   position: absolute;

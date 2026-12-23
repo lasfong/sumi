@@ -296,6 +296,47 @@ export interface BrokerOrderExtendData {
   qty?: number
   mult?: number
   isVnd?: boolean
+  isBlind?: boolean
+}
+
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '')
+  if (clean.length === 3) {
+    const r = Number.parseInt(clean[0]! + clean[0]!, 16)
+    const g = Number.parseInt(clean[1]! + clean[1]!, 16)
+    const b = Number.parseInt(clean[2]! + clean[2]!, 16)
+    return [r, g, b].every(Number.isFinite) ? [r, g, b] : null
+  }
+  if (clean.length >= 6) {
+    const r = Number.parseInt(clean.slice(0, 2), 16)
+    const g = Number.parseInt(clean.slice(2, 4), 16)
+    const b = Number.parseInt(clean.slice(4, 6), 16)
+    return [r, g, b].every(Number.isFinite) ? [r, g, b] : null
+  }
+  return null
+}
+
+function srgbRelativeLuminance(rgb: [number, number, number]): number {
+  const toLinear = (c: number) => {
+    const s = Math.max(0, Math.min(255, c)) / 255
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * toLinear(rgb[0]) + 0.7152 * toLinear(rgb[1]) + 0.0722 * toLinear(rgb[2])
+}
+
+/**
+ * Selects `#131722` on bright backgrounds (`#FBC02D`, `#26C6DA`, `#CE93D8`, `#FF9800`)
+ * and `#FFFFFF` on dark backgrounds (`#B45309`, `#0E7490`, `#7E22CE`, `#2962FF`, `#047857`, `#C81E1E`)
+ * so every chart pill satisfies WCAG AA `>= 4.5:1`.
+ */
+export function contrastingPillTextColor(bgHex: string): '#131722' | '#FFFFFF' {
+  const rgb = parseHexRgb(bgHex)
+  if (!rgb) return '#FFFFFF'
+  const lumBg = srgbRelativeLuminance(rgb)
+  const lumDark = srgbRelativeLuminance([0x13, 0x17, 0x22])
+  const contrastWhite = 1.05 / (lumBg + 0.05)
+  const contrastDark = (lumBg + 0.05) / (lumDark + 0.05)
+  return contrastWhite >= contrastDark ? '#FFFFFF' : '#131722'
 }
 
 export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
@@ -327,9 +368,11 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
         const dir = ext.side === 'Long' ? 1 : -1
         const projPnl = (priceVal - ext.entryPrice) * ext.qty * mult * dir
         const sign = projPnl >= 0 ? '+' : ''
-        const pnlStr = ext.isVnd
-          ? `${sign}${Math.round(projPnl).toLocaleString('en-US')} đ`
-          : `${sign}$${projPnl.toFixed(2)}`
+        const pnlStr = ext.isBlind
+          ? `${sign}${projPnl.toFixed(2)} đv`
+          : ext.isVnd
+            ? `${sign}${Math.round(projPnl).toLocaleString('en-US')} đ`
+            : `${sign}$${projPnl.toFixed(2)}`
         label = `⋮⋮ ${ext.prefix ?? 'MỨC'} ${priceText} (${pnlStr})`
       } else if (ext.prefix) {
         label = `⋮⋮ ${ext.prefix} @ ${priceText}`
@@ -363,7 +406,7 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
         },
         styles: {
           style: 'fill',
-          color: '#FFFFFF',
+          color: contrastingPillTextColor(color),
           backgroundColor: color,
           borderRadius: 3,
           paddingLeft: 6,
@@ -429,7 +472,7 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
         },
         styles: {
           style: 'fill',
-          color: '#131722',
+          color: contrastingPillTextColor(color),
           backgroundColor: color,
           borderRadius: 2,
           paddingLeft: 5,

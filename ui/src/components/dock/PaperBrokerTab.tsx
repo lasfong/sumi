@@ -8,6 +8,11 @@ import type {
   JournalAnalyticsResponseDto,
   PreTradeDejaVuGuardVerdictDto,
 } from '../../types/market'
+import {
+  formatWorkstationMoney,
+  isBlindDrillMoneyContext,
+  isSyntheticFormulaTicker,
+} from '../../utils/vnMarket'
 import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
 
 type BrokerSubTab = 'positions' | 'orders' | 'fifo' | 'dom' | 'journal'
@@ -49,12 +54,6 @@ const DEFAULT_CHECKLIST: ChecklistState = {
   stop_and_lot_sized: true,
   band_and_t2_checked: true,
   calm_state: false,
-}
-
-function fmtMoney(v: number, isVnd: boolean): string {
-  if (!Number.isFinite(v)) return '—'
-  if (isVnd) return `${Math.round(v).toLocaleString('en-US')} ₫`
-  return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
 function snapMarkPriceToVenueTick(rawPrice: number, venue?: string): number {
@@ -136,14 +135,17 @@ export const PaperBrokerTab: React.FC = () => {
     >
   >({})
 
+  const isFormulaTicker = isSyntheticFormulaTicker(activePane.ticker)
   const isIndexTicker = (() => {
+    if (isFormulaTicker) return false
     const sym = (activePane.ticker.split(':')[1] ?? activePane.ticker).toUpperCase()
     return ['VNINDEX', 'HNXINDEX', 'UPCOMINDEX', 'VN30', 'HNX30', 'SPX', 'NDX', 'DJI', 'DXY'].includes(sym)
   })()
+  const isNonTradableTicker = isIndexTicker || isFormulaTicker
 
   // Avoid duplicate `broker_get_state` during initial bootstrap (`BUG-035`)
   useEffect(() => {
-    if (!initialized) return
+    if (!initialized || isFormulaTicker) return
     if (
       broker &&
       broker.ticker.toUpperCase() === activePane.ticker.toUpperCase() &&
@@ -196,26 +198,26 @@ export const PaperBrokerTab: React.FC = () => {
   }, [broker?.replayLinked, broker?.markPrice, broker?.markTimestampMs, broker?.venue])
 
   useEffect(() => {
-    if (subTab !== 'dom') return
+    if (subTab !== 'dom' || isFormulaTicker) return
     setDomLoading(true)
     void api
       .computeDomLadder(activePane.ticker, activePane.interval, 8, 100)
       .then(setDomSnap)
       .catch(() => setDomSnap(null))
       .finally(() => setDomLoading(false))
-  }, [subTab, activePane.ticker, activePane.interval, broker?.markTimestampMs, broker?.orders.length])
+  }, [subTab, isFormulaTicker, activePane.ticker, activePane.interval, broker?.markTimestampMs, broker?.orders.length])
 
   useEffect(() => {
-    if (subTab !== 'journal') return
+    if (subTab !== 'journal' || isFormulaTicker) return
     void api
       .brokerGetJournalAnalytics(activePane.ticker, activePane.interval)
       .then(setJournalStats)
       .catch(() => setJournalStats(null))
-  }, [subTab, activePane.ticker, activePane.interval, broker?.closedTrades.length])
+  }, [subTab, isFormulaTicker, activePane.ticker, activePane.interval, broker?.closedTrades.length])
 
   // Pre-Trade Deja-Vu Guard (< 10ms) inside Paper Broker Order Ticket
   useEffect(() => {
-    if (side !== 'BUY' || isIndexTicker || isBlindUnrevealed) {
+    if (side !== 'BUY' || isNonTradableTicker || isBlindUnrevealed) {
       setDejaVuVerdict(null)
       return
     }
@@ -252,7 +254,7 @@ export const PaperBrokerTab: React.FC = () => {
     }
   }, [
     side,
-    isIndexTicker,
+    isNonTradableTicker,
     isBlindUnrevealed,
     broker?.replayLinked,
     broker?.markPrice,
@@ -270,9 +272,18 @@ export const PaperBrokerTab: React.FC = () => {
     yumekoAsOf,
   ])
 
-  const isVnd = ['HOSE', 'HNX', 'UPCOM', 'VN30F', 'Hose', 'Hnx', 'Upcom', 'Vn30Futures'].includes(
-    broker?.venue ?? 'Hose',
+  const isBlindMoney = isBlindDrillMoneyContext(
+    isBlindUnrevealed,
+    activePane.ticker,
+    broker?.venue,
   )
+  const isVnd =
+    !isBlindMoney &&
+    ['HOSE', 'HNX', 'UPCOM', 'VN30F', 'Hose', 'Hnx', 'Upcom', 'Vn30Futures'].includes(
+      broker?.venue ?? 'Hose',
+    )
+  const fmtMoney = (v: number, vndFlag = isVnd) =>
+    formatWorkstationMoney(v, { isVnd: vndFlag, isBlind: isBlindMoney })
   const lotStep = broker?.boardLot ?? 100
   const numericQty = Number(qty)
   const needsExplicitPrice = vnOrderType === 'LO' || vnOrderType === 'STOP'
@@ -462,12 +473,13 @@ export const PaperBrokerTab: React.FC = () => {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[312px_1fr] h-full min-h-0 overflow-hidden">
-      {/* Left: Compact Vietnam Standard Order Ticket (100% above-the-fold without scrolling) */}
+      {/* Left: Compact Vietnam Standard Order Ticket with sticky submit footer so Deja-Vu banner never pushes submit off-screen */}
       <form
         onSubmit={handleSubmit}
-        className="flex flex-col gap-1.5 px-2.5 py-2 overflow-y-auto tv-scroll"
+        className="flex flex-col h-full min-h-0 overflow-hidden px-2.5 py-2"
         style={{ borderRight: '1px solid var(--tv-border)' }}
       >
+        <div className="flex-1 min-h-0 overflow-y-auto tv-scroll space-y-1.5 pr-0.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5">
             <span className="font-bold text-[12px]">{activePane.ticker}</span>
@@ -602,7 +614,10 @@ export const PaperBrokerTab: React.FC = () => {
           {needsExplicitPrice && (
             <div className="space-y-0.5">
               <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                <span>{vnOrderType === 'STOP' ? 'Giá STOP' : 'Giá LO'}</span>
+                <span>
+                  {vnOrderType === 'STOP' ? 'Giá STOP' : 'Giá LO'}
+                  {isBlindMoney ? ' (Điểm)' : ''}
+                </span>
                 {broker?.vnBand && (
                   <div className="flex gap-0.5 tabular-nums">
                     <button
@@ -693,16 +708,18 @@ export const PaperBrokerTab: React.FC = () => {
           <strong style={{ color: 'var(--tv-text-primary)' }}>{fmtMoney(estNotional, isVnd)}</strong>
         </div>
 
-        {isIndexTicker && (
-          <div className="text-[10px] leading-tight text-[#FBC02D]">
-            Chỉ số thị trường không thể giao dịch trực tiếp — hãy chọn HNX:VN30F1! hoặc cổ phiếu cơ sở.
+        {isNonTradableTicker && (
+          <div className="text-[11px] leading-tight" style={{ color: 'var(--tv-warn-text)' }}>
+            {isFormulaTicker
+              ? 'Biểu đồ công thức tỷ số / spread không thể đặt lệnh trực tiếp — hãy chọn cổ phiếu hoặc HNX:VN30F1!.'
+              : 'Chỉ số thị trường không thể giao dịch trực tiếp — hãy chọn HNX:VN30F1! hoặc cổ phiếu cơ sở.'}
           </div>
         )}
 
         {dejaVuVerdict && !dejaVuVerdict.passedClean && (
           <div
             data-testid="paper-broker-deja-vu-banner"
-            className="p-1.5 rounded text-[10px] leading-snug space-y-0.5"
+            className="p-1.5 rounded text-[11px] leading-snug space-y-0.5"
             style={{
               backgroundColor:
                 dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
@@ -721,7 +738,7 @@ export const PaperBrokerTab: React.FC = () => {
                   color:
                     dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
                       ? '#F23645'
-                      : '#FBC02D',
+                      : 'var(--tv-warn-text)',
                 }}
               >
                 <ShieldAlert className="w-3 h-3 shrink-0" />
@@ -741,19 +758,27 @@ export const PaperBrokerTab: React.FC = () => {
             </div>
           </div>
         )}
+        </div>
 
-        <button
-          type="submit"
-          disabled={isIndexTicker || submitting || lotInvalid || bandInvalid}
-          className="w-full py-1.5 rounded text-[11.5px] font-bold text-white border-0 cursor-pointer disabled:opacity-50"
-          style={{ backgroundColor: side === 'BUY' ? '#089981' : '#F23645' }}
+        <div
+          className="shrink-0 pt-1.5 mt-1"
+          style={{ borderTop: '1px solid var(--tv-border)' }}
         >
-          {isIndexTicker
-            ? 'Chỉ số (Không đặt lệnh)'
-            : submitting
-              ? 'Đang gửi lệnh...'
-              : `${side === 'BUY' ? 'Đặt Mua' : 'Đặt Bán'} ${vnOrderType} · ${Number.isFinite(numericQty) ? numericQty.toLocaleString('en-US') : 0}`}
-        </button>
+          <button
+            type="submit"
+            disabled={isNonTradableTicker || submitting || lotInvalid || bandInvalid}
+            className="w-full py-1.5 rounded text-[11.5px] font-bold text-white border-0 cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: side === 'BUY' ? '#089981' : '#F23645' }}
+          >
+            {isFormulaTicker
+              ? 'Công thức tỷ số (Không đặt lệnh)'
+              : isIndexTicker
+                ? 'Chỉ số (Không đặt lệnh)'
+                : submitting
+                  ? 'Đang gửi lệnh...'
+                  : `${side === 'BUY' ? 'Đặt Mua' : 'Đặt Bán'} ${vnOrderType} · ${Number.isFinite(numericQty) ? numericQty.toLocaleString('en-US') : 0}${isBlindMoney ? ' đv' : ''}`}
+          </button>
+        </div>
       </form>
 
       {/* Right: Account Summary Strip + Positions / Orders / FIFO T+2 / Journal */}
@@ -1042,7 +1067,7 @@ export const PaperBrokerTab: React.FC = () => {
                 className="flex items-center gap-2 px-2.5 py-1.5 rounded text-[11px]"
                 style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
               >
-                <ShieldAlert className="w-4 h-4 text-[#FBC02D] shrink-0" />
+                <ShieldAlert className="w-4 h-4 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
                 <span>
                   Quy tắc thanh toán <strong>VSD T+2 (về tài khoản lúc 13:00 ICT)</strong> theo thứ tự FIFO và lịch nghỉ lễ sàn Việt Nam.
                   Khả dụng bán:{' '}
@@ -1114,8 +1139,8 @@ export const PaperBrokerTab: React.FC = () => {
               >
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
-                    className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                    style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: '#FBC02D' }}
+                    className="px-1.5 py-0.5 rounded text-[11px] font-bold"
+                    style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
                     title="Dựng tổng hợp từ chuỗi nến OHLCV nhân quả (không phải dữ liệu sổ lệnh Level-2 sở giao dịch)"
                   >
                     ⚠ {domSnap?.data_fidelity ?? 'OHLCV_SYNTH_DOM_PROXY'}
@@ -1127,7 +1152,7 @@ export const PaperBrokerTab: React.FC = () => {
                     </strong>
                     {domSnap?.poc_price != null && (
                       <>
-                        {' '}· POC: <strong style={{ color: '#FBC02D' }}>{domSnap.poc_price.toLocaleString('en-US')}</strong>
+                        {' '}· POC: <strong style={{ color: 'var(--tv-warn-text)' }}>{domSnap.poc_price.toLocaleString('en-US')}</strong>
                       </>
                     )}
                     {' '}· Nhấp mức giá để điền nhanh vào phiếu LO
@@ -1199,7 +1224,7 @@ export const PaperBrokerTab: React.FC = () => {
                               {row.band_state === 'Ceiling' && <span className="ml-1 text-[9px] text-[var(--tv-vn-ceil)]">CEIL</span>}
                               {row.band_state === 'Floor' && <span className="ml-1 text-[9px] text-[var(--tv-vn-floor)]">FLR</span>}
                               {row.band_state === 'Reference' && <span className="ml-1 text-[9px] text-[var(--tv-vn-ref)]">REF</span>}
-                              {isPoc && <span className="ml-1 text-[9px] text-[#FBC02D]">POC</span>}
+                              {isPoc && <span className="ml-1 text-[9px]" style={{ color: 'var(--tv-warn-text)' }}>POC</span>}
                             </button>
                           </td>
                           <td className="relative">
@@ -1256,7 +1281,7 @@ export const PaperBrokerTab: React.FC = () => {
                       </span>
                       <span>
                         <span style={{ color: 'var(--tv-text-secondary)' }}>Kỷ luật Checklist: </span>
-                        <strong style={{ color: ja.discipline_score_pct >= 75 ? 'var(--tv-up)' : '#FBC02D' }}>
+                        <strong style={{ color: ja.discipline_score_pct >= 75 ? 'var(--tv-up)' : 'var(--tv-warn-text)' }}>
                           {ja.discipline_score_pct.toFixed(0)}%
                         </strong>
                       </span>

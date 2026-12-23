@@ -215,7 +215,9 @@ export const ReplayControlBar: React.FC = () => {
   if (!replay?.active && replaySelectingCut) {
     return (
       <div
-        className="h-[36px] flex items-center justify-between gap-1.5 px-2.5 shrink-0 overflow-hidden"
+        className={`h-[36px] flex items-center justify-between gap-1.5 px-2.5 shrink-0 relative z-30 ${
+          sessionsMenuOpen ? 'overflow-visible' : 'overflow-hidden'
+        }`}
         style={{
           backgroundColor: 'color-mix(in srgb, var(--tv-accent) 16%, var(--tv-bg-panel))',
           borderBottom: '1px solid var(--tv-accent)',
@@ -295,7 +297,9 @@ export const ReplayControlBar: React.FC = () => {
 
   return (
     <div
-      className="h-[36px] flex items-center justify-between gap-1.5 px-2.5 shrink-0 overflow-hidden"
+      className={`h-[36px] flex items-center justify-between gap-1.5 px-2.5 shrink-0 relative z-30 ${
+        sessionsMenuOpen ? 'overflow-visible' : 'overflow-hidden'
+      }`}
       style={{
         backgroundColor: isBlindDrillUnrevealed
           ? 'color-mix(in srgb, var(--tv-warn-text) 12%, var(--tv-bg-panel))'

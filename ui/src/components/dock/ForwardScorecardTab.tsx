@@ -361,20 +361,20 @@ export const ForwardScorecardTab: React.FC = () => {
                     border: `1px solid ${g.passed ? 'rgba(8, 153, 129, 0.45)' : 'var(--tv-border)'}`,
                   }}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-semibold text-[10px] truncate" title={g.titleVi}>
+                  <div className="flex items-start justify-between gap-1">
+                    <span className="font-semibold text-[11px] line-clamp-2 leading-tight" title={g.titleVi}>
                       {g.titleVi}
                     </span>
                     {g.passed ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#089981] shrink-0 mt-0.5" />
                     ) : (
-                      <Clock className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
+                      <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tv-warn-text)' }} />
                     )}
                   </div>
-                  <div className="text-[10.5px] font-bold truncate" style={{ color: g.passed ? '#089981' : 'var(--tv-text-primary)' }}>
+                  <div className="text-[11px] font-bold truncate" style={{ color: g.passed ? '#089981' : 'var(--tv-text-primary)' }}>
                     {g.metricLabel}
                   </div>
-                  <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-muted)' }}>
+                  <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-muted)' }} title={`Chuẩn: ${g.targetLabel}`}>
                     Chuẩn: {g.targetLabel}
                   </div>
                 </div>
@@ -390,7 +390,7 @@ export const ForwardScorecardTab: React.FC = () => {
                   border: '1px solid var(--tv-border)',
                 }}
               >
-                <div className="flex items-center justify-between gap-2 text-[10px]">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="font-bold flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#089981] shrink-0" />
                     <span>Giám Sát Sức Khỏe Chiến Lược (Kill-Line 2.0× OOS MaxDD · Cố vấn Advisory-Only)</span>
@@ -407,7 +407,7 @@ export const ForwardScorecardTab: React.FC = () => {
                         : row.healthStatus === 'FREQ_DRIFT'
                           ? '#FF9800'
                           : row.healthStatus === 'WATCH'
-                            ? '#F59E0B'
+                            ? '#B45309'
                             : '#089981'
                     const statusLabel =
                       row.healthStatus === 'KILL_LINE_ALERT'
@@ -421,7 +421,7 @@ export const ForwardScorecardTab: React.FC = () => {
                     return (
                       <div
                         key={row.strategyId}
-                        className="px-2 py-1 rounded flex flex-col gap-0.5 text-[10px] tabular-nums"
+                        className="px-2 py-1 rounded flex flex-col gap-0.5 text-[11px] tabular-nums"
                         style={{
                           backgroundColor: 'var(--tv-bg-panel)',
                           border: `1px solid ${row.healthStatus === 'KILL_LINE_ALERT' ? 'rgba(242, 54, 69, 0.45)' : 'var(--tv-border)'}`,
@@ -430,7 +430,7 @@ export const ForwardScorecardTab: React.FC = () => {
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
-                              className="px-1.5 py-0.2 rounded font-bold text-[9.5px] shrink-0"
+                              className="px-1.5 py-0.2 rounded font-bold text-[11px] shrink-0"
                               style={{
                                 backgroundColor: `${statusColor}22`,
                                 color: statusColor,
@@ -461,7 +461,7 @@ export const ForwardScorecardTab: React.FC = () => {
                             <span>
                               Mật độ:{' '}
                               <strong>{row.tradesPer20Sessions.toFixed(1)}/20p</strong>{' '}
-                              <span style={{ color: row.frequencyDriftFlagged ? '#FF9800' : 'var(--tv-text-muted)' }}>
+                              <span style={{ color: row.frequencyDriftFlagged ? 'var(--tv-warn-text)' : 'var(--tv-text-muted)' }}>
                                 {row.frequencyRatio !== null
                                   ? `(${row.frequencyRatio.toFixed(2)}× chuẩn OOS)`
                                   : '(<15p mẫu nhỏ)'}
@@ -481,7 +481,7 @@ export const ForwardScorecardTab: React.FC = () => {
                             />
                           </div>
                           <span
-                            className="text-[9.5px] truncate"
+                            className="text-[11px] line-clamp-2 leading-tight"
                             style={{
                               color:
                                 row.healthStatus === 'KILL_LINE_ALERT'
@@ -501,7 +501,7 @@ export const ForwardScorecardTab: React.FC = () => {
             )}
 
             {/* Filter Bar + SHA-256 Badge */}
-            <div className="flex items-center justify-between gap-2 shrink-0 text-[10.5px]">
+            <div className="flex items-center justify-between gap-2 shrink-0 text-[11px]">
               <div className="flex items-center gap-1">
                 {(
                   [
@@ -524,7 +524,7 @@ export const ForwardScorecardTab: React.FC = () => {
                     key={f.id}
                     type="button"
                     onClick={() => setVerdictFilter(f.id)}
-                    className="px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer"
+                    className="px-2 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
                     style={{
                       backgroundColor: verdictFilter === f.id ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                       borderColor: verdictFilter === f.id ? 'var(--tv-accent)' : 'var(--tv-border)',

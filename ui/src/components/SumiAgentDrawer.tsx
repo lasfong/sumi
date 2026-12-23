@@ -1389,6 +1389,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               />
               <span>Dùng Nhật ký Lệnh thật/Paper của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
             </label>
+            <div className="text-[11px] pl-4 leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
+              {arenaUseJournal
+                ? 'So găng trực tiếp các lệnh khớp thực tế của bạn (2021–2026 / Paper) với máy kỷ luật Sumi Agent trên cùng giai đoạn.'
+                : 'Mô phỏng đối kháng tự động giữa 2 Playbook định lượng trên chuỗi lịch sử mã đang mở.'}
+            </div>
             {arenaUseJournal && (
               <label className="flex items-center gap-1.5 pl-4 cursor-pointer select-none text-[11px]">
                 <input
@@ -1898,7 +1903,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     <span className="font-semibold text-[#2962FF]">
                       {isBlindMasked ? 'MÃ ẨN' : (les.symbol ?? 'ALL')} · {les.patternTag}
                     </span>
-                    <span className="font-mono">{isBlindMasked ? '🔒 Ẩn ngày' : les.resolvedDate}</span>
+                    <span className="font-mono">
+                      {isBlindMasked
+                        ? '🔒 Ẩn ngày'
+                        : les.lessonMarkdown.includes('đang nắm giữ tính đến')
+                          ? `Đang giữ (tính đến ${les.resolvedDate})`
+                          : les.resolvedDate}
+                    </span>
                   </div>
                   <div className="text-[11px] leading-snug">
                     {isBlindMasked
