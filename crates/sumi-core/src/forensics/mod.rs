@@ -3217,6 +3217,79 @@ pub struct MatchedSymbolPastLossDto {
     pub peak_unrealized_pnl_vnd: f64,
     pub is_round_trip_giveback: bool,
     pub mistake_codes: Vec<String>,
+    #[serde(default)]
+    pub realized_partial_pnl_vnd: f64,
+    #[serde(default)]
+    pub cash_dividends_vnd: f64,
+    #[serde(default)]
+    pub open_unrealized_pnl_vnd: f64,
+    #[serde(default)]
+    pub open_unrealized_return_pct: f64,
+}
+
+/// Pure leaf predicate detecting non-cash-equity derivatives (`VN30F*`, `VN301*`, `VN100F*`, `*F1!`),
+/// market indices (`VNINDEX`, `VN30`, `HNXINDEX`, `UPCOMINDEX`), and FX/Crypto pairs so `[M08]` penny
+/// (`< 10,000đ`), bo-cung, and corporate BCTC checks never misclassify index points (`~1,350`).
+#[must_use]
+pub fn is_non_equity_index_or_derivative(symbol: &str, canonical_ticker: &str) -> bool {
+    let raw_canon = canonical_ticker.trim().to_ascii_uppercase();
+    let raw_sym = symbol.trim().to_ascii_uppercase();
+    let (ex_opt, bare_from_canon) = match raw_canon.split_once(':') {
+        Some((ex, s)) => (Some(ex.trim()), s.trim()),
+        None => (None, raw_canon.as_str()),
+    };
+    let (sym_ex_opt, bare_from_sym) = match raw_sym.split_once(':') {
+        Some((ex, s)) => (Some(ex.trim()), s.trim()),
+        None => (None, raw_sym.as_str()),
+    };
+    let eff_ex = ex_opt.or(sym_ex_opt).unwrap_or("");
+    if matches!(
+        eff_ex,
+        "INDEX"
+            | "CRYPTO"
+            | "BINANCE"
+            | "OKX"
+            | "BYBIT"
+            | "COINBASE"
+            | "KRAKEN"
+            | "FX"
+            | "FOREX"
+            | "OANDA"
+            | "TVC"
+    ) {
+        return true;
+    }
+    let bare = if !bare_from_sym.is_empty() {
+        bare_from_sym
+    } else {
+        bare_from_canon
+    };
+    bare.starts_with("VN30F")
+        || bare.starts_with("VN301")
+        || bare.starts_with("VN100F")
+        || bare.starts_with("GB05F")
+        || bare.starts_with("GB10F")
+        || bare.ends_with("F1!")
+        || bare.ends_with("F2!")
+        || bare.ends_with("USDT")
+        || matches!(
+            bare,
+            "VNINDEX"
+                | "VN-INDEX"
+                | "VN30"
+                | "VN30-INDEX"
+                | "VN30INDEX"
+                | "VN100"
+                | "VNXALL"
+                | "VNX50"
+                | "VNMID"
+                | "VNSML"
+                | "HNXINDEX"
+                | "HNX-INDEX"
+                | "HNX30"
+                | "UPCOMINDEX"
+                | "UPCOM-INDEX"
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3294,27 +3367,46 @@ pub fn extract_matched_symbol_past_losses(
     matched
         .into_iter()
         .take(limit)
-        .map(|c| MatchedSymbolPastLossDto {
-            campaign_id: c.campaign_id.clone(),
-            symbol: c.symbol.clone(),
-            status: c.status.clone(),
-            entry_date: c.entry_date.clone(),
-            exit_date: c
-                .exit_date
-                .as_ref()
-                .filter(|d| d.as_str() <= as_of)
-                .cloned(),
-            realized_net_pnl_vnd: c.realized_net_pnl_vnd,
-            realized_return_pct: c.realized_return_pct,
-            mae_pct: c.mae_pct,
-            mfe_pct: c.mfe_pct,
-            peak_unrealized_pnl_vnd: c.peak_unrealized_pnl_vnd,
-            is_round_trip_giveback: c.is_round_trip_giveback,
-            mistake_codes: c
-                .mistake_codes
-                .iter()
-                .map(|m| m.short_code().to_owned())
-                .collect(),
+        .map(|c| {
+            let rem_cost = c.remaining_qty_nominal * c.remaining_wac_vnd;
+            let fallback_cost = (c.total_buy_cost_vnd - c.total_sell_proceeds_vnd).max(0.0);
+            let open_unrealized_return_pct = if c.status == "open" {
+                if rem_cost > 1.0 {
+                    (c.open_unrealized_pnl_vnd / rem_cost) * 100.0
+                } else if fallback_cost > 1.0 {
+                    (c.open_unrealized_pnl_vnd / fallback_cost) * 100.0
+                } else {
+                    c.realized_return_pct
+                }
+            } else {
+                0.0
+            };
+            MatchedSymbolPastLossDto {
+                campaign_id: c.campaign_id.clone(),
+                symbol: c.symbol.clone(),
+                status: c.status.clone(),
+                entry_date: c.entry_date.clone(),
+                exit_date: c
+                    .exit_date
+                    .as_ref()
+                    .filter(|d| d.as_str() <= as_of)
+                    .cloned(),
+                realized_net_pnl_vnd: c.realized_net_pnl_vnd,
+                realized_return_pct: c.realized_return_pct,
+                mae_pct: c.mae_pct,
+                mfe_pct: c.mfe_pct,
+                peak_unrealized_pnl_vnd: c.peak_unrealized_pnl_vnd,
+                is_round_trip_giveback: c.is_round_trip_giveback,
+                mistake_codes: c
+                    .mistake_codes
+                    .iter()
+                    .map(|m| m.short_code().to_owned())
+                    .collect(),
+                realized_partial_pnl_vnd: c.realized_partial_pnl_vnd,
+                cash_dividends_vnd: c.cash_dividends_vnd,
+                open_unrealized_pnl_vnd: c.open_unrealized_pnl_vnd,
+                open_unrealized_return_pct,
+            }
         })
         .collect()
 }
@@ -3574,38 +3666,42 @@ pub fn evaluate_pretrade_deja_vu_guard(
         }
 
         // 5. Penny `< 10,000đ` / Bo cung / Corporate & 59-col Beneish Forensic risk (`M08`)
-        let raw_px = cand
-            .raw_unadjusted_price_vnd
-            .unwrap_or(cand.intended_entry_price_vnd);
-        let corp_bad = !cand.corporate_safe || cand.beneish_manipulation_risk;
-        if corp_bad || cand.is_bo_cung || (raw_px > 0.0 && raw_px < 10_000.0) {
-            if corp_bad || cand.is_bo_cung {
-                hard_veto = true;
+        if !is_non_equity_index_or_derivative(&cand.symbol, &cand.canonical_ticker) {
+            let raw_px = cand
+                .raw_unadjusted_price_vnd
+                .unwrap_or(cand.intended_entry_price_vnd);
+            let corp_bad = !cand.corporate_safe || cand.beneish_manipulation_risk;
+            if corp_bad || cand.is_bo_cung || (raw_px > 0.0 && raw_px < 10_000.0) {
+                if corp_bad || cand.is_bo_cung {
+                    hard_veto = true;
+                }
+                let b = lookup_hist(PersonalMistakeCode::M08PennyBoCungCorpRisk);
+                warnings.push(DejaVuWarningItemDto {
+                    mistake_code: PersonalMistakeCode::M08PennyBoCungCorpRisk,
+                    short_code: "M08".to_owned(),
+                    title_vi: PersonalMistakeCode::M08PennyBoCungCorpRisk
+                        .title_vi()
+                        .to_owned(),
+                    historical_occurrences: b.map_or(0, |x| x.campaign_count),
+                    historical_losses: b.map_or(0, |x| x.losing_count),
+                    historical_damage_vnd: b.map_or(0.0, |x| x.financial_damage_vnd),
+                    recent_example_symbol: b.and_then(|x| x.most_recent_symbol.clone()),
+                    recent_example_date: b.and_then(|x| x.most_recent_date.clone()),
+                    warning_message_vi: format!(
+                        "Mã `{}` phạm bộ lọc chất lượng (Thị giá {:.0}đ · Bo cung={} · An toàn BCTC={}{}). {}",
+                        cand.symbol,
+                        raw_px,
+                        cand.is_bo_cung,
+                        !corp_bad,
+                        if cand.beneish_manipulation_risk {
+                            " · Cảnh báo Beneish M-Score > -1.78"
+                        } else {
+                            ""
+                        },
+                        fmt_hist_clause(PersonalMistakeCode::M08PennyBoCungCorpRisk)
+                    ),
+                });
             }
-            let b = lookup_hist(PersonalMistakeCode::M08PennyBoCungCorpRisk);
-            warnings.push(DejaVuWarningItemDto {
-                mistake_code: PersonalMistakeCode::M08PennyBoCungCorpRisk,
-                short_code: "M08".to_owned(),
-                title_vi: PersonalMistakeCode::M08PennyBoCungCorpRisk.title_vi().to_owned(),
-                historical_occurrences: b.map_or(0, |x| x.campaign_count),
-                historical_losses: b.map_or(0, |x| x.losing_count),
-                historical_damage_vnd: b.map_or(0.0, |x| x.financial_damage_vnd),
-                recent_example_symbol: b.and_then(|x| x.most_recent_symbol.clone()),
-                recent_example_date: b.and_then(|x| x.most_recent_date.clone()),
-                warning_message_vi: format!(
-                    "Mã `{}` phạm bộ lọc chất lượng (Thị giá {:.0}đ · Bo cung={} · An toàn BCTC={}{}). {}",
-                    cand.symbol,
-                    raw_px,
-                    cand.is_bo_cung,
-                    !corp_bad,
-                    if cand.beneish_manipulation_risk {
-                        " · Cảnh báo Beneish M-Score > -1.78"
-                    } else {
-                        ""
-                    },
-                    fmt_hist_clause(PersonalMistakeCode::M08PennyBoCungCorpRisk)
-                ),
-            });
         }
 
         // 6. 2-Tier Allocation Cap (`12.5% NAV` 1-Slot reminder vs `20.0% NAV` Hard Cap, preserving `[B8]` custom override) & Slot count (`M09`)
@@ -5274,5 +5370,78 @@ mod tests {
         );
         let sum_impacts: f64 = gap.buckets.iter().map(|b| b.impact_vnd).sum();
         assert!((sum_impacts - gap.total_gap_real_minus_system_vnd).abs() < 1e-3);
+    }
+
+    #[test]
+    fn v432_vn30f_exempt_from_m08_penny_and_open_campaign_matched_loss_exposes_3layer_pnl() {
+        // 1. Derivatives (`HNX:VN30F1!` at 1,345.0) and Indices (`HOSE:VNINDEX` at 1,265.0) must NEVER emit `[M08]`
+        let vn30f_verdict = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "VN30F1!".to_owned(),
+                canonical_ticker: "HNX:VN30F1!".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 1_345.0,
+                raw_unadjusted_price_vnd: Some(1_345.0),
+                corporate_safe: false,
+                is_bo_cung: true,
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert!(
+            !vn30f_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M08"),
+            "HNX:VN30F1! at 1345.0 points must NEVER trigger M08 penny/BCTC warning!"
+        );
+
+        // Cash equity penny `< 10,000đ` MUST still trigger `[M08]`
+        let penny_verdict = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "HAG".to_owned(),
+                canonical_ticker: "HOSE:HAG".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 8_500.0,
+                raw_unadjusted_price_vnd: Some(8_500.0),
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert!(
+            penny_verdict
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M08"),
+            "Cash equity < 10,000đ must still trigger M08!"
+        );
+
+        // 2. Open campaign (`FPT`: `+193.5M` partial realized, `+4.8M` cash dividend, `-26.4M` open lot)
+        let camps = vec![RealTradeCampaign {
+            campaign_id: "camp_fpt_open".to_owned(),
+            symbol: "FPT".to_owned(),
+            canonical_ticker: "HOSE:FPT".to_owned(),
+            status: "open".to_owned(),
+            entry_date: "2022-07-19".to_owned(),
+            exit_date: None,
+            realized_partial_pnl_vnd: 193_500_000.0,
+            cash_dividends_vnd: 4_800_000.0,
+            open_unrealized_pnl_vnd: -26_400_000.0,
+            realized_net_pnl_vnd: 171_900_000.0,
+            remaining_qty_nominal: 1_000.0,
+            remaining_wac_vnd: 132_000.0,
+            ..RealTradeCampaign::default()
+        }];
+        let matched = extract_matched_symbol_past_losses(&camps, "HOSE:FPT", "2026-12-23", 3);
+        assert_eq!(matched.len(), 1);
+        let m = &matched[0];
+        assert_eq!(m.status, "open");
+        assert_eq!(m.exit_date, None);
+        assert!((m.realized_partial_pnl_vnd - 193_500_000.0).abs() < 1e-3);
+        assert!((m.cash_dividends_vnd - 4_800_000.0).abs() < 1e-3);
+        assert!((m.open_unrealized_pnl_vnd - (-26_400_000.0)).abs() < 1e-3);
+        assert!((m.open_unrealized_return_pct - (-20.0)).abs() < 1e-3);
     }
 }

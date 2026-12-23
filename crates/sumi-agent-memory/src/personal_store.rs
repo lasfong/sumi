@@ -104,6 +104,15 @@ pub struct RealHoldingShieldItemDto {
     /// `"GIU_THEO_SONG"` | `"CHOT_50_KHOA_LAI"` | `"DOI_SL_HOA_VON"` | `"VI_PHAM_CHAN_LAI"` | `"CANH_BAO_SAT_SL"` | `"VI_PHAM_SL_CAT_1_2"`
     pub shield_stance: String,
     pub shield_note_vi: String,
+    /// `"ACTION_BREACH_SL"` | `"ACTION_OVERWEIGHT_TRIM"` | `"ACTION_PROFIT_LOCK"` | `"ACTION_HOLD_OR_T2_LOCKED"`
+    #[serde(default)]
+    pub action_tier: String,
+    #[serde(default)]
+    pub action_tier_label_vi: String,
+    #[serde(default)]
+    pub latest_candle_date: Option<String>,
+    #[serde(default)]
+    pub candle_lags_vnindex: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -667,11 +676,21 @@ impl SumiAgentMemoryStore {
                 }
             }
         }
+        let y_snap_nav = yumeko_ro_snap
+            .as_ref()
+            .and_then(|(_, items)| items.iter().find_map(|(_, d)| d.portfolio_nav_vnd))
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let y_snap_cash = yumeko_ro_snap
+            .as_ref()
+            .and_then(|(_, items)| items.iter().find_map(|(_, d)| d.portfolio_cash_vnd))
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let vni_latest_ymd = resolve_vnindex_latest_candle_ymd_as_of(market_store, as_of);
+
         let Some(ws) = self.load_cached_personal_portfolio()? else {
             if let Some((y_eff_as_of, y_items)) = yumeko_ro_snap {
                 let converted = dm01_holdings_to_real_holding_items(&y_items);
                 let mkt_val: f64 = converted.iter().map(|h| h.market_value_vnd.max(0.0)).sum();
-                let nav = mkt_val.max(1.0);
+                let nav = y_snap_nav.unwrap_or(mkt_val).max(1.0);
                 let max_sym_pct = 20.0_f64;
                 let mut shield_items = Vec::with_capacity(converted.len());
                 let mut urgent_alert_count = 0usize;
@@ -682,7 +701,7 @@ impl SumiAgentMemoryStore {
                     let sym_up = h.symbol.trim().to_ascii_uppercase();
                     let ro_meta = yumeko_ro_meta.get(&sym_up);
                     let sleeve_ref = ro_meta.and_then(|(sl, _)| sl.as_deref());
-                    let mut item = build_holding_shield_item(
+                    let mut item = build_holding_shield_item_with_vni(
                         h,
                         nav,
                         max_sym_pct,
@@ -690,6 +709,7 @@ impl SumiAgentMemoryStore {
                         as_of,
                         &y_eff_as_of,
                         sleeve_ref,
+                        vni_latest_ymd.as_deref(),
                     );
                     if let Some((sl, bk)) = ro_meta {
                         item.sleeve_style = sl.clone();
@@ -709,15 +729,32 @@ impl SumiAgentMemoryStore {
                             as_of,
                         ));
                     }
-                    if matches!(
-                        item.shield_stance.as_str(),
-                        "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI" | "CANH_BAO_SAT_SL"
-                    ) || item.exceeds_max_weight_cap
+                    if item.action_tier == "ACTION_BREACH_SL"
+                        || item.shield_stance == "CANH_BAO_SAT_SL"
                     {
                         urgent_alert_count += 1;
                     }
                     shield_items.push(item);
                 }
+                let mkt_sum: f64 = shield_items
+                    .iter()
+                    .map(|i| i.market_value_vnd.max(0.0))
+                    .sum();
+                let (eff_nav_out, eff_cash_out) = if let Some(yn) = y_snap_nav {
+                    let yc = y_snap_cash.unwrap_or_else(|| (yn - mkt_sum).max(0.0));
+                    (yn, yc)
+                } else if let Some(yc) = y_snap_cash {
+                    (mkt_sum + yc, yc)
+                } else {
+                    (mkt_sum.max(mkt_val), 0.0)
+                };
+                let cash_ratio_pct =
+                    ((eff_cash_out / eff_nav_out.max(1.0)) * 100.0).clamp(0.0, 100.0);
+                let cash_buffer_ok = if y_snap_nav.is_some() || y_snap_cash.is_some() {
+                    cash_ratio_pct + 0.05 >= 10.0
+                } else {
+                    true
+                };
                 sort_holding_shield_items_surgically(&mut shield_items);
                 let summary_vi = format!(
                     "Khiên Danh Mục Thật (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
@@ -727,12 +764,12 @@ impl SumiAgentMemoryStore {
                     synced: true,
                     workspace_revision: Some(format!("yumeko_ro_{y_eff_as_of}")),
                     as_of: y_eff_as_of,
-                    nav_vnd: mkt_val,
-                    cash_vnd: 0.0,
-                    cash_ratio_pct: 0.0,
+                    nav_vnd: eff_nav_out,
+                    cash_vnd: eff_cash_out,
+                    cash_ratio_pct,
                     min_cash_buffer_pct: 10.0,
                     max_symbol_allocation_pct: max_sym_pct,
-                    cash_buffer_ok: true,
+                    cash_buffer_ok,
                     borrowed_from_yumeko_vault: true,
                     synced_at_ms: None,
                     total_transactions_2021_2026: total_tx,
@@ -786,6 +823,7 @@ impl SumiAgentMemoryStore {
             )
         };
         let mut borrowed_from_yumeko = ws.borrowed_from_yumeko;
+        let mut overrode_with_newer_yumeko = false;
         if let Some((y_eff_as_of, y_items)) = yumeko_ro_snap
             && y_eff_as_of.as_str() <= as_of
             && y_eff_as_of.as_str() > pit_effective_as_of.as_str()
@@ -793,9 +831,20 @@ impl SumiAgentMemoryStore {
             pit_effective_as_of = y_eff_as_of;
             pit_holdings = dm01_holdings_to_real_holding_items(&y_items);
             borrowed_from_yumeko = true;
+            overrode_with_newer_yumeko = true;
         }
 
-        let prelim_nav = if as_of >= ws.as_of.as_str() {
+        let prelim_nav = if overrode_with_newer_yumeko {
+            if let Some(yn) = y_snap_nav {
+                yn.max(1.0)
+            } else {
+                let pit_mkt_est: f64 = pit_holdings
+                    .iter()
+                    .map(|h| h.market_value_vnd.max(0.0))
+                    .sum();
+                pit_mkt_est.max(live_nav).max(1.0)
+            }
+        } else if as_of >= ws.as_of.as_str() {
             live_nav
         } else {
             let pit_mkt_est: f64 = pit_holdings
@@ -817,7 +866,7 @@ impl SumiAgentMemoryStore {
             let sym_up = h.symbol.trim().to_ascii_uppercase();
             let ro_meta = yumeko_ro_meta.get(&sym_up);
             let sleeve_ref = ro_meta.and_then(|(sl, _)| sl.as_deref());
-            let mut item = build_holding_shield_item(
+            let mut item = build_holding_shield_item_with_vni(
                 h,
                 prelim_nav,
                 max_sym_pct,
@@ -825,6 +874,7 @@ impl SumiAgentMemoryStore {
                 as_of,
                 &pit_effective_as_of,
                 sleeve_ref,
+                vni_latest_ymd.as_deref(),
             );
             if let Some((sl, bk)) = ro_meta {
                 item.sleeve_style = sl.clone();
@@ -844,23 +894,31 @@ impl SumiAgentMemoryStore {
                     as_of,
                 ));
             }
-            if matches!(
-                item.shield_stance.as_str(),
-                "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI" | "CANH_BAO_SAT_SL"
-            ) || item.exceeds_max_weight_cap
-            {
+            if item.action_tier == "ACTION_BREACH_SL" || item.shield_stance == "CANH_BAO_SAT_SL" {
                 urgent_alert_count += 1;
             }
             shield_items.push(item);
         }
 
-        let (eff_nav_out, eff_cash_out) = if as_of >= ws.as_of.as_str() {
+        let mkt_sum: f64 = shield_items
+            .iter()
+            .map(|i| i.market_value_vnd.max(0.0))
+            .sum();
+        let (eff_nav_out, eff_cash_out) = if overrode_with_newer_yumeko {
+            if let Some(yn) = y_snap_nav {
+                let yc = y_snap_cash.unwrap_or_else(|| (yn - mkt_sum).max(0.0));
+                (yn, yc)
+            } else if let Some(yc) = y_snap_cash {
+                (mkt_sum + yc, yc)
+            } else if as_of >= ws.as_of.as_str() {
+                (ws.nav_vnd.max(mkt_sum), ws.cash_vnd)
+            } else {
+                let nav_i = prelim_nav.max(mkt_sum);
+                (nav_i, (nav_i - mkt_sum).max(0.0))
+            }
+        } else if as_of >= ws.as_of.as_str() {
             (ws.nav_vnd, ws.cash_vnd)
         } else {
-            let mkt_sum: f64 = shield_items
-                .iter()
-                .map(|i| i.market_value_vnd.max(0.0))
-                .sum();
             let nav_i = prelim_nav.max(mkt_sum);
             (nav_i, (nav_i - mkt_sum).max(0.0))
         };
@@ -1541,6 +1599,10 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let mut vp60_is_open_air = false;
     let mut vp60_causal_rr: Option<f64> = None;
 
+    let is_non_eq =
+        sumi_core::forensics::is_non_equity_index_or_derivative(&bare, &sym_key.to_string());
+    let is_buy_order = !side.eq_ignore_ascii_case("SELL") && !side.eq_ignore_ascii_case("SHORT");
+
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
         for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
@@ -1592,7 +1654,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         }
 
         if !splits_candles.is_empty() {
-            if splits_candles.len() >= 30 {
+            if !is_non_eq && splits_candles.len() >= 30 {
                 is_bo_cung = detect_bo_cung_volume_painting(&splits_candles).0;
             }
             let last_splits = splits_candles.last().map_or(0.0, |c| c.close);
@@ -1669,8 +1731,6 @@ pub fn evaluate_pretrade_guard_with_optional_store(
             let raw_kl_vnd = dp
                 .medio_keylevel_splits
                 .map(|kl_s| kl_s / dp.split_factor_k.max(1e-6));
-            let is_buy_order =
-                !side.eq_ignore_ascii_case("SELL") && !side.eq_ignore_ascii_case("SHORT");
             keylevel_vnd = if is_buy_order {
                 (dp.medio_trend == MedioTrendState::Uptrend)
                     .then_some(raw_kl_vnd)
@@ -1679,7 +1739,9 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                         kl > 0.0 && (resolved_entry_vnd <= 0.0 || kl < resolved_entry_vnd)
                     })
             } else {
-                raw_kl_vnd
+                raw_kl_vnd.filter(|&kl| {
+                    kl > 0.0 && (resolved_entry_vnd <= 0.0 || kl > resolved_entry_vnd)
+                })
             };
             in_no_mans_land = dp.in_no_mans_land;
             medio_downtrend = dp.medio_trend == MedioTrendState::Downtrend;
@@ -1720,18 +1782,35 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                     }
                     if let Some(hvn_s) = vp60.next_hvn_above {
                         let hvn_vnd = hvn_s / k_ref;
-                        vp60_next_hvn_vnd = Some(hvn_vnd);
-                        let valid_user_sl = resolved_sl_vnd.filter(|&sl| {
-                            sl > 0.0 && (resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd)
-                        });
-                        let eff_sl_vnd = valid_user_sl
-                            .or(keylevel_vnd)
-                            .unwrap_or(resolved_entry_vnd * 0.94);
-                        if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
-                            let risk_vnd = (resolved_entry_vnd - eff_sl_vnd)
-                                .max(resolved_entry_vnd * 0.025)
-                                .min(resolved_entry_vnd * 0.06);
-                            vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
+                        if resolved_entry_vnd > 0.0 && hvn_vnd <= resolved_entry_vnd {
+                            vp60_next_hvn_vnd = None;
+                            vp60_is_open_air = true;
+                        } else {
+                            vp60_next_hvn_vnd = Some(hvn_vnd);
+                            let valid_user_sl = resolved_sl_vnd.filter(|&sl| {
+                                sl > 0.0
+                                    && if is_buy_order {
+                                        resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd
+                                    } else {
+                                        resolved_entry_vnd <= 0.0 || sl > resolved_entry_vnd
+                                    }
+                            });
+                            let capped_kl_sl = keylevel_vnd.map(|kl| {
+                                if is_buy_order && resolved_entry_vnd > 0.0 {
+                                    kl.max(resolved_entry_vnd * 0.94)
+                                } else {
+                                    kl
+                                }
+                            });
+                            let eff_sl_vnd = valid_user_sl
+                                .or(capped_kl_sl)
+                                .unwrap_or(resolved_entry_vnd * 0.94);
+                            if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
+                                let risk_vnd = (resolved_entry_vnd - eff_sl_vnd)
+                                    .max(resolved_entry_vnd * 0.025)
+                                    .min(resolved_entry_vnd * 0.06);
+                                vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
+                            }
                         }
                     } else {
                         vp60_is_open_air = true;
@@ -1854,26 +1933,33 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         }
     }
 
-    let standalone_audit = market_store
-        .and_then(|st| {
-            sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of)).ok()
+    let corp_audit_opt = if is_non_eq {
+        None
+    } else {
+        let standalone_audit = market_store
+            .and_then(|st| {
+                sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of))
+                    .ok()
+            })
+            .filter(|a| a.data_available);
+        standalone_audit.or_else(|| {
+            yumeko_bridge
+                .filter(|b| b.is_available())
+                .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
         })
-        .filter(|a| a.data_available);
-    let corp_audit_opt = standalone_audit.or_else(|| {
-        yumeko_bridge
-            .filter(|b| b.is_available())
-            .and_then(|b| b.evaluate_corporate_safety_gate(&bare, Some(as_of)).ok())
-    });
-    let beneish_manipulation_risk = corp_audit_opt.as_ref().is_some_and(|audit| {
-        audit.data_available
-            && audit.forensic_tier != "exempt_financial"
-            && audit.beneish.m_score.is_some_and(|m| m > -1.78)
-    });
-    let corporate_safe = corp_audit_opt.as_ref().is_none_or(|audit| {
-        !audit.data_available
-            || audit.forensic_tier == "exempt_financial"
-            || audit.allow_swing_trading
-    });
+    };
+    let beneish_manipulation_risk = !is_non_eq
+        && corp_audit_opt.as_ref().is_some_and(|audit| {
+            audit.data_available
+                && audit.forensic_tier != "exempt_financial"
+                && audit.beneish.m_score.is_some_and(|m| m > -1.78)
+        });
+    let corporate_safe = is_non_eq
+        || corp_audit_opt.as_ref().is_none_or(|audit| {
+            !audit.data_available
+                || audit.forensic_tier == "exempt_financial"
+                || audit.allow_swing_trading
+        });
 
     let mut recent_winner_sold_within_3d: Option<String> = None;
     let mut recent_same_symbol_closed_within_2d: Option<String> = None;
@@ -1937,12 +2023,30 @@ pub fn evaluate_pretrade_guard_with_optional_store(
 
     let fp_opt = forensics_rep_opt.as_ref().map(|r| &r.fingerprint);
 
+    let valid_user_sl_for_cand = resolved_sl_vnd.filter(|&sl| {
+        sl > 0.0
+            && if is_buy_order {
+                resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd
+            } else {
+                resolved_entry_vnd <= 0.0 || sl > resolved_entry_vnd
+            }
+    });
+    let capped_fallback_sl_for_cand = keylevel_vnd.map(|kl| {
+        if is_buy_order && resolved_entry_vnd > 0.0 {
+            kl.max(resolved_entry_vnd * 0.94)
+        } else if !is_buy_order && resolved_entry_vnd > 0.0 {
+            kl.min(resolved_entry_vnd * 1.06)
+        } else {
+            kl
+        }
+    });
+
     let cand = PreTradeCandidateInput {
         symbol: bare,
         canonical_ticker: sym_key.to_string(),
         side: side.to_owned(),
         intended_entry_price_vnd: resolved_entry_vnd,
-        intended_stop_loss_vnd: resolved_sl_vnd.or(keylevel_vnd),
+        intended_stop_loss_vnd: valid_user_sl_for_cand.or(capped_fallback_sl_for_cand),
         intended_target_price_vnd: resolved_tp_vnd,
         intended_quantity: resolved_qty,
         current_nav_vnd: current_nav,
@@ -2184,6 +2288,32 @@ fn apply_weekly_scenario_plan_fomo_guard(
 // Internal Shield & Causal VNINDEX Helpers
 // ============================================================================
 
+fn resolve_vnindex_latest_candle_ymd_as_of(
+    market_store: Option<&SqliteMarketStore>,
+    as_of: &str,
+) -> Option<String> {
+    let st = market_store?;
+    let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+    for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
+        if let Ok(vni_sk) = SymbolKey::parse(cand_vni)
+            && let Ok(page) = st.query_bars(
+                &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                BarQueryMode::Init,
+                30,
+            )
+            && let Some(last_b) = page
+                .bars
+                .iter()
+                .rev()
+                .find(|b| candle_ict_civil_days(b.timestamp.div_euclid(1_000)) <= cutoff_days)
+        {
+            return Some(candle_ymd_string(last_b.timestamp.div_euclid(1_000)));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn build_holding_shield_item(
     h: &RealHoldingItemDto,
     nav_vnd: f64,
@@ -2193,6 +2323,30 @@ fn build_holding_shield_item(
     ws_as_of: &str,
     sleeve_style: Option<&str>,
 ) -> RealHoldingShieldItemDto {
+    let vni_dt = resolve_vnindex_latest_candle_ymd_as_of(market_store, as_of);
+    build_holding_shield_item_with_vni(
+        h,
+        nav_vnd,
+        max_sym_pct,
+        market_store,
+        as_of,
+        ws_as_of,
+        sleeve_style,
+        vni_dt.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_holding_shield_item_with_vni(
+    h: &RealHoldingItemDto,
+    nav_vnd: f64,
+    max_sym_pct: f64,
+    market_store: Option<&SqliteMarketStore>,
+    as_of: &str,
+    ws_as_of: &str,
+    sleeve_style: Option<&str>,
+    vni_latest_ymd: Option<&str>,
+) -> RealHoldingShieldItemDto {
     let mut cur_px = h.market_price_vnd;
     let mut repriced_from_store = false;
     let mut close_splits_opt: Option<f64> = None;
@@ -2200,6 +2354,8 @@ fn build_holding_shield_item(
     let mut uptrend_kl_vnd_opt: Option<f64> = None;
     let mut sma20_vnd_opt: Option<f64> = None;
     let mut sma50_vnd_opt: Option<f64> = None;
+    let mut latest_candle_date: Option<String> = None;
+    let mut candle_lags_vnindex = false;
 
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
@@ -2251,10 +2407,12 @@ fn build_holding_shield_item(
                     }
                 });
             let bar_dt = candle_ymd_string(last_s.timestamp);
+            candle_lags_vnindex = vni_latest_ymd.is_some_and(|vni_dt| bar_dt.as_str() < vni_dt);
             if cur_px <= 0.0 || (last_u > 0.0 && (as_of < ws_as_of || bar_dt.as_str() > ws_as_of)) {
                 cur_px = last_u;
                 repriced_from_store = true;
             }
+            latest_candle_date = Some(bar_dt);
             split_factor_k_opt = Some(k);
             let closes: Vec<f64> = splits.iter().map(|c| c.close).collect();
             sma20_vnd_opt = compute_sma_slices(&closes, 20)
@@ -2357,7 +2515,29 @@ fn build_holding_shield_item(
         has_sellable && h.avg_cost_vnd > 0.0 && cur_px > 0.0 && cur_px <= mech_sl6_px;
     let is_core_fundamental = sleeve_style.is_some_and(|s| s == "core_fundamental");
 
-    let (shield_stance, mut shield_note_vi) = if let Some(d_sl) = dist_to_sl_pct
+    let (shield_stance, mut shield_note_vi) = if !has_sellable {
+        let locked_qty = h.locked_t2_qty.unwrap_or(h.quantity);
+        if (dist_to_sl_pct.is_some_and(|d| d < 0.0))
+            || (h.avg_cost_vnd > 0.0 && cur_px > 0.0 && cur_px <= mech_sl6_px)
+        {
+            (
+                "GIU_THEO_SONG".to_owned(),
+                format!(
+                    "Toàn bộ {locked_qty:.0} CP đang chờ thanh toán bù trừ T+2.5 (khả dụng = 0) khi giá ({cur_px:.0}đ) lùi dưới mốc bảo vệ ({:.0}đ) -> Chưa thể bán cơ sở; cân nhắc rào chắn Short VN30F1M nếu thị trường gãy nền.",
+                    kl_vnd_opt.unwrap_or(mech_sl6_px)
+                ),
+            )
+        } else {
+            (
+                "GIU_THEO_SONG".to_owned(),
+                format!(
+                    "Đang chờ {locked_qty:.0} CP về tài khoản T+2.5 (khả dụng = 0){} · Tỷ trọng {:.1}% NAV.",
+                    kl_vnd_opt.map_or_else(String::new, |kl| format!(" · Hỗ trợ ({kl:.0}đ)")),
+                    nav_weight_pct
+                ),
+            )
+        }
+    } else if let Some(d_sl) = dist_to_sl_pct
         && d_sl < 0.0
     {
         if unrl_pnl_pct >= 0.5 {
@@ -2464,6 +2644,47 @@ fn build_holding_shield_item(
         ));
     }
 
+    let (action_tier, action_tier_label_vi) = if has_sellable
+        && matches!(
+            shield_stance.as_str(),
+            "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI"
+        ) {
+        (
+            "ACTION_BREACH_SL".to_owned(),
+            "Tầng 1 · Ưu tiên xử lý / Đã gãy SL khả dụng".to_owned(),
+        )
+    } else if has_sellable && exceeds_max_weight_cap {
+        (
+            "ACTION_OVERWEIGHT_TRIM".to_owned(),
+            format!("Tầng 2 · Quá trần >{max_sym_pct:.0}% NAV · Canh hồi hạ tỷ trọng"),
+        )
+    } else if has_sellable
+        && matches!(
+            shield_stance.as_str(),
+            "DOI_SL_HOA_VON" | "CHOT_50_KHOA_LAI"
+        )
+    {
+        (
+            "ACTION_PROFIT_LOCK".to_owned(),
+            "Tầng 3 · Đang khóa lãi chống tàu lượn".to_owned(),
+        )
+    } else if !has_sellable {
+        (
+            "ACTION_HOLD_OR_T2_LOCKED".to_owned(),
+            "Tầng 4 · Đang chờ hàng T+2.5 về".to_owned(),
+        )
+    } else if shield_stance == "CANH_BAO_SAT_SL" {
+        (
+            "ACTION_HOLD_OR_T2_LOCKED".to_owned(),
+            "Tầng 4 · Theo dõi sát mốc hỗ trợ Keylevel".to_owned(),
+        )
+    } else {
+        (
+            "ACTION_HOLD_OR_T2_LOCKED".to_owned(),
+            "Tầng 4 · Giữ ổn định trên hỗ trợ".to_owned(),
+        )
+    };
+
     RealHoldingShieldItemDto {
         symbol: h.symbol.clone(),
         canonical_ticker: h.canonical_ticker.clone(),
@@ -2488,6 +2709,10 @@ fn build_holding_shield_item(
         dist_to_stop_loss_pct: dist_to_sl_pct,
         shield_stance,
         shield_note_vi,
+        action_tier,
+        action_tier_label_vi,
+        latest_candle_date,
+        candle_lags_vnindex,
     }
 }
 
@@ -2536,8 +2761,13 @@ fn holding_shield_surgical_priority_key(item: &RealHoldingShieldItemDto) -> (u8,
         .as_deref()
         .is_some_and(|b| !matches!(b, "good_no_game" | "core_compounder"))
         || item.sleeve_style.as_deref() == Some("trading");
-    match item.shield_stance.as_str() {
-        "VI_PHAM_SL_CAT_1_2" => {
+    if item.action_tier == "ACTION_BREACH_SL"
+        || matches!(
+            item.shield_stance.as_str(),
+            "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI"
+        )
+    {
+        if item.shield_stance == "VI_PHAM_SL_CAT_1_2" {
             if is_weak_or_cyclical_basket {
                 // P1A: SL breach + weak/cyclical/red-flag basket (`TCX, VCI` ahead of Basket-1 core!)
                 (0, u8::from(!item.exceeds_max_weight_cap))
@@ -2548,33 +2778,30 @@ fn holding_shield_surgical_priority_key(item: &RealHoldingShieldItemDto) -> (u8,
                 // P1B (sub-rank 1): Other SL breaches (`BID, VNM, FPT`)
                 (1, 1)
             }
-        }
-        "VI_PHAM_CHAN_LAI" => {
-            // P1B (sub-rank 2): Profitable position breaching structural trailing stop
+        } else {
+            // P1B (sub-rank 2): Profitable position breaching structural trailing stop (`PNJ`)
             (1, 2)
         }
-        "CANH_BAO_SAT_SL" => {
-            // P2 (sub-rank 0..1): Near SL watch
-            (
-                2,
-                u8::from(!is_weak_or_cyclical_basket && !item.exceeds_max_weight_cap),
-            )
-        }
-        "DOI_SL_HOA_VON" | "CHOT_50_KHOA_LAI" => {
-            // P3: Profitable winners locking gains pushed to the bottom
-            let sub = if item.exceeds_max_weight_cap {
-                0
-            } else if item.shield_stance == "CHOT_50_KHOA_LAI" {
-                1
-            } else {
-                2
-            };
-            (3, sub)
-        }
-        _ => {
-            // P2 (sub-rank 2..3): Normal hold (`GIU_THEO_SONG`)
-            (2, if item.exceeds_max_weight_cap { 2 } else { 3 })
-        }
+    } else if item.action_tier == "ACTION_OVERWEIGHT_TRIM" || item.exceeds_max_weight_cap {
+        // Tier 2 (`ACTION_OVERWEIGHT_TRIM` `> 20% NAV`, non-breach): right below Tier 1
+        (2, 0)
+    } else if item.shield_stance == "CANH_BAO_SAT_SL" {
+        // Near SL watch (`<= 2.2%` buffer)
+        (2, 1 + u8::from(!is_weak_or_cyclical_basket))
+    } else if matches!(
+        item.shield_stance.as_str(),
+        "DOI_SL_HOA_VON" | "CHOT_50_KHOA_LAI"
+    ) {
+        // Tier 3 (`ACTION_PROFIT_LOCK`): Profitable winners locking gains pushed to the bottom
+        let sub = if item.shield_stance == "CHOT_50_KHOA_LAI" {
+            1
+        } else {
+            2
+        };
+        (3, sub)
+    } else {
+        // Tier 4 (`ACTION_HOLD_OR_T2_LOCKED`): Normal hold / T+2.5 locked (`FPT`)
+        (2, 3)
     }
 }
 
@@ -3006,7 +3233,13 @@ impl SumiAgentMemoryStore {
         if !round_trips.is_empty() {
             let latest_dt = round_trips
                 .iter()
-                .filter_map(|c| c.exit_date.as_deref().or(Some(c.entry_date.as_str())))
+                .map(|c| {
+                    if c.status == "open" || c.exit_date.is_none() {
+                        as_of
+                    } else {
+                        c.exit_date.as_deref().unwrap_or(as_of)
+                    }
+                })
                 .max()
                 .unwrap_or(as_of)
                 .to_owned();
@@ -3014,12 +3247,22 @@ impl SumiAgentMemoryStore {
                 .iter()
                 .take(5)
                 .map(|c| {
-                    format!(
-                        "{} (đỉnh lãi nổi +{:.1}tr -> kết thúc {:.1}tr)",
-                        c.symbol,
-                        c.peak_unrealized_pnl_vnd / 1_000_000.0,
-                        c.realized_net_pnl_vnd / 1_000_000.0
-                    )
+                    if c.status == "open" || c.exit_date.is_none() {
+                        format!(
+                            "{} (đỉnh lãi nổi +{:.1}tr -> đang nắm giữ {:.1}tr tính đến {})",
+                            c.symbol,
+                            c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                            c.realized_net_pnl_vnd / 1_000_000.0,
+                            as_of
+                        )
+                    } else {
+                        format!(
+                            "{} (đỉnh lãi nổi +{:.1}tr -> kết thúc {:.1}tr)",
+                            c.symbol,
+                            c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                            c.realized_net_pnl_vnd / 1_000_000.0
+                        )
+                    }
                 })
                 .collect();
             let md = format!(
@@ -3090,17 +3333,22 @@ impl SumiAgentMemoryStore {
             if !seen_sym_tags.insert(dedup_k) {
                 continue;
             }
+            let is_open_camp = c.status == "open" || c.exit_date.is_none();
+            let span_lbl = if is_open_camp {
+                format!("mở ngày {}, đang nắm giữ tính đến {}", c.entry_date, as_of)
+            } else {
+                format!("mở ngày {}", c.entry_date)
+            };
             let md = format!(
-                "Cách ly thống kê Nukida tại {} (mở ngày {}): Chiến dịch lãi +{:.2} triệu VND nhưng điểm vào nằm trong vùng Nút 6-7 tái phân phối / dưới biên VP60 VAL. Đây là kết quả may mắn sai quy tắc, tuyệt đối không dùng làm mẫu hình chuẩn để lặp lại.",
+                "Cách ly thống kê Nukida tại {} ({span_lbl}): Chiến dịch lãi +{:.2} triệu VND nhưng điểm vào nằm trong vùng Nút 6-7 tái phân phối / dưới biên VP60 VAL. Đây là kết quả may mắn sai quy tắc, tuyệt đối không dùng làm mẫu hình chuẩn để lặp lại.",
                 canon,
-                c.entry_date,
                 c.realized_net_pnl_vnd / 1_000_000.0
             );
-            let res_dt = c
-                .exit_date
-                .as_deref()
-                .unwrap_or(c.entry_date.as_str())
-                .to_owned();
+            let res_dt = if is_open_camp {
+                as_of.to_owned()
+            } else {
+                c.exit_date.as_deref().unwrap_or(as_of).to_owned()
+            };
             push_lesson(
                 format!(
                     "forensic_v4_sym_{}_lucky_quarantine",
@@ -3121,7 +3369,9 @@ impl SumiAgentMemoryStore {
             .filter(|c| {
                 !c.is_administrative_seeded
                     && !c.is_lucky_quarantine_win
-                    && (c.is_round_trip_giveback || c.realized_net_pnl_vnd <= -15_000_000.0)
+                    && (c.is_round_trip_giveback
+                        || c.realized_net_pnl_vnd <= -15_000_000.0
+                        || (c.status == "open" && c.open_unrealized_pnl_vnd <= -15_000_000.0))
             })
             .collect();
         sym_candidates.sort_by(|a, b| {
@@ -3136,47 +3386,92 @@ impl SumiAgentMemoryStore {
             } else {
                 format!("HOSE:{}", c.symbol.to_ascii_uppercase())
             };
+            let is_open_camp = c.status == "open" || c.exit_date.is_none();
             let (ptag, md) = if c.is_round_trip_giveback {
-                (
-                    "forensic_v4_symbol_round_trip",
-                    format!(
-                        "Vết xe đổ tàu lượn tại {} ({} -> {}): Chiến dịch từng đạt lãi nổi nhân quả +{:.1}% (+{:.2} triệu VND) nhưng không dời điểm bảo vệ hòa vốn +0.6% ở mốc +12%, dẫn tới đảo chiều lỗ ròng {:.2} triệu VND.",
-                        canon,
-                        c.entry_date,
-                        c.exit_date.as_deref().unwrap_or(as_of),
-                        c.mfe_pct,
-                        c.peak_unrealized_pnl_vnd / 1_000_000.0,
-                        c.realized_net_pnl_vnd / 1_000_000.0
-                    ),
-                )
+                if is_open_camp {
+                    (
+                        "forensic_v4_symbol_round_trip",
+                        format!(
+                            "Vết xe đổ tàu lượn tại {} (mở ngày {}, đang nắm giữ tính đến {}): Chiến dịch từng đạt lãi nổi nhân quả +{:.1}% (+{:.2} triệu VND) nhưng không dời điểm bảo vệ hòa vốn +0.6% ở mốc +12%, hiện lô đang giữ ghi nhận {:.2} triệu VND (tổng ròng {:.2} triệu VND).",
+                            canon,
+                            c.entry_date,
+                            as_of,
+                            c.mfe_pct,
+                            c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                            c.open_unrealized_pnl_vnd / 1_000_000.0,
+                            c.realized_net_pnl_vnd / 1_000_000.0
+                        ),
+                    )
+                } else {
+                    (
+                        "forensic_v4_symbol_round_trip",
+                        format!(
+                            "Vết xe đổ tàu lượn tại {} ({} -> {}): Chiến dịch từng đạt lãi nổi nhân quả +{:.1}% (+{:.2} triệu VND) nhưng không dời điểm bảo vệ hòa vốn +0.6% ở mốc +12%, dẫn tới đảo chiều lỗ ròng {:.2} triệu VND.",
+                            canon,
+                            c.entry_date,
+                            c.exit_date.as_deref().unwrap_or(as_of),
+                            c.mfe_pct,
+                            c.peak_unrealized_pnl_vnd / 1_000_000.0,
+                            c.realized_net_pnl_vnd / 1_000_000.0
+                        ),
+                    )
+                }
             } else {
                 let codes: Vec<&str> = c.mistake_codes.iter().map(|m| m.short_code()).collect();
-                (
-                    "forensic_v4_symbol_loss_mirror",
-                    format!(
-                        "Tiền sử thua lỗ tại {} (mở ngày {}, đóng ngày {}): Lỗ ròng {:.2} triệu VND ({:.1}%), ghi nhận lỗi {}. Kiểm tra kỹ cấu trúc Keylevel, tường cung VP60 HVN và kỷ luật chặn lỗ -6.0% trước khi mở vị thế mới.",
-                        canon,
-                        c.entry_date,
-                        c.exit_date.as_deref().unwrap_or(as_of),
-                        c.realized_net_pnl_vnd / 1_000_000.0,
-                        c.realized_return_pct,
-                        if codes.is_empty() {
-                            "quản trị rủi ro".to_owned()
-                        } else {
-                            codes.join(", ")
-                        }
-                    ),
-                )
+                let code_str = if codes.is_empty() {
+                    "quản trị rủi ro".to_owned()
+                } else {
+                    codes.join(", ")
+                };
+                if is_open_camp {
+                    let open_pnl_clause = if c.realized_partial_pnl_vnd.abs() > 1_000.0
+                        || c.cash_dividends_vnd > 1_000.0
+                    {
+                        format!(
+                            "Đã chốt từng phần {:+.2} triệu VND (cổ tức tiền mặt +{:.2} triệu VND), riêng lô còn nắm giữ đang âm tạm tính {:.2} triệu VND (tổng ròng {:+.2} triệu VND)",
+                            c.realized_partial_pnl_vnd / 1_000_000.0,
+                            c.cash_dividends_vnd / 1_000_000.0,
+                            c.open_unrealized_pnl_vnd / 1_000_000.0,
+                            c.realized_net_pnl_vnd / 1_000_000.0
+                        )
+                    } else {
+                        format!(
+                            "Lô đang nắm giữ âm tạm tính {:.2} triệu VND ({:.1}%)",
+                            c.open_unrealized_pnl_vnd.min(c.realized_net_pnl_vnd) / 1_000_000.0,
+                            c.realized_return_pct
+                        )
+                    };
+                    (
+                        "forensic_v4_symbol_loss_mirror",
+                        format!(
+                            "Tiền sử thua lỗ tại {} (mở ngày {}, đang nắm giữ tính đến {}): {}, ghi nhận lỗi {}. Kiểm tra kỹ cấu trúc Keylevel, tường cung VP60 HVN và kỷ luật chặn lỗ -6.0% trước khi mở vị thế mới.",
+                            canon, c.entry_date, as_of, open_pnl_clause, code_str
+                        ),
+                    )
+                } else {
+                    (
+                        "forensic_v4_symbol_loss_mirror",
+                        format!(
+                            "Tiền sử thua lỗ tại {} (mở ngày {}, đóng ngày {}): Lỗ ròng {:.2} triệu VND ({:.1}%), ghi nhận lỗi {}. Kiểm tra kỹ cấu trúc Keylevel, tường cung VP60 HVN và kỷ luật chặn lỗ -6.0% trước khi mở vị thế mới.",
+                            canon,
+                            c.entry_date,
+                            c.exit_date.as_deref().unwrap_or(as_of),
+                            c.realized_net_pnl_vnd / 1_000_000.0,
+                            c.realized_return_pct,
+                            code_str
+                        ),
+                    )
+                }
             };
             let dedup_k = format!("{canon}:{ptag}");
             if !seen_sym_tags.insert(dedup_k) {
                 continue;
             }
-            let res_dt = c
-                .exit_date
-                .as_deref()
-                .unwrap_or(c.entry_date.as_str())
-                .to_owned();
+            let res_dt = if is_open_camp {
+                as_of.to_owned()
+            } else {
+                c.exit_date.as_deref().unwrap_or(as_of).to_owned()
+            };
             push_lesson(
                 format!(
                     "forensic_v4_sym_{}_{}",
@@ -4797,6 +5092,260 @@ mod tests {
                 .iter()
                 .any(|w| w.short_code == "M02"),
             "Open Air > +8.5% SMA20 must still trigger M02!"
+        );
+    }
+
+    #[test]
+    fn v432_borrowed_yumeko_nav_cash_sync_4tier_shield_t2_lock_stale_candle_and_pit_open_lessons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain");
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+
+        // Seed VNINDEX up to `2026-12-23`, while SSI lags at `2026-12-18`
+        let vni_sk = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let ssi_sk = SymbolKey::new("HOSE", "SSI").unwrap();
+        let start_d = days_from_civil(2026, 10, 15);
+        let d_1218 = days_from_civil(2026, 12, 18);
+        let d_1223 = days_from_civil(2026, 12, 23);
+
+        let vni_bars: Vec<OhlcvBar> = (start_d..=d_1223)
+            .map(|d| {
+                OhlcvBar::new(
+                    d * 86_400_000,
+                    1_250.0,
+                    1_258.0,
+                    1_246.0,
+                    1_255.0,
+                    500_000_000.0,
+                )
+            })
+            .collect();
+        let ssi_bars: Vec<OhlcvBar> = (start_d..=d_1218)
+            .map(|d| {
+                OhlcvBar::new(
+                    d * 86_400_000,
+                    26_000.0,
+                    26_400.0,
+                    25_800.0,
+                    26_100.0,
+                    2_000_000.0,
+                )
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&vni_sk, Interval::D1, adj),
+                &vni_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+            mkt.upsert_bars(
+                &SeriesKey::new(&ssi_sk, Interval::D1, adj),
+                &ssi_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        // Seed older Sumi workspace (`2026-12-15`, stale NAV = `795.91M`, stale cash = `82.72M`)
+        let mut stale_ws = sample_workspace("rev_v432_stale");
+        stale_ws.as_of = "2026-12-15".to_owned();
+        stale_ws.nav_vnd = 795_910_000.0;
+        stale_ws.cash_vnd = 82_720_000.0;
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: stale_ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // Seed fresher sibling `yumeko-app.sqlite` (`2026-12-23`, NAV = `787.39M`, cash = `74.20M`)
+        // including:
+        // - `VCB`: 159.21M = `20.22% NAV` (> 20% cap -> `ACTION_OVERWEIGHT_TRIM`)
+        // - `SSI`: lagging candle `2026-12-18 < 2026-12-23` + `sellable_qty = 0` (`locked_t2_qty = 4000`) underwater -10% -> `ACTION_HOLD_OR_T2_LOCKED` (NO equity cut!)
+        // - `MBB`: +18% profit -> `ACTION_PROFIT_LOCK`
+        let sib_yumeko = tmp.path().join("yumeko-app.sqlite");
+        {
+            let yc = rusqlite::Connection::open(&sib_yumeko).unwrap();
+            yc.execute_batch(
+                "CREATE TABLE personal_portfolio_snapshots (
+                    owner_id TEXT NOT NULL,
+                    requested_as_of TEXT NOT NULL,
+                    effective_as_of TEXT NOT NULL,
+                    endpoints_json TEXT NOT NULL,
+                    portfolio_json TEXT NOT NULL,
+                    snapshot_sha256 TEXT NOT NULL,
+                    stored_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let pval = serde_json::json!({
+                "summary": {
+                    "portfolio_snapshot": {
+                        "nav": "787390000.00",
+                        "cash_balance": "74200000.00"
+                    }
+                },
+                "audited_holdings": [
+                    {
+                        "symbol": "VCB",
+                        "quantity": "2000",
+                        "sellable_qty": "2000",
+                        "locked_t2_qty": "0",
+                        "avg_cost": "66600.00",
+                        "current_price": "79605.00",
+                        "current_value": "159210000.00"
+                    },
+                    {
+                        "symbol": "SSI",
+                        "quantity": "4000",
+                        "sellable_qty": "0",
+                        "locked_t2_qty": "4000",
+                        "avg_cost": "29000.00",
+                        "current_price": "26100.00",
+                        "current_value": "104400000.00"
+                    },
+                    {
+                        "symbol": "MBB",
+                        "quantity": "5000",
+                        "sellable_qty": "5000",
+                        "locked_t2_qty": "0",
+                        "avg_cost": "20000.00",
+                        "current_price": "23600.00",
+                        "current_value": "118000000.00"
+                    }
+                ]
+            });
+            yc.execute(
+                "INSERT INTO personal_portfolio_snapshots VALUES ('o1', '2026-12-23', '2026-12-23', '{}', ?1, 'sha', '2026-12-23T09:05:00Z')",
+                rusqlite::params![serde_json::to_string(&pval).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let shield = mem
+            .evaluate_personal_holding_shield(Some(&mkt), "2026-12-23")
+            .unwrap();
+        assert!(shield.borrowed_from_yumeko_vault);
+        assert!(
+            (shield.nav_vnd - 787_390_000.0).abs() < 1.0,
+            "borrowed_from_yumeko MUST sync exact NAV (787.39M), got {}",
+            shield.nav_vnd
+        );
+        assert!(
+            (shield.cash_vnd - 74_200_000.0).abs() < 1.0,
+            "borrowed_from_yumeko MUST sync exact Cash (74.20M), got {}",
+            shield.cash_vnd
+        );
+
+        let vcb = shield.holdings.iter().find(|h| h.symbol == "VCB").unwrap();
+        assert!(
+            (vcb.nav_weight_pct - 20.22).abs() < 0.02,
+            "VCB weight must reflect 20.22% of 787.39M, got {}",
+            vcb.nav_weight_pct
+        );
+        assert!(vcb.exceeds_max_weight_cap);
+        assert_eq!(vcb.action_tier, "ACTION_OVERWEIGHT_TRIM");
+
+        let ssi = shield.holdings.iter().find(|h| h.symbol == "SSI").unwrap();
+        assert_eq!(ssi.action_tier, "ACTION_HOLD_OR_T2_LOCKED");
+        assert_ne!(
+            ssi.shield_stance, "VI_PHAM_SL_CAT_1_2",
+            "T+2.5 locked holding (sellable_qty == 0) must NEVER emit impossible equity SL cut!"
+        );
+        assert!(ssi.shield_note_vi.contains("VN30F1M"));
+        assert_eq!(ssi.latest_candle_date.as_deref(), Some("2026-12-18"));
+        assert!(
+            ssi.candle_lags_vnindex,
+            "SSI at 2026-12-18 must flag candle_lags_vnindex against VNINDEX 2026-12-23"
+        );
+        assert_eq!(
+            shield.urgent_alert_count, 0,
+            "No sellable Tier-1 breach exists, so urgent_alert_count must remain 0"
+        );
+
+        let mbb = shield.holdings.iter().find(|h| h.symbol == "MBB").unwrap();
+        assert_eq!(mbb.action_tier, "ACTION_PROFIT_LOCK");
+
+        // Verify `distill_forensic_v4_lessons` for an `open` campaign:
+        // - never says `"đóng ngày"`, says `"đang nắm giữ tính đến 2026-12-23"`
+        // - stamps `resolved_date == "2026-12-23"` so historical PIT query `2024-06-01` sees 0 backward leak!
+        let mut fake_rep = mem
+            .compute_personal_forensics(None, None, "2026-12-23", false)
+            .unwrap();
+        fake_rep.campaigns = vec![sumi_core::forensics::RealTradeCampaign {
+            campaign_id: "open_fpt_2022".to_owned(),
+            symbol: "FPT".to_owned(),
+            canonical_ticker: "HOSE:FPT".to_owned(),
+            status: "open".to_owned(),
+            entry_date: "2022-07-19".to_owned(),
+            exit_date: None,
+            realized_partial_pnl_vnd: 193_500_000.0,
+            cash_dividends_vnd: 4_800_000.0,
+            open_unrealized_pnl_vnd: -26_400_000.0,
+            realized_net_pnl_vnd: 171_900_000.0,
+            mistake_codes: vec![PersonalMistakeCode::M04BagholdingNoSl],
+            ..sumi_core::forensics::RealTradeCampaign::default()
+        }];
+        mem.distill_forensic_v4_lessons(&fake_rep, "2026-12-23");
+        let past_recall = mem
+            .recall_pit_memory(Some("HOSE:FPT"), "2024-06-01", 10)
+            .unwrap();
+        assert!(
+            past_recall
+                .lessons
+                .iter()
+                .all(|l| l.lesson_id != "forensic_v4_sym_fpt_loss_mirror"),
+            "Open campaign MTM lesson from 2026-12-23 MUST NOT leak backward into 2024-06-01 PIT recall!"
+        );
+        let live_recall = mem
+            .recall_pit_memory(Some("HOSE:FPT"), "2026-12-23", 10)
+            .unwrap();
+        let fpt_les = live_recall
+            .lessons
+            .iter()
+            .find(|l| l.lesson_id == "forensic_v4_sym_fpt_loss_mirror")
+            .expect("Open FPT lesson must pass FinancialSkillsGuard and recall at as_of");
+        assert_eq!(fpt_les.resolved_date, "2026-12-23");
+        assert!(
+            fpt_les
+                .lesson_markdown
+                .contains("đang nắm giữ tính đến 2026-12-23")
+        );
+        assert!(!fpt_les.lesson_markdown.contains("đóng ngày"));
+
+        // Verify `evaluate_pretrade_guard_for_symbol_with_overrides` on `HNX:VN30F1!` at `1,345.0`
+        // and invalid polarity user SL (`sl >= entry`) + `entry >= hvn` open-air symmetry:
+        let fut_guard = mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HNX:VN30F1!",
+                "BUY",
+                Some(1_345.0),
+                Some(1_360.0), // invalid polarity SL >= entry on BUY must be ignored cleanly
+                Some(1_375.0),
+                Some(2.0),
+                "2/3",
+                false,
+                "2026-12-23",
+                false,
+                &PreTradeGuardOverridesDto::default(),
+            )
+            .unwrap();
+        assert!(
+            !fut_guard
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M08"),
+            "VN30F1! in personal_store pretrade guard must never fire M08!"
         );
     }
 }

@@ -361,18 +361,27 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
-        let (live_ceiling, live_guard_alert, _) =
-            sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
-                st_ro.as_ref(),
-                Some(&eff_as_of),
-            );
-        let eff_ceiling = query
+        let clean_ceiling_opt = query
             .nine_ball_ceiling
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(live_ceiling.as_str());
-        let eff_guard_alert = query.guard_change_alert.unwrap_or(live_guard_alert);
+            .filter(|s| !s.is_empty());
+        let (eff_ceiling_owned, eff_guard_alert) =
+            if let (Some(c), Some(ga)) = (clean_ceiling_opt, query.guard_change_alert) {
+                (c.to_owned(), ga)
+            } else {
+                let (live_ceiling, live_guard_alert, _) =
+                    sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
+                        st_ro.as_ref(),
+                        Some(&eff_as_of),
+                    );
+                (
+                    clean_ceiling_opt
+                        .unwrap_or(live_ceiling.as_str())
+                        .to_owned(),
+                    query.guard_change_alert.unwrap_or(live_guard_alert),
+                )
+            };
         let bridge = YumekoReadOnlyBridge::discover_default();
         let overrides = PreTradeGuardOverridesDto {
             account_equity_vnd: query.account_equity_vnd,
@@ -388,7 +397,7 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             query.stop_loss,
             query.target_price,
             query.quantity,
-            eff_ceiling,
+            &eff_ceiling_owned,
             eff_guard_alert,
             &eff_as_of,
             allow_cache_write,
@@ -478,14 +487,27 @@ pub async fn companion_get_routine_status_cmd(
             now_ms
         };
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
-        let (live_ceiling, live_guard_alert, _) =
-            sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(st_ro.as_ref(), Some(&as_of));
-        let eff_ceiling = nine_ball_ceiling
+        let clean_ceiling_opt = nine_ball_ceiling
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(live_ceiling.as_str());
-        let eff_guard_alert = guard_change_alert.unwrap_or(live_guard_alert);
+            .filter(|s| !s.is_empty());
+        let (eff_ceiling_owned, eff_guard_alert) =
+            if let (Some(c), Some(ga)) = (clean_ceiling_opt, guard_change_alert) {
+                (c.to_owned(), ga)
+            } else {
+                let (live_ceiling, live_guard_alert, _) =
+                    sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
+                        st_ro.as_ref(),
+                        Some(&as_of),
+                    );
+                (
+                    clean_ceiling_opt
+                        .unwrap_or(live_ceiling.as_str())
+                        .to_owned(),
+                    guard_change_alert.unwrap_or(live_guard_alert),
+                )
+            };
+        let eff_ceiling = eff_ceiling_owned.as_str();
         let shield_alerts = mem
             .evaluate_personal_holding_shield(st_ro.as_ref(), &as_of)
             .map_or(0, |s| s.urgent_alert_count);
@@ -665,28 +687,34 @@ pub fn companion_list_guides_cmd() -> Vec<CompanionGuideChapterDto> {
     list_embedded_guides()
 }
 
+fn read_weekly_scenario_plan_for_guard(
+    bridge: &YumekoReadOnlyBridge,
+    sumi_data_dir: &std::path::Path,
+    as_of: Option<&str>,
+    guard: &CompanionReplayGuardrail,
+) -> DesktopResult<Option<sumi_yumeko_bridge::WeeklyScenarioPlanV1>> {
+    if guard.blind_locked {
+        return Ok(None);
+    }
+    let eff_as_of = resolve_replay_clamped_as_of(as_of, guard);
+    bridge
+        .read_active_weekly_scenario_plan_with_sumi_dir_as_of(Some(&eff_as_of), Some(sumi_data_dir))
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+}
+
 #[tauri::command]
 pub async fn companion_get_weekly_scenario_plan_cmd(
     state: State<'_, AppState>,
     as_of: Option<String>,
 ) -> DesktopResult<Option<sumi_yumeko_bridge::WeeklyScenarioPlanV1>> {
+    let guard = inspect_companion_replay_guardrail(&state).await;
+    if guard.blind_locked {
+        return Ok(None);
+    }
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let eff_as_of = as_of
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                utc_ms_to_ict_datetime(Utc::now().timestamp_millis())
-                    .date_naive()
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
         let bridge = YumekoReadOnlyBridge::discover_default();
-        bridge
-            .read_active_weekly_scenario_plan_with_sumi_dir_as_of(Some(&eff_as_of), Some(&data_dir))
-            .map_err(|e| DesktopError::Internal(e.to_string()))
+        read_weekly_scenario_plan_for_guard(&bridge, &data_dir, as_of.as_deref(), &guard)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
@@ -798,5 +826,102 @@ mod tests {
         assert_eq!(dto.account_equity_vnd, Some(2_000_000_000.0));
         assert_eq!(dto.max_position_pct, Some(25.0));
         assert_eq!(dto.price_plane.as_deref(), Some("splits"));
+    }
+
+    #[test]
+    fn v432_weekly_scenario_plan_enforces_blind_lock_and_replay_cursor_pit_clamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
+
+        // Seed two SHA-256-valid weekly plan files in `tmp/weekly_scenario_plans/`
+        let plans_dir = tmp.path().join("weekly_scenario_plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let mk_branch = |code: &str, forbid_bo: bool| sumi_yumeko_bridge::WeeklyScenarioBranchV1 {
+            scenario_code: code.to_owned(),
+            badge_vi: code.to_owned(),
+            vnindex_trigger_vi: "VNI".to_owned(),
+            vnindex_floor: None,
+            vnindex_ceiling: None,
+            tm_ts_mbz_trigger_vi: "MB20".to_owned(),
+            max_equity_exposure_pct: 50.0,
+            max_slots: 3,
+            forbid_breakout_entries: forbid_bo,
+            focus_symbols: Vec::new(),
+            sector_rotations: Vec::new(),
+            vn30f1m_t2_hedge: sumi_yumeko_bridge::WeeklyVn30f1mHedgePlanV1 {
+                locked_t2_notional_vnd: 0.0,
+                portfolio_beta: 1.0,
+                vn30f1m_ref_points: 1_350.0,
+                hedge_coverage_ratio_min: 0.3,
+                hedge_coverage_ratio_max: 0.5,
+                recommended_short_contracts_min: 0,
+                recommended_short_contracts_max: 0,
+                trigger_and_unwind_rule_vi: "0".to_owned(),
+            },
+            action_playbook_vi: "OK".to_owned(),
+        };
+        for (wid, dt, title) in [
+            ("2026-W49", "2026-12-04", "Kế hoạch Tuần 49"),
+            ("2026-W52", "2026-12-22", "Kế hoạch Tuần 52"),
+        ] {
+            let mut plan = sumi_yumeko_bridge::WeeklyScenarioPlanV1 {
+                schema_version: sumi_yumeko_bridge::WEEKLY_SCENARIO_PLAN_SCHEMA_V1.to_owned(),
+                week_id: wid.to_owned(),
+                as_of: dt.to_owned(),
+                status: "sealed".to_owned(),
+                active_scenario_code: "bull".to_owned(),
+                title_vi: title.to_owned(),
+                gate_summary_vi: String::new(),
+                scenarios: vec![
+                    mk_branch("bull", false),
+                    mk_branch("sideway_box", true),
+                    mk_branch("risk_off", true),
+                ],
+                prior_week_adherence: None,
+                source_device_id: "test_dev".to_owned(),
+                updated_at_utc: format!("{dt}T08:00:00Z"),
+                sealed_at_utc: Some(format!("{dt}T08:00:00Z")),
+                plan_sha256: String::new(),
+            };
+            plan.plan_sha256 = plan.compute_canonical_plan_sha256().unwrap();
+            std::fs::write(
+                plans_dir.join(format!("{wid}.json")),
+                serde_json::to_vec(&plan).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // 1. Blind-Drill locked -> MUST return `None` (`0` spoiler leak)
+        let blind_guard = CompanionReplayGuardrail {
+            blind_locked: true,
+            replay_active: true,
+            replay_cursor_ict_ymd: Some("2026-12-23".to_owned()),
+        };
+        assert!(
+            read_weekly_scenario_plan_for_guard(
+                &bridge,
+                tmp.path(),
+                Some("2026-12-23"),
+                &blind_guard
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 2. Bar Replay at `2026-12-10` -> even if caller requests `2026-12-23` (or `None`), MUST clamp to `<= 2026-12-10` (`2026-W49`)!
+        let replay_guard = CompanionReplayGuardrail {
+            blind_locked: false,
+            replay_active: true,
+            replay_cursor_ict_ymd: Some("2026-12-10".to_owned()),
+        };
+        let clamped = read_weekly_scenario_plan_for_guard(
+            &bridge,
+            tmp.path(),
+            Some("2026-12-23"),
+            &replay_guard,
+        )
+        .unwrap()
+        .expect("Should resolve 2026-W49 <= 2026-12-10");
+        assert_eq!(clamped.week_id, "2026-W49");
     }
 }

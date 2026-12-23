@@ -1644,6 +1644,8 @@ mod tests {
                 weight_pct: 18.0,
                 days_held: Some(2),
                 sector: Some("Công nghệ".to_owned()),
+                portfolio_nav_vnd: None,
+                portfolio_cash_vnd: None,
             }),
             dm01_yumeko_watchlist: None,
             episodic_theses: Vec::new(),

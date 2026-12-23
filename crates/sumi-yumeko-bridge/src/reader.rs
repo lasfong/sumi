@@ -173,6 +173,10 @@ pub struct Dm01HoldingDto {
     pub weight_pct: f64,
     pub days_held: Option<i64>,
     pub sector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_nav_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portfolio_cash_vnd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3109,6 +3113,15 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
     };
 
     let req_as_of = as_of.unwrap_or(&eff_as_of).to_owned();
+    let is_live_ws_cut = as_of.is_none_or(|cut| cut >= ws.as_of.as_str());
+    let ws_nav_opt =
+        (is_live_ws_cut && ws.nav_vnd.is_finite() && ws.nav_vnd > 0.0).then_some(ws.nav_vnd);
+    let ws_cash_opt = (is_live_ws_cut
+        && ws.nav_vnd.is_finite()
+        && ws.nav_vnd > 0.0
+        && ws.cash_vnd.is_finite()
+        && ws.cash_vnd >= 0.0)
+        .then_some(ws.cash_vnd);
     let mapped: Vec<(String, Dm01HoldingDto)> = items
         .into_iter()
         .filter(|h| h.quantity > 1e-6)
@@ -3133,6 +3146,8 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
                 weight_pct: h.nav_weight_pct.unwrap_or(0.0),
                 days_held: None,
                 sector: None,
+                portfolio_nav_vnd: ws_nav_opt,
+                portfolio_cash_vnd: ws_cash_opt,
             };
             (sym, dto)
         })
@@ -3147,14 +3162,64 @@ fn load_dm01_all_holdings(
     if !table_exists(conn, "personal_portfolio_snapshots")? {
         return Ok(None);
     }
-    let row: Option<(String, String, String, String)> = if let Some(cut) = as_of {
+    let has_envelope_cols = table_has_column(conn, "personal_portfolio_snapshots", "owner_id")
+        && table_has_column(conn, "personal_portfolio_snapshots", "endpoints_json");
+
+    type Dm01SnapshotRow = (
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    );
+    let row: Option<Dm01SnapshotRow> = if has_envelope_cols {
+        if let Some(cut) = as_of {
+            conn.query_row(
+                "SELECT owner_id, requested_as_of, effective_as_of, endpoints_json, portfolio_json, snapshot_sha256
+                 FROM personal_portfolio_snapshots
+                 WHERE effective_as_of <= ?1
+                 ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
+                params![cut],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT owner_id, requested_as_of, effective_as_of, endpoints_json, portfolio_json, snapshot_sha256
+                 FROM personal_portfolio_snapshots
+                 ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .ok()
+        }
+    } else if let Some(cut) = as_of {
         conn.query_row(
             "SELECT requested_as_of, effective_as_of, portfolio_json, snapshot_sha256
              FROM personal_portfolio_snapshots
              WHERE effective_as_of <= ?1
              ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
             params![cut],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((None, r.get(0)?, r.get(1)?, None, r.get(2)?, r.get(3)?)),
         )
         .ok()
     } else {
@@ -3163,22 +3228,84 @@ fn load_dm01_all_holdings(
              FROM personal_portfolio_snapshots
              ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((None, r.get(0)?, r.get(1)?, None, r.get(2)?, r.get(3)?)),
         )
         .ok()
     };
 
-    let Some((req_as_of, eff_as_of, port_json, expected_sha)) = row else {
+    let Some((owner_id_opt, req_as_of, eff_as_of, endpoints_json_opt, port_json, expected_sha)) =
+        row
+    else {
         return Ok(None);
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&port_json) else {
         return Ok(None);
     };
-    let sha_ok = expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&parsed))
+    let envelope_sha_ok = if let (Some(owner_id), Some(ep_raw)) =
+        (owner_id_opt.as_deref(), endpoints_json_opt.as_deref())
+        && let Ok(endpoints_val) = serde_json::from_str::<Value>(ep_raw)
+    {
+        let envelope = serde_json::json!({
+            "owner_id": owner_id,
+            "requested_as_of": req_as_of,
+            "endpoint_responses": endpoints_val,
+            "portfolio": parsed,
+        });
+        expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&envelope))
+    } else {
+        false
+    };
+    let sha_ok = envelope_sha_ok
+        || expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&parsed))
         || expected_sha.eq_ignore_ascii_case(&sha256_str_hex(&port_json));
 
-    let holdings_opt = parsed
+    let root = parsed.get("data").unwrap_or(&parsed);
+    let summary_obj = root.get("summary").or_else(|| parsed.get("summary"));
+    let port_snap_obj = summary_obj.and_then(|s| s.get("portfolio_snapshot"));
+    let snap_nav_vnd = parse_json_f64_or_decimal_str(
+        port_snap_obj
+            .and_then(|ps| ps.get("nav").or_else(|| ps.get("nav_vnd")))
+            .or_else(|| summary_obj.and_then(|s| s.get("nav").or_else(|| s.get("nav_vnd"))))
+            .or_else(|| root.get("nav").or_else(|| root.get("nav_vnd")))
+            .or_else(|| parsed.get("nav").or_else(|| parsed.get("nav_vnd"))),
+    )
+    .filter(|v| v.is_finite() && *v > 0.0);
+    let snap_cash_vnd = parse_json_f64_or_decimal_str(
+        port_snap_obj
+            .and_then(|ps| {
+                ps.get("cash_balance")
+                    .or_else(|| ps.get("cash_value"))
+                    .or_else(|| ps.get("cash"))
+                    .or_else(|| ps.get("cash_vnd"))
+            })
+            .or_else(|| {
+                summary_obj.and_then(|s| {
+                    s.get("cash_balance")
+                        .or_else(|| s.get("cash_value"))
+                        .or_else(|| s.get("cash"))
+                        .or_else(|| s.get("cash_vnd"))
+                })
+            })
+            .or_else(|| {
+                root.get("cash_balance")
+                    .or_else(|| root.get("cash_value"))
+                    .or_else(|| root.get("cash"))
+                    .or_else(|| root.get("cash_vnd"))
+            })
+            .or_else(|| {
+                parsed
+                    .get("cash_balance")
+                    .or_else(|| parsed.get("cash_value"))
+                    .or_else(|| parsed.get("cash"))
+                    .or_else(|| parsed.get("cash_vnd"))
+            }),
+    )
+    .filter(|v| v.is_finite() && *v >= 0.0);
+
+    let holdings_opt = root
         .get("audited_holdings")
+        .or_else(|| root.get("holdings"))
+        .or_else(|| parsed.get("audited_holdings"))
         .or_else(|| parsed.get("holdings"))
         .and_then(Value::as_array);
     let Some(holdings) = holdings_opt else {
@@ -3208,13 +3335,27 @@ fn load_dm01_all_holdings(
             h.get("current_value").or_else(|| h.get("market_value_vnd")),
         )
         .unwrap_or(qty * current_price_vnd);
-        let unrealized_pnl_vnd =
-            parse_json_f64_or_decimal_str(h.get("unrealized_pnl")).unwrap_or(0.0);
-        let unrealized_pnl_pct =
-            parse_json_f64_or_decimal_str(h.get("unrealized_pnl_pct")).unwrap_or(0.0);
-        let weight_pct =
+        let unrealized_pnl_vnd = parse_json_f64_or_decimal_str(
+            h.get("unrealized_pnl")
+                .or_else(|| h.get("unrealized_pnl_vnd")),
+        )
+        .unwrap_or((current_price_vnd - avg_cost_vnd) * qty);
+        let unrealized_pnl_pct = parse_json_f64_or_decimal_str(h.get("unrealized_pnl_pct"))
+            .unwrap_or_else(|| {
+                if avg_cost_vnd > 0.0 && current_price_vnd > 0.0 {
+                    ((current_price_vnd - avg_cost_vnd) / avg_cost_vnd) * 100.0
+                } else {
+                    0.0
+                }
+            });
+        let weight_pct = if let Some(nav_v) = snap_nav_vnd
+            && nav_v > 0.0
+        {
+            (current_value_vnd / nav_v) * 100.0
+        } else {
             parse_json_f64_or_decimal_str(h.get("weight_pct").or_else(|| h.get("nav_weight_pct")))
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+        };
         let days_held = h.get("days_held").and_then(|v| {
             v.as_i64()
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
@@ -3245,6 +3386,8 @@ fn load_dm01_all_holdings(
                     .get("sector")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                portfolio_nav_vnd: snap_nav_vnd,
+                portfolio_cash_vnd: snap_cash_vnd,
             },
         ));
     }
@@ -4431,5 +4574,87 @@ mod tests {
             .unwrap()
             .expect("VCB holding on May 10");
         assert_eq!(vcb_may10.sleeve_style.as_deref(), Some("value"));
+    }
+
+    #[test]
+    fn v432_dm01_verifies_yumeko_4field_canonical_sha256_and_computes_weight_over_total_nav() {
+        let dir = tempfile::tempdir().unwrap();
+        let yumeko_path = dir.path().join("yumeko-app.sqlite");
+        {
+            let yc = Connection::open(&yumeko_path).unwrap();
+            yc.execute_batch(
+                "CREATE TABLE personal_portfolio_snapshots (
+                    owner_id TEXT NOT NULL,
+                    requested_as_of TEXT NOT NULL,
+                    effective_as_of TEXT NOT NULL,
+                    endpoints_json TEXT NOT NULL,
+                    portfolio_json TEXT NOT NULL,
+                    snapshot_sha256 TEXT NOT NULL,
+                    stored_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+
+            let portfolio_val = serde_json::json!({
+                "summary": {
+                    "portfolio_snapshot": {
+                        "nav": "787390000.00",
+                        "cash_balance": "74200000.00"
+                    }
+                },
+                "audited_holdings": [
+                    {
+                        "symbol": "VCB",
+                        "quantity": "2000",
+                        "avg_cost": "66600.00",
+                        "current_price": "79605.00",
+                        "current_value": "159210000.00",
+                        "weight_pct": "22.32"
+                    }
+                ]
+            });
+            let endpoints_val = serde_json::json!({
+                "/personal/v1/portfolio": {"status": 200}
+            });
+            let envelope = serde_json::json!({
+                "owner_id": "owner_1",
+                "requested_as_of": "2026-12-23",
+                "endpoint_responses": endpoints_val,
+                "portfolio": portfolio_val,
+            });
+            let sha = canonical_sha256_value(&envelope);
+
+            yc.execute(
+                "INSERT INTO personal_portfolio_snapshots VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "owner_1",
+                    "2026-12-23",
+                    "2026-12-23",
+                    serde_json::to_string(&endpoints_val).unwrap(),
+                    serde_json::to_string(&portfolio_val).unwrap(),
+                    sha,
+                    "2026-12-23T09:05:00Z"
+                ],
+            )
+            .unwrap();
+        }
+
+        let bridge = YumekoReadOnlyBridge::new(yumeko_path, None);
+        let vcb = bridge
+            .read_unified_symbol_holding_as_of("HOSE:VCB", Some("2026-12-23"))
+            .unwrap()
+            .expect("VCB holding");
+        assert!(
+            vcb.sha256_verified,
+            "4-field canonical envelope SHA-256 MUST verify true"
+        );
+        assert_eq!(vcb.portfolio_nav_vnd, Some(787_390_000.0));
+        assert_eq!(vcb.portfolio_cash_vnd, Some(74_200_000.0));
+        let expected_weight = (159_210_000.0 / 787_390_000.0) * 100.0;
+        assert!(
+            (vcb.weight_pct - expected_weight).abs() < 1e-4,
+            "VCB weight_pct must divide by total NAV (~20.22%), got {}",
+            vcb.weight_pct
+        );
     }
 }

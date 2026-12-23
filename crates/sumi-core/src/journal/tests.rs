@@ -855,3 +855,25 @@ fn r19_fifo_holding_lots_partial_sells_settled_priority_and_intraday_1300_ict_un
         (2026, 6, 10, 13)
     );
 }
+
+#[test]
+fn v432_plan_warning_description_for_venue_omits_t2_on_vn30_futures() {
+    let w_tp = PlanWarning::TargetAboveDailyCeilingMultiSession { ceiling: 1_444.5 };
+    let w_sl = PlanWarning::StopBelowDailyFloorGapRisk { floor: 1_255.5 };
+
+    let fut_tp = w_tp.description_for_venue(ExchangeVenue::Vn30Futures);
+    let fut_sl = w_sl.description_for_venue(ExchangeVenue::Vn30Futures);
+    assert!(
+        !fut_tp.contains("T+2"),
+        "VN30F T+0 must never mention T+2: {fut_tp}"
+    );
+    assert!(
+        !fut_sl.contains("T+2"),
+        "VN30F T+0 must never mention T+2: {fut_sl}"
+    );
+
+    let hose_tp = w_tp.description_for_venue(ExchangeVenue::Hose);
+    let hose_sl = w_sl.description_for_venue(ExchangeVenue::Hose);
+    assert!(hose_tp.contains("(T+2)"));
+    assert!(hose_sl.contains("T+2"));
+}

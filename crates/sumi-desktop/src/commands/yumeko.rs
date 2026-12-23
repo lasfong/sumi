@@ -10,8 +10,9 @@ use sumi_yumeko_bridge::{
     BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
     ExportedVerdictListItem, ExportedVerdictReceipt, Kt01AfcSummary, NativeBbV41ChartPointDto,
     QmvRealChartSeriesDto, ResearchExportVerificationDto, TopDownSymbolContextDto,
-    YumekoBridgeStatus, YumekoReadOnlyBridge, evaluate_kt01_gate_with_store_and_pit_context,
-    export_kt01_verdict_to_disk, list_exported_verdicts,
+    Vm01MarketContextDto, YumekoBridgeStatus, YumekoReadOnlyBridge,
+    evaluate_kt01_gate_with_store_and_pit_context, export_kt01_verdict_to_disk,
+    list_exported_verdicts,
 };
 use tauri::State;
 
@@ -33,6 +34,85 @@ pub async fn yumeko_get_bridge_status() -> DesktopResult<YumekoBridgeStatus> {
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+fn empty_blind_topdown_context(as_of: Option<String>) -> TopDownSymbolContextDto {
+    TopDownSymbolContextDto {
+        symbol: "BLIND".to_owned(),
+        requested_as_of: as_of,
+        effective_as_of: None,
+        bridge_available: false,
+        flow_provenance: "blind_normalized".to_owned(),
+        vm01_market: Vm01MarketContextDto {
+            effective_as_of: None,
+            market_sentiment: None,
+            market_bbm_05: None,
+            market_bbm_20: None,
+            market_bbmz_05: None,
+            market_bbmz_20: None,
+            market_foreign_net_value: None,
+            top_sectors: Vec::new(),
+            macro_highlights: Vec::new(),
+        },
+        hp01_blackbox: None,
+        dn01_valuations: Vec::new(),
+        dm01_real_holding: None,
+        dm01_yumeko_watchlist: None,
+        episodic_theses: Vec::new(),
+        dnse_pit_available: false,
+        dn01_safety_audit: None,
+        active_weekly_scenario_plan: None,
+        gaps: Vec::new(),
+    }
+}
+
+/// Hydrates 59-column PIT BCTC quarterly valuations & corporate safety audit from Sumi's standalone
+/// `SqliteMarketStore` (`<= effective_as_of`) onto `TopDownSymbolContextDto` so `TopDownContextStrip`
+/// and `RightWidgetBar` always show `1:1` identical `P/E, P/B` without false `dn01_valuation_missing` gaps.
+fn hydrate_topdown_context_from_market_store(
+    ctx: &mut TopDownSymbolContextDto,
+    market_store: &sumi_data::SqliteMarketStore,
+    ticker: &str,
+    effective_as_of: Option<&str>,
+) {
+    let resolved_sym_opt = SymbolKey::parse(ticker).ok().or_else(|| {
+        let plain = normalize_plain_symbol(ticker);
+        (!plain.is_empty()).then(|| {
+            sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
+                &plain,
+                Some(market_store),
+            )
+        })
+    });
+    let Some(sym_key) = resolved_sym_opt else {
+        return;
+    };
+    let is_vn_equity = matches!(sym_key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+        && !sumi_core::forensics::is_non_equity_index_or_derivative(
+            &sym_key.symbol,
+            &sym_key.to_string(),
+        );
+    if !is_vn_equity {
+        return;
+    }
+    if let Ok(vals) = sumi_yumeko_bridge::build_market_store_quarterly_valuations(
+        market_store,
+        &sym_key,
+        effective_as_of,
+    ) && !vals.is_empty()
+    {
+        ctx.dn01_valuations = vals;
+        ctx.gaps
+            .retain(|g| !g.starts_with("dn01_valuation_missing_for_"));
+    }
+    if let Ok(audit) = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+        market_store,
+        &sym_key.symbol,
+        effective_as_of,
+    ) && audit.data_available
+    {
+        ctx.dn01_safety_audit = Some(audit);
+    }
+}
+
 /// Loads full Top-Down context (`VM01 -> HP01 -> DN01 -> DM01`) for `ticker` at optional PIT `as_of`.
 #[tauri::command]
 pub async fn yumeko_get_topdown_context(
@@ -40,21 +120,83 @@ pub async fn yumeko_get_topdown_context(
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<TopDownSymbolContextDto> {
+    let env_blind = std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if env_blind || ticker.trim().starts_with("MÃ ẨN") {
+        return Ok(empty_blind_topdown_context(as_of));
+    }
+    let req_clean = as_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (effective_as_of, blind_unrevealed) = {
+        let rg = state.replay.lock().await;
+        if let Some(rt) = rg.as_ref()
+            && rt.controller.is_active()
+        {
+            if rt
+                .blind_drill
+                .as_ref()
+                .is_some_and(|b| b.enabled && !b.revealed)
+            {
+                (req_clean, true)
+            } else {
+                let idx = rt
+                    .controller
+                    .base_cursor_index
+                    .min(rt.base_bars.len().saturating_sub(1));
+                let ts_ms = rt
+                    .raw_base_bars
+                    .as_ref()
+                    .and_then(|raw| raw.get(idx))
+                    .or_else(|| rt.base_bars.get(idx))
+                    .map(|b| b.timestamp);
+                let cursor_ymd = ts_ms
+                    .and_then(|ms| {
+                        let vn_tz = chrono::FixedOffset::east_opt(7 * 3_600)?;
+                        chrono::TimeZone::timestamp_millis_opt(&vn_tz, ms).single()
+                    })
+                    .map(|dt| dt.format("%Y-%m-%d").to_string());
+                let clamped = match (req_clean, cursor_ymd) {
+                    (Some(r), Some(c)) => Some(if r.as_str() <= c.as_str() { r } else { c }),
+                    (None, Some(c)) => Some(c),
+                    (r, None) => r,
+                };
+                (clamped, false)
+            }
+        } else {
+            (req_clean, false)
+        }
+    };
+    if blind_unrevealed {
+        return Ok(empty_blind_topdown_context(effective_as_of));
+    }
+
     let data_dir = state.data_dir.clone();
+    let market_store = state.market_store.clone();
     tokio::task::spawn_blocking(move || {
         let bridge = YumekoReadOnlyBridge::discover_default();
         let mut ctx = bridge
-            .load_topdown_context(&ticker, as_of.as_deref())
+            .load_topdown_context(&ticker, effective_as_of.as_deref())
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        if let Ok(Some(plan)) = bridge
-            .read_active_weekly_scenario_plan_with_sumi_dir_as_of(as_of.as_deref(), Some(&data_dir))
-        {
+        if let Ok(Some(plan)) = bridge.read_active_weekly_scenario_plan_with_sumi_dir_as_of(
+            effective_as_of.as_deref(),
+            Some(&data_dir),
+        ) {
             ctx.active_weekly_scenario_plan = sumi_yumeko_bridge::merge_best_weekly_scenario_plan(
                 ctx.active_weekly_scenario_plan.take(),
                 Some(plan),
-                as_of.as_deref(),
+                effective_as_of.as_deref(),
             );
         }
+        hydrate_topdown_context_from_market_store(
+            &mut ctx,
+            &market_store,
+            &ticker,
+            effective_as_of.as_deref(),
+        );
         Ok(ctx)
     })
     .await

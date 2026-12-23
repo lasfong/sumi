@@ -40,39 +40,80 @@ pub enum PlanWarning {
 impl PlanWarning {
     #[must_use]
     pub fn description(self) -> String {
+        self.description_for_venue(ExchangeVenue::Hose)
+    }
+
+    #[must_use]
+    pub fn description_for_venue(self, venue: ExchangeVenue) -> String {
         match self {
             Self::ShortDisallowedOnVenue => {
                 "Sàn cơ sở Việt Nam (HOSE/HNX/UPCOM) không cho phép bán khống (Short).".to_owned()
             }
             Self::EntryAboveDailyCeiling { ceiling } => {
-                format!(
-                    "Giá vào lệnh vượt giá trần quy định hôm nay ({ceiling:.2}); lệnh sẽ bị sàn từ chối."
-                )
+                if venue == ExchangeVenue::Vn30Futures {
+                    format!(
+                        "Giá vào lệnh vượt giá trần biên độ hôm nay ({ceiling:.1}); lệnh sẽ bị sàn từ chối."
+                    )
+                } else {
+                    format!(
+                        "Giá vào lệnh vượt giá trần quy định hôm nay ({ceiling:.2}); lệnh sẽ bị sàn từ chối."
+                    )
+                }
             }
             Self::EntryBelowDailyFloor { floor } => {
-                format!(
-                    "Giá vào lệnh thấp hơn giá sàn quy định hôm nay ({floor:.2}); lệnh sẽ bị sàn từ chối."
-                )
+                if venue == ExchangeVenue::Vn30Futures {
+                    format!(
+                        "Giá vào lệnh thấp hơn giá sàn biên độ hôm nay ({floor:.1}); lệnh sẽ bị sàn từ chối."
+                    )
+                } else {
+                    format!(
+                        "Giá vào lệnh thấp hơn giá sàn quy định hôm nay ({floor:.2}); lệnh sẽ bị sàn từ chối."
+                    )
+                }
             }
             Self::StopBelowDailyFloorGapRisk { floor } => {
-                format!(
-                    "Mốc cắt lỗ nằm dưới giá sàn hôm nay ({floor:.2}): rủi ro khóa sàn trắng bên mua & trượt GAP T+2."
-                )
+                if venue.is_vn_cash_equity() {
+                    format!(
+                        "Mốc cắt lỗ nằm dưới giá sàn hôm nay ({floor:.2}): rủi ro khóa sàn trắng bên mua & trượt GAP T+2."
+                    )
+                } else {
+                    format!(
+                        "Mốc cắt lỗ nằm dưới giá sàn phiên hôm nay ({floor:.1}): rủi ro trượt GAP qua đêm."
+                    )
+                }
             }
             Self::StopAboveDailyCeilingGapRisk { ceiling } => {
-                format!(
-                    "Mốc cắt lỗ vị thế Short vượt giá trần hôm nay ({ceiling:.2}): rủi ro khóa trần ép mua lại."
-                )
+                if venue == ExchangeVenue::Vn30Futures {
+                    format!(
+                        "Mốc cắt lỗ vị thế Short vượt giá trần phiên hôm nay ({ceiling:.1}): rủi ro khóa trần ép mua lại."
+                    )
+                } else {
+                    format!(
+                        "Mốc cắt lỗ vị thế Short vượt giá trần hôm nay ({ceiling:.2}): rủi ro khóa trần ép mua lại."
+                    )
+                }
             }
             Self::TargetAboveDailyCeilingMultiSession { ceiling } => {
-                format!(
-                    "Mục tiêu chốt lời vượt trần phiên hôm nay ({ceiling:.2}): cần nắm giữ qua nhiều phiên (T+2)."
-                )
+                if venue.is_vn_cash_equity() {
+                    format!(
+                        "Mục tiêu chốt lời vượt trần phiên hôm nay ({ceiling:.2}): cần nắm giữ qua nhiều phiên (T+2)."
+                    )
+                } else {
+                    format!(
+                        "Mục tiêu chốt lời vượt trần biên độ phiên hôm nay ({ceiling:.1})."
+                    )
+                }
             }
             Self::TargetBelowDailyFloorMultiSession { floor } => {
-                format!(
-                    "Mục tiêu chốt lời Short thấp hơn giá sàn hôm nay ({floor:.2}): cần giữ qua nhiều phiên."
-                )
+                if venue == ExchangeVenue::Vn30Futures {
+                    format!(
+                        "Mục tiêu chốt lời Short thấp hơn giá sàn phiên hôm nay ({floor:.1})."
+                    )
+                } else {
+                    format!(
+                        "Mục tiêu chốt lời Short thấp hơn giá sàn hôm nay ({floor:.2}): cần giữ qua nhiều phiên."
+                    )
+                }
             }
             Self::CappedByAvailableCash => {
                 "Khối lượng lệnh bị giới hạn bởi sức mua / ký quỹ khả dụng thay vì hạn mức rủi ro."

@@ -1055,7 +1055,11 @@ pub(crate) fn compute_trade_plan_inner(
         runaway_1_5r_cancel_price,
         tranche_tickets,
         affordable: plan.affordable,
-        warnings: plan.warnings.into_iter().map(|w| w.description()).collect(),
+        warnings: plan
+            .warnings
+            .into_iter()
+            .map(|w| w.description_for_venue(plan.venue))
+            .collect(),
     })
 }
 

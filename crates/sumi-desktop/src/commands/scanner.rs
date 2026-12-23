@@ -1072,21 +1072,44 @@ fn build_universe_snapshot(
 
                     let p_tier =
                         QmvPriceTier::from_close_price(raw_unadj_px.unwrap_or(scan_row.last_close));
-                    let avg_vol_20: Option<f64> = if last_idx >= 20 {
-                        let v_sum: f64 = candles[last_idx - 20..last_idx]
-                            .iter()
-                            .map(|b| {
-                                if b.volume.is_finite() {
-                                    b.volume.max(0.0)
-                                } else {
-                                    0.0
-                                }
-                            })
-                            .sum();
-                        Some(v_sum / 20.0)
+                    let (median_vol_20, median_vol_5, active_sessions_20) = if last_idx >= 19 {
+                        let win20 = &candles[last_idx + 1 - 20..=last_idx];
+                        let mut vols20 = [0.0_f64; 20];
+                        let mut active_cnt = 0usize;
+                        for (i, b) in win20.iter().enumerate() {
+                            let v = if b.volume.is_finite() {
+                                b.volume.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            vols20[i] = v;
+                            if v >= 5_000.0 {
+                                active_cnt += 1;
+                            }
+                        }
+                        let mut vols5 =
+                            [vols20[15], vols20[16], vols20[17], vols20[18], vols20[19]];
+                        vols20.sort_by(f64::total_cmp);
+                        vols5.sort_by(f64::total_cmp);
+                        (
+                            Some((vols20[9] + vols20[10]) * 0.5),
+                            Some(vols5[2]),
+                            active_cnt,
+                        )
                     } else {
-                        None
+                        (None, None, 0usize)
                     };
+                    let last_bar_vol = if candles[last_idx].volume.is_finite() {
+                        candles[last_idx].volume.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let tradable_liq_ok = blind_masked
+                        || (median_vol_20.is_some_and(|v| v >= 50_000.0)
+                            && active_sessions_20 >= 15
+                            && median_vol_5.is_some_and(|v| v >= 10_000.0)
+                            && last_bar_vol >= 5_000.0);
+                    let avg_vol_20: Option<f64> = median_vol_20;
 
                     let matrix = PrecomputedCatalogMatrix::compute(candles);
                     let health_score = matrix
@@ -1328,7 +1351,8 @@ fn build_universe_snapshot(
                             | QmvCycleNode::Node2Reaccum
                             | QmvCycleNode::Node3MarkupAcceleration
                     );
-                    let tier1_flow_gate_pass = !bo_cung.is_bo_cung
+                    let tier1_flow_gate_pass = tradable_liq_ok
+                        && !bo_cung.is_bo_cung
                         && sma50_ok_v4
                         && bull_cycle_v4
                         && last_nbb.passes_tier1_flow_gate();
@@ -1393,29 +1417,43 @@ fn build_universe_snapshot(
                             }
                             let (fired, fv, dir) = match entry.id {
                                 "sumi_v4.tier1_flow_gate" => (
-                                    sig.tier1_overall_pass,
-                                    sig.priority_score,
+                                    tradable_liq_ok && sig.tier1_overall_pass,
+                                    if tradable_liq_ok {
+                                        sig.priority_score
+                                    } else {
+                                        0.0
+                                    },
                                     SignalDirection::Bullish,
                                 ),
                                 "sumi_v4.native_bb_supply_dryup" => (
-                                    sig.supply_dryup_bull,
+                                    tradable_liq_ok && sig.supply_dryup_bull,
                                     sig.em_03,
                                     SignalDirection::Bullish,
                                 ),
                                 "sumi_v4.native_bb_stealth_accum" => (
-                                    sig.stealth_accumulation,
-                                    sig.priority_score,
+                                    tradable_liq_ok && sig.stealth_accumulation,
+                                    if tradable_liq_ok {
+                                        sig.priority_score
+                                    } else {
+                                        0.0
+                                    },
                                     SignalDirection::Bullish,
                                 ),
                                 "sumi_v4.m2_breakout_2_3_lvn" => (
-                                    sig.buy_signal
-                                        == sumi_core::indicators::SumiV4BuySignalKind::TriggerM2BreakoutLvn,
-                                    sig.causal_rr_to_hvn.unwrap_or(sig.priority_score),
+                                    tradable_liq_ok
+                                        && sig.buy_signal
+                                            == sumi_core::indicators::SumiV4BuySignalKind::TriggerM2BreakoutLvn,
+                                    sig.causal_rr_to_hvn.unwrap_or(if tradable_liq_ok {
+                                        sig.priority_score
+                                    } else {
+                                        0.0
+                                    }),
                                     SignalDirection::Bullish,
                                 ),
                                 "sumi_v4.m3_flipzone_retest_2a2" => (
-                                    sig.buy_signal
-                                        == sumi_core::indicators::SumiV4BuySignalKind::TriggerM3FlipRetest,
+                                    tradable_liq_ok
+                                        && sig.buy_signal
+                                            == sumi_core::indicators::SumiV4BuySignalKind::TriggerM3FlipRetest,
                                     sig.flip_zone_price.unwrap_or(sig.recommended_entry),
                                     SignalDirection::Bullish,
                                 ),
@@ -1433,18 +1471,23 @@ fn build_universe_snapshot(
                             };
                         }
                     }
-                    let v4_flipzone_dryup_ready = last_sig
-                        .as_ref()
-                        .is_some_and(|s| s.buy_signal.is_actionable_entry());
+                    let v4_flipzone_dryup_ready = tradable_liq_ok
+                        && last_sig
+                            .as_ref()
+                            .is_some_and(|s| s.buy_signal.is_actionable_entry());
                     let v4_exit_warning_ready = last_sig.as_ref().is_some_and(|s| {
                         s.exit_signal != sumi_core::indicators::SumiV4ExitSignalKind::None
                     }) || (last_nbb.bb_status
                         == QmvBbStatus::TienBaoHoa
                         && last_nbb.em_03 < 0.0);
-                    let v4_buy_signal_kind = last_sig
-                        .as_ref()
-                        .map_or("none", |s| s.buy_signal.screener_code())
-                        .to_owned();
+                    let v4_buy_signal_kind = if tradable_liq_ok {
+                        last_sig
+                            .as_ref()
+                            .map_or("none", |s| s.buy_signal.screener_code())
+                            .to_owned()
+                    } else {
+                        "none".to_owned()
+                    };
                     let v4_causal_rr = last_sig.as_ref().and_then(|s| s.causal_rr_to_hvn);
 
                     let base_row = ScreenerRowDto {
@@ -1519,9 +1562,13 @@ fn build_universe_snapshot(
                         is_u4_promoted_dt2,
                         native_bb_status: last_nbb.bb_status.code().to_owned(),
                         native_bb_em03: last_nbb.em_03,
-                        native_bb_priority_score: last_nbb.tie_breaker_priority_score,
-                        native_bb_supply_dryup: last_nbb.supply_dryup_bull,
-                        native_bb_stealth_accum: last_nbb.stealth_accumulation,
+                        native_bb_priority_score: if tradable_liq_ok {
+                            last_nbb.tie_breaker_priority_score
+                        } else {
+                            0.0
+                        },
+                        native_bb_supply_dryup: tradable_liq_ok && last_nbb.supply_dryup_bull,
+                        native_bb_stealth_accum: tradable_liq_ok && last_nbb.stealth_accumulation,
                         native_bb_fomo_veto: last_nbb.retail_fomo_veto,
                         tier1_flow_gate_pass,
                         v4_buy_signal_kind,
@@ -3159,5 +3206,111 @@ mod tests {
             !hpg_row.qmv_real_money_in_today,
             "Stale >5-session HPG MUST NOT show qmv_real_money_in_today=true"
         );
+    }
+
+    #[test]
+    fn v432_median20_liquidity_gate_blocks_single_spike_zombie_stocks_from_top_bb_v41() {
+        // 65 bars: 64 bars of 500 CP/day (`200-900 CP` zombie) + 1 put-through spike of `1,200,000 CP` 5 bars ago!
+        // Arithmetic Mean20 = `(19 * 500 + 1_200_000) / 20 = 60,475 >= 50,000` (used to leak!),
+        // whereas Median20 = `500 < 50,000` -> `tradable_liq_ok = false`!
+        let zombie_bars: Vec<Candle> = (0..65_i64)
+            .map(|i| {
+                let vol = if i == 59 { 1_200_000.0 } else { 500.0 };
+                let p = 25_000.0 + (i as f64) * 80.0;
+                Candle {
+                    timestamp: 1_760_000_000 + i * 86_400,
+                    open: p - 50.0,
+                    high: p + 120.0,
+                    low: p - 100.0,
+                    close: p,
+                    volume: vol,
+                    date_label: String::new(),
+                }
+            })
+            .collect();
+        let liquid_bars: Vec<Candle> = (0..65_i64)
+            .map(|i| {
+                let p = 25_000.0 + (i as f64) * 80.0;
+                Candle {
+                    timestamp: 1_760_000_000 + i * 86_400,
+                    open: p - 50.0,
+                    high: p + 120.0,
+                    low: p - 100.0,
+                    close: p,
+                    volume: 250_000.0,
+                    date_label: String::new(),
+                }
+            })
+            .collect();
+
+        let snap = build_universe_snapshot(
+            vec![
+                UniverseSymbolSeriesItem {
+                    sym_key: SymbolKey::parse("HOSE:ZMB").unwrap(),
+                    description: "Zombie Stock".to_owned(),
+                    candles: zombie_bars,
+                    unadj_candles: Vec::new(),
+                    splits_sourced: Vec::new(),
+                    unadj_sourced: Vec::new(),
+                    eff_sg: QmvSectorGroup::Group2OperatingCycle,
+                    eff_sector: QmvSector::OtherCyclical,
+                    eff_mt: QmvMoneyTier::Dt3,
+                },
+                UniverseSymbolSeriesItem {
+                    sym_key: SymbolKey::parse("HOSE:LIQ").unwrap(),
+                    description: "Liquid Stock".to_owned(),
+                    candles: liquid_bars,
+                    unadj_candles: Vec::new(),
+                    splits_sourced: Vec::new(),
+                    unadj_sourced: Vec::new(),
+                    eff_sg: QmvSectorGroup::Group2OperatingCycle,
+                    eff_sector: QmvSector::OtherCyclical,
+                    eff_mt: QmvMoneyTier::Dt1,
+                },
+            ],
+            None,
+            false,
+            2,
+            0,
+            2,
+            None,
+        );
+
+        let zmb = snap
+            .entries
+            .iter()
+            .find(|e| e.sym_key.symbol == "ZMB")
+            .unwrap();
+        assert_eq!(zmb.base_row.avg_vol_20, Some(500.0));
+        assert!(!zmb.base_row.tier1_flow_gate_pass);
+        assert!(!zmb.v4_flipzone_dryup_ready);
+        assert!(!zmb.base_row.native_bb_supply_dryup);
+        assert!(!zmb.base_row.native_bb_stealth_accum);
+        assert_eq!(zmb.base_row.native_bb_priority_score, 0.0);
+        for (idx, cat) in SIGNAL_CATALOG.iter().enumerate() {
+            if matches!(
+                cat.id,
+                "sumi_v4.tier1_flow_gate"
+                    | "sumi_v4.native_bb_supply_dryup"
+                    | "sumi_v4.native_bb_stealth_accum"
+                    | "sumi_v4.m2_breakout_2_3_lvn"
+                    | "sumi_v4.m3_flipzone_retest_2a2"
+            ) {
+                assert_ne!(
+                    zmb.catalog_points[idx].bool_value,
+                    Some(true),
+                    "Zombie stock MUST NOT fire {}",
+                    cat.id
+                );
+            }
+        }
+
+        let liq = snap
+            .entries
+            .iter()
+            .find(|e| e.sym_key.symbol == "LIQ")
+            .unwrap();
+        assert_eq!(liq.base_row.avg_vol_20, Some(250_000.0));
+        assert!(liq.base_row.native_bb_priority_score > 0.0);
     }
 }
