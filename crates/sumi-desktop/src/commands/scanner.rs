@@ -1885,6 +1885,7 @@ pub async fn run_stock_screener(
         .analog_cache_epoch
         .load(std::sync::atomic::Ordering::Relaxed);
     let store_stage1 = store.clone();
+    let state_data_dir = state.data_dir.clone();
 
     // Run Stage-1 universe snapshot + fast in-RAM filter pipeline
     let mut response = tokio::task::spawn_blocking(move || {
@@ -1905,7 +1906,7 @@ pub async fn run_stock_screener(
         let bridge = YumekoReadOnlyBridge::discover_default();
         let market_mtime_ms = sqlite_family_mtime_ms(store_stage1.path());
         let agent_mem_mtime_ms = sqlite_family_mtime_ms(
-            &sumi_data::sumi_data_dir()
+            &state_data_dir
                 .join("agent_brain")
                 .join("sumi_agent_memory.sqlite"),
         );

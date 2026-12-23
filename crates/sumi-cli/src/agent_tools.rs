@@ -357,23 +357,6 @@ pub fn load_vnindex_non_downtrend_days_from_store(
     Some(std::sync::Arc::new(set))
 }
 
-fn sqlite_family_mtime_ms(db_path: &Path) -> u128 {
-    let mut latest = 0_u128;
-    let base = db_path.as_os_str().to_string_lossy();
-    for cand in [
-        db_path.to_path_buf(),
-        std::path::PathBuf::from(format!("{base}-wal")),
-    ] {
-        if let Ok(meta) = std::fs::metadata(cand)
-            && let Ok(mod_t) = meta.modified()
-            && let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH)
-        {
-            latest = latest.max(dur.as_millis());
-        }
-    }
-    latest
-}
-
 type NineBallSnapTuple = (
     String,
     bool,
@@ -386,12 +369,54 @@ type NineBallAndTacticalEntry = (
     NineBallSnapTuple,
     Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1>,
 );
-type NineBallCacheMap = std::collections::HashMap<(String, u128, String), NineBallAndTacticalEntry>;
+type NineBallCacheKey = (String, String, String);
+type NineBallCacheMap = std::collections::HashMap<NineBallCacheKey, NineBallAndTacticalEntry>;
 
 fn live_nine_ball_cache() -> &'static std::sync::Mutex<NineBallCacheMap> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<NineBallCacheMap>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Fast `< 0.1ms` D1-only candles watermark combining `series_meta` `1D` (`MAX(latest_ms):SUM(bar_count)`)
+/// with `HOSE:VNINDEX` `1D` tail `(last_ts, last_close_bits, last_vol_bits, len)`.
+/// Immune to intraday `1m/5m/15m/1h` `-wal` writes while immediately invalidating on any new `1D` bar
+/// or same-day `15:05 EOD` close/volume update.
+#[must_use]
+pub fn compute_d1_candles_watermark(
+    st: &SqliteMarketStore,
+    as_of_cutoff_ms: Option<i64>,
+) -> String {
+    let base_wm = st
+        .d1_candles_watermark_as_of(as_of_cutoff_ms)
+        .unwrap_or_else(|_| "0:0".to_owned());
+    let qmode = match as_of_cutoff_ms {
+        Some(cut) => BarQueryMode::Forward {
+            before_ms: cut.saturating_add(1),
+        },
+        None => BarQueryMode::Init,
+    };
+    let mut vni_sig = String::new();
+    for cand in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
+        if let Ok(sk) = SymbolKey::parse(cand)
+            && let Ok(page) = st.query_bars(
+                &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                qmode,
+                5,
+            )
+            && let Some(last_b) = page.bars.last()
+        {
+            vni_sig = format!(
+                "{}:{:016x}:{:016x}:{}",
+                last_b.timestamp,
+                last_b.close.to_bits(),
+                last_b.volume.to_bits(),
+                page.bars.len()
+            );
+            break;
+        }
+    }
+    format!("{base_wm}|{vni_sig}")
 }
 
 /// Evaluates causal `QMV 9-Ball` Exposure Ceiling (`0/3..3/3`), `"Đổi gác"` alert, sentiment,
@@ -441,24 +466,25 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         );
     };
     let as_of_clean = as_of.map(str::trim).filter(|s| !s.is_empty());
-    let mtime = if st.path().is_file() {
-        sqlite_family_mtime_ms(st.path())
+    let cutoff_ms = as_of_clean.and_then(vn_as_of_end_of_day_ms);
+    let can_cache = st.path().is_file();
+    let d1_wm = if can_cache {
+        compute_d1_candles_watermark(st, cutoff_ms)
     } else {
-        0
+        String::new()
     };
     let cache_key = (
         st.path().display().to_string(),
-        mtime,
+        d1_wm,
         as_of_clean.unwrap_or("LATEST").to_owned(),
     );
-    if mtime > 0
+    if can_cache
         && let Ok(guard) = live_nine_ball_cache().lock()
         && let Some(hit) = guard.get(&cache_key)
     {
         return hit.clone();
     }
 
-    let cutoff_ms = as_of_clean.and_then(vn_as_of_end_of_day_ms);
     let cutoff_sec = cutoff_ms.map(|ms| ms.div_euclid(1_000));
     let query_mode = match cutoff_ms {
         Some(cut) => BarQueryMode::Forward {
@@ -700,9 +726,7 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         ),
         Some(tactical),
     );
-    if mtime > 0
-        && let Ok(mut guard) = live_nine_ball_cache().lock()
-    {
+    if can_cache && let Ok(mut guard) = live_nine_ball_cache().lock() {
         if guard.len() >= 16 {
             guard.clear();
         }
@@ -5273,5 +5297,137 @@ fn shrink_inner_mcp_json(v: &mut Value, array_key: &str, max_bytes: usize) {
             continue;
         }
         break;
+    }
+}
+
+#[cfg(test)]
+mod v432_cache_tests {
+    use super::*;
+    use sumi_data::{OhlcvBar, ResolvedSymbol};
+
+    #[test]
+    fn v432_d1_candles_watermark_ignores_intraday_wal_and_invalidates_on_d1_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("sumi_market.db");
+        let st = SqliteMarketStore::open(&db_path).unwrap();
+
+        let vni_sk = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap();
+        st.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker(
+            "HOSE", "VNINDEX", true,
+        ))
+        .unwrap();
+        st.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker("HOSE", "FPT", false))
+            .unwrap();
+
+        let base_ms = 1_760_000_000_000_i64;
+        let vni_d1: Vec<OhlcvBar> = (0..65_i64)
+            .map(|i| {
+                let c = 1_240.0 + (i as f64) * 1.5;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    c - 2.0,
+                    c + 3.0,
+                    c - 3.0,
+                    c,
+                    600_000_000.0,
+                )
+            })
+            .collect();
+        let fpt_d1: Vec<OhlcvBar> = (0..65_i64)
+            .map(|i| {
+                let c = 120_000.0 + (i as f64) * 300.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    c - 200.0,
+                    c + 400.0,
+                    c - 300.0,
+                    c,
+                    1_500_000.0,
+                )
+            })
+            .collect();
+        st.upsert_bars(
+            &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+            &vni_d1,
+            "test",
+            Some(true),
+        )
+        .unwrap();
+        st.upsert_bars(
+            &SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits),
+            &fpt_d1,
+            "test",
+            Some(true),
+        )
+        .unwrap();
+
+        let wm_initial = compute_d1_candles_watermark(&st, None);
+        let snap1 = evaluate_live_nine_ball_and_tactical_phase(Some(&st), None);
+
+        // 1. Appending `1h` and `15m` intraday bars touches `-wal` mtime, MUST NOT alter `wm_initial`!
+        let intraday_bars: Vec<OhlcvBar> = (0..5_i64)
+            .map(|i| {
+                OhlcvBar::new(
+                    base_ms + 64 * 86_400_000 + i * 3_600_000,
+                    138_000.0,
+                    138_500.0,
+                    137_800.0,
+                    138_200.0,
+                    120_000.0,
+                )
+            })
+            .collect();
+        st.upsert_bars(
+            &SeriesKey::new(&fpt_sk, Interval::H1, Adjustment::Splits),
+            &intraday_bars,
+            "ws_live",
+            Some(false),
+        )
+        .unwrap();
+        let wm_after_intraday = compute_d1_candles_watermark(&st, None);
+        assert_eq!(
+            wm_after_intraday, wm_initial,
+            "Intraday 1h/15m writes into -wal MUST NOT bust D1 9-Ball cache watermark!"
+        );
+        let t0 = std::time::Instant::now();
+        let snap2 = evaluate_live_nine_ball_and_tactical_phase(Some(&st), None);
+        assert!(t0.elapsed().as_millis() < 25);
+        assert_eq!(snap1.0, snap2.0);
+
+        // 2. Updating same-day `15:05 EOD` close on `HOSE:VNINDEX` `1D` MUST immediately change watermark!
+        let mut last_vni = *vni_d1.last().unwrap();
+        last_vni.close += 8.5;
+        st.upsert_bars(
+            &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+            &[last_vni],
+            "eod_1505",
+            Some(false),
+        )
+        .unwrap();
+        let wm_after_same_day_eod = compute_d1_candles_watermark(&st, None);
+        assert_ne!(
+            wm_after_same_day_eod, wm_initial,
+            "Same-day 15:05 EOD close update on HOSE:VNINDEX 1D MUST invalidate D1 watermark!"
+        );
+
+        // 3. Appending a new `1D` bar on any stock MUST also change watermark!
+        let next_fpt = OhlcvBar::new(
+            base_ms + 65 * 86_400_000,
+            140_000.0,
+            141_500.0,
+            139_500.0,
+            141_000.0,
+            1_800_000.0,
+        );
+        st.upsert_bars(
+            &SeriesKey::new(&fpt_sk, Interval::D1, Adjustment::Splits),
+            &[next_fpt],
+            "eod_next",
+            Some(false),
+        )
+        .unwrap();
+        let wm_after_new_d1 = compute_d1_candles_watermark(&st, None);
+        assert_ne!(wm_after_new_d1, wm_after_same_day_eod);
     }
 }

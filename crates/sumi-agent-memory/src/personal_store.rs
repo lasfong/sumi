@@ -222,6 +222,58 @@ fn build_forensics_cache_key(
     }
 }
 
+type ForensicsRamCacheKey = (String, String, String, usize);
+type ForensicsRamCacheMap =
+    std::collections::HashMap<ForensicsRamCacheKey, std::sync::Arc<PersonalForensicsFullReport>>;
+
+fn forensics_report_ram_cache() -> &'static std::sync::Mutex<ForensicsRamCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ForensicsRamCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn invalidate_forensics_ram_cache_for_db(db_path: &std::path::Path) {
+    let key_prefix = db_path.display().to_string();
+    if let Ok(mut guard) = forensics_report_ram_cache().lock() {
+        guard.retain(|(p, _, _, _), _| p != &key_prefix);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedPretradeSymbolTech {
+    vni_gearbox_max_slots: Option<u8>,
+    vnindex_below_sma50: bool,
+    has_splits: bool,
+    is_bo_cung: bool,
+    k_prelim: f64,
+    last_splits: f64,
+    last_unadj: f64,
+    close_splits_at_as_of: Option<f64>,
+    split_k_at_as_of: f64,
+    sma20_splits_at_as_of: Option<f64>,
+    medio_keylevel_splits_at_as_of: Option<f64>,
+    in_no_mans_land: bool,
+    medio_trend: MedioTrendState,
+    native_bb_state: Option<String>,
+    native_bb_fomo_veto: bool,
+    cycle_node: Option<u8>,
+    vp60_valid: bool,
+    vp60_val_price_splits: f64,
+    vp60_next_hvn_above_splits: Option<f64>,
+    prior_20d_high_unadj_vnd: Option<f64>,
+    standalone_corp_audit: Option<sumi_yumeko_bridge::CorporateSafetyAuditDto>,
+}
+
+type PretradeTechCacheKey = (String, String, String, String);
+type PretradeTechCacheMap =
+    std::collections::HashMap<PretradeTechCacheKey, std::sync::Arc<CachedPretradeSymbolTech>>;
+
+fn pretrade_symbol_tech_cache() -> &'static std::sync::Mutex<PretradeTechCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PretradeTechCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn resolve_market_candles_watermark_as_of(
     market_store: Option<&SqliteMarketStore>,
     as_of: &str,
@@ -229,6 +281,55 @@ fn resolve_market_candles_watermark_as_of(
     let st = market_store?;
     let cutoff_ms = parse_iso_ymd_days(as_of).map(|(_, _, _, d)| (d + 1) * 86_400_000 - 1);
     st.d1_candles_watermark_as_of(cutoff_ms).ok()
+}
+
+fn compute_pretrade_symbol_tech_watermark(
+    st: &SqliteMarketStore,
+    sym_key: &SymbolKey,
+    as_of: &str,
+) -> String {
+    let cutoff_ms = parse_iso_ymd_days(as_of).map(|(_, _, _, d)| (d + 1) * 86_400_000 - 1);
+    let base_wm = st.d1_candles_watermark_as_of(cutoff_ms).unwrap_or_default();
+    let qmode = cutoff_ms.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
+        before_ms: cut.saturating_add(1),
+    });
+    let tail_sig = |series: SeriesKey| -> String {
+        st.query_bars(&series, qmode, 1)
+            .ok()
+            .and_then(|p| p.bars.last().copied())
+            .map_or_else(
+                || "0".to_owned(),
+                |b| {
+                    format!(
+                        "{}:{:016x}:{:016x}",
+                        b.timestamp,
+                        b.close.to_bits(),
+                        b.volume.to_bits()
+                    )
+                },
+            )
+    };
+    let sym_s_sig = tail_sig(SeriesKey::new(sym_key, Interval::D1, Adjustment::Splits));
+    let sym_u_sig = tail_sig(SeriesKey::new(
+        sym_key,
+        Interval::D1,
+        Adjustment::Unadjusted,
+    ));
+    let vni_sig = ["HOSE:VNINDEX", "INDEX:VNINDEX"]
+        .into_iter()
+        .find_map(|cand| {
+            let vni_sk = SymbolKey::parse(cand).ok()?;
+            let s = tail_sig(SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits));
+            (s != "0").then_some(s)
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    let bctc_cnt = st.count_pit_quarterly_fundamentals().unwrap_or(0);
+    let bctc_upd = st
+        .max_pit_quarterly_fundamentals_updated_at_ms()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    format!("{base_wm}|{sym_s_sig}|{sym_u_sig}|{vni_sig}|{bctc_cnt}:{bctc_upd}")
 }
 
 fn build_annual_nav_maps(
@@ -520,6 +621,7 @@ impl SumiAgentMemoryStore {
             )?;
         }
         tx.commit()?;
+        invalidate_forensics_ram_cache_for_db(self.db_path());
 
         Ok(PersonalPortfolioSyncSummaryDto {
             workspace_revision: ws.workspace_revision.clone(),
@@ -967,7 +1069,7 @@ impl SumiAgentMemoryStore {
         })
     }
 
-    /// Runs (or serves from fresh SQLite cache when `workspace_revision`, `PERSONAL_FORENSICS_CACHE_ENGINE_VERSION`,
+    /// Runs (or serves from fresh RAM / SQLite cache when `workspace_revision`, `PERSONAL_FORENSICS_CACHE_ENGINE_VERSION`,
     /// `has_yumeko_corp_safety`, `tx_count`, and `as_of` match) the full `2021–2026` Dual-Plane Personal
     /// Trade Forensics Engine strictly `PIT <= as_of`.
     pub fn compute_personal_forensics(
@@ -977,11 +1079,26 @@ impl SumiAgentMemoryStore {
         as_of: &str,
         allow_cache_write: bool,
     ) -> MemoryResult<PersonalForensicsFullReport> {
+        self.compute_personal_forensics_arc(market_store, yumeko_bridge, as_of, allow_cache_write)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Shared `Arc` hot-path accessor for [`Self::compute_personal_forensics`], avoiding repeated
+    /// JSON deserialization and `Vec<RealTradeCampaign>` deep-clones on per-keystroke Pre-Trade Guard checks.
+    pub fn compute_personal_forensics_arc(
+        &self,
+        market_store: Option<&SqliteMarketStore>,
+        yumeko_bridge: Option<&YumekoReadOnlyBridge>,
+        as_of: &str,
+        allow_cache_write: bool,
+    ) -> MemoryResult<std::sync::Arc<PersonalForensicsFullReport>> {
         let (rev_opt, _, tx_cnt) = self.last_synced_personal_meta()?;
         let cur_rev = rev_opt.clone().unwrap_or_else(|| "empty".to_owned());
         let candles_wm_opt = resolve_market_candles_watermark_as_of(market_store, as_of);
         let prefix_with_yumeko = build_forensics_cache_key_prefix(&cur_rev, true);
         let key_with_yumeko = build_forensics_cache_key(&cur_rev, true, candles_wm_opt.as_deref());
+        let db_path_str = self.db_path().display().to_string();
+        let can_ram_cache = self.db_path().is_file();
 
         let local_pit_bctc_ready = market_store
             .and_then(|st| st.count_pit_quarterly_fundamentals().ok())
@@ -995,9 +1112,9 @@ impl SumiAgentMemoryStore {
         {
             let conn = self.connect()?;
             if sqlite_table_exists(&conn, "personal_forensics_cache")? {
-                let cached_yumeko = if candles_wm_opt.is_some() {
+                let matched_rev_yumeko: Option<String> = if candles_wm_opt.is_some() {
                     conn.query_row(
-                        "SELECT report_json FROM personal_forensics_cache
+                        "SELECT workspace_revision FROM personal_forensics_cache
                          WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
                         params![key_with_yumeko, as_of, tx_cnt as i64],
                         |r| r.get::<_, String>(0),
@@ -1006,27 +1123,51 @@ impl SumiAgentMemoryStore {
                 } else {
                     let like_pat = format!("{prefix_with_yumeko}%");
                     conn.query_row(
-                        "SELECT report_json FROM personal_forensics_cache
+                        "SELECT workspace_revision FROM personal_forensics_cache
                          WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
                         params![like_pat, as_of, tx_cnt as i64],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?
                 };
-                if let Some(cached_json) = cached_yumeko
-                    && let Ok(parsed) =
-                        serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
-                {
-                    return Ok(parsed);
+                if let Some(m_rev) = matched_rev_yumeko {
+                    let ram_k = (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
+                    if can_ram_cache
+                        && let Ok(guard) = forensics_report_ram_cache().lock()
+                        && let Some(hit) = guard.get(&ram_k)
+                    {
+                        return Ok(std::sync::Arc::clone(hit));
+                    }
+                    let cached_json: Option<String> = conn
+                        .query_row(
+                            "SELECT report_json FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![m_rev, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    if let Some(js) = cached_json
+                        && let Ok(parsed) = serde_json::from_str::<PersonalForensicsFullReport>(&js)
+                    {
+                        let arc = std::sync::Arc::new(parsed);
+                        if can_ram_cache && let Ok(mut guard) = forensics_report_ram_cache().lock()
+                        {
+                            if guard.len() >= 16 {
+                                guard.clear();
+                            }
+                            guard.insert(ram_k, std::sync::Arc::clone(&arc));
+                        }
+                        return Ok(arc);
+                    }
                 }
 
                 if !has_any_safety_source {
                     let prefix_without_yumeko = build_forensics_cache_key_prefix(&cur_rev, false);
                     let key_without_yumeko =
                         build_forensics_cache_key(&cur_rev, false, candles_wm_opt.as_deref());
-                    let cached_no_yumeko = if candles_wm_opt.is_some() {
+                    let matched_rev_no_yumeko: Option<String> = if candles_wm_opt.is_some() {
                         conn.query_row(
-                            "SELECT report_json FROM personal_forensics_cache
+                            "SELECT workspace_revision FROM personal_forensics_cache
                              WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
                             params![key_without_yumeko, as_of, tx_cnt as i64],
                             |r| r.get::<_, String>(0),
@@ -1035,21 +1176,67 @@ impl SumiAgentMemoryStore {
                     } else {
                         let like_pat = format!("{prefix_without_yumeko}%");
                         conn.query_row(
-                            "SELECT report_json FROM personal_forensics_cache
+                            "SELECT workspace_revision FROM personal_forensics_cache
                              WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
                             params![like_pat, as_of, tx_cnt as i64],
                             |r| r.get::<_, String>(0),
                         )
                         .optional()?
                     };
-                    if let Some(cached_json) = cached_no_yumeko
-                        && let Ok(parsed) =
-                            serde_json::from_str::<PersonalForensicsFullReport>(&cached_json)
-                    {
-                        return Ok(parsed);
+                    if let Some(m_rev) = matched_rev_no_yumeko {
+                        let ram_k = (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
+                        if can_ram_cache
+                            && let Ok(guard) = forensics_report_ram_cache().lock()
+                            && let Some(hit) = guard.get(&ram_k)
+                        {
+                            return Ok(std::sync::Arc::clone(hit));
+                        }
+                        let cached_json: Option<String> = conn
+                            .query_row(
+                                "SELECT report_json FROM personal_forensics_cache
+                                 WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                                params![m_rev, as_of, tx_cnt as i64],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
+                        if let Some(js) = cached_json
+                            && let Ok(parsed) =
+                                serde_json::from_str::<PersonalForensicsFullReport>(&js)
+                        {
+                            let arc = std::sync::Arc::new(parsed);
+                            if can_ram_cache
+                                && let Ok(mut guard) = forensics_report_ram_cache().lock()
+                            {
+                                if guard.len() >= 16 {
+                                    guard.clear();
+                                }
+                                guard.insert(ram_k, std::sync::Arc::clone(&arc));
+                            }
+                            return Ok(arc);
+                        }
                     }
                 }
             }
+        }
+
+        let transient_ram_key = (!allow_cache_write && can_ram_cache).then(|| {
+            (
+                db_path_str.clone(),
+                format!(
+                    "replay_ro|{}|safety={}|wm={}",
+                    cur_rev,
+                    has_any_safety_source,
+                    candles_wm_opt.as_deref().unwrap_or("none")
+                ),
+                as_of.to_owned(),
+                tx_cnt,
+            )
+        });
+        if let Some(ref tk) = transient_ram_key
+            && let Ok(guard) = forensics_report_ram_cache().lock()
+            && let Some(hit) = guard.get(tk)
+        {
+            return Ok(std::sync::Arc::clone(hit));
         }
 
         let ws_opt = self.load_cached_personal_portfolio()?;
@@ -1316,10 +1503,11 @@ impl SumiAgentMemoryStore {
         let effective_cache_write = allow_cache_write
             && is_live_or_newer_as_of
             && (local_pit_bctc_ready || yumeko_bridge.is_some());
+        let report_arc = std::sync::Arc::new(report);
         if effective_cache_write
             && !self.is_readonly()
             && market_store.is_some()
-            && let Ok(json_str) = serde_json::to_string(&report)
+            && let Ok(json_str) = serde_json::to_string(report_arc.as_ref())
             && let Ok(conn) = self.connect()
             && sqlite_table_exists(&conn, "personal_forensics_cache").unwrap_or(false)
         {
@@ -1329,37 +1517,58 @@ impl SumiAgentMemoryStore {
                 candles_wm_opt.as_deref(),
             );
             let protected_yumeko_like = format!("{prefix_with_yumeko}%");
-            let _ = conn.execute(
-                "INSERT INTO personal_forensics_cache (
-                    id, workspace_revision, as_of, tx_count, computed_at_ms, report_json
-                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                    workspace_revision = excluded.workspace_revision,
-                    as_of              = excluded.as_of,
-                    tx_count           = excluded.tx_count,
-                    computed_at_ms     = excluded.computed_at_ms,
-                    report_json        = excluded.report_json
-                 WHERE ?6 != 0
-                    OR personal_forensics_cache.workspace_revision NOT LIKE ?7",
-                params![
-                    write_cache_key,
-                    as_of,
-                    tx_cnt as i64,
-                    Utc::now().timestamp_millis(),
-                    json_str,
-                    i32::from(has_yumeko_corp_safety),
-                    protected_yumeko_like,
-                ],
-            );
+            let rows_changed = conn
+                .execute(
+                    "INSERT INTO personal_forensics_cache (
+                        id, workspace_revision, as_of, tx_count, computed_at_ms, report_json
+                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        workspace_revision = excluded.workspace_revision,
+                        as_of              = excluded.as_of,
+                        tx_count           = excluded.tx_count,
+                        computed_at_ms     = excluded.computed_at_ms,
+                        report_json        = excluded.report_json
+                     WHERE ?6 != 0
+                        OR personal_forensics_cache.workspace_revision NOT LIKE ?7",
+                    params![
+                        write_cache_key,
+                        as_of,
+                        tx_cnt as i64,
+                        Utc::now().timestamp_millis(),
+                        json_str,
+                        i32::from(has_yumeko_corp_safety),
+                        protected_yumeko_like,
+                    ],
+                )
+                .unwrap_or(0);
+            if rows_changed > 0
+                && can_ram_cache
+                && let Ok(mut guard) = forensics_report_ram_cache().lock()
+            {
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(
+                    (db_path_str, write_cache_key, as_of.to_owned(), tx_cnt),
+                    std::sync::Arc::clone(&report_arc),
+                );
+            }
+        } else if let Some(tk) = transient_ram_key
+            && let Ok(mut guard) = forensics_report_ram_cache().lock()
+        {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(tk, std::sync::Arc::clone(&report_arc));
         }
         if effective_cache_write
             && !self.is_readonly()
             && ws_opt.as_ref().is_some_and(|ws| as_of >= ws.as_of.as_str())
         {
-            self.distill_forensic_v4_lessons(&report, as_of);
+            self.distill_forensic_v4_lessons(&report_arc, as_of);
         }
 
-        Ok(report)
+        Ok(report_arc)
     }
 
     /// Loads cached `UserMistakeFingerprintDto` (`< 2ms` if cached) or computes on demand.
@@ -1522,7 +1731,12 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let forensics_rep_opt = if let Some(m) = mem_opt
         && (tx_cnt > 0 || ws_opt.is_some())
     {
-        Some(m.compute_personal_forensics(market_store, yumeko_bridge, as_of, allow_cache_write)?)
+        Some(m.compute_personal_forensics_arc(
+            market_store,
+            yumeko_bridge,
+            as_of,
+            allow_cache_write,
+        )?)
     } else {
         None
     };
@@ -1603,81 +1817,269 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         sumi_core::forensics::is_non_equity_index_or_derivative(&bare, &sym_key.to_string());
     let is_buy_order = !side.eq_ignore_ascii_case("SELL") && !side.eq_ignore_ascii_case("SHORT");
 
+    let mut cached_standalone_corp_audit: Option<
+        Option<sumi_yumeko_bridge::CorporateSafetyAuditDto>,
+    > = None;
+
     if let Some(st) = market_store {
-        let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
-        for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
-            if let Ok(vni_sk) = SymbolKey::parse(cand_vni)
-                && let Ok(page) = st.query_bars(
-                    &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
-                    BarQueryMode::Init,
-                    250,
-                )
-            {
-                let vni_c: Vec<_> = page
-                    .bars
+        let can_cache_tech = st.path().is_file();
+        let tech_cache_key = can_cache_tech.then(|| {
+            let wm = compute_pretrade_symbol_tech_watermark(st, &sym_key, as_of);
+            (
+                st.path().display().to_string(),
+                sym_key.to_string(),
+                as_of.to_owned(),
+                wm,
+            )
+        });
+        let cached_tech_opt = tech_cache_key.as_ref().and_then(|tk| {
+            pretrade_symbol_tech_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(tk).cloned())
+        });
+
+        let tech_arc = if let Some(hit) = cached_tech_opt {
+            hit
+        } else {
+            let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+            let mut vni_gearbox_max_slots: Option<u8> = None;
+            let mut vni_below_sma50 = false;
+            for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
+                if let Ok(vni_sk) = SymbolKey::parse(cand_vni)
+                    && let Ok(page) = st.query_bars(
+                        &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+                        BarQueryMode::Init,
+                        250,
+                    )
+                {
+                    let vni_c: Vec<_> = page
+                        .bars
+                        .into_iter()
+                        .map(|b| b.to_core_candle(Interval::D1))
+                        .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
+                        .collect();
+                    if vni_c.len() >= 50 {
+                        let gb = sumi_core::indicators::compute_causal_market_slot_gearbox(
+                            Some(&vni_c),
+                            None,
+                        );
+                        vni_gearbox_max_slots = Some(gb.max_slots);
+                        vni_below_sma50 = !gb.vni_above_sma50;
+                        break;
+                    }
+                }
+            }
+            let mut splits_candles: Vec<_> =
+                query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Splits, 5_000)
                     .into_iter()
                     .map(|b| b.to_core_candle(Interval::D1))
                     .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
                     .collect();
-                if vni_c.len() >= 50 {
-                    let gb = sumi_core::indicators::compute_causal_market_slot_gearbox(
-                        Some(&vni_c),
-                        None,
-                    );
-                    slot_gearbox_max = if nine_ball_ceiling.trim() == "0/3" {
-                        Some(0)
-                    } else {
-                        Some(gb.max_slots)
-                    };
-                    vnindex_below_sma50 = !gb.vni_above_sma50;
-                    break;
-                }
+            if splits_candles.len() > 600 {
+                splits_candles = splits_candles.split_off(splits_candles.len() - 600);
             }
-        }
-        let mut splits_candles: Vec<_> =
-            query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Splits, 5_000)
-                .into_iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
-                .collect();
-        if splits_candles.len() > 600 {
-            splits_candles = splits_candles.split_off(splits_candles.len() - 600);
-        }
-        let mut unadj_candles: Vec<_> =
-            query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Unadjusted, 5_000)
-                .into_iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
-                .collect();
-        if unadj_candles.len() > 600 {
-            unadj_candles = unadj_candles.split_off(unadj_candles.len() - 600);
-        }
+            let mut unadj_candles: Vec<_> =
+                query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Unadjusted, 5_000)
+                    .into_iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
+                    .collect();
+            if unadj_candles.len() > 600 {
+                unadj_candles = unadj_candles.split_off(unadj_candles.len() - 600);
+            }
 
-        if !splits_candles.is_empty() {
-            if !is_non_eq && splits_candles.len() >= 30 {
-                is_bo_cung = detect_bo_cung_volume_painting(&splits_candles).0;
-            }
-            let last_splits = splits_candles.last().map_or(0.0, |c| c.close);
-            let k_prelim = sumi_core::forensics::causal_same_day_split_factor_k(
-                &splits_candles,
-                &unadj_candles,
-                cutoff_days,
-            );
-            let ds = splits_candles
-                .last()
-                .map_or(cutoff_days, |s| candle_ict_civil_days(s.timestamp));
-            let last_unadj = unadj_candles
-                .iter()
-                .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
-                .filter(|u| u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds)
-                .map(|c| c.close)
-                .unwrap_or_else(|| {
-                    if k_prelim > 1e-6 {
-                        last_splits / k_prelim
-                    } else {
-                        last_splits
+            let standalone_corp_audit = if is_non_eq {
+                None
+            } else {
+                sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of))
+                    .ok()
+                    .filter(|a| a.data_available)
+            };
+
+            let built = if splits_candles.is_empty() {
+                CachedPretradeSymbolTech {
+                    vni_gearbox_max_slots,
+                    vnindex_below_sma50: vni_below_sma50,
+                    has_splits: false,
+                    is_bo_cung: false,
+                    k_prelim: 1.0,
+                    last_splits: 0.0,
+                    last_unadj: 0.0,
+                    close_splits_at_as_of: None,
+                    split_k_at_as_of: 1.0,
+                    sma20_splits_at_as_of: None,
+                    medio_keylevel_splits_at_as_of: None,
+                    in_no_mans_land: false,
+                    medio_trend: MedioTrendState::Undefined,
+                    native_bb_state: None,
+                    native_bb_fomo_veto: false,
+                    cycle_node: None,
+                    vp60_valid: false,
+                    vp60_val_price_splits: 0.0,
+                    vp60_next_hvn_above_splits: None,
+                    prior_20d_high_unadj_vnd: None,
+                    standalone_corp_audit,
+                }
+            } else {
+                let t_bo_cung = if !is_non_eq && splits_candles.len() >= 30 {
+                    detect_bo_cung_volume_painting(&splits_candles).0
+                } else {
+                    false
+                };
+                let last_splits = splits_candles.last().map_or(0.0, |c| c.close);
+                let k_prelim = sumi_core::forensics::causal_same_day_split_factor_k(
+                    &splits_candles,
+                    &unadj_candles,
+                    cutoff_days,
+                );
+                let ds = splits_candles
+                    .last()
+                    .map_or(cutoff_days, |s| candle_ict_civil_days(s.timestamp));
+                let last_unadj = unadj_candles
+                    .iter()
+                    .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
+                    .filter(|u| u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds)
+                    .map(|c| c.close)
+                    .unwrap_or_else(|| {
+                        if k_prelim > 1e-6 {
+                            last_splits / k_prelim
+                        } else {
+                            last_splits
+                        }
+                    });
+
+                let mut t_nbb_fomo = false;
+                let mut t_nbb_state = None;
+                let mut t_cycle_node = None;
+                let mut t_vp60_valid = false;
+                let mut t_vp60_val_s = 0.0;
+                let mut t_vp60_hvn_s = None;
+                if splits_candles.len() >= 35 {
+                    let raw_opt = (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice());
+                    let nbb =
+                        sumi_core::indicators::compute_sumi_native_bb_v41(&splits_candles, raw_opt);
+                    if let Some(last_bb) = nbb.bars.last() {
+                        t_nbb_fomo = last_bb.mpicp_v4
+                            >= sumi_core::indicators::NATIVE_BB_V41_FOMO_VETO_MPICP;
+                        t_nbb_state = Some(
+                            match last_bb.bb_status {
+                                sumi_core::indicators::QmvBbStatus::TienKhoe => "TienKhoe",
+                                sumi_core::indicators::QmvBbStatus::TienDuyTri => "TienDuyTri",
+                                sumi_core::indicators::QmvBbStatus::TienBaoHoa => "TienBaoHoa",
+                                sumi_core::indicators::QmvBbStatus::TienYeu => "TienYeu",
+                            }
+                            .to_owned(),
+                        );
                     }
-                });
+                    let cyc = sumi_core::indicators::compute_qmv_smart_money_cycle(&splits_candles);
+                    if let Some(last_cyc) = cyc.last() {
+                        t_cycle_node = Some(last_cyc.node_number);
+                    }
+                    let last_idx = splits_candles.len() - 1;
+                    let vp60 = sumi_core::indicators::compute_causal_rolling_vp60_at(
+                        &splits_candles,
+                        last_idx,
+                    );
+                    if vp60.valid {
+                        t_vp60_valid = true;
+                        t_vp60_val_s = vp60.val_price;
+                        t_vp60_hvn_s = vp60.next_hvn_above;
+                    }
+                }
+
+                let series = ForensicSymbolMarketSeries {
+                    symbol: bare.clone(),
+                    canonical_ticker: sym_key.to_string(),
+                    exchange: sym_key.exchange.clone(),
+                    splits_candles,
+                    unadjusted_candles: if unadj_candles.is_empty() {
+                        Vec::new()
+                    } else {
+                        unadj_candles
+                    },
+                    corporate_safe: true,
+                };
+                let dp_base = compute_dual_plane_price_mapping(&series, as_of, last_unadj, as_of);
+                let mut t_prior_20d_high = None;
+                if series.unadjusted_candles.len() >= 5 {
+                    let end_idx = series.unadjusted_candles.len();
+                    let start_idx = end_idx.saturating_sub(21);
+                    let slice = if end_idx > 1 {
+                        &series.unadjusted_candles[start_idx..end_idx - 1]
+                    } else {
+                        &series.unadjusted_candles[start_idx..end_idx]
+                    };
+                    let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
+                    if max_h > 0.0 {
+                        t_prior_20d_high = Some(max_h);
+                    }
+                } else if series.splits_candles.len() >= 5 {
+                    let end_idx = series.splits_candles.len();
+                    let start_idx = end_idx.saturating_sub(21);
+                    let slice = if end_idx > 1 {
+                        &series.splits_candles[start_idx..end_idx - 1]
+                    } else {
+                        &series.splits_candles[start_idx..end_idx]
+                    };
+                    let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
+                    if max_h > 0.0 {
+                        t_prior_20d_high = Some(max_h / dp_base.split_factor_k.max(1e-6));
+                    }
+                }
+
+                CachedPretradeSymbolTech {
+                    vni_gearbox_max_slots,
+                    vnindex_below_sma50: vni_below_sma50,
+                    has_splits: true,
+                    is_bo_cung: t_bo_cung,
+                    k_prelim,
+                    last_splits,
+                    last_unadj,
+                    close_splits_at_as_of: dp_base.close_splits,
+                    split_k_at_as_of: dp_base.split_factor_k.max(1e-6),
+                    sma20_splits_at_as_of: dp_base.sma20_splits,
+                    medio_keylevel_splits_at_as_of: dp_base.medio_keylevel_splits,
+                    in_no_mans_land: dp_base.in_no_mans_land,
+                    medio_trend: dp_base.medio_trend,
+                    native_bb_state: t_nbb_state,
+                    native_bb_fomo_veto: t_nbb_fomo,
+                    cycle_node: t_cycle_node,
+                    vp60_valid: t_vp60_valid,
+                    vp60_val_price_splits: t_vp60_val_s,
+                    vp60_next_hvn_above_splits: t_vp60_hvn_s,
+                    prior_20d_high_unadj_vnd: t_prior_20d_high,
+                    standalone_corp_audit,
+                }
+            };
+
+            let arc = std::sync::Arc::new(built);
+            if let Some(tk) = tech_cache_key
+                && let Ok(mut guard) = pretrade_symbol_tech_cache().lock()
+            {
+                if guard.len() >= 32 {
+                    guard.clear();
+                }
+                guard.insert(tk, std::sync::Arc::clone(&arc));
+            }
+            arc
+        };
+
+        cached_standalone_corp_audit = Some(tech_arc.standalone_corp_audit.clone());
+        slot_gearbox_max = tech_arc.vni_gearbox_max_slots.map(|slots| {
+            if nine_ball_ceiling.trim() == "0/3" {
+                0
+            } else {
+                slots
+            }
+        });
+        vnindex_below_sma50 = tech_arc.vnindex_below_sma50;
+
+        if tech_arc.has_splits {
+            is_bo_cung = tech_arc.is_bo_cung;
+            let last_splits = tech_arc.last_splits;
+            let k_prelim = tech_arc.k_prelim;
+            let last_unadj = tech_arc.last_unadj;
             raw_unadj_px = Some(last_unadj);
 
             if resolved_entry_vnd <= 0.0 {
@@ -1712,27 +2114,18 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                 }
             }
 
-            let series = ForensicSymbolMarketSeries {
-                symbol: bare.clone(),
-                canonical_ticker: sym_key.to_string(),
-                exchange: sym_key.exchange.clone(),
-                splits_candles,
-                unadjusted_candles: if unadj_candles.is_empty() {
-                    Vec::new()
-                } else {
-                    unadj_candles
-                },
-                corporate_safe: true,
-            };
-            let dp = compute_dual_plane_price_mapping(&series, as_of, resolved_entry_vnd, as_of);
-            close_splits_at_as_of = dp.close_splits;
-            split_k_at_as_of = dp.split_factor_k.max(1e-6);
-            dist_sma20 = dp.dist_to_sma20_pct;
-            let raw_kl_vnd = dp
-                .medio_keylevel_splits
-                .map(|kl_s| kl_s / dp.split_factor_k.max(1e-6));
+            close_splits_at_as_of = tech_arc.close_splits_at_as_of;
+            split_k_at_as_of = tech_arc.split_k_at_as_of.max(1e-6);
+            let entry_splits = resolved_entry_vnd * split_k_at_as_of;
+            dist_sma20 = tech_arc
+                .sma20_splits_at_as_of
+                .filter(|&m| m > 1e-6)
+                .map(|m| ((entry_splits - m) / m) * 100.0);
+            let raw_kl_vnd = tech_arc
+                .medio_keylevel_splits_at_as_of
+                .map(|kl_s| kl_s / split_k_at_as_of);
             keylevel_vnd = if is_buy_order {
-                (dp.medio_trend == MedioTrendState::Uptrend)
+                (tech_arc.medio_trend == MedioTrendState::Uptrend)
                     .then_some(raw_kl_vnd)
                     .flatten()
                     .filter(|&kl| {
@@ -1743,105 +2136,53 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                     kl > 0.0 && (resolved_entry_vnd <= 0.0 || kl > resolved_entry_vnd)
                 })
             };
-            in_no_mans_land = dp.in_no_mans_land;
-            medio_downtrend = dp.medio_trend == MedioTrendState::Downtrend;
-            if series.splits_candles.len() >= 35 {
-                let raw_opt = (!series.unadjusted_candles.is_empty())
-                    .then_some(series.unadjusted_candles.as_slice());
-                let nbb = sumi_core::indicators::compute_sumi_native_bb_v41(
-                    &series.splits_candles,
-                    raw_opt,
-                );
-                if let Some(last_bb) = nbb.bars.last() {
-                    native_bb_fomo_veto =
-                        last_bb.mpicp_v4 >= sumi_core::indicators::NATIVE_BB_V41_FOMO_VETO_MPICP;
-                    native_bb_state = Some(
-                        match last_bb.bb_status {
-                            sumi_core::indicators::QmvBbStatus::TienKhoe => "TienKhoe",
-                            sumi_core::indicators::QmvBbStatus::TienDuyTri => "TienDuyTri",
-                            sumi_core::indicators::QmvBbStatus::TienBaoHoa => "TienBaoHoa",
-                            sumi_core::indicators::QmvBbStatus::TienYeu => "TienYeu",
-                        }
-                        .to_owned(),
-                    );
+            in_no_mans_land = tech_arc.in_no_mans_land;
+            medio_downtrend = tech_arc.medio_trend == MedioTrendState::Downtrend;
+            native_bb_state = tech_arc.native_bb_state.clone();
+            native_bb_fomo_veto = tech_arc.native_bb_fomo_veto;
+            cycle_node = tech_arc.cycle_node;
+            if tech_arc.vp60_valid {
+                let k_ref = split_k_at_as_of;
+                if tech_arc.vp60_val_price_splits > 0.0 {
+                    vp60_val_vnd = Some(tech_arc.vp60_val_price_splits / k_ref);
                 }
-                let cyc =
-                    sumi_core::indicators::compute_qmv_smart_money_cycle(&series.splits_candles);
-                if let Some(last_cyc) = cyc.last() {
-                    cycle_node = Some(last_cyc.node_number);
-                }
-                let last_idx = series.splits_candles.len() - 1;
-                let vp60 = sumi_core::indicators::compute_causal_rolling_vp60_at(
-                    &series.splits_candles,
-                    last_idx,
-                );
-                if vp60.valid {
-                    let k_ref = split_k_at_as_of.max(1e-6);
-                    if vp60.val_price > 0.0 {
-                        vp60_val_vnd = Some(vp60.val_price / k_ref);
-                    }
-                    if let Some(hvn_s) = vp60.next_hvn_above {
-                        let hvn_vnd = hvn_s / k_ref;
-                        if resolved_entry_vnd > 0.0 && hvn_vnd <= resolved_entry_vnd {
-                            vp60_next_hvn_vnd = None;
-                            vp60_is_open_air = true;
-                        } else {
-                            vp60_next_hvn_vnd = Some(hvn_vnd);
-                            let valid_user_sl = resolved_sl_vnd.filter(|&sl| {
-                                sl > 0.0
-                                    && if is_buy_order {
-                                        resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd
-                                    } else {
-                                        resolved_entry_vnd <= 0.0 || sl > resolved_entry_vnd
-                                    }
-                            });
-                            let capped_kl_sl = keylevel_vnd.map(|kl| {
-                                if is_buy_order && resolved_entry_vnd > 0.0 {
-                                    kl.max(resolved_entry_vnd * 0.94)
-                                } else {
-                                    kl
-                                }
-                            });
-                            let eff_sl_vnd = valid_user_sl
-                                .or(capped_kl_sl)
-                                .unwrap_or(resolved_entry_vnd * 0.94);
-                            if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
-                                let risk_vnd = (resolved_entry_vnd - eff_sl_vnd)
-                                    .max(resolved_entry_vnd * 0.025)
-                                    .min(resolved_entry_vnd * 0.06);
-                                vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
-                            }
-                        }
-                    } else {
+                if let Some(hvn_s) = tech_arc.vp60_next_hvn_above_splits {
+                    let hvn_vnd = hvn_s / k_ref;
+                    if resolved_entry_vnd > 0.0 && hvn_vnd <= resolved_entry_vnd {
+                        vp60_next_hvn_vnd = None;
                         vp60_is_open_air = true;
+                    } else {
+                        vp60_next_hvn_vnd = Some(hvn_vnd);
+                        let valid_user_sl = resolved_sl_vnd.filter(|&sl| {
+                            sl > 0.0
+                                && if is_buy_order {
+                                    resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd
+                                } else {
+                                    resolved_entry_vnd <= 0.0 || sl > resolved_entry_vnd
+                                }
+                        });
+                        let capped_kl_sl = keylevel_vnd.map(|kl| {
+                            if is_buy_order && resolved_entry_vnd > 0.0 {
+                                kl.max(resolved_entry_vnd * 0.94)
+                            } else {
+                                kl
+                            }
+                        });
+                        let eff_sl_vnd = valid_user_sl
+                            .or(capped_kl_sl)
+                            .unwrap_or(resolved_entry_vnd * 0.94);
+                        if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
+                            let risk_vnd = (resolved_entry_vnd - eff_sl_vnd)
+                                .max(resolved_entry_vnd * 0.025)
+                                .min(resolved_entry_vnd * 0.06);
+                            vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
+                        }
                     }
+                } else {
+                    vp60_is_open_air = true;
                 }
             }
-            if series.unadjusted_candles.len() >= 5 {
-                let end_idx = series.unadjusted_candles.len();
-                let start_idx = end_idx.saturating_sub(21);
-                let slice = if end_idx > 1 {
-                    &series.unadjusted_candles[start_idx..end_idx - 1]
-                } else {
-                    &series.unadjusted_candles[start_idx..end_idx]
-                };
-                let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
-                if max_h > 0.0 {
-                    prior_20d_high_unadj_vnd = Some(max_h);
-                }
-            } else if series.splits_candles.len() >= 5 {
-                let end_idx = series.splits_candles.len();
-                let start_idx = end_idx.saturating_sub(21);
-                let slice = if end_idx > 1 {
-                    &series.splits_candles[start_idx..end_idx - 1]
-                } else {
-                    &series.splits_candles[start_idx..end_idx]
-                };
-                let max_h = slice.iter().map(|c| c.high).fold(0.0_f64, f64::max);
-                if max_h > 0.0 {
-                    prior_20d_high_unadj_vnd = Some(max_h / dp.split_factor_k.max(1e-6));
-                }
-            }
+            prior_20d_high_unadj_vnd = tech_arc.prior_20d_high_unadj_vnd;
         }
     }
 
@@ -1936,12 +2277,19 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let corp_audit_opt = if is_non_eq {
         None
     } else {
-        let standalone_audit = market_store
-            .and_then(|st| {
-                sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, &bare, Some(as_of))
+        let standalone_audit = match cached_standalone_corp_audit {
+            Some(cached) => cached,
+            None => market_store
+                .and_then(|st| {
+                    sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+                        st,
+                        &bare,
+                        Some(as_of),
+                    )
                     .ok()
-            })
-            .filter(|a| a.data_available);
+                })
+                .filter(|a| a.data_available),
+        };
         standalone_audit.or_else(|| {
             yumeko_bridge
                 .filter(|b| b.is_available())
@@ -5346,6 +5694,153 @@ mod tests {
                 .iter()
                 .any(|w| w.short_code == "M08"),
             "VN30F1! in personal_store pretrade guard must never fire M08!"
+        );
+
+        // Verify `open_fast_if_initialized` + warm `Pre-Trade Deja-Vu Guard` executes in `< 10ms`
+        // while accurately reacting to keystroke changes (`entry`, `sl`, `tp`, `qty`):
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap();
+        let fpt_bars: Vec<OhlcvBar> = (start_d..=d_1223)
+            .enumerate()
+            .map(|(idx, d)| {
+                let px = 115_000.0 + (idx as f64) * 350.0;
+                let vol = 1_400_000.0 + ((idx * 137) % 19) as f64 * 185_000.0;
+                OhlcvBar::new(d * 86_400_000, px - 200.0, px + 400.0, px - 300.0, px, vol)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, adj),
+                &fpt_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+        // Cold warm-up call #1
+        let _cold = mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(134_000.0),
+                Some(127_000.0),
+                Some(148_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                "2026-12-23",
+                true,
+                &PreTradeGuardOverridesDto::default(),
+            )
+            .unwrap();
+
+        // Warm per-keystroke call #2 via `open_fast_if_initialized` MUST finish `< 10ms`
+        let hot_t0 = std::time::Instant::now();
+        let fast_mem = SumiAgentMemoryStore::open_fast_if_initialized(&brain_dir).unwrap();
+        let warm = fast_mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(135_000.0),
+                Some(128_500.0),
+                Some(150_000.0),
+                Some(600.0),
+                "2/3",
+                false,
+                "2026-12-23",
+                true,
+                &PreTradeGuardOverridesDto::default(),
+            )
+            .unwrap();
+        let hot_elapsed = hot_t0.elapsed();
+        assert!(
+            hot_elapsed.as_millis() < 10,
+            "Warm Pre-Trade Deja-Vu Guard hot path must run < 10ms, took {:?}",
+            hot_elapsed
+        );
+        assert_eq!(warm.symbol, "FPT");
+        assert!(
+            !warm
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M08"),
+            "FPT at 138k should not trigger M08 penny warning before same-day EOD update"
+        );
+
+        // Same-day `15:05 EOD` in-place `1D` bar close update (same `timestamp_ms`, same `bar_count`!)
+        // MUST immediately invalidate `pretrade_symbol_tech_cache`:
+        let wm_before_same_day_eod =
+            compute_pretrade_symbol_tech_watermark(&mkt, &fpt_sk, "2026-12-23");
+        let mut crashed_eod_bar = *fpt_bars.last().unwrap();
+        crashed_eod_bar.close = 8_200.0;
+        crashed_eod_bar.low = 8_100.0;
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, adj),
+                &[crashed_eod_bar],
+                "eod_1505",
+                Some(false),
+            )
+            .unwrap();
+        }
+        let wm_after_same_day_eod =
+            compute_pretrade_symbol_tech_watermark(&mkt, &fpt_sk, "2026-12-23");
+        assert_ne!(
+            wm_after_same_day_eod, wm_before_same_day_eod,
+            "In-place same-day 15:05 EOD close update MUST invalidate pretrade_symbol_tech_cache watermark!"
+        );
+        let after_same_day_eod = fast_mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HOSE:FPT",
+                "BUY",
+                None,
+                None,
+                None,
+                Some(600.0),
+                "2/3",
+                false,
+                "2026-12-23",
+                true,
+                &PreTradeGuardOverridesDto::default(),
+            )
+            .unwrap();
+        assert!(
+            after_same_day_eod
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M08"),
+            "Same-day EOD unadjusted close drop < 10,000đ MUST bust stale tech cache and fire M08!"
+        );
+
+        // Upserting `symbol_pit_quarterly_fundamentals` (`sync-pit-bctc`, `0` change to `1D` bars)
+        // MUST also immediately invalidate `compute_pretrade_symbol_tech_watermark`:
+        mkt.upsert_pit_quarterly_fundamentals(&[sumi_data::PitQuarterlyFundamentalRecord {
+            exchange: "HOSE".to_owned(),
+            symbol: "FPT".to_owned(),
+            fiscal_year: 2026,
+            fiscal_quarter: 3,
+            fye_month: Some(12),
+            period_end_ms: days_from_civil(2026, 9, 30) * 86_400_000,
+            published_at_ms: Some(days_from_civil(2026, 10, 22) * 86_400_000),
+            public_visible_ts_ms: days_from_civil(2026, 10, 22) * 86_400_000,
+            eps_ttm: Some(5_200.0),
+            eps_yoy_pct: Some(21.5),
+            roe_pct: Some(27.8),
+            net_profit_yoy_pct: Some(22.0),
+            dilution_pct: Some(0.5),
+            source: "test_bctc".to_owned(),
+            updated_at_ms: 1_766_500_000_000,
+        }])
+        .unwrap();
+        let wm_after_bctc = compute_pretrade_symbol_tech_watermark(&mkt, &fpt_sk, "2026-12-23");
+        assert_ne!(
+            wm_after_bctc, wm_after_same_day_eod,
+            "sync-pit-bctc upsert MUST invalidate pretrade_symbol_tech_cache watermark!"
         );
     }
 }

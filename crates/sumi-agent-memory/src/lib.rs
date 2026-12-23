@@ -459,7 +459,34 @@ pub struct SumiAgentMemoryStore {
     readonly: bool,
 }
 
+fn initialized_brain_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 impl SumiAgentMemoryStore {
+    /// Fast `< 0.05ms` hot-path handle constructor for interactive per-keystroke evaluations
+    /// (`Pre-Trade Deja-Vu Guard`, Companion routine & holding shield). When `brain_dir` has already
+    /// completed [`Self::open`] in this process and `sumi_agent_memory.sqlite` + `CONSTITUTION.md`
+    /// remain present on disk, skips redundant file materialization, schema DDL, and `FTS5` directory walks.
+    pub fn open_fast_if_initialized(brain_dir: &Path) -> MemoryResult<Self> {
+        let db_path = brain_dir.join("sumi_agent_memory.sqlite");
+        let already_init = db_path.is_file()
+            && brain_dir.join("CONSTITUTION.md").is_file()
+            && initialized_brain_dirs()
+                .lock()
+                .is_ok_and(|g| g.contains(brain_dir));
+        if already_init {
+            return Ok(Self {
+                brain_dir: brain_dir.to_path_buf(),
+                db_path,
+                readonly: false,
+            });
+        }
+        Self::open(brain_dir, None)
+    }
+
     /// Opens (and initializes on first run) `<brain_dir>/sumi_agent_memory.sqlite` plus materialized
     /// `CONSTITUTION.md`, `TRADER_PROFILE.md`, `steering/*.md`, `skills/canonical/*/SKILL.md`, and
     /// `skills/learned/`. If `docs_root` is provided (or discoverable), indexes `docs/qmv_research/` into `FTS5`.
@@ -514,6 +541,9 @@ impl SumiAgentMemoryStore {
         };
         store.init_schema()?;
         store.ensure_knowledge_indexed(docs_root)?;
+        if let Ok(mut guard) = initialized_brain_dirs().lock() {
+            guard.insert(brain_dir.to_path_buf());
+        }
         Ok(store)
     }
 

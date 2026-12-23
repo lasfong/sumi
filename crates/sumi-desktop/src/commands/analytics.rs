@@ -204,6 +204,42 @@ pub async fn get_market_breadth_and_rrg(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+#[derive(Clone)]
+struct RrgOwnedFeed {
+    ticker: String,
+    symbol: String,
+    exchange: String,
+    sector_group: QmvSectorGroup,
+    money_tier: QmvMoneyTier,
+    raw_px: Option<f64>,
+    candles: Vec<Candle>,
+}
+
+struct CachedRrgUniverseBase {
+    bench_candles: Vec<Candle>,
+    owned_all: Vec<RrgOwnedFeed>,
+    market_breadth_bb: QmvMarketBreadthBbReport,
+    nine_ball_rotation: NineBallRotationReport,
+}
+
+type RrgUniverseCacheKey = (String, String, Option<i64>);
+type RrgUniverseCacheMap =
+    std::collections::HashMap<RrgUniverseCacheKey, std::sync::Arc<CachedRrgUniverseBase>>;
+type RrgResponseCacheKey = (String, String, Option<i64>, String);
+type RrgResponseCacheMap = std::collections::HashMap<RrgResponseCacheKey, MarketBreadthRrgResponse>;
+
+fn rrg_universe_base_cache() -> &'static std::sync::Mutex<RrgUniverseCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RrgUniverseCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn rrg_response_cache() -> &'static std::sync::Mutex<RrgResponseCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RrgResponseCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn compute_market_breadth_rrg_inner(
     store: &sumi_data::SqliteMarketStore,
     tier_cache: &sumi_data::PitUniverseTierCache,
@@ -223,165 +259,208 @@ fn compute_market_breadth_rrg_inner(
         completed_days.saturating_mul(86_400).saturating_add(86_399)
     });
     let cutoff_ms_opt = d1_eod_cutoff_secs.map(|s| s.saturating_mul(1_000));
-    let bar_query_mode = cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
-        before_ms: cut.saturating_add(1),
-    });
-    let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
-    let bench_bars = store
-        .query_bars(
-            &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
-            bar_query_mode,
-            320,
-        )
-        .map(|p| p.bars)
-        .unwrap_or_default();
-    let bench_candles: Vec<Candle> = bench_bars
-        .iter()
-        .map(|b| b.to_core_candle(Interval::D1))
-        .collect();
-
-    let ex_filter = match scope_clone.as_str() {
-        "HOSE" | "HNX" | "UPCOM" => Some(scope_clone.as_str()),
-        _ => None,
+    let can_cache = store.path().is_file();
+    let d1_wm = if can_cache {
+        sumi_cli::agent_tools::compute_d1_candles_watermark(store, cutoff_ms_opt)
+    } else {
+        String::new()
     };
-    let symbols = store.search_local_symbols("", ex_filter, 2_500)?;
-    let unadj_map = store
-        .load_vn_unadjusted_close_map(cutoff_ms_opt)
-        .unwrap_or_default();
-
-    struct OwnedFeed {
-        ticker: String,
-        symbol: String,
-        exchange: String,
-        sector_group: QmvSectorGroup,
-        money_tier: QmvMoneyTier,
-        raw_px: Option<f64>,
-        candles: Vec<Candle>,
+    let db_path_str = store.path().display().to_string();
+    let resp_key = (
+        db_path_str.clone(),
+        d1_wm.clone(),
+        d1_eod_cutoff_secs,
+        scope_clone.clone(),
+    );
+    if can_cache
+        && let Ok(guard) = rrg_response_cache().lock()
+        && let Some(hit) = guard.get(&resp_key)
+    {
+        let mut resp = hit.clone();
+        resp.as_of_date = as_of_clone;
+        resp.replay_locked = replay_locked;
+        resp.elapsed_ms = started.elapsed().as_millis() as u64;
+        return Ok(resp);
     }
 
-    let mut owned_all = Vec::new();
-    for s in symbols {
-        if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
-            || s.market_type == "index"
-            || s.symbol.ends_with("F1!")
-            || s.symbol.starts_with("VN30F")
-            || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
-            || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
-        {
-            continue;
-        }
-        let Ok(key) = SymbolKey::parse(&s.ticker) else {
-            continue;
-        };
-        let Ok(page) = store.query_bars(
-            &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-            bar_query_mode,
-            220,
-        ) else {
-            continue;
-        };
-        if page.bars.len() < 30 {
-            continue;
-        }
-        let sym_up = s.symbol.to_ascii_uppercase();
-        let prof = lookup_qmv_profile(&sym_up);
-        let (sg, _) = tier_cache.resolve_symbol_sector(Some(store), &sym_up, None);
-        let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
-        let raw_px = unadj_map
-            .get(&s.ticker)
-            .or_else(|| unadj_map.get(&sym_up))
-            .copied();
-        if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-            && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-        {
-            mt = QmvMoneyTier::Dt3;
-        }
-        let candles: Vec<Candle> = page
-            .bars
+    let base_key = (db_path_str, d1_wm, d1_eod_cutoff_secs);
+    let cached_base_opt = if can_cache {
+        rrg_universe_base_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&base_key).cloned())
+    } else {
+        None
+    };
+
+    let base_arc = if let Some(hit) = cached_base_opt {
+        hit
+    } else {
+        let bar_query_mode =
+            cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
+                before_ms: cut.saturating_add(1),
+            });
+        let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
+        let bench_bars = store
+            .query_bars(
+                &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
+                bar_query_mode,
+                320,
+            )
+            .map(|p| p.bars)
+            .unwrap_or_default();
+        let bench_candles: Vec<Candle> = bench_bars
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
-        owned_all.push(OwnedFeed {
-            ticker: s.ticker,
-            symbol: s.symbol,
-            exchange: s.exchange,
-            sector_group: sg,
-            money_tier: mt,
-            raw_px,
-            candles,
-        });
-    }
 
-    if owned_all.len() >= 100 {
-        let raw_anchors: Vec<Vec<Candle>> = owned_all
-            .iter()
-            .map(|f| match (f.raw_px, f.candles.last()) {
-                (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
-                    open: rpx,
-                    high: rpx,
-                    low: rpx,
-                    close: rpx,
-                    ..last_c.clone()
-                }],
-                _ => Vec::new(),
-            })
-            .collect();
-        let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
-            .iter()
-            .zip(raw_anchors.iter())
-            .map(|(f, ra)| PitUniverseFeedInput {
-                symbol: &f.symbol,
-                adjusted_candles: &f.candles,
-                raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
-            })
-            .collect();
-        let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(store, d1_eod_cutoff_secs);
-        let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
-            Some(resolve_live_pit_dt1_dt2_tiers(
-                &pit_inputs,
-                d1_eod_cutoff_secs,
-            ))
-        } else {
-            None
-        };
-        let dyn_tiers_ref = dyn_tiers_cached
-            .as_deref()
-            .or(dyn_tiers_owned.as_ref())
-            .unwrap();
-        for f in &mut owned_all {
-            if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
-                f.money_tier = t;
-            }
-            if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-                && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+        // Load full 3-exchange VN universe (`ex_filter = None`) once so `ALL_VN`, `HOSE`, `HNX`, `UPCOM`,
+        // `PIT_DT1_DT2`, and `QMV30/60` all share a single `CachedRrgUniverseBase` (`8.3s -> < 15ms`).
+        let symbols = store.search_local_symbols("", None, 2_500)?;
+        let unadj_map = store
+            .load_vn_unadjusted_close_map(cutoff_ms_opt)
+            .unwrap_or_default();
+
+        let mut owned_all = Vec::new();
+        for s in symbols {
+            if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                || s.market_type == "index"
+                || s.symbol.ends_with("F1!")
+                || s.symbol.starts_with("VN30F")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
             {
-                f.money_tier = QmvMoneyTier::Dt3;
+                continue;
+            }
+            let Ok(key) = SymbolKey::parse(&s.ticker) else {
+                continue;
+            };
+            let Ok(page) = store.query_bars(
+                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                bar_query_mode,
+                220,
+            ) else {
+                continue;
+            };
+            if page.bars.len() < 30 {
+                continue;
+            }
+            let sym_up = s.symbol.to_ascii_uppercase();
+            let prof = lookup_qmv_profile(&sym_up);
+            let (sg, _) = tier_cache.resolve_symbol_sector(Some(store), &sym_up, None);
+            let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
+            let raw_px = unadj_map
+                .get(&s.ticker)
+                .or_else(|| unadj_map.get(&sym_up))
+                .copied();
+            if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                mt = QmvMoneyTier::Dt3;
+            }
+            let candles: Vec<Candle> = page
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
+            owned_all.push(RrgOwnedFeed {
+                ticker: s.ticker,
+                symbol: s.symbol,
+                exchange: s.exchange,
+                sector_group: sg,
+                money_tier: mt,
+                raw_px,
+                candles,
+            });
+        }
+
+        if owned_all.len() >= 100 {
+            let raw_anchors: Vec<Vec<Candle>> = owned_all
+                .iter()
+                .map(|f| match (f.raw_px, f.candles.last()) {
+                    (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
+                        open: rpx,
+                        high: rpx,
+                        low: rpx,
+                        close: rpx,
+                        ..last_c.clone()
+                    }],
+                    _ => Vec::new(),
+                })
+                .collect();
+            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
+                .iter()
+                .zip(raw_anchors.iter())
+                .map(|(f, ra)| PitUniverseFeedInput {
+                    symbol: &f.symbol,
+                    adjusted_candles: &f.candles,
+                    raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
+                })
+                .collect();
+            let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(store, d1_eod_cutoff_secs);
+            let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
+                Some(resolve_live_pit_dt1_dt2_tiers(
+                    &pit_inputs,
+                    d1_eod_cutoff_secs,
+                ))
+            } else {
+                None
+            };
+            let dyn_tiers_ref = dyn_tiers_cached
+                .as_deref()
+                .or(dyn_tiers_owned.as_ref())
+                .unwrap();
+            for f in &mut owned_all {
+                if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
+                    f.money_tier = t;
+                }
+                if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                    && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                {
+                    f.money_tier = QmvMoneyTier::Dt3;
+                }
             }
         }
-    }
 
-    let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
+        let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
+            .iter()
+            .map(|f| QmvUniverseSymbolFeed {
+                symbol: &f.symbol,
+                sector_group: f.sector_group,
+                money_tier: f.money_tier,
+                candles: &f.candles,
+                raw_unadjusted_close: f.raw_px,
+            })
+            .collect();
+        let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
+            &radar_feeds,
+            (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
+            d1_eod_cutoff_secs,
+        );
+        drop(radar_feeds);
+
+        let arc = std::sync::Arc::new(CachedRrgUniverseBase {
+            bench_candles,
+            owned_all,
+            market_breadth_bb,
+            nine_ball_rotation,
+        });
+        if can_cache && let Ok(mut guard) = rrg_universe_base_cache().lock() {
+            if guard.len() >= 8 {
+                guard.clear();
+            }
+            guard.insert(base_key, std::sync::Arc::clone(&arc));
+        }
+        arc
+    };
+
+    let owned: Vec<&RrgOwnedFeed> = base_arc
+        .owned_all
         .iter()
-        .map(|f| QmvUniverseSymbolFeed {
-            symbol: &f.symbol,
-            sector_group: f.sector_group,
-            money_tier: f.money_tier,
-            candles: &f.candles,
-            raw_unadjusted_close: f.raw_px,
-        })
-        .collect();
-    let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
-        &radar_feeds,
-        (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
-        d1_eod_cutoff_secs,
-    );
-    drop(radar_feeds);
-
-    let owned: Vec<OwnedFeed> = owned_all
-        .into_iter()
         .filter(|f| {
             let prof = lookup_qmv_profile(&f.symbol);
             match scope_clone.as_str() {
+                "HOSE" | "HNX" | "UPCOM" => f.exchange.eq_ignore_ascii_case(&scope_clone),
                 "PIT_DT1_DT2" => matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2),
                 "PIT_DT1" | "DT1" => f.money_tier == QmvMoneyTier::Dt1,
                 "DT2" => f.money_tier == QmvMoneyTier::Dt2,
@@ -407,17 +486,17 @@ fn compute_market_breadth_rrg_inner(
 
     let snapshot = compute_market_breadth_and_rrg(
         &feeds,
-        &bench_candles,
+        &base_arc.bench_candles,
         Timeframe::D1,
         "VNINDEX",
         d1_eod_cutoff_secs,
     );
 
-    // Aggregate 11 QMV Sectors Heatmap from causal breadth rotations
+    // Aggregate 11 QMV Sectors Heatmap from causal breadth rotations using dynamic ICB L2–L4 taxonomy
     let mut by_sector: BTreeMap<String, (QmvSector, Vec<SectorHeatmapTileDto>)> = BTreeMap::new();
     for rot in &snapshot.rotations {
         let prof = lookup_qmv_profile(&rot.symbol);
-        let sec = prof.map_or(QmvSector::OtherCyclical, |p| p.sector);
+        let (_, sec) = tier_cache.resolve_symbol_sector(Some(store), &rot.symbol, None);
         let code = sec.code().to_owned();
         let tile = SectorHeatmapTileDto {
             ticker: rot.instrument_id.clone(),
@@ -496,16 +575,23 @@ fn compute_market_breadth_rrg_inner(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    Ok(MarketBreadthRrgResponse {
+    let response = MarketBreadthRrgResponse {
         scope: scope_clone,
         as_of_date: as_of_clone,
         replay_locked,
         snapshot,
         sectors,
-        market_breadth_bb: Some(market_breadth_bb),
-        nine_ball_rotation: Some(nine_ball_rotation),
+        market_breadth_bb: Some(base_arc.market_breadth_bb.clone()),
+        nine_ball_rotation: Some(base_arc.nine_ball_rotation.clone()),
         elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    };
+    if can_cache && let Ok(mut guard) = rrg_response_cache().lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(resp_key, response.clone());
+    }
+    Ok(response)
 }
 
 // ============================================================================
@@ -2578,5 +2664,107 @@ mod tests {
             (fpt_w1.last_close - fpt_bars[146].close).abs() < 1e-6,
             "1W Replay on week starting bar[140] must include completed week through bar[146] without leaking bar[147]"
         );
+    }
+
+    #[test]
+    fn v432_rrg_shared_universe_cache_filters_hose_hnx_upcom_and_maps_icb_l2_l4_sectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = sumi_data::SqliteMarketStore::open(tmp.path().join("rrg_cache.db")).unwrap();
+        let tier_cache = sumi_data::PitUniverseTierCache::new();
+
+        let base_ms = 1_760_000_000_000_i64;
+        let mk_bars = |base_px: f64, step: f64| -> Vec<OhlcvBar> {
+            (0..60_i64)
+                .map(|i| {
+                    let px = base_px + (i as f64) * step;
+                    OhlcvBar::new(
+                        base_ms + i * 86_400_000,
+                        px - step,
+                        px + step * 2.0,
+                        px - step * 1.5,
+                        px,
+                        800_000.0,
+                    )
+                })
+                .collect()
+        };
+
+        // Seed VNINDEX + 1 HOSE (`NEWBANK` with ICB `8355` Ngân hàng outside static `QMV_SYMBOL_PROFILES`),
+        // 1 HNX (`SHS`), and 1 UPCOM (`ACV`)
+        let vni_sym = sumi_data::ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VNINDEX", true);
+        let mut hose_bank =
+            sumi_data::ResolvedSymbol::from_cafef_vn_ticker("HOSE", "NEWBANK", false);
+        hose_bank.icb_code = Some("8355".to_owned());
+        hose_bank.icb_name = Some("Ngân hàng".to_owned());
+        let hnx_sym = sumi_data::ResolvedSymbol::from_cafef_vn_ticker("HNX", "SHS", false);
+        let upcom_sym = sumi_data::ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "ACV", false);
+
+        for (sym, bars) in [
+            (vni_sym, mk_bars(1_220.0, 2.0)),
+            (hose_bank, mk_bars(32_000.0, 180.0)),
+            (hnx_sym, mk_bars(18_000.0, 90.0)),
+            (upcom_sym, mk_bars(95_000.0, 350.0)),
+        ] {
+            let sk = SymbolKey::parse(&sym.ticker).unwrap();
+            store.upsert_symbol(&sym).unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let all_res = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "ALL_VN".to_owned(),
+            None,
+            None,
+            false,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(all_res.snapshot.rotations.len(), 3);
+        // `NEWBANK` (unknown to static profile, persisted ICB `8355`) MUST map to `BANKING` sector heatmap!
+        assert!(
+            all_res.sectors.iter().any(|g| {
+                g.sector_code == QmvSector::Banking.code()
+                    && g.stocks.iter().any(|t| t.symbol == "NEWBANK")
+            }),
+            "ICB L4 8355 symbol outside QMV_SYMBOL_PROFILES must map to Banking in RRG heatmap"
+        );
+
+        for (ex, expected_sym) in [("HOSE", "NEWBANK"), ("HNX", "SHS"), ("UPCOM", "ACV")] {
+            let t0 = std::time::Instant::now();
+            let ex_res = compute_market_breadth_rrg_inner(
+                &store,
+                &tier_cache,
+                ex.to_owned(),
+                None,
+                None,
+                false,
+                t0,
+            )
+            .unwrap();
+            assert!(
+                t0.elapsed().as_millis() < 15,
+                "Warm RRG scope `{ex}` from CachedRrgUniverseBase must run < 15ms"
+            );
+            assert_eq!(
+                ex_res.snapshot.rotations.len(),
+                1,
+                "Exchange scope `{ex}` must strictly filter to 1 symbol, got {:?}",
+                ex_res
+                    .snapshot
+                    .rotations
+                    .iter()
+                    .map(|r| &r.instrument_id)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(ex_res.snapshot.rotations[0].symbol, expected_sym);
+        }
     }
 }

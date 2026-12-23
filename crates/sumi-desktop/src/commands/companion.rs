@@ -355,12 +355,13 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
     let eff_as_of = resolve_replay_clamped_as_of(query.as_of.as_deref(), &guard);
     let allow_cache_write = !guard.replay_active;
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let market_store = state.market_store.clone();
 
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let clean_ceiling_opt = query
             .nine_ball_ceiling
             .as_deref()
@@ -372,7 +373,7 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             } else {
                 let (live_ceiling, live_guard_alert, _) =
                     sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
-                        st_ro.as_ref(),
+                        Some(&market_store),
                         Some(&eff_as_of),
                     );
                 (
@@ -389,7 +390,7 @@ pub async fn companion_evaluate_pretrade_guard_cmd(
             price_plane: query.price_plane,
         };
         mem.evaluate_pretrade_guard_for_symbol_with_overrides(
-            st_ro.as_ref(),
+            Some(&market_store),
             Some(&bridge),
             &query.symbol,
             &query.side,
@@ -467,7 +468,7 @@ pub async fn companion_get_routine_status_cmd(
 
     let data_dir = state.data_dir.clone();
     let config_dir = state.config_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let market_store = state.market_store.clone();
     let now_ms = Utc::now().timestamp_millis();
     let replay_active = guard.replay_active;
     let clamped_as_of = resolve_replay_clamped_as_of(None, &guard);
@@ -475,8 +476,10 @@ pub async fn companion_get_routine_status_cmd(
     let do_dispatch = dispatch_due_notifications.unwrap_or(false) && !replay_active;
 
     let (status, popped_due) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let as_of = clamped_as_of;
         let eff_eval_ms = if replay_active {
             chrono::NaiveDate::parse_from_str(&as_of, "%Y-%m-%d")
@@ -486,7 +489,6 @@ pub async fn companion_get_routine_status_cmd(
         } else {
             now_ms
         };
-        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let clean_ceiling_opt = nine_ball_ceiling
             .as_deref()
             .map(str::trim)
@@ -497,7 +499,7 @@ pub async fn companion_get_routine_status_cmd(
             } else {
                 let (live_ceiling, live_guard_alert, _) =
                     sumi_cli::agent_tools::evaluate_fast_nine_ball_ceiling(
-                        st_ro.as_ref(),
+                        Some(&market_store),
                         Some(&as_of),
                     );
                 (
@@ -509,11 +511,16 @@ pub async fn companion_get_routine_status_cmd(
             };
         let eff_ceiling = eff_ceiling_owned.as_str();
         let shield_alerts = mem
-            .evaluate_personal_holding_shield(st_ro.as_ref(), &as_of)
+            .evaluate_personal_holding_shield(Some(&market_store), &as_of)
             .map_or(0, |s| s.urgent_alert_count);
         let bridge = YumekoReadOnlyBridge::discover_default();
         let rep_opt = mem
-            .compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &as_of, allow_cache_write)
+            .compute_personal_forensics_arc(
+                Some(&market_store),
+                Some(&bridge),
+                &as_of,
+                allow_cache_write,
+            )
             .ok();
         let top_hint = rep_opt
             .as_ref()

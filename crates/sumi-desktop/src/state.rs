@@ -42,13 +42,19 @@ pub struct PersistedBrokerSnapshot {
     pub order_types_meta: HashMap<u64, String>,
 }
 
-/// Metadata for a True Blind Replay Drill (random historical symbol, normalized to `100.00` at cut bar).
+const fn default_unit_scale() -> f64 {
+    1.0
+}
+
+/// Metadata for a True Blind Replay Drill (random historical symbol, normalized to `100.00` price and `~100,000` volume at cut bar).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlindDrillMeta {
     pub enabled: bool,
     pub alias_code: String,
     pub price_scale: f64,
+    #[serde(default = "default_unit_scale")]
+    pub volume_scale: f64,
     pub revealed: bool,
     pub real_ticker: String,
     pub cut_date: String,
@@ -58,7 +64,7 @@ pub struct BlindDrillMeta {
 }
 
 impl BlindDrillMeta {
-    /// Returns a spoiler-free copy with `real_ticker`, `cut_date`, and `time_shift_ms` masked while `!revealed`.
+    /// Returns a spoiler-free copy with `real_ticker`, `cut_date`, `volume_scale`, and `time_shift_ms` masked while `!revealed`.
     #[must_use]
     pub fn masked_for_ui(&self) -> Self {
         if self.revealed {
@@ -68,6 +74,7 @@ impl BlindDrillMeta {
                 enabled: self.enabled,
                 alias_code: self.alias_code.clone(),
                 price_scale: self.price_scale,
+                volume_scale: 1.0,
                 revealed: false,
                 real_ticker: String::new(),
                 cut_date: String::new(),
@@ -267,12 +274,48 @@ pub fn resolve_sumi_mcp_executable() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
+/// Resolves the canonical `<SUMI_DATA_DIR>` for `AppState` (`runtime.lock`, `agent_brain`, `kt01_verdicts`):
+/// 1. Explicit non-empty `SUMI_DATA_DIR` always takes highest priority so `runtime.lock` aligns 1:1 with `deeplink.rs` & `Yumeko`.
+/// 2. When `SUMI_DATA_DIR` is unset: if `workspace_db_path` and `market_db_path` share the same parent directory
+///    (default `~/.local/share/sumi` OR isolated `TempDir` tests), uses `workspace_db_path.parent()`.
+/// 3. If only `SUMI_MARKET_DB` points to a separate directory, falls back to `sumi_data_dir()`.
+#[must_use]
+pub fn resolve_effective_state_data_dir(
+    market_db_path: &Path,
+    workspace_db_path: &Path,
+) -> PathBuf {
+    let explicit_env = std::env::var_os("SUMI_DATA_DIR")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from);
+    resolve_effective_state_data_dir_with_env(
+        market_db_path,
+        workspace_db_path,
+        explicit_env.as_deref(),
+        &sumi_data_dir(),
+    )
+}
+
+#[must_use]
+fn resolve_effective_state_data_dir_with_env(
+    market_db_path: &Path,
+    workspace_db_path: &Path,
+    explicit_sumi_data_dir: Option<&Path>,
+    default_data_dir: &Path,
+) -> PathBuf {
+    if let Some(explicit) = explicit_sumi_data_dir {
+        return explicit.to_path_buf();
+    }
+    if let (Some(mp), Some(wp)) = (market_db_path.parent(), workspace_db_path.parent())
+        && mp == wp
+    {
+        return wp.to_path_buf();
+    }
+    default_data_dir.to_path_buf()
+}
+
 impl AppState {
     pub fn initialize(market_db_path: PathBuf, workspace_db_path: PathBuf) -> DesktopResult<Self> {
-        let data_dir = market_db_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(sumi_data_dir);
+        let data_dir = resolve_effective_state_data_dir(&market_db_path, &workspace_db_path);
         let config_dir = sumi_config_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&config_dir);
@@ -946,6 +989,49 @@ mod tests {
             app_store.count_pit_quarterly_fundamentals().unwrap(),
             1,
             "Desktop startup must auto-seed missing PIT quarterly fundamentals from seed DB"
+        );
+    }
+
+    #[test]
+    fn v432_resolve_effective_state_data_dir_honors_sumi_data_dir_when_market_db_is_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_data = tmp.path().join("custom_sumi_data");
+        let ext_market = tmp.path().join("ext_ssd").join("sumi_market.db");
+        let default_data = tmp.path().join("default_share_sumi");
+        let ws_in_default = default_data.join("workspace.db");
+
+        // 1. Explicit `SUMI_DATA_DIR` wins even when `SUMI_MARKET_DB` is in a separate folder
+        assert_eq!(
+            resolve_effective_state_data_dir_with_env(
+                &ext_market,
+                &ws_in_default,
+                Some(&custom_data),
+                &default_data,
+            ),
+            custom_data
+        );
+
+        // 2. Unset `SUMI_DATA_DIR` + separate `SUMI_MARKET_DB` falls back to `default_data_dir` (never `ext_ssd`!)
+        assert_eq!(
+            resolve_effective_state_data_dir_with_env(
+                &ext_market,
+                &ws_in_default,
+                None,
+                &default_data,
+            ),
+            default_data
+        );
+
+        // 3. Unset `SUMI_DATA_DIR` + co-located TempDir `m.db` & `w.db` preserves isolated `TempDir` parent
+        let iso_dir = tmp.path().join("iso_test");
+        assert_eq!(
+            resolve_effective_state_data_dir_with_env(
+                &iso_dir.join("m.db"),
+                &iso_dir.join("w.db"),
+                None,
+                &default_data,
+            ),
+            iso_dir
         );
     }
 }

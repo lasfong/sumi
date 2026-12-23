@@ -89,8 +89,51 @@ fn compute_blind_time_shift_ms(first_bar_timestamp_ms: i64) -> i64 {
     (raw_delta / WEEK_DURATION_MS) * WEEK_DURATION_MS
 }
 
-fn scale_and_shift_ohlcv_bars(bars: &[OhlcvBar], scale: f64, time_shift_ms: i64) -> Vec<OhlcvBar> {
-    let round2 = |v: f64| (v * scale * 100.0).round() / 100.0;
+/// Computes a strictly causal (`<= cut_idx`, zero future peek!) positive constant volume scale
+/// normalizing the median of up to 20 positive bars ending at `cut_idx` to `100,000` units.
+/// Because `volume_scale > 0` is constant across the series, all relative volume ratios
+/// (`RVOL5`, `RVOL20`, `Native BB v4.1`, `VP60` bin weights, `VPA`) remain bit-exact invariant.
+#[must_use]
+pub(crate) fn compute_causal_blind_volume_scale(raw_bars: &[OhlcvBar], cut_idx: usize) -> f64 {
+    if raw_bars.is_empty() {
+        return 1.0;
+    }
+    let end = cut_idx.min(raw_bars.len() - 1);
+    let start = end.saturating_sub(19);
+    let mut pos_vols: Vec<f64> = raw_bars[start..=end]
+        .iter()
+        .map(|b| b.volume)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if pos_vols.is_empty() {
+        return 1.0;
+    }
+    pos_vols.sort_by(f64::total_cmp);
+    let mid = pos_vols.len() / 2;
+    let median_vol = if pos_vols.len() % 2 == 1 {
+        pos_vols[mid]
+    } else {
+        (pos_vols[mid - 1] + pos_vols[mid]) * 0.5
+    };
+    if median_vol > 0.0 {
+        100_000.0 / median_vol.max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn scale_and_shift_ohlcv_bars(
+    bars: &[OhlcvBar],
+    price_scale: f64,
+    volume_scale: f64,
+    time_shift_ms: i64,
+) -> Vec<OhlcvBar> {
+    let eff_vol_scale = if volume_scale.is_finite() && volume_scale > 0.0 {
+        volume_scale
+    } else {
+        1.0
+    };
+    let round2 = |v: f64| (v * price_scale * 100.0).round() / 100.0;
     bars.iter()
         .map(|b| OhlcvBar {
             timestamp: b.timestamp.saturating_sub(time_shift_ms),
@@ -98,15 +141,19 @@ fn scale_and_shift_ohlcv_bars(bars: &[OhlcvBar], scale: f64, time_shift_ms: i64)
             high: round2(b.high),
             low: round2(b.low),
             close: round2(b.close),
-            volume: b.volume,
-            turnover: b.turnover * scale,
+            volume: if b.volume.is_finite() && b.volume >= 0.0 {
+                (b.volume * eff_vol_scale).round().max(0.0)
+            } else {
+                0.0
+            },
+            turnover: b.turnover * price_scale * eff_vol_scale,
         })
         .collect()
 }
 
 #[cfg(test)]
 fn scale_ohlcv_bars(bars: &[OhlcvBar], scale: f64) -> Vec<OhlcvBar> {
-    scale_and_shift_ohlcv_bars(bars, scale, 0)
+    scale_and_shift_ohlcv_bars(bars, scale, 1.0, 0)
 }
 
 fn map_speed(mult: f64) -> ReplaySpeed {
@@ -199,6 +246,7 @@ pub(crate) fn materialize_replay_bars(
                         Some(bd) => scale_and_shift_ohlcv_bars(
                             &older.bars,
                             bd.price_scale,
+                            bd.volume_scale,
                             bd.time_shift_ms,
                         ),
                         None => older.bars,
@@ -224,7 +272,12 @@ pub(crate) fn materialize_replay_bars(
             4_000,
         ) {
             return match active_blind {
-                Some(bd) => scale_and_shift_ohlcv_bars(&res.bars, bd.price_scale, bd.time_shift_ms),
+                Some(bd) => scale_and_shift_ohlcv_bars(
+                    &res.bars,
+                    bd.price_scale,
+                    bd.volume_scale,
+                    bd.time_shift_ms,
+                ),
                 None => res.bars,
             };
         }
@@ -583,8 +636,10 @@ pub async fn replay_start_random_blind_drill(
     } else {
         1.0
     };
+    let volume_scale = compute_causal_blind_volume_scale(&raw_bars, cut_idx);
     let time_shift_ms = compute_blind_time_shift_ms(raw_bars[0].timestamp);
-    let scaled_bars = scale_and_shift_ohlcv_bars(&raw_bars, price_scale, time_shift_ms);
+    let scaled_bars =
+        scale_and_shift_ohlcv_bars(&raw_bars, price_scale, volume_scale, time_shift_ms);
     let base_candles: Vec<Candle> = scaled_bars
         .iter()
         .map(|b| b.to_core_candle(chosen_iv))
@@ -601,6 +656,7 @@ pub async fn replay_start_random_blind_drill(
         enabled: true,
         alias_code: alias_code.clone(),
         price_scale,
+        volume_scale,
         revealed: false,
         real_ticker: real_ticker.clone(),
         cut_date,
@@ -760,8 +816,10 @@ pub async fn replay_start_campaign_blind_drill(
     } else {
         anchor_timestamp_ms
     };
+    let volume_scale = compute_causal_blind_volume_scale(&raw_bars, cut_idx);
     let time_shift_ms = compute_blind_time_shift_ms(raw_bars[0].timestamp);
-    let scaled_bars = scale_and_shift_ohlcv_bars(&raw_bars, price_scale, time_shift_ms);
+    let scaled_bars =
+        scale_and_shift_ohlcv_bars(&raw_bars, price_scale, volume_scale, time_shift_ms);
     let base_candles: Vec<Candle> = scaled_bars
         .iter()
         .map(|b| b.to_core_candle(chosen_iv))
@@ -788,6 +846,7 @@ pub async fn replay_start_campaign_blind_drill(
         enabled: true,
         alias_code: alias_code.clone(),
         price_scale,
+        volume_scale,
         revealed: false,
         real_ticker: real_ticker.clone(),
         cut_date,
@@ -1608,6 +1667,7 @@ mod tests {
             enabled: true,
             alias_code: "MÃ ẨN #4242".to_owned(),
             price_scale: scale,
+            volume_scale: 0.2,
             revealed: false,
             real_ticker: "HOSE:FPT".to_owned(),
             cut_date: "2024-03-15".to_owned(),
@@ -1615,6 +1675,7 @@ mod tests {
         };
         let masked = meta.masked_for_ui();
         assert_eq!(masked.alias_code, "MÃ ẨN #4242");
+        assert_eq!(masked.volume_scale, 1.0);
         assert!(masked.real_ticker.is_empty());
         assert!(masked.cut_date.is_empty());
         assert_eq!(masked.time_shift_ms, 0);
@@ -1691,8 +1752,10 @@ mod tests {
             .unwrap();
 
         let price_scale = 100.0 / raw_d1[cut_idx].close; // 0.0008
+        let volume_scale = compute_causal_blind_volume_scale(&raw_d1, cut_idx);
         let time_shift_ms = compute_blind_time_shift_ms(raw_d1[0].timestamp);
-        let scaled_d1 = scale_and_shift_ohlcv_bars(&raw_d1, price_scale, time_shift_ms);
+        let scaled_d1 =
+            scale_and_shift_ohlcv_bars(&raw_d1, price_scale, volume_scale, time_shift_ms);
         assert!(
             scaled_d1[cut_idx].timestamp
                 < Utc
@@ -1703,6 +1766,7 @@ mod tests {
             "Blind Drill timestamps must be shifted away from 2024 history"
         );
         assert!((scaled_d1[cut_idx].close - 100.0).abs() < 1e-6);
+        assert!((scaled_d1[cut_idx].volume - 100_000.0).abs() < 1.0);
 
         let base_candles: Vec<Candle> = scaled_d1
             .iter()
@@ -1724,6 +1788,7 @@ mod tests {
                 enabled: true,
                 alias_code: "MÃ ẨN #7777".to_owned(),
                 price_scale,
+                volume_scale,
                 revealed: false,
                 real_ticker: "HOSE:FPT".to_owned(),
                 cut_date: "2024-01-18".to_owned(),
@@ -1840,5 +1905,61 @@ mod tests {
             resolve_campaign_blind_drill_cut_index(&bars, "HOSE:FPT", base + 999 * step, false)
                 .unwrap();
         assert_eq!(cut_late, bars.len() - 2);
+    }
+
+    #[test]
+    fn v432_blind_drill_normalizes_causal_volume_to_100k_preserves_rvol_and_ignores_future_bars() {
+        let base_ms = 1_735_689_600_000_i64;
+        // Bars `0..=19` (`<= cut_idx = 19`): HPG-sized huge volume around `35,000,000` (with bar 19 = `52,500,000` = `1.5x` RVOL)
+        // Bars `20..=29` (`> cut_idx`): gigantic future volume `999,000,000` that MUST NEVER leak into `volume_scale`!
+        let mut raw_bars = Vec::new();
+        for i in 0..30_i64 {
+            let vol = if i < 19 {
+                35_000_000.0
+            } else if i == 19 {
+                52_500_000.0
+            } else {
+                999_000_000.0
+            };
+            raw_bars.push(OhlcvBar::new(
+                base_ms + i * 86_400_000,
+                27_000.0,
+                27_500.0,
+                26_800.0,
+                27_200.0,
+                vol,
+            ));
+        }
+        let cut_idx = 19_usize;
+        let vol_scale = compute_causal_blind_volume_scale(&raw_bars, cut_idx);
+        // Median of 19 bars of 35M + 1 bar of 52.5M is 35M -> `vol_scale = 100_000 / 35_000_000`
+        assert!((vol_scale - (100_000.0 / 35_000_000.0)).abs() < 1e-12);
+
+        let price_scale = 100.0 / raw_bars[cut_idx].close;
+        let scaled = scale_and_shift_ohlcv_bars(&raw_bars, price_scale, vol_scale, 0);
+        assert!((scaled[0].volume - 100_000.0).abs() < 1.0);
+        assert!((scaled[cut_idx].volume - 150_000.0).abs() < 1.0);
+
+        // Relative volume ratio RVOL at `cut_idx` vs prior 19 bars must remain invariant (`1.50x`)
+        let raw_rvol = raw_bars[cut_idx].volume
+            / (raw_bars[0..cut_idx].iter().map(|b| b.volume).sum::<f64>() / 19.0);
+        let scaled_rvol = scaled[cut_idx].volume
+            / (scaled[0..cut_idx].iter().map(|b| b.volume).sum::<f64>() / 19.0);
+        assert!((raw_rvol - scaled_rvol).abs() < 1e-6);
+
+        // `masked_for_ui()` MUST hide `volume_scale` (`1.0`) while unrevealed and expose after reveal
+        let mut meta = BlindDrillMeta {
+            enabled: true,
+            alias_code: "MÃ ẨN #8888".to_owned(),
+            price_scale,
+            volume_scale: vol_scale,
+            revealed: false,
+            real_ticker: "HOSE:HPG".to_owned(),
+            cut_date: "2025-01-20".to_owned(),
+            time_shift_ms: 123_456,
+        };
+        assert_eq!(meta.masked_for_ui().volume_scale, 1.0);
+        meta.revealed = true;
+        assert!((meta.masked_for_ui().volume_scale - vol_scale).abs() < 1e-12);
     }
 }

@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -178,6 +177,10 @@ pub struct AutonomousInspectorBundleDto {
     pub end_date: String,
     pub vnindex_latest_date: Option<String>,
     pub is_live_auto_refreshed: bool,
+    #[serde(default)]
+    pub is_revalidating_live: bool,
+    #[serde(default)]
+    pub latest_store_vnindex_date: Option<String>,
     pub total_sessions: usize,
     pub initial_cash_vnd: f64,
     pub final_nav_vnd: f64,
@@ -348,6 +351,26 @@ pub fn build_inspector_bundle_from_report(
     market_store: &SqliteMarketStore,
     wfo_report: Option<MultiCycleWalkForwardReport>,
     ablation_ladder: Option<AblationLadderReport>,
+) -> AutonomousInspectorBundleDto {
+    build_inspector_bundle_from_report_opts(
+        profile_id,
+        profile_label_vi,
+        rep,
+        market_store,
+        wfo_report,
+        ablation_ladder,
+        false,
+    )
+}
+
+fn build_inspector_bundle_from_report_opts(
+    profile_id: &str,
+    profile_label_vi: &str,
+    rep: AutonomousSimReport,
+    market_store: &SqliteMarketStore,
+    wfo_report: Option<MultiCycleWalkForwardReport>,
+    ablation_ladder: Option<AblationLadderReport>,
+    skip_live_tactical_scan: bool,
 ) -> AutonomousInspectorBundleDto {
     // Build `ts_sec -> vnindex_close` lookup for 1,000,000,000 VND benchmark alignment
     let mut vni_close_by_sec: HashMap<i64, f64> = HashMap::new();
@@ -685,11 +708,15 @@ pub fn build_inspector_bundle_from_report(
             dto
         })
         .collect();
-    let tactical_phase = sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
-        Some(market_store),
-        rep_as_of_opt,
-    )
-    .1
+    let tactical_phase = if skip_live_tactical_scan {
+        None
+    } else {
+        sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
+            Some(market_store),
+            rep_as_of_opt,
+        )
+        .1
+    }
     .or_else(|| {
         let gearbox = sumi_core::indicators::compute_causal_market_slot_gearbox(
             (!vni_candles_for_tactical.is_empty()).then_some(vni_candles_for_tactical.as_slice()),
@@ -739,8 +766,10 @@ pub fn build_inspector_bundle_from_report(
         available_profiles: available_profile_options(),
         start_date: rep.start_date,
         end_date: rep.end_date,
-        vnindex_latest_date,
+        vnindex_latest_date: vnindex_latest_date.clone(),
         is_live_auto_refreshed: false,
+        is_revalidating_live: false,
+        latest_store_vnindex_date: vnindex_latest_date,
         total_sessions: rep.total_sessions,
         initial_cash_vnd: rep.initial_cash_vnd,
         final_nav_vnd: rep.final_nav_vnd,
@@ -936,12 +965,30 @@ fn convert_armed_order(o: ArmedNextSessionOrder) -> AutonomousArmedOrderDto {
     }
 }
 
-type LiveInspectorCacheMap =
-    HashMap<(String, String, u128, Option<bool>), AutonomousInspectorBundleDto>;
+type LiveInspectorCacheKey = (String, String, String, Option<bool>);
+type LiveInspectorCacheMap = HashMap<LiveInspectorCacheKey, AutonomousInspectorBundleDto>;
 
 fn live_inspector_cache() -> &'static Mutex<LiveInspectorCacheMap> {
     static CACHE: OnceLock<Mutex<LiveInspectorCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn in_flight_inspector_jobs() -> &'static Mutex<HashSet<String>> {
+    static JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII guard ensuring single-flight SWR background job slot is always released even on panic.
+struct InFlightInspectorJobGuard {
+    job_key: String,
+}
+
+impl Drop for InFlightInspectorJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = in_flight_inspector_jobs().lock() {
+            guard.remove(&self.job_key);
+        }
+    }
 }
 
 fn eod_synced_store_paths() -> &'static Mutex<HashSet<String>> {
@@ -966,18 +1013,34 @@ pub fn mark_eod_sync_completed_for_store(db_path: &Path) {
     }
 }
 
-fn sqlite_family_mtime_ms_for(db_path: &Path) -> u128 {
-    let mut latest = 0_u128;
-    let base = db_path.as_os_str().to_string_lossy();
-    for cand in [db_path.to_path_buf(), PathBuf::from(format!("{base}-wal"))] {
-        if let Ok(meta) = std::fs::metadata(cand)
-            && let Ok(mod_t) = meta.modified()
-            && let Ok(dur) = mod_t.duration_since(UNIX_EPOCH)
-        {
-            latest = latest.max(dur.as_millis());
-        }
+/// Fast `< 0.1ms` D1-only watermark for `HOSE:VNINDEX` `(last_ts, close_bits, vol_bits, bar_count, eod_synced)`.
+/// Immune to intraday `1m/5m/15m/1h` `-wal` writes while invalidating immediately on new `1D` bars,
+/// same-day `15:05 EOD` close/volume updates, or `mark_eod_sync_completed_for_store`.
+fn vnindex_d1_full_watermark(
+    market_store: &SqliteMarketStore,
+    eod_synced_in_session: bool,
+) -> Option<String> {
+    if !market_store.path().is_file() {
+        return None;
     }
-    latest
+    let vni_key = SymbolKey::new("HOSE", "VNINDEX").ok()?;
+    let series = SeriesKey::new(&vni_key, Interval::D1, Adjustment::Splits);
+    let bar_count = market_store
+        .series_meta(&series)
+        .ok()
+        .flatten()
+        .map_or(0, |m| m.bar_count);
+    let page = market_store
+        .query_bars(&series, BarQueryMode::Init, 5)
+        .ok()?;
+    let last_b = page.bars.last()?;
+    Some(format!(
+        "{}:{:016x}:{:016x}:{bar_count}:{}",
+        last_b.timestamp,
+        last_b.close.to_bits(),
+        last_b.volume.to_bits(),
+        u8::from(eod_synced_in_session)
+    ))
 }
 
 fn latest_vnindex_ymd_in_store(market_store: &SqliteMarketStore) -> Option<String> {
@@ -1114,16 +1177,18 @@ pub fn load_or_refresh_inspector_bundle_with_options(
         };
 
     if json_is_stale_or_missing_armed && market_store.path().is_file() {
-        let mtime = sqlite_family_mtime_ms_for(market_store.path());
-        let cache_key = (
-            market_store.path().display().to_string(),
-            profile_key.to_owned(),
-            mtime,
-            use_yumeko_qmv_real,
-        );
-        if mtime > 0
+        let wm_opt = vnindex_d1_full_watermark(market_store, eod_synced_in_session);
+        let cache_key_opt = wm_opt.map(|wm| {
+            (
+                market_store.path().display().to_string(),
+                profile_key.to_owned(),
+                wm,
+                use_yumeko_qmv_real,
+            )
+        });
+        if let Some(ref cache_key) = cache_key_opt
             && let Ok(guard) = live_inspector_cache().lock()
-            && let Some(cached) = guard.get(&cache_key)
+            && let Some(cached) = guard.get(cache_key)
         {
             return Ok(cached.clone());
         }
@@ -1146,7 +1211,9 @@ pub fn load_or_refresh_inspector_bundle_with_options(
                     ablation_ladder,
                 );
                 bundle.is_live_auto_refreshed = true;
-                if mtime > 0
+                bundle.is_revalidating_live = false;
+                bundle.latest_store_vnindex_date = vni_latest;
+                if let Some(cache_key) = cache_key_opt
                     && let Ok(mut guard) = live_inspector_cache().lock()
                 {
                     if guard.len() >= 8 {
@@ -1180,12 +1247,150 @@ pub fn load_or_refresh_inspector_bundle_with_options(
     ))
 }
 
+/// Fast `< 20ms` Stale-While-Revalidate decision helper for `autonomous_inspector_load_cmd`:
+/// - Returns `Ok((bundle, false))` when `live_inspector_cache()` already has a fresh hit or when
+///   bundled static JSON is already up to date (`<= 2ms`).
+/// - Returns `Ok((stale_preview_bundle, true))` with `is_revalidating_live = true` in `< 20ms`
+///   whenever static JSON exists on disk while `HOSE:VNINDEX` in `market_store` has advanced
+///   (allowing the Tauri command to revalidate single-flight in the background without freezing UI `30s`).
+/// - Falls back to synchronous computation only when no static JSON exists on disk at all.
+pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
+    market_store: &SqliteMarketStore,
+    profile_key: &str,
+    dirs: &[PathBuf],
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<(AutonomousInspectorBundleDto, bool)> {
+    let wfo_report: Option<MultiCycleWalkForwardReport> =
+        read_json_from_dirs(dirs, "wfo_multi_cycle_report.json");
+    let ablation_ladder: Option<AblationLadderReport> =
+        read_json_from_dirs(dirs, "ablation_ladder_report.json");
+
+    let (file_candidates, label_vi): (&[&str], &str) = match profile_key {
+        "baseline_v321" => (
+            &["baseline_v321_report.json"],
+            "Baseline v3.2.1 gốc (Trước tinh chỉnh 7 xung đột)",
+        ),
+        "cand_c_v321" => (
+            &["cand_c_v321_report.json", "winning_unified_report.json"],
+            "Mốc đối chứng CAND_C v3.2.1+ (Max 10 CP · Chốt 50%)",
+        ),
+        "u5_price_vol" => (
+            &["cand_a_u5_report.json"],
+            "Thuần Giá–Khối Lượng U5 (CAND_A · Trước U6 PIT BCTC)",
+        ),
+        _ => (
+            &["winning_unified_report.json"],
+            "Chiến thắng WFO v3.3 (CAND_Q · U6 PIT BCTC + U7 Phòng Thủ Kéo Trụ)",
+        ),
+    };
+
+    let mut loaded_rep: Option<AutonomousSimReport> = None;
+    for fname in file_candidates {
+        if let Some(r) = read_json_from_dirs(dirs, fname) {
+            loaded_rep = Some(r);
+            break;
+        }
+    }
+
+    let db_path_key = market_store.path().display().to_string();
+    let eod_synced_in_session = eod_synced_store_paths()
+        .lock()
+        .is_ok_and(|g| g.contains(&db_path_key));
+    let vni_latest = latest_vnindex_ymd_in_store(market_store);
+    let qmv_real_override_mismatch = match (use_yumeko_qmv_real, &loaded_rep) {
+        (Some(false), Some(r)) if r.qmv_real_enabled => true,
+        (Some(true), Some(r))
+            if !r.qmv_real_enabled
+                && sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default().is_available() =>
+        {
+            true
+        }
+        _ => false,
+    };
+    let json_is_stale_or_missing_armed = eod_synced_in_session
+        || qmv_real_override_mismatch
+        || match (&loaded_rep, &vni_latest) {
+            (None, _) => true,
+            (Some(r), Some(vni_d)) if vni_d.as_str() > r.end_date.as_str() => true,
+            (Some(r), _)
+                if r.armed_next_session_orders.is_empty()
+                    && r.campaigns.iter().any(|c| c.is_open) =>
+            {
+                true
+            }
+            (Some(r), _)
+                if !matches!(profile_key, "baseline_v321" | "cand_c_v321")
+                    && (r.config.allow_washout_s2_entries
+                        || r.campaigns.iter().any(|c| c.is_open && c.playbook == "S2")
+                        || r.armed_next_session_orders
+                            .iter()
+                            .any(|o| o.playbook == "S2")) =>
+            {
+                true
+            }
+            _ => false,
+        };
+
+    if json_is_stale_or_missing_armed && market_store.path().is_file() {
+        if let Some(wm) = vnindex_d1_full_watermark(market_store, eod_synced_in_session) {
+            let cache_key = (db_path_key, profile_key.to_owned(), wm, use_yumeko_qmv_real);
+            if let Ok(guard) = live_inspector_cache().lock()
+                && let Some(cached) = guard.get(&cache_key)
+            {
+                return Ok((cached.clone(), false));
+            }
+        }
+
+        if let Some(rep) = loaded_rep {
+            let mut stale_bundle = build_inspector_bundle_from_report_opts(
+                profile_key,
+                label_vi,
+                rep,
+                market_store,
+                wfo_report,
+                ablation_ladder,
+                true,
+            );
+            stale_bundle.is_revalidating_live = true;
+            stale_bundle.latest_store_vnindex_date = vni_latest;
+            return Ok((stale_bundle, true));
+        }
+
+        let sync_bundle = load_or_refresh_inspector_bundle_with_options(
+            market_store,
+            profile_key,
+            dirs,
+            use_yumeko_qmv_real,
+        )?;
+        return Ok((sync_bundle, false));
+    }
+
+    let rep = loaded_rep.ok_or_else(|| {
+        DesktopError::Internal(
+            "Không tìm thấy dữ liệu bằng chứng JSON hoặc kho sumi_market.db hợp lệ".to_owned(),
+        )
+    })?;
+    let mut bundle = build_inspector_bundle_from_report(
+        profile_key,
+        label_vi,
+        rep,
+        market_store,
+        wfo_report,
+        ablation_ladder,
+    );
+    bundle.latest_store_vnindex_date = vni_latest;
+    Ok((bundle, false))
+}
+
 #[tauri::command]
 pub async fn autonomous_inspector_load_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     profile: Option<String>,
     use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
+    use tauri::Emitter;
+
     let profile_key = profile
         .as_deref()
         .map(str::trim)
@@ -1193,18 +1398,53 @@ pub async fn autonomous_inspector_load_cmd(
         .unwrap_or("winning_unified")
         .to_owned();
     let market_store = state.market_store.clone();
+    let bg_store = market_store.clone();
+    let bg_profile = profile_key.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let (bundle, needs_bg_revalidate, dirs) = tokio::task::spawn_blocking(move || {
         let dirs = discover_evidence_dirs();
-        load_or_refresh_inspector_bundle_with_options(
+        let (b, needs_bg) = load_inspector_bundle_swr_preview_or_cached(
             &market_store,
             &profile_key,
             &dirs,
             use_yumeko_qmv_real,
-        )
+        )?;
+        Ok::<_, DesktopError>((b, needs_bg, dirs))
     })
     .await
-    .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))?
+    .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))??;
+
+    if needs_bg_revalidate {
+        let job_key = format!(
+            "{}::{}::{:?}",
+            bg_store.path().display(),
+            bg_profile,
+            use_yumeko_qmv_real
+        );
+        let acquired = in_flight_inspector_jobs()
+            .lock()
+            .is_ok_and(|mut g| g.insert(job_key.clone()));
+        if acquired {
+            tokio::spawn(async move {
+                let _job_guard = InFlightInspectorJobGuard { job_key };
+                let refreshed = tokio::task::spawn_blocking(move || {
+                    load_or_refresh_inspector_bundle_with_options(
+                        &bg_store,
+                        &bg_profile,
+                        &dirs,
+                        use_yumeko_qmv_real,
+                    )
+                })
+                .await;
+                if let Ok(Ok(mut fresh_bundle)) = refreshed {
+                    fresh_bundle.is_revalidating_live = false;
+                    let _ = app.emit("sumi://autonomous-inspector-updated", &fresh_bundle);
+                }
+            });
+        }
+    }
+
+    Ok(bundle)
 }
 
 #[tauri::command]
@@ -1652,12 +1892,59 @@ mod tests {
         )
         .unwrap();
         mark_eod_sync_completed_for_store(store.path());
-        let same_day_refreshed =
-            load_or_refresh_inspector_bundle(&store, "winning_unified", &[ev_dir]).unwrap();
+        let same_day_refreshed = load_or_refresh_inspector_bundle(
+            &store,
+            "winning_unified",
+            std::slice::from_ref(&ev_dir),
+        )
+        .unwrap();
         assert!(
             same_day_refreshed.is_live_auto_refreshed
                 && (same_day_refreshed.final_nav_vnd - 777_777_777.0).abs() > 1.0,
             "Same-day 15:05 EOD sync must recompute live report from market_store rather than serving static JSON"
+        );
+
+        // `v4.3.2` SWR fast path: when cache is cleared and JSON is stale, `load_inspector_bundle_swr_preview_or_cached`
+        // returns `(stale_preview, true)` in `< 20ms` with `is_revalidating_live = true`; once background
+        // `load_or_refresh_inspector_bundle` populates `live_inspector_cache`, SWR returns `(fresh, false)` in `< 2ms`!
+        invalidate_autonomous_inspector_live_cache();
+        let swr_t0 = std::time::Instant::now();
+        let (swr_preview, needs_bg) = load_inspector_bundle_swr_preview_or_cached(
+            &store,
+            "winning_unified",
+            std::slice::from_ref(&ev_dir),
+            None,
+        )
+        .unwrap();
+        assert!(
+            swr_t0.elapsed().as_millis() < 20,
+            "SWR stale preview must return in < 20ms"
+        );
+        assert!(needs_bg && swr_preview.is_revalidating_live);
+        assert!((swr_preview.final_nav_vnd - 777_777_777.0).abs() < 1.0);
+
+        // Simulate background single-flight worker completing
+        let bg_fresh = load_or_refresh_inspector_bundle(
+            &store,
+            "winning_unified",
+            std::slice::from_ref(&ev_dir),
+        )
+        .unwrap();
+        assert!(!bg_fresh.is_revalidating_live && bg_fresh.is_live_auto_refreshed);
+
+        let hit_t0 = std::time::Instant::now();
+        let (swr_cached, needs_bg_after) = load_inspector_bundle_swr_preview_or_cached(
+            &store,
+            "winning_unified",
+            std::slice::from_ref(&ev_dir),
+            None,
+        )
+        .unwrap();
+        assert!(hit_t0.elapsed().as_millis() < 10);
+        assert!(
+            !needs_bg_after
+                && !swr_cached.is_revalidating_live
+                && swr_cached.is_live_auto_refreshed
         );
     }
 }
