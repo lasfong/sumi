@@ -3546,6 +3546,7 @@ export interface RealHoldingShieldItemDto {
     | 'GIU_THEO_SONG'
     | 'CHOT_50_KHOA_LAI'
     | 'DOI_SL_HOA_VON'
+    | 'VI_PHAM_CHAN_LAI'
     | 'CANH_BAO_SAT_SL'
     | 'VI_PHAM_SL_CAT_1_2'
     | string

@@ -2755,6 +2755,7 @@ fn compute_six_gap_attribution(
             let unlock_idx = (e_idx + lock_bars).min(pre.splits.len().saturating_sub(1));
             let stop_splits = c
                 .entry_medio_keylevel_splits
+                .filter(|&kl| kl > 0.0 && kl < c.avg_entry_price_splits)
                 .unwrap_or(c.avg_entry_price_splits * 0.94);
             let broke_during_t25 = (e_idx + 1..=unlock_idx)
                 .any(|k| pre.splits.get(k).is_some_and(|b| b.close < stop_splits));
@@ -3069,7 +3070,10 @@ pub fn campaigns_to_arena_closed_trades(
                     1.0
                 }
             });
-        let initial_sl_vnd = c.entry_medio_keylevel_splits.map(|kl_s| kl_s / entry_k);
+        let initial_sl_vnd = c
+            .entry_medio_keylevel_splits
+            .filter(|&kl_s| kl_s > 0.0 && kl_s < c.avg_entry_price_splits)
+            .map(|kl_s| kl_s / entry_k);
 
         trades.push(ClosedTrade {
             trade_id: tid,
@@ -3140,6 +3144,8 @@ pub struct PreTradeCandidateInput {
     #[serde(default)]
     pub vp60_next_hvn_vnd: Option<f64>,
     #[serde(default)]
+    pub vp60_is_open_air: bool,
+    #[serde(default)]
     pub vp60_causal_rr: Option<f64>,
     #[serde(default)]
     pub beneish_manipulation_risk: bool,
@@ -3185,6 +3191,7 @@ impl Default for PreTradeCandidateInput {
             cycle_node: None,
             vp60_val_vnd: None,
             vp60_next_hvn_vnd: None,
+            vp60_is_open_air: false,
             vp60_causal_rr: None,
             beneish_manipulation_risk: false,
             recent_winner_sold_within_3d: None,
@@ -3424,7 +3431,8 @@ pub fn evaluate_pretrade_deja_vu_guard(
             });
         }
 
-        // 2. FOMO extended `> +5.5%` above SMA20, No-Man's-Land, Native BB FOMO Veto, OR overhead `VP60 nextHVN` (`Causal R:R < 1.2`) (`M02`)
+        // 2. FOMO extended `> +5.5%` above SMA20 (`> +8.5%` when `vp60_is_open_air && vp60_next_hvn_vnd.is_none()`,
+        //    1:1 with historical forensics), No-Man's-Land, Native BB FOMO Veto, OR overhead `VP60 nextHVN` (`Causal R:R < 1.2`) (`M02`)
         let causal_rr = match (cand.intended_stop_loss_vnd, cand.intended_target_price_vnd) {
             (Some(sl), Some(tp)) if cand.intended_entry_price_vnd > sl => {
                 let r = (cand.intended_entry_price_vnd - sl).max(1.0);
@@ -3433,12 +3441,16 @@ pub fn evaluate_pretrade_deja_vu_guard(
             _ => None,
         };
         let hvn_wall_blocked = cand.vp60_causal_rr.is_some_and(|rr| rr < 1.2);
+        let open_air_exempt = cand.vp60_is_open_air && cand.vp60_next_hvn_vnd.is_none();
+        let sma20_fomo_thresh = if open_air_exempt { 8.5 } else { 5.5 };
         let saturated_chase = cand
             .native_bb_state
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("TienBaoHoa"))
             && (cand.dist_to_sma20_pct.is_some_and(|d| d > 4.0) || cand.in_no_mans_land);
-        if cand.dist_to_sma20_pct.is_some_and(|d| d > 5.5)
+        if cand
+            .dist_to_sma20_pct
+            .is_some_and(|d| d > sma20_fomo_thresh)
             || cand.in_no_mans_land
             || causal_rr.is_some_and(|rr| rr <= 1.0)
             || cand.native_bb_fomo_veto
@@ -3693,10 +3705,16 @@ pub fn evaluate_pretrade_deja_vu_guard(
         "CLEAR"
     };
 
+    let valid_buy_support = |px: f64| -> bool {
+        px > 0.0
+            && (!is_buy
+                || cand.intended_entry_price_vnd <= 0.0
+                || px < cand.intended_entry_price_vnd)
+    };
     let wait_px = cand
         .medio_keylevel_vnd
-        .filter(|&kl| kl > 0.0)
-        .or_else(|| cand.vp60_val_vnd.filter(|&v| v > 0.0));
+        .filter(|&kl| valid_buy_support(kl))
+        .or_else(|| cand.vp60_val_vnd.filter(|&v| valid_buy_support(v)));
     let banner_markdown_vi = if warnings.is_empty() {
         format!(
             "✅ **Gác Cổng Ký Ức (`Pre-Trade Deja-Vu Guard`):** Kịch bản `{}` đạt chuẩn tỷ trọng (`{proj_weight_pct:.1}% <= {max_pos_pct:.0}% NAV`) và không trùng với các tật xấu lịch sử 2021–2026 của bạn.",

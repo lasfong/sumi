@@ -101,7 +101,7 @@ pub struct RealHoldingShieldItemDto {
     pub sma20_vnd: Option<f64>,
     pub sma50_vnd: Option<f64>,
     pub dist_to_stop_loss_pct: Option<f64>,
-    /// `"GIU_THEO_SONG"` | `"CHOT_50_KHOA_LAI"` | `"DOI_SL_HOA_VON"` | `"CANH_BAO_SAT_SL"` | `"VI_PHAM_SL_CAT_1_2"`
+    /// `"GIU_THEO_SONG"` | `"CHOT_50_KHOA_LAI"` | `"DOI_SL_HOA_VON"` | `"VI_PHAM_CHAN_LAI"` | `"CANH_BAO_SAT_SL"` | `"VI_PHAM_SL_CAT_1_2"`
     pub shield_stance: String,
     pub shield_note_vi: String,
 }
@@ -701,20 +701,24 @@ impl SumiAgentMemoryStore {
                             ));
                         }
                     }
+                    if item.bctc_game_basket.is_none() {
+                        item.bctc_game_basket = Some(infer_fallback_bctc_game_basket(
+                            &item.symbol,
+                            item.sleeve_style.as_deref(),
+                            market_store,
+                            as_of,
+                        ));
+                    }
                     if matches!(
                         item.shield_stance.as_str(),
-                        "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
+                        "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI" | "CANH_BAO_SAT_SL"
                     ) || item.exceeds_max_weight_cap
                     {
                         urgent_alert_count += 1;
                     }
                     shield_items.push(item);
                 }
-                shield_items.sort_by(|a, b| {
-                    b.market_value_vnd
-                        .partial_cmp(&a.market_value_vnd)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                sort_holding_shield_items_surgically(&mut shield_items);
                 let summary_vi = format!(
                     "Khiên Danh Mục Thật (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
                     shield_items.len()
@@ -832,9 +836,17 @@ impl SumiAgentMemoryStore {
                     ));
                 }
             }
+            if item.bctc_game_basket.is_none() {
+                item.bctc_game_basket = Some(infer_fallback_bctc_game_basket(
+                    &item.symbol,
+                    item.sleeve_style.as_deref(),
+                    market_store,
+                    as_of,
+                ));
+            }
             if matches!(
                 item.shield_stance.as_str(),
-                "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
+                "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI" | "CANH_BAO_SAT_SL"
             ) || item.exceeds_max_weight_cap
             {
                 urgent_alert_count += 1;
@@ -855,11 +867,7 @@ impl SumiAgentMemoryStore {
         let cash_ratio_pct = ((eff_cash_out / eff_nav_out.max(1.0)) * 100.0).clamp(0.0, 100.0);
         let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 
-        shield_items.sort_by(|a, b| {
-            b.market_value_vnd
-                .partial_cmp(&a.market_value_vnd)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sort_holding_shield_items_surgically(&mut shield_items);
 
         let summary_vi = if shield_items.is_empty() {
             format!(
@@ -1530,6 +1538,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     let mut cycle_node: Option<u8> = None;
     let mut vp60_val_vnd: Option<f64> = None;
     let mut vp60_next_hvn_vnd: Option<f64> = None;
+    let mut vp60_is_open_air = false;
     let mut vp60_causal_rr: Option<f64> = None;
 
     if let Some(st) = market_store {
@@ -1657,9 +1666,21 @@ pub fn evaluate_pretrade_guard_with_optional_store(
             close_splits_at_as_of = dp.close_splits;
             split_k_at_as_of = dp.split_factor_k.max(1e-6);
             dist_sma20 = dp.dist_to_sma20_pct;
-            keylevel_vnd = dp
+            let raw_kl_vnd = dp
                 .medio_keylevel_splits
                 .map(|kl_s| kl_s / dp.split_factor_k.max(1e-6));
+            let is_buy_order =
+                !side.eq_ignore_ascii_case("SELL") && !side.eq_ignore_ascii_case("SHORT");
+            keylevel_vnd = if is_buy_order {
+                (dp.medio_trend == MedioTrendState::Uptrend)
+                    .then_some(raw_kl_vnd)
+                    .flatten()
+                    .filter(|&kl| {
+                        kl > 0.0 && (resolved_entry_vnd <= 0.0 || kl < resolved_entry_vnd)
+                    })
+            } else {
+                raw_kl_vnd
+            };
             in_no_mans_land = dp.in_no_mans_land;
             medio_downtrend = dp.medio_trend == MedioTrendState::Downtrend;
             if series.splits_candles.len() >= 35 {
@@ -1700,14 +1721,20 @@ pub fn evaluate_pretrade_guard_with_optional_store(
                     if let Some(hvn_s) = vp60.next_hvn_above {
                         let hvn_vnd = hvn_s / k_ref;
                         vp60_next_hvn_vnd = Some(hvn_vnd);
-                        let eff_sl_vnd = resolved_sl_vnd
+                        let valid_user_sl = resolved_sl_vnd.filter(|&sl| {
+                            sl > 0.0 && (resolved_entry_vnd <= 0.0 || sl < resolved_entry_vnd)
+                        });
+                        let eff_sl_vnd = valid_user_sl
                             .or(keylevel_vnd)
                             .unwrap_or(resolved_entry_vnd * 0.94);
                         if resolved_entry_vnd > 0.0 && hvn_vnd > resolved_entry_vnd {
-                            let risk_vnd =
-                                (resolved_entry_vnd - eff_sl_vnd).max(resolved_entry_vnd * 0.025);
+                            let risk_vnd = (resolved_entry_vnd - eff_sl_vnd)
+                                .max(resolved_entry_vnd * 0.025)
+                                .min(resolved_entry_vnd * 0.06);
                             vp60_causal_rr = Some((hvn_vnd - resolved_entry_vnd) / risk_vnd);
                         }
+                    } else {
+                        vp60_is_open_air = true;
                     }
                 }
             }
@@ -1940,6 +1967,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         cycle_node,
         vp60_val_vnd,
         vp60_next_hvn_vnd,
+        vp60_is_open_air,
         vp60_causal_rr,
         beneish_manipulation_risk,
         recent_winner_sold_within_3d,
@@ -2169,7 +2197,7 @@ fn build_holding_shield_item(
     let mut repriced_from_store = false;
     let mut close_splits_opt: Option<f64> = None;
     let mut split_factor_k_opt: Option<f64> = None;
-    let mut kl_vnd_opt: Option<f64> = None;
+    let mut uptrend_kl_vnd_opt: Option<f64> = None;
     let mut sma20_vnd_opt: Option<f64> = None;
     let mut sma50_vnd_opt: Option<f64> = None;
 
@@ -2240,11 +2268,14 @@ fn build_holding_shield_item(
                 .flatten()
                 .map(|v| v / k);
             let medio = compute_pa_medio_structure(&splits);
-            kl_vnd_opt = medio
+            // Polarity Guard: `Medio imp_keylevel` is ONLY a Long structural support when `m.trend == MedioTrendState::Uptrend`
+            // (in `Downtrend`, `imp_keylevel` is an overhead resistance peak for Short positions!).
+            uptrend_kl_vnd_opt = medio
                 .last()
+                .filter(|m| m.trend == MedioTrendState::Uptrend)
                 .and_then(|m| m.imp_keylevel)
                 .map(|kl_s| kl_s / k)
-                .or_else(|| sma50_vnd_opt.map(|m| m * 0.97));
+                .filter(|&kl| kl > 0.0);
         }
     }
 
@@ -2277,11 +2308,51 @@ fn build_holding_shield_item(
             }
         })
     };
+    let be_px = h.avg_cost_vnd * 1.006;
+    let mech_sl6_px = h.avg_cost_vnd * 0.94;
+    let kl_vnd_opt = if let Some(ukl) = uptrend_kl_vnd_opt {
+        if unrl_pnl_pct >= 12.0 && h.avg_cost_vnd > 0.0 && cur_px > be_px {
+            Some(ukl.max(be_px))
+        } else {
+            Some(ukl)
+        }
+    } else if close_splits_opt.is_some() {
+        // When NOT in `Medio Uptrend`, never blindly apply `SMA50 * 0.97` above entry cost on a position
+        // accumulated below `SMA50` (e.g. `MBB`: `avgCost = 15,069đ`, `SMA50 = 18,924đ`), whether in profit
+        // (`cur_px > avg_cost_vnd`) or on a minor `< -6%` dip below entry (where an overhead `SMA50 * 0.97`
+        // would falsely scream `VI_PHAM_SL_CAT_1_2`!), and keep `>= +12%` winners floored at `BE + 0.6%`.
+        let sma50_sl_opt = sma50_vnd_opt.map(|m| m * 0.97);
+        if h.avg_cost_vnd > 0.0
+            && sma50_vnd_opt
+                .is_none_or(|sma50| h.avg_cost_vnd < sma50 || sma50 * 0.97 >= h.avg_cost_vnd)
+        {
+            if cur_px > h.avg_cost_vnd {
+                let base_floor = if unrl_pnl_pct >= 12.0 {
+                    be_px
+                } else {
+                    mech_sl6_px
+                };
+                let floor = match sma20_vnd_opt.filter(|&m20| m20 > 0.0 && cur_px >= m20) {
+                    Some(m20) => base_floor.max(m20),
+                    None => base_floor,
+                };
+                Some(floor)
+            } else {
+                Some(mech_sl6_px)
+            }
+        } else if unrl_pnl_pct >= 12.0 && h.avg_cost_vnd > 0.0 && cur_px > be_px {
+            Some(sma50_sl_opt.map_or(be_px, |s50| s50.max(be_px)))
+        } else {
+            sma50_sl_opt
+        }
+    } else {
+        None
+    };
+
     let dist_to_sl_pct = kl_vnd_opt
         .filter(|&kl| kl > 0.0 && cur_px > 0.0)
         .map(|kl| ((cur_px - kl) / kl) * 100.0);
     let has_sellable = h.sellable_qty.unwrap_or(h.quantity) > 0.0;
-    let mech_sl6_px = h.avg_cost_vnd * 0.94;
     let breached_mech_sl6 =
         has_sellable && h.avg_cost_vnd > 0.0 && cur_px > 0.0 && cur_px <= mech_sl6_px;
     let is_core_fundamental = sleeve_style.is_some_and(|s| s == "core_fundamental");
@@ -2289,31 +2360,32 @@ fn build_holding_shield_item(
     let (shield_stance, mut shield_note_vi) = if let Some(d_sl) = dist_to_sl_pct
         && d_sl < 0.0
     {
-        (
-            "VI_PHAM_SL_CAT_1_2".to_owned(),
-            format!(
-                "Giá đóng cửa ({:.0}đ) đã thủng Keylevel cắt lỗ ({:.0}đ, {:.1}%) -> Kỷ luật Cắt cứu hộ tối thiểu 1/2!",
-                cur_px,
-                kl_vnd_opt.unwrap_or(0.0),
-                d_sl
-            ),
-        )
+        if unrl_pnl_pct >= 0.5 {
+            (
+                "VI_PHAM_CHAN_LAI".to_owned(),
+                format!(
+                    "Giá đóng cửa ({:.0}đ, đang lãi +{unrl_pnl_pct:.1}%) đã lùi dưới mốc chặn lãi cấu trúc ({:.0}đ, {:.1}%) -> Chủ động khóa thành quả bảo vệ lãi, tránh đi tàu lượn!",
+                    cur_px,
+                    kl_vnd_opt.unwrap_or(0.0),
+                    d_sl
+                ),
+            )
+        } else {
+            (
+                "VI_PHAM_SL_CAT_1_2".to_owned(),
+                format!(
+                    "Giá đóng cửa ({:.0}đ) đã thủng Keylevel cắt lỗ ({:.0}đ, {:.1}%) -> Kỷ luật Cắt cứu hộ tối thiểu 1/2!",
+                    cur_px,
+                    kl_vnd_opt.unwrap_or(0.0),
+                    d_sl
+                ),
+            )
+        }
     } else if breached_mech_sl6 {
         (
             "VI_PHAM_SL_CAT_1_2".to_owned(),
             format!(
                 "Vị thế khả dụng đã chạm ngưỡng cắt lỗ cơ học -6.0% ({unrl_pnl_pct:.1}%, giá {cur_px:.0}đ <= {mech_sl6_px:.0}đ) -> Kỷ luật Cắt cứu hộ tối thiểu 1/2 phần hàng đã về!"
-            ),
-        )
-    } else if let Some(d_sl) = dist_to_sl_pct
-        && d_sl <= 2.2
-    {
-        (
-            "CANH_BAO_SAT_SL".to_owned(),
-            format!(
-                "Đang áp sát mốc bảo vệ Keylevel ({:.0}đ, còn đệm +{:.1}%) -> Không mua nhồi, sẵn sàng bảo vệ vốn.",
-                kl_vnd_opt.unwrap_or(0.0),
-                d_sl
             ),
         )
     } else if unrl_pnl_pct >= 24.0 {
@@ -2334,11 +2406,29 @@ fn build_holding_shield_item(
             ),
         )
     } else if unrl_pnl_pct >= 12.0 {
-        let be_px = h.avg_cost_vnd * 1.006;
+        let tight_note = if let Some(d_sl) = dist_to_sl_pct.filter(|&d| d <= 2.2) {
+            format!(
+                " (Đang kiểm định sát hỗ trợ {:.0}đ, đệm +{d_sl:.1}%.)",
+                kl_vnd_opt.unwrap_or(be_px)
+            )
+        } else {
+            String::new()
+        };
         (
             "DOI_SL_HOA_VON".to_owned(),
             format!(
-                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +12%) -> Dời chặn lỗ toàn bộ vị thế lên Hòa vốn BE +0.6% ({be_px:.0}đ, đủ bù phí+thuế)."
+                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +12%) -> Dời chặn lỗ toàn bộ vị thế lên Hòa vốn BE +0.6% ({be_px:.0}đ, đủ bù phí+thuế).{tight_note}"
+            ),
+        )
+    } else if let Some(d_sl) = dist_to_sl_pct
+        && d_sl <= 2.2
+    {
+        (
+            "CANH_BAO_SAT_SL".to_owned(),
+            format!(
+                "Đang áp sát mốc bảo vệ Keylevel ({:.0}đ, còn đệm +{:.1}%) -> Không mua nhồi, sẵn sàng bảo vệ vốn.",
+                kl_vnd_opt.unwrap_or(0.0),
+                d_sl
             ),
         )
     } else {
@@ -2366,7 +2456,7 @@ fn build_holding_shield_item(
         && locked > 0.0
         && matches!(
             shield_stance.as_str(),
-            "VI_PHAM_SL_CAT_1_2" | "CANH_BAO_SAT_SL"
+            "VI_PHAM_SL_CAT_1_2" | "VI_PHAM_CHAN_LAI" | "CANH_BAO_SAT_SL"
         )
     {
         shield_note_vi.push_str(&format!(
@@ -2399,6 +2489,102 @@ fn build_holding_shield_item(
         shield_stance,
         shield_note_vi,
     }
+}
+
+fn infer_fallback_bctc_game_basket(
+    symbol: &str,
+    sleeve_style: Option<&str>,
+    market_store: Option<&SqliteMarketStore>,
+    as_of: &str,
+) -> String {
+    let audit_opt = market_store
+        .and_then(|st| {
+            sumi_yumeko_bridge::evaluate_market_store_corporate_safety(st, symbol, Some(as_of)).ok()
+        })
+        .filter(|a| a.data_available);
+    if audit_opt
+        .as_ref()
+        .is_some_and(|a| !a.allow_swing_trading || a.forensic_tier == "severe")
+    {
+        return "heavy_accrual_debt_wrap".to_owned();
+    }
+    let (_, sector) =
+        sumi_data::PitUniverseTierCache::global().resolve_symbol_sector(market_store, symbol, None);
+    if matches!(
+        sector,
+        sumi_core::scanner::QmvSector::Brokerage
+            | sumi_core::scanner::QmvSector::RealEstate
+            | sumi_core::scanner::QmvSector::ConstructionSteel
+            | sumi_core::scanner::QmvSector::OilGasChemicals
+            | sumi_core::scanner::QmvSector::OtherCyclical
+    ) {
+        return "cyclical_game".to_owned();
+    }
+    if audit_opt
+        .as_ref()
+        .is_some_and(|a| a.forensic_tier == "warning")
+        || sleeve_style == Some("trading")
+    {
+        return "short_term_bctc_game".to_owned();
+    }
+    "good_no_game".to_owned()
+}
+
+fn holding_shield_surgical_priority_key(item: &RealHoldingShieldItemDto) -> (u8, u8) {
+    let is_weak_or_cyclical_basket = item
+        .bctc_game_basket
+        .as_deref()
+        .is_some_and(|b| !matches!(b, "good_no_game" | "core_compounder"))
+        || item.sleeve_style.as_deref() == Some("trading");
+    match item.shield_stance.as_str() {
+        "VI_PHAM_SL_CAT_1_2" => {
+            if is_weak_or_cyclical_basket {
+                // P1A: SL breach + weak/cyclical/red-flag basket (`TCX, VCI` ahead of Basket-1 core!)
+                (0, u8::from(!item.exceeds_max_weight_cap))
+            } else if item.exceeds_max_weight_cap {
+                // P1B (sub-rank 0): Oversized Basket-1 SL breach (`VCB > 20% NAV`)
+                (1, 0)
+            } else {
+                // P1B (sub-rank 1): Other SL breaches (`BID, VNM, FPT`)
+                (1, 1)
+            }
+        }
+        "VI_PHAM_CHAN_LAI" => {
+            // P1B (sub-rank 2): Profitable position breaching structural trailing stop
+            (1, 2)
+        }
+        "CANH_BAO_SAT_SL" => {
+            // P2 (sub-rank 0..1): Near SL watch
+            (
+                2,
+                u8::from(!is_weak_or_cyclical_basket && !item.exceeds_max_weight_cap),
+            )
+        }
+        "DOI_SL_HOA_VON" | "CHOT_50_KHOA_LAI" => {
+            // P3: Profitable winners locking gains pushed to the bottom
+            let sub = if item.exceeds_max_weight_cap {
+                0
+            } else if item.shield_stance == "CHOT_50_KHOA_LAI" {
+                1
+            } else {
+                2
+            };
+            (3, sub)
+        }
+        _ => {
+            // P2 (sub-rank 2..3): Normal hold (`GIU_THEO_SONG`)
+            (2, if item.exceeds_max_weight_cap { 2 } else { 3 })
+        }
+    }
+}
+
+fn sort_holding_shield_items_surgically(items: &mut [RealHoldingShieldItemDto]) {
+    items.sort_by(|a, b| {
+        holding_shield_surgical_priority_key(a)
+            .cmp(&holding_shield_surgical_priority_key(b))
+            .then_with(|| b.market_value_vnd.total_cmp(&a.market_value_vnd))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
 }
 
 fn build_causal_vnindex_macro_map(
@@ -4273,6 +4459,344 @@ mod tests {
             !m10_same.warning_message_vi.contains("ngày `DGC"),
             "Must not duplicate symbol/ngày in M10 warning: {}",
             m10_same.warning_message_vi
+        );
+    }
+
+    #[test]
+    fn shield_downtrend_mbb_polarity_trailing_profit_lock_p1a_p3_sort_and_open_air_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(&tmp.path().join("brain"), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+
+        let start_day = days_from_civil(2026, 9, 1);
+        // 1. Seed HOSE:MBB mirroring live Dec 2026 structure: Medio Downtrend (`imp_keylevel = 20,000`),
+        //    `cur_px = 17,500 < SMA20 (~18,450) < SMA50 (~18,950)`, while `avgCost = 15,069` (`+16.13%` profitable!)
+        let mbb_sk = SymbolKey::new("HOSE", "MBB").unwrap();
+        let mbb_bars: Vec<OhlcvBar> = (0..75)
+            .map(|i| {
+                let ts_ms = (start_day + i) * 86_400_000;
+                let px = match i {
+                    0..=35 => 18_800.0 + ((i % 7) as f64) * 90.0, // base around 19,070
+                    36..=45 => 20_200.0 - ((i - 36) as f64) * 160.0, // pullback to 18,760
+                    46..=56 => 18_760.0 + ((i - 46) as f64) * 124.0, // lower peak = 20,000 (`imp_keylevel`!)
+                    57..=72 => 20_000.0 - ((i - 56) as f64) * 165.0, // true 2-bar break below 18,760 -> `Downtrend` (`imp_keylevel = 20,000`), drops to 17,360
+                    _ => 17_500.0, // closes at 17,500 (`< SMA20` & `< SMA50`, `Downtrend imp_keylevel = 20,000`)
+                };
+                OhlcvBar::new(ts_ms, px, px + 120.0, px - 120.0, px, 2_000_000.0)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&mbb_sk, Interval::D1, adj),
+                &mbb_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        // 2. Seed HOSE:PNJ in Medio Uptrend (`14,000 -> 20,500`, establishing higher trough `imp_keylevel = 18,800`,
+        //    then 1-bar dip to `18,100`: `m.trend` is STILL `Uptrend`, `d_sl < 0`, while position bought at `15,000` is `+20.7%` profitable!)
+        let pnj_sk = SymbolKey::new("HOSE", "PNJ").unwrap();
+        let pnj_bars: Vec<OhlcvBar> = (0..75)
+            .map(|i| {
+                let ts_ms = (start_day + i) * 86_400_000;
+                let px = match i {
+                    0..=35 => 14_500.0 + (i as f64) * 130.0, // rises to 19,050
+                    36..=44 => 19_050.0 - ((i - 35) as f64) * 35.0, // pullback trough ~18,735
+                    45..=73 => 18_735.0 + ((i - 44) as f64) * 65.0, // true 2-bar break above 19,050 -> `Uptrend` with `imp_keylevel ~ 18,585`
+                    _ => 18_100.0, // single-bar break below `imp_keylevel` while `m.trend == Uptrend`!
+                };
+                OhlcvBar::new(ts_ms, px, px + 150.0, px - 150.0, px, 1_500_000.0)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&pnj_sk, Interval::D1, adj),
+                &pnj_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        let as_of = candle_ymd_string((start_day + 74) * 86_400);
+        let mut ws = sample_workspace("rev_mbb_shield_fix");
+        ws.as_of = as_of.clone();
+        ws.nav_vnd = 800_000_000.0;
+        ws.cash_vnd = 80_000_000.0;
+        ws.holdings = vec![
+            // Profitable MBB (+16.13%) in Medio Downtrend (`avgCost = 15,069 < SMA50`) -> MUST be `DOI_SL_HOA_VON` (`P3`, bottom!)
+            RealHoldingItemDto {
+                symbol: "MBB".to_owned(),
+                canonical_ticker: "HOSE:MBB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 845.0,
+                sellable_qty: Some(845.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 15_069.0,
+                cost_basis_vnd: 12_733_305.0,
+                market_price_vnd: 17_500.0,
+                market_value_vnd: 14_787_500.0,
+                unrealized_pnl_vnd: Some(2_054_195.0),
+                unrealized_pnl_pct: Some(16.13),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(1.85),
+            },
+            // Core bank VCB underwater -15% (`good_no_game`, 120M = 15% <= 20% cap) -> `P1B`
+            RealHoldingItemDto {
+                symbol: "VCB".to_owned(),
+                canonical_ticker: "HOSE:VCB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 2_500.0,
+                sellable_qty: Some(2_500.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 56_000.0,
+                cost_basis_vnd: 140_000_000.0,
+                market_price_vnd: 47_600.0,
+                market_value_vnd: 119_000_000.0,
+                unrealized_pnl_vnd: Some(-21_000_000.0),
+                unrealized_pnl_pct: Some(-15.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(14.88),
+            },
+            // Cyclical brokerage VCI underwater -16% (`cyclical_game`, 49.5M) -> `P1A` (MUST rank ahead of bigger 119M VCB!)
+            RealHoldingItemDto {
+                symbol: "VCI".to_owned(),
+                canonical_ticker: "HOSE:VCI".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 3_000.0,
+                sellable_qty: Some(3_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 19_640.0,
+                cost_basis_vnd: 58_920_000.0,
+                market_price_vnd: 16_500.0,
+                market_value_vnd: 49_500_000.0,
+                unrealized_pnl_vnd: Some(-9_420_000.0),
+                unrealized_pnl_pct: Some(-15.99),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(6.19),
+            },
+            // Profitable PNJ (+20.67%) breaking Uptrend trailing Keylevel -> MUST be `VI_PHAM_CHAN_LAI` (`P1B` sub-rank 1, zero "Cắt cứu hộ"!)
+            RealHoldingItemDto {
+                symbol: "PNJ".to_owned(),
+                canonical_ticker: "HOSE:PNJ".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 2_000.0,
+                sellable_qty: Some(2_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 15_000.0,
+                cost_basis_vnd: 30_000_000.0,
+                market_price_vnd: 18_100.0,
+                market_value_vnd: 36_200_000.0,
+                unrealized_pnl_vnd: Some(6_200_000.0),
+                unrealized_pnl_pct: Some(20.67),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(4.53),
+            },
+            // Normal hold FPT (+4.0%) -> `GIU_THEO_SONG` (`P2`)
+            RealHoldingItemDto {
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 500.0,
+                sellable_qty: Some(500.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 100_000.0,
+                cost_basis_vnd: 50_000_000.0,
+                market_price_vnd: 104_000.0,
+                market_value_vnd: 52_000_000.0,
+                unrealized_pnl_vnd: Some(2_000_000.0),
+                unrealized_pnl_pct: Some(4.0),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(6.5),
+            },
+        ];
+
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        let shield = mem
+            .evaluate_personal_holding_shield(Some(&mkt), &as_of)
+            .unwrap();
+        let mbb = shield.holdings.iter().find(|h| h.symbol == "MBB").unwrap();
+        assert_eq!(
+            mbb.shield_stance, "DOI_SL_HOA_VON",
+            "MBB (+16.13%) in Medio Downtrend below SMA50 must NEVER emit false SL cut: {:?}",
+            mbb
+        );
+        assert!(
+            (mbb.stop_loss_keylevel_vnd.unwrap() - 15_069.0 * 1.006).abs() < 1.0,
+            "MBB stop_loss_keylevel_vnd must anchor at BE +0.6% (~15,159đ), got {:?}",
+            mbb.stop_loss_keylevel_vnd
+        );
+        assert!(!mbb.shield_note_vi.contains("Cắt cứu hộ"));
+
+        let pnj = shield.holdings.iter().find(|h| h.symbol == "PNJ").unwrap();
+        assert_eq!(
+            pnj.shield_stance, "VI_PHAM_CHAN_LAI",
+            "Profitable position breaking Uptrend trailing keylevel must emit VI_PHAM_CHAN_LAI: {:?}",
+            pnj
+        );
+        assert!(!pnj.shield_note_vi.contains("Cắt cứu hộ"));
+
+        // Verify 4-tier surgical sort order: P1A (`VCI`) -> P1B (`VCB`, `PNJ`) -> P2 (`FPT`) -> P3 (`MBB`)!
+        let ordered_syms: Vec<&str> = shield.holdings.iter().map(|h| h.symbol.as_str()).collect();
+        assert_eq!(
+            ordered_syms,
+            vec!["VCI", "VCB", "PNJ", "FPT", "MBB"],
+            "Holdings must follow surgical priority P1A -> P1B -> P2 -> P3"
+        );
+
+        // Regression guard (Bug S1):
+        // (a) A minor `-0.46%` dip (`avgCost = 17,580 > cur_px = 17,500`) on a bottom-fished holding still below
+        //     overhead `SMA50 (~18,950)` must anchor SL at `mech_sl6_px` (`~16,525đ`) and emit `GIU_THEO_SONG`
+        //     (NEVER jumping SL up to overhead `SMA50 * 0.97 ~ 18,380đ` and falsely screaming `VI_PHAM_SL_CAT_1_2`!).
+        // (b) A `+16%` winner when `avgCost >= SMA50` (`SMA50 * 0.97 < avgCost`) must still floor SL at `BE + 0.6%`!
+        let mbb_minor_dip = build_holding_shield_item(
+            &RealHoldingItemDto {
+                symbol: "MBB".to_owned(),
+                canonical_ticker: "HOSE:MBB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 845.0,
+                sellable_qty: Some(845.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 17_580.0,
+                cost_basis_vnd: 14_855_100.0,
+                market_price_vnd: 17_500.0,
+                market_value_vnd: 14_787_500.0,
+                unrealized_pnl_vnd: Some(-67_600.0),
+                unrealized_pnl_pct: Some(-0.46),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(1.85),
+            },
+            800_000_000.0,
+            20.0,
+            Some(&mkt),
+            &as_of,
+            &as_of,
+            None,
+        );
+        assert_eq!(
+            mbb_minor_dip.shield_stance, "GIU_THEO_SONG",
+            "Minor -0.46% dip below entry while avgCost < SMA50 must NOT trigger overhead SMA50*0.97 SL cut: {:?}",
+            mbb_minor_dip
+        );
+        assert!(
+            (mbb_minor_dip.stop_loss_keylevel_vnd.unwrap() - 17_580.0 * 0.94).abs() < 1.0,
+            "Minor dip below entry while avgCost < SMA50 must anchor SL at -6% mechanical floor, got {:?}",
+            mbb_minor_dip.stop_loss_keylevel_vnd
+        );
+
+        let acb_sk = SymbolKey::new("HOSE", "ACB").unwrap();
+        let acb_bars: Vec<OhlcvBar> = (0..75)
+            .map(|i| {
+                let ts_ms = (start_day + i) * 86_400_000;
+                let px = if i == 74 { 21_500.0 } else { 18_350.0 };
+                OhlcvBar::new(ts_ms, px, px + 40.0, px - 40.0, px, 1_000_000.0)
+            })
+            .collect();
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&acb_sk, Interval::D1, adj),
+                &acb_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+        let acb_above_sma50_winner = build_holding_shield_item(
+            &RealHoldingItemDto {
+                symbol: "ACB".to_owned(),
+                canonical_ticker: "HOSE:ACB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "live".to_owned(),
+                quantity: 1_000.0,
+                sellable_qty: Some(1_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 18_500.0,
+                cost_basis_vnd: 18_500_000.0,
+                market_price_vnd: 21_500.0,
+                market_value_vnd: 21_500_000.0,
+                unrealized_pnl_vnd: Some(3_000_000.0),
+                unrealized_pnl_pct: Some(16.22),
+                realized_pnl_vnd: None,
+                nav_weight_pct: Some(2.69),
+            },
+            800_000_000.0,
+            20.0,
+            Some(&mkt),
+            &as_of,
+            &as_of,
+            None,
+        );
+        assert_eq!(acb_above_sma50_winner.shield_stance, "DOI_SL_HOA_VON");
+        assert!(
+            acb_above_sma50_winner.stop_loss_keylevel_vnd.unwrap() >= 18_500.0 * 1.006 - 0.5,
+            ">= +12% winner with avgCost >= SMA50 must floor stop_loss_keylevel_vnd at BE + 0.6%, got {:?}",
+            acb_above_sma50_winner.stop_loss_keylevel_vnd
+        );
+
+        // Verify Pre-Trade Deja-Vu Guard Open Air exemption (`+5.5% < dist_to_sma20 <= +8.5%` when `vp60_is_open_air`)
+        // vs `> +8.5%` FOMO trigger, and overhead keylevel filter (`wait_px < entry_px`)!
+        let open_air_ok = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "GMD".to_owned(),
+                canonical_ticker: "HOSE:GMD".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 68_000.0,
+                dist_to_sma20_pct: Some(7.2),
+                vp60_is_open_air: true,
+                vp60_next_hvn_vnd: None,
+                medio_keylevel_vnd: Some(72_000.0), // overhead level must NOT become wait_px!
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert!(
+            !open_air_ok
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M02"),
+            "Open Air breakout (+7.2% <= +8.5% SMA20) must be exempt from M02!"
+        );
+        assert_eq!(open_air_ok.recommended_wait_price_vnd, None);
+
+        let open_air_overextended = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "GMD".to_owned(),
+                canonical_ticker: "HOSE:GMD".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 72_000.0,
+                dist_to_sma20_pct: Some(9.1),
+                vp60_is_open_air: true,
+                vp60_next_hvn_vnd: None,
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert!(
+            open_air_overextended
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M02"),
+            "Open Air > +8.5% SMA20 must still trigger M02!"
         );
     }
 }

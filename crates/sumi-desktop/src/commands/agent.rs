@@ -311,54 +311,59 @@ pub async fn agent_chat_turn_cmd(
                 let last_px = diag.last_close;
                 let is_short = diag.action_stance.contains("SHORT");
                 let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
-                let (entry_px, sl, tp1, tp2) =
-                    if !is_t0 && let Some(ref sig) = diag.sumi_v4_signature {
-                        let e_px = if sig.recommended_entry > 0.0 {
-                            sig.recommended_entry
-                        } else {
-                            last_px
-                        };
-                        let raw_sl = sig
-                            .recommended_stop_loss
-                            .or(sig.flip_zone_price.map(|fz| fz * 0.985))
-                            .unwrap_or(e_px * 0.95);
-                        let eff_sl = if raw_sl < e_px && raw_sl >= e_px * 0.90 {
-                            raw_sl
-                        } else {
-                            (e_px * 0.95).clamp(e_px * 0.92, e_px * 0.98)
-                        };
-                        let r = (e_px - eff_sl).max(e_px * 0.015);
-                        let t1 = sig
-                            .recommended_target_hvn
-                            .filter(|&h| h > e_px + 0.5 * r)
-                            .unwrap_or(e_px + swing_r * r);
-                        let t2 = (t1 + r).max(e_px + (swing_r + 1.0) * r);
-                        (e_px, eff_sl, t1, t2)
+                let (entry_px, sl, tp1, tp2) = if !is_t0
+                    && let Some(ref sig) = diag.sumi_v4_signature
+                {
+                    let e_px = if sig.recommended_entry > 0.0 {
+                        sig.recommended_entry
                     } else {
-                        let s_px = if is_short {
-                            diag.pa_medio
-                                .imp_keylevel
-                                .unwrap_or(last_px * 1.035)
-                                .max(last_px * 1.02)
-                                .min(last_px * 1.075)
-                        } else {
-                            diag.pa_medio
-                                .imp_keylevel
-                                .unwrap_or(last_px * 0.96)
-                                .min(last_px * 0.97)
-                                .max(last_px * 0.925)
-                        };
-                        let r = (last_px - s_px).abs().max(last_px * 0.015);
-                        let (t1, t2) = if is_short {
-                            (
-                                (last_px - swing_r * r).max(1.0),
-                                (last_px - (swing_r + 1.0) * r).max(1.0),
-                            )
-                        } else {
-                            (last_px + swing_r * r, last_px + (swing_r + 1.0) * r)
-                        };
-                        (last_px, s_px, t1, t2)
+                        last_px
                     };
+                    let raw_sl = sig
+                        .recommended_stop_loss
+                        .or(sig.flip_zone_price.map(|fz| fz * 0.985))
+                        .unwrap_or(e_px * 0.95);
+                    let eff_sl = if raw_sl < e_px && raw_sl >= e_px * 0.90 {
+                        raw_sl
+                    } else {
+                        (e_px * 0.95).clamp(e_px * 0.92, e_px * 0.98)
+                    };
+                    let r = (e_px - eff_sl).max(e_px * 0.015);
+                    let t1 = sig
+                        .recommended_target_hvn
+                        .filter(|&h| h > e_px + 0.5 * r)
+                        .unwrap_or(e_px + swing_r * r);
+                    let t2 = (t1 + r).max(e_px + (swing_r + 1.0) * r);
+                    (e_px, eff_sl, t1, t2)
+                } else {
+                    let s_px = if is_short {
+                        (diag.pa_medio.trend == sumi_core::indicators::MedioTrendState::Downtrend)
+                            .then_some(diag.pa_medio.imp_keylevel)
+                            .flatten()
+                            .filter(|&k| k > last_px)
+                            .unwrap_or(last_px * 1.035)
+                            .max(last_px * 1.02)
+                            .min(last_px * 1.075)
+                    } else {
+                        (diag.pa_medio.trend == sumi_core::indicators::MedioTrendState::Uptrend)
+                            .then_some(diag.pa_medio.imp_keylevel)
+                            .flatten()
+                            .filter(|&k| k > 0.0 && k < last_px)
+                            .unwrap_or(last_px * 0.96)
+                            .min(last_px * 0.97)
+                            .max(last_px * 0.925)
+                    };
+                    let r = (last_px - s_px).abs().max(last_px * 0.015);
+                    let (t1, t2) = if is_short {
+                        (
+                            (last_px - swing_r * r).max(1.0),
+                            (last_px - (swing_r + 1.0) * r).max(1.0),
+                        )
+                    } else {
+                        (last_px + swing_r * r, last_px + (swing_r + 1.0) * r)
+                    };
+                    (last_px, s_px, t1, t2)
+                };
                 let r_dist = (entry_px - sl).abs().max(entry_px * 0.015).max(1.0e-6);
                 let (rec_pb, rec_side) = match diag.action_stance.as_str() {
                     "STAND_ASIDE_OR_REDUCE" | "AVOID" | "DEFENSIVE_TRIM" => {
@@ -390,10 +395,16 @@ pub async fn agent_chat_turn_cmd(
                     medio_keylevel: if is_t0 {
                         diag.pa_medio.imp_keylevel
                     } else {
+                        let uptrend_kl = (diag.pa_medio.trend
+                            == sumi_core::indicators::MedioTrendState::Uptrend)
+                            .then_some(diag.pa_medio.imp_keylevel)
+                            .flatten()
+                            .filter(|&k| k > 0.0 && k < last_px);
                         diag.sumi_v4_signature
                             .as_ref()
                             .and_then(|s| s.flip_zone_price)
-                            .or(diag.pa_medio.imp_keylevel)
+                            .filter(|&p| p > 0.0 && p < last_px)
+                            .or(uptrend_kl)
                     },
                     medio_diamond: diag.pa_medio.diamond_confluence,
                     medio_no_mans_land: diag.pa_medio.in_no_mans_land,

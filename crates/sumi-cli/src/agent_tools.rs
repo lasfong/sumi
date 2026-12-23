@@ -1047,85 +1047,98 @@ pub fn build_advisor_context_and_diagnosis(
     };
 
     let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.5, 2.2);
-    let (entry_px, sl_px, tp1_px, tp2_px) =
-        if is_deriv_t0 && let Some(bo) = diag.pa_nukida.active_123bo {
-            let one_r = bo.one_r.max(last_px * 0.015).min(last_px * 0.075);
-            if rec_side == "SHORT" {
-                (
-                    bo.touch_line,
-                    bo.stop_loss.min(bo.touch_line * 1.075),
-                    (bo.touch_line - swing_r * one_r).max(0.1),
-                    (bo.touch_line - (swing_r + 1.0) * one_r).max(0.1),
-                )
-            } else {
-                (
-                    bo.touch_line,
-                    bo.stop_loss.max(bo.touch_line * 0.925),
-                    bo.touch_line + swing_r * one_r,
-                    bo.touch_line + (swing_r + 1.0) * one_r,
-                )
-            }
-        } else if !is_deriv_t0 && let Some(ref sig) = diag.sumi_v4_signature {
-            let fz = sig
-                .flip_zone_price
-                .or(diag.pa_medio.imp_keylevel)
-                .unwrap_or(last_px * 0.96);
-            let entry_ref = if sig.buy_signal.is_actionable_entry() && sig.recommended_entry > 0.0 {
-                sig.recommended_entry
-            } else if rec_side == "WAIT_LIMIT" && fz < last_px && fz > last_px * 0.90 {
-                fz
-            } else if sig.recommended_entry > 0.0 {
-                sig.recommended_entry
-            } else {
-                last_px
-            };
-            let raw_sl = sig
-                .recommended_stop_loss
-                .unwrap_or_else(|| (fz * 0.985).min(entry_ref * 0.955));
-            let eff_sl = if raw_sl < entry_ref && raw_sl >= entry_ref * 0.90 {
-                raw_sl
-            } else {
-                (entry_ref * 0.95).clamp(entry_ref * 0.92, entry_ref * 0.98)
-            };
-            let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
-            let tp1 = sig
-                .recommended_target_hvn
-                .filter(|&h| h > entry_ref + 0.5 * r)
-                .unwrap_or(entry_ref + swing_r * r);
-            let tp2 = (tp1 + r).max(entry_ref + (swing_r + 1.0) * r);
-            (entry_ref, eff_sl, tp1, tp2)
+    let (entry_px, sl_px, tp1_px, tp2_px) = if is_deriv_t0
+        && let Some(bo) = diag.pa_nukida.active_123bo
+    {
+        let one_r = bo.one_r.max(last_px * 0.015).min(last_px * 0.075);
+        if rec_side == "SHORT" {
+            (
+                bo.touch_line,
+                bo.stop_loss.min(bo.touch_line * 1.075),
+                (bo.touch_line - swing_r * one_r).max(0.1),
+                (bo.touch_line - (swing_r + 1.0) * one_r).max(0.1),
+            )
         } else {
-            let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.96);
-            if rec_side == "SHORT" {
-                let sl = kl.max(last_px * 1.02).min(last_px * 1.075);
-                let r = (sl - last_px).max(last_px * 0.01);
-                (
-                    last_px,
-                    sl,
-                    (last_px - swing_r * r).max(0.1),
-                    (last_px - (swing_r + 1.0) * r).max(0.1),
-                )
-            } else {
-                // Bottleneck #6 Fix: Guarantee `eff_sl < entry_ref` even when `WAIT_LIMIT` places `entry_ref = kl` in `[0.90, 0.9065] * last_px`!
-                let entry_ref = if rec_side == "WAIT_LIMIT" && kl < last_px && kl > last_px * 0.90 {
-                    kl
-                } else {
-                    last_px
-                };
-                let eff_sl = if entry_ref < last_px {
-                    (entry_ref * 0.95).clamp(entry_ref * 0.925, entry_ref * 0.975)
-                } else {
-                    kl.min(entry_ref * 0.965).max(entry_ref * 0.925)
-                };
-                let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
-                (
-                    entry_ref,
-                    eff_sl,
-                    entry_ref + swing_r * r,
-                    entry_ref + (swing_r + 1.0) * r,
-                )
-            }
+            (
+                bo.touch_line,
+                bo.stop_loss.max(bo.touch_line * 0.925),
+                bo.touch_line + swing_r * one_r,
+                bo.touch_line + (swing_r + 1.0) * one_r,
+            )
+        }
+    } else if !is_deriv_t0 && let Some(ref sig) = diag.sumi_v4_signature {
+        let uptrend_kl = (diag.pa_medio.trend == sumi_core::indicators::MedioTrendState::Uptrend)
+            .then_some(diag.pa_medio.imp_keylevel)
+            .flatten()
+            .filter(|&k| k > 0.0 && k < last_px);
+        let fz = sig
+            .flip_zone_price
+            .filter(|&p| p > 0.0 && p < last_px)
+            .or(uptrend_kl)
+            .unwrap_or(last_px * 0.96);
+        let entry_ref = if sig.buy_signal.is_actionable_entry() && sig.recommended_entry > 0.0 {
+            sig.recommended_entry
+        } else if rec_side == "WAIT_LIMIT" && fz < last_px && fz > last_px * 0.90 {
+            fz
+        } else if sig.recommended_entry > 0.0 {
+            sig.recommended_entry
+        } else {
+            last_px
         };
+        let raw_sl = sig
+            .recommended_stop_loss
+            .unwrap_or_else(|| (fz * 0.985).min(entry_ref * 0.955));
+        let eff_sl = if raw_sl < entry_ref && raw_sl >= entry_ref * 0.90 {
+            raw_sl
+        } else {
+            (entry_ref * 0.95).clamp(entry_ref * 0.92, entry_ref * 0.98)
+        };
+        let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
+        let tp1 = sig
+            .recommended_target_hvn
+            .filter(|&h| h > entry_ref + 0.5 * r)
+            .unwrap_or(entry_ref + swing_r * r);
+        let tp2 = (tp1 + r).max(entry_ref + (swing_r + 1.0) * r);
+        (entry_ref, eff_sl, tp1, tp2)
+    } else if rec_side == "SHORT" {
+        let kl = (diag.pa_medio.trend == sumi_core::indicators::MedioTrendState::Downtrend)
+            .then_some(diag.pa_medio.imp_keylevel)
+            .flatten()
+            .filter(|&k| k > last_px)
+            .unwrap_or(last_px * 1.035);
+        let sl = kl.max(last_px * 1.02).min(last_px * 1.075);
+        let r = (sl - last_px).max(last_px * 0.01);
+        (
+            last_px,
+            sl,
+            (last_px - swing_r * r).max(0.1),
+            (last_px - (swing_r + 1.0) * r).max(0.1),
+        )
+    } else {
+        let kl = (diag.pa_medio.trend == sumi_core::indicators::MedioTrendState::Uptrend)
+            .then_some(diag.pa_medio.imp_keylevel)
+            .flatten()
+            .filter(|&k| k > 0.0 && k < last_px)
+            .unwrap_or(last_px * 0.96);
+        // Bottleneck #6 Fix: Guarantee `eff_sl < entry_ref` even when `WAIT_LIMIT` places `entry_ref = kl` in `[0.90, 0.9065] * last_px`!
+        let entry_ref = if rec_side == "WAIT_LIMIT" && kl < last_px && kl > last_px * 0.90 {
+            kl
+        } else {
+            last_px
+        };
+        let eff_sl = if entry_ref < last_px {
+            (entry_ref * 0.95).clamp(entry_ref * 0.925, entry_ref * 0.975)
+        } else {
+            kl.min(entry_ref * 0.965).max(entry_ref * 0.925)
+        };
+        let r = (entry_ref - eff_sl).max(entry_ref * 0.015);
+        (
+            entry_ref,
+            eff_sl,
+            entry_ref + swing_r * r,
+            entry_ref + (swing_r + 1.0) * r,
+        )
+    };
 
     let risk_dist = (entry_px - sl_px).abs().max(1e-6);
     let causal_rr = ((tp1_px - entry_px).abs() / risk_dist).max(0.1);
@@ -1195,10 +1208,16 @@ pub fn build_advisor_context_and_diagnosis(
         medio_keylevel: if is_deriv_t0 {
             diag.pa_medio.imp_keylevel
         } else {
+            let uptrend_kl = (diag.pa_medio.trend
+                == sumi_core::indicators::MedioTrendState::Uptrend)
+                .then_some(diag.pa_medio.imp_keylevel)
+                .flatten()
+                .filter(|&k| k > 0.0 && k < last_px);
             diag.sumi_v4_signature
                 .as_ref()
                 .and_then(|s| s.flip_zone_price)
-                .or(diag.pa_medio.imp_keylevel)
+                .filter(|&p| p > 0.0 && p < last_px)
+                .or(uptrend_kl)
         },
         medio_diamond: diag.pa_medio.diamond_confluence,
         medio_no_mans_land: diag.pa_medio.in_no_mans_land,

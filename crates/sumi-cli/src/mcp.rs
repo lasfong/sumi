@@ -591,16 +591,25 @@ fn shrink_json_value_step(v: &mut Value, max_arr_len: usize, max_str_bytes: usiz
     }
 }
 
+fn fits_mcp_wire_and_inner_budget(text: &str, max_inner_bytes: usize) -> bool {
+    const JSONRPC_ENVELOPE_HEADROOM_BYTES: usize = 128;
+    const MAX_JSONRPC_WIRE_BYTES: usize = 6_144;
+    text.len() <= max_inner_bytes
+        && serde_json::to_string(text).is_ok_and(|escaped| {
+            escaped.len() + JSONRPC_ENVELOPE_HEADROOM_BYTES <= MAX_JSONRPC_WIRE_BYTES
+        })
+}
+
 fn encode_valid_bounded_mcp_json(payload: &Value, max_bytes: usize) -> String {
     let initial = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-    if initial.len() <= max_bytes {
+    if fits_mcp_wire_and_inner_budget(&initial, max_bytes) {
         return initial;
     }
     let mut working = payload.clone();
     for (arr_cap, str_cap) in [(16, 2400), (10, 1200), (6, 600), (3, 240), (1, 120)] {
         shrink_json_value_step(&mut working, arr_cap, str_cap);
         let candidate = serde_json::to_string(&working).unwrap_or_else(|_| "{}".to_owned());
-        if candidate.len() <= max_bytes {
+        if fits_mcp_wire_and_inner_budget(&candidate, max_bytes) {
             return candidate;
         }
     }
@@ -646,11 +655,11 @@ fn dispatch_tool(
                 .as_ref()
                 .and_then(|eb| eb.raw_qmv_signals.get("recalibrated_bb_v3"))
                 .cloned();
-            let verdict_val = compact_kt01_verdict_value(
+            let mut verdict_val = compact_kt01_verdict_value(
                 serde_json::to_value(&out.verdict).map_err(|e| e.to_string())?,
             );
             let td = &out.topdown_context;
-            Ok(json!({
+            let mut out_val = json!({
                 "verdict": verdict_val,
                 "topdownSummary": {
                     "symbol": td.symbol,
@@ -666,7 +675,19 @@ fn dispatch_tool(
                     "vm01Bbm05": td.vm01_market.market_bbm_05,
                     "vm01Bbm20": td.vm01_market.market_bbm_20,
                 }
-            }))
+            });
+            // Deduplicate identical `qmvBlackboxSnapshot` when `topdownSummary.qmvBlackbox` is already present
+            // and the combined payload would exceed the 6,144 B JSON-RPC wire ceiling (`HOSE:FPT`, `HOSE:MBB`).
+            if td.hp01_blackbox.is_some()
+                && serde_json::to_string(&out_val)
+                    .map(|s| !fits_mcp_wire_and_inner_budget(&s, MAX_AGENT_MCP_BYTES))
+                    .unwrap_or(false)
+                && let Some(v_obj) = verdict_val.as_object_mut()
+            {
+                v_obj.remove("qmvBlackboxSnapshot");
+                out_val["verdict"] = verdict_val;
+            }
+            Ok(out_val)
         }
         "sumi_mtf_screen" => {
             let scope = args

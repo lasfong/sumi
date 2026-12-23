@@ -630,10 +630,12 @@ export const CompanionHomePanel: React.FC = () => {
                       {shield.holdings.map((h) => {
                         const isDanger =
                           h.shieldStance === 'VI_PHAM_SL_CAT_1_2' || h.shieldStance === 'CANH_BAO_SAT_SL'
+                        const isTrailingProfitWarn = h.shieldStance === 'VI_PHAM_CHAN_LAI'
                         return (
                           <button
                             key={h.symbol}
                             type="button"
+                            title={h.shieldNoteVi}
                             onClick={() => {
                               inspectRealCampaignOnChart(null)
                               setActiveTicker(h.canonicalTicker, 'pane-0')
@@ -643,7 +645,9 @@ export const CompanionHomePanel: React.FC = () => {
                               backgroundColor: 'var(--tv-bg-panel)',
                               border: isDanger
                                 ? '1px solid #F23645'
-                                : '1px solid var(--tv-border)',
+                                : isTrailingProfitWarn
+                                  ? '1px solid #FF9800'
+                                  : '1px solid var(--tv-border)',
                               color: 'var(--tv-text-primary)',
                             }}
                           >
@@ -653,6 +657,11 @@ export const CompanionHomePanel: React.FC = () => {
                                 <span className="text-[9.5px] font-normal opacity-75">
                                   {h.quantity.toLocaleString('en-US')} CP · {h.navWeightPct.toFixed(1)}% NAV
                                 </span>
+                                {isTrailingProfitWarn && (
+                                  <span className="text-[9px] px-1 rounded bg-[#FF9800]/20 text-[#FF9800]">
+                                    CHẶN LÃI
+                                  </span>
+                                )}
                                 {h.exceedsMaxWeightCap && (
                                   <span className="text-[9px] px-1 rounded bg-[#FF9800]/20 text-[#FF9800]">
                                     &gt;{shield.maxSymbolAllocationPct}% NAV

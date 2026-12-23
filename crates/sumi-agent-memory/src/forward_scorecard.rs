@@ -814,10 +814,16 @@ impl SumiAgentMemoryStore {
             // Non-veto (`9-Ball >= 1/3`): strictly seal Sumi v4 Signature (`M2 / M3 / Flip-Zone`) levels & SL <= 7.5%
             let swing_r = diag.fox_dna.optimal_fixed_r.clamp(1.6, 2.2);
             let is_wait = diag.action_stance == "WAIT_AT_KEYLEVEL";
+            let uptrend_kl = (diag.pa_medio.trend
+                == sumi_core::indicators::MedioTrendState::Uptrend)
+                .then_some(diag.pa_medio.imp_keylevel)
+                .flatten()
+                .filter(|&k| k > 0.0 && k < last_px);
             let (entry_px, sl_px, tp1_px) = if let Some(ref sig) = diag.sumi_v4_signature {
                 let fz = sig
                     .flip_zone_price
-                    .or(diag.pa_medio.imp_keylevel)
+                    .filter(|&p| p > 0.0 && p < last_px)
+                    .or(uptrend_kl)
                     .unwrap_or(last_px * 0.955);
                 let lim = if is_wait && fz < last_px && fz > last_px * 0.90 {
                     fz
@@ -837,7 +843,7 @@ impl SumiAgentMemoryStore {
                     .unwrap_or(lim + swing_r * r);
                 (lim, sl, tp1)
             } else {
-                let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.955);
+                let kl = uptrend_kl.unwrap_or(last_px * 0.955);
                 let lim = if is_wait && kl < last_px && kl > last_px * 0.91 {
                     kl
                 } else {
@@ -1173,7 +1179,12 @@ impl SumiAgentMemoryStore {
         let (verdict_kind, order_type, entry_opt, sl_opt, tp1_opt) = if is_veto {
             ("HARD_VETO", "NONE", None, None, None)
         } else {
-            let kl = diag.pa_medio.imp_keylevel.unwrap_or(last_px * 0.955);
+            let uptrend_kl = (diag.pa_medio.trend
+                == sumi_core::indicators::MedioTrendState::Uptrend)
+                .then_some(diag.pa_medio.imp_keylevel)
+                .flatten()
+                .filter(|&k| k > 0.0 && k < last_px);
+            let kl = uptrend_kl.unwrap_or(last_px * 0.955);
             let is_wait = diag.action_stance == "WAIT_AT_KEYLEVEL";
             let (lim, sl, tp1) = if is_deriv && let Some(bo) = diag.pa_nukida.active_123bo {
                 let l = bo.touch_line.min(last_px * 1.005);
@@ -1181,7 +1192,10 @@ impl SumiAgentMemoryStore {
                 let r = (l - s).max(l * 0.015);
                 (l, s, l + swing_r * r)
             } else if !is_deriv && let Some(ref sig) = diag.sumi_v4_signature {
-                let fz = sig.flip_zone_price.unwrap_or(kl);
+                let fz = sig
+                    .flip_zone_price
+                    .filter(|&p| p > 0.0 && p < last_px)
+                    .unwrap_or(kl);
                 let l = if is_wait && fz < last_px && fz > last_px * 0.90 {
                     fz
                 } else {
