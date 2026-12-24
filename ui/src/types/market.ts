@@ -191,6 +191,72 @@ export interface DataStatusResponse {
   dataDir?: string
   configDir?: string
   yumekoDbDetected?: boolean
+  marketDbBytes?: number
+  workspaceDbBytes?: number
+  agentMemoryDbBytes?: number
+  vnindexLatestDate?: string | null
+  pitBctcRows?: number
+  pitBctcLatestPeriod?: string | null
+  realHoldingsTotal?: number
+  realHoldingsDualFresh?: number
+  desyncedHoldingSymbols?: string[]
+  realTransactionsCount?: number
+  realPortfolioSyncedAtMs?: number | null
+  realPortfolioBorrowedFromYumeko?: boolean
+  yumekoQmvLatestDate?: string | null
+  weeklyPlanWeekId?: string | null
+  weeklyPlanStatus?: string | null
+}
+
+export interface PriorityMiniSyncReportDto {
+  checkedSymbols: number
+  updatedSplitsSymbols: number
+  updatedUnadjustedSymbols: number
+  updatedBars: number
+  vnindexLatestDate: string | null
+  healedPostDividendBars: number
+  elapsedMs: number
+  skippedFresh: boolean
+  updatedTickers: string[]
+}
+
+export interface SumiBackupStatsDto {
+  watchlistsCount: number
+  drawingsCount: number
+  layoutsCount: number
+  alertsCount: number
+  agentLessonsCount: number
+  chatMessagesCount: number
+  learnedSkillsCount: number
+  realTransactionsCount: number
+  weeklyPlansCount: number
+  kt01VerdictsCount: number
+}
+
+export interface SumiBackupSnapshotSummaryDto {
+  snapshotId: string
+  tag: 'manual' | 'pre_sync' | 'pre_restore' | string
+  createdAtMs: number
+  createdAtUtc?: string
+  deviceId: string
+  osFamily?: string
+  path: string
+  totalBytes: number
+  manifestSha256: string
+  hasWorkspaceDb: boolean
+  hasAgentMemoryDb: boolean
+  integrityOk: boolean
+  stats: SumiBackupStatsDto
+}
+
+export interface SumiBackupRestoreReportDto {
+  restoredSnapshotId: string
+  preRestoreSnapshotId: string | null
+  restoredWorkspaceDb: boolean
+  restoredAgentMemoryDb: boolean
+  restoredFilesCount: number
+  manifestSha256: string
+  stats: SumiBackupStatsDto
 }
 
 export interface CorporateEventMarker {
@@ -295,6 +361,7 @@ export interface SyncStatusDto {
   dataDir: string
   configDir: string
   preSyncBackupCount: number
+  manualBackupCount?: number
   doraemiTransport: DoraemiTransportStatusDto
 }
 
@@ -321,6 +388,10 @@ export interface WorkspaceMergeReport {
   mergedAlerts: number
   mergedJournal: number
   mergedReplaySessions: number
+  mergedAgentLessons?: number
+  mergedCompanionChat?: number
+  mergedLearnedSkills?: number
+  updatedTraderProfile?: boolean
   appliedTombstones: number
 }
 

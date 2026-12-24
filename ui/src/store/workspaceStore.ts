@@ -25,6 +25,7 @@ import type {
   PersonalForensicsFullReportDto,
   PriceAlertRecord,
   PriceScaleKind,
+  PriorityMiniSyncReportDto,
   QmvRealChartSeriesDto,
   RealTradeCampaignDto,
   ReplaySnapshotResponse,
@@ -34,6 +35,7 @@ import type {
   SavedScreenRecord,
   StrategyBacktestResponse,
   StrategyPresetSlug,
+  SumiBackupSnapshotSummaryDto,
   SymbolFundamentalsResponse,
   SyncProgressPayload,
   SyncStatusDto,
@@ -484,6 +486,10 @@ export interface WorkspaceState {
   importingCafeF: boolean
   syncingCatalog: boolean
   syncingEod: boolean
+  miniSyncingPriority: boolean
+  syncingAllOneClick: boolean
+  localBackupSnapshots: SumiBackupSnapshotSummaryDto[]
+  chatHydrationNonce: number
   eodSyncProgress: SyncProgressPayload | null
   eodSyncCompletedNonce: number
   eodSyncIncludePitBctc: boolean
@@ -540,7 +546,7 @@ export interface WorkspaceState {
   companionChatMessages: CompanionRenderedChatItem[]
 
   // Actions
-  bootstrap: () => Promise<void>
+  bootstrap: (options?: { skipStartupTimers?: boolean }) => Promise<void>
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
   setTimezoneMode: (tz: TimezoneMode) => void
@@ -630,7 +636,17 @@ export interface WorkspaceState {
   setDebriefModalOpen: (open: boolean) => void
 
   setActiveWatchlistId: (id: string) => void
-  refreshWatchlistQuotes: () => Promise<void>
+  refreshWatchlistQuotes: (pullOnline?: boolean) => Promise<void>
+  notifySymbolBarsRefreshed: (tickers: string[]) => Promise<void>
+  runPriorityMiniSync: (
+    onlyIfStale?: boolean,
+    silent?: boolean,
+  ) => Promise<PriorityMiniSyncReportDto | null>
+  syncAllDataOneClick: () => Promise<void>
+  refreshBackupSnapshots: () => Promise<void>
+  createFullLocalBackupNow: () => Promise<SumiBackupSnapshotSummaryDto | null>
+  restoreLocalBackupNow: (snapshotId: string) => Promise<boolean>
+  bumpChatHydrationNonce: () => void
   applyLiveQuote: (quote: {
     ticker: string
     exchange: string
@@ -800,35 +816,55 @@ export function parseIctMinutesSinceMidnight(nowIctIso: string | null | undefine
   return hh * 60 + mm
 }
 
+function buildWorkspaceSettingsPayload(state: WorkspaceState): Record<string, unknown> {
+  return {
+    settingsVersion: SETTINGS_SCHEMA_VERSION,
+    theme: state.theme,
+    timezoneMode: state.timezoneMode,
+    gridLayout: state.gridLayout,
+    sync: state.sync,
+    activeSlotId: state.activeSlotId,
+    panes: state.panes,
+    rightPanelOpen: state.rightPanelOpen,
+    rightPanelWidth: state.rightPanelWidth,
+    bottomDockOpen: state.bottomDockOpen,
+    bottomDockHeight: state.bottomDockHeight,
+    bottomDockTab: state.bottomDockTab,
+    activeWatchlistId: state.activeWatchlistId,
+    showVnSessionBreaks: state.showVnSessionBreaks,
+    userActualCapitalVnd: state.userActualCapitalVnd,
+    eodSyncIncludePitBctc: state.eodSyncIncludePitBctc,
+    inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
+    uiMode: state.uiMode,
+  }
+}
+
+function cancelPendingPersistSettings(): void {
+  if (persistTimer !== null) {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(persistTimer)
+    } else {
+      clearTimeout(persistTimer)
+    }
+    persistTimer = null
+  }
+}
+
+async function flushPendingPersistSettings(state: WorkspaceState): Promise<void> {
+  if (persistTimer === null) return
+  cancelPendingPersistSettings()
+  if (typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) return
+  await api.saveWorkspaceSettings(buildWorkspaceSettingsPayload(state)).catch(() => {})
+}
+
 function schedulePersistSettings(state: WorkspaceState): void {
   if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
   // Detached auxiliary monitor windows don't overwrite the main workstation layout
   if (window.location?.search?.includes('detached=1')) return
-  if (persistTimer !== null) {
-    window.clearTimeout(persistTimer)
-  }
+  cancelPendingPersistSettings()
   persistTimer = window.setTimeout(() => {
-    const payload = {
-      settingsVersion: SETTINGS_SCHEMA_VERSION,
-      theme: state.theme,
-      timezoneMode: state.timezoneMode,
-      gridLayout: state.gridLayout,
-      sync: state.sync,
-      activeSlotId: state.activeSlotId,
-      panes: state.panes,
-      rightPanelOpen: state.rightPanelOpen,
-      rightPanelWidth: state.rightPanelWidth,
-      bottomDockOpen: state.bottomDockOpen,
-      bottomDockHeight: state.bottomDockHeight,
-      bottomDockTab: state.bottomDockTab,
-      activeWatchlistId: state.activeWatchlistId,
-      showVnSessionBreaks: state.showVnSessionBreaks,
-      userActualCapitalVnd: state.userActualCapitalVnd,
-      eodSyncIncludePitBctc: state.eodSyncIncludePitBctc,
-      inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
-      uiMode: state.uiMode,
-    }
-    void api.saveWorkspaceSettings(payload)
+    persistTimer = null
+    void api.saveWorkspaceSettings(buildWorkspaceSettingsPayload(state))
   }, 350)
 }
 
@@ -836,6 +872,11 @@ let inFlightBrokerKey: string | null = null
 let inFlightBrokerPromise: Promise<void> | null = null
 let yumekoRequestSeq = 0
 let brokerRequestSeq = 0
+let pendingBarsRefreshedTimer: ReturnType<typeof setTimeout> | null = null
+let startupMiniSyncTimer: number | null = null
+let startupScreenerPrewarmTimer: number | null = null
+const pendingBarsRefreshedTickers = new Set<string>()
+const pendingBarsRefreshedResolvers: Array<() => void> = []
 const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1800
 
 const initialDeviceGeom = readDeviceLayoutGeometry()
@@ -919,6 +960,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   importingCafeF: false,
   syncingCatalog: false,
   syncingEod: false,
+  miniSyncingPriority: false,
+  syncingAllOneClick: false,
+  localBackupSnapshots: [],
+  chatHydrationNonce: 0,
   eodSyncProgress: null,
   eodSyncCompletedNonce: 0,
   eodSyncIncludePitBctc: false,
@@ -960,7 +1005,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   lastPostAtcPersonalSyncDate: null,
   companionChatMessages: [],
 
-  bootstrap: async () => {
+  bootstrap: async (options) => {
     try {
       const [boot, status, activeReplay, syncStatus] = await Promise.all([
         api.loadWorkspaceBootstrap(),
@@ -1092,20 +1137,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
 
       await Promise.all([
-        get().refreshWatchlistQuotes(),
+        get().refreshWatchlistQuotes(false),
         get().refreshBroker(),
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
         get().refreshCompanionData(false),
+        get().refreshBackupSnapshots(),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
           .catch(() => {}),
       ])
 
-      if (typeof window !== 'undefined') {
-        window.setTimeout(() => {
+      if (typeof window !== 'undefined' && !options?.skipStartupTimers) {
+        if (startupMiniSyncTimer !== null) {
+          window.clearTimeout(startupMiniSyncTimer)
+        }
+        if (startupScreenerPrewarmTimer !== null) {
+          window.clearTimeout(startupScreenerPrewarmTimer)
+        }
+        startupMiniSyncTimer = window.setTimeout(() => {
+          startupMiniSyncTimer = null
+          const cur = get()
+          const blindActive = Boolean(
+            cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
+          )
+          if (!cur.dataStatus?.offlineMode && !cur.replay?.active && !blindActive) {
+            void cur.runPriorityMiniSync(true, true)
+          }
+        }, 800)
+        startupScreenerPrewarmTimer = window.setTimeout(() => {
+          startupScreenerPrewarmTimer = null
           const cur = get()
           const blindActive = Boolean(
             cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
@@ -1120,7 +1183,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               })
               .catch(() => {})
           }
-        }, 1500)
+        }, 1800)
       }
     } catch (err) {
       set({ initialized: true })
@@ -1972,12 +2035,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     void get().refreshWatchlistQuotes()
   },
 
-  refreshWatchlistQuotes: async () => {
+  refreshWatchlistQuotes: async (pullOnline = false) => {
     const state = get()
+    const isBlind = Boolean(
+      state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed,
+    )
+    if (pullOnline && !state.dataStatus?.offlineMode && !state.replay?.active && !isBlind) {
+      const rep = await get().runPriorityMiniSync(false, false)
+      if (rep && !rep.skippedFresh) {
+        return
+      }
+    }
+    const freshState = get()
     const baseTickers = Array.from(
       new Set([
-        ...state.watchlists.flatMap((w) => w.tickers),
-        ...state.panes.map((p) => p.ticker),
+        ...freshState.watchlists.flatMap((w) => w.tickers),
+        ...freshState.panes.map((p) => p.ticker),
       ]),
     ).filter((t) => Boolean(t) && !t.trim().startsWith('###') && !isSyntheticFormulaTicker(t))
     if (baseTickers.length === 0) return
@@ -1986,7 +2059,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       : [...baseTickers, 'HOSE:VNINDEX']
     try {
       const snaps = await api.getWatchlistSnapshots(allTickers)
-      const nextMap: Record<string, WatchlistQuoteSnapshot> = { ...state.quotesMap }
+      const nextMap: Record<string, WatchlistQuoteSnapshot> = { ...get().quotesMap }
       for (const snap of snaps) {
         nextMap[snap.ticker] = snap
       }
@@ -1995,6 +2068,288 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       // ignore transient error
     }
   },
+
+  notifySymbolBarsRefreshed: async (tickers) => {
+    const state = get()
+    const isBlind = Boolean(
+      state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed,
+    )
+    if (state.replay?.active || isBlind) return
+    const incoming = tickers
+      .map((t) => t.trim().toUpperCase())
+      .filter(
+        (t) =>
+          Boolean(t) &&
+          !t.startsWith('###') &&
+          !t.startsWith('MÃ ẨN') &&
+          !isSyntheticFormulaTicker(t),
+      )
+    if (incoming.length === 0) return
+
+    for (const tk of incoming) {
+      pendingBarsRefreshedTickers.add(tk)
+    }
+
+    return new Promise<void>((resolve) => {
+      pendingBarsRefreshedResolvers.push(resolve)
+      if (pendingBarsRefreshedTimer !== null) {
+        clearTimeout(pendingBarsRefreshedTimer)
+      }
+      pendingBarsRefreshedTimer = setTimeout(async () => {
+        pendingBarsRefreshedTimer = null
+        const cleaned = Array.from(pendingBarsRefreshedTickers)
+        pendingBarsRefreshedTickers.clear()
+        const resolvers = pendingBarsRefreshedResolvers.splice(
+          0,
+          pendingBarsRefreshedResolvers.length,
+        )
+        try {
+          const stNow = get()
+          const blindNow = Boolean(
+            stNow.replay?.active &&
+              stNow.replay.blindDrill?.enabled &&
+              !stNow.replay.blindDrill.revealed,
+          )
+          if (cleaned.length === 0 || stNow.replay?.active || blindNow) {
+            return
+          }
+
+          try {
+            const snaps = await api.getWatchlistSnapshots(cleaned)
+            set((s) => {
+              const nextMap = { ...s.quotesMap }
+              for (const snap of snaps) {
+                nextMap[snap.ticker] = snap
+              }
+              return { quotesMap: nextMap }
+            })
+          } catch {
+            // non-fatal
+          }
+
+          const cur = get()
+          const holdings = cur.realPortfolioOverview?.shield.holdings ?? []
+          const touchesPortfolioOrClock =
+            !cur.realPortfolioOverview?.shield.synced ||
+            cleaned.some((tk) => {
+              const plain = tk.includes(':') ? tk.split(':')[1] : tk
+              if (plain === 'VNINDEX') return true
+              return holdings.some(
+                (h) =>
+                  h.symbol.toUpperCase() === plain || h.canonicalTicker.toUpperCase() === tk,
+              )
+            })
+          const asOf = api.resolveReplayClampedCompanionAsOf(cur.yumekoAsOf, cur.replay)
+          const [pf, status] = await Promise.all([
+            touchesPortfolioOrClock
+              ? api.companionGetRealPortfolioShield(asOf).catch(() => null)
+              : Promise.resolve(null),
+            api.getDataStatus().catch(() => null),
+          ])
+          set((s) => ({
+            realPortfolioOverview: pf ?? s.realPortfolioOverview,
+            dataStatus: status ?? s.dataStatus,
+          }))
+        } finally {
+          for (const done of resolvers) {
+            done()
+          }
+        }
+      }, 220)
+    })
+  },
+
+  runPriorityMiniSync: async (onlyIfStale = false, silent = false) => {
+    const state = get()
+    const isBlind = Boolean(
+      state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed,
+    )
+    if (
+      state.miniSyncingPriority ||
+      state.syncingEod ||
+      state.dataStatus?.offlineMode ||
+      state.replay?.active ||
+      isBlind
+    ) {
+      return null
+    }
+    const activeWl =
+      state.watchlists.find((w) => w.id === state.activeWatchlistId) ?? state.watchlists[0]
+    const holdingTickers = (state.realPortfolioOverview?.shield.holdings ?? []).map(
+      (h) => h.canonicalTicker || h.symbol,
+    )
+    const priorityList = Array.from(
+      new Set([
+        'HOSE:VNINDEX',
+        'HNX:VN30F1!',
+        ...holdingTickers,
+        ...state.panes.map((p) => p.ticker),
+        ...(activeWl?.tickers ?? []),
+      ]),
+    )
+      .filter(
+        (t) =>
+          Boolean(t) &&
+          !t.trim().startsWith('###') &&
+          !t.trim().startsWith('MÃ ẨN') &&
+          !isSyntheticFormulaTicker(t),
+      )
+      .slice(0, 45)
+
+    set({ miniSyncingPriority: true })
+    try {
+      const rep = await api.refreshPrioritySymbolsEod(priorityList, onlyIfStale)
+      set({ miniSyncingPriority: false })
+      const didChange =
+        !rep.skippedFresh &&
+        (rep.updatedBars > 0 ||
+          rep.updatedSplitsSymbols > 0 ||
+          rep.updatedUnadjustedSymbols > 0 ||
+          rep.healedPostDividendBars > 0 ||
+          rep.updatedTickers.length > 0)
+      if (didChange) {
+        set((s) => ({ eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1 }))
+        const [status] = await Promise.all([
+          api.getDataStatus().catch(() => null),
+          get().refreshWatchlistQuotes(false),
+          get().refreshCompanionData(false),
+          get().loadYumekoForActiveTicker(),
+        ])
+        if (status) {
+          set({ dataStatus: status })
+        }
+        if (!silent) {
+          get().pushToast(
+            'success',
+            `Đã cập nhật ${Math.max(1, rep.updatedTickers.length || rep.updatedSplitsSymbols)} mã ưu tiên (Splits + Raw · VNINDEX ${rep.vnindexLatestDate ?? 'mới nhất'})`,
+          )
+        }
+      } else if (!onlyIfStale) {
+        const [status] = await Promise.all([
+          api.getDataStatus().catch(() => null),
+          get().refreshWatchlistQuotes(false),
+        ])
+        if (status) {
+          set({ dataStatus: status })
+        }
+        if (!silent) {
+          get().pushToast(
+            'info',
+            `Bảng giá & Danh mục đã đồng bộ phiên mới nhất (${rep.vnindexLatestDate ?? 'hiện tại'})`,
+          )
+        }
+      }
+      return rep
+    } catch (err) {
+      set({ miniSyncingPriority: false })
+      if (!silent) {
+        get().pushToast('error', `Làm mới nhanh nhóm mã ưu tiên lỗi: ${String(err)}`)
+      }
+      return null
+    }
+  },
+
+  syncAllDataOneClick: async () => {
+    const state = get()
+    if (
+      state.syncingAllOneClick ||
+      state.syncingEod ||
+      state.dataStatus?.offlineMode ||
+      state.replay?.active
+    ) {
+      return
+    }
+    set({ syncingAllOneClick: true })
+    try {
+      const latestSync = await api.syncGetStatus().catch(() => state.syncStatus)
+      if (latestSync) {
+        set({ syncStatus: latestSync })
+      }
+      if (latestSync?.doraemiTransport?.readyForCloudPush) {
+        const pulled = await api.syncDoraemiPullNow().catch(() => null)
+        if (pulled?.merged) {
+          cancelPendingPersistSettings()
+          get().bumpChatHydrationNonce()
+          await get().bootstrap({ skipStartupTimers: true })
+        }
+        if (latestSync.doraemiTransport.hasPersonalRead) {
+          await api
+            .companionSyncRealPortfolio({ forceFull: false, backfillCandles: false })
+            .catch(() => null)
+        }
+      }
+      await get().syncUniverseEod('ALL_VN', 1500)
+      const [status] = await Promise.all([
+        api.getDataStatus().catch(() => null),
+        get().refreshSyncStatus(),
+        get().refreshBackupSnapshots(),
+      ])
+      if (status) {
+        set({ dataStatus: status })
+      }
+    } finally {
+      set({ syncingAllOneClick: false })
+    }
+  },
+
+  refreshBackupSnapshots: async () => {
+    try {
+      const localBackupSnapshots = await api.backupListSnapshots()
+      set({ localBackupSnapshots })
+    } catch {
+      // ignore on web preview
+    }
+  },
+
+  createFullLocalBackupNow: async () => {
+    try {
+      await flushPendingPersistSettings(get())
+      const snap = await api.backupCreateFullSnapshot('manual')
+      await Promise.all([get().refreshBackupSnapshots(), get().refreshSyncStatus()])
+      get().pushToast(
+        'success',
+        `💾 Đã sao lưu toàn bộ trên máy (${(snap.totalBytes / 1_048_576).toFixed(2)} MB · ${snap.stats.drawingsCount} hình vẽ · ${snap.stats.watchlistsCount} WL · ${snap.stats.agentLessonsCount} bài học AI · SHA-256 ✓)`,
+      )
+      return snap
+    } catch (err) {
+      get().pushToast('error', `Không thể tạo bản sao lưu cục bộ: ${String(err)}`)
+      return null
+    }
+  },
+
+  restoreLocalBackupNow: async (snapshotId) => {
+    try {
+      cancelPendingPersistSettings()
+      await api.agentCancelChatTurn(null).catch(() => false)
+      if (get().replay?.active) {
+        await get().stopReplay()
+      }
+      cancelPendingPersistSettings()
+      const rep = await api.backupRestoreSnapshot(snapshotId)
+      cancelPendingPersistSettings()
+      set((s) => ({
+        companionChatMessages: [],
+        chatHydrationNonce: s.chatHydrationNonce + 1,
+        drawingsVersion: s.drawingsVersion + 1,
+      }))
+      await get().bootstrap({ skipStartupTimers: true })
+      await Promise.all([get().refreshBackupSnapshots(), get().refreshSyncStatus()])
+      get().pushToast(
+        'success',
+        `⏪ Đã khôi phục nguyên vẹn bản sao lưu ${rep.restoredSnapshotId} (${rep.stats.drawingsCount} hình vẽ · ${rep.stats.watchlistsCount} WL · ${rep.stats.agentLessonsCount} bài học AI)!`,
+      )
+      return true
+    } catch (err) {
+      get().pushToast('error', `Khôi phục bản sao lưu thất bại: ${String(err)}`)
+      return false
+    }
+  },
+
+  bumpChatHydrationNonce: () =>
+    set((s) => ({
+      chatHydrationNonce: s.chatHydrationNonce + 1,
+      drawingsVersion: s.drawingsVersion + 1,
+    })),
 
   applyLiveQuote: (quote) => {
     const prevSnap = get().quotesMap[quote.ticker]
@@ -2297,12 +2652,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const status = await api.getDataStatus()
       set({ dataStatus: status, importingCafeF: false })
       await Promise.all([
-        get().refreshWatchlistQuotes(),
+        get().refreshWatchlistQuotes(false),
         get().refreshBroker(),
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
         get().refreshCompanionData(false),
+        get().refreshBackupSnapshots(),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
@@ -2325,7 +2681,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               })
               .catch(() => {})
           }
-        }, 1500)
+        }, 1800)
       }
       get().pushToast(
         'success',
@@ -2400,12 +2756,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1,
       }))
       await Promise.all([
-        get().refreshWatchlistQuotes(),
+        get().refreshWatchlistQuotes(false),
         get().refreshBroker(),
         get().refreshYumekoStatus(),
         get().loadYumekoForActiveTicker(),
         get().refreshExportedVerdicts(),
         get().refreshCompanionData(false),
+        get().refreshBackupSnapshots(),
         api
           .getAlertDeliveryConfig()
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
@@ -2428,7 +2785,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               })
               .catch(() => {})
           }
-        }, 1500)
+        }, 1800)
       }
       const stale = status.freshness?.stale_series ?? 0
       const vniDate =
@@ -2729,7 +3086,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
     })
     void api.broadcastSyncEvent('sumi:sync_replay', { action: 'stop', snapshot: null })
-    await get().refreshBroker()
+    await Promise.all([
+      get().refreshBroker(),
+      get().refreshCompanionData(false),
+      api
+        .getDataStatus()
+        .then((st) => {
+          if (st) set({ dataStatus: st })
+        })
+        .catch(() => {}),
+    ])
     void get().loadYumekoForActiveTicker()
     get().pushToast('info', 'Đã thoát Bar Replay — khôi phục dữ liệu đầy đủ & sổ lệnh Live nguyên vẹn')
   },

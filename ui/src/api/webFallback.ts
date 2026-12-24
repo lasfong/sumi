@@ -37,10 +37,13 @@ import type {
   TopDownSymbolContextDto,
   YumekoBridgeStatus,
   CompanionChatMessageDto,
+  SumiBackupSnapshotSummaryDto,
 } from '../types/market'
 import { intervalToDurationMs } from '../chart/periods'
 
 const webCompanionChatStore: CompanionChatMessageDto[] = []
+const webBackupSnapshotsStore: SumiBackupSnapshotSummaryDto[] = []
+let webBackupSnapshotSeq = 0
 
 const CURATED_SYMBOLS: Array<{
   ticker: string
@@ -344,6 +347,36 @@ export const webFallbackApi = {
       dataDir: '~/.local/share/sumi',
       configDir: '~/.config/sumi',
       yumekoDbDetected: false,
+      marketDbBytes: 184_500_000,
+      workspaceDbBytes: 420_000,
+      agentMemoryDbBytes: 1_240_000,
+      vnindexLatestDate: today,
+      pitBctcRows: 76674,
+      pitBctcLatestPeriod: 'Q3/2026',
+      realHoldingsTotal: 0,
+      realHoldingsDualFresh: 0,
+      desyncedHoldingSymbols: [],
+      realTransactionsCount: 0,
+      realPortfolioSyncedAtMs: null,
+      realPortfolioBorrowedFromYumeko: false,
+      yumekoQmvLatestDate: null,
+      weeklyPlanWeekId: null,
+      weeklyPlanStatus: null,
+    }
+  },
+
+  refreshPrioritySymbolsEod(tickers: string[], onlyIfStale = false) {
+    const today = new Date().toISOString().slice(0, 10)
+    return {
+      checkedSymbols: tickers.length,
+      updatedSplitsSymbols: 0,
+      updatedUnadjustedSymbols: 0,
+      updatedBars: 0,
+      vnindexLatestDate: today,
+      healedPostDividendBars: 0,
+      elapsedMs: 1,
+      skippedFresh: Boolean(onlyIfStale),
+      updatedTickers: [] as string[],
     }
   },
 
@@ -361,7 +394,8 @@ export const webFallbackApi = {
       lastSyncedSha256: null,
       dataDir: '~/.local/share/sumi',
       configDir: '~/.config/sumi',
-      preSyncBackupCount: 0,
+      preSyncBackupCount: webBackupSnapshotsStore.filter((s) => s.tag !== 'manual').length,
+      manualBackupCount: webBackupSnapshotsStore.filter((s) => s.tag === 'manual').length,
       doraemiTransport: {
         configured: false,
         sourceFile: null,
@@ -375,6 +409,57 @@ export const webFallbackApi = {
         authMode: null,
         expiresAt: null,
       },
+    }
+  },
+
+  backupCreateFullSnapshot(tag = 'manual'): SumiBackupSnapshotSummaryDto {
+    webBackupSnapshotSeq += 1
+    const now = Date.now() + webBackupSnapshotSeq
+    const snap: SumiBackupSnapshotSummaryDto = {
+      snapshotId: `sumi_backup_${now}_${tag}`,
+      tag,
+      createdAtMs: now,
+      createdAtUtc: new Date(now).toISOString(),
+      deviceId: 'web-preview',
+      osFamily: 'macOS',
+      path: `~/.local/share/sumi/backups/sumi_backup_${now}_${tag}`,
+      totalBytes: 1_660_000,
+      manifestSha256: 'a'.repeat(64),
+      hasWorkspaceDb: true,
+      hasAgentMemoryDb: true,
+      integrityOk: true,
+      stats: {
+        watchlistsCount: 1,
+        drawingsCount: 0,
+        layoutsCount: 0,
+        alertsCount: 0,
+        agentLessonsCount: 0,
+        chatMessagesCount: webCompanionChatStore.length,
+        learnedSkillsCount: 0,
+        realTransactionsCount: 0,
+        weeklyPlansCount: 0,
+        kt01VerdictsCount: 0,
+      },
+    }
+    webBackupSnapshotsStore.unshift(snap)
+    return snap
+  },
+
+  backupListSnapshots(): SumiBackupSnapshotSummaryDto[] {
+    return [...webBackupSnapshotsStore]
+  },
+
+  backupRestoreSnapshot(snapshotId: string) {
+    const target = webBackupSnapshotsStore.find((s) => s.snapshotId === snapshotId)
+    const preRestore = this.backupCreateFullSnapshot('pre_restore')
+    return {
+      restoredSnapshotId: snapshotId,
+      preRestoreSnapshotId: preRestore.snapshotId,
+      restoredWorkspaceDb: true,
+      restoredAgentMemoryDb: true,
+      restoredFilesCount: 2,
+      manifestSha256: target?.manifestSha256 ?? 'a'.repeat(64),
+      stats: target?.stats ?? preRestore.stats,
     }
   },
 

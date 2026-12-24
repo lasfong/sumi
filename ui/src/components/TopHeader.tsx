@@ -11,6 +11,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  FolderOpen,
   FolderSync,
   Globe,
   Grid2x2,
@@ -27,6 +28,7 @@ import {
   PanelRight,
   PlusCircle,
   RefreshCw,
+  RotateCcw,
   Rows2,
   Save,
   Search,
@@ -76,6 +78,9 @@ export const TopHeader: React.FC = () => {
   const importingCafeF = useWorkspaceStore((s) => s.importingCafeF)
   const syncingCatalog = useWorkspaceStore((s) => s.syncingCatalog)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
+  const miniSyncingPriority = useWorkspaceStore((s) => s.miniSyncingPriority)
+  const syncingAllOneClick = useWorkspaceStore((s) => s.syncingAllOneClick)
+  const localBackupSnapshots = useWorkspaceStore((s) => s.localBackupSnapshots)
   const eodSyncProgress = useWorkspaceStore((s) => s.eodSyncProgress)
   const rightPanelOpen = useWorkspaceStore((s) => s.rightPanelOpen)
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
@@ -115,6 +120,11 @@ export const TopHeader: React.FC = () => {
   const refreshSyncStatus = useWorkspaceStore((s) => s.refreshSyncStatus)
   const syncVnUniverseCatalog = useWorkspaceStore((s) => s.syncVnUniverseCatalog)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
+  const runPriorityMiniSync = useWorkspaceStore((s) => s.runPriorityMiniSync)
+  const syncAllDataOneClick = useWorkspaceStore((s) => s.syncAllDataOneClick)
+  const refreshBackupSnapshots = useWorkspaceStore((s) => s.refreshBackupSnapshots)
+  const createFullLocalBackupNow = useWorkspaceStore((s) => s.createFullLocalBackupNow)
+  const restoreLocalBackupNow = useWorkspaceStore((s) => s.restoreLocalBackupNow)
   const eodSyncIncludePitBctc = useWorkspaceStore((s) => s.eodSyncIncludePitBctc)
   const setEodSyncIncludePitBctc = useWorkspaceStore((s) => s.setEodSyncIncludePitBctc)
   const bootstrap = useWorkspaceStore((s) => s.bootstrap)
@@ -145,6 +155,8 @@ export const TopHeader: React.FC = () => {
   const [importBundlePath, setImportBundlePath] = useState('')
   const [doraemiUrlInput, setDoraemiUrlInput] = useState('https://ai.hieupb.io.vn')
   const [syncBusy, setSyncBusy] = useState(false)
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null)
   const [askingYumeko, setAskingYumeko] = useState(false)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const isBlindMasked = Boolean(
@@ -1152,19 +1164,65 @@ export const TopHeader: React.FC = () => {
           <Camera className="w-4 h-4" />
         </button>
 
-        {/* Online / Offline Cache & CafeF CSV Importer Popover */}
+        {/* Unified Data Freshness, 4-Source Store Inspector & Dual-DB Local Backup Center */}
         <div className="relative flex items-center gap-0.5">
-          <button
-            type="button"
-            className="tv-icon-btn"
-            data-active={openMenu === 'data'}
-            aria-expanded={openMenu === 'data'}
-            aria-label="Quản lý kho SQLite và nạp thư mục CafeF CSV"
-            onClick={() => setOpenMenu(openMenu === 'data' ? null : 'data')}
-            title="Quản lý dữ liệu SQLite & Nạp nhanh thư mục CafeF CSV"
-          >
-            <Database aria-hidden="true" className="w-4 h-4" />
-          </button>
+          {(() => {
+            const isAnySyncRunning = miniSyncingPriority || syncingEod || syncingAllOneClick
+            const rawVniDate = !isBlindMasked
+              ? (dataStatus?.vnindexLatestDate ??
+                dataStatus?.freshness?.newest_latest_date ??
+                null)
+              : null
+            const shortDdMm =
+              rawVniDate && rawVniDate.length >= 10
+                ? `${rawVniDate.slice(8, 10)}/${rawVniDate.slice(5, 7)}`
+                : null
+            const desyncCount = !isBlindMasked
+              ? (dataStatus?.desyncedHoldingSymbols?.length ?? 0)
+              : 0
+            return (
+              <button
+                type="button"
+                data-testid="open-data-backup-center-btn"
+                className="tv-btn px-1.5 text-[11px] font-semibold gap-1"
+                data-active={openMenu === 'data'}
+                aria-expanded={openMenu === 'data'}
+                aria-label="Trung tâm Dữ liệu 4 nguồn & Sao lưu toàn bộ"
+                onClick={() => {
+                  const next = openMenu === 'data' ? null : 'data'
+                  setOpenMenu(next)
+                  if (next === 'data') {
+                    void api
+                      .getDataStatus()
+                      .then((st) => useWorkspaceStore.setState({ dataStatus: st }))
+                      .catch(() => {})
+                    void refreshSyncStatus()
+                    void refreshBackupSnapshots()
+                  }
+                }}
+                title={
+                  isAnySyncRunning
+                    ? 'Đang đồng bộ dữ liệu thị trường...'
+                    : desyncCount > 0
+                      ? `Cảnh báo: ${desyncCount} mã trong Danh mục thật chưa đồng bộ đủ Splits + Raw — bấm mở Trung tâm Dữ liệu`
+                      : 'Trung tâm Dữ liệu 4 nguồn (OHLCV · BCTC 59 cột · Danh mục MBS · QMV Yumeko) & Sao lưu trên máy'
+                }
+              >
+                {isAnySyncRunning ? (
+                  <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin text-[#089981]" />
+                ) : (
+                  <Database
+                    aria-hidden="true"
+                    className="w-3.5 h-3.5"
+                    style={{ color: desyncCount > 0 ? 'var(--tv-warn-text)' : undefined }}
+                  />
+                )}
+                <span className="hidden xl:inline whitespace-nowrap">
+                  Dữ Liệu{shortDdMm ? ` (${shortDdMm})` : ''}
+                </span>
+              </button>
+            )
+          })()}
           <button
             type="button"
             className="tv-icon-btn"
@@ -1187,143 +1245,130 @@ export const TopHeader: React.FC = () => {
 
           {openMenu === 'data' && (
             <div
-              className="absolute right-0 top-[34px] w-[368px] rounded-md p-3 shadow-2xl z-50 space-y-2.5 max-h-[80vh] overflow-y-auto tv-scroll"
+              data-testid="data-backup-center-popover"
+              className="absolute right-0 top-[34px] w-[420px] max-w-[94vw] rounded-md p-3 shadow-2xl z-50 space-y-2.5 max-h-[82vh] overflow-y-auto tv-scroll text-[11px]"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
               }}
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
+                <div role="tablist" aria-label="Phân mục Trung tâm Dữ liệu & Sao lưu" className="flex items-center gap-1">
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={dataHubTab === 'market'}
+                    data-testid="data-hub-tab-market"
                     onClick={() => setDataHubTab('market')}
-                    className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                    className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
                     style={{
                       backgroundColor: dataHubTab === 'market' ? 'var(--tv-accent-soft)' : 'transparent',
                       borderColor: dataHubTab === 'market' ? 'var(--tv-accent)' : 'var(--tv-border)',
                       color: dataHubTab === 'market' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                     }}
                   >
-                    Kho Dữ Liệu
+                    🗄️ Kho Dữ Liệu
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={dataHubTab === 'sync'}
+                    data-testid="data-hub-tab-sync"
                     onClick={() => {
                       setDataHubTab('sync')
+                      setConfirmRestoreId(null)
                       void refreshSyncStatus()
+                      void refreshBackupSnapshots()
                     }}
-                    className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                    className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
                     style={{
                       backgroundColor: dataHubTab === 'sync' ? 'var(--tv-accent-soft)' : 'transparent',
                       borderColor: dataHubTab === 'sync' ? 'var(--tv-accent)' : 'var(--tv-border)',
                       color: dataHubTab === 'sync' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                     }}
                   >
-                    Đồng Bộ Đa Máy
+                    💾 Sao Lưu &amp; Đồng Bộ Máy
                   </button>
                 </div>
                 <span
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
                   style={{
                     backgroundColor: dataStatus?.offlineMode ? 'rgba(251, 192, 45, 0.16)' : 'var(--tv-up-soft)',
                     color: dataStatus?.offlineMode ? 'var(--tv-warn-text)' : 'var(--tv-up)',
                   }}
                 >
-                  {dataStatus?.offlineMode ? 'OFFLINE' : 'ONLINE + CACHE'}
+                  {dataStatus?.offlineMode ? 'OFFLINE' : 'ONLINE'}
                 </span>
               </div>
 
               {dataHubTab === 'market' ? (
                 <>
-                  <div
-                    className="grid grid-cols-2 gap-2 p-2 rounded text-[11px] tabular-nums"
-                    style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
-                  >
-                    <div>
-                      <div style={{ color: 'var(--tv-text-secondary)' }}>Số mã đã lưu</div>
-                      <strong className="text-[13px]">{(dataStatus?.stats.total_symbols ?? 0).toLocaleString('en-US')}</strong>
-                    </div>
-                    <div>
-                      <div style={{ color: 'var(--tv-text-secondary)' }}>Tổng số nến</div>
-                      <strong className="text-[13px]">{(dataStatus?.stats.total_bars ?? 0).toLocaleString('en-US')}</strong>
-                    </div>
-                    {dataStatus?.freshness && (
-                      <div className="col-span-2 pt-1.5 border-t text-[10.5px]" style={{ borderColor: 'var(--tv-border)' }}>
-                        <div className="flex items-center justify-between">
-                          <span style={{ color: 'var(--tv-text-secondary)' }}>
-                            Phiên EOD kỳ vọng: <strong>{dataStatus.freshness.expected_session_date}</strong>
-                          </span>
-                          <span
-                            className="font-semibold"
-                            style={{
-                              color: dataStatus.freshness.stale_series > 0 ? 'var(--tv-warn-text)' : 'var(--tv-up)',
-                            }}
-                          >
-                            {dataStatus.freshness.fresh_series}/{dataStatus.freshness.total_vn_d1_series} mới
-                          </span>
-                        </div>
-                        {dataStatus.freshness.stale_series > 0 && (
-                          <div className="text-[10px] mt-0.5" style={{ color: 'var(--tv-warn-text)' }}>
-                            {dataStatus.freshness.stale_series} mã VN cũ (trung vị {dataStatus.freshness.median_latest_date ?? '—'})
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 1-click VN Universe Catalog & EOD Sync */}
-                  <div className="grid grid-cols-2 gap-1.5">
+                  {/* Unified 1-Click Full Refresh + Fast Priority Mini-Sync */}
+                  <div className="space-y-1.5">
                     <button
                       type="button"
-                      disabled={syncingCatalog || Boolean(dataStatus?.offlineMode)}
-                      onClick={() => void syncVnUniverseCatalog()}
-                      className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-panel)',
-                        borderColor: 'var(--tv-border)',
-                        color: 'var(--tv-text-primary)',
-                      }}
-                      title="Quét danh mục ~1.600+ mã HOSE / HNX / UPCOM từ TradingView vào SQLite"
+                      data-testid="sync-all-one-click-btn"
+                      disabled={
+                        syncingAllOneClick ||
+                        syncingEod ||
+                        Boolean(dataStatus?.offlineMode) ||
+                        Boolean(replay?.active)
+                      }
+                      onClick={() => void syncAllDataOneClick()}
+                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded text-[11.5px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                      title="1 Chạm làm mới tất cả: Kéo Kế hoạch Tuần & Danh mục thật từ Yumeko/Doraemi + Đồng bộ nến EOD toàn sàn (Splits + Raw) + BCTC mùa công bố + làm mới toàn bộ bảng"
                     >
-                      <RefreshCw className={`w-3 h-3 ${syncingCatalog ? 'animate-spin' : ''}`} />
-                      <span>{syncingCatalog ? 'Đang quét...' : 'Danh mục ~1.600'}</span>
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingAllOneClick || syncingEod ? 'animate-spin' : ''}`} />
+                      <span>
+                        {syncingAllOneClick || syncingEod
+                          ? 'Đang Làm Mới Toàn Bộ Dữ Liệu...'
+                          : '🔄 Làm Mới Toàn Bộ (1 Chạm)'}
+                      </span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
-                      onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
-                      className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
-                      title="Đồng bộ chốt phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Unadjusted Raw VND) + tự lành GDKHQ & làm mới Tờ Lệnh Sáng T+1"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
-                      <span>{syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}</span>
-                    </button>
-                  </div>
 
-                  <label
-                    className="flex items-center gap-1.5 text-[10.5px] cursor-pointer py-1 px-1.5 rounded select-none"
-                    style={{
-                      backgroundColor: 'var(--tv-bg-panel)',
-                      border: '1px solid var(--tv-border)',
-                      color: 'var(--tv-text-secondary)',
-                    }}
-                    title="Bật cập nhật thêm các kỳ BCTC Quý mới theo nguyên tắc append-only (tự nối tối thiểu 8 quý lịch sử liền trước từ SQLite trước khi tính EPS YoY / ROE TTM / pha loãng, tuyệt đối không ghi đè làm mất kỳ cũ đã niêm phong)"
-                  >
-                    <input
-                      type="checkbox"
-                      name="topHeaderEodSyncIncludePitBctc"
-                      checked={eodSyncIncludePitBctc}
-                      disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
-                      onChange={(e) => setEodSyncIncludePitBctc(e.target.checked)}
-                      className="w-3.5 h-3.5 accent-[#089981] cursor-pointer shrink-0"
-                    />
-                    <span>Kèm cập nhật BCTC Quý mới an toàn (append-only · nối 8 quý)</span>
-                  </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="priority-mini-sync-btn"
+                        disabled={
+                          miniSyncingPriority ||
+                          syncingEod ||
+                          Boolean(dataStatus?.offlineMode) ||
+                          Boolean(replay?.active)
+                        }
+                        onClick={() => void runPriorityMiniSync(false, false)}
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-panel)',
+                          borderColor: 'var(--tv-border)',
+                          color: 'var(--tv-text-primary)',
+                        }}
+                        title="Làm mới siêu tốc (< 3 giây) cặp Splits + Raw cho VNINDEX, VN30F1M, Danh mục thật & Watchlist đang mở"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
+                        <span>{miniSyncingPriority ? 'Đang kéo <3s...' : '⚡ Nhóm ưu tiên (<3s)'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingEod || Boolean(dataStatus?.offlineMode) || Boolean(replay?.active)}
+                        onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-panel)',
+                          borderColor: 'var(--tv-border)',
+                          color: 'var(--tv-text-primary)',
+                        }}
+                        title="Chỉ đồng bộ nến chốt phiên 15:05 toàn sàn VN (không kéo lại Doraemi Cloud)"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
+                        <span>Chốt phiên EOD sàn VN</span>
+                      </button>
+                    </div>
+                  </div>
 
                   {eodSyncProgress && syncingEod && (
                     <div
-                      className="p-2 rounded text-[10.5px] space-y-1"
+                      className="p-2 rounded text-[11px] space-y-1"
                       style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
                     >
                       <div className="flex justify-between tabular-nums">
@@ -1347,270 +1392,396 @@ export const TopHeader: React.FC = () => {
                     </div>
                   )}
 
-                  <form
-                    className="space-y-1.5 border-t pt-2"
-                    style={{ borderColor: 'var(--tv-border)' }}
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      void importCafeFDirectory(cafefDirInput, cafefIncludeRaw)
-                    }}
-                  >
-                    <label
-                      htmlFor="sumi-cafef-dir-input"
-                      className="block text-[11px] font-medium"
-                      style={{ color: 'var(--tv-text-secondary)' }}
-                    >
-                      Nạp thư mục CSV CafeF (Mac / Windows)
-                    </label>
-                    <div className="flex items-center justify-between gap-1 text-[10px]">
-                      <div className="flex gap-1">
-                        {['data/raw/cafef', 'work/CafeFData'].map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            className="px-1.5 py-0.5 rounded border cursor-pointer bg-transparent"
-                            style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
-                            onClick={() => setCafefDirInput(preset)}
-                          >
-                            {preset}
-                          </button>
-                        ))}
-                      </div>
-                      <label className="inline-flex items-center gap-1 cursor-pointer" style={{ color: 'var(--tv-text-secondary)' }}>
-                        <input
-                          type="checkbox"
-                          checked={cafefIncludeRaw}
-                          onChange={(e) => setCafefIncludeRaw(e.target.checked)}
-                          className="m-0"
-                        />
-                        <span>Kèm RAW (D/S)</span>
-                      </label>
-                    </div>
-                    <input
-                      id="sumi-cafef-dir-input"
-                      type="text"
-                      value={cafefDirInput}
-                      onChange={(e) => setCafefDirInput(e.target.value)}
-                      placeholder="VD: D:\CafeFData hoặc data/raw/cafef"
-                      className="w-full px-2 py-1.5 rounded text-[11.5px]"
+                  {/* 4-Source Transparent Data Freshness Table */}
+                  {isBlindMasked ? (
+                    <div
+                      className="p-2.5 rounded text-[11px] leading-relaxed"
                       style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        border: '1px solid var(--tv-border)',
-                        color: 'var(--tv-text-primary)',
+                        backgroundColor: 'rgba(251, 192, 45, 0.12)',
+                        border: '1px solid rgba(180, 83, 9, 0.45)',
+                        color: 'var(--tv-warn-text)',
                       }}
-                    />
-                    <button
-                      type="submit"
-                      disabled={importingCafeF || !cafefDirInput.trim()}
-                      className="w-full py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
                     >
-                      {importingCafeF ? 'Đang nạp CSV vào SQLite...' : 'Nạp thư mục CafeF vào SQLite'}
-                    </button>
-                  </form>
+                      🔒 Đang ở chế độ Thi Mù Dojo — bảng ngày cập nhật chi tiết tạm ẩn để chống lộ mốc thời gian lịch sử.
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="four-source-data-table"
+                      className="rounded divide-y tabular-nums text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-panel)',
+                        border: '1px solid var(--tv-border)',
+                        borderColor: 'var(--tv-border)',
+                      }}
+                    >
+                      {/* Source 1: Market OHLCV */}
+                      <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
+                        <div className="flex items-center justify-between font-bold">
+                          <span>1. Giá &amp; Nến Thị Trường</span>
+                          <span style={{ color: 'var(--tv-up)' }}>
+                            VNINDEX: {dataStatus?.vnindexLatestDate ?? dataStatus?.freshness?.expected_session_date ?? '—'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <span>
+                            Kho <code>sumi_market.db</code> (
+                            {dataStatus?.marketDbBytes
+                              ? `${(dataStatus.marketDbBytes / 1_048_576).toFixed(1)} MB`
+                              : `${(dataStatus?.stats.total_symbols ?? 0).toLocaleString('en-US')} mã`}
+                            )
+                          </span>
+                          <span>
+                            Toàn sàn: {dataStatus?.freshness?.fresh_series ?? 0}/
+                            {dataStatus?.freshness?.total_vn_d1_series ?? dataStatus?.stats.total_symbols ?? 0} mã mới
+                          </span>
+                        </div>
+                        {(dataStatus?.realHoldingsTotal ?? 0) > 0 && (
+                          <div
+                            className="font-semibold"
+                            style={{
+                              color:
+                                (dataStatus?.desyncedHoldingSymbols?.length ?? 0) > 0
+                                  ? 'var(--tv-warn-text)'
+                                  : 'var(--tv-up-text)',
+                            }}
+                          >
+                            Danh mục thật: {dataStatus?.realHoldingsDualFresh ?? 0}/
+                            {dataStatus?.realHoldingsTotal ?? 0} mã đồng bộ đủ Splits + Raw
+                            {(dataStatus?.desyncedHoldingSymbols?.length ?? 0) > 0
+                              ? ` (Lệch: ${dataStatus!.desyncedHoldingSymbols!.join(', ')})`
+                              : ' ✓'}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Source 2: 59-Col PIT Forensic BCTC */}
+                      <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
+                        <div className="flex items-center justify-between font-bold">
+                          <span>2. BCTC Pháp Y 59 Cột (PIT)</span>
+                          <span>Kỳ mới nhất: {dataStatus?.pitBctcLatestPeriod ?? '—'}</span>
+                        </div>
+                        <div className="flex items-center justify-between" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <span>Độc lập trong <code>sumi_market.db</code></span>
+                          <span>{(dataStatus?.pitBctcRows ?? 0).toLocaleString('en-US')} bản ghi quý</span>
+                        </div>
+                      </div>
+
+                      {/* Source 3: Real Portfolio & 2021-2026 Ledger */}
+                      <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
+                        <div className="flex items-center justify-between font-bold">
+                          <span>3. Danh Mục &amp; Lịch Sử Lệnh Thật</span>
+                          <span>
+                            {dataStatus?.realHoldingsTotal ?? 0} mã ·{' '}
+                            {(dataStatus?.realTransactionsCount ?? 0).toLocaleString('en-US')} lệnh
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <span>
+                            <code>sumi_agent_memory.sqlite</code>
+                            {dataStatus?.agentMemoryDbBytes
+                              ? ` (${(dataStatus.agentMemoryDbBytes / 1_048_576).toFixed(1)} MB)`
+                              : ''}
+                          </span>
+                          <span>
+                            {dataStatus?.realPortfolioSyncedAtMs
+                              ? `Sync: ${new Date(dataStatus.realPortfolioSyncedAtMs).toLocaleDateString('vi-VN')}`
+                              : 'Read-Only Doraemi'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Source 4: Yumeko QMV Blackbox & Weekly Scenario Plan */}
+                      <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
+                        <div className="flex items-center justify-between font-bold">
+                          <span>4. Hộp Đen QMV &amp; Kế Hoạch Tuần</span>
+                          <span
+                            style={{
+                              color:
+                                dataStatus?.yumekoQmvLatestDate &&
+                                dataStatus?.vnindexLatestDate &&
+                                dataStatus.yumekoQmvLatestDate < dataStatus.vnindexLatestDate
+                                  ? 'var(--tv-warn-text)'
+                                  : 'var(--tv-text-primary)',
+                            }}
+                          >
+                            QMV: {dataStatus?.yumekoQmvLatestDate ?? 'Độc lập (Proxy)'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <span>Kế hoạch Tuần (Yumeko/Doraemi)</span>
+                          <span className="font-semibold">
+                            {dataStatus?.weeklyPlanWeekId
+                              ? `${dataStatus.weeklyPlanWeekId} (${dataStatus.weeklyPlanStatus === 'sealed' ? 'Đã niêm phong ✓' : 'Nháp'})`
+                              : 'Chưa niêm phong'}
+                          </span>
+                        </div>
+                        {dataStatus?.yumekoQmvLatestDate &&
+                          dataStatus?.vnindexLatestDate &&
+                          dataStatus.yumekoQmvLatestDate < dataStatus.vnindexLatestDate && (
+                            <div style={{ color: 'var(--tv-warn-text)' }}>
+                              ℹ Mới nhất bên Yumeko là {dataStatus.yumekoQmvLatestDate} — mở Yumeko nếu muốn kéo QMV mới.
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Advanced Offline CSV / Catalog Tools tucked inside <details> */}
+                  <details
+                    className="rounded p-2"
+                    style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <summary className="font-semibold cursor-pointer select-none text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      Công cụ nạp CSV lịch sử Offline &amp; Danh mục sàn (Nâng cao)
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            name="topHeaderEodSyncIncludePitBctc"
+                            checked={eodSyncIncludePitBctc}
+                            disabled={syncingEod || Boolean(dataStatus?.offlineMode)}
+                            onChange={(e) => setEodSyncIncludePitBctc(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-[#089981] cursor-pointer shrink-0"
+                          />
+                          <span>Ép quét thêm BCTC Quý mới (append-only)</span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={syncingCatalog || Boolean(dataStatus?.offlineMode)}
+                          onClick={() => void syncVnUniverseCatalog()}
+                          className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-elevated)',
+                            borderColor: 'var(--tv-border)',
+                            color: 'var(--tv-text-primary)',
+                          }}
+                        >
+                          {syncingCatalog ? 'Đang quét...' : 'Quét ~1.600 mã'}
+                        </button>
+                      </div>
+
+                      <form
+                        className="space-y-1.5 border-t pt-2"
+                        style={{ borderColor: 'var(--tv-border)' }}
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          void importCafeFDirectory(cafefDirInput, cafefIncludeRaw)
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <label
+                            htmlFor="sumi-cafef-dir-input"
+                            className="font-medium"
+                            style={{ color: 'var(--tv-text-secondary)' }}
+                          >
+                            Nạp thư mục CSV CafeF
+                          </label>
+                          <label className="inline-flex items-center gap-1 cursor-pointer" style={{ color: 'var(--tv-text-secondary)' }}>
+                            <input
+                              type="checkbox"
+                              checked={cafefIncludeRaw}
+                              onChange={(e) => setCafefIncludeRaw(e.target.checked)}
+                              className="m-0"
+                            />
+                            <span>Kèm RAW (D/S)</span>
+                          </label>
+                        </div>
+                        <input
+                          id="sumi-cafef-dir-input"
+                          type="text"
+                          value={cafefDirInput}
+                          onChange={(e) => setCafefDirInput(e.target.value)}
+                          placeholder="VD: D:\CafeFData hoặc data/raw/cafef"
+                          className="w-full px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            border: '1px solid var(--tv-border)',
+                            color: 'var(--tv-text-primary)',
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          disabled={importingCafeF || !cafefDirInput.trim()}
+                          className="w-full py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
+                        >
+                          {importingCafeF ? 'Đang nạp CSV vào SQLite...' : 'Nạp thư mục CafeF vào SQLite'}
+                        </button>
+                      </form>
+                    </div>
+                  </details>
 
                   {dataStatus?.dataDir && (
-                    <div className="text-[9.5px] font-mono truncate pt-1 border-t" style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-muted)' }} title={dataStatus.dataDir}>
-                      Data: {dataStatus.dataDir} {dataStatus.yumekoDbDetected ? '· ✓ Yumeko DB' : ''}
+                    <div className="text-[11px] font-mono truncate pt-1 border-t" style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-muted)' }} title={dataStatus.dataDir}>
+                      Kho máy: {dataStatus.dataDir} {dataStatus.yumekoDbDetected ? '· ✓ Yumeko RO' : ''}
                     </div>
                   )}
                 </>
               ) : (
-                <div className="space-y-2.5 text-[11px]">
+                <div data-testid="backup-and-sync-panel" className="space-y-2.5 text-[11px]">
+                  {/* SECTION A: FULL DUAL-DB LOCAL BACKUP & 1-CLICK RESTORE (0 Cloud / 0 R2) */}
                   <div
-                    className="p-2 rounded space-y-1"
+                    className="p-2.5 rounded space-y-2"
                     style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
                   >
-                    <div className="flex items-center justify-between">
-                      <span style={{ color: 'var(--tv-text-secondary)' }}>Thiết bị</span>
-                      <span className="font-mono text-[10px]">{syncStatus?.deviceId ?? '—'}</span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span style={{ color: 'var(--tv-text-secondary)' }}>Bản sao lưu (.pre_sync.bak)</span>
-                      <strong className="tabular-nums">{syncStatus?.preSyncBackupCount ?? 0} / 5</strong>
-                    </div>
-                    {syncStatus?.lastSyncedSha256 && (
-                      <div className="flex items-center justify-between">
-                        <span style={{ color: 'var(--tv-text-secondary)' }}>SHA-256 gần nhất</span>
-                        <span className="font-mono text-[10px]">{syncStatus.lastSyncedSha256.slice(0, 12)}…</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-[11.5px]">
+                          💾 Sao Lưu Toàn Diện Trên Máy (Dual-DB)
+                        </div>
+                        <div style={{ color: 'var(--tv-text-secondary)' }}>
+                          Gồm Hình vẽ, Watchlist, Cảnh báo, Ký ức AI, Kỹ năng học &amp; Kế hoạch Tuần (0 chạm Cloud)
+                        </div>
                       </div>
-                    )}
-                  </div>
+                    </div>
 
-                  {/* Cloud Folder Bidirectional Sync (iCloud / OneDrive / Syncthing) */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
-                      Thư mục Đám mây 2 chiều (iCloud / OneDrive / Syncthing)
-                    </label>
-                    <div className="flex gap-1">
-                      <input
-                        type="text"
-                        aria-label="Đường dẫn thư mục đồng bộ SumiSync"
-                        value={syncFolderInput}
-                        onChange={(e) => setSyncFolderInput(e.target.value)}
-                        placeholder="VD: ~/Library/Mobile Documents/.../SumiSync"
-                        className="flex-1 px-2 py-1 rounded text-[11px]"
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="backup-create-now-btn"
+                        disabled={backupBusy || syncBusy}
+                        onClick={() => {
+                          setBackupBusy(true)
+                          void createFullLocalBackupNow().finally(() => setBackupBusy(false))
+                        }}
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-3.5 h-3.5 shrink-0" />
+                        <span>{backupBusy ? 'Đang sao lưu...' : 'Sao Lưu Toàn Bộ Ngay'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="backup-reveal-folder-btn"
+                        disabled={backupBusy}
+                        onClick={() => {
+                          void api
+                            .backupRevealFolder(null)
+                            .then((folder) => pushToast('info', `📂 Đã mở thư mục sao lưu: ${folder}`))
+                            .catch((err) => pushToast('error', String(err)))
+                        }}
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-semibold border cursor-pointer"
                         style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          border: '1px solid var(--tv-border)',
+                          backgroundColor: 'var(--tv-bg-elevated)',
+                          borderColor: 'var(--tv-border)',
                           color: 'var(--tv-text-primary)',
                         }}
-                      />
-                      <button
-                        type="button"
-                        disabled={syncBusy}
-                        onClick={() => {
-                          setSyncBusy(true)
-                          void api
-                            .syncConfigureFolder(syncFolderInput.trim() || null, syncStatus?.autoSyncOnLaunch ?? false)
-                            .then(() => refreshSyncStatus())
-                            .then(() => pushToast('success', 'Đã lưu cấu hình thư mục đồng bộ đám mây'))
-                            .catch((err) => pushToast('error', String(err)))
-                            .finally(() => setSyncBusy(false))
-                        }}
-                        className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
-                        style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
                       >
-                        Lưu
+                        <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                        <span>Mở Thư Mục Sao Lưu</span>
                       </button>
                     </div>
-                    <label
-                      className="flex items-center gap-1.5 text-[10.5px] cursor-pointer select-none"
-                      style={{ color: 'var(--tv-text-secondary)' }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(syncStatus?.autoSyncOnLaunch)}
-                        disabled={syncBusy}
-                        onChange={(e) => {
-                          const nextVal = e.target.checked
-                          setSyncBusy(true)
-                          void api
-                            .syncConfigureFolder(syncFolderInput.trim() || null, nextVal)
-                            .then(() => refreshSyncStatus())
-                            .then(() =>
-                              pushToast(
-                                'success',
-                                nextVal
-                                  ? 'Đã bật tự động đồng bộ 2 chiều khi mở Sumi'
-                                  : 'Đã tắt tự động đồng bộ khi khởi động',
-                              ),
-                            )
-                            .catch((err) => pushToast('error', String(err)))
-                            .finally(() => setSyncBusy(false))
-                        }}
-                      />
-                      <span>Tự động đồng bộ 2 chiều khi khởi động ứng dụng</span>
-                    </label>
-                    <button
-                      type="button"
-                      disabled={syncBusy || !syncStatus?.syncFolder}
-                      onClick={() => {
-                        setSyncBusy(true)
-                        void api
-                          .syncFolderNow()
-                          .then(async (res) => {
-                            await refreshSyncStatus()
-                            await bootstrap()
-                            pushToast(
-                              'success',
-                              `${res.pulledAndMerged ? 'Đã kéo gộp & đẩy' : 'Đã đẩy'} thành công tới ${res.bundlePath} (SHA ${res.pushedSha256.slice(0, 8)})`,
-                            )
-                          })
-                          .catch((err) => pushToast('error', String(err)))
-                          .finally(() => setSyncBusy(false))
-                      }}
-                      className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
-                    >
-                      <FolderSync className="w-3.5 h-3.5" />
-                      <span>{syncBusy ? 'Đang đồng bộ 2 chiều...' : 'Đồng bộ 2 chiều ngay (LWW + SHA-256)'}</span>
-                    </button>
-                  </div>
 
-                  {/* Export / Import Manual .sumi.json Bundle */}
-                  <div className="space-y-1.5 border-t pt-2" style={{ borderColor: 'var(--tv-border)' }}>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        disabled={syncBusy}
-                        onClick={() => {
-                          setSyncBusy(true)
-                          void api
-                            .syncExportBundle(null)
-                            .then((res) => {
-                              void refreshSyncStatus()
-                              pushToast(
-                                'success',
-                                `Đã xuất ${res.path} (${res.drawingsCount} hình vẽ · ${res.watchlistsCount} danh mục · SHA ${res.payloadSha256.slice(0, 8)})`,
-                              )
-                            })
-                            .catch((err) => pushToast('error', String(err)))
-                            .finally(() => setSyncBusy(false))
-                        }}
-                        className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold border cursor-pointer"
-                        style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-                      >
-                        <Download className="w-3 h-3" />
-                        <span>Xuất .sumi.json</span>
-                      </button>
-                    </div>
-                    <div className="flex gap-1">
-                      <input
-                        type="text"
-                        aria-label="Đường dẫn tệp gói dữ liệu .sumi.json cần gộp"
-                        value={importBundlePath}
-                        onChange={(e) => setImportBundlePath(e.target.value)}
-                        placeholder="Đường dẫn tệp .sumi.json để gộp..."
-                        className="flex-1 px-2 py-1 rounded text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          border: '1px solid var(--tv-border)',
-                          color: 'var(--tv-text-primary)',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={syncBusy || !importBundlePath.trim()}
-                        onClick={() => {
-                          setSyncBusy(true)
-                          void api
-                            .syncImportBundle(importBundlePath.trim())
-                            .then(async (rep) => {
-                              await refreshSyncStatus()
-                              await bootstrap()
-                              pushToast(
-                                'success',
-                                `Đã gộp bundle (SHA ${rep.bundleSha256.slice(0, 8)}): ${rep.mergedDrawings} hình vẽ, ${rep.mergedWatchlists} WL`,
-                              )
-                              setImportBundlePath('')
-                            })
-                            .catch((err) => pushToast('error', String(err)))
-                            .finally(() => setSyncBusy(false))
-                        }}
-                        className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer disabled:opacity-50"
-                      >
-                        <Upload className="w-3 h-3" />
-                        <span>Nhập</span>
-                      </button>
+                    {/* Local Snapshots List with 1-Click Restore */}
+                    <div
+                      data-testid="local-backup-snapshots-list"
+                      className="space-y-1.5 max-h-44 overflow-y-auto tv-scroll pt-1"
+                    >
+                      {localBackupSnapshots.length === 0 ? (
+                        <div className="py-2 text-center" style={{ color: 'var(--tv-text-secondary)' }}>
+                          Chưa có bản sao lưu thủ công nào trên máy ({syncStatus?.preSyncBackupCount ?? 0} bản tự động trước đồng bộ).
+                        </div>
+                      ) : (
+                        localBackupSnapshots.map((snap) => {
+                          const tagVi =
+                            snap.tag === 'manual'
+                              ? 'Thủ công'
+                              : snap.tag === 'pre_restore'
+                                ? 'Trước khôi phục'
+                                : 'Tự động'
+                          const isConfirming = confirmRestoreId === snap.snapshotId
+                          return (
+                            <div
+                              key={snap.snapshotId}
+                              className="p-2 rounded space-y-1 tabular-nums"
+                              style={{
+                                backgroundColor: 'var(--tv-bg-elevated)',
+                                border: '1px solid var(--tv-border)',
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="font-semibold truncate">
+                                  {new Date(snap.createdAtMs).toLocaleString('vi-VN')} ·{' '}
+                                  <span style={{ color: 'var(--tv-accent-text)' }}>{tagVi}</span>
+                                  {snap.osFamily ? ` · ${snap.osFamily}` : ''}
+                                </span>
+                                <span className="shrink-0" style={{ color: 'var(--tv-up-text)' }}>
+                                  {(snap.totalBytes / 1_048_576).toFixed(1)} MB · SHA ✓
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-1.5" style={{ color: 'var(--tv-text-secondary)' }}>
+                                <span className="truncate">
+                                  {snap.stats.drawingsCount} vẽ · {snap.stats.watchlistsCount} WL ·{' '}
+                                  {snap.stats.agentLessonsCount} bài học · {snap.stats.chatMessagesCount} chat
+                                </span>
+                                {!isConfirming ? (
+                                  <button
+                                    type="button"
+                                    disabled={backupBusy || !snap.integrityOk}
+                                    onClick={() => setConfirmRestoreId(snap.snapshotId)}
+                                    className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 inline-flex items-center gap-1"
+                                    style={{
+                                      backgroundColor: 'var(--tv-bg-panel)',
+                                      borderColor: 'var(--tv-border)',
+                                      color: 'var(--tv-text-primary)',
+                                    }}
+                                    title="Khôi phục nguyên vẹn 2 kho SQLite (tự động chụp bản an toàn .pre_restore trước khi khôi phục)"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Khôi phục</span>
+                                  </button>
+                                ) : (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={backupBusy}
+                                      onClick={() => {
+                                        setBackupBusy(true)
+                                        void restoreLocalBackupNow(snap.snapshotId).finally(() => {
+                                          setBackupBusy(false)
+                                          setConfirmRestoreId(null)
+                                        })
+                                      }}
+                                      className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
+                                    >
+                                      Xác nhận
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={backupBusy}
+                                      onClick={() => setConfirmRestoreId(null)}
+                                      className="px-1.5 py-0.5 rounded text-[11px] border bg-transparent cursor-pointer"
+                                      style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                                    >
+                                      Hủy
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })
+                      )}
                     </div>
                   </div>
 
-                  {/* Active Doraemi OAuth 2.1 + PKCE Cloud Sync (0-Login Shared Vault + Standalone SSO) */}
+                  {/* SECTION B: DORAEMI CLOUD SYNC (Mac <-> Windows PC) */}
                   {syncStatus?.doraemiTransport && (
                     <div
-                      className="p-2.5 rounded text-[10.5px] space-y-2 border-t"
+                      className="p-2.5 rounded space-y-2"
                       style={{
                         backgroundColor: 'var(--tv-bg-panel)',
-                        borderColor: 'var(--tv-border)',
+                        border: '1px solid var(--tv-border)',
                         color: 'var(--tv-text-secondary)',
                       }}
                     >
                       <div className="flex items-center justify-between gap-1 font-semibold">
                         <span className="inline-flex items-center gap-1 text-[var(--tv-text-primary)]">
                           <Cloud className="w-3.5 h-3.5 text-[#089981]" />
-                          <span>Doraemi Cloud Sync</span>
+                          <span>Đồng Bộ Đa Máy (Mac ↔ Windows PC)</span>
                         </span>
                         <span
-                          className="px-1.5 py-0.5 rounded text-[9.5px]"
+                          className="px-1.5 py-0.5 rounded text-[11px]"
                           style={{
                             backgroundColor: syncStatus.doraemiTransport.readyForCloudPush
                               ? 'rgba(8, 153, 129, 0.16)'
@@ -1625,17 +1796,14 @@ export const TopHeader: React.FC = () => {
                             : 'Chưa đăng nhập'}
                         </span>
                       </div>
-                      <div className="text-[10px] leading-snug">
-                        {syncStatus.doraemiTransport.migration0006RequiredNote}
+                      <div className="leading-snug">
+                        {syncStatus.doraemiTransport.readyForCloudPush
+                          ? `Thiết bị ${syncStatus.deviceId} sẵn sàng đồng bộ Bố cục, Hình vẽ, Watchlist, Bài học & Kỹ năng AI qua Doraemi.`
+                          : 'Đăng nhập 1 lần trên Yumeko.app (0-Login) hoặc kết nối Google SSO bên dưới để đồng bộ giữa Mac và Windows PC.'}
                       </div>
-                      {syncStatus.doraemiTransport.baseUrl && (
-                        <div className="text-[9.5px] font-mono truncate">
-                          Gateway: {syncStatus.doraemiTransport.baseUrl}
-                        </div>
-                      )}
 
                       {syncStatus.doraemiTransport.readyForCloudPush ? (
-                        <div className="space-y-1.5 pt-1">
+                        <div className="space-y-1.5 pt-0.5">
                           <div className="grid grid-cols-2 gap-1.5">
                             <button
                               type="button"
@@ -1646,8 +1814,12 @@ export const TopHeader: React.FC = () => {
                                   .syncDoraemiPushNow()
                                   .then(async (res) => {
                                     await refreshSyncStatus()
+                                    await refreshBackupSnapshots()
                                     if (res.pulledAndMergedBeforePush) {
-                                      await bootstrap()
+                                      useWorkspaceStore.getState().bumpChatHydrationNonce()
+                                      await bootstrap({ skipStartupTimers: true })
+                                    } else {
+                                      await useWorkspaceStore.getState().refreshCompanionData(false)
                                     }
                                     pushToast(
                                       'success',
@@ -1660,7 +1832,7 @@ export const TopHeader: React.FC = () => {
                               className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
                             >
                               <Upload className="w-3 h-3" />
-                              <span>Đẩy Doraemi</span>
+                              <span>Đẩy lên Doraemi</span>
                             </button>
                             <button
                               type="button"
@@ -1671,14 +1843,24 @@ export const TopHeader: React.FC = () => {
                                   .syncDoraemiPullNow()
                                   .then(async (res) => {
                                     await refreshSyncStatus()
+                                    await refreshBackupSnapshots()
                                     if (res.merged) {
-                                      await bootstrap()
+                                      useWorkspaceStore.getState().bumpChatHydrationNonce()
+                                      await bootstrap({ skipStartupTimers: true })
+                                    } else {
+                                      await Promise.all([
+                                        useWorkspaceStore.getState().refreshCompanionData(false),
+                                        api
+                                          .getDataStatus()
+                                          .then((st) => useWorkspaceStore.setState({ dataStatus: st }))
+                                          .catch(() => {}),
+                                      ])
                                     }
                                     pushToast(
                                       'success',
                                       res.merged
                                         ? `Đã kéo & gộp LWW từ Doraemi (rev #${res.headRevisionSeq}, ${res.mergeReport?.mergedDrawings ?? 0} hình vẽ, ${res.mergeReport?.mergedWatchlists ?? 0} WL)`
-                                        : `Doraemi chưa có bản sao lưu Sumi mới hơn (rev #${res.headRevisionSeq})`,
+                                        : `Doraemi chưa có bản đồng bộ mới hơn (rev #${res.headRevisionSeq})`,
                                     )
                                   })
                                   .catch((err) => pushToast('error', String(err)))
@@ -1687,7 +1869,7 @@ export const TopHeader: React.FC = () => {
                               className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
                             >
                               <Download className="w-3 h-3" />
-                              <span>Kéo Doraemi</span>
+                              <span>Kéo từ Doraemi</span>
                             </button>
                           </div>
                           {!syncStatus.doraemiTransport.borrowedFromYumeko && (
@@ -1703,7 +1885,7 @@ export const TopHeader: React.FC = () => {
                                   .catch((err) => pushToast('error', String(err)))
                                   .finally(() => setSyncBusy(false))
                               }}
-                              className="w-full flex items-center justify-center gap-1 py-1 rounded text-[10px] border cursor-pointer bg-transparent"
+                              className="w-full flex items-center justify-center gap-1 py-1 rounded text-[11px] border cursor-pointer bg-transparent"
                               style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
                             >
                               <LogOut className="w-3 h-3" />
@@ -1712,14 +1894,14 @@ export const TopHeader: React.FC = () => {
                           )}
                         </div>
                       ) : (
-                        <div className="space-y-1.5 pt-1">
+                        <div className="space-y-1.5 pt-0.5">
                           <input
                             type="text"
                             aria-label="Địa chỉ máy chủ đồng bộ Doraemi"
                             value={doraemiUrlInput}
                             onChange={(e) => setDoraemiUrlInput(e.target.value)}
                             placeholder="https://ai.hieupb.io.vn"
-                            className="w-full px-2 py-1 rounded text-[10.5px]"
+                            className="w-full px-2 py-1 rounded text-[11px]"
                             style={{
                               backgroundColor: 'var(--tv-bg-input)',
                               border: '1px solid var(--tv-border)',
@@ -1741,12 +1923,178 @@ export const TopHeader: React.FC = () => {
                             className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
                           >
                             <LogIn className="w-3.5 h-3.5" />
-                            <span>Đăng nhập Google SSO (vn.qmv.sumi.desktop)</span>
+                            <span>Đăng nhập Google SSO Doraemi</span>
                           </button>
                         </div>
                       )}
                     </div>
                   )}
+
+                  {/* SECTION C: Advanced Folder Sync & Manual .sumi.json tucked inside <details> */}
+                  <details
+                    className="rounded p-2"
+                    style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <summary className="font-semibold cursor-pointer select-none text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      Đồng bộ Thư mục iCloud / OneDrive &amp; Gói .sumi.json (Nâng cao)
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      <div className="flex gap-1">
+                        <input
+                          type="text"
+                          aria-label="Đường dẫn thư mục đồng bộ SumiSync"
+                          value={syncFolderInput}
+                          onChange={(e) => setSyncFolderInput(e.target.value)}
+                          placeholder="VD: ~/Library/Mobile Documents/.../SumiSync"
+                          className="flex-1 px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            border: '1px solid var(--tv-border)',
+                            color: 'var(--tv-text-primary)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={syncBusy}
+                          onClick={() => {
+                            setSyncBusy(true)
+                            void api
+                              .syncConfigureFolder(syncFolderInput.trim() || null, syncStatus?.autoSyncOnLaunch ?? false)
+                              .then(() => refreshSyncStatus())
+                              .then(() => pushToast('success', 'Đã lưu cấu hình thư mục đồng bộ đám mây'))
+                              .catch((err) => pushToast('error', String(err)))
+                              .finally(() => setSyncBusy(false))
+                          }}
+                          className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
+                          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                        >
+                          Lưu
+                        </button>
+                      </div>
+                      <label
+                        className="flex items-center gap-1.5 cursor-pointer select-none"
+                        style={{ color: 'var(--tv-text-secondary)' }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(syncStatus?.autoSyncOnLaunch)}
+                          disabled={syncBusy}
+                          onChange={(e) => {
+                            const nextVal = e.target.checked
+                            setSyncBusy(true)
+                            void api
+                              .syncConfigureFolder(syncFolderInput.trim() || null, nextVal)
+                              .then(() => refreshSyncStatus())
+                              .then(() =>
+                                pushToast(
+                                  'success',
+                                  nextVal
+                                    ? 'Đã bật tự động đồng bộ 2 chiều khi mở Sumi'
+                                    : 'Đã tắt tự động đồng bộ khi khởi động',
+                                ),
+                              )
+                              .catch((err) => pushToast('error', String(err)))
+                              .finally(() => setSyncBusy(false))
+                          }}
+                        />
+                        <span>Tự động đồng bộ thư mục khi mở ứng dụng</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={syncBusy || !syncStatus?.syncFolder}
+                        onClick={() => {
+                          setSyncBusy(true)
+                          void api
+                            .syncFolderNow()
+                            .then(async (res) => {
+                              await refreshSyncStatus()
+                              await refreshBackupSnapshots()
+                              if (res.pulledAndMerged) {
+                                useWorkspaceStore.getState().bumpChatHydrationNonce()
+                                await bootstrap({ skipStartupTimers: true })
+                              }
+                              pushToast(
+                                'success',
+                                `${res.pulledAndMerged ? 'Đã kéo gộp & đẩy' : 'Đã đẩy'} thành công tới ${res.bundlePath} (SHA ${res.pushedSha256.slice(0, 8)})`,
+                              )
+                            })
+                            .catch((err) => pushToast('error', String(err)))
+                            .finally(() => setSyncBusy(false))
+                        }}
+                        className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <FolderSync className="w-3.5 h-3.5" />
+                        <span>{syncBusy ? 'Đang đồng bộ 2 chiều...' : 'Đồng bộ thư mục 2 chiều ngay'}</span>
+                      </button>
+
+                      <div className="space-y-1.5 border-t pt-2" style={{ borderColor: 'var(--tv-border)' }}>
+                        <button
+                          type="button"
+                          disabled={syncBusy}
+                          onClick={() => {
+                            setSyncBusy(true)
+                            void api
+                              .syncExportBundle(null)
+                              .then((res) => {
+                                void refreshSyncStatus()
+                                pushToast(
+                                  'success',
+                                  `Đã xuất ${res.path} (${res.drawingsCount} hình vẽ · ${res.watchlistsCount} danh mục · SHA ${res.payloadSha256.slice(0, 8)})`,
+                                )
+                              })
+                              .catch((err) => pushToast('error', String(err)))
+                              .finally(() => setSyncBusy(false))
+                          }}
+                          className="w-full flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold border cursor-pointer"
+                          style={{ backgroundColor: 'var(--tv-bg-elevated)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Xuất gói .sumi.json thủ công</span>
+                        </button>
+                        <div className="flex gap-1">
+                          <input
+                            type="text"
+                            aria-label="Đường dẫn tệp gói dữ liệu .sumi.json cần gộp"
+                            value={importBundlePath}
+                            onChange={(e) => setImportBundlePath(e.target.value)}
+                            placeholder="Đường dẫn tệp .sumi.json để gộp..."
+                            className="flex-1 px-2 py-1 rounded text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--tv-bg-input)',
+                              border: '1px solid var(--tv-border)',
+                              color: 'var(--tv-text-primary)',
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={syncBusy || !importBundlePath.trim()}
+                            onClick={() => {
+                              setSyncBusy(true)
+                              void api
+                                .syncImportBundle(importBundlePath.trim())
+                                .then(async (rep) => {
+                                  await refreshSyncStatus()
+                                  await refreshBackupSnapshots()
+                                  useWorkspaceStore.getState().bumpChatHydrationNonce()
+                                  await bootstrap({ skipStartupTimers: true })
+                                  pushToast(
+                                    'success',
+                                    `Đã gộp bundle (SHA ${rep.bundleSha256.slice(0, 8)}): ${rep.mergedDrawings} hình vẽ, ${rep.mergedWatchlists} WL`,
+                                  )
+                                  setImportBundlePath('')
+                                })
+                                .catch((err) => pushToast('error', String(err)))
+                                .finally(() => setSyncBusy(false))
+                            }}
+                            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <Upload className="w-3 h-3" />
+                            <span>Nhập</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
                 </div>
               )}
             </div>

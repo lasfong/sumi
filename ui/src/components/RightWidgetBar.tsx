@@ -296,6 +296,7 @@ export const RightWidgetBar: React.FC = () => {
   const setActiveWatchlistId = useWorkspaceStore((s) => s.setActiveWatchlistId)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const refreshWatchlistQuotes = useWorkspaceStore((s) => s.refreshWatchlistQuotes)
+  const miniSyncingPriority = useWorkspaceStore((s) => s.miniSyncingPriority)
   const addSymbolToWatchlist = useWorkspaceStore((s) => s.addSymbolToWatchlist)
   const removeSymbolFromWatchlist = useWorkspaceStore((s) => s.removeSymbolFromWatchlist)
   const createNewWatchlist = useWorkspaceStore((s) => s.createNewWatchlist)
@@ -701,11 +702,13 @@ export const RightWidgetBar: React.FC = () => {
 
         <button
           type="button"
-          className="tv-icon-btn w-6 h-6 shrink-0"
-          onClick={() => void refreshWatchlistQuotes()}
-          title="Làm mới bảng giá"
+          data-testid="watchlist-refresh-online-btn"
+          disabled={miniSyncingPriority}
+          className="tv-icon-btn w-6 h-6 shrink-0 disabled:opacity-60"
+          onClick={() => void refreshWatchlistQuotes(true)}
+          title="Làm mới bảng giá & kéo nến mới nhất (Splits + Raw) cho Danh mục thật + Watchlist"
         >
-          <RefreshCw className="w-3 h-3" />
+          <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
         </button>
       </div>
 

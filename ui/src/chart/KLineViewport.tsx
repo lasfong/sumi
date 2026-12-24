@@ -592,6 +592,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const submitQuickBracket = useWorkspaceStore((s) => s.submitQuickBracket)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
   const bumpDrawingsVersion = useWorkspaceStore((s) => s.bumpDrawingsVersion)
+  const chatHydrationNonce = useWorkspaceStore((s) => s.chatHydrationNonce)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const lastLiveAlertTsRef = useRef<number>(0)
@@ -640,6 +641,23 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       })
     })
   }, [syncCandlePaneAnchor])
+
+  const suppressOverlayRemovedPersistRef = useRef<number>(0)
+  const removeUserOverlaysProgrammatically = useCallback(
+    (chart: Chart | null, filter: { id?: string; groupId: 'user_drawings' }) => {
+      if (!chart) return
+      suppressOverlayRemovedPersistRef.current += 1
+      try {
+        chart.removeOverlay(filter)
+      } finally {
+        suppressOverlayRemovedPersistRef.current = Math.max(
+          0,
+          suppressOverlayRemovedPersistRef.current - 1,
+        )
+      }
+    },
+    [],
+  )
 
   const persistOverlayToDb = useCallback((event: OverlayEvent<unknown>) => {
     const ov = event.overlay
@@ -705,6 +723,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       },
       onRemoved: (ev: OverlayEvent<unknown>) => {
         if (ev.overlay.groupId === 'user_drawings') {
+          if (suppressOverlayRemovedPersistRef.current > 0) {
+            if (selectedDrawingRef.current?.id === ev.overlay.id) {
+              setSelectedDrawing(null)
+            }
+            return
+          }
           void api.deleteDrawing(paneRef.current.ticker, ev.overlay.id)
           drawingSyncBus.emit({
             kind: 'delete',
@@ -712,6 +736,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             ticker: paneRef.current.ticker,
             id: ev.overlay.id,
           })
+          bumpDrawingsVersion()
           if (selectedDrawingRef.current?.id === ev.overlay.id) {
             setSelectedDrawing(null)
           }
@@ -731,13 +756,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 ticker: paneRef.current.ticker,
                 record: rec,
               })
+              bumpDrawingsVersion()
               setActiveDrawingTool(null)
               setSelectedDrawing(extractSelectedState(ev.overlay))
             },
           }
         : {}),
     }),
-    [persistOverlayToDb, setActiveDrawingTool],
+    [bumpDrawingsVersion, persistOverlayToDb, setActiveDrawingTool],
   )
 
   const recreateOverlayFromRecord = useCallback(
@@ -785,25 +811,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     chart.resize()
   }, [])
 
-  const deleteSelectedDrawingById = useCallback((id: string) => {
-    const chart = chartRef.current
-    if (!chart) return
-    const [existing] = chart.getOverlays({ id, groupId: 'user_drawings' })
-    if (existing) {
-      const snap = overlayToRecord(existing, paneRef.current.ticker)
-      undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'deleted', record: snap }]
-      redoStackRef.current = []
-    }
-    chart.removeOverlay({ id, groupId: 'user_drawings' })
-    void api.deleteDrawing(paneRef.current.ticker, id)
-    drawingSyncBus.emit({
-      kind: 'delete',
-      sourceSlotId: paneRef.current.slotId,
-      ticker: paneRef.current.ticker,
-      id,
-    })
-    setSelectedDrawing(null)
-  }, [])
+  const deleteSelectedDrawingById = useCallback(
+    (id: string) => {
+      const chart = chartRef.current
+      if (!chart) return
+      const [existing] = chart.getOverlays({ id, groupId: 'user_drawings' })
+      if (existing) {
+        const snap = overlayToRecord(existing, paneRef.current.ticker)
+        undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'deleted', record: snap }]
+        redoStackRef.current = []
+      }
+      removeUserOverlaysProgrammatically(chart, { id, groupId: 'user_drawings' })
+      void api.deleteDrawing(paneRef.current.ticker, id)
+      drawingSyncBus.emit({
+        kind: 'delete',
+        sourceSlotId: paneRef.current.slotId,
+        ticker: paneRef.current.ticker,
+        id,
+      })
+      bumpDrawingsVersion()
+      setSelectedDrawing(null)
+    },
+    [bumpDrawingsVersion, removeUserOverlaysProgrammatically],
+  )
 
   const handleUndoDrawing = useCallback(() => {
     const chart = chartRef.current
@@ -814,7 +844,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     redoStackRef.current = [...redoStackRef.current.slice(-29), entry]
 
     if (entry.kind === 'created') {
-      chart.removeOverlay({ id: entry.record.id, groupId: 'user_drawings' })
+      removeUserOverlaysProgrammatically(chart, { id: entry.record.id, groupId: 'user_drawings' })
       void api.deleteDrawing(paneRef.current.ticker, entry.record.id)
       drawingSyncBus.emit({
         kind: 'delete',
@@ -822,6 +852,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         id: entry.record.id,
       })
+      bumpDrawingsVersion()
       setSelectedDrawing(null)
       pushToast('info', 'Đã hoàn tác hình vừa vẽ (Ctrl/Cmd+Z)')
     } else if (entry.kind === 'deleted') {
@@ -833,6 +864,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         record: entry.record,
       })
+      bumpDrawingsVersion()
       pushToast('info', 'Đã khôi phục hình vừa xóa (Ctrl/Cmd+Z)')
     } else if (entry.kind === 'modified') {
       chart.overrideOverlay({
@@ -848,11 +880,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         record: entry.before,
       })
+      bumpDrawingsVersion()
       const [restored] = chart.getOverlays({ id: entry.before.id, groupId: 'user_drawings' })
       if (restored) setSelectedDrawing(extractSelectedState(restored))
       pushToast('info', 'Đã hoàn tác chỉnh sửa hình vẽ (Ctrl/Cmd+Z)')
     }
-  }, [pushToast, recreateOverlayFromRecord])
+  }, [bumpDrawingsVersion, pushToast, recreateOverlayFromRecord, removeUserOverlaysProgrammatically])
 
   const handleRedoDrawing = useCallback(() => {
     const chart = chartRef.current
@@ -871,9 +904,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         record: entry.record,
       })
+      bumpDrawingsVersion()
       pushToast('info', 'Đã làm lại hình vẽ (Cmd+Shift+Z)')
     } else if (entry.kind === 'deleted') {
-      chart.removeOverlay({ id: entry.record.id, groupId: 'user_drawings' })
+      removeUserOverlaysProgrammatically(chart, { id: entry.record.id, groupId: 'user_drawings' })
       void api.deleteDrawing(paneRef.current.ticker, entry.record.id)
       drawingSyncBus.emit({
         kind: 'delete',
@@ -881,6 +915,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         id: entry.record.id,
       })
+      bumpDrawingsVersion()
       setSelectedDrawing(null)
       pushToast('info', 'Đã làm lại thao tác xóa (Cmd+Shift+Z)')
     } else if (entry.kind === 'modified') {
@@ -897,11 +932,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ticker: paneRef.current.ticker,
         record: entry.after,
       })
+      bumpDrawingsVersion()
       const [restored] = chart.getOverlays({ id: entry.after.id, groupId: 'user_drawings' })
       if (restored) setSelectedDrawing(extractSelectedState(restored))
       pushToast('info', 'Đã làm lại chỉnh sửa hình vẽ (Cmd+Shift+Z)')
     }
-  }, [pushToast, recreateOverlayFromRecord])
+  }, [bumpDrawingsVersion, pushToast, recreateOverlayFromRecord, removeUserOverlaysProgrammatically])
 
   // 1. Mount KLineChart v10 with strict order: register -> init -> setSymbol -> setPeriod -> setDataLoader
   useEffect(() => {
@@ -1069,6 +1105,22 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           if (queryMode === 'init') {
             const lastRaw = page.bars[page.bars.length - 1]
             lastLiveBarTsRef.current = lastRaw ? lastRaw.timestamp : 0
+            if (!page.replayActive && cur.interval === '1D' && lastRaw) {
+              const stNow = useWorkspaceStore.getState()
+              const prevSnapTs = stNow.quotesMap[cur.ticker]?.timestampMs ?? 0
+              const curUpper = cur.ticker.toUpperCase()
+              const hasLaggingHoldingBadge = Boolean(
+                stNow.realPortfolioOverview?.shield.holdings.some(
+                  (h) =>
+                    h.candleLagsVnindex &&
+                    (h.canonicalTicker.toUpperCase() === curUpper ||
+                      curUpper.endsWith(`:${h.symbol.toUpperCase()}`)),
+                ),
+              )
+              if (lastRaw.timestamp > prevSnapTs || hasLaggingHoldingBadge) {
+                void stNow.notifySymbolBarsRefreshed([cur.ticker])
+              }
+            }
           }
           callback(bars, { forward: page.hasOlder, backward: page.hasNewer })
 
@@ -1806,7 +1858,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const repState = useWorkspaceStore.getState().replay
     const cutoffTs =
       isThisPaneReplaying && replayBlindMode ? (repState?.cutoffTimestampMs ?? null) : null
-    chart.removeOverlay({ groupId: 'user_drawings' })
+    removeUserOverlaysProgrammatically(chart, { groupId: 'user_drawings' })
 
     void api.getDrawings(pane.ticker).then((records) => {
       if (cancelled || !chartRef.current) return
@@ -1826,7 +1878,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     return () => {
       cancelled = true
     }
-  }, [pane.ticker, pane.interval, isThisPaneReplaying, replayBlindMode, replayResetNonce, recreateOverlayFromRecord])
+  }, [
+    pane.ticker,
+    pane.interval,
+    isThisPaneReplaying,
+    replayBlindMode,
+    replayResetNonce,
+    chatHydrationNonce,
+    recreateOverlayFromRecord,
+    removeUserOverlaysProgrammatically,
+  ])
 
   // 6b. Real-time Multi-Pane & Multi-Window Drawing Sync (`BUG-027` + `BUG-043` + Object Tree v2.2)
   useEffect(() => {
@@ -1838,7 +1899,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         const [existing] = chart.getOverlays({ id: ev.record.id, groupId: 'user_drawings' })
         if (!visibleOnTf) {
           if (existing) {
-            chart.removeOverlay({ id: ev.record.id, groupId: 'user_drawings' })
+            removeUserOverlaysProgrammatically(chart, { id: ev.record.id, groupId: 'user_drawings' })
           }
           return
         }
@@ -1855,16 +1916,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           recreateOverlayFromRecord(ev.record)
         }
       } else if (ev.kind === 'delete') {
-        chart.removeOverlay({ id: ev.id, groupId: 'user_drawings' })
+        removeUserOverlaysProgrammatically(chart, { id: ev.id, groupId: 'user_drawings' })
         if (selectedDrawingRef.current?.id === ev.id) {
           setSelectedDrawing(null)
         }
       } else if (ev.kind === 'clear') {
-        chart.removeOverlay({ groupId: 'user_drawings' })
+        removeUserOverlaysProgrammatically(chart, { groupId: 'user_drawings' })
         setSelectedDrawing(null)
       }
     })
-  }, [pane.slotId, recreateOverlayFromRecord])
+  }, [pane.slotId, recreateOverlayFromRecord, removeUserOverlaysProgrammatically])
 
   // 7. Trigger interactive drawing tool when selected in Left Drawing Rail (active pane only)
   useEffect(() => {
@@ -1906,12 +1967,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   // 9. Clear all user drawings on active pane (and mirror to sibling panes via drawingSyncBus)
   useEffect(() => {
     if (clearDrawingsNonce === 0 || !isActive || !chartRef.current) return
-    chartRef.current.removeOverlay({ groupId: 'user_drawings' })
+    removeUserOverlaysProgrammatically(chartRef.current, { groupId: 'user_drawings' })
     setSelectedDrawing(null)
     undoStackRef.current = []
     redoStackRef.current = []
     void api.clearDrawings(pane.ticker)
     drawingSyncBus.emit({ kind: 'clear', sourceSlotId: pane.slotId, ticker: pane.ticker })
+    bumpDrawingsVersion()
     pushToast('info', `Đã xóa toàn bộ hình vẽ trên ${pane.ticker}`)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearDrawingsNonce])
@@ -2732,7 +2794,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           setReplaySelectingCut(false)
         }
         if (inProgressDrawingIdRef.current && chartRef.current) {
-          chartRef.current.removeOverlay({ id: inProgressDrawingIdRef.current, groupId: 'user_drawings' })
+          removeUserOverlaysProgrammatically(chartRef.current, {
+            id: inProgressDrawingIdRef.current,
+            groupId: 'user_drawings',
+          })
           inProgressDrawingIdRef.current = null
         }
         if (st.activeDrawingTool) {
@@ -3898,7 +3963,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             }
           }}
           onClearAllDrawings={() => {
-            chartRef.current?.removeOverlay({ groupId: 'user_drawings' })
+            removeUserOverlaysProgrammatically(chartRef.current, { groupId: 'user_drawings' })
             setSelectedDrawing(null)
             undoStackRef.current = []
             redoStackRef.current = []

@@ -105,6 +105,14 @@ export const App: React.FC = () => {
           useWorkspaceStore.getState().applyDeepLink(ev.payload)
         }
       }),
+      listen<{ ticker?: string; healedSplitsBars?: number }>(
+        'sumi://unadjusted-synced',
+        (ev) => {
+          if (ev.payload?.ticker) {
+            void useWorkspaceStore.getState().notifySymbolBarsRefreshed([ev.payload.ticker])
+          }
+        },
+      ),
     ])
       .then((fns) => {
         if (disposed) {

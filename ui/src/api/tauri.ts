@@ -62,6 +62,7 @@ import type {
   PreTradeGuardQueryDto,
   PrewarmReportDto,
   PriceAlertRecord,
+  PriorityMiniSyncReportDto,
   QmvPaCopilotResponseDto,
   QmvRealChartSeriesDto,
   ReplaySnapshotResponse,
@@ -86,6 +87,8 @@ import type {
   StrategyBacktestResponse,
   SubmitPaperOrderInput,
   SumiAgentStatusDto,
+  SumiBackupRestoreReportDto,
+  SumiBackupSnapshotSummaryDto,
   SumiSkillCuratorTelemetryDto,
   SymbolFlagRecord,
   SymbolFundamentalsResponse,
@@ -346,6 +349,19 @@ export async function syncUniverseEod(
   }
 }
 
+export async function refreshPrioritySymbolsEod(
+  tickers: string[],
+  onlyIfStale = false,
+): Promise<PriorityMiniSyncReportDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.refreshPrioritySymbolsEod(tickers, onlyIfStale)
+  }
+  return invoke<PriorityMiniSyncReportDto>('refresh_priority_symbols_eod_cmd', {
+    tickers,
+    onlyIfStale,
+  })
+}
+
 export async function getCorporateEvents(ticker: string): Promise<CorporateEventMarker[]> {
   if (!isTauriRuntime()) return webFallbackApi.getCorporateEvents(ticker)
   return invoke<CorporateEventMarker[]>('get_corporate_events', { ticker })
@@ -425,6 +441,32 @@ export async function syncDoraemiLoginOauth(baseUrl?: string | null): Promise<Do
 export async function syncDoraemiLogout(): Promise<DoraemiTransportStatusDto> {
   if (!isTauriRuntime()) return webFallbackApi.syncGetStatus().doraemiTransport
   return invoke<DoraemiTransportStatusDto>('sync_doraemi_logout')
+}
+
+export async function backupCreateFullSnapshot(
+  tag?: string | null,
+): Promise<SumiBackupSnapshotSummaryDto> {
+  if (!isTauriRuntime()) return webFallbackApi.backupCreateFullSnapshot(tag ?? 'manual')
+  return invoke<SumiBackupSnapshotSummaryDto>('backup_create_full_snapshot_cmd', {
+    tag: tag ?? null,
+  })
+}
+
+export async function backupListSnapshots(): Promise<SumiBackupSnapshotSummaryDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.backupListSnapshots()
+  return invoke<SumiBackupSnapshotSummaryDto[]>('backup_list_snapshots_cmd')
+}
+
+export async function backupRestoreSnapshot(
+  snapshotId: string,
+): Promise<SumiBackupRestoreReportDto> {
+  if (!isTauriRuntime()) return webFallbackApi.backupRestoreSnapshot(snapshotId)
+  return invoke<SumiBackupRestoreReportDto>('backup_restore_snapshot_cmd', { snapshotId })
+}
+
+export async function backupRevealFolder(snapshotId?: string | null): Promise<string> {
+  if (!isTauriRuntime()) return '~/.local/share/sumi/backups'
+  return invoke<string>('backup_reveal_folder_cmd', { snapshotId: snapshotId ?? null })
 }
 
 // ─── Workspace, Drawings, Indicators, Watchlists, Alerts ─────────────────────
