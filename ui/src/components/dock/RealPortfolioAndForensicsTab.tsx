@@ -10,6 +10,7 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  Target,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
@@ -43,6 +44,8 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
   const theme = useWorkspaceStore((s) => s.theme)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
@@ -290,6 +293,7 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>SL Keylevel</th>
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Lãi / Lỗ</th>
                       <th scope="col" className="h-[28px] px-2.5 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khuyến nghị Khiên Bảo Vệ</th>
+                      <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap sticky right-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}>Lệnh</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -399,6 +403,40 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                             title={h.shieldNoteVi}
                           >
                             {h.shieldNoteVi}
+                          </td>
+                          <td
+                            className="h-[36px] px-2 text-right whitespace-nowrap sticky right-0 z-10 bg-[var(--tv-bg-panel)] group-hover:bg-[var(--tv-hover)]"
+                            style={{ borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}
+                          >
+                            <button
+                              type="button"
+                              data-testid={`dock-holding-plan-order-${h.symbol}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                inspectRealCampaignOnChart(null)
+                                setActiveTicker(h.canonicalTicker)
+                                openTradePlanner({
+                                  ticker: h.canonicalTicker,
+                                  stopLoss:
+                                    h.stopLossKeylevelVnd &&
+                                    h.stopLossKeylevelVnd > 0 &&
+                                    (h.marketPriceVnd <= 0 ||
+                                      h.stopLossKeylevelVnd < h.marketPriceVnd)
+                                      ? h.stopLossKeylevelVnd
+                                      : undefined,
+                                })
+                              }}
+                              className="h-6 px-2 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1"
+                              style={{
+                                backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                                borderColor: 'rgba(41, 98, 255, 0.45)',
+                                color: 'var(--tv-accent-text)',
+                              }}
+                              title={`Lập kế hoạch lệnh / Hạ tỷ trọng & Kiểm tra Gác cổng Deja-Vu cho ${h.symbol}`}
+                            >
+                              <Target className="w-3 h-3 shrink-0" />
+                              <span>Lập lệnh</span>
+                            </button>
                           </td>
                         </tr>
                       )
@@ -752,10 +790,11 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                openLabTool('dojo_t2')
                                 void startRealCampaignDojoReplay(c.canonicalTicker, c.entryDate)
-                              }
-                              title="Đánh lại mù chiến dịch này trong Phòng Tập Dojo"
+                              }}
+                              title="Mở Không gian Luyện Tập & Lab để đánh lại mù chiến dịch này trong Phòng Tập Dojo"
                               className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1"
                             >
                               <Play className="w-3 h-3" />

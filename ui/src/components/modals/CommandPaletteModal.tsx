@@ -58,9 +58,11 @@ export const CommandPaletteModal: React.FC = () => {
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const undoIndicatorChange = useWorkspaceStore((s) => s.undoIndicatorChange)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const syncAllDataOneClick = useWorkspaceStore((s) => s.syncAllDataOneClick)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
@@ -85,10 +87,10 @@ export const CommandPaletteModal: React.FC = () => {
     return [
       {
         id: 'cmd-mode-companion',
-        category: 'Đồng Hành v4.3',
-        title: 'Chuyển sang Chế Độ 🧭 Đồng Hành Hàng Ngày (15 phút/ngày)',
-        subtitle: 'Không gian 2 cột thoáng đãng: Sumi Agent + Checklist + Danh mục thật + 1 Biểu đồ sạch',
-        keywords: 'companion dong hanh hang ngay che do toi gian',
+        category: 'Không Gian v4.4',
+        title: 'Chuyển sang Không Gian 🧭 Hôm Nay (Bàn điều hành 15 phút/ngày)',
+        subtitle: 'Kế hoạch Tuần & Hộp số Slot + Danh mục thật + Kỷ luật + Sumi AI + 1 Biểu đồ sạch',
+        keywords: 'companion hom nay dong hanh hang ngay ke hoach che do toi gian',
         run: () => {
           close()
           setUiMode('companion')
@@ -96,13 +98,35 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-mode-pro',
-        category: 'Đồng Hành v4.3',
-        title: 'Chuyển sang Chế Độ 📈 Supercharts Chuyên Sâu',
-        subtitle: 'Mở đầy đủ đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO',
-        keywords: 'pro supercharts chuyen sau phan tich ky thuat',
+        category: 'Không Gian v4.4',
+        title: 'Chuyển sang Không Gian 📈 Phân Tích & Lọc Mã (Supercharts)',
+        subtitle: 'Đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Bộ lọc QMV & Bản đồ ngành RRG',
+        keywords: 'pro supercharts phan tich loc ma chuyen sau ky thuat',
         run: () => {
           close()
           setUiMode('pro')
+        },
+      },
+      {
+        id: 'cmd-mode-lab',
+        category: 'Không Gian v4.4',
+        title: 'Chuyển sang Không Gian 🧪 Luyện Tập & Lab (Dojo · WFO · 16 Năm · AI Lab)',
+        subtitle: 'Khu vực riêng biệt để luyện phản xạ mù T+2, So găng, Kiểm định WFO/MC & Sổ Tiền Kiểm',
+        keywords: 'lab luyen tap dojo wfo so gang 16 nam ai skill lab',
+        run: () => {
+          close()
+          setUiMode('lab')
+        },
+      },
+      {
+        id: 'cmd-sync-all-one-click',
+        category: 'Dữ Liệu v4.4',
+        title: '🔄 Làm Mới Toàn Bộ Dữ Liệu (1 Chạm)',
+        subtitle: 'Kéo Kế hoạch Tuần & Danh mục thật + Đồng bộ EOD toàn sàn (Splits + Raw) + BCTC mùa công bố',
+        keywords: 'sync all lam moi toan bo du lieu eod bctc ke hoach tuan',
+        run: () => {
+          close()
+          void syncAllDataOneClick()
         },
       },
       {
@@ -155,13 +179,36 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-blind-drill',
-        category: 'Replay',
-        title: 'Bắt đầu Luyện Mù Ngẫu Nhiên (True Blind Drill)',
-        subtitle: 'Chọn ngẫu nhiên 1 mã QMV60, chuẩn hóa giá về 100.00 và ẩn danh tính',
-        keywords: 'blind replay drill luyen mu ngau nhien',
+        category: 'Luyện Tập & Lab',
+        title: 'Bắt đầu Luyện Mù Ngẫu Nhiên (Phòng Tập Mù Dojo & Giả Lập T+2)',
+        subtitle: 'Chọn ngẫu nhiên 1 mã QMV60, chuẩn hóa giá về 100.00 và luyện đặt lệnh T+2',
+        keywords: 'blind replay drill luyen mu ngau nhien dojo',
         run: () => {
           close()
+          openLabTool('dojo_t2')
           void startRandomBlindDrill()
+        },
+      },
+      {
+        id: 'cmd-lab-arena',
+        category: 'Luyện Tập & Lab',
+        title: 'Mở ⚔️ Đối Chiếu Lệnh Thật vs Máy (So Găng 2021–2026)',
+        subtitle: 'Đặt lệnh thực tế của bạn cạnh máy kỷ luật Sumi trên cùng biểu đồ',
+        keywords: 'arena so gang doi chieu lenh that vs may sumi agent',
+        run: () => {
+          close()
+          openLabTool('arena')
+        },
+      },
+      {
+        id: 'cmd-lab-ai-skills',
+        category: 'Luyện Tập & Lab',
+        title: 'Mở 🧬 Phòng Lab Huấn Luyện AI (Tự Dojo & Cổng Phong Thần Skills WFO)',
+        subtitle: 'Cho AI tự giải đề mù nhân quả và kiểm định kỹ năng mới qua WFO 5-Fold',
+        keywords: 'ai skill lab tu dojo wfo 5 fold ky nang hoc sha256',
+        run: () => {
+          close()
+          openLabTool('ai_skill_lab')
         },
       },
       {
@@ -219,15 +266,13 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-paper-broker',
-        category: 'Thực thi',
-        title: 'Mở Sổ Giao Dịch Giả Lập (Paper Broker VN T+2)',
-        subtitle: 'Quản lý lệnh chờ LO/STOP, vị thế T+2 FIFO & nhật ký lệnh nháp',
-        keywords: 'paper broker gia lap t+2 so lenh nhap khop lenh',
+        category: 'Luyện Tập & Lab',
+        title: 'Mở Phòng Tập Mù Dojo & Sổ Giao Dịch Giả Lập (VN T+2)',
+        subtitle: 'Quản lý lệnh chờ LO/STOP, vị thế T+2 FIFO & nhật ký lệnh tập',
+        keywords: 'paper broker gia lap t+2 so lenh nhap khop lenh dojo',
         run: () => {
           close()
-          setUiMode('pro')
-          setBottomDockOpen(true)
-          setBottomDockTab('paper')
+          openLabTool('dojo_t2')
         },
       },
       {
@@ -245,15 +290,13 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-strategy',
-        category: 'Kiểm định',
+        category: 'Luyện Tập & Lab',
         title: 'Mở Kiểm Định Chiến Lược QMV (Backtest / WFO / Monte Carlo)',
         subtitle: 'Pyramiding, TP1 Scale-out, Bar Magnifier 1H, Heatmap Tháng',
         keywords: 'backtest strategy wfo monte carlo kiem dinh chien luoc',
         run: () => {
           close()
-          setUiMode('pro')
-          setBottomDockOpen(true)
-          setBottomDockTab('strategy')
+          openLabTool('wfo')
         },
       },
       {
@@ -271,28 +314,24 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-scorecard',
-        category: 'Kiểm định',
+        category: 'Luyện Tập & Lab',
         title: 'Mở Sổ Tiền Kiểm Hàng Ngày (Forward Shadow Scorecard SHA-256)',
         subtitle: 'Niêm phong dự báo trước phiên & tự động chấm điểm T+3 / T+10 / T+20',
         keywords: 'scorecard so tien kiem sha256 niem phong tien kiem',
         run: () => {
           close()
-          setUiMode('pro')
-          setBottomDockOpen(true)
-          setBottomDockTab('scorecard')
+          openLabTool('scorecard')
         },
       },
       {
         id: 'cmd-autonomous-16y',
-        category: 'Kiểm định',
+        category: 'Luyện Tập & Lab',
         title: 'Mở Đài Khảo Nghiệm Tự Hành 16 Năm (2010–2026 & Tờ Lệnh Sáng T+1)',
         subtitle: 'Đường cong NAV 5 chu kỳ lịch sử VN, Bút toán giải trình & Tờ Lệnh T+1',
         keywords: 'autonomous inspector dai khao nghiem 16 nam 16n to lenh sang t+1',
         run: () => {
           close()
-          setUiMode('pro')
-          setBottomDockOpen(true)
-          setBottomDockTab('autonomous')
+          openLabTool('autonomous_16y')
         },
       },
       {

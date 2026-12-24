@@ -7,6 +7,7 @@ import { drawingSyncBus, type DrawingSyncEvent } from './chart/drawingSyncBus'
 import type { DeepLinkPayload, ReplaySnapshotResponse } from './types/market'
 import { BottomTradingDock } from './components/BottomTradingDock'
 import { CompanionHomePanel } from './components/CompanionHomePanel'
+import { LabWorkspacePanel } from './components/LabWorkspacePanel'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
 import { ReplayControlBar } from './components/ReplayControlBar'
 import { RightWidgetBar } from './components/RightWidgetBar'
@@ -400,10 +401,13 @@ export const App: React.FC = () => {
       {/* 38px Supercharts Top Header */}
       <TopHeader />
 
-      {/* Main Workstation Body: Dual-Mode (`🧭 Đồng Hành Hàng Ngày` Default vs `📈 Supercharts Chuyên Sâu`) */}
+      {/* Main Workstation Body: 3 Clean Workspaces (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) */}
       {uiMode === 'companion' &&
       !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
         <CompanionHomePanel />
+      ) : uiMode === 'lab' &&
+        !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
+        <LabWorkspacePanel />
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden relative">
           {/* 42px Left Drawing Rail (37+ tools, collapsible) */}

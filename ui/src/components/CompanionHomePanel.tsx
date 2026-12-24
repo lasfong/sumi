@@ -6,13 +6,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Flame,
+  ClipboardList,
   History,
   LogIn,
   Play,
   RefreshCw,
   ShieldCheck,
   Swords,
+  Target,
   Trash2,
 } from 'lucide-react'
 import * as api from '../api/tauri'
@@ -27,6 +28,7 @@ import type {
   CompanionFocusCard,
   MatchedSymbolPastLossDto,
   PreTradeDejaVuGuardVerdictDto,
+  WeeklyScenarioPlanV1,
 } from '../types/market'
 import { formatShortcut } from '../utils/platform'
 import {
@@ -54,6 +56,76 @@ function fmtPriceVnd(vnd: number | null | undefined): string {
   return `${Math.round(vnd).toLocaleString('en-US')}đ`
 }
 
+export interface MarketGearboxSummaryVi {
+  trafficBadge: string
+  slotLabel: string
+  shortSlot: string
+  commandVi: string
+  color: string
+}
+
+export function resolveMarketGearboxSummary(
+  nineBallCeilingCode: string | null | undefined,
+  guardChangeAlert: boolean | null | undefined,
+): MarketGearboxSummaryVi {
+  if (guardChangeAlert) {
+    return {
+      trafficBadge: '🔴 Cảnh Báo Đổi Pha',
+      slotLabel: '0 / 6 Slot (0% NAV)',
+      shortSlot: '0/6 Slot',
+      commandVi: '⛔ Cấm mở mua mới — ưu tiên bảo vệ tiền mặt & hạ các mã gãy hỗ trợ.',
+      color: 'var(--tv-down-text)',
+    }
+  }
+  const code = (nineBallCeilingCode ?? '2/3').trim()
+  if (code === '0/3') {
+    return {
+      trafficBadge: '🔴 Pha 5 · Phòng Thủ',
+      slotLabel: '0 / 6 Slot (0% NAV)',
+      shortSlot: '0/6 Slot',
+      commandVi: '⛔ Đứng ngoài giữ tiền mặt, chỉ xử lý kỷ luật danh mục đang nắm giữ.',
+      color: 'var(--tv-down-text)',
+    }
+  }
+  if (code === '1/3') {
+    return {
+      trafficBadge: '🟠 Pha 4 · Trụ Hẹp',
+      slotLabel: '2 / 6 Slot (25% NAV)',
+      shortSlot: '2/6 Slot',
+      commandVi: '⚠️ Chỉ giữ tối đa 2 Slot mã khỏe RS20 > 0, tuyệt đối không mua đuổi Breakout.',
+      color: 'var(--tv-warn-text)',
+    }
+  }
+  if (code === '3/3') {
+    return {
+      trafficBadge: '🟢 Pha 2–3 · Thuận Gió',
+      slotLabel: '6 / 6 Slot (75% NAV)',
+      shortSlot: '6/6 Slot',
+      commandVi: '✅ Cho phép đi vốn đủ hộp số tại điểm Chạm 2 tiết cung có R:R >= 1.5.',
+      color: 'var(--tv-up-text)',
+    }
+  }
+  return {
+    trafficBadge: '🟢 Pha 2 · Chọn Lọc',
+    slotLabel: '4 / 6 Slot (50% NAV)',
+    shortSlot: '4/6 Slot',
+    commandVi: '✅ Canh mua 1 Slot chuẩn (12.5% NAV) tại Chạm 2 Flip-Zone, trần 20% NAV/mã.',
+    color: 'var(--tv-up-text)',
+  }
+}
+
+export function isWeeklyPlanCurrentForReferenceDate(
+  plan: WeeklyScenarioPlanV1 | null | undefined,
+  referenceYmd: string | null | undefined,
+): boolean {
+  if (!plan || !plan.week_id) return false
+  if (!referenceYmd || referenceYmd === 'blind_locked' || !plan.as_of) return true
+  const planMs = Date.parse(`${plan.as_of.slice(0, 10)}T00:00:00Z`)
+  const refMs = Date.parse(`${referenceYmd.slice(0, 10)}T00:00:00Z`)
+  if (!Number.isFinite(planMs) || !Number.isFinite(refMs)) return true
+  return refMs - planMs <= 9 * 86_400_000
+}
+
 export const CompanionHomePanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const replay = useWorkspaceStore((s) => s.replay)
@@ -66,6 +138,8 @@ export const CompanionHomePanel: React.FC = () => {
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const companionWeeklyPlan = useWorkspaceStore((s) => s.companionWeeklyPlan)
+  const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const companionHydrating = useWorkspaceStore((s) => s.companionHydrating)
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
@@ -82,6 +156,8 @@ export const CompanionHomePanel: React.FC = () => {
   const resetCompanionTopCardHeight = useWorkspaceStore((s) => s.resetCompanionTopCardHeight)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const refreshCompanionData = useWorkspaceStore((s) => s.refreshCompanionData)
   const dismissDueCompanionReminder = useWorkspaceStore((s) => s.dismissDueCompanionReminder)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
@@ -92,6 +168,7 @@ export const CompanionHomePanel: React.FC = () => {
 
   const [reminderInput, setReminderInput] = useState<string>('')
   const [oauthBusy, setOauthBusy] = useState<boolean>(false)
+  const [pullingWeeklyPlan, setPullingWeeklyPlan] = useState<boolean>(false)
   const [mistakeFilter, setMistakeFilter] = useState<string>('ALL')
   const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [dejaVuExpanded, setDejaVuExpanded] = useState<boolean>(false)
@@ -204,6 +281,113 @@ export const CompanionHomePanel: React.FC = () => {
   const chk = routine?.checklist ?? null
   const holdingsCount = shield?.holdings.length ?? 0
   const topMistakeShort = fp?.topMistakes[0]?.shortCode ?? 'M02'
+  const gearbox = resolveMarketGearboxSummary(
+    routine?.nineBallCeilingCode,
+    routine?.guardChangeAlert,
+  )
+  const refTradingDate =
+    yumekoAsOf ??
+    (routine?.tradingDate && routine.tradingDate !== 'blind_locked'
+      ? routine.tradingDate
+      : (dataStatus?.vnindexLatestDate ?? null))
+  const isWeeklyPlanCurrent = isWeeklyPlanCurrentForReferenceDate(
+    companionWeeklyPlan,
+    refTradingDate,
+  )
+  const shouldAutoExpandRoutineFooter = Boolean(
+    !isBlindMasked &&
+      (((chk?.todayNewFillsCount ?? 0) > 0 && !chk?.eod5sChoice) ||
+        (routine?.dueReminders?.length ?? 0) > 0),
+  )
+  const [routineFooterOpen, setRoutineFooterOpen] = useState<boolean>(
+    shouldAutoExpandRoutineFooter,
+  )
+  useEffect(() => {
+    if (shouldAutoExpandRoutineFooter) {
+      setRoutineFooterOpen(true)
+    }
+  }, [shouldAutoExpandRoutineFooter])
+  const activeWeeklyPlan = !isBlindMasked && isWeeklyPlanCurrent ? companionWeeklyPlan : null
+  const [resolvedFocusTickers, setResolvedFocusTickers] = useState<Record<string, string>>({})
+  useEffect(() => {
+    if (!activeWeeklyPlan) return
+    const branch =
+      activeWeeklyPlan.scenarios.find(
+        (b) => b.scenario_code === activeWeeklyPlan.active_scenario_code,
+      ) ?? activeWeeklyPlan.scenarios[0]
+    if (!branch || branch.focus_symbols.length === 0) return
+    const bareSyms = branch.focus_symbols
+      .slice(0, 5)
+      .map((fs) => fs.symbol.trim().toUpperCase())
+      .filter((sym) => sym.length > 0 && !sym.includes(':'))
+    if (bareSyms.length === 0) return
+    let cancelled = false
+    void Promise.all(
+      bareSyms.map((sym) =>
+        api
+          .searchSymbols(sym, 'vn', 8)
+          .then((hits) => hits.find((h) => h.symbol.toUpperCase() === sym)?.ticker ?? null)
+          .catch(() => null),
+      ),
+    ).then((tickers) => {
+      if (cancelled) return
+      const next: Record<string, string> = {}
+      bareSyms.forEach((sym, idx) => {
+        if (tickers[idx]) {
+          next[sym] = tickers[idx]!.toUpperCase()
+        }
+      })
+      if (Object.keys(next).length > 0) {
+        setResolvedFocusTickers((prev) => ({ ...prev, ...next }))
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [activeWeeklyPlan])
+  const mainPaneShortSym = isBlindMasked
+    ? (replay?.blindDrill?.aliasCode ?? 'MÃ ẨN')
+    : mainPane?.ticker?.includes(':')
+      ? mainPane.ticker.split(':')[1]
+      : (mainPane?.ticker ?? 'FPT')
+
+  const holdingTierCounts = (() => {
+    const counts = { 1: 0, 2: 0, 3: 0, 4: 0 }
+    for (const h of shield?.holdings ?? []) {
+      const meta = resolveHoldingActionTierMeta(h, theme)
+      counts[meta.tierNumber] += 1
+    }
+    return counts
+  })()
+
+  const handlePullWeeklyPlanNow = async () => {
+    setPullingWeeklyPlan(true)
+    try {
+      let didBootstrap = false
+      if (syncStatus?.doraemiTransport?.readyForCloudPush) {
+        const pulled = await api.syncDoraemiPullNow().catch(() => null)
+        if (pulled?.merged) {
+          useWorkspaceStore.getState().bumpChatHydrationNonce()
+          await useWorkspaceStore.getState().bootstrap({ skipStartupTimers: true })
+          didBootstrap = true
+        }
+      }
+      if (!didBootstrap) {
+        await refreshCompanionData(false)
+      }
+      const latestPlan = useWorkspaceStore.getState().companionWeeklyPlan
+      if (latestPlan && isWeeklyPlanCurrentForReferenceDate(latestPlan, refTradingDate)) {
+        pushToast('success', `📋 Đã nạp Kịch bản Chiến lược Tuần ${latestPlan.week_id}!`)
+      } else {
+        pushToast(
+          'info',
+          'Chưa có Kịch bản Tuần mới từ Yumeko/Doraemi — tiếp tục dùng Tờ Việc Cần Làm Hôm Nay.',
+        )
+      }
+    } finally {
+      setPullingWeeklyPlan(false)
+    }
+  }
 
   const handleToggleChecklistStep = async (step: string, choice?: string) => {
     try {
@@ -268,10 +452,10 @@ export const CompanionHomePanel: React.FC = () => {
           backgroundColor: 'var(--tv-bg-panel)',
         }}
       >
-        {/* 3 Compact Interactive Cards Strip */}
+        {/* 3 Compact Interactive Cards Strip (`📋 Kế Hoạch` · `🛡️ Danh Mục Thật` · `🪞 Kỷ Luật & Sai Lầm`) */}
         <div
           role="tablist"
-          aria-label="Thẻ đồng hành hàng ngày"
+          aria-label="Bàn điều hành Hôm Nay"
           className="grid grid-cols-3 gap-1.5 p-2 shrink-0"
           style={{ borderBottom: '1px solid var(--tv-border)' }}
         >
@@ -279,15 +463,19 @@ export const CompanionHomePanel: React.FC = () => {
             [
               {
                 key: 'checklist' as CompanionFocusCard,
-                icon: Flame,
-                title: `Checklist (${chk?.completedStepsCount ?? 0}/${chk?.totalRequiredSteps ?? 3})`,
-                badge: `🔥 ${streakDays} ngày`,
-                accent: 'var(--tv-amber-text)',
+                icon: ClipboardList,
+                title: 'Kế Hoạch',
+                badge: isBlindMasked
+                  ? '🔒 Đang thi mù'
+                  : activeWeeklyPlan
+                    ? `${activeWeeklyPlan.week_id} · ${gearbox.shortSlot}`
+                    : `${gearbox.shortSlot} · ${chk?.completedStepsCount ?? 0}/3 bước`,
+                accent: 'var(--tv-accent-text)',
               },
               {
                 key: 'portfolio' as CompanionFocusCard,
                 icon: Briefcase,
-                title: `Danh Mục Thật`,
+                title: 'Danh Mục Thật',
                 badge: isBlindMasked
                   ? '🔒 Tạm ẩn khi thi mù'
                   : shield?.synced
@@ -298,7 +486,7 @@ export const CompanionHomePanel: React.FC = () => {
               {
                 key: 'forensics' as CompanionFocusCard,
                 icon: History,
-                title: `Gương Sai Lầm`,
+                title: 'Kỷ Luật & Sai Lầm',
                 badge: isBlindMasked
                   ? '🔒 Tạm ẩn khi thi mù'
                   : fp && fp.totalEquityCampaigns > 0
@@ -346,7 +534,7 @@ export const CompanionHomePanel: React.FC = () => {
                   color: 'var(--tv-text-primary)',
                 }}
               >
-                <div className="flex items-center justify-between gap-1 text-[10.5px] font-bold truncate">
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold truncate">
                   <span className="inline-flex items-center gap-1 truncate">
                     <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: c.accent }} />
                     <span className="truncate">{c.title}</span>
@@ -358,7 +546,7 @@ export const CompanionHomePanel: React.FC = () => {
                       <ChevronDown className="w-3 h-3 opacity-60 shrink-0" />
                     ))}
                 </div>
-                <div className="text-[10px] font-semibold mt-0.5 truncate" style={{ color: c.accent }}>
+                <div className="text-[11px] font-semibold mt-0.5 truncate" style={{ color: c.accent }}>
                   {c.badge}
                 </div>
               </button>
@@ -413,216 +601,530 @@ export const CompanionHomePanel: React.FC = () => {
               backgroundColor: 'var(--tv-bg-chart)',
             }}
           >
-            {/* CARD 1: CHECKLIST & STREAK */}
+            {/* CARD 1: DAILY & WEEKLY PLANNING HUB (`📋 Kế Hoạch`) */}
             {companionCard === 'checklist' && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-[11px]" style={{ color: 'var(--tv-amber-text)' }}>
-                    {routine?.phaseLabelVi ?? 'Nhịp Kỷ Luật Sàn Chứng Khoán Việt Nam'}
-                  </span>
-                  <span
-                    className="text-[10px] px-1.5 py-0.5 rounded bg-[#2962FF]/15 font-semibold"
-                    style={{ color: 'var(--tv-accent-text)' }}
+              isBlindMasked ? (
+                <div
+                  data-testid="blind-plan-spoiler-guard"
+                  className="p-2.5 rounded space-y-2 text-[11px] leading-relaxed"
+                  style={{
+                    backgroundColor: 'rgba(251, 192, 45, 0.12)',
+                    border: '1px solid rgba(180, 83, 9, 0.45)',
+                    color: 'var(--tv-warn-text)',
+                  }}
+                >
+                  <div>
+                    🔒 <strong>Chế độ Thi Mù Dojo ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang bật:</strong> Kịch bản Tuần, mã trọng điểm &amp; lịch nhắc cá nhân tạm ẩn để chống lộ đề cho đến khi bạn bấm <strong>Lật mở đề</strong>!
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="planning-card-open-trade-planner-btn"
+                    onClick={() => openTradePlanner({ ticker: mainPane?.ticker })}
+                    className="w-full py-1.5 px-2.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer flex items-center justify-center gap-1.5"
                   >
-                    9 Bóng: {routine?.nineBallCeilingCode ?? '2/3'}
-                  </span>
+                    <Target className="w-3.5 h-3.5 shrink-0" />
+                    <span>Lập Lệnh Tập Mù ({mainPaneShortSym})</span>
+                  </button>
                 </div>
-
-                {/* 3 Morning Steps */}
-                <div className="space-y-1">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(chk?.step1Macro9ballDone)}
-                      onChange={() => void handleToggleChecklistStep('step1')}
-                    />
-                    <span>1. Đã xem trần vốn 9 Quả Bóng ({routine?.nineBallCeilingCode ?? '2/3'})</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(chk?.step2PortfolioSlDone)}
-                      onChange={() => void handleToggleChecklistStep('step2')}
-                    />
-                    <span>2. Đã rà mốc Stop-Loss Keylevel các mã trong Danh mục thật</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(chk?.step3TopMistakePledgeDone)}
-                      onChange={() => void handleToggleChecklistStep('step3')}
-                    />
-                    <span>
-                      3. Cam kết hôm nay tránh tật số 1:{' '}
-                      <strong className="text-[#F23645]">
-                        {chk?.topMistakeCode ?? topMistakeShort}
-                      </strong>
-                    </span>
-                  </label>
-                </div>
-
-                {/* 15:10 1-Tap 5-Second Reflection when new fills exist */}
-                {(chk?.todayNewFillsCount ?? 0) > 0 && (
+              ) : (
+                <div data-testid="companion-planning-card" className="space-y-2">
+                  {/* BLOCK 1: Market Tactical Phase Traffic Light & 0/2/4/6 Slot Gearbox */}
                   <div
-                    className="p-2 rounded space-y-1.5"
+                    data-testid="planning-gearbox-block"
+                    className="p-2 rounded space-y-1"
                     style={{
-                      backgroundColor: 'rgba(41, 98, 255, 0.1)',
-                      border: '1px solid rgba(41, 98, 255, 0.35)',
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      border: '1px solid var(--tv-border)',
                     }}
                   >
-                    <div className="font-semibold text-[10.5px]">
-                      ⚡ Phản tư 5 giây ({chk?.todayNewFillsCount} lệnh khớp hôm nay):
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-bold text-[11.5px]" style={{ color: gearbox.color }}>
+                        {gearbox.trafficBadge}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums"
+                        style={{
+                          backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                          color: 'var(--tv-accent-text)',
+                        }}
+                      >
+                        Hộp số: {gearbox.slotLabel}
+                      </span>
                     </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {[
-                        { code: 'A_PLANNED', label: 'A. Đúng kế hoạch' },
-                        { code: 'B_FOMO', label: 'B. Hơi vội FOMO' },
-                        { code: 'C_IMPULSE', label: 'C. Cảm tính' },
-                      ].map((opt) => (
-                        <button
-                          key={opt.code}
-                          type="button"
-                          onClick={() => void handleToggleChecklistStep('checkin_5s', opt.code)}
-                          className="py-1 px-1.5 rounded text-[10px] font-semibold border cursor-pointer"
+                    <div className="text-[11px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {gearbox.commandVi}
+                    </div>
+                  </div>
+
+                  {/* BLOCK 2: Sealed WeeklyScenarioPlanV1 OR Honest Fallback "Tờ Việc Cần Làm Hôm Nay" */}
+                  {activeWeeklyPlan ? (
+                    (() => {
+                      const activeBranch =
+                        activeWeeklyPlan.scenarios.find(
+                          (b) => b.scenario_code === activeWeeklyPlan.active_scenario_code,
+                        ) ?? activeWeeklyPlan.scenarios[0]
+                      return (
+                        <div
+                          data-testid="weekly-scenario-plan-active"
+                          className="p-2 rounded space-y-1.5"
                           style={{
-                            backgroundColor:
-                              chk?.eod5sChoice === opt.code ? '#2962FF' : 'var(--tv-bg-panel)',
-                            color: chk?.eod5sChoice === opt.code ? '#FFFFFF' : 'var(--tv-text-primary)',
-                            borderColor: 'var(--tv-border)',
+                            backgroundColor: 'var(--tv-bg-panel)',
+                            border: '1px solid rgba(8, 153, 129, 0.45)',
                           }}
                         >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                          <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                            <span className="font-bold text-[11.5px]">
+                              📅 Kịch Bản Tuần {activeWeeklyPlan.week_id}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              {activeBranch && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'var(--tv-accent-soft)',
+                                    color: 'var(--tv-accent-text)',
+                                  }}
+                                >
+                                  {activeBranch.badge_vi}
+                                </span>
+                              )}
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                                style={{
+                                  backgroundColor: 'rgba(8, 153, 129, 0.16)',
+                                  color: 'var(--tv-up-text)',
+                                }}
+                              >
+                                {activeWeeklyPlan.status === 'sealed'
+                                  ? 'Niêm phong SHA ✓'
+                                  : 'Bản nháp'}
+                              </span>
+                            </div>
+                          </div>
 
-                {/* Targeted 5-Min Dojo Replay Suggestion (masked while Blind Dojo is unrevealed) */}
-                {isBlindMasked ? (
-                  <div
-                    className="p-2 rounded text-[10px]"
-                    style={{
-                      backgroundColor: 'rgba(251, 192, 45, 0.12)',
-                      border: '1px solid rgba(180, 83, 9, 0.4)',
-                      color: 'var(--tv-warn-text)',
-                    }}
-                  >
-                    🔒 Đang thi mù Dojo (<strong>{replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}</strong>) — Gợi ý bài tập &amp; lịch nhắc chứa tên mã tạm ẩn cho đến khi Lật mở đề.
-                  </div>
-                ) : (
-                  <>
-                    {chk?.suggestedDojoReplay && (
-                      <div
-                        className="p-2 rounded flex items-center justify-between gap-2"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-panel)',
-                          border: '1px solid var(--tv-border)',
-                        }}
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[10.5px] truncate">
-                            🥋 Bài tập 5 phút sửa tật {chk.suggestedDojoReplay.mistakeShortCode}
-                          </div>
-                          <div className="text-[9.5px] opacity-80 truncate">
-                            {chk.suggestedDojoReplay.promptVi}
-                          </div>
+                          {activeBranch && (
+                            <>
+                              <div
+                                className="text-[11px] leading-snug"
+                                style={{ color: 'var(--tv-text-secondary)' }}
+                              >
+                                <strong>Kích hoạt:</strong> {activeBranch.vnindex_trigger_vi} ·{' '}
+                                {activeBranch.tm_ts_mbz_trigger_vi}
+                                {activeBranch.forbid_breakout_entries
+                                  ? ' · ⛔ Cấm mua Breakout'
+                                  : ''}
+                              </div>
+
+                              {activeBranch.focus_symbols.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold">
+                                    🎯 Mã Trọng Điểm Canh Chạm 2:
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {activeBranch.focus_symbols.slice(0, 5).map((fs) => {
+                                      const rawSym = fs.symbol.trim().toUpperCase()
+                                      const resolveCanonicalFocusTicker = (): string => {
+                                        if (rawSym.includes(':')) return rawSym
+                                        if (resolvedFocusTickers[rawSym]) {
+                                          return resolvedFocusTickers[rawSym]
+                                        }
+                                        const fromHolding = shield?.holdings.find(
+                                          (h) => h.symbol.toUpperCase() === rawSym,
+                                        )?.canonicalTicker
+                                        if (fromHolding) return fromHolding
+                                        for (const wl of useWorkspaceStore.getState().watchlists) {
+                                          const hit = wl.tickers.find(
+                                            (t) =>
+                                              !t.startsWith('###') &&
+                                              t.split(':').pop()?.toUpperCase() === rawSym,
+                                          )
+                                          if (hit && hit.includes(':')) return hit.toUpperCase()
+                                        }
+                                        if (['IDC', 'MBS', 'PVS', 'SHS', 'CEO', 'TNG', 'VCS'].includes(rawSym)) {
+                                          return `HNX:${rawSym}`
+                                        }
+                                        if (['DDV', 'STH', 'VGI', 'ACV', 'VEA', 'QNS', 'OIL', 'FOX'].includes(rawSym)) {
+                                          return `UPCOM:${rawSym}`
+                                        }
+                                        return `HOSE:${rawSym}`
+                                      }
+                                      const tk = resolveCanonicalFocusTicker()
+                                      return (
+                                        <button
+                                          key={fs.symbol}
+                                          type="button"
+                                          onClick={() => {
+                                            inspectRealCampaignOnChart(null)
+                                            setActiveTicker(tk, 'pane-0')
+                                            if (!rawSym.includes(':')) {
+                                              void api
+                                                .searchSymbols(rawSym, 'vn', 8)
+                                                .then((hits) => {
+                                                  const exact = hits.find(
+                                                    (h) => h.symbol.toUpperCase() === rawSym,
+                                                  )
+                                                  if (exact && exact.ticker.toUpperCase() !== tk) {
+                                                    setActiveTicker(exact.ticker, 'pane-0')
+                                                  }
+                                                })
+                                                .catch(() => {})
+                                            }
+                                          }}
+                                          className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer text-left tabular-nums"
+                                          style={{
+                                            backgroundColor: 'var(--tv-bg-elevated)',
+                                            borderColor: 'var(--tv-border)',
+                                            color: 'var(--tv-text-primary)',
+                                          }}
+                                          title={`Mở biểu đồ ${fs.symbol} (${fs.role_tag} · ${fs.tranche_fraction_label})`}
+                                        >
+                                          <strong>{fs.symbol}</strong>
+                                          {fs.second_touch_buy_low_vnd
+                                            ? ` · Mua ${fmtPriceVnd(fs.second_touch_buy_low_vnd)}–${fmtPriceVnd(fs.second_touch_buy_high_vnd ?? fs.second_touch_buy_low_vnd)}`
+                                            : ''}
+                                          {fs.stop_loss_vnd
+                                            ? ` · SL ${fmtPriceVnd(fs.stop_loss_vnd)}`
+                                            : ''}
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {activeBranch.sector_rotations.length > 0 && (
+                                <div
+                                  className="text-[11px] leading-snug"
+                                  style={{ color: 'var(--tv-text-secondary)' }}
+                                >
+                                  🔄 <strong>Xoay ngành DT1:</strong> Hạ{' '}
+                                  {activeBranch.sector_rotations[0].trim_from_sector} → Đón{' '}
+                                  <strong>
+                                    {activeBranch.sector_rotations[0].rotate_to_dt1_symbol}
+                                  </strong>{' '}
+                                  ({activeBranch.sector_rotations[0].rotate_to_sector})
+                                </div>
+                              )}
+
+                              {activeBranch.vn30f1m_t2_hedge &&
+                                activeBranch.vn30f1m_t2_hedge.recommended_short_contracts_max >
+                                  0 && (
+                                  <div
+                                    className="text-[11px] leading-snug"
+                                    style={{ color: 'var(--tv-warn-text)' }}
+                                  >
+                                    🛡️ <strong>Hedge VN30F1M T+2:</strong>{' '}
+                                    {
+                                      activeBranch.vn30f1m_t2_hedge
+                                        .recommended_short_contracts_min
+                                    }
+                                    –
+                                    {
+                                      activeBranch.vn30f1m_t2_hedge
+                                        .recommended_short_contracts_max
+                                    }{' '}
+                                    HĐ Short ({activeBranch.vn30f1m_t2_hedge.trigger_and_unwind_rule_vi})
+                                  </div>
+                                )}
+                            </>
+                          )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void startRealCampaignDojoReplay(
-                              chk.suggestedDojoReplay!.canonicalTicker,
-                              chk.suggestedDojoReplay!.entryDate,
-                            )
-                          }
-                          className="px-2 py-1 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-1"
-                        >
-                          <Swords className="w-3 h-3" />
-                          <span>Tập ngay</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Natural-Language Reminder Bar */}
-                    <form onSubmit={(e) => void handleAddReminder(e)} className="flex items-center gap-1">
-                      <input
-                        type="text"
-                        aria-label="Đặt lịch nhắc tự nhiên"
-                        value={reminderInput}
-                        onChange={(e) => setReminderInput(e.target.value)}
-                        placeholder="Đặt lịch tự nhiên: Sáng mai 08:45 nhắc kiểm tra FPT..."
-                        className="flex-1 px-2 py-1 rounded text-[10.5px]"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          color: 'var(--tv-text-primary)',
-                          border: '1px solid var(--tv-border)',
-                        }}
-                      />
-                      <button
-                        type="submit"
-                        className="px-2 py-1 rounded text-[10px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1"
-                      >
-                        <Bell className="w-3 h-3" />
-                        <span>Hẹn</span>
-                      </button>
-                    </form>
-
-                    {(routine?.pendingReminders ?? []).slice(0, 3).map((rem) => (
-                      <div
-                        key={rem.reminderId}
-                        className="flex items-center justify-between gap-2 text-[10px] px-2 py-1 rounded"
-                        style={{ backgroundColor: 'var(--tv-bg-panel)' }}
-                      >
-                        <span className="truncate">
-                          ⏰ <strong>{rem.scheduledAtIct.slice(0, 16).replace('T', ' ')}</strong> · {rem.title}
+                      )
+                    })()
+                  ) : (
+                    <div
+                      data-testid="daily-action-sheet-fallback"
+                      className="p-2 rounded space-y-1.5"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-panel)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-[11.5px]">
+                          📋 Tờ Việc Cần Làm Hôm Nay
                         </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            void api
-                              .companionDismissReminder(rem.reminderId)
-                              .then(() => refreshCompanionData(false))
-                          }
-                          className="bg-transparent border-0 cursor-pointer opacity-70 hover:opacity-100 text-[#F23645]"
-                          title="Xóa lời nhắc"
+                          disabled={pullingWeeklyPlan}
+                          onClick={() => void handlePullWeeklyPlanNow()}
+                          className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-elevated)',
+                            borderColor: 'var(--tv-border)',
+                            color: 'var(--tv-text-primary)',
+                          }}
+                          title="Kéo Kịch bản Chiến lược Tuần từ Yumeko / Doraemi nếu bạn vừa chốt bên Yumeko"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <RefreshCw
+                            className={`w-3 h-3 ${pullingWeeklyPlan ? 'animate-spin' : ''}`}
+                          />
+                          <span>Kéo Kế hoạch</span>
                         </button>
                       </div>
-                    ))}
-                  </>
-                )}
+                      <div
+                        className="text-[11px] leading-snug"
+                        style={{ color: 'var(--tv-text-secondary)' }}
+                      >
+                        {companionWeeklyPlan && !isWeeklyPlanCurrent
+                          ? `Kịch bản gần nhất từ Yumeko là ${companionWeeklyPlan.week_id} (${companionWeeklyPlan.as_of}) — tuần này chưa có bản niêm phong mới, Sumi tổng hợp trực tiếp việc cần làm hôm nay:`
+                          : 'Tuần này chưa có Kịch bản Tuần niêm phong từ Yumeko — Sumi tổng hợp trực tiếp từ Hộp số Thị trường & Danh mục thật:'}
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] m-0">
+                        <li>
+                          <strong>Trần đi vốn:</strong> Tối đa <strong>{gearbox.slotLabel}</strong>{' '}
+                          (1 Slot = 12.5% NAV · Trần 20% NAV/mã).
+                        </li>
+                        <li>
+                          <strong>Ưu tiên Danh mục thật:</strong>{' '}
+                          {shield?.synced ? (
+                            <span className="tabular-nums">
+                              🔴 Gãy SL: <strong>{holdingTierCounts[1]}</strong> · 🟠 Quá trần 20%:{' '}
+                              <strong>{holdingTierCounts[2]}</strong> · 🟢 Khóa lãi:{' '}
+                              <strong>{holdingTierCounts[3]}</strong>
+                            </span>
+                          ) : (
+                            <span>Mở thẻ Danh Mục Thật để đồng bộ vị thế Read-Only.</span>
+                          )}
+                        </li>
+                        <li>
+                          <strong>Cam kết tránh tật số 1:</strong>{' '}
+                          <strong style={{ color: 'var(--tv-down-text)' }}>
+                            {chk?.topMistakeCode ?? topMistakeShort}
+                          </strong>
+                          {fp?.topMistakes[0]?.titleVi ? ` (${fp.topMistakes[0].titleVi})` : ''}
+                        </li>
+                      </ul>
+                    </div>
+                  )}
 
-                <div className="flex items-center justify-between text-[9.5px] pt-0.5 opacity-85">
-                  <label className="flex items-center gap-1 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(routine?.prefs.macosNotificationsEnabled ?? true)}
-                      onChange={(e) =>
-                        void api
-                          .companionUpdateRoutinePrefs({ macosNotificationsEnabled: e.target.checked })
-                          .then(() => refreshCompanionData(false))
-                      }
-                    />
-                    <span>Thông báo macOS</span>
-                  </label>
-                  <label className="flex items-center gap-1 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(routine?.prefs.telegramNotificationsEnabled)}
-                      onChange={(e) =>
-                        void api
-                          .companionUpdateRoutinePrefs({
-                            telegramNotificationsEnabled: e.target.checked,
-                          })
-                          .then(() => refreshCompanionData(false))
-                      }
-                    />
-                    <span>Gửi kèm Telegram cá nhân</span>
-                  </label>
+                  {/* BLOCK 3: Direct TradePlanner CTA + Collapsible Routine / Reflection / Reminders Footer */}
+                  <button
+                    type="button"
+                    data-testid="planning-card-open-trade-planner-btn"
+                    onClick={() => openTradePlanner({ ticker: mainPane?.ticker })}
+                    className="w-full py-1.5 px-3 rounded text-[11.5px] font-bold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <Target className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      🎯 Lập Kế Hoạch Lệnh &amp; Kiểm Tra Gác Cổng (@{mainPaneShortSym})
+                    </span>
+                  </button>
+
+                  <details
+                    data-testid="planning-routine-footer-details"
+                    open={routineFooterOpen}
+                    onToggle={(e) => setRoutineFooterOpen(e.currentTarget.open)}
+                    className="rounded p-2 text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <summary className="font-semibold cursor-pointer select-none flex items-center justify-between gap-2">
+                      <span>
+                        ✓ Kỷ luật hôm nay: {chk?.completedStepsCount ?? 0}/
+                        {chk?.totalRequiredSteps ?? 3} bước · 🔥 Chuỗi {streakDays} ngày
+                      </span>
+                      <span style={{ color: 'var(--tv-text-secondary)' }}>
+                        Checklist &amp; Hẹn giờ ({routine?.pendingReminders?.length ?? 0})
+                      </span>
+                    </summary>
+
+                    <div className="mt-2 space-y-2 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                      <div className="space-y-1">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(chk?.step1Macro9ballDone)}
+                            onChange={() => void handleToggleChecklistStep('step1')}
+                          />
+                          <span>
+                            1. Đã xem hộp số thị trường ({gearbox.shortSlot} · 9 Bóng{' '}
+                            {routine?.nineBallCeilingCode ?? '2/3'})
+                          </span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(chk?.step2PortfolioSlDone)}
+                            onChange={() => void handleToggleChecklistStep('step2')}
+                          />
+                          <span>2. Đã rà mốc Stop-Loss Keylevel các mã trong Danh mục thật</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(chk?.step3TopMistakePledgeDone)}
+                            onChange={() => void handleToggleChecklistStep('step3')}
+                          />
+                          <span>
+                            3. Cam kết hôm nay tránh tật số 1:{' '}
+                            <strong className="text-[#F23645]">
+                              {chk?.topMistakeCode ?? topMistakeShort}
+                            </strong>
+                          </span>
+                        </label>
+                      </div>
+
+                      {(chk?.todayNewFillsCount ?? 0) > 0 && (
+                        <div
+                          className="p-2 rounded space-y-1.5"
+                          style={{
+                            backgroundColor: 'rgba(41, 98, 255, 0.1)',
+                            border: '1px solid rgba(41, 98, 255, 0.35)',
+                          }}
+                        >
+                          <div className="font-semibold text-[11px]">
+                            ⚡ Phản tư 5 giây ({chk?.todayNewFillsCount} lệnh khớp hôm nay):
+                          </div>
+                          <div className="grid grid-cols-3 gap-1">
+                            {[
+                              { code: 'A_PLANNED', label: 'A. Đúng kế hoạch' },
+                              { code: 'B_FOMO', label: 'B. Hơi vội FOMO' },
+                              { code: 'C_IMPULSE', label: 'C. Cảm tính' },
+                            ].map((opt) => (
+                              <button
+                                key={opt.code}
+                                type="button"
+                                onClick={() =>
+                                  void handleToggleChecklistStep('checkin_5s', opt.code)
+                                }
+                                className="py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
+                                style={{
+                                  backgroundColor:
+                                    chk?.eod5sChoice === opt.code
+                                      ? '#2962FF'
+                                      : 'var(--tv-bg-panel)',
+                                  color:
+                                    chk?.eod5sChoice === opt.code
+                                      ? '#FFFFFF'
+                                      : 'var(--tv-text-primary)',
+                                  borderColor: 'var(--tv-border)',
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {chk?.suggestedDojoReplay && (
+                        <div
+                          className="p-2 rounded flex items-center justify-between gap-2"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-elevated)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[11px] truncate">
+                              🥋 Bài tập 5 phút sửa tật {chk.suggestedDojoReplay.mistakeShortCode}
+                            </div>
+                            <div className="text-[11px] opacity-80 truncate">
+                              {chk.suggestedDojoReplay.promptVi}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              openLabTool('dojo_t2')
+                              void startRealCampaignDojoReplay(
+                                chk.suggestedDojoReplay!.canonicalTicker,
+                                chk.suggestedDojoReplay!.entryDate,
+                              )
+                            }}
+                            className="px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-1"
+                          >
+                            <Swords className="w-3 h-3" />
+                            <span>Tập ngay</span>
+                          </button>
+                        </div>
+                      )}
+
+                      <form onSubmit={(e) => void handleAddReminder(e)} className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          aria-label="Đặt lịch nhắc tự nhiên"
+                          value={reminderInput}
+                          onChange={(e) => setReminderInput(e.target.value)}
+                          placeholder="Đặt lịch tự nhiên: Sáng mai 08:45 nhắc kiểm tra FPT..."
+                          className="flex-1 px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          className="px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1"
+                        >
+                          <Bell className="w-3 h-3" />
+                          <span>Hẹn</span>
+                        </button>
+                      </form>
+
+                      {(routine?.pendingReminders ?? []).slice(0, 3).map((rem) => (
+                        <div
+                          key={rem.reminderId}
+                          className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded"
+                          style={{ backgroundColor: 'var(--tv-bg-elevated)' }}
+                        >
+                          <span className="truncate">
+                            ⏰ <strong>{rem.scheduledAtIct.slice(0, 16).replace('T', ' ')}</strong> ·{' '}
+                            {rem.title}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .companionDismissReminder(rem.reminderId)
+                                .then(() => refreshCompanionData(false))
+                            }
+                            className="bg-transparent border-0 cursor-pointer opacity-70 hover:opacity-100 text-[#F23645]"
+                            title="Xóa lời nhắc"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+
+                      <div className="flex items-center justify-between text-[11px] pt-0.5 opacity-85">
+                        <label className="flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(routine?.prefs.macosNotificationsEnabled ?? true)}
+                            onChange={(e) =>
+                              void api
+                                .companionUpdateRoutinePrefs({
+                                  macosNotificationsEnabled: e.target.checked,
+                                })
+                                .then(() => refreshCompanionData(false))
+                            }
+                          />
+                          <span>Thông báo macOS</span>
+                        </label>
+                        <label className="flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(routine?.prefs.telegramNotificationsEnabled)}
+                            onChange={(e) =>
+                              void api
+                                .companionUpdateRoutinePrefs({
+                                  telegramNotificationsEnabled: e.target.checked,
+                                })
+                                .then(() => refreshCompanionData(false))
+                            }
+                          />
+                          <span>Gửi kèm Telegram cá nhân</span>
+                        </label>
+                      </div>
+                    </div>
+                  </details>
                 </div>
-              </div>
+              )
             )}
 
             {/* CARD 2: REAL PORTFOLIO SHIELD */}
@@ -756,22 +1258,25 @@ export const CompanionHomePanel: React.FC = () => {
                           const tierMeta = resolveHoldingActionTierMeta(h, theme)
                           const hasLockedT2 = (h.lockedT2Qty ?? 0) > 0
                           return (
-                            <button
+                            <div
                               key={h.symbol}
-                              type="button"
                               title={`${tierMeta.fullLabelVi} — ${h.shieldNoteVi}`}
-                              onClick={() => {
-                                inspectRealCampaignOnChart(null)
-                                setActiveTicker(h.canonicalTicker, 'pane-0')
-                              }}
-                              className="w-full text-left p-2 rounded cursor-pointer flex items-center justify-between gap-2"
+                              className="w-full p-2 rounded flex items-center justify-between gap-2"
                               style={{
                                 backgroundColor: 'var(--tv-bg-panel)',
                                 border: `1px solid ${tierMeta.borderColor}`,
                                 color: 'var(--tv-text-primary)',
                               }}
                             >
-                              <div className="min-w-0 space-y-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  inspectRealCampaignOnChart(null)
+                                  setActiveTicker(h.canonicalTicker, 'pane-0')
+                                }}
+                                className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0 space-y-0.5"
+                                style={{ color: 'var(--tv-text-primary)' }}
+                              >
                                 <div className="font-bold text-[11.5px] flex items-center gap-1.5 flex-wrap">
                                   <span>{h.symbol}</span>
                                   <span
@@ -810,18 +1315,48 @@ export const CompanionHomePanel: React.FC = () => {
                                     </span>
                                   )}
                                 </div>
-                              </div>
-                              <div className="text-right shrink-0 tabular-nums">
-                                <div
-                                  className="font-bold text-[11.5px]"
-                                  style={{ color: h.unrealizedPnlPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
-                                >
-                                  {h.unrealizedPnlPct >= 0 ? '+' : ''}
-                                  {h.unrealizedPnlPct.toFixed(1)}%
+                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="text-right tabular-nums">
+                                  <div
+                                    className="font-bold text-[11.5px]"
+                                    style={{ color: h.unrealizedPnlPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                                  >
+                                    {h.unrealizedPnlPct >= 0 ? '+' : ''}
+                                    {h.unrealizedPnlPct.toFixed(1)}%
+                                  </div>
+                                  <div className="text-[11px] opacity-85">{fmtMillionVnd(h.unrealizedPnlVnd)}</div>
                                 </div>
-                                <div className="text-[11px] opacity-85">{fmtMillionVnd(h.unrealizedPnlVnd)}</div>
+                                <button
+                                  type="button"
+                                  data-testid={`holding-plan-order-${h.symbol}`}
+                                  onClick={() => {
+                                    inspectRealCampaignOnChart(null)
+                                    setActiveTicker(h.canonicalTicker, 'pane-0')
+                                    openTradePlanner({
+                                      ticker: h.canonicalTicker,
+                                      stopLoss:
+                                        h.stopLossKeylevelVnd &&
+                                        h.stopLossKeylevelVnd > 0 &&
+                                        (h.marketPriceVnd <= 0 ||
+                                          h.stopLossKeylevelVnd < h.marketPriceVnd)
+                                          ? h.stopLossKeylevelVnd
+                                          : undefined,
+                                    })
+                                  }}
+                                  className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
+                                  style={{
+                                    backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                                    borderColor: 'rgba(41, 98, 255, 0.45)',
+                                    color: 'var(--tv-accent-text)',
+                                  }}
+                                  title={`Lập kế hoạch lệnh & kiểm tra Gác cổng Deja-Vu cho ${h.symbol}`}
+                                >
+                                  <Target className="w-3 h-3 shrink-0" />
+                                  <span>Lập lệnh</span>
+                                </button>
                               </div>
-                            </button>
+                            </div>
                           )
                         })}
                       </div>
@@ -997,11 +1532,12 @@ export const CompanionHomePanel: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              openLabTool('dojo_t2')
                               void startRealCampaignDojoReplay(c.canonicalTicker, c.entryDate)
-                            }
-                            className="h-6 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-0.5"
-                            title="Đánh lại mù tình huống này trong Phòng Tập Dojo"
+                            }}
+                            className="h-6 px-1.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-0.5"
+                            title="Mở Không gian Luyện Tập & Lab để đánh lại mù tình huống này trong Phòng Tập Dojo"
                           >
                             <Play className="w-2.5 h-2.5" />
                             <span>🥋 Dojo</span>

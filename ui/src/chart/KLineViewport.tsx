@@ -557,6 +557,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
@@ -3273,6 +3274,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
                             ? buyEv.signalBarTsMs
                             : null
+                        openLabTool('dojo_t2')
                         void startCampaignDojoBlindDrill(camp, sigTs)
                       }}
                       className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer active:scale-[0.97]"
@@ -3403,12 +3405,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      openLabTool('dojo_t2')
                       void startRealCampaignDojoReplay(
                         inspectedRealCampaign.canonicalTicker,
                         inspectedRealCampaign.entryDate,
                       )
-                    }
+                    }}
                     className="px-2 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                   >
                     🥋 Đánh Lại Trong Dojo

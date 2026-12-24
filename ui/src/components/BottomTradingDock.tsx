@@ -1,16 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Briefcase, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, FlaskConical, History, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Briefcase, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { BottomDockTab } from '../types/market'
-import { AutonomousInspectorTab } from './dock/AutonomousInspectorTab'
-import { ForwardScorecardTab } from './dock/ForwardScorecardTab'
 import { MarketBreadthRrgTab } from './dock/MarketBreadthRrgTab'
 import { PaperBrokerTab } from './dock/PaperBrokerTab'
 import { RealPortfolioAndForensicsTab } from './dock/RealPortfolioAndForensicsTab'
 import { StockScreenerTab } from './dock/StockScreenerTab'
-import { StrategyTesterTab } from './dock/StrategyTesterTab'
 
-const DOCK_TABS: Array<{
+const LIVE_DOCK_TABS: Array<{
   id: BottomDockTab
   label: string
   fullTitle: string
@@ -18,57 +15,49 @@ const DOCK_TABS: Array<{
 }> = [
   {
     id: 'real_portfolio',
-    label: 'Danh Mục Thật',
-    fullTitle: 'Danh Mục Thật & Giải Phẫu 2021–2026',
+    label: 'Danh Mục & 141 Chiến Dịch',
+    fullTitle: 'Danh Mục Thật & Giải Phẫu 2021–2026 (141 Chiến Dịch)',
     Icon: ShieldCheck,
-  },
-  {
-    id: 'paper',
-    label: 'Giả Lập T+2',
-    fullTitle: 'Giao dịch Giả lập (VN T+2)',
-    Icon: Briefcase,
-  },
-  {
-    id: 'strategy',
-    label: 'Kiểm Định WFO',
-    fullTitle: 'Kiểm định Chiến lược QMV (WFO / MC)',
-    Icon: FlaskConical,
   },
   {
     id: 'screener',
     label: 'Bộ Lọc QMV',
-    fullTitle: 'Bộ lọc Kỹ thuật QMV (Screener)',
+    fullTitle: 'Bộ lọc Kỹ thuật QMV (Screener 2 Bước)',
     Icon: Radar,
   },
   {
     id: 'breadth',
-    label: 'Bản Đồ RRG',
-    fullTitle: 'Thị trường & RRG (Heatmap)',
+    label: 'Bản Đồ Ngành RRG',
+    fullTitle: 'Thị trường & Bản đồ Xoay tua Ngành RRG (Heatmap)',
     Icon: Compass,
   },
-  {
-    id: 'scorecard',
-    label: 'Sổ Tiền Kiểm',
-    fullTitle: 'Sổ Tiền Kiểm (SHA-256)',
-    Icon: ShieldCheck,
-  },
-  {
-    id: 'autonomous',
-    label: 'Khảo Nghiệm 16N',
-    fullTitle: 'Đài Khảo Nghiệm 16 Năm (2010–2026)',
-    Icon: History,
-  },
 ]
+
+const REPLAY_PAPER_TAB = {
+  id: 'paper' as BottomDockTab,
+  label: 'Sổ Lệnh Tập Replay T+2',
+  fullTitle: 'Sổ Lệnh Tập Replay T+2 (Chỉ hiện khi đang bật tua lịch sử)',
+  Icon: Briefcase,
+}
 
 export const BottomTradingDock: React.FC = () => {
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
   const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
   const bottomDockHeight = useWorkspaceStore((s) => s.bottomDockHeight)
   const bottomDockTab = useWorkspaceStore((s) => s.bottomDockTab)
+  const replayActive = useWorkspaceStore((s) => Boolean(s.replay?.active))
 
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockMaximized = useWorkspaceStore((s) => s.setBottomDockMaximized)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
+
+  const dockTabs = useMemo(
+    () => (replayActive ? [...LIVE_DOCK_TABS, REPLAY_PAPER_TAB] : LIVE_DOCK_TABS),
+    [replayActive],
+  )
+  const effectiveDockTab: BottomDockTab = dockTabs.some((t) => t.id === bottomDockTab)
+    ? bottomDockTab
+    : 'real_portfolio'
 
   const tabListRef = useRef<HTMLDivElement | null>(null)
   const [hasScrollLeft, setHasScrollLeft] = useState(false)
@@ -138,14 +127,14 @@ export const BottomTradingDock: React.FC = () => {
             onKeyDown={(e) => {
               if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
               e.preventDefault()
-              const idx = DOCK_TABS.findIndex((t) => t.id === bottomDockTab)
+              const idx = dockTabs.findIndex((t) => t.id === effectiveDockTab)
               const nextIdx =
                 e.key === 'Home'
                   ? 0
                   : e.key === 'End'
-                    ? DOCK_TABS.length - 1
-                    : (idx + (e.key === 'ArrowRight' ? 1 : -1) + DOCK_TABS.length) % DOCK_TABS.length
-              const nextTab = DOCK_TABS[nextIdx]
+                    ? dockTabs.length - 1
+                    : (idx + (e.key === 'ArrowRight' ? 1 : -1) + dockTabs.length) % dockTabs.length
+              const nextTab = dockTabs[nextIdx]
               if (!nextTab) return
               setBottomDockTab(nextTab.id)
               if (typeof document !== 'undefined') {
@@ -155,16 +144,16 @@ export const BottomTradingDock: React.FC = () => {
               }
             }}
           >
-            {DOCK_TABS.map(({ id, label, fullTitle, Icon }) => (
+            {dockTabs.map(({ id, label, fullTitle, Icon }) => (
               <button
                 key={id}
                 type="button"
                 role="tab"
                 id={`dock-tab-${id}`}
                 title={fullTitle}
-                tabIndex={bottomDockTab === id ? 0 : -1}
-                aria-selected={bottomDockOpen && bottomDockTab === id}
-                className="tv-tab !px-2 !gap-1 text-[11.5px] shrink-0"
+                tabIndex={effectiveDockTab === id ? 0 : -1}
+                aria-selected={bottomDockOpen && effectiveDockTab === id}
+                className="tv-tab !px-2.5 !gap-1 text-[11.5px] shrink-0"
                 onClick={(e) => {
                   setBottomDockTab(id)
                   e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -232,14 +221,11 @@ export const BottomTradingDock: React.FC = () => {
 
       {/* Active Tab Panel */}
       {bottomDockOpen && (
-        <div role="tabpanel" aria-labelledby={`dock-tab-${bottomDockTab}`} className="flex-1 min-h-0 overflow-hidden">
-          {bottomDockTab === 'real_portfolio' && <RealPortfolioAndForensicsTab />}
-          {bottomDockTab === 'paper' && <PaperBrokerTab />}
-          {bottomDockTab === 'strategy' && <StrategyTesterTab />}
-          {bottomDockTab === 'screener' && <StockScreenerTab />}
-          {bottomDockTab === 'breadth' && <MarketBreadthRrgTab />}
-          {bottomDockTab === 'scorecard' && <ForwardScorecardTab />}
-          {bottomDockTab === 'autonomous' && <AutonomousInspectorTab />}
+        <div role="tabpanel" aria-labelledby={`dock-tab-${effectiveDockTab}`} className="flex-1 min-h-0 overflow-hidden">
+          {effectiveDockTab === 'real_portfolio' && <RealPortfolioAndForensicsTab />}
+          {effectiveDockTab === 'paper' && <PaperBrokerTab />}
+          {effectiveDockTab === 'screener' && <StockScreenerTab />}
+          {effectiveDockTab === 'breadth' && <MarketBreadthRrgTab />}
         </div>
       )}
     </section>

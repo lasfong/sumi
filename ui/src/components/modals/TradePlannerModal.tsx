@@ -6,6 +6,7 @@ import type {
   CompanionRoutineStatusDto,
   PreTradeDejaVuGuardVerdictDto,
   PreTradeGuardQueryDto,
+  RealHoldingShieldItemDto,
   RealPortfolioShieldReportDto,
   TradePlanResponseDto,
 } from '../../types/market'
@@ -151,15 +152,148 @@ export function resolveTradePlannerHydrationDefaults(params: {
     ? snapDeriv(ent * (side === 'SHORT' ? 0.982 : 1.018))
     : fmtDefaultLevel(ent * (side === 'SHORT' ? 0.90 : 1.15))
 
+  const validDraftSl =
+    typeof draft?.stopLoss === 'number' &&
+    Number.isFinite(draft.stopLoss) &&
+    draft.stopLoss > 0 &&
+    (side === 'SHORT' ? draft.stopLoss > ent : draft.stopLoss < ent)
+      ? draft.stopLoss
+      : null
+  const validDraftTp =
+    typeof draft?.targetPrice === 'number' &&
+    Number.isFinite(draft.targetPrice) &&
+    draft.targetPrice > 0 &&
+    (side === 'SHORT' ? draft.targetPrice < ent : draft.targetPrice > ent)
+      ? draft.targetPrice
+      : null
+
   return {
     side,
     equity: String(Math.round(baseEq)),
     availableCash: String(Math.max(0, Math.round(baseCash))),
     maxPosPct: '12.5',
     entryPrice: String(ent),
-    stopLoss: String(draft?.stopLoss ?? defaultSl),
-    targetPrice: String(draft?.targetPrice ?? defaultTp),
+    stopLoss: String(validDraftSl ?? defaultSl),
+    targetPrice: String(validDraftTp ?? defaultTp),
     isVn30Futures: isDeriv,
+  }
+}
+
+export interface RealHoldingTrimTicketDto {
+  tierKind: 'BREACH_SL' | 'OVERWEIGHT_TRIM' | 'PROFIT_LOCK' | 'HOLD'
+  headlineVi: string
+  recommendedSellShares: number
+  sellableQty: number
+  lockedT2Qty: number
+  estimatedProceedsVnd: number
+  targetWeightPctAfterTrim: number
+  guidanceVi: string
+}
+
+export function computeRealHoldingTrimPlanVi(
+  holding: RealHoldingShieldItemDto,
+  navVnd: number,
+  maxSymbolAllocationPct = 20,
+): RealHoldingTrimTicketDto {
+  const safeNav = Math.max(1, navVnd)
+  const px = Math.max(0, holding.marketPriceVnd)
+  const totalQty = Math.max(0, Math.floor(holding.quantity))
+  const sellableQty = Math.max(
+    0,
+    Math.min(totalQty, Math.floor(holding.sellableQty ?? holding.quantity)),
+  )
+  const lockedT2Qty = Math.max(0, Math.floor(holding.lockedT2Qty ?? totalQty - sellableQty))
+  const lotFloor = (q: number) => Math.max(0, Math.floor(q / 100) * 100)
+  const lotCeilClamped = (q: number, cap: number) => {
+    const capLot = lotFloor(cap)
+    if (capLot <= 0) return cap
+    return Math.min(capLot, Math.max(100, Math.ceil(Math.max(0, q) / 100) * 100))
+  }
+
+  const slBreached =
+    holding.actionTier === 'ACTION_BREACH_SL' ||
+    holding.shieldStance === 'VI_PHAM_CHAN_LAI' ||
+    holding.shieldStance === 'VI_PHAM_SL_CAT_1_2' ||
+    Boolean(
+      holding.stopLossKeylevelVnd &&
+        holding.stopLossKeylevelVnd > 0 &&
+        px > 0 &&
+        px <= holding.stopLossKeylevelVnd &&
+        sellableQty > 0,
+    )
+
+  if (slBreached) {
+    const sellQty = lotFloor(sellableQty) || sellableQty
+    const remValue = Math.max(0, totalQty - sellQty) * px
+    return {
+      tierKind: 'BREACH_SL',
+      headlineVi: '🔴 Tầng 1 · Gãy SL Keylevel — Phiếu Hạ Tỷ Trọng / Thoát Vị Thế',
+      recommendedSellShares: sellQty,
+      sellableQty,
+      lockedT2Qty,
+      estimatedProceedsVnd: sellQty * px,
+      targetWeightPctAfterTrim: (remValue / safeNav) * 100,
+      guidanceVi:
+        sellQty > 0
+          ? `Thị giá (${Math.round(px).toLocaleString('en-US')}đ) đã vi phạm SL Keylevel (${Math.round(holding.stopLossKeylevelVnd ?? 0).toLocaleString('en-US')}đ) — ưu tiên bán hạ ngay ${sellQty.toLocaleString('en-US')} CP khả dụng, tuyệt đối không mua nhồi.`
+          : `Đang vướng ${lockedT2Qty.toLocaleString('en-US')} CP chờ về T+2.5 (0 CP khả dụng) — theo dõi mốc mở khóa T+2.5 hoặc phòng vệ VN30F1M.`,
+    }
+  }
+
+  const capPct = Math.max(5, maxSymbolAllocationPct)
+  const isOverweight =
+    holding.actionTier === 'ACTION_OVERWEIGHT_TRIM' ||
+    holding.exceedsMaxWeightCap ||
+    holding.navWeightPct > capPct + 0.05
+  if (isOverweight) {
+    const excessVnd = Math.max(0, holding.marketValueVnd - safeNav * (capPct / 100))
+    const rawTrim = px > 0 ? excessVnd / px : 0
+    const sellQty = sellableQty > 0 ? lotCeilClamped(rawTrim, sellableQty) : 0
+    const remValue = Math.max(0, totalQty - sellQty) * px
+    return {
+      tierKind: 'OVERWEIGHT_TRIM',
+      headlineVi: `🟠 Tầng 2 · Vượt Trần ${Math.round(capPct)}% NAV — Phiếu Hạ Tỷ Trọng Về Chuẩn`,
+      recommendedSellShares: sellQty,
+      sellableQty,
+      lockedT2Qty,
+      estimatedProceedsVnd: sellQty * px,
+      targetWeightPctAfterTrim: (remValue / safeNav) * 100,
+      guidanceVi:
+        sellQty > 0
+          ? `Tỷ trọng hiện tại ${holding.navWeightPct.toFixed(1)}% NAV vượt trần ${Math.round(capPct)}% — tỉa bớt ${sellQty.toLocaleString('en-US')} CP để đưa tỷ trọng về ${((remValue / safeNav) * 100).toFixed(1)}% NAV.`
+          : `Vị thế vượt trần ${Math.round(capPct)}% NAV nhưng toàn bộ ${lockedT2Qty.toLocaleString('en-US')} CP đang chờ T+2.5.`,
+    }
+  }
+
+  const isProfitLock =
+    holding.actionTier === 'ACTION_PROFIT_LOCK' || holding.shieldStance === 'CHOT_50_KHOA_LAI'
+  if (isProfitLock) {
+    const sellQty = lotFloor(sellableQty * 0.5)
+    const remValue = Math.max(0, totalQty - sellQty) * px
+    return {
+      tierKind: 'PROFIT_LOCK',
+      headlineVi: '🟢 Tầng 3 · Đạt Vùng Khóa Lãi — Phiếu Chốt 50% & Dời SL Hòa Vốn',
+      recommendedSellShares: sellQty,
+      sellableQty,
+      lockedT2Qty,
+      estimatedProceedsVnd: sellQty * px,
+      targetWeightPctAfterTrim: (remValue / safeNav) * 100,
+      guidanceVi:
+        sellQty > 0
+          ? `Đang lãi +${holding.unrealizedPnlPct.toFixed(1)}% — khuyến nghị chốt khóa lãi 50% (${sellQty.toLocaleString('en-US')} CP) và nâng điểm chặn lãi lô còn lại lên trên giá vốn.`
+          : 'Đang đạt vùng khóa lãi — sẵn sàng chốt 50% ngay khi cổ phiếu về tài khoản T+2.5.',
+    }
+  }
+
+  return {
+    tierKind: 'HOLD',
+    headlineVi: '🔵 Vị Thế Đang Nắm Giữ Trong Danh Mục Thật',
+    recommendedSellShares: 0,
+    sellableQty,
+    lockedT2Qty,
+    estimatedProceedsVnd: 0,
+    targetWeightPctAfterTrim: holding.navWeightPct,
+    guidanceVi: holding.shieldNoteVi,
   }
 }
 
@@ -516,8 +650,88 @@ export const TradePlannerModal: React.FC = () => {
   // 0ms stale-ticker firewall: never flash previous ticker's sizing or Deja-Vu verdict during 120ms debounce!
   const activePlan =
     plan && plan.ticker.trim().toUpperCase() === ticker.trim().toUpperCase() ? plan : null
-  const activeDejaVu =
+  const rawDejaVu =
     dejaVuVerdict && isSameBareSymbol(dejaVuVerdict.symbol, ticker) ? dejaVuVerdict : null
+
+  const activeRealHolding =
+    realShield?.holdings.find((h) => isSameBareSymbol(h.symbol, ticker) && h.quantity > 0) ?? null
+  const realHoldingTrimTicket =
+    activeRealHolding && realShield
+      ? computeRealHoldingTrimPlanVi(
+          activeRealHolding,
+          realShield.navVnd,
+          realShield.maxSymbolAllocationPct,
+        )
+      : null
+  const isAveragingDownLosingHolding = Boolean(
+    !isBlindUnrevealed &&
+      side === 'LONG' &&
+      activeRealHolding &&
+      (activeRealHolding.unrealizedPnlPct < -0.5 ||
+        realHoldingTrimTicket?.tierKind === 'BREACH_SL'),
+  )
+  const activeDejaVu: PreTradeDejaVuGuardVerdictDto | null = (() => {
+    if (!isAveragingDownLosingHolding || !activeRealHolding) {
+      return rawDejaVu
+    }
+    const avgDownWarningVi = `Vị thế thật \`${activeRealHolding.symbol}\` đang ở trạng thái ${activeRealHolding.unrealizedPnlPct.toFixed(1)}%${realHoldingTrimTicket?.tierKind === 'BREACH_SL' ? ' (đã vi phạm SL Keylevel)' : ''} — CẤM mua nhồi bình quân giá xuống (Cưa chân bàn)!`
+    if (!rawDejaVu) {
+      return {
+        symbol: activeRealHolding.symbol,
+        canonicalTicker: activeRealHolding.canonicalTicker,
+        asOf: realShield?.asOf ?? '',
+        passedClean: false,
+        severity: 'HARD_VETO',
+        currentSymbolWeightPct: activeRealHolding.navWeightPct,
+        projectedSymbolWeightPct: activeRealHolding.navWeightPct + Number(maxPosPct || 12.5),
+        maxSymbolAllocationPct: realShield?.maxSymbolAllocationPct ?? 20,
+        openHoldingsCount: realShield?.holdings.length ?? 1,
+        nineBallMaxHoldings: 6,
+        triggeredWarnings: [
+          {
+            mistakeCode: 'M03_AVERAGING_DOWN_LOSER',
+            shortCode: 'M03',
+            titleVi: 'Bình quân giá xuống mã đang lỗ',
+            historicalOccurrences: 1,
+            historicalLosses: 1,
+            historicalDamageVnd: Math.abs(Math.min(0, activeRealHolding.unrealizedPnlVnd)),
+            recentExampleSymbol: activeRealHolding.symbol,
+            recentExampleDate: realShield?.asOf ?? null,
+            warningMessageVi: avgDownWarningVi,
+          },
+        ],
+        matchedSymbolPastLosses: [],
+        recommendedWaitPriceVnd: null,
+        bannerMarkdownVi: `⛔ **[M03] HARD_VETO:** ${avgDownWarningVi}`,
+      }
+    }
+    if (rawDejaVu.severity === 'HARD_VETO' && rawDejaVu.triggeredWarnings.some((w) => w.shortCode === 'M03')) {
+      return rawDejaVu
+    }
+    const extraWarn = rawDejaVu.triggeredWarnings.some((w) => w.shortCode === 'M03')
+      ? rawDejaVu.triggeredWarnings
+      : [
+          {
+            mistakeCode: 'M03_AVERAGING_DOWN_LOSER',
+            shortCode: 'M03',
+            titleVi: 'Bình quân giá xuống mã đang lỗ',
+            historicalOccurrences: 1,
+            historicalLosses: 1,
+            historicalDamageVnd: Math.abs(Math.min(0, activeRealHolding.unrealizedPnlVnd)),
+            recentExampleSymbol: activeRealHolding.symbol,
+            recentExampleDate: realShield?.asOf ?? null,
+            warningMessageVi: avgDownWarningVi,
+          },
+          ...rawDejaVu.triggeredWarnings,
+        ]
+    return {
+      ...rawDejaVu,
+      passedClean: false,
+      severity: 'HARD_VETO',
+      triggeredWarnings: extraWarn,
+      bannerMarkdownVi: `⛔ **[M03] HARD_VETO:** ${avgDownWarningVi}\n\n${rawDejaVu.bannerMarkdownVi}`,
+    }
+  })()
 
   const isVn30Futures =
     !isBlindUnrevealed &&
@@ -544,9 +758,18 @@ export const TradePlannerModal: React.FC = () => {
     requiredCashNow > 0 ? Math.min(100, Math.max(0, (numericCash / requiredCashNow) * 100)) : 100
   const sendBlockedByCashShortfall =
     !replay?.active && !allowSimulatedOverCash && cashShortfallVnd > 0
+  const sendBlockedByAveragingDownVeto =
+    !replay?.active && !allowSimulatedOverCash && isAveragingDownLosingHolding
 
   const handleSendToPaperBroker = async () => {
-    if (!activePlan || activePlan.plannedQuantity <= 0 || sendBlockedByCashShortfall) return
+    if (
+      !activePlan ||
+      activePlan.plannedQuantity <= 0 ||
+      sendBlockedByCashShortfall ||
+      sendBlockedByAveragingDownVeto
+    ) {
+      return
+    }
     setSubmitting(true)
     try {
       const updated = await api.brokerSubmitOrder({
@@ -585,7 +808,8 @@ export const TradePlannerModal: React.FC = () => {
       !activePlan ||
       !activePlan.trancheTickets ||
       activePlan.trancheTickets.length === 0 ||
-      sendBlockedByCashShortfall
+      sendBlockedByCashShortfall ||
+      sendBlockedByAveragingDownVeto
     ) {
       return
     }
@@ -898,6 +1122,69 @@ export const TradePlannerModal: React.FC = () => {
             >
               Áp lại vốn thật (1 Slot 12.5%)
             </button>
+          </div>
+        )}
+
+        {/* Existing Real Holding Position-Reduction / Trim Calculator (`Tầng 1 Gãy SL` / `Tầng 2 Quá trần 20%` / `Tầng 3 Khóa lãi`) */}
+        {activeRealHolding && realHoldingTrimTicket && (
+          <div
+            data-testid="real-holding-trim-ticket"
+            className="p-2.5 rounded space-y-1.5 text-[11px] tabular-nums"
+            style={{
+              backgroundColor:
+                realHoldingTrimTicket.tierKind === 'BREACH_SL'
+                  ? 'color-mix(in srgb, var(--tv-down) 12%, var(--tv-bg-elevated))'
+                  : realHoldingTrimTicket.tierKind === 'OVERWEIGHT_TRIM'
+                    ? 'color-mix(in srgb, var(--tv-warn-text) 12%, var(--tv-bg-elevated))'
+                    : realHoldingTrimTicket.tierKind === 'PROFIT_LOCK'
+                      ? 'color-mix(in srgb, var(--tv-up) 10%, var(--tv-bg-elevated))'
+                      : 'var(--tv-bg-elevated)',
+              border: `1px solid ${
+                realHoldingTrimTicket.tierKind === 'BREACH_SL'
+                  ? 'color-mix(in srgb, var(--tv-down) 45%, var(--tv-border))'
+                  : realHoldingTrimTicket.tierKind === 'OVERWEIGHT_TRIM'
+                    ? 'color-mix(in srgb, var(--tv-warn-text) 45%, var(--tv-border))'
+                    : realHoldingTrimTicket.tierKind === 'PROFIT_LOCK'
+                      ? 'color-mix(in srgb, var(--tv-up) 40%, var(--tv-border))'
+                      : 'var(--tv-border)'
+              }`,
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-[11.5px]">{realHoldingTrimTicket.headlineVi}</strong>
+              <span>
+                Đang giữ: <strong>{activeRealHolding.quantity.toLocaleString('en-US')} CP</strong> (
+                {activeRealHolding.navWeightPct.toFixed(1)}% NAV · Khả dụng{' '}
+                <strong>{realHoldingTrimTicket.sellableQty.toLocaleString('en-US')}</strong>
+                {realHoldingTrimTicket.lockedT2Qty > 0
+                  ? ` / Chờ T+2.5: ${realHoldingTrimTicket.lockedT2Qty.toLocaleString('en-US')}`
+                  : ''}
+                )
+              </span>
+            </div>
+            <div style={{ color: 'var(--tv-text-secondary)' }}>
+              {realHoldingTrimTicket.guidanceVi}
+            </div>
+            {realHoldingTrimTicket.recommendedSellShares > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 font-semibold">
+                <span>
+                  Khối lượng cần bán hạ hôm nay:{' '}
+                  <strong
+                    data-testid="real-holding-recommended-sell-shares"
+                    style={{
+                      color:
+                        realHoldingTrimTicket.tierKind === 'PROFIT_LOCK'
+                          ? 'var(--tv-up-text)'
+                          : 'var(--tv-down-text)',
+                    }}
+                  >
+                    {realHoldingTrimTicket.recommendedSellShares.toLocaleString('en-US')} CP
+                  </strong>{' '}
+                  (Thu về ~{fmtMoney(realHoldingTrimTicket.estimatedProceedsVnd, true)} · Tỷ trọng sau hạ:{' '}
+                  {realHoldingTrimTicket.targetWeightPctAfterTrim.toFixed(1)}% NAV)
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -1233,7 +1520,8 @@ export const TradePlannerModal: React.FC = () => {
                           activePlan.plannedQuantity <= 0 ||
                           activePlan.netRMultiple <= 1 ||
                           submitting ||
-                          sendBlockedByCashShortfall
+                          sendBlockedByCashShortfall ||
+                          sendBlockedByAveragingDownVeto
                         }
                         onClick={() => void handleSendThreeTranches()}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#047857] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
@@ -1282,13 +1570,16 @@ export const TradePlannerModal: React.FC = () => {
             activePlan.plannedQuantity <= 0 ||
             activePlan.netRMultiple <= 1 ||
             submitting ||
-            sendBlockedByCashShortfall
+            sendBlockedByCashShortfall ||
+            sendBlockedByAveragingDownVeto
           }
           onClick={() => void handleSendToPaperBroker()}
           title={
-            sendBlockedByCashShortfall
-              ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
-              : undefined
+            sendBlockedByAveragingDownVeto
+              ? 'HARD_VETO [M03]: Vị thế thật đang lỗ / gãy SL — hệ thống khóa mua nhồi bình quân giá xuống!'
+              : sendBlockedByCashShortfall
+                ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
+                : undefined
           }
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
         >

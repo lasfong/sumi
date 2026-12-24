@@ -35,6 +35,7 @@ import {
   SlidersHorizontal,
   Square,
   Sun,
+  Target,
   Trash2,
   Upload,
   Wifi,
@@ -97,6 +98,7 @@ export const TopHeader: React.FC = () => {
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
 
   const openSymbolSearch = useWorkspaceStore((s) => s.openSymbolSearch)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setTimezoneMode = useWorkspaceStore((s) => s.setTimezoneMode)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const setActiveInterval = useWorkspaceStore((s) => s.setActiveInterval)
@@ -140,7 +142,7 @@ export const TopHeader: React.FC = () => {
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
 
   const activePane =
-    (uiMode === 'companion' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
+    (uiMode !== 'pro' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
   const activeCompares = compareTickersBySlot[activePane.slotId] ?? []
   const [openMenu, setOpenMenu] = useState<
     'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | null
@@ -211,10 +213,10 @@ export const TopHeader: React.FC = () => {
     >
       {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
       <div className="flex items-center gap-0.5 shrink-0 pr-1">
-        {/* Sumi v3.4.0 Dual-Mode Segmented Switch (`🧭 Đồng Hành` ↔ `📈 Chuyên Sâu`) */}
+        {/* Sumi v4.4.0 3-Workspace Segmented Switch (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) */}
         <div
-          role="group"
-          aria-label="Chế độ giao diện Sumi"
+          role="tablist"
+          aria-label="3 Không gian làm việc Sumi v4.4"
           className="inline-flex items-center rounded p-0.5 mr-1 shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-chart)',
@@ -223,29 +225,48 @@ export const TopHeader: React.FC = () => {
         >
           <button
             type="button"
+            role="tab"
+            aria-selected={uiMode === 'companion'}
             onClick={() => setUiMode('companion')}
             data-testid="mode-switch-companion"
-            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'companion' ? '#089981' : 'transparent',
               color: uiMode === 'companion' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Chế độ Đồng Hành Hàng Ngày (15 phút/ngày: Sumi Agent + Danh mục thật + Gương sai lầm + 1 Biểu đồ sạch)"
+            title="Không gian 1 — Hôm Nay (15 phút/ngày: Kế hoạch & Hộp số Slot + Danh mục thật + Kỷ luật + Sumi AI + Biểu đồ sạch)"
           >
-            🧭 Đồng Hành
+            🧭 Hôm Nay
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={uiMode === 'pro'}
             onClick={() => setUiMode('pro')}
             data-testid="mode-switch-pro"
-            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
               color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Chế độ Supercharts Chuyên Sâu (Đa biểu đồ, 41 chỉ báo, 43 công cụ vẽ, Screener & Kiểm thử WFO)"
+            title="Không gian 2 — Phân Tích & Lọc Mã (Đa biểu đồ Supercharts, 41 chỉ báo, 43 công cụ vẽ, Bộ lọc QMV & Bản đồ RRG)"
           >
-            📈 Chuyên Sâu
+            📈 Phân Tích &amp; Lọc Mã
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={uiMode === 'lab'}
+            onClick={() => setUiMode('lab')}
+            data-testid="mode-switch-lab"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            style={{
+              backgroundColor: uiMode === 'lab' ? '#7E22CE' : 'transparent',
+              color: uiMode === 'lab' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+            }}
+            title="Không gian 3 — Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Lệnh Thật vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
+          >
+            🧪 Luyện Tập &amp; Lab
           </button>
         </div>
 
@@ -860,8 +881,25 @@ export const TopHeader: React.FC = () => {
         </div>
       </div>
 
-      {/* Right Cluster: Ask Yumeko AI + Multi-Chart Layout + Saved Layouts + Online/Offline + Export + Theme + Panel Toggles */}
+      {/* Right Cluster: Direct Trade Planner + Ask Yumeko AI + Layout + Data & Backup + Guides + Theme + Panel Toggles */}
       <div className="flex items-center gap-0.5 shrink-0 pl-1">
+        {/* Direct 1-Click Trade Planner & Deja-Vu Gate (`🎯 Lập Lệnh`) */}
+        <button
+          type="button"
+          data-testid="topheader-open-trade-planner-btn"
+          className="tv-btn px-2 text-[11.5px] font-bold"
+          style={{
+            backgroundColor: 'rgba(41, 98, 255, 0.16)',
+            color: 'var(--tv-accent-text)',
+            border: '1px solid rgba(41, 98, 255, 0.45)',
+          }}
+          onClick={() => openTradePlanner({ ticker: activePane.ticker })}
+          title={`Lập kế hoạch đi vốn 1 Slot (12.5% NAV · Lô 100 · R:R) & Kiểm tra Gác cổng Deja-Vu cho ${effectiveHeaderTicker}`}
+        >
+          <Target className="w-3.5 h-3.5 shrink-0 text-[#2962FF]" />
+          <span className="whitespace-nowrap">Lập Lệnh</span>
+        </button>
+
         {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms; locked in Blind Drill) */}
         <button
           type="button"
@@ -962,7 +1000,7 @@ export const TopHeader: React.FC = () => {
             </div>
             <div className="tv-divider-v" />
           </>
-        ) : (
+        ) : uiMode === 'pro' ? (
           <>
         {/* Multi-Chart Layout Menu (1 / 2v / 2h / 4 + Sync) */}
         <div className="relative">
@@ -1152,7 +1190,7 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
           </>
-        )}
+        ) : null}
 
         {/* Export PNG */}
         <button

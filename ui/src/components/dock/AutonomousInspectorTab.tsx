@@ -384,6 +384,7 @@ export const AutonomousInspectorTab: React.FC = () => {
     (s) => s.handoffArmedOrderToPaperBroker,
   )
   const startCampaignDojoBlindDrill = useWorkspaceStore((s) => s.startCampaignDojoBlindDrill)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
@@ -627,9 +628,10 @@ export const AutonomousInspectorTab: React.FC = () => {
         buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
           ? buyEv.signalBarTsMs
           : null
+      openLabTool('dojo_t2')
       void startCampaignDojoBlindDrill(camp, sigTs)
     },
-    [eventsByCampaignId, startCampaignDojoBlindDrill],
+    [eventsByCampaignId, openLabTool, startCampaignDojoBlindDrill],
   )
 
   const dojoTargetCampaign = useMemo<AutonomousCampaignDto | null>(() => {

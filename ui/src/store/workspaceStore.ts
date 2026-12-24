@@ -20,6 +20,7 @@ import type {
   GridLayoutKind,
   IndicatorTemplateRecord,
   IntervalKey,
+  LabToolKey,
   MagnetMode,
   OhlcvBar,
   PersonalForensicsFullReportDto,
@@ -44,6 +45,7 @@ import type {
   UiMode,
   WatchlistGroup,
   WatchlistQuoteSnapshot,
+  WeeklyScenarioPlanV1,
   YumekoBridgeStatus,
 } from '../types/market'
 import * as api from '../api/tauri'
@@ -71,7 +73,7 @@ export type CompanionLayoutPreset = 'balanced' | 'focus_ai' | 'zen_chart'
 
 export const LAYOUT_GEOMETRY_STORAGE_KEY = 'sumi_layout_geom_v433'
 export const UI_MODE_CACHE_STORAGE_KEY = 'sumi_ui_mode_cache'
-export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 185
+export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 220
 export const DEFAULT_SUMI_AGENT_WIDTH = 380
 
 export interface DeviceLayoutGeometryV433 {
@@ -170,7 +172,8 @@ function readCachedUiMode(): UiMode {
   const storage = getBrowserLocalStorage()
   if (!storage) return 'companion'
   try {
-    return storage.getItem(UI_MODE_CACHE_STORAGE_KEY) === 'pro' ? 'pro' : 'companion'
+    const raw = storage.getItem(UI_MODE_CACHE_STORAGE_KEY)
+    return raw === 'pro' || raw === 'lab' ? raw : 'companion'
   } catch {
     return 'companion'
   }
@@ -513,8 +516,10 @@ export interface WorkspaceState {
   // Toast notifications
   toasts: ToastNotice[]
 
-  // Sumi v3.4.0 Personal Trading Coach & Daily Companion state
+  // Sumi v3.4.0..v4.4.0 Personal Trading Coach, 3-Workspace IA & Lab state
   uiMode: UiMode
+  activeLabTool: LabToolKey
+  companionWeeklyPlan: WeeklyScenarioPlanV1 | null
   companionCard: CompanionFocusCard
   companionCardExpanded: boolean
   companionLeftWidth: number | null
@@ -758,8 +763,10 @@ export interface WorkspaceState {
   pushToast: (kind: ToastNotice['kind'], message: string) => void
   dismissToast: (id: string) => void
 
-  // Sumi v3.4.0 Personal Coach & Companion actions
+  // Sumi v3.4.0..v4.4.0 Personal Coach, 3-Workspace IA & Lab actions
   setUiMode: (mode: UiMode) => void
+  setActiveLabTool: (tool: LabToolKey) => void
+  openLabTool: (tool: LabToolKey) => void
   setCompanionCard: (card: CompanionFocusCard) => void
   setCompanionCardExpanded: (expanded: boolean) => void
   setCompanionLeftWidth: (width: number | null) => void
@@ -836,6 +843,7 @@ function buildWorkspaceSettingsPayload(state: WorkspaceState): Record<string, un
     eodSyncIncludePitBctc: state.eodSyncIncludePitBctc,
     inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
     uiMode: state.uiMode,
+    activeLabTool: state.activeLabTool,
   }
 }
 
@@ -911,7 +919,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bottomDockOpen: true,
   bottomDockMaximized: false,
   bottomDockHeight: 276,
-  bottomDockTab: 'paper',
+  bottomDockTab: 'real_portfolio',
   userPickedDockTab: false,
 
   yumekoStatus: null,
@@ -984,6 +992,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   toasts: [],
 
   uiMode: readCachedUiMode(),
+  activeLabTool: 'dojo_t2',
+  companionWeeklyPlan: null,
   companionCard: 'checklist',
   companionCardExpanded: true,
   companionLeftWidth: initialDeviceGeom.companionLeftWidth,
@@ -1098,7 +1108,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         rightPanelWidth: typeof saved.rightPanelWidth === 'number' ? saved.rightPanelWidth : 288,
         bottomDockOpen,
         bottomDockHeight: typeof saved.bottomDockHeight === 'number' ? saved.bottomDockHeight : 276,
-        bottomDockTab: (saved.bottomDockTab as BottomDockTab) ?? 'paper',
+        bottomDockTab: (() => {
+          const rawTab = saved.bottomDockTab as BottomDockTab | undefined
+          if (rawTab === 'real_portfolio' || rawTab === 'screener' || rawTab === 'breadth') {
+            return rawTab
+          }
+          if (rawTab === 'paper' && activeReplay?.active) {
+            return 'paper'
+          }
+          return 'real_portfolio'
+        })(),
         watchlists,
         activeWatchlistId,
         alerts: boot.alerts,
@@ -1123,9 +1142,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             ? saved.inspectorUseYumekoQmvReal
             : true,
         uiMode: (() => {
-          const nextMode: UiMode = saved.uiMode === 'pro' ? 'pro' : 'companion'
+          const nextMode: UiMode =
+            saved.uiMode === 'pro' || saved.uiMode === 'lab' ? saved.uiMode : 'companion'
           writeCachedUiMode(nextMode)
           return nextMode
+        })(),
+        activeLabTool: (() => {
+          const rawLab = saved.activeLabTool as LabToolKey | undefined
+          return rawLab === 'dojo_t2' ||
+            rawLab === 'arena' ||
+            rawLab === 'wfo' ||
+            rawLab === 'autonomous_16y' ||
+            rawLab === 'scorecard' ||
+            rawLab === 'ai_skill_lab'
+            ? rawLab
+            : 'dojo_t2'
         })(),
         dataStatus: status,
         syncStatus,
@@ -1970,16 +2001,54 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       void get().loadYumekoForActiveTicker()
     }
     if (payload.tab === 'yumeko' || payload.tab === 'kt01') {
-      set({ rightPanelOpen: true, rightTab: 'yumeko', proZenMode: false, proZenRestoreSnapshot: null })
+      set({ uiMode: 'pro', rightPanelOpen: true, rightTab: 'yumeko', proZenMode: false, proZenRestoreSnapshot: null })
+      writeCachedUiMode('pro')
     } else if (payload.tab === 'screener') {
-      set({ bottomDockOpen: true, bottomDockTab: 'screener', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
-    } else if (payload.tab === 'backtest' || payload.tab === 'strategy') {
-      set({ bottomDockOpen: true, bottomDockTab: 'strategy', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
-    } else if (payload.tab === 'paper') {
-      set({ bottomDockOpen: true, bottomDockTab: 'paper', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
+      set({ uiMode: 'pro', bottomDockOpen: true, bottomDockTab: 'screener', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
+      writeCachedUiMode('pro')
+    } else if (payload.tab === 'breadth') {
+      set({ uiMode: 'pro', bottomDockOpen: true, bottomDockTab: 'breadth', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
+      writeCachedUiMode('pro')
+    } else if (payload.tab === 'real_portfolio' || payload.tab === 'portfolio') {
+      set({ uiMode: 'pro', bottomDockOpen: true, bottomDockTab: 'real_portfolio', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
+      writeCachedUiMode('pro')
+    } else if (payload.tab === 'plan' || payload.tab === 'companion' || payload.tab === 'checklist') {
+      set({ uiMode: 'companion', companionCard: 'checklist', companionCardExpanded: true, activeSlotId: 'pane-0' })
+      writeCachedUiMode('companion')
+    } else if (payload.tab === 'backtest' || payload.tab === 'strategy' || payload.tab === 'wfo') {
+      get().openLabTool('wfo')
+    } else if (payload.tab === 'autonomous' || payload.tab === 'autonomous_16y') {
+      get().openLabTool('autonomous_16y')
+    } else if (payload.tab === 'scorecard') {
+      get().openLabTool('scorecard')
+    } else if (payload.tab === 'arena') {
+      get().openLabTool('arena')
+    } else if (payload.tab === 'skills' || payload.tab === 'ai_skill_lab') {
+      get().openLabTool('ai_skill_lab')
+    } else if (payload.tab === 'paper' || payload.tab === 'dojo' || payload.tab === 'dojo_t2') {
+      if (get().replay?.active && payload.tab === 'paper') {
+        if (get().uiMode === 'lab') {
+          set({ uiMode: 'pro' })
+          writeCachedUiMode('pro')
+        }
+        set({ bottomDockOpen: true, bottomDockTab: 'paper', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
+      } else {
+        get().openLabTool('dojo_t2')
+      }
     } else {
-      set({ rightPanelOpen: true, rightTab: 'yumeko', proZenMode: false, proZenRestoreSnapshot: null })
+      const rescueFromLab = get().uiMode === 'lab'
+      if (rescueFromLab) {
+        writeCachedUiMode('pro')
+      }
+      set((s) => ({
+        uiMode: rescueFromLab ? 'pro' : s.uiMode,
+        rightPanelOpen: true,
+        rightTab: 'yumeko',
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+      }))
     }
+    schedulePersistSettings(get())
     get().pushToast(
       'info',
       `Yumeko Deep-Link -> ${payload.ticker}${payload.interval ? ` (${payload.interval})` : ''}${payload.asOf ? ` · as_of=${payload.asOf}` : ''}`,
@@ -2011,6 +2080,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     schedulePersistSettings(get())
   },
   setBottomDockTab: (bottomDockTab) => {
+    const s = get()
+    const labMapping: Partial<Record<BottomDockTab, LabToolKey>> = {
+      strategy: 'wfo',
+      autonomous: 'autonomous_16y',
+      scorecard: 'scorecard',
+      ...(s.replay?.active ? {} : { paper: 'dojo_t2' as LabToolKey }),
+    }
+    const mappedLab = labMapping[bottomDockTab]
+    if (mappedLab) {
+      writeCachedUiMode('lab')
+      set({
+        bottomDockTab,
+        uiMode: 'lab',
+        activeLabTool: mappedLab,
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+      })
+      schedulePersistSettings(get())
+      return
+    }
     set({
       bottomDockTab,
       bottomDockOpen: true,
@@ -2852,7 +2941,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startRandomBlindDrill: async (theme) => {
     try {
-      const slot = get().activeSlotId
+      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')
@@ -2891,7 +2980,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startCampaignDojoBlindDrill: async (campaign, signalTimestampMs) => {
     try {
-      const slot = get().activeSlotId
+      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')
@@ -3083,6 +3172,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         replaySteppedBar: null,
         replayStepEvent: null,
         replayResetNonce: s.replayResetNonce + 1,
+        bottomDockTab: s.bottomDockTab === 'paper' ? 'real_portfolio' : s.bottomDockTab,
       }
     })
     void api.broadcastSyncEvent('sumi:sync_replay', { action: 'stop', snapshot: null })
@@ -3190,6 +3280,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           replaySteppedBar: null,
           replayStepEvent: null,
           replayResetNonce: s.replayResetNonce + 1,
+          bottomDockTab: s.bottomDockTab === 'paper' ? 'real_portfolio' : s.bottomDockTab,
         }
       })
       return
@@ -3452,8 +3543,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     writeCachedUiMode(mode)
     set((s) => ({
       uiMode: mode,
-      activeSlotId: mode === 'companion' ? 'pane-0' : s.activeSlotId,
+      activeSlotId: mode === 'companion' || mode === 'lab' ? 'pane-0' : s.activeSlotId,
     }))
+    schedulePersistSettings(get())
+  },
+
+  setActiveLabTool: (activeLabTool) => {
+    set({ activeLabTool })
+    schedulePersistSettings(get())
+  },
+
+  openLabTool: (activeLabTool) => {
+    writeCachedUiMode('lab')
+    set({
+      uiMode: 'lab',
+      activeLabTool,
+      activeSlotId: 'pane-0',
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
     schedulePersistSettings(get())
   },
 
@@ -3700,11 +3808,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           return v
         })
         .catch(() => null)
+      const weeklyPlanPromise = api
+        .companionGetWeeklyScenarioPlan(asOf)
+        .catch(() => null)
 
-      const [pf, forensics, routine] = await Promise.all([
+      const [pf, forensics, routine, weeklyPlan] = await Promise.all([
         pfPromise,
         forensicsPromise,
         routinePromise,
+        weeklyPlanPromise,
       ])
       set((s) => {
         let mergedRoutine = routine ?? s.companionRoutineStatus
@@ -3728,6 +3840,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           realPortfolioOverview: pf ?? s.realPortfolioOverview,
           personalForensics: forensics ?? s.personalForensics,
           companionRoutineStatus: mergedRoutine,
+          companionWeeklyPlan: weeklyPlan ?? null,
           companionHydrating: false,
           bottomDockTab:
             !s.userPickedDockTab && s.bottomDockTab === 'paper' && pf?.shield.synced
@@ -3895,7 +4008,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startRealCampaignDojoReplay: async (canonicalTicker, entryDate) => {
     try {
-      const slot = get().uiMode === 'companion' ? 'pane-0' : get().activeSlotId
+      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')

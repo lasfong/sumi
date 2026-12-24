@@ -19,7 +19,14 @@ export type BottomDockTab =
   | 'scorecard'
   | 'autonomous'
 
-export type UiMode = 'companion' | 'pro'
+export type UiMode = 'companion' | 'pro' | 'lab'
+export type LabToolKey =
+  | 'dojo_t2'
+  | 'arena'
+  | 'wfo'
+  | 'autonomous_16y'
+  | 'scorecard'
+  | 'ai_skill_lab'
 export type CompanionFocusCard = 'checklist' | 'portfolio' | 'forensics'
 
 export interface OhlcvBar {

@@ -12,7 +12,6 @@ import {
   Send,
   Settings,
   ShieldAlert,
-  Swords,
   X,
   XCircle,
 } from 'lucide-react'
@@ -212,11 +211,13 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
   return <div className="space-y-1 text-[11px] leading-relaxed">{elements}</div>
 }
 
-export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
-  embeddedInCompanion = false,
-}) => {
+export const SumiAgentDrawer: React.FC<{
+  embeddedInCompanion?: boolean
+  labModeSection?: 'arena' | 'ai_skill_lab'
+}> = ({ embeddedInCompanion = false, labModeSection }) => {
+  const isEmbedded = embeddedInCompanion || Boolean(labModeSection)
   const drawerOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
-  const open = embeddedInCompanion || drawerOpen
+  const open = isEmbedded || drawerOpen
   const width = useWorkspaceStore((s) => s.sumiAgentWidth)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
@@ -226,6 +227,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionMessages = useWorkspaceStore((s) => s.companionChatMessages)
+  const chatHydrationNonce = useWorkspaceStore((s) => s.chatHydrationNonce)
 
   const setSumiAgentOpen = useWorkspaceStore((s) => s.setSumiAgentOpen)
   const setSumiAgentWidth = useWorkspaceStore((s) => s.setSumiAgentWidth)
@@ -234,6 +236,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const companionPreset = useWorkspaceStore((s) => s.companionPreset)
   const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
   const setCompanionMessages = useWorkspaceStore((s) => s.setCompanionChatMessages)
@@ -251,7 +254,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane =
-    (uiMode === 'companion' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
+    (uiMode !== 'pro' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
   const isBlindMasked = Boolean(
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
@@ -259,7 +262,17 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     ? (replay?.blindDrill?.aliasCode ?? 'MÃ ẨN')
     : activePane.ticker
 
-  const [tab, setTab] = useState<AgentTabKey>('copilot')
+  const [tab, setTab] = useState<AgentTabKey>(() =>
+    labModeSection === 'arena' ? 'arena' : labModeSection === 'ai_skill_lab' ? 'skills' : 'copilot',
+  )
+  const effectiveTab: AgentTabKey =
+    labModeSection === 'arena'
+      ? 'arena'
+      : labModeSection === 'ai_skill_lab'
+        ? tab === 'dojo'
+          ? 'dojo'
+          : 'skills'
+        : 'copilot'
   const [status, setStatus] = useState<SumiAgentStatusDto | null>(null)
   const [selectedModel, setSelectedModel] = useState<string>('gemini-4-neon')
   const [thoughtLevel, setThoughtLevel] = useState<string>('high')
@@ -374,7 +387,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     return () => {
       cancelled = true
     }
-  }, [open, isBlindMasked, uiMode, setCompanionMessages])
+  }, [open, isBlindMasked, uiMode, chatHydrationNonce, setCompanionMessages])
 
   useEffect(() => {
     if (!open) return
@@ -469,22 +482,22 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   }, [open, messages.length, liveStreamText])
 
   useEffect(() => {
-    if (!open || tab !== 'skills') return
+    if (!open || effectiveTab !== 'skills') return
     void api
       .agentListSkillsAndProposals()
       .then(setSkillSnap)
       .catch(() => {})
-  }, [open, tab, isBlindMasked])
+  }, [open, effectiveTab, isBlindMasked, chatHydrationNonce])
 
   const [compactSlideOver, setCompactSlideOver] = useState<boolean>(() => {
-    if (embeddedInCompanion || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    if (isEmbedded || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return false
     }
     return window.matchMedia('(max-width: 1799px)').matches
   })
 
   useEffect(() => {
-    if (embeddedInCompanion || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    if (isEmbedded || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       setCompactSlideOver(false)
       return
     }
@@ -493,7 +506,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     setCompactSlideOver(mql.matches)
     mql.addEventListener('change', onChange)
     return () => mql.removeEventListener('change', onChange)
-  }, [embeddedInCompanion])
+  }, [isEmbedded])
 
   useEffect(() => {
     if (!runtimePopoverOpen) return
@@ -624,7 +637,9 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         break
       case 'focus_companion_card':
         setUiMode('companion')
-        if (chip.target === 'checklist' || chip.target === 'portfolio' || chip.target === 'forensics') {
+        if (chip.target === 'plan' || chip.target === 'checklist') {
+          setCompanionCard('checklist')
+        } else if (chip.target === 'portfolio' || chip.target === 'forensics') {
           setCompanionCard(chip.target as CompanionFocusCard)
         }
         break
@@ -639,12 +654,13 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       case 'start_dojo_replay': {
         if (chip.target && chip.target.includes('|')) {
           const [tk, dt] = chip.target.split('|')
+          openLabTool('dojo_t2')
           void startRealCampaignDojoReplay(tk, dt)
         }
         break
       }
       case 'switch_ui_mode':
-        setUiMode(chip.target === 'pro' ? 'pro' : 'companion')
+        setUiMode(chip.target === 'pro' ? 'pro' : chip.target === 'lab' ? 'lab' : 'companion')
         break
       case 'open_trade_planner': {
         const targetTk = chip.target?.trim()
@@ -658,9 +674,21 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         void syncRealPortfolioNow(false)
         break
       case 'open_dock_tab':
-        setUiMode('pro')
-        setBottomDockOpen(true)
-        if (chip.target) setBottomDockTab(chip.target as BottomDockTab)
+        if (chip.target) {
+          setBottomDockTab(chip.target as BottomDockTab)
+          if (
+            chip.target === 'real_portfolio' ||
+            chip.target === 'screener' ||
+            chip.target === 'breadth' ||
+            (chip.target === 'paper' && replay?.active)
+          ) {
+            setUiMode('pro')
+            setBottomDockOpen(true)
+          }
+        } else {
+          setUiMode('pro')
+          setBottomDockOpen(true)
+        }
         break
       default:
         break
@@ -847,10 +875,6 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
           trades: bt.trades,
         })
         setAgentBacktestSync(preset, bt)
-        if (uiMode === 'companion') {
-          setUiMode('pro')
-        }
-        setBottomDockOpen(true)
         setBottomDockTab('strategy')
         pushToast(
           'success',
@@ -966,21 +990,27 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
 
   return (
     <aside
-      aria-label="Ngăn kéo Cộng sự AI Sumi Agent"
+      aria-label={
+        labModeSection === 'arena'
+          ? 'Đối chiếu Lệnh thật vs Máy (So Găng)'
+          : labModeSection === 'ai_skill_lab'
+            ? 'Phòng Lab Huấn luyện AI (Tự Dojo & Skills WFO)'
+            : 'Trợ lý Hội thoại Sumi AI'
+      }
       className={`relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
-        !embeddedInCompanion && compactSlideOver
+        !isEmbedded && compactSlideOver
           ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
           : ''
       }`}
       style={{
-        width: embeddedInCompanion ? '100%' : `${width}px`,
-        maxWidth: !embeddedInCompanion ? 'min(760px, 60vw)' : undefined,
+        width: isEmbedded ? '100%' : `${width}px`,
+        maxWidth: !isEmbedded ? 'min(760px, 60vw)' : undefined,
         backgroundColor: 'var(--tv-bg-panel)',
-        borderLeft: embeddedInCompanion ? 'none' : '1px solid var(--tv-border)',
+        borderLeft: isEmbedded ? 'none' : '1px solid var(--tv-border)',
       }}
     >
       {/* Left Resize Edge for Pro Mode (`300px .. min(760px, 60vw)`) */}
-      {!embeddedInCompanion && (
+      {!isEmbedded && (
         <div
           data-testid="sumi-agent-resize-handle"
           role="separator"
@@ -1048,7 +1078,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         <div className="flex items-center gap-1 min-w-0">
           <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
           <span className="text-[11.5px] font-bold truncate">
-            Sumi Agent {SUMI_WORKSTATION_VERSION}
+            {labModeSection === 'arena'
+              ? 'So Găng Bạn vs. Sumi AI'
+              : labModeSection === 'ai_skill_lab'
+                ? 'Phòng Lab Huấn Luyện Sumi AI'
+                : `Sumi AI ${SUMI_WORKSTATION_VERSION}`}
           </span>
           <span
             className="px-1.5 py-0 rounded text-[11px] font-semibold truncate"
@@ -1182,7 +1216,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             )}
           </div>
 
-          {tab === 'copilot' && messages.length > 0 && (
+          {effectiveTab === 'copilot' && messages.length > 0 && (
             <button
               type="button"
               data-testid="sumi-agent-prompts-toggle"
@@ -1201,26 +1235,28 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            data-testid="sumi-agent-wide-toggle"
-            aria-pressed={isWideActive}
-            aria-label={isWideActive ? 'Thu gọn khung đọc AI' : 'Đọc rộng khung AI'}
-            title={`${isWideActive ? 'Khôi phục bề rộng khung AI' : 'Mở rộng khung đọc AI'} (${formatShortcut('C', { alt: true })})`}
-            onClick={() =>
-              embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentWideReader()
-            }
-            className="tv-icon-btn w-6 h-6"
-            data-active={isWideActive}
-          >
-            {isWideActive ? (
-              <Minimize2 className="w-3 h-3" />
-            ) : (
-              <Maximize2 className="w-3 h-3" />
-            )}
-          </button>
+          {!labModeSection && (
+            <button
+              type="button"
+              data-testid="sumi-agent-wide-toggle"
+              aria-pressed={isWideActive}
+              aria-label={isWideActive ? 'Thu gọn khung đọc AI' : 'Đọc rộng khung AI'}
+              title={`${isWideActive ? 'Khôi phục bề rộng khung AI' : 'Mở rộng khung đọc AI'} (${formatShortcut('C', { alt: true })})`}
+              onClick={() =>
+                embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentWideReader()
+              }
+              className="tv-icon-btn w-6 h-6"
+              data-active={isWideActive}
+            >
+              {isWideActive ? (
+                <Minimize2 className="w-3 h-3" />
+              ) : (
+                <Maximize2 className="w-3 h-3" />
+              )}
+            </button>
+          )}
 
-          {companionMessages.length > 0 && !isBlindMasked && (
+          {!labModeSection && companionMessages.length > 0 && !isBlindMasked && (
             <button
               type="button"
               onClick={() => {
@@ -1234,12 +1270,12 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               Xóa
             </button>
           )}
-          {!embeddedInCompanion && (
+          {!isEmbedded && (
             <button
               type="button"
               onClick={() => setSumiAgentOpen(false)}
               className="tv-icon-btn w-6 h-6"
-              title={`Đóng Sumi Agent (${formatShortcut('J', { mod: true })})`}
+              title={`Đóng Sumi AI (${formatShortcut('J', { mod: true })})`}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1247,42 +1283,55 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         </div>
       </div>
 
-      {/* Compact 4 Mode Tabs (`28px` -> Total TopBar + ModeTabs = `60px`!) */}
-      <div
-        data-testid="sumi-agent-modetabs"
-        className="grid grid-cols-4 gap-0.5 px-2 items-center text-[11px] font-semibold shrink-0"
-        style={{ height: 28, borderBottom: '1px solid var(--tv-border)' }}
-      >
-        {(
-          [
-            { key: 'copilot', label: 'Co-Pilot', icon: Bot },
-            { key: 'dojo', label: 'Tự Dojo', icon: Brain },
-            { key: 'arena', label: 'So Găng', icon: Swords },
-            { key: 'skills', label: 'Skills WFO', icon: BookOpen },
-          ] as const
-        ).map((item) => {
-          const Icon = item.icon
-          const active = tab === item.key
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => setTab(item.key)}
-              className="flex items-center justify-center gap-1 h-[22px] rounded border-0 cursor-pointer whitespace-nowrap"
-              style={{
-                backgroundColor: active ? '#2962FF' : 'transparent',
-                color: active ? '#FFFFFF' : 'var(--tv-text-secondary)',
-              }}
-            >
-              <Icon className="w-3 h-3 shrink-0" />
-              <span className="truncate">{item.label}</span>
-            </button>
-          )
-        })}
-      </div>
+      {/* Sub-Tabs ONLY inside Lab Workspace (`ai_skill_lab`) — 0% R&D Tab Clutter in `🧭 Hôm Nay` & `📈 Phân Tích`! */}
+      {labModeSection === 'ai_skill_lab' && (
+        <div
+          role="tablist"
+          aria-label="Phân khu Phòng Lab Huấn Luyện AI"
+          data-testid="lab-ai-skill-subtabs"
+          className="grid grid-cols-2 gap-1 px-2.5 items-center text-[11px] font-semibold shrink-0"
+          style={{ height: 30, borderBottom: '1px solid var(--tv-border)' }}
+        >
+          {(
+            [
+              {
+                key: 'skills' as const,
+                label: '🧬 Cổng Phong Thần Skills WFO & SHA-256 Ledger',
+                icon: BookOpen,
+              },
+              {
+                key: 'dojo' as const,
+                label: '🧠 Tự Luyện Tập Mù Nhân Quả (Tự Dojo)',
+                icon: Brain,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon
+            const active = effectiveTab === item.key
+            return (
+              <button
+                key={item.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(item.key)}
+                className="flex items-center justify-center gap-1 h-[24px] px-2 rounded border cursor-pointer whitespace-nowrap"
+                style={{
+                  backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
+                  borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                <Icon className="w-3 h-3 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
 
-      {/* TAB 1: CO-PILOT PTKT */}
-      {tab === 'copilot' && (
+      {/* PURE CONVERSATIONAL SUMI AI (`🧭 Hôm Nay` & `📈 Phân Tích ⌘J`) */}
+      {effectiveTab === 'copilot' && (
         <div className="flex flex-col flex-1 min-h-0">
           {/* Smart Single-Row Quick Prompt Pills (`28px` when empty or toggled, `0px` while chatting!) */}
           {(messages.length === 0 || showQuickPrompts) && (
@@ -1298,11 +1347,10 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                     'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
                   ]
                 : [
-                    'Hôm nay tôi cần chú ý gì?',
-                    'Khám danh mục thật của tôi',
-                    'Chỉ tôi lỗi hay mắc nhất 2021–2026',
-                    `Tôi định mua ${displayTicker} hôm nay được không?`,
-                    'Bắt đầu từ đâu? (Cẩm nang 15p/ngày)',
+                    'Kế hoạch hành động hôm nay của tôi là gì?',
+                    'Thứ tự ưu tiên xử lý các mã trong Danh mục thật',
+                    `Kiểm tra mã ${displayTicker} xem có phạm lỗi cũ nếu mua/giữ không?`,
+                    `Giải thích trạng thái Dòng tiền & Cấu trúc VP60 của ${displayTicker}`,
                   ]
               ).map((q) => (
                 <button
@@ -1523,7 +1571,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       )}
 
       {/* TAB 2: AUTONOMOUS DOJO SPARRING (M7) */}
-      {tab === 'dojo' && (
+      {effectiveTab === 'dojo' && (
         <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
           <div
             className="p-2.5 rounded space-y-2"
@@ -1621,7 +1669,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       )}
 
       {/* TAB 3: HUMAN VS. SUMI AGENT ARENA (M7) */}
-      {tab === 'arena' && (
+      {effectiveTab === 'arena' && (
         <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
           <div
             className="p-2.5 rounded space-y-2"
@@ -1759,7 +1807,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       )}
 
       {/* TAB 4: DUAL-GATE WFO SKILL LAB & SHA-256 LEDGER (M6 & M7) */}
-      {tab === 'skills' && (
+      {effectiveTab === 'skills' && (
         <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
           {/* Propose WFO-Gated Skill */}
           <div
