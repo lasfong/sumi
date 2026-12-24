@@ -838,18 +838,32 @@ impl SumiAgentMemoryStore {
                     }
                     shield_items.push(item);
                 }
+                let orig_mkt_sum: f64 = converted
+                    .iter()
+                    .filter(|h| h.quantity > 0.0)
+                    .map(|h| h.market_value_vnd.max(0.0))
+                    .sum();
                 let mkt_sum: f64 = shield_items
                     .iter()
                     .map(|i| i.market_value_vnd.max(0.0))
                     .sum();
+                let delta_mkt = mkt_sum - orig_mkt_sum;
                 let (eff_nav_out, eff_cash_out) = if let Some(yn) = y_snap_nav {
-                    let yc = y_snap_cash.unwrap_or_else(|| (yn - mkt_sum).max(0.0));
-                    (yn, yc)
+                    let yn_adj = (yn + delta_mkt).max(mkt_sum);
+                    let yc = y_snap_cash.unwrap_or_else(|| (yn_adj - mkt_sum).max(0.0));
+                    (yn_adj, yc)
                 } else if let Some(yc) = y_snap_cash {
                     (mkt_sum + yc, yc)
                 } else {
                     (mkt_sum.max(mkt_val), 0.0)
                 };
+                if (eff_nav_out - nav).abs() > 1.0 {
+                    for item in &mut shield_items {
+                        item.nav_weight_pct =
+                            (item.market_value_vnd / eff_nav_out.max(1.0)) * 100.0;
+                        item.exceeds_max_weight_cap = item.nav_weight_pct > max_sym_pct + 0.05;
+                    }
+                }
                 let cash_ratio_pct =
                     ((eff_cash_out / eff_nav_out.max(1.0)) * 100.0).clamp(0.0, 100.0);
                 let cash_buffer_ok = if y_snap_nav.is_some() || y_snap_cash.is_some() {
@@ -1002,28 +1016,41 @@ impl SumiAgentMemoryStore {
             shield_items.push(item);
         }
 
+        let orig_pit_mkt_sum: f64 = pit_holdings
+            .iter()
+            .filter(|h| h.quantity > 0.0)
+            .map(|h| h.market_value_vnd.max(0.0))
+            .sum();
         let mkt_sum: f64 = shield_items
             .iter()
             .map(|i| i.market_value_vnd.max(0.0))
             .sum();
+        let delta_mkt = mkt_sum - orig_pit_mkt_sum;
         let (eff_nav_out, eff_cash_out) = if overrode_with_newer_yumeko {
             if let Some(yn) = y_snap_nav {
-                let yc = y_snap_cash.unwrap_or_else(|| (yn - mkt_sum).max(0.0));
-                (yn, yc)
+                let yn_adj = (yn + delta_mkt).max(mkt_sum);
+                let yc = y_snap_cash.unwrap_or_else(|| (yn_adj - mkt_sum).max(0.0));
+                (yn_adj, yc)
             } else if let Some(yc) = y_snap_cash {
                 (mkt_sum + yc, yc)
             } else if as_of >= ws.as_of.as_str() {
-                (ws.nav_vnd.max(mkt_sum), ws.cash_vnd)
+                ((ws.nav_vnd + delta_mkt).max(mkt_sum), ws.cash_vnd)
             } else {
                 let nav_i = prelim_nav.max(mkt_sum);
                 (nav_i, (nav_i - mkt_sum).max(0.0))
             }
         } else if as_of >= ws.as_of.as_str() {
-            (ws.nav_vnd, ws.cash_vnd)
+            ((ws.nav_vnd + delta_mkt).max(mkt_sum), ws.cash_vnd)
         } else {
             let nav_i = prelim_nav.max(mkt_sum);
             (nav_i, (nav_i - mkt_sum).max(0.0))
         };
+        if (eff_nav_out - prelim_nav).abs() > 1.0 {
+            for item in &mut shield_items {
+                item.nav_weight_pct = (item.market_value_vnd / eff_nav_out.max(1.0)) * 100.0;
+                item.exceeds_max_weight_cap = item.nav_weight_pct > max_sym_pct + 0.05;
+            }
+        }
         let cash_ratio_pct = ((eff_cash_out / eff_nav_out.max(1.0)) * 100.0).clamp(0.0, 100.0);
         let cash_buffer_ok = cash_ratio_pct + 0.05 >= min_cash_pct;
 

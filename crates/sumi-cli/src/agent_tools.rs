@@ -4667,6 +4667,15 @@ pub fn dispatch_agent_mcp_tool(
                         json!(h.stop_loss_keylevel_vnd.map(f64::round)),
                     );
                     obj.insert("sma50Vnd".to_owned(), json!(h.sma50_vnd.map(f64::round)));
+                    if !h.action_tier.is_empty() {
+                        obj.insert("actionTier".to_owned(), json!(h.action_tier));
+                    }
+                    if h.candle_lags_vnindex {
+                        obj.insert("candleLagsVnindex".to_owned(), json!(true));
+                        if let Some(ref dt) = h.latest_candle_date {
+                            obj.insert("latestCandleDate".to_owned(), json!(dt));
+                        }
+                    }
                     obj.insert("shieldStance".to_owned(), json!(h.shield_stance));
                     obj.insert(
                         "shieldNoteVi".to_owned(),
@@ -4929,19 +4938,52 @@ pub fn dispatch_agent_mcp_tool(
                 .iter()
                 .take(3)
                 .map(|m| {
-                    json!({
-                        "campaignId": m.campaign_id,
-                        "symbol": m.symbol,
-                        "status": m.status,
-                        "entryDate": m.entry_date,
-                        "exitDate": m.exit_date,
-                        "realizedNetPnlVnd": m.realized_net_pnl_vnd.round(),
-                        "realizedReturnPct": (m.realized_return_pct * 100.0).round() / 100.0,
-                        "mfePct": (m.mfe_pct * 100.0).round() / 100.0,
-                        "peakUnrealizedPnlVnd": m.peak_unrealized_pnl_vnd.round(),
-                        "isRoundTripGiveback": m.is_round_trip_giveback,
-                        "mistakeCodes": m.mistake_codes,
-                    })
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("campaignId".to_owned(), json!(m.campaign_id));
+                    obj.insert("symbol".to_owned(), json!(m.symbol));
+                    obj.insert("status".to_owned(), json!(m.status));
+                    obj.insert("entryDate".to_owned(), json!(m.entry_date));
+                    obj.insert("exitDate".to_owned(), json!(m.exit_date));
+                    obj.insert(
+                        "realizedNetPnlVnd".to_owned(),
+                        json!(m.realized_net_pnl_vnd.round()),
+                    );
+                    obj.insert(
+                        "realizedReturnPct".to_owned(),
+                        json!((m.realized_return_pct * 100.0).round() / 100.0),
+                    );
+                    if m.status == "open" {
+                        obj.insert(
+                            "realizedPartialPnlVnd".to_owned(),
+                            json!(m.realized_partial_pnl_vnd.round()),
+                        );
+                        obj.insert(
+                            "cashDividendsVnd".to_owned(),
+                            json!(m.cash_dividends_vnd.round()),
+                        );
+                        obj.insert(
+                            "openUnrealizedPnlVnd".to_owned(),
+                            json!(m.open_unrealized_pnl_vnd.round()),
+                        );
+                        obj.insert(
+                            "openUnrealizedReturnPct".to_owned(),
+                            json!((m.open_unrealized_return_pct * 100.0).round() / 100.0),
+                        );
+                    }
+                    obj.insert(
+                        "mfePct".to_owned(),
+                        json!((m.mfe_pct * 100.0).round() / 100.0),
+                    );
+                    obj.insert(
+                        "peakUnrealizedPnlVnd".to_owned(),
+                        json!(m.peak_unrealized_pnl_vnd.round()),
+                    );
+                    obj.insert(
+                        "isRoundTripGiveback".to_owned(),
+                        json!(m.is_round_trip_giveback),
+                    );
+                    obj.insert("mistakeCodes".to_owned(), json!(m.mistake_codes));
+                    Value::Object(obj)
                 })
                 .collect();
 
