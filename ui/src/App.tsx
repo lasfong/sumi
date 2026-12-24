@@ -21,6 +21,7 @@ import { SessionDebriefModal } from './components/modals/SessionDebriefModal'
 import { SymbolSearchModal } from './components/modals/SymbolSearchModal'
 import { TradePlannerModal } from './components/modals/TradePlannerModal'
 import { useWorkspaceStore } from './store/workspaceStore'
+import { formatShortcut } from './utils/platform'
 
 export const App: React.FC = () => {
   const bootstrap = useWorkspaceStore((s) => s.bootstrap)
@@ -41,6 +42,9 @@ export const App: React.FC = () => {
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const sumiAgentWidth = useWorkspaceStore((s) => s.sumiAgentWidth)
+  const proZenMode = useWorkspaceStore((s) => s.proZenMode)
+  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
+  const clampGeometryToViewport = useWorkspaceStore((s) => s.clampGeometryToViewport)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
@@ -177,7 +181,26 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer)
   }, [])
 
-  // 3. Global TradingView Hotkeys (F1 -> Help Guide, ⌘J -> Agent, Alt+T/H/V/F -> Draw, Space -> Replay)
+  // 1b. Clamp device-local splitter geometry on window resize & sync `--sumi-agent-open-w` CSS variable
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.setProperty(
+        '--sumi-agent-open-w',
+        `min(${sumiAgentWidth}px, 760px, 60vw)`,
+      )
+    }
+  }, [sumiAgentWidth])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => {
+      clampGeometryToViewport(window.innerWidth, window.innerHeight)
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [clampGeometryToViewport])
+
+  // 3. Global TradingView Hotkeys (F1 -> Help Guide, ⌘J -> Agent, Alt+C -> Focus AI, Alt+Z -> Zen Chart, Alt+T/H/V/F -> Draw, Space -> Replay)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Sumi v3.4.0: Global `F1` opens the 5-chapter Vietnamese Help & Guide Modal anywhere!
@@ -189,10 +212,53 @@ export const App: React.FC = () => {
       }
 
       // Milestone M6: Global `⌘J` / `Ctrl+J` toggles Sumi Agent Co-Pilot Drawer anywhere!
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'j') {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        (e.code === 'KeyJ' || e.key.toLowerCase() === 'j')
+      ) {
         e.preventDefault()
         useWorkspaceStore.getState().toggleSumiAgentDrawer()
         return
+      }
+
+      const state = useWorkspaceStore.getState()
+      const hasOpenModal = Boolean(
+        state.symbolSearchOpen ||
+          state.commandPaletteOpen ||
+          state.helpGuideModalOpen ||
+          state.indicatorsModalOpen ||
+          state.editingIndicator ||
+          state.tradePlannerOpen ||
+          state.debriefModalOpen,
+      )
+
+      // Global `⌘K` / `Ctrl+K` opens Command Palette even while typing inside SumiAgentDrawer `<textarea>` or `<input>`!
+      if (
+        (!hasOpenModal || state.commandPaletteOpen) &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyK' || e.key.toLowerCase() === 'k')
+      ) {
+        e.preventDefault()
+        setCommandPaletteOpen(!state.commandPaletteOpen)
+        return
+      }
+
+      // Sumi v4.3.3: Physical keycode `Alt+C` (`KeyC`, macOS `ç`) & `Alt+Z` (`KeyZ`, macOS `Ω`)
+      // work even while typing inside SumiAgentDrawer input/textarea (`inInput === true`)!
+      if (!hasOpenModal && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (e.code === 'KeyC') {
+          e.preventDefault()
+          state.toggleCompanionFocusAi()
+          return
+        }
+        if (e.code === 'KeyZ') {
+          e.preventDefault()
+          state.toggleZenChartMode()
+          return
+        }
       }
 
       const target = e.target as HTMLElement | null
@@ -202,17 +268,7 @@ export const App: React.FC = () => {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable)
-      const state = useWorkspaceStore.getState()
-      if (
-        inInput ||
-        state.symbolSearchOpen ||
-        state.commandPaletteOpen ||
-        state.helpGuideModalOpen ||
-        state.indicatorsModalOpen ||
-        state.editingIndicator ||
-        state.tradePlannerOpen ||
-        state.debriefModalOpen
-      ) {
+      if (inInput || hasOpenModal) {
         return
       }
 
@@ -342,8 +398,8 @@ export const App: React.FC = () => {
         <CompanionHomePanel />
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden relative">
-          {/* 42px Left Drawing Rail (37+ tools) */}
-          <LeftDrawingRail />
+          {/* 42px Left Drawing Rail (37+ tools, collapsible) */}
+          {!proZenMode && <LeftDrawingRail />}
 
           {/* Center Workspace Column */}
           <main className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
@@ -351,18 +407,34 @@ export const App: React.FC = () => {
             <ReplayControlBar />
 
             {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
-            <TopDownContextStrip />
+            {!proZenMode && <TopDownContextStrip />}
 
             {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
             <div className={`relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`}>
+              {proZenMode && (
+                <button
+                  type="button"
+                  data-testid="pro-zen-restore-pill"
+                  onClick={toggleZenChartMode}
+                  className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-elevated)',
+                    border: '1px solid var(--tv-accent)',
+                    color: 'var(--tv-text-primary)',
+                  }}
+                  title={`Thoát chế độ Zen Chart và khôi phục các thanh công cụ (${formatShortcut('Z', { alt: true })})`}
+                >
+                  <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
+                </button>
+              )}
               {maximizedSlotId && gridLayout !== '1' && (
                 <button
                   type="button"
                   onClick={() => toggleMaximizeSlot(maximizedSlotId)}
                   className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
-                  title="Thu gọn về lưới đa biểu đồ (Alt+Enter)"
+                  title={`Thu gọn về lưới đa biểu đồ (${formatShortcut('Enter', { alt: true })})`}
                 >
-                  Đang phóng to 1 ô · Nhấn để khôi phục lưới (Alt+Enter)
+                  Đang phóng to 1 ô · Nhấn để khôi phục lưới ({formatShortcut('Enter', { alt: true })})
                 </button>
               )}
               {visiblePanes.map((pane, idx) => (
@@ -384,7 +456,7 @@ export const App: React.FC = () => {
             </div>
 
             {/* Horizontal Resize Handle for Bottom Trading Dock */}
-            {bottomDockOpen && !bottomDockMaximized && (
+            {!proZenMode && bottomDockOpen && !bottomDockMaximized && (
               <div
                 role="separator"
                 tabIndex={0}
@@ -412,11 +484,11 @@ export const App: React.FC = () => {
             )}
 
             {/* Bottom Trading Dock (Real Portfolio & Forensics / Paper Trading VN T+2 / Strategy Tester / Screener) */}
-            <BottomTradingDock />
+            {!proZenMode && <BottomTradingDock />}
           </main>
 
           {/* Vertical Resize Handle for Right Widgetbar */}
-          {rightPanelOpen && (
+          {!proZenMode && rightPanelOpen && (
             <div
               role="separator"
               tabIndex={0}
@@ -444,9 +516,9 @@ export const App: React.FC = () => {
           )}
 
           {/* Right Widgetbar (Theo dõi Realtime + Chẩn đoán Nhanh + Cảnh báo + Yumeko) */}
-          {rightPanelOpen && <RightWidgetBar />}
+          {!proZenMode && rightPanelOpen && <RightWidgetBar />}
 
-          {/* Sumi Agent v3.4 Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
+          {/* Sumi Agent Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
           <SumiAgentDrawer />
         </div>
       )}
@@ -471,7 +543,7 @@ export const App: React.FC = () => {
           style={{
             right:
               uiMode === 'pro' && sumiAgentOpen
-                ? `calc(min(${sumiAgentWidth}px, 420px, 46vw) + 16px)`
+                ? 'calc(var(--sumi-agent-open-w, 380px) + 16px)'
                 : '16px',
           }}
         >

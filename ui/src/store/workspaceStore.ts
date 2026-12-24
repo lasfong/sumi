@@ -65,6 +65,125 @@ export const INDICATOR_COLOR_PALETTE = [
 
 export type TimezoneMode = 'auto' | 'Asia/Ho_Chi_Minh' | 'Etc/UTC'
 
+export type CompanionLayoutPreset = 'balanced' | 'focus_ai' | 'zen_chart'
+
+export const LAYOUT_GEOMETRY_STORAGE_KEY = 'sumi_layout_geom_v433'
+export const UI_MODE_CACHE_STORAGE_KEY = 'sumi_ui_mode_cache'
+export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 185
+export const DEFAULT_SUMI_AGENT_WIDTH = 380
+
+export interface DeviceLayoutGeometryV433 {
+  companionLeftWidth: number | null
+  companionTopCardHeight: number
+  sumiAgentWidth: number
+  leftRailCollapsed: boolean
+}
+
+export function defaultCompanionLeftWidth(viewportW: number): number {
+  if (viewportW >= 1800) return 560
+  if (viewportW >= 1360) return 520
+  return 480
+}
+
+export function clampCompanionLeftWidth(width: number, viewportW: number): number {
+  const safeVw = Number.isFinite(viewportW) && viewportW > 480 ? viewportW : 1280
+  const maxW = Math.max(320, Math.min(780, Math.round(safeVw * 0.66)))
+  return Math.max(320, Math.min(maxW, Math.round(width)))
+}
+
+export function clampCompanionTopCardHeight(height: number, leftColH: number): number {
+  const safeH = Number.isFinite(leftColH) && leftColH > 220 ? leftColH : 722
+  const maxH = Math.max(105, Math.min(400, Math.round(safeH * 0.5)))
+  return Math.max(105, Math.min(maxH, Math.round(height)))
+}
+
+export function clampSumiAgentDrawerWidth(width: number, viewportW: number): number {
+  const safeVw = Number.isFinite(viewportW) && viewportW > 480 ? viewportW : 1440
+  const maxW = Math.max(300, Math.min(760, Math.round(safeVw * 0.6)))
+  return Math.max(300, Math.min(maxW, Math.round(width)))
+}
+
+function currentViewportSize(): { w: number; h: number } {
+  if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+    return { w: window.innerWidth, h: window.innerHeight }
+  }
+  return { w: 1440, h: 780 }
+}
+
+function getBrowserLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+export function readDeviceLayoutGeometry(): DeviceLayoutGeometryV433 {
+  const { w, h } = currentViewportSize()
+  const fallback: DeviceLayoutGeometryV433 = {
+    companionLeftWidth: null,
+    companionTopCardHeight: DEFAULT_COMPANION_TOP_CARD_HEIGHT,
+    sumiAgentWidth: DEFAULT_SUMI_AGENT_WIDTH,
+    leftRailCollapsed: false,
+  }
+  const storage = getBrowserLocalStorage()
+  if (!storage) return fallback
+  try {
+    const raw = storage.getItem(LAYOUT_GEOMETRY_STORAGE_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw) as Partial<DeviceLayoutGeometryV433>
+    return {
+      companionLeftWidth:
+        typeof parsed.companionLeftWidth === 'number' && Number.isFinite(parsed.companionLeftWidth)
+          ? clampCompanionLeftWidth(parsed.companionLeftWidth, w)
+          : null,
+      companionTopCardHeight:
+        typeof parsed.companionTopCardHeight === 'number' &&
+        Number.isFinite(parsed.companionTopCardHeight)
+          ? clampCompanionTopCardHeight(parsed.companionTopCardHeight, Math.max(240, h - 38))
+          : DEFAULT_COMPANION_TOP_CARD_HEIGHT,
+      sumiAgentWidth:
+        typeof parsed.sumiAgentWidth === 'number' && Number.isFinite(parsed.sumiAgentWidth)
+          ? clampSumiAgentDrawerWidth(parsed.sumiAgentWidth, w)
+          : DEFAULT_SUMI_AGENT_WIDTH,
+      leftRailCollapsed: Boolean(parsed.leftRailCollapsed),
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function persistDeviceLayoutGeometry(geom: DeviceLayoutGeometryV433): void {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return
+  try {
+    storage.setItem(LAYOUT_GEOMETRY_STORAGE_KEY, JSON.stringify(geom))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readCachedUiMode(): UiMode {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return 'companion'
+  try {
+    return storage.getItem(UI_MODE_CACHE_STORAGE_KEY) === 'pro' ? 'pro' : 'companion'
+  } catch {
+    return 'companion'
+  }
+}
+
+function writeCachedUiMode(mode: UiMode): void {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return
+  try {
+    storage.setItem(UI_MODE_CACHE_STORAGE_KEY, mode)
+  } catch {
+    // ignore
+  }
+}
+
 export interface SyncOptions {
   symbol: boolean
   interval: boolean
@@ -390,6 +509,24 @@ export interface WorkspaceState {
   // Sumi v3.4.0 Personal Trading Coach & Daily Companion state
   uiMode: UiMode
   companionCard: CompanionFocusCard
+  companionCardExpanded: boolean
+  companionLeftWidth: number | null
+  companionTopCardHeight: number
+  companionPreset: CompanionLayoutPreset
+  companionPrePresetSnapshot: {
+    leftWidth: number | null
+    topCardHeight: number
+    cardExpanded: boolean
+  } | null
+  leftRailCollapsed: boolean
+  proZenMode: boolean
+  proZenRestoreSnapshot: {
+    leftRailCollapsed: boolean
+    bottomDockOpen: boolean
+    rightPanelOpen: boolean
+    sumiAgentOpen: boolean
+  } | null
+  sumiAgentPreWideWidth: number | null
   helpGuideModalOpen: boolean
   activeGuideId: string
   realPortfolioOverview: CompanionPortfolioOverviewDto | null
@@ -606,6 +743,17 @@ export interface WorkspaceState {
   // Sumi v3.4.0 Personal Coach & Companion actions
   setUiMode: (mode: UiMode) => void
   setCompanionCard: (card: CompanionFocusCard) => void
+  setCompanionCardExpanded: (expanded: boolean) => void
+  setCompanionLeftWidth: (width: number | null) => void
+  resetCompanionLeftWidth: () => void
+  setCompanionTopCardHeight: (height: number) => void
+  resetCompanionTopCardHeight: () => void
+  setCompanionPreset: (preset: CompanionLayoutPreset) => void
+  toggleCompanionFocusAi: () => void
+  toggleZenChartMode: () => void
+  setLeftRailCollapsed: (collapsed: boolean) => void
+  toggleSumiAgentWideReader: () => void
+  clampGeometryToViewport: (viewportW: number, viewportH: number) => void
   setHelpGuideModalOpen: (open: boolean, guideId?: string) => void
   setCompanionChatMessages: (
     updater:
@@ -688,6 +836,8 @@ let yumekoRequestSeq = 0
 let brokerRequestSeq = 0
 const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1800
 
+const initialDeviceGeom = readDeviceLayoutGeometry()
+
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   initialized: false,
   theme: 'dark',
@@ -751,7 +901,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   paperBrokerDraft: null,
   debriefModalOpen: false,
   sumiAgentOpen: false,
-  sumiAgentWidth: 360,
+  sumiAgentWidth: initialDeviceGeom.sumiAgentWidth,
 
   watchlists: [],
   activeWatchlistId: 'wl_qmv30',
@@ -785,8 +935,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   broker: null,
   toasts: [],
 
-  uiMode: 'companion',
+  uiMode: readCachedUiMode(),
   companionCard: 'checklist',
+  companionCardExpanded: true,
+  companionLeftWidth: initialDeviceGeom.companionLeftWidth,
+  companionTopCardHeight: initialDeviceGeom.companionTopCardHeight,
+  companionPreset: 'balanced',
+  companionPrePresetSnapshot: null,
+  leftRailCollapsed: initialDeviceGeom.leftRailCollapsed,
+  proZenMode: false,
+  proZenRestoreSnapshot: null,
+  sumiAgentPreWideWidth: null,
   helpGuideModalOpen: false,
   activeGuideId: 'guide_01',
   realPortfolioOverview: null,
@@ -914,7 +1073,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           typeof saved.inspectorUseYumekoQmvReal === 'boolean'
             ? saved.inspectorUseYumekoQmvReal
             : true,
-        uiMode: saved.uiMode === 'pro' ? 'pro' : 'companion',
+        uiMode: (() => {
+          const nextMode: UiMode = saved.uiMode === 'pro' ? 'pro' : 'companion'
+          writeCachedUiMode(nextMode)
+          return nextMode
+        })(),
         dataStatus: status,
         syncStatus,
         replay: activeReplay?.active ? activeReplay : null,
@@ -1577,6 +1740,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setRightPanelOpen: (rightPanelOpen) => {
     set((s) => ({
       rightPanelOpen,
+      proZenMode: rightPanelOpen ? false : s.proZenMode,
+      proZenRestoreSnapshot: rightPanelOpen ? null : s.proZenRestoreSnapshot,
       sumiAgentOpen: rightPanelOpen && isCompactViewport() ? false : s.sumiAgentOpen,
       restoreRightPanelAfterAgent: false,
     }))
@@ -1590,6 +1755,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       rightTab,
       rightPanelOpen: true,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
       sumiAgentOpen: isCompactViewport() ? false : s.sumiAgentOpen,
       restoreRightPanelAfterAgent: false,
     })),
@@ -1733,11 +1900,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     )
   },
   setBottomDockOpen: (bottomDockOpen) => {
-    set({ bottomDockOpen, bottomDockMaximized: bottomDockOpen ? get().bottomDockMaximized : false })
+    set((s) => ({
+      bottomDockOpen,
+      bottomDockMaximized: bottomDockOpen ? s.bottomDockMaximized : false,
+      proZenMode: bottomDockOpen ? false : s.proZenMode,
+      proZenRestoreSnapshot: bottomDockOpen ? null : s.proZenRestoreSnapshot,
+    }))
     schedulePersistSettings(get())
   },
   setBottomDockMaximized: (bottomDockMaximized) => {
-    set({ bottomDockMaximized, bottomDockOpen: true })
+    set({
+      bottomDockMaximized,
+      bottomDockOpen: true,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
   },
   setBottomDockHeight: (height) => {
     const maxAllowed =
@@ -1748,7 +1925,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     schedulePersistSettings(get())
   },
   setBottomDockTab: (bottomDockTab) => {
-    set({ bottomDockTab, bottomDockOpen: true })
+    set({
+      bottomDockTab,
+      bottomDockOpen: true,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
     schedulePersistSettings(get())
   },
 
@@ -2786,10 +2968,64 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         restoreRightPanelAfterAgent: false,
       }
     }),
-  setSumiAgentWidth: (width) => set({ sumiAgentWidth: Math.max(320, Math.min(540, Math.round(width))) }),
+  setSumiAgentWidth: (width) => {
+    const { w } = currentViewportSize()
+    const clamped = clampSumiAgentDrawerWidth(width, w)
+    set({ sumiAgentWidth: clamped, sumiAgentPreWideWidth: null })
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: s.companionLeftWidth,
+      companionTopCardHeight: s.companionTopCardHeight,
+      sumiAgentWidth: clamped,
+      leftRailCollapsed: s.leftRailCollapsed,
+    })
+  },
+
+  toggleSumiAgentWideReader: () => {
+    const { w } = currentViewportSize()
+    const s = get()
+    const wideTarget = clampSumiAgentDrawerWidth(Math.round(w * 0.52), w)
+    if (s.sumiAgentPreWideWidth !== null || s.sumiAgentWidth >= wideTarget - 16) {
+      const restored = clampSumiAgentDrawerWidth(
+        s.sumiAgentPreWideWidth ?? DEFAULT_SUMI_AGENT_WIDTH,
+        w,
+      )
+      set({ sumiAgentWidth: restored, sumiAgentPreWideWidth: null, sumiAgentOpen: true })
+      persistDeviceLayoutGeometry({
+        companionLeftWidth: s.companionLeftWidth,
+        companionTopCardHeight: s.companionTopCardHeight,
+        sumiAgentWidth: restored,
+        leftRailCollapsed: s.leftRailCollapsed,
+      })
+    } else {
+      set({
+        sumiAgentPreWideWidth: s.sumiAgentWidth,
+        sumiAgentWidth: wideTarget,
+        sumiAgentOpen: true,
+      })
+      persistDeviceLayoutGeometry({
+        companionLeftWidth: s.companionLeftWidth,
+        companionTopCardHeight: s.companionTopCardHeight,
+        sumiAgentWidth: wideTarget,
+        leftRailCollapsed: s.leftRailCollapsed,
+      })
+    }
+  },
+
+  setLeftRailCollapsed: (leftRailCollapsed) => {
+    set({ leftRailCollapsed })
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: s.companionLeftWidth,
+      companionTopCardHeight: s.companionTopCardHeight,
+      sumiAgentWidth: s.sumiAgentWidth,
+      leftRailCollapsed,
+    })
+  },
 
   // ─── Sumi v3.4.0 Personal Trading Coach & Daily Companion Actions ───────────
   setUiMode: (mode) => {
+    writeCachedUiMode(mode)
     set((s) => ({
       uiMode: mode,
       activeSlotId: mode === 'companion' ? 'pane-0' : s.activeSlotId,
@@ -2798,6 +3034,183 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setCompanionCard: (card) => set({ companionCard: card }),
+
+  setCompanionCardExpanded: (companionCardExpanded) =>
+    set((s) => ({
+      companionCardExpanded,
+      companionPreset:
+        companionCardExpanded && s.companionPreset === 'focus_ai' ? 'balanced' : s.companionPreset,
+    })),
+
+  setCompanionLeftWidth: (width) => {
+    const { w } = currentViewportSize()
+    const clamped = width === null ? null : clampCompanionLeftWidth(width, w)
+    set((s) => ({
+      companionLeftWidth: clamped,
+      companionPreset: s.companionPreset === 'zen_chart' ? 'balanced' : s.companionPreset,
+    }))
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: clamped,
+      companionTopCardHeight: s.companionTopCardHeight,
+      sumiAgentWidth: s.sumiAgentWidth,
+      leftRailCollapsed: s.leftRailCollapsed,
+    })
+  },
+
+  resetCompanionLeftWidth: () => {
+    set({
+      companionLeftWidth: null,
+      companionPreset: 'balanced',
+      companionPrePresetSnapshot: null,
+    })
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: null,
+      companionTopCardHeight: s.companionTopCardHeight,
+      sumiAgentWidth: s.sumiAgentWidth,
+      leftRailCollapsed: s.leftRailCollapsed,
+    })
+  },
+
+  setCompanionTopCardHeight: (height) => {
+    const { h } = currentViewportSize()
+    const clamped = clampCompanionTopCardHeight(height, Math.max(240, h - 38))
+    set({ companionTopCardHeight: clamped })
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: s.companionLeftWidth,
+      companionTopCardHeight: clamped,
+      sumiAgentWidth: s.sumiAgentWidth,
+      leftRailCollapsed: s.leftRailCollapsed,
+    })
+  },
+
+  resetCompanionTopCardHeight: () => {
+    set({ companionTopCardHeight: DEFAULT_COMPANION_TOP_CARD_HEIGHT, companionCardExpanded: true })
+    const s = get()
+    persistDeviceLayoutGeometry({
+      companionLeftWidth: s.companionLeftWidth,
+      companionTopCardHeight: DEFAULT_COMPANION_TOP_CARD_HEIGHT,
+      sumiAgentWidth: s.sumiAgentWidth,
+      leftRailCollapsed: s.leftRailCollapsed,
+    })
+  },
+
+  setCompanionPreset: (preset) => {
+    const { w } = currentViewportSize()
+    const s = get()
+    if (preset === 'balanced') {
+      const snap = s.companionPrePresetSnapshot
+      const restoredLeft =
+        snap !== null
+          ? snap.leftWidth === null
+            ? null
+            : clampCompanionLeftWidth(snap.leftWidth, w)
+          : s.companionPreset === 'focus_ai'
+            ? null
+            : s.companionLeftWidth
+      set({
+        companionPreset: 'balanced',
+        companionCardExpanded: snap ? snap.cardExpanded : true,
+        companionLeftWidth: restoredLeft,
+        companionTopCardHeight: snap ? snap.topCardHeight : s.companionTopCardHeight,
+        companionPrePresetSnapshot: null,
+      })
+      return
+    }
+    if (preset === 'focus_ai') {
+      const snap =
+        s.companionPreset === 'balanced'
+          ? {
+              leftWidth: s.companionLeftWidth,
+              topCardHeight: s.companionTopCardHeight,
+              cardExpanded: s.companionCardExpanded,
+            }
+          : s.companionPrePresetSnapshot
+      set({
+        companionPreset: 'focus_ai',
+        companionPrePresetSnapshot: snap,
+        companionCardExpanded: false,
+        companionLeftWidth: clampCompanionLeftWidth(Math.round(w * 0.54), w),
+      })
+      return
+    }
+    // zen_chart
+    const snap =
+      s.companionPreset === 'balanced'
+        ? {
+            leftWidth: s.companionLeftWidth,
+            topCardHeight: s.companionTopCardHeight,
+            cardExpanded: s.companionCardExpanded,
+          }
+        : s.companionPrePresetSnapshot
+    set({
+      companionPreset: 'zen_chart',
+      companionPrePresetSnapshot: snap,
+    })
+  },
+
+  toggleCompanionFocusAi: () => {
+    const s = get()
+    if (s.uiMode === 'pro') {
+      if (!s.sumiAgentOpen) {
+        s.setSumiAgentOpen(true)
+        s.toggleSumiAgentWideReader()
+      } else {
+        s.toggleSumiAgentWideReader()
+      }
+      return
+    }
+    s.setCompanionPreset(s.companionPreset === 'focus_ai' ? 'balanced' : 'focus_ai')
+  },
+
+  toggleZenChartMode: () => {
+    const s = get()
+    if (s.uiMode === 'companion') {
+      s.setCompanionPreset(s.companionPreset === 'zen_chart' ? 'balanced' : 'zen_chart')
+      return
+    }
+    if (s.proZenMode) {
+      const snap = s.proZenRestoreSnapshot
+      set({
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+        leftRailCollapsed: snap ? snap.leftRailCollapsed : false,
+        bottomDockOpen: snap ? snap.bottomDockOpen : true,
+        rightPanelOpen: snap ? snap.rightPanelOpen : true,
+        sumiAgentOpen: snap ? snap.sumiAgentOpen : false,
+      })
+    } else {
+      set({
+        proZenMode: true,
+        proZenRestoreSnapshot: {
+          leftRailCollapsed: s.leftRailCollapsed,
+          bottomDockOpen: s.bottomDockOpen,
+          rightPanelOpen: s.rightPanelOpen,
+          sumiAgentOpen: s.sumiAgentOpen,
+        },
+        leftRailCollapsed: true,
+        bottomDockOpen: false,
+        rightPanelOpen: false,
+        sumiAgentOpen: false,
+      })
+    }
+  },
+
+  clampGeometryToViewport: (viewportW, viewportH) => {
+    set((s) => ({
+      companionLeftWidth:
+        s.companionLeftWidth === null
+          ? null
+          : clampCompanionLeftWidth(s.companionLeftWidth, viewportW),
+      companionTopCardHeight: clampCompanionTopCardHeight(
+        s.companionTopCardHeight,
+        Math.max(240, viewportH - 38),
+      ),
+      sumiAgentWidth: clampSumiAgentDrawerWidth(s.sumiAgentWidth, viewportW),
+    }))
+  },
 
   setHelpGuideModalOpen: (open, guideId) =>
     set((s) => ({

@@ -21,6 +21,7 @@ import {
   LayoutPanelLeft,
   LogIn,
   LogOut,
+  Maximize2,
   Moon,
   PanelBottom,
   PanelRight,
@@ -43,6 +44,7 @@ import { COMPARE_COLORS } from '../chart/indicators/fundamentalIndicators'
 import { ALL_INTERVALS, QUICK_INTERVALS } from '../chart/periods'
 import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
 import type { ChartStyleKind, GridLayoutKind, PriceScaleKind } from '../types/market'
+import { formatShortcut } from '../utils/platform'
 
 const CHART_STYLE_OPTIONS: Array<{ key: ChartStyleKind; label: string }> = [
   { key: 'candle_solid', label: 'Nến Nhật (Candles)' },
@@ -81,6 +83,10 @@ export const TopHeader: React.FC = () => {
   const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
+  const companionPreset = useWorkspaceStore((s) => s.companionPreset)
+  const setCompanionPreset = useWorkspaceStore((s) => s.setCompanionPreset)
+  const proZenMode = useWorkspaceStore((s) => s.proZenMode)
+  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
@@ -883,6 +889,69 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
+        {/* Companion Quick Layout Presets (Trang 1) OR Multi-Chart Layout + Saved Layouts (Trang 2 Pro) */}
+        {uiMode === 'companion' ? (
+          <>
+            <div
+              role="group"
+              aria-label="Chế độ không gian Đồng Hành"
+              data-testid="companion-layout-presets"
+              className="inline-flex items-center rounded p-0.5 gap-0.5 shrink-0"
+              style={{
+                backgroundColor: 'var(--tv-bg-chart)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              {(
+                [
+                  {
+                    key: 'balanced' as const,
+                    testId: 'companion-preset-balanced',
+                    label: '◫ Cân bằng',
+                    title: 'Bố cục Cân bằng: Thẻ trên (185px) + Hội thoại Sumi AI + Biểu đồ (~62%)',
+                  },
+                  {
+                    key: 'focus_ai' as const,
+                    testId: 'companion-preset-focus-ai',
+                    label: '💬 Đọc rộng AI',
+                    title: `Đọc rộng hội thoại Sumi AI 54% (${formatShortcut('C', { alt: true })}) — Bấm lại để khôi phục`,
+                  },
+                  {
+                    key: 'zen_chart' as const,
+                    testId: 'companion-preset-zen-chart',
+                    label: '📈 Zen Chart',
+                    title: `Toàn màn hình biểu đồ 100% (${formatShortcut('Z', { alt: true })}) — Bấm lại để khôi phục`,
+                  },
+                ] as const
+              ).map((preset) => {
+                const active = companionPreset === preset.key
+                return (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    data-testid={preset.testId}
+                    aria-pressed={active}
+                    title={preset.title}
+                    onClick={() =>
+                      setCompanionPreset(
+                        active && preset.key !== 'balanced' ? 'balanced' : preset.key,
+                      )
+                    }
+                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer whitespace-nowrap"
+                    style={{
+                      backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
+                      color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                )
+              })}
+            </div>
+            <div className="tv-divider-v" />
+          </>
+        ) : (
+          <>
         {/* Multi-Chart Layout Menu (1 / 2v / 2h / 4 + Sync) */}
         <div className="relative">
           <button
@@ -1070,6 +1139,8 @@ export const TopHeader: React.FC = () => {
         </div>
 
         <div className="tv-divider-v" />
+          </>
+        )}
 
         {/* Export PNG */}
         <button
@@ -1716,6 +1787,17 @@ export const TopHeader: React.FC = () => {
           <>
             <button
               type="button"
+              data-testid="pro-zen-toggle-btn"
+              className="tv-icon-btn"
+              data-active={proZenMode}
+              aria-pressed={proZenMode}
+              onClick={toggleZenChartMode}
+              title={`Chế độ Zen Chart toàn màn hình (${formatShortcut('Z', { alt: true })})`}
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
               className="tv-icon-btn"
               data-active={bottomDockOpen}
               onClick={() => setBottomDockOpen(!bottomDockOpen)}
@@ -1740,9 +1822,9 @@ export const TopHeader: React.FC = () => {
               style={{
                 backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
                 borderColor: 'rgba(41, 98, 255, 0.45)',
-                color: sumiAgentOpen ? '#FFFFFF' : '#2962FF',
+                color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
               }}
-              title="Mở/Đóng Cộng sự AI Sumi Agent (⌘J / Ctrl+J)"
+              title={`Mở/Đóng Cộng sự AI Sumi Agent (${formatShortcut('J', { mod: true })})`}
             >
               <Bot className="w-3.5 h-3.5" />
               <span>Sumi AI</span>

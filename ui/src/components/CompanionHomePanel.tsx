@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Bell,
@@ -17,12 +17,18 @@ import {
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { KLineViewport } from '../chart/KLineViewport'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import {
+  clampCompanionLeftWidth,
+  clampCompanionTopCardHeight,
+  defaultCompanionLeftWidth,
+  useWorkspaceStore,
+} from '../store/workspaceStore'
 import type {
   CompanionFocusCard,
   MatchedSymbolPastLossDto,
   PreTradeDejaVuGuardVerdictDto,
 } from '../types/market'
+import { formatShortcut } from '../utils/platform'
 import {
   formatMatchedPastLossOpenSummaryVi,
   formatMistakeChipVi,
@@ -51,6 +57,10 @@ export const CompanionHomePanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const replay = useWorkspaceStore((s) => s.replay)
   const companionCard = useWorkspaceStore((s) => s.companionCard)
+  const cardExpanded = useWorkspaceStore((s) => s.companionCardExpanded)
+  const companionLeftWidth = useWorkspaceStore((s) => s.companionLeftWidth)
+  const companionTopCardHeight = useWorkspaceStore((s) => s.companionTopCardHeight)
+  const companionPreset = useWorkspaceStore((s) => s.companionPreset)
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
@@ -62,6 +72,12 @@ export const CompanionHomePanel: React.FC = () => {
   const theme = useWorkspaceStore((s) => s.theme)
 
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
+  const setCardExpanded = useWorkspaceStore((s) => s.setCompanionCardExpanded)
+  const setCompanionLeftWidth = useWorkspaceStore((s) => s.setCompanionLeftWidth)
+  const resetCompanionLeftWidth = useWorkspaceStore((s) => s.resetCompanionLeftWidth)
+  const setCompanionTopCardHeight = useWorkspaceStore((s) => s.setCompanionTopCardHeight)
+  const resetCompanionTopCardHeight = useWorkspaceStore((s) => s.resetCompanionTopCardHeight)
+  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const refreshCompanionData = useWorkspaceStore((s) => s.refreshCompanionData)
   const dismissDueCompanionReminder = useWorkspaceStore((s) => s.dismissDueCompanionReminder)
@@ -71,11 +87,39 @@ export const CompanionHomePanel: React.FC = () => {
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const [cardExpanded, setCardExpanded] = useState<boolean>(true)
   const [reminderInput, setReminderInput] = useState<string>('')
   const [oauthBusy, setOauthBusy] = useState<boolean>(false)
   const [mistakeFilter, setMistakeFilter] = useState<string>('ALL')
   const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
+  const [draggingSplit, setDraggingSplit] = useState<'v' | 'h' | null>(null)
+  const splitDragRef = useRef<{ startX: number; startY: number; startSize: number }>({
+    startX: 0,
+    startY: 0,
+    startSize: 0,
+  })
+  const [viewport, setViewport] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440,
+    h: typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 780,
+  }))
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => {
+      setViewport({ w: window.innerWidth, h: window.innerHeight })
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  const maxLeftW = Math.max(320, Math.min(780, Math.round(viewport.w * 0.66)))
+  const resolvedLeftW = clampCompanionLeftWidth(
+    companionLeftWidth ?? defaultCompanionLeftWidth(viewport.w),
+    viewport.w,
+  )
+  const leftColH = Math.max(240, viewport.h - 38)
+  const maxTopCardH = Math.max(105, Math.min(400, Math.round(leftColH * 0.5)))
+  const resolvedTopCardH = clampCompanionTopCardHeight(companionTopCardHeight, leftColH)
+  const isZenChart = companionPreset === 'zen_chart'
 
   const mainPane = panes[0]
   const isBlindMasked = Boolean(
@@ -207,15 +251,13 @@ export const CompanionHomePanel: React.FC = () => {
       className="flex flex-1 min-h-0 overflow-hidden"
       style={{ backgroundColor: 'var(--tv-bg-chart)' }}
     >
-      {/* LEFT COLUMN (40%): 3 Compact Habit/Portfolio/Forensics Cards + Always-Open Persistent Sumi Agent */}
+      {/* LEFT COLUMN (Resizable 320px..min(780px,66vw)): 3 Compact Habit/Portfolio/Forensics Cards + Always-Open Persistent Sumi Agent */}
       <div
-        className="flex flex-col h-full min-h-0 overflow-hidden shrink-0"
+        data-testid="companion-left-column"
+        className={isZenChart ? 'hidden' : 'flex flex-col h-full min-h-0 overflow-hidden shrink-0'}
         style={{
-          width: '40%',
-          minWidth: 380,
-          maxWidth: 620,
+          width: resolvedLeftW,
           backgroundColor: 'var(--tv-bg-panel)',
-          borderRight: '1px solid var(--tv-border)',
         }}
       >
         {/* 3 Compact Interactive Cards Strip */}
@@ -271,7 +313,7 @@ export const CompanionHomePanel: React.FC = () => {
                 aria-controls="companion-card-panel"
                 onClick={() => {
                   if (companionCard === c.key) {
-                    setCardExpanded((v) => !v)
+                    setCardExpanded(!cardExpanded)
                   } else {
                     setCompanionCard(c.key)
                     setCardExpanded(true)
@@ -350,16 +392,17 @@ export const CompanionHomePanel: React.FC = () => {
           )}
         </div>
 
-        {/* Active Card Expandable Drawer */}
+        {/* Active Card Expandable Drawer (Single Clean Scroll Region, Resizable via `companion-split-h`) */}
         {cardExpanded && (
+          <>
           <div
             id="companion-card-panel"
             role="tabpanel"
             aria-labelledby={`companion-tab-${companionCard}`}
-            className="px-3 py-2.5 space-y-2 overflow-y-auto max-h-[44%] shrink-0 text-[11px]"
+            className="px-3 py-2 space-y-2 overflow-y-auto tv-scroll shrink-0 text-[11px]"
             style={{
+              height: resolvedTopCardH,
               backgroundColor: 'var(--tv-bg-chart)',
-              borderBottom: '1px solid var(--tv-border)',
             }}
           >
             {/* CARD 1: CHECKLIST & STREAK */}
@@ -694,7 +737,7 @@ export const CompanionHomePanel: React.FC = () => {
 
                       <div
                         data-testid="companion-holdings-scroll-region"
-                        className="max-h-[32vh] overflow-y-auto tv-scroll pr-1 space-y-1.5"
+                        className="space-y-1.5"
                       >
                         {shield.holdings.map((h) => {
                           const tierMeta = resolveHoldingActionTierMeta(h, theme)
@@ -845,7 +888,7 @@ export const CompanionHomePanel: React.FC = () => {
                   ))}
 
                   {/* Campaign Rows — Click to Draw MUA THẬT / BÁN THẬT on Chart or Dojo Replay */}
-                  <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                  <div className="space-y-1">
                     {filteredCampaigns.slice(0, 20).map((c) => {
                       const active = inspectedRealCampaign?.campaignId === c.campaignId
                       return (
@@ -934,6 +977,67 @@ export const CompanionHomePanel: React.FC = () => {
               )
             )}
           </div>
+          <div
+            data-testid="companion-split-h"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="horizontal"
+            aria-label="Kéo thay đổi chiều cao thẻ trên (Nhấp đúp để khôi phục 185px)"
+            aria-valuemin={105}
+            aria-valuemax={maxTopCardH}
+            aria-valuenow={resolvedTopCardH}
+            title="Kéo thay đổi chiều cao thẻ trên · Nhấp đúp để khôi phục 185px"
+            className="split-handle-h"
+            data-dragging={draggingSplit === 'h'}
+            onDoubleClick={resetCompanionTopCardHeight}
+            onPointerDown={(e) => {
+              e.preventDefault()
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId)
+              } catch {
+                // ignore synthetic pointer events
+              }
+              splitDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                startSize: resolvedTopCardH,
+              }
+              setDraggingSplit('h')
+            }}
+            onPointerMove={(e) => {
+              if (draggingSplit !== 'h') return
+              const deltaY = e.clientY - splitDragRef.current.startY
+              setCompanionTopCardHeight(splitDragRef.current.startSize + deltaY)
+            }}
+            onPointerUp={(e) => {
+              if (draggingSplit !== 'h') return
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId)
+              } catch {
+                // ignore
+              }
+              setDraggingSplit(null)
+            }}
+            onLostPointerCapture={() => {
+              if (draggingSplit === 'h') setDraggingSplit(null)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setCompanionTopCardHeight(resolvedTopCardH - 20)
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setCompanionTopCardHeight(resolvedTopCardH + 20)
+              } else if (e.key === 'Home') {
+                e.preventDefault()
+                setCompanionTopCardHeight(105)
+              } else if (e.key === 'End') {
+                e.preventDefault()
+                setCompanionTopCardHeight(maxTopCardH)
+              }
+            }}
+          />
+          </>
         )}
 
         {/* < 10ms Pre-Trade Deja-Vu + Matched Symbol Past Losses Banner */}
@@ -1018,10 +1122,90 @@ export const CompanionHomePanel: React.FC = () => {
         </div>
       </div>
 
-      {/* RIGHT COLUMN (60%): Clean Single KLineChart Auto-Drawing Real Avg Cost, Stop-Loss Keylevel & 2021–2026 MUA/BÁN Pins */}
+      {/* Vertical Splitter between Left Companion Column & Right KLineChart */}
+      {!isZenChart && (
+        <div
+          data-testid="companion-split-v"
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Kéo thay đổi độ rộng khung Đồng Hành (Nhấp đúp để khôi phục mặc định)"
+          aria-valuemin={320}
+          aria-valuemax={maxLeftW}
+          aria-valuenow={resolvedLeftW}
+          title="Kéo thay đổi độ rộng khung Đồng Hành · Nhấp đúp để khôi phục mặc định"
+          className="split-handle-v"
+          data-dragging={draggingSplit === 'v'}
+          onDoubleClick={resetCompanionLeftWidth}
+          onPointerDown={(e) => {
+            e.preventDefault()
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId)
+            } catch {
+              // ignore synthetic pointer events
+            }
+            splitDragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              startSize: resolvedLeftW,
+            }
+            setDraggingSplit('v')
+          }}
+          onPointerMove={(e) => {
+            if (draggingSplit !== 'v') return
+            const deltaX = e.clientX - splitDragRef.current.startX
+            setCompanionLeftWidth(splitDragRef.current.startSize + deltaX)
+          }}
+          onPointerUp={(e) => {
+            if (draggingSplit !== 'v') return
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId)
+            } catch {
+              // ignore
+            }
+            setDraggingSplit(null)
+          }}
+          onLostPointerCapture={() => {
+            if (draggingSplit === 'v') setDraggingSplit(null)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault()
+              setCompanionLeftWidth(resolvedLeftW - 24)
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault()
+              setCompanionLeftWidth(resolvedLeftW + 24)
+            } else if (e.key === 'Home') {
+              e.preventDefault()
+              setCompanionLeftWidth(320)
+            } else if (e.key === 'End') {
+              e.preventDefault()
+              setCompanionLeftWidth(maxLeftW)
+            }
+          }}
+        />
+      )}
+
+      {/* RIGHT COLUMN: Clean Single KLineChart Auto-Drawing Real Avg Cost, Stop-Loss Keylevel & 2021–2026 MUA/BÁN Pins */}
       <div className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
         {replay?.active && <ReplayControlBar />}
         <div className="flex-1 min-h-0 relative overflow-hidden">
+          {isZenChart && (
+            <button
+              type="button"
+              data-testid="companion-zen-restore-pill"
+              onClick={toggleZenChartMode}
+              className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid #089981',
+                color: 'var(--tv-text-primary)',
+              }}
+              title={`Mở lại khung Đồng Hành Hàng Ngày (${formatShortcut('Z', { alt: true })})`}
+            >
+              <span>🧭 Mở khung Đồng Hành ({formatShortcut('Z', { alt: true })})</span>
+            </button>
+          )}
           <KLineViewport
             pane={mainPane}
             isActive={true}

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ChevronRight, Eye, EyeOff, Lock, Magnet, Trash2, Unlock } from 'lucide-react'
+import { ChevronRight, ChevronsLeft, ChevronsRight, Eye, EyeOff, Lock, Magnet, Trash2, Unlock } from 'lucide-react'
 import { ALL_DRAWING_TOOLS_COUNT, DRAWING_TOOL_GROUPS, DrawingToolIcon } from '../chart/drawingIcons'
 import { useWorkspaceStore } from '../store/workspaceStore'
 
@@ -8,12 +8,14 @@ export const LeftDrawingRail: React.FC = () => {
   const magnetMode = useWorkspaceStore((s) => s.magnetMode)
   const drawingsLocked = useWorkspaceStore((s) => s.drawingsLocked)
   const drawingsHidden = useWorkspaceStore((s) => s.drawingsHidden)
+  const leftRailCollapsed = useWorkspaceStore((s) => s.leftRailCollapsed)
 
   const setActiveDrawingTool = useWorkspaceStore((s) => s.setActiveDrawingTool)
   const setMagnetMode = useWorkspaceStore((s) => s.setMagnetMode)
   const toggleDrawingsLocked = useWorkspaceStore((s) => s.toggleDrawingsLocked)
   const toggleDrawingsHidden = useWorkspaceStore((s) => s.toggleDrawingsHidden)
   const triggerClearDrawings = useWorkspaceStore((s) => s.triggerClearDrawings)
+  const setLeftRailCollapsed = useWorkspaceStore((s) => s.setLeftRailCollapsed)
 
   // Remember last selected tool per group just like TradingView Supercharts
   const [groupChoice, setGroupChoice] = useState<Record<string, string>>(() =>
@@ -51,17 +53,39 @@ export const LeftDrawingRail: React.FC = () => {
     else setMagnetMode('normal')
   }
 
+  if (leftRailCollapsed) {
+    return (
+      <button
+        type="button"
+        data-testid="left-drawing-rail-expand"
+        aria-label="Mở thanh công cụ vẽ biểu đồ"
+        title="Mở lại thanh công cụ vẽ biểu đồ (37+ công cụ)"
+        onClick={() => setLeftRailCollapsed(false)}
+        className="absolute bottom-2 left-1.5 z-25 inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer select-none"
+        style={{
+          backgroundColor: 'var(--tv-bg-elevated)',
+          border: '1px solid var(--tv-border)',
+          color: 'var(--tv-text-primary)',
+        }}
+      >
+        <ChevronsRight className="w-3.5 h-3.5 text-[#2962FF]" />
+        <span>Vẽ</span>
+      </button>
+    )
+  }
+
   return (
     <aside
       ref={railRef}
       aria-label="Thanh công cụ vẽ biểu đồ"
-      className="relative z-20 flex flex-col items-center py-1.5 gap-1 shrink-0 select-none"
+      className="relative z-20 flex flex-col items-center py-1 shrink-0 select-none h-full min-h-0"
       style={{
         width: 42,
         backgroundColor: 'var(--tv-bg-panel)',
         borderRight: '1px solid var(--tv-border)',
       }}
     >
+      <div className="flex-1 min-h-0 w-full flex flex-col items-center gap-1 overflow-y-auto no-scrollbar py-0.5">
       {/* Crosshair / Cursor reset */}
       <button
         type="button"
@@ -184,12 +208,33 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label="Xóa toàn bộ hình vẽ trên mã đang xem"
-        className="tv-icon-btn w-8 h-8 hover:text-[#F23645]"
+        className="tv-icon-btn w-8 h-8 hover:text-[#F23645] shrink-0"
         onClick={triggerClearDrawings}
         title="Xóa toàn bộ hình vẽ trên mã đang xem"
       >
         <Trash2 className="w-4 h-4" />
       </button>
+      </div>
+
+      {/* Collapse Left Rail Latch (`+42px` horizontal chart room) */}
+      <div
+        className="pt-1 mt-0.5 w-full flex justify-center shrink-0"
+        style={{ borderTop: '1px solid var(--tv-border)' }}
+      >
+        <button
+          type="button"
+          data-testid="left-drawing-rail-collapse"
+          aria-label="Thu gọn thanh công cụ vẽ"
+          title="Thu gọn thanh công cụ vẽ (+42px cho biểu đồ)"
+          className="tv-icon-btn w-8 h-6"
+          onClick={() => {
+            setOpenGroupId(null)
+            setLeftRailCollapsed(true)
+          }}
+        >
+          <ChevronsLeft className="w-3.5 h-3.5" />
+        </button>
+      </div>
 
       {/* Flyout Popover for Active Group */}
       {openGroup && (

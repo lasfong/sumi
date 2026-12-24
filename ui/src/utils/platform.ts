@@ -3,6 +3,8 @@
  * Ensures Sumi UI never hardcodes macOS-only glyphs (`⌘`/`⌥`) on Windows or Linux.
  */
 
+export const SUMI_WORKSTATION_VERSION = 'v4.3.3'
+
 export function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false
   const uaData = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData

@@ -4,9 +4,13 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  Lightbulb,
+  Maximize2,
+  Minimize2,
   Pin,
   RotateCcw,
   Send,
+  Settings,
   ShieldAlert,
   Swords,
   X,
@@ -14,7 +18,8 @@ import {
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import { DEFAULT_SUMI_AGENT_WIDTH, useWorkspaceStore } from '../store/workspaceStore'
+import { SUMI_WORKSTATION_VERSION, formatShortcut } from '../utils/platform'
 import type {
   AgentActionChipDto,
   AgentChatTurnResponseDto,
@@ -223,6 +228,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const companionMessages = useWorkspaceStore((s) => s.companionChatMessages)
 
   const setSumiAgentOpen = useWorkspaceStore((s) => s.setSumiAgentOpen)
+  const setSumiAgentWidth = useWorkspaceStore((s) => s.setSumiAgentWidth)
+  const toggleSumiAgentWideReader = useWorkspaceStore((s) => s.toggleSumiAgentWideReader)
+  const sumiAgentPreWideWidth = useWorkspaceStore((s) => s.sumiAgentPreWideWidth)
+  const companionPreset = useWorkspaceStore((s) => s.companionPreset)
+  const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
@@ -268,6 +278,17 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   const [blindMessages, setBlindMessages] = useState<CompanionRenderedChatItem[]>([])
   const messages = isBlindMasked ? blindMessages : companionMessages
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const runtimePopoverWrapRef = useRef<HTMLDivElement | null>(null)
+  const [runtimePopoverOpen, setRuntimePopoverOpen] = useState<boolean>(false)
+  const runtimePopoverOpenRef = useRef<boolean>(false)
+  runtimePopoverOpenRef.current = runtimePopoverOpen
+  const [showQuickPrompts, setShowQuickPrompts] = useState<boolean>(false)
+  const [draggingDrawerEdge, setDraggingDrawerEdge] = useState<boolean>(false)
+  const drawerDragRef = useRef<{ startX: number; startWidth: number }>({
+    startX: 0,
+    startWidth: DEFAULT_SUMI_AGENT_WIDTH,
+  })
 
   // Dojo Sparring state (M7)
   const [dojoTheme, setDojoTheme] = useState<string>('unified_tam_hop_123bo')
@@ -417,11 +438,24 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
   useEffect(() => {
     if (!open || !chatBusy) return
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault()
-        ev.stopPropagation()
-        void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
+      if (ev.key !== 'Escape' || ev.defaultPrevented) return
+      if (runtimePopoverOpenRef.current) return
+      if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return
+      const st = useWorkspaceStore.getState()
+      if (
+        st.symbolSearchOpen ||
+        st.commandPaletteOpen ||
+        st.helpGuideModalOpen ||
+        st.indicatorsModalOpen ||
+        st.editingIndicator ||
+        st.tradePlannerOpen ||
+        st.debriefModalOpen
+      ) {
+        return
       }
+      ev.preventDefault()
+      ev.stopPropagation()
+      void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -461,12 +495,47 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     return () => mql.removeEventListener('change', onChange)
   }, [embeddedInCompanion])
 
+  useEffect(() => {
+    if (!runtimePopoverOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        runtimePopoverWrapRef.current &&
+        !runtimePopoverWrapRef.current.contains(e.target as Node)
+      ) {
+        setRuntimePopoverOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setRuntimePopoverOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [runtimePopoverOpen])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const nextH = promptInput ? Math.min(96, Math.max(30, el.scrollHeight)) : 30
+    el.style.height = `${nextH}px`
+  }, [promptInput, open, tab])
+
   if (!open) return null
 
   const sendPrompt = async (customText?: string) => {
     const q = (customText ?? promptInput).trim()
     if (!q || chatBusy) return
     if (!customText) setPromptInput('')
+    setShowQuickPrompts(false)
 
     const sendInBlind = isBlindMasked
     const appendMsg = sendInBlind ? setBlindMessages : setCompanionMessages
@@ -885,40 +954,272 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
     setStatus(st)
   }
 
+  const isLiveAcpActive =
+    preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
+  const isWideActive = embeddedInCompanion
+    ? companionPreset === 'focus_ai'
+    : sumiAgentPreWideWidth !== null
+  const maxDrawerW =
+    typeof window !== 'undefined' && window.innerWidth > 0
+      ? Math.max(300, Math.min(760, Math.round(window.innerWidth * 0.6)))
+      : 760
+
   return (
     <aside
       aria-label="Ngăn kéo Cộng sự AI Sumi Agent"
-      className={`flex flex-col h-full shrink-0 overflow-hidden select-text ${
+      className={`relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
         !embeddedInCompanion && compactSlideOver
           ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
           : ''
       }`}
       style={{
         width: embeddedInCompanion ? '100%' : `${width}px`,
-        maxWidth: !embeddedInCompanion && compactSlideOver ? 'min(420px, 46vw)' : undefined,
+        maxWidth: !embeddedInCompanion ? 'min(760px, 60vw)' : undefined,
         backgroundColor: 'var(--tv-bg-panel)',
         borderLeft: embeddedInCompanion ? 'none' : '1px solid var(--tv-border)',
       }}
     >
-      {/* Top Bar */}
+      {/* Left Resize Edge for Pro Mode (`300px .. min(760px, 60vw)`) */}
+      {!embeddedInCompanion && (
+        <div
+          data-testid="sumi-agent-resize-handle"
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Kéo thay đổi độ rộng Sumi Agent (Nhấp đúp để khôi phục 380px)"
+          aria-valuemin={300}
+          aria-valuemax={maxDrawerW}
+          aria-valuenow={width}
+          title="Kéo thay đổi độ rộng Sumi Agent · Nhấp đúp khôi phục 380px"
+          data-dragging={draggingDrawerEdge}
+          className="absolute left-0 top-0 bottom-0 w-1.5 z-30 cursor-col-resize hover:bg-[var(--tv-accent)] data-[dragging=true]:bg-[var(--tv-accent)] transition-colors"
+          onDoubleClick={() => setSumiAgentWidth(DEFAULT_SUMI_AGENT_WIDTH)}
+          onPointerDown={(e) => {
+            e.preventDefault()
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId)
+            } catch {
+              // ignore synthetic pointer events
+            }
+            drawerDragRef.current = { startX: e.clientX, startWidth: width }
+            setDraggingDrawerEdge(true)
+          }}
+          onPointerMove={(e) => {
+            if (!draggingDrawerEdge) return
+            const deltaX = drawerDragRef.current.startX - e.clientX
+            setSumiAgentWidth(drawerDragRef.current.startWidth + deltaX)
+          }}
+          onPointerUp={(e) => {
+            if (!draggingDrawerEdge) return
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId)
+            } catch {
+              // ignore
+            }
+            setDraggingDrawerEdge(false)
+          }}
+          onLostPointerCapture={() => {
+            if (draggingDrawerEdge) setDraggingDrawerEdge(false)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault()
+              setSumiAgentWidth(width + 24)
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault()
+              setSumiAgentWidth(width - 24)
+            } else if (e.key === 'Home') {
+              e.preventDefault()
+              setSumiAgentWidth(300)
+            } else if (e.key === 'End') {
+              e.preventDefault()
+              setSumiAgentWidth(maxDrawerW)
+            }
+          }}
+        />
+      )}
+
+      {/* Compact Top Bar (`32px`) */}
       <div
-        className="flex items-center justify-between px-3 py-2 shrink-0"
-        style={{ borderBottom: '1px solid var(--tv-border)' }}
+        data-testid="sumi-agent-topbar"
+        className="relative flex items-center justify-between gap-1 px-2.5 shrink-0"
+        style={{ height: 32, borderBottom: '1px solid var(--tv-border)' }}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <span className="text-[12px] font-bold truncate">Sumi Agent v4.3.1</span>
+        <div className="flex items-center gap-1 min-w-0">
+          <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
+          <span className="text-[11.5px] font-bold truncate">
+            Sumi Agent {SUMI_WORKSTATION_VERSION}
+          </span>
           <span
-            className="px-1.5 py-0.5 rounded text-[11px] font-semibold truncate"
+            className="px-1.5 py-0 rounded text-[11px] font-semibold truncate"
             style={{
               backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
-              color: isBlindMasked ? 'var(--tv-warn-text)' : '#2962FF',
+              color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
             }}
           >
-            {isBlindMasked ? `🔒 ${displayTicker} · Blind` : `@${displayTicker} · ${activePane.interval}`}
+            {isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker}·${activePane.interval}`}
           </span>
         </div>
-        <div className="flex items-center gap-1">
+
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Anchored Model / Thought / ACP Settings Popover */}
+          <div ref={runtimePopoverWrapRef} className="relative">
+            <button
+              type="button"
+              data-testid="sumi-agent-runtime-popover-btn"
+              aria-expanded={runtimePopoverOpen}
+              aria-label="Cấu hình Mô hình AI & Động cơ ACP"
+              title={
+                isLiveAcpActive
+                  ? isBlindMasked
+                    ? 'Đang chạy Blind Antigravity ACP (0% lộ mã) — Bấm chọn Model / Suy nghĩ'
+                    : `Đang chạy Live Antigravity ACP (${selectedModel}) — Bấm cấu hình`
+                  : 'Đang chạy Động cơ Định lượng Rust (<5ms Offline) — Bấm cấu hình Model / agy ACP'
+              }
+              onClick={() => setRuntimePopoverOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+              style={{
+                backgroundColor: isLiveAcpActive
+                  ? 'rgba(8, 153, 129, 0.16)'
+                  : 'rgba(251, 192, 45, 0.14)',
+                borderColor: isLiveAcpActive
+                  ? 'rgba(8, 153, 129, 0.45)'
+                  : 'color-mix(in srgb, var(--tv-warn-text) 45%, transparent)',
+                color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
+              }}
+            >
+              <span>{isLiveAcpActive ? (isBlindMasked ? '🔒 Blind' : '🟢 ACP') : '🟡 Rust'}</span>
+              <Settings className="w-3 h-3 shrink-0" />
+            </button>
+
+            {runtimePopoverOpen && (
+              <div
+                data-testid="sumi-agent-runtime-popover"
+                className="absolute right-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--tv-bg-elevated)',
+                  border: '1px solid var(--tv-border)',
+                  color: 'var(--tv-text-primary)',
+                }}
+              >
+                <div className="flex items-center justify-between font-bold text-[11px]">
+                  <span>Động Cơ &amp; Mô Hình Sumi Agent</span>
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[10.5px]"
+                    style={{
+                      backgroundColor: isLiveAcpActive
+                        ? 'rgba(8, 153, 129, 0.16)'
+                        : 'rgba(251, 192, 45, 0.16)',
+                      color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
+                    }}
+                  >
+                    {isLiveAcpActive
+                      ? isBlindMasked
+                        ? '🟢 Blind ACP'
+                        : '🟢 Live ACP'
+                      : '🟡 Offline Rust <5ms'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="space-y-0.5">
+                    <span className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      Mô hình AI
+                    </span>
+                    <select
+                      aria-label="Chọn mô hình AI"
+                      value={selectedModel}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      className="w-full px-1.5 py-1 rounded text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      {(status?.catalog.models ?? [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]).map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      Mức suy nghĩ
+                    </span>
+                    <select
+                      aria-label="Mức suy nghĩ"
+                      value={thoughtLevel}
+                      onChange={(e) => setThoughtLevel(e.target.value)}
+                      className="w-full px-1.5 py-1 rounded text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      {(status?.catalog.thoughtLevels ?? [{ value: 'high', name: 'High' }]).map((t) => (
+                        <option key={t.value} value={t.value}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <label className="flex items-center justify-between gap-2 pt-1 border-t cursor-pointer select-none" style={{ borderColor: 'var(--tv-border)' }}>
+                  <span>Ưu tiên kết nối Live `agy acp`</span>
+                  <input
+                    type="checkbox"
+                    checked={isLiveAcpActive}
+                    disabled={status?.agyProbe.status !== 'available' || isOfflineNow}
+                    onChange={(e) => {
+                      userToggledAcpRef.current = true
+                      setPreferLiveAcp(e.target.checked)
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {tab === 'copilot' && messages.length > 0 && (
+            <button
+              type="button"
+              data-testid="sumi-agent-prompts-toggle"
+              aria-pressed={showQuickPrompts}
+              aria-label="Gợi ý câu hỏi nhanh"
+              title="Hiện / Ẩn gợi ý câu hỏi nhanh"
+              onClick={() => setShowQuickPrompts((v) => !v)}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
+              style={{
+                borderColor: showQuickPrompts ? 'var(--tv-accent)' : 'var(--tv-border)',
+                color: showQuickPrompts ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+              }}
+            >
+              <Lightbulb className="w-3 h-3" />
+              <span className="hidden sm:inline">Gợi ý</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="sumi-agent-wide-toggle"
+            aria-pressed={isWideActive}
+            aria-label={isWideActive ? 'Thu gọn khung đọc AI' : 'Đọc rộng khung AI'}
+            title={`${isWideActive ? 'Khôi phục bề rộng khung AI' : 'Mở rộng khung đọc AI'} (${formatShortcut('C', { alt: true })})`}
+            onClick={() =>
+              embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentWideReader()
+            }
+            className="tv-icon-btn w-6 h-6"
+            data-active={isWideActive}
+          >
+            {isWideActive ? (
+              <Minimize2 className="w-3 h-3" />
+            ) : (
+              <Maximize2 className="w-3 h-3" />
+            )}
+          </button>
+
           {companionMessages.length > 0 && !isBlindMasked && (
             <button
               type="button"
@@ -930,15 +1231,15 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
               title="Làm mới lịch sử trò chuyện"
             >
-              Xóa chat
+              Xóa
             </button>
           )}
           {!embeddedInCompanion && (
             <button
               type="button"
               onClick={() => setSumiAgentOpen(false)}
-              className="tv-icon-btn"
-              title="Đóng Sumi Agent (⌘J)"
+              className="tv-icon-btn w-6 h-6"
+              title={`Đóng Sumi Agent (${formatShortcut('J', { mod: true })})`}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -946,10 +1247,11 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
         </div>
       </div>
 
-      {/* 4 Mode Tabs */}
+      {/* Compact 4 Mode Tabs (`28px` -> Total TopBar + ModeTabs = `60px`!) */}
       <div
-        className="grid grid-cols-4 gap-0.5 px-2 py-1.5 text-[11px] font-semibold shrink-0"
-        style={{ borderBottom: '1px solid var(--tv-border)' }}
+        data-testid="sumi-agent-modetabs"
+        className="grid grid-cols-4 gap-0.5 px-2 items-center text-[11px] font-semibold shrink-0"
+        style={{ height: 28, borderBottom: '1px solid var(--tv-border)' }}
       >
         {(
           [
@@ -966,14 +1268,14 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               key={item.key}
               type="button"
               onClick={() => setTab(item.key)}
-              className="flex items-center justify-center gap-1 py-1 rounded border-0 cursor-pointer"
+              className="flex items-center justify-center gap-1 h-[22px] rounded border-0 cursor-pointer whitespace-nowrap"
               style={{
                 backgroundColor: active ? '#2962FF' : 'transparent',
                 color: active ? '#FFFFFF' : 'var(--tv-text-secondary)',
               }}
             >
-              <Icon className="w-3 h-3" />
-              <span>{item.label}</span>
+              <Icon className="w-3 h-3 shrink-0" />
+              <span className="truncate">{item.label}</span>
             </button>
           )
         })}
@@ -982,110 +1284,40 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
       {/* TAB 1: CO-PILOT PTKT */}
       {tab === 'copilot' && (
         <div className="flex flex-col flex-1 min-h-0">
-          {/* Model & ACP Runtime Bar */}
-          <div
-            className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 text-[11px]"
-            style={{ borderBottom: '1px solid var(--tv-border)' }}
-          >
-            <div className="flex items-center gap-1">
-              <select
-                aria-label="Chọn mô hình AI"
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="px-1.5 py-0.5 rounded text-[11px]"
-                style={{
-                  backgroundColor: 'var(--tv-bg-input)',
-                  color: 'var(--tv-text-primary)',
-                  border: '1px solid var(--tv-border)',
-                }}
-              >
-                {(status?.catalog.models ?? [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]).map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Mức suy nghĩ"
-                value={thoughtLevel}
-                onChange={(e) => setThoughtLevel(e.target.value)}
-                className="px-1 py-0.5 rounded text-[11px]"
-                style={{
-                  backgroundColor: 'var(--tv-bg-input)',
-                  color: 'var(--tv-text-primary)',
-                  border: '1px solid var(--tv-border)',
-                }}
-              >
-                {(status?.catalog.thoughtLevels ?? [{ value: 'high', name: 'High' }]).map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
+          {/* Smart Single-Row Quick Prompt Pills (`28px` when empty or toggled, `0px` while chatting!) */}
+          {(messages.length === 0 || showQuickPrompts) && (
+            <div
+              data-testid="sumi-agent-quick-prompts"
+              className="flex items-center gap-1 px-2 overflow-x-auto no-scrollbar whitespace-nowrap shrink-0"
+              style={{ height: 28, borderBottom: '1px solid var(--tv-border)' }}
+            >
+              {(isBlindMasked
+                ? [
+                    'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
+                    'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
+                    'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
+                  ]
+                : [
+                    'Hôm nay tôi cần chú ý gì?',
+                    'Khám danh mục thật của tôi',
+                    'Chỉ tôi lỗi hay mắc nhất 2021–2026',
+                    `Tôi định mua ${displayTicker} hôm nay được không?`,
+                    'Bắt đầu từ đâu? (Cẩm nang 15p/ngày)',
+                  ]
+              ).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={chatBusy}
+                  onClick={() => void sendPrompt(q)}
+                  className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+                  style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                >
+                  {q}
+                </button>
+              ))}
             </div>
-            <div className="flex items-center gap-1.5">
-              <span
-                className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
-                style={{
-                  backgroundColor:
-                    preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
-                      ? 'rgba(8, 153, 129, 0.16)'
-                      : 'rgba(251, 192, 45, 0.16)',
-                  color:
-                    preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
-                      ? '#089981'
-                      : 'var(--tv-warn-text)',
-                }}
-              >
-                {preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
-                  ? isBlindMasked
-                    ? '🟢 Blind Antigravity ACP (0% lộ mã)'
-                    : '🟢 Live Antigravity ACP'
-                  : '🟡 Offline Rust Engine'}
-              </span>
-              <label className="flex items-center gap-1 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow}
-                  disabled={status?.agyProbe.status !== 'available' || isOfflineNow}
-                  onChange={(e) => {
-                    userToggledAcpRef.current = true
-                    setPreferLiveAcp(e.target.checked)
-                  }}
-                />
-                <span>agy ACP</span>
-              </label>
-            </div>
-          </div>
-
-          {/* Quick Prompt Pills */}
-          <div className="flex flex-wrap gap-1 px-2.5 py-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-            {(isBlindMasked
-              ? [
-                  'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
-                  'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
-                  'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
-                ]
-              : [
-                  'Hôm nay tôi cần chú ý gì?',
-                  'Khám danh mục thật của tôi',
-                  'Chỉ tôi lỗi hay mắc nhất 2021–2026',
-                  `Tôi định mua ${displayTicker} hôm nay được không?`,
-                  'Bắt đầu từ đâu? (Cẩm nang 15p/ngày)',
-                ]
-            ).map((q) => (
-              <button
-                key={q}
-                type="button"
-                disabled={chatBusy}
-                onClick={() => void sendPrompt(q)}
-                className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90"
-                style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
+          )}
 
           {/* Message Stream */}
           <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 text-[11.5px]">
@@ -1230,23 +1462,37 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Input Box */}
+          {/* Multi-Line Auto-Growing Input Box (`1–4` lines, Vietnamese Telex/VNI IME-safe) */}
           <form
             onSubmit={(e) => {
               e.preventDefault()
               void sendPrompt()
             }}
-            className="flex items-center gap-1.5 p-2 shrink-0"
+            className="flex items-end gap-1.5 p-2 shrink-0"
             style={{ borderTop: '1px solid var(--tv-border)' }}
           >
-            <input
-              type="text"
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              data-testid="sumi-agent-prompt-textarea"
               aria-label="Nhập câu hỏi cho Sumi Agent"
               value={promptInput}
               onChange={(e) => setPromptInput(e.target.value)}
-              placeholder={`Hỏi về ${displayTicker} (QMV + Medio + 123BO)...`}
-              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px]"
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.keyCode !== 229
+                ) {
+                  e.preventDefault()
+                  void sendPrompt()
+                }
+              }}
+              placeholder={`Hỏi về ${displayTicker} (Enter gửi · Shift+Enter xuống dòng)...`}
+              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px] leading-snug resize-none max-h-24 overflow-y-auto tv-scroll"
               style={{
+                minHeight: 30,
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
                 border: '1px solid var(--tv-border)',
@@ -1258,7 +1504,7 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
                 aria-label="Dừng lượt trả lời hiện tại (Esc)"
                 title="Dừng lượt trả lời (Esc)"
                 onClick={cancelActiveTurn}
-                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold"
+                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold shrink-0"
               >
                 Dừng
               </button>
@@ -1266,7 +1512,8 @@ export const SumiAgentDrawer: React.FC<{ embeddedInCompanion?: boolean }> = ({
               <button
                 type="submit"
                 disabled={!promptInput.trim()}
-                className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+                title="Gửi câu hỏi (Enter)"
+                className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
               </button>

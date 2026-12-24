@@ -20,6 +20,11 @@
   --tv-warn-text-dark: #FBC02D;
   --tv-amber-text-dark: #FF9800;
   --tv-cyan-text-dark: #00BCD4;
+  --tv-accent-text-dark: #60A5FA;
+  --tv-up-text-dark: #34D399;
+  --tv-down-text-dark: #F87171;
+  --tv-purple-text-dark: #D8B4FE;
+  --tv-muted-badge-text-dark: #CBD5E1;
 
   /* Exact TradingView Supercharts Light Tokens (WCAG AA >= 4.5:1) */
   --tv-bg-chart-light: #FFFFFF;
@@ -30,14 +35,19 @@
   --tv-hover-light: #F0F3FA;
   --tv-active-light: #E0E3EB;
   --tv-text-primary-light: #131722;
-  --tv-text-secondary-light: #6A6D78;
-  --tv-text-muted-light: #9598A1;
-  --tv-vn-ceil-light: #9C27B0;
-  --tv-vn-floor-light: #0097A7;
+  --tv-text-secondary-light: #575A65;
+  --tv-text-muted-light: #6A6D78;
+  --tv-vn-ceil-light: #7E22CE;
+  --tv-vn-floor-light: #0E7490;
   --tv-vn-ref-light: #92400E;
   --tv-warn-text-light: #92400E;
   --tv-amber-text-light: #B45309;
   --tv-cyan-text-light: #0E7490;
+  --tv-accent-text-light: #1D4ED8;
+  --tv-up-text-light: #047857;
+  --tv-down-text-light: #B91C1C;
+  --tv-purple-text-light: #6B21A8;
+  --tv-muted-badge-text-light: #334155;
 
   /* Brand & Semantic Market Colors */
   --tv-accent: #2962FF;
@@ -47,6 +57,7 @@
   --tv-up-soft: rgba(8, 153, 129, 0.16);
   --tv-down: #F23645;
   --tv-down-soft: rgba(242, 54, 69, 0.16);
+  --sumi-agent-open-w: 380px;
 
   /* Active surface tokens default to dark */
   --tv-bg-chart: var(--tv-bg-chart-dark);
@@ -65,6 +76,11 @@
   --tv-warn-text: var(--tv-warn-text-dark);
   --tv-amber-text: var(--tv-amber-text-dark);
   --tv-cyan-text: var(--tv-cyan-text-dark);
+  --tv-accent-text: var(--tv-accent-text-dark);
+  --tv-up-text: var(--tv-up-text-dark);
+  --tv-down-text: var(--tv-down-text-dark);
+  --tv-purple-text: var(--tv-purple-text-dark);
+  --tv-muted-badge-text: var(--tv-muted-badge-text-dark);
 
   --tv-scrollbar-track: transparent;
   --tv-scrollbar-thumb: #363A45;
@@ -91,6 +107,13 @@
   --tv-warn-text: var(--tv-warn-text-dark);
   --tv-amber-text: var(--tv-amber-text-dark);
   --tv-cyan-text: var(--tv-cyan-text-dark);
+  --tv-accent-text: var(--tv-accent-text-dark);
+  --tv-up-text: var(--tv-up-text-dark);
+  --tv-down-text: var(--tv-down-text-dark);
+  --tv-purple-text: var(--tv-purple-text-dark);
+  --tv-muted-badge-text: var(--tv-muted-badge-text-dark);
+  --tv-up: #089981;
+  --tv-down: #F23645;
   --tv-scrollbar-thumb: #363A45;
 }
 
@@ -113,6 +136,13 @@
   --tv-warn-text: var(--tv-warn-text-light);
   --tv-amber-text: var(--tv-amber-text-light);
   --tv-cyan-text: var(--tv-cyan-text-light);
+  --tv-accent-text: var(--tv-accent-text-light);
+  --tv-up-text: var(--tv-up-text-light);
+  --tv-down-text: var(--tv-down-text-light);
+  --tv-purple-text: var(--tv-purple-text-light);
+  --tv-muted-badge-text: var(--tv-muted-badge-text-light);
+  --tv-up: #047857;
+  --tv-down: #C81E1E;
   --tv-scrollbar-thumb: #B2B5BE;
 }
 
@@ -134,6 +164,13 @@
     --tv-warn-text: light-dark(var(--tv-warn-text-light), var(--tv-warn-text-dark));
     --tv-amber-text: light-dark(var(--tv-amber-text-light), var(--tv-amber-text-dark));
     --tv-cyan-text: light-dark(var(--tv-cyan-text-light), var(--tv-cyan-text-dark));
+    --tv-accent-text: light-dark(var(--tv-accent-text-light), var(--tv-accent-text-dark));
+    --tv-up-text: light-dark(var(--tv-up-text-light), var(--tv-up-text-dark));
+    --tv-down-text: light-dark(var(--tv-down-text-light), var(--tv-down-text-dark));
+    --tv-purple-text: light-dark(var(--tv-purple-text-light), var(--tv-purple-text-dark));
+    --tv-muted-badge-text: light-dark(var(--tv-muted-badge-text-light), var(--tv-muted-badge-text-dark));
+    --tv-up: light-dark(#047857, #089981);
+    --tv-down: light-dark(#C81E1E, #F23645);
     --tv-scrollbar-thumb: light-dark(#B2B5BE, #363A45);
   }
 }
@@ -411,6 +448,12 @@ table.tv-table td {
 
 table.tv-table tbody tr:hover {
   background-color: var(--tv-hover);
+}
+
+table.tv-table th.tv-sticky-col-left,
+table.tv-table td.tv-sticky-col-left {
+  padding-right: 14px;
+  border-right: 1px solid color-mix(in srgb, var(--tv-border) 65%, transparent);
 }
 
 table.tv-table th.tv-sticky-col-left,
