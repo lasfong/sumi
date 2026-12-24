@@ -20,6 +20,7 @@ import {
   resolveRightOverlayPillAnchorX,
 } from '../chart/overlays/tradingViewOverlays'
 import { BottomTradingDock } from '../components/BottomTradingDock'
+import { LabWorkspacePanel } from '../components/LabWorkspacePanel'
 import { RightWidgetBar } from '../components/RightWidgetBar'
 import {
   CommandPaletteModal,
@@ -45,7 +46,7 @@ import {
 
 describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pills & Vi Search', () => {
   it('normalizes NFC/NFD Vietnamese diacritics & đ/Đ across Command Palette, Guides, and Symbol Search', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.3.3')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.4.0')
     expect(normalizeViSearch('')).toBe('')
     expect(normalizeViSearch('   ')).toBe('')
     expect(normalizeViSearch('Ngân hàng TMCP Đầu tư & Phát triển (BIDV)')).toBe(
@@ -153,21 +154,28 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
     expect(formatMistakeCodeShort('M08_PENNY_BOCUNG_CORP_RISK')).toBe('M08')
     expect(formatMistakeChipVi('M08_PENNY_BOCUNG_CORP_RISK')).toContain('M08')
 
-    useWorkspaceStore.setState({ bottomDockOpen: false, rightPanelOpen: true })
+    useWorkspaceStore.setState({ bottomDockOpen: false, rightPanelOpen: true, replay: null })
     const dockHtml = renderToStaticMarkup(React.createElement(BottomTradingDock))
     for (const shortLabel of [
-      'Danh Mục Thật',
-      'Giả Lập T+2',
-      'Kiểm Định WFO',
+      'Danh Mục &amp; 141 Chiến Dịch',
       'Bộ Lọc QMV',
-      'Bản Đồ RRG',
-      'Sổ Tiền Kiểm',
-      'Khảo Nghiệm 16N',
+      'Bản Đồ Ngành RRG',
     ]) {
       expect(dockHtml).toContain(shortLabel)
     }
-    expect(dockHtml).toContain('title="Danh Mục Thật &amp; Giải Phẫu 2021–2026"')
-    expect(dockHtml).toContain('title="Đài Khảo Nghiệm 16 Năm (2010–2026)"')
+    expect(dockHtml).toContain('title="Danh Mục Thật &amp; Giải Phẫu 2021–2026 (141 Chiến Dịch)"')
+
+    const labHtml = renderToStaticMarkup(React.createElement(LabWorkspacePanel))
+    for (const labLabel of [
+      'Dojo &amp; Giả Lập T+2',
+      'So Găng Thật vs Máy',
+      'Kiểm Định WFO/MC',
+      'Khảo Nghiệm 16 Năm',
+      'Sổ Tiền Kiểm SHA-256',
+      'Phòng Lab AI',
+    ]) {
+      expect(labHtml).toContain(labLabel)
+    }
 
     const rightHtml = renderToStaticMarkup(React.createElement(RightWidgetBar))
     for (const rightLabel of ['Theo dõi', 'Cảnh báo', 'Nét vẽ', 'Co-Pilot', 'Yumeko']) {
@@ -178,12 +186,12 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
     expect(rightHtml).toContain('Chẩn đoán Nhanh 6 bước QMV')
 
     const helpHtml = renderToStaticMarkup(React.createElement(HelpAndGuideModal))
-    expect(helpHtml).toContain('Sumi v4.3.3')
+    expect(helpHtml).toContain('Sumi v4.4.0')
     expect(helpHtml).toContain('type="text"')
     expect(helpHtml).not.toContain('type="search"')
 
     const paletteHtml = renderToStaticMarkup(React.createElement(CommandPaletteModal))
-    expect(paletteHtml).toContain('Sumi v4.3.3 Command Palette')
+    expect(paletteHtml).toContain('Sumi v4.4.0 Command Palette')
   })
 
   it('preserves Companion Balanced snapshot across card expansion in Focus AI and exits Pro Zen Mode on panel open', () => {

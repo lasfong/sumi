@@ -1,32 +1,29 @@
-# Cẩm Nang 2: Bản Đồ Giao Diện Sumi — `🧭 Đồng Hành Hàng Ngày` vs. `📈 Supercharts Chuyên Sâu`
+# Cẩm Nang 2: Bản Đồ 3 Không Gian Làm Việc Của Sumi v4.4.0 (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)
 
-Để bạn không bao giờ bị ngợp bởi hàng chục nút bấm kỹ thuật, `Sumi v3.4.2` chia ứng dụng thành **02 Chế Độ Rõ Ràng** chuyển đổi tức thì bằng nút gạt ngay trên thanh tiêu đề trên cùng (`TopHeader`).
+Từ phiên bản **`Sumi v4.4.0`**, toàn bộ ứng dụng được quy hoạch thành **3 Không Gian Độc Lập** theo đúng luồng tư duy thực tế của nhà giao dịch để màn hình tiền thật luôn sạch gọn 100%, không bao giờ bị lẫn với các công cụ thử nghiệm:
 
-## 1. Chế Độ Mặc Định: `🧭 Đồng Hành Hàng Ngày` (Dành cho 90% thời gian sử dụng)
-Mỗi khi mở `Sumi.app`, bạn vào thẳng không gian tối giản gồm **2 cột thoáng đãng**:
-- **Cột Trái (`40%`) — Trung Tâm Trò Chuyện & Thói Quen:**
-  - **`🔥 Checklist & Streak Hôm Nay`:** 3 bước kiểm tra nhanh buổi sáng (`08:40`), phản tư 1 chạm buổi chiều (`15:10`), tạo lịch nhắc bằng tiếng Việt tự nhiên và theo dõi chuỗi ngày kỷ luật liên tiếp.
-  - **`💼 Danh Mục Thật`:** Toàn bộ cổ phiếu bạn đang cầm ngoài đời thực, tiền mặt thật, tỷ trọng `% NAV`, giá vốn chuẩn `Engine A` và khoảng cách an toàn tới điểm cắt lỗ. Bấm vào mã nào là biểu đồ bên phải mở ngay mã đó.
-  - **`🪞 Gương Sai Lầm 2021–2026`:** Tổng kết tự động 6 năm lịch sử khớp lệnh của bạn mà không cần nhập tay, chỉ ra **Top 3 tật xấu làm rò rỉ nhiều tiền nhất** và danh sách từng chiến dịch Mua/Bán cũ.
-  - **Khung Chat `Sumi Agent` Mở Sẵn:** Mạch trò chuyện được lưu bền vững xuyên suốt các ngày và không bị mất khi bạn chuyển mã hay tắt máy. Dưới mỗi câu trả lời luôn có các **Nút Hành Động 1 Chạm (`Action Chips`)** dẫn bạn tới đúng tính năng cần dùng.
-- **Cột Phải (`60%`) — 1 Biểu Đồ Sạch Duy Nhất:**
-  - Khi xem mã đang nắm giữ: Tự động kẻ đường **`Giá vốn thật`** và đường **`Stop-Loss Keylevel`**.
-  - Khi bấm vào một chiến dịch cũ trong `🪞 Gương Sai Lầm 2021–2026`: Biểu đồ tự nhảy về đúng năm đó, gắn mũi tên **`MUA THẬT / BÁN THẬT`** kèm nhãn bệnh `M01..M10` và nút **`🥋 Đánh Lại Trong Dojo`**.
+## 1. Không Gian 1: `🧭 Hôm Nay` (Mặc định — Bàn điều hành tiền thật 15 phút/ngày)
+- **Cụm 3 Thẻ Điều Hành Bên Trái:**
+  1. **`📋 Kế Hoạch` (Mở mặc định):** Hiển thị Đèn giao thông Pha thị trường & Hộp số đi vốn (`0 / 2 / 4 / 6 Slot × 12.5% NAV`), Kịch bản Chiến lược Tuần từ Yumeko (hoặc *Tờ Việc Cần Làm Hôm Nay* trung thực), nút trung tâm **`🎯 Lập Kế Hoạch Lệnh & Kiểm Tra Gác Cổng`**, và thanh thu gọn *Checklist 3 bước + Phản tư 5s + Hẹn giờ tự nhiên*.
+  2. **`🛡️ Danh Mục Thật`:** Toàn bộ cổ phiếu & tiền mặt thật (Read-Only), phân 4 tầng hành động QMV kèm nút **`🎯 Lập lệnh`** ngay trên từng mã.
+  3. **`🪞 Kỷ Luật & Sai Lầm`:** Giải phẫu 6 năm lịch sử khớp lệnh (`2021–2026`), chỉ rõ Top 3 tật xấu làm rò rỉ tiền và nút **`🥋 Dojo`** đưa thẳng sang phòng tập mù để sửa lỗi.
+- **Trợ Lý Hội Thoại `Sumi AI` Thuần Khiết:** Khung trò chuyện 100% tập trung vào hội thoại tiếng Việt tự nhiên và các nút hành động 1 chạm (đã gỡ bỏ toàn bộ các tab nghiên cứu khỏi khung chat).
+- **1 Biểu Đồ Sạch Duy Nhất Bên Phải:** Tự động kẻ đường Giá vốn thật, Stop-Loss Keylevel và ghim mũi tên `MUA THẬT / BÁN THẬT`.
 
-## 2. Chế Độ Nâng Cao: `📈 Supercharts Chuyên Sâu` (Khi muốn soi kỹ thuật sâu)
-Bấm nút **`📈 Chuyên Sâu`** trên thanh trên cùng khi bạn muốn mở đầy đủ "phòng thí nghiệm" phân tích:
-- **Thanh trái:** 43 công cụ vẽ cấu trúc giá, kênh xu hướng, Fibonacci.
-- **Thanh phải (`RightWidgetBar`):**
-  - **`Theo dõi` (Watchlist):** Danh sách các mã bạn đang rình mua (đã đổi tên rõ ràng để không nhầm với `Danh Mục Thật`).
-  - **`Chẩn đoán Nhanh`:** Bảng đọc nhanh 6 bước kỹ thuật của mã đang mở trên biểu đồ.
-  - **`Cảnh báo` & `Cầu nối Yumeko`:** Cảnh báo giá và kiểm tra an toàn BCTC `KT01`.
-- **Khung dưới đáy (`BottomTradingDock`):**
-  - Tab **`Danh Mục Thật & Giải Phẫu 2021–2026`**: Xem bảng chi tiết từng năm `2021..2026`, lọc theo từng mã bệnh `M01..M10`.
-  - Các tab chuyên sâu: `Bộ Lọc Tín Hiệu (Screener)`, `Giao Dịch Giấy T+2`, `Kiểm Thử Chiến Lược`, `Đài Khảo Nghiệm 16 Năm` và `Bảng Phong Thần Đối Chứng`.
+## 2. Không Gian 2: `📈 Phân Tích & Lọc Mã` (Supercharts & Tầm soát thực chiến)
+- **Thanh trên cùng:** Đa biểu đồ (`1–4` ô), `41` chỉ báo, nút trực diện **`🎯 Lập Lệnh`** và trung tâm **`🗄️ Dữ Liệu & Sao Lưu`** (bảng minh bạch 4 nguồn dữ liệu + sao lưu/khôi phục 1 chạm).
+- **Khung dưới đáy (`BottomTradingDock` tinh gọn 3 tab tiền thật):**
+  1. **`🛡️ Danh Mục & 141 Chiến Dịch`** (Bảng hiệu suất từng năm `2021..2026` & bộ lọc `M01..M10`).
+  2. **`🔍 Bộ Lọc QMV`** (Tầm soát Phễu 2 Bước Sumi v4 + Pháp y BCTC 59 cột).
+  3. **`🧭 Bản Đồ Ngành RRG`** (Độ rộng thị trường & vòng xoay 19 ngành).
+  *(Tab thứ 4 `📝 Sổ Lệnh Tập Replay T+2` chỉ tự xuất hiện khi bạn đang bật chế độ tua nến Replay).*
 
-## 3. Ba Phím Tắt Duy Nhất Đáng Nhớ (Không thuộc cũng dùng được hết bằng chuột!)
-- **`F1`** (hoặc nút **`? Cẩm Nang`** góc trên): Mở cuốn hướng dẫn sử dụng này bất cứ lúc nào.
-- **`⌘K`** (hoặc ô tìm kiếm lệnh): Gõ tìm nhanh bất kỳ mã cổ phiếu hoặc màn hình chức năng nào.
-- **`⌘J`**: Bật/tắt nhanh ngăn trò chuyện `Sumi Agent` khi bạn đang ở chế độ `📈 Chuyên Sâu`.
+## 3. Không Gian 3: `🧪 Luyện Tập & Lab` (Phòng rèn phản xạ & Kiểm định định lượng)
+Quy tụ gọn gàng 6 công cụ chuyên sâu kèm giải thích tiếng Việt bình dân 1 dòng:
+- **Nhóm A — Dojo & Tập Lệnh:** `🥋 Phòng Tập Mù Dojo & Giả Lập T+2` · `⚔️ Đối Chiếu Lệnh Thật vs Máy (So Găng)`.
+- **Nhóm B — Quant & AI Lab:** `🔬 Kiểm Định Chiến Lược (WFO/MC)` · `🏛️ Đài Khảo Nghiệm 16 Năm` · `📜 Sổ Tiền Kiểm SHA-256` · `🧬 Phòng Lab Huấn Luyện AI (Tự Dojo & Skills WFO)`.
 
-> **Mới `v4.3.1`:** Plugin 3 Rổ QMV `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng có ở cả hai chế độ; `Bản đồ 5 Pha` hiển thị hộp số `0/2/4/6 Slot × 12.5% NAV`.
+## 4. Ba Phím Tắt Duy Nhất Đáng Nhớ
+- **`F1`**: Mở Cẩm nang hướng dẫn sử dụng 5 tập bất cứ lúc nào.
+- **`⌘K`** (`Ctrl+K`): Tìm nhanh mã chứng khoán hoặc nhảy thẳng tới bất kỳ công cụ nào trong cả 3 không gian.
+- **`⌘J`** (`Ctrl+J`): Bật/tắt nhanh ngăn hội thoại `Sumi AI` khi đang ở không gian `📈 Phân Tích & Lọc Mã`.

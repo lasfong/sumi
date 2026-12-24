@@ -462,7 +462,7 @@ describe('Sumi v4.3.2 — QMV Workstation Ergonomics, Honest 1-Slot Trade Planne
 
     const paletteHtml = renderToStaticMarkup(React.createElement(CommandPaletteModal))
     expect(paletteHtml).toContain('tv-dialog')
-    expect(paletteHtml).toContain('Sumi v4.3.3 Command Palette')
-    expect(paletteHtml).toContain('Đồng Hành v4.3')
+    expect(paletteHtml).toContain('Sumi v4.4.0 Command Palette')
+    expect(paletteHtml).toContain('Không Gian v4.4')
   })
 })
