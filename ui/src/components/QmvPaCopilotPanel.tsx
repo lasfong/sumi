@@ -66,6 +66,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const [data, setData] = useState<QmvPaCopilotResponseDto | null>(null)
   const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
+  const [dejaVuExpanded, setDejaVuExpanded] = useState(false)
   const [loading, setLoading] = useState(false)
   const [sealing, setSealing] = useState(false)
   const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
@@ -188,6 +189,10 @@ export const QmvPaCopilotPanel: React.FC = () => {
   )
 
   const isFormulaTicker = Boolean(activePane?.ticker && isSyntheticFormulaTicker(activePane.ticker))
+
+  useEffect(() => {
+    setDejaVuExpanded(false)
+  }, [activePane?.ticker])
 
   useEffect(() => {
     const tk = activePane?.ticker?.trim()
@@ -506,9 +511,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         : 'rgba(41, 98, 255, 0.14)',
                 color:
                   data.blackboxProvenance === 'qmv_real'
-                    ? '#089981'
+                    ? 'var(--tv-up-text)'
                     : data.blackboxProvenance === 'sumi_native_bb_v41'
-                      ? '#60A5FA'
+                      ? 'var(--tv-accent-text)'
                       : data.blackboxProvenance === 'local_proxy_haircut50'
                         ? 'var(--tv-warn-text)'
                         : 'var(--tv-cyan-text)',
@@ -560,98 +565,135 @@ export const QmvPaCopilotPanel: React.FC = () => {
         {!isBlind &&
           pretradeGuard &&
           ((pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 ||
-            !pretradeGuard.passedClean) && (
-            <div
-              data-testid="copilot-pretrade-dejavu-banner"
-              className="p-2 rounded text-[11px] space-y-1.5"
-              style={{
-                backgroundColor:
-                  pretradeGuard.severity === 'HARD_VETO'
-                    ? 'rgba(242, 54, 69, 0.14)'
-                    : 'rgba(251, 192, 45, 0.12)',
-                border: `1px solid ${
-                  pretradeGuard.severity === 'HARD_VETO'
-                    ? 'rgba(242, 54, 69, 0.5)'
-                    : 'rgba(180, 83, 9, 0.45)'
-                }`,
-              }}
-            >
-              <div className="flex items-center justify-between gap-1.5 font-bold text-[11px]">
-                <span className="flex items-center gap-1">
-                  <ShieldAlert
-                    className="w-3.5 h-3.5 shrink-0"
-                    style={{
-                      color:
-                        pretradeGuard.severity === 'HARD_VETO'
-                          ? '#F23645'
-                          : 'var(--tv-warn-text)',
-                    }}
-                  />
-                  <span>
-                    Gác Cổng Deja-Vu ({pretradeGuard.symbol} · {pretradeGuard.severity})
+            !pretradeGuard.passedClean) &&
+          (() => {
+            const loss0 = pretradeGuard.matchedSymbolPastLosses?.[0]
+            const warn0 = pretradeGuard.triggeredWarnings[0]
+            const quickTag = loss0
+              ? loss0.status === 'open' && typeof loss0.openUnrealizedReturnPct === 'number'
+                ? `Đang ${loss0.openUnrealizedReturnPct >= 0 ? '+' : ''}${loss0.openUnrealizedReturnPct.toFixed(1)}%`
+                : `${loss0.realizedReturnPct >= 0 ? '+' : ''}${loss0.realizedReturnPct.toFixed(1)}%`
+              : warn0
+                ? `[${warn0.shortCode}]`
+                : ''
+            return (
+              <div
+                data-testid="copilot-pretrade-dejavu-banner"
+                className="rounded text-[11px] overflow-hidden"
+                style={{
+                  backgroundColor:
+                    pretradeGuard.severity === 'HARD_VETO'
+                      ? 'rgba(242, 54, 69, 0.14)'
+                      : 'rgba(251, 192, 45, 0.12)',
+                  border: `1px solid ${
+                    pretradeGuard.severity === 'HARD_VETO'
+                      ? 'rgba(242, 54, 69, 0.5)'
+                      : 'rgba(180, 83, 9, 0.45)'
+                  }`,
+                }}
+              >
+                <div className="h-[28px] px-2 flex items-center justify-between gap-1 whitespace-nowrap">
+                  <span className="min-w-0 flex-1 flex items-center gap-1 font-bold truncate">
+                    <ShieldAlert
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color:
+                          pretradeGuard.severity === 'HARD_VETO'
+                            ? 'var(--tv-down)'
+                            : 'var(--tv-warn-text)',
+                      }}
+                    />
+                    <span className="truncate">
+                      Deja-Vu {pretradeGuard.symbol} · {pretradeGuard.severity}
+                      {quickTag ? ` · ${quickTag}` : ''}
+                    </span>
                   </span>
-                </span>
-                {(pretradeGuard.matchedSymbolPastLosses?.length ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleInspectPastLossOnChart(
-                        pretradeGuard.matchedSymbolPastLosses![0],
-                      )
-                    }
-                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/20 text-[#60A5FA] border-0 cursor-pointer shrink-0"
+                  <div className="flex items-center gap-1 shrink-0">
+                    {loss0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleInspectPastLossOnChart(loss0)}
+                        title="Xem vết xe đổ 2021–2026 trên biểu đồ"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0"
+                        style={{ color: 'var(--tv-accent-text)' }}
+                      >
+                        🪞 Vết xe
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="copilot-dejavu-toggle"
+                      aria-expanded={dejaVuExpanded}
+                      onClick={() => setDejaVuExpanded((v) => !v)}
+                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
+                      style={{
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                    >
+                      {dejaVuExpanded ? '▴' : '▾ Chi tiết'}
+                    </button>
+                  </div>
+                </div>
+                {dejaVuExpanded && (
+                  <div
+                    className="px-2 pb-2 pt-1 space-y-1.5 max-h-48 overflow-y-auto tv-scroll"
+                    style={{ borderTop: '1px dashed var(--tv-border)' }}
                   >
-                    🪞 Xem vết xe đổ trên Chart
-                  </button>
+                    {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
+                      const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
+                      return (
+                        <div
+                          key={loss.campaignId}
+                          className="text-[11px] leading-snug"
+                          style={{ color: 'var(--tv-text-primary)' }}
+                        >
+                          {openSummary ? (
+                            <span>{openSummary}</span>
+                          ) : (
+                            <>
+                              <strong>
+                                Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
+                              </strong>{' '}
+                              <span className="font-semibold" style={{ color: 'var(--tv-down)' }}>
+                                {fmtMillionShort(loss.realizedNetPnlVnd)} (
+                                {loss.realizedReturnPct.toFixed(1)}%)
+                              </span>
+                            </>
+                          )}
+                          {loss.isRoundTripGiveback && (
+                            <span>
+                              {' '}
+                              · 🎢 Tàu lượn (bỏ lỡ đỉnh +
+                              {fmtMillionShort(loss.peakUnrealizedPnlVnd)} / +
+                              {loss.mfePct.toFixed(1)}%)
+                            </span>
+                          )}
+                          {loss.mistakeCodes.length > 0 && (
+                            <span style={{ color: 'var(--tv-text-secondary)' }}>
+                              {' '}
+                              [{loss.mistakeCodes.map(formatMistakeChipVi).join(', ')}]
+                            </span>
+                          )}
+                        </div>
+                      )
+                    })}
+                    {pretradeGuard.triggeredWarnings.slice(0, 2).map((w) => (
+                      <div
+                        key={`${w.shortCode}-${w.titleVi}`}
+                        className="text-[11px] leading-snug"
+                        style={{ color: 'var(--tv-text-secondary)' }}
+                      >
+                        <FormattedAgentMarkdown
+                          text={`**[${w.shortCode}]** ${w.warningMessageVi}`}
+                        />
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
-              {(pretradeGuard.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
-                const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
-                return (
-                  <div
-                    key={loss.campaignId}
-                    className="text-[11px] leading-snug"
-                    style={{ color: 'var(--tv-text-primary)' }}
-                  >
-                    {openSummary ? (
-                      <span>{openSummary}</span>
-                    ) : (
-                      <>
-                        <strong>
-                          Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
-                        </strong>{' '}
-                        <span className="text-[#F23645] font-semibold">
-                          {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
-                        </span>
-                      </>
-                    )}
-                    {loss.isRoundTripGiveback && (
-                      <span>
-                        {' '}
-                        · 🎢 Tàu lượn (bỏ lỡ đỉnh +{fmtMillionShort(loss.peakUnrealizedPnlVnd)} / +
-                        {loss.mfePct.toFixed(1)}%)
-                      </span>
-                    )}
-                    {loss.mistakeCodes.length > 0 && (
-                      <span style={{ color: 'var(--tv-text-secondary)' }}>
-                        {' '}
-                        [{loss.mistakeCodes.map(formatMistakeChipVi).join(', ')}]
-                      </span>
-                    )}
-                  </div>
-                )
-              })}
-              {pretradeGuard.triggeredWarnings.slice(0, 2).map((w) => (
-                <div
-                  key={`${w.shortCode}-${w.titleVi}`}
-                  className="text-[11px] leading-snug"
-                  style={{ color: 'var(--tv-text-secondary)' }}
-                >
-                  <FormattedAgentMarkdown text={`**[${w.shortCode}]** ${w.warningMessageVi}`} />
-                </div>
-              ))}
-            </div>
-          )}
+            )
+          })()}
 
         {!isBlind &&
           (data?.corporateSafety ||
@@ -702,7 +744,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       style={{
                         color:
                           ((data?.minorityLeakagePct ?? data?.corporateSafety?.minorityLeakagePct) ?? 0) >= 30
-                            ? '#F59E0B'
+                            ? 'var(--tv-amber-text)'
                             : undefined,
                       }}
                     >
@@ -718,7 +760,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
           <button
             type="button"
             onClick={handleEnableSumiV4Overlays}
-            title="Bật/tắt bộ đôi chỉ báo đặc trưng Zero-Config Sumi v4: SUMI_V4_PA_STRUCTURE (khung giá) + SUMI_V4_FLOW_PULSE (cửa sổ dòng tiền & Hộp số Slot), tự động thu gọn 5 chỉ báo rời cũ"
+            title="Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1) — Bật/tắt bộ đôi chỉ báo đặc trưng Zero-Config Sumi v4: SUMI_V4_PA_STRUCTURE (khung giá) + SUMI_V4_FLOW_PULSE (cửa sổ dòng tiền & Hộp số Slot)"
             className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold text-white border-0 cursor-pointer min-w-0"
             style={{
               backgroundColor: sumiV4DualActive ? '#089981' : '#2962FF',
@@ -727,8 +769,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
             <Layers className="w-3 h-3 shrink-0" />
             <span className="truncate">
               {sumiV4DualActive
-                ? '✓ Đang Bật Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)'
-                : 'Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1)'}
+                ? '✓ Đang Bật Lớp Phủ Sumi v4'
+                : 'Lớp Phủ Sumi v4 (Flip-Zone · VP60)'}
             </span>
           </button>
           <button
@@ -740,7 +782,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 ? 'Cổng Chặn Cứng (Hard Structural Veto) đang kích hoạt — cấm mở vị thế Mua mới!'
                 : isShortS11
                   ? 'Mở phiếu tính vị thế SHORT phái sinh S11 (SL trên Entry, TP dưới Entry)'
-                  : 'Mở phiếu kế hoạch lệnh chia lô chuẩn QMV'
+                  : 'Mở Kế Hoạch Đi Vốn 1 Full Slot (12.5% NAV) chuẩn QMV'
             }
             className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
             style={
@@ -748,7 +790,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 ? {
                     backgroundColor: 'rgba(242, 54, 69, 0.14)',
                     border: '1px solid rgba(242, 54, 69, 0.6)',
-                    color: '#F23645',
+                    color: 'var(--tv-down)',
                   }
                 : isShortS11
                   ? {
@@ -770,7 +812,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 ? 'Cấm Mua (Hard Veto)'
                 : isShortS11
                   ? 'Phiếu SHORT S11'
-                  : 'Lập Phiếu Lệnh 1/3'}
+                  : '🎯 Lập Lệnh 1 Slot (12.5%)'}
             </span>
           </button>
         </div>
@@ -805,7 +847,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               {/* Câu 1 */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#60A5FA]">
+                  <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-accent-text)' }}>
                     Câu 1 · Tầng 1 — Có Tiền Vào Không?
                   </span>
                   <span
@@ -814,7 +856,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       backgroundColor: diag.sumiV4TwoStep.tier1OverallPass
                         ? 'rgba(8, 153, 129, 0.2)'
                         : 'rgba(242, 54, 69, 0.18)',
-                      color: diag.sumiV4TwoStep.tier1OverallPass ? '#089981' : '#F23645',
+                      color: diag.sumiV4TwoStep.tier1OverallPass ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                     }}
                   >
                     {diag.sumiV4TwoStep.tier1OverallPass ? '✓ ĐẠT TẦNG 1' : '✕ CHƯA ĐẠT TẦNG 1'}
@@ -827,12 +869,12 @@ export const QmvPaCopilotPanel: React.FC = () => {
                     style={{
                       color:
                         diag.sumiV4TwoStep.nativeBbStatus === 'TienKhoe'
-                          ? '#089981'
+                          ? 'var(--tv-up-text)'
                           : diag.sumiV4TwoStep.nativeBbStatus === 'TienDuyTri'
-                            ? '#5B8DEF'
+                            ? 'var(--tv-accent-text)'
                             : diag.sumiV4TwoStep.nativeBbStatus === 'TienBaoHoa'
                               ? 'var(--tv-warn-text)'
-                              : '#F23645',
+                              : 'var(--tv-down-text)',
                     }}
                   >
                     {diag.sumiV4TwoStep.nativeBbStatusLabelVi}
@@ -862,7 +904,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   ) : (
                     <span
                       className="px-1.5 py-0 rounded text-[11px] font-semibold"
-                      style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: '#089981' }}
+                      style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: 'var(--tv-up-text)' }}
                     >
                       MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} &lt; 82 (An toàn FOMO)
                     </span>
@@ -870,7 +912,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   {diag.sumiV4TwoStep.stealthAccumulation && (
                     <span
                       className="px-1.5 py-0 rounded text-[11px] font-bold"
-                      style={{ backgroundColor: 'rgba(59, 130, 246, 0.18)', color: '#60A5FA' }}
+                      style={{ backgroundColor: 'rgba(59, 130, 246, 0.18)', color: 'var(--tv-accent-text)' }}
                     >
                       Gom Ngầm Nền Hẹp
                     </span>
@@ -881,7 +923,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               {/* Câu 2 */}
               <div className="space-y-1 pt-1.5 border-t" style={{ borderColor: 'var(--tv-border)' }}>
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#089981]">
+                  <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-up-text)' }}>
                     Câu 2 · Tầng 2 — Bất Thường Giá &amp; KL Ở Đâu?
                   </span>
                   <span
@@ -895,9 +937,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
                             : 'rgba(251, 192, 45, 0.16)',
                       color:
                         diag.sumiV4TwoStep.legARetestReady || diag.sumiV4TwoStep.legBBreakoutReady
-                          ? '#089981'
+                          ? 'var(--tv-up-text)'
                           : diag.sumiV4TwoStep.vpaClimaxWarning || diag.sumiV4TwoStep.veto3dayOrRr
-                            ? '#F23645'
+                            ? 'var(--tv-down-text)'
                             : 'var(--tv-warn-text)',
                     }}
                   >
@@ -1124,7 +1166,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#AB47BC]">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold" style={{ color: 'var(--tv-purple-text)' }}>
                 <Dna className="w-3 h-3" />
                 <span>Hồ Sơ Tính Nết Cáo (Fox DNA)</span>
               </span>
@@ -1176,7 +1218,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               }}
             >
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[11px] font-bold text-[#10B981]">
+                <span className="text-[11px] font-bold" style={{ color: 'var(--tv-up-text)' }}>
                   Cổng Định Lượng CAND_K (U6 BCTC PIT &amp; U3 RS)
                 </span>
                 <div className="inline-flex items-center gap-1">
@@ -1187,7 +1229,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         backgroundColor: diag.pitBctcGate.u6Passed
                           ? 'rgba(16, 185, 129, 0.18)'
                           : 'rgba(242, 54, 69, 0.22)',
-                        color: diag.pitBctcGate.u6Passed ? '#34D399' : '#F87171',
+                        color: diag.pitBctcGate.u6Passed ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                       }}
                     >
                       {diag.pitBctcGate.u6Passed ? 'ĐẠT U6' : 'CHẶN U6'}
@@ -1200,7 +1242,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         backgroundColor: diag.u3TechnicalGate.u3Passed
                           ? 'rgba(59, 130, 246, 0.18)'
                           : 'rgba(245, 158, 11, 0.22)',
-                        color: diag.u3TechnicalGate.u3Passed ? '#60A5FA' : '#FBBF24',
+                        color: diag.u3TechnicalGate.u3Passed ? 'var(--tv-accent-text)' : 'var(--tv-warn-text)',
                       }}
                     >
                       {diag.u3TechnicalGate.u3Passed ? 'ĐẠT U3' : 'CHỜ U3'}
@@ -1232,7 +1274,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       className="text-right font-semibold"
                       style={{
                         color:
-                          (diag.pitBctcGate.dilutionPct ?? 0) >= 20 ? '#F87171' : '#34D399',
+                          (diag.pitBctcGate.dilutionPct ?? 0) >= 20 ? 'var(--tv-down-text)' : 'var(--tv-up-text)',
                       }}
                     >
                       {diag.pitBctcGate.dilutionPct !== null
@@ -1259,8 +1301,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       style={{
                         color:
                           (diag.u3TechnicalGate.rs20VsVnindexPct ?? 0) >= 0
-                            ? '#10B981'
-                            : '#F87171',
+                            ? 'var(--tv-up-text)'
+                            : 'var(--tv-down-text)',
                       }}
                     >
                       {diag.u3TechnicalGate.rs20VsVnindexPct !== null
@@ -1277,7 +1319,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       style={{
                         color:
                           (diag.u3TechnicalGate.extSma50Pct ?? 0) >= 15
-                            ? '#FBBF24'
+                            ? 'var(--tv-warn-text)'
                             : 'var(--tv-text-primary)',
                       }}
                     >

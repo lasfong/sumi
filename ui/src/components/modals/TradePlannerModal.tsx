@@ -198,6 +198,7 @@ export const TradePlannerModal: React.FC = () => {
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
+  const backdropPointerDownOutsideRef = useRef<boolean>(false)
   const hydratedDraftKeyRef = useRef<string | null>(null)
   const awaitingBrokerPriceTickerRef = useRef<string | null>(null)
   const isBlindUnrevealed = Boolean(
@@ -220,8 +221,13 @@ export const TradePlannerModal: React.FC = () => {
   const [targetPrice, setTargetPrice] = useState('')
   const [plan, setPlan] = useState<TradePlanResponseDto | null>(null)
   const [dejaVuVerdict, setDejaVuVerdict] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
+  const [dejaVuExpanded, setDejaVuExpanded] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    setDejaVuExpanded(false)
+  }, [open, ticker])
 
   const quoteLastPrice = quotesMap[ticker]?.lastPrice ?? null
 
@@ -629,19 +635,69 @@ export const TradePlannerModal: React.FC = () => {
       className="tv-dialog"
       style={{ maxWidth: 'min(94vw, 640px)' }}
       aria-labelledby="trade-planner-title"
+      onCancel={(e) => {
+        e.preventDefault()
+        closeTradePlanner()
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault()
+          e.stopPropagation()
+          closeTradePlanner()
+        }
+      }}
+      onPointerDown={(e) => {
+        const dlg = dialogRef.current
+        if (!dlg || e.target !== dlg || (e.clientX === 0 && e.clientY === 0)) {
+          backdropPointerDownOutsideRef.current = false
+          return
+        }
+        const rect = dlg.getBoundingClientRect()
+        backdropPointerDownOutsideRef.current =
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+      }}
+      onPointerUp={(e) => {
+        const dlg = dialogRef.current
+        if (
+          backdropPointerDownOutsideRef.current &&
+          dlg &&
+          e.target === dlg &&
+          !(e.clientX === 0 && e.clientY === 0)
+        ) {
+          const rect = dlg.getBoundingClientRect()
+          if (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          ) {
+            closeTradePlanner()
+          }
+        }
+        backdropPointerDownOutsideRef.current = false
+      }}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
       <div
-        className="flex items-center justify-between px-4 py-3 shrink-0"
+        className="flex items-center justify-between px-4 py-2.5 shrink-0"
         style={{ borderBottom: '1px solid var(--tv-border)' }}
       >
         <div className="flex items-center gap-2">
-          <Calculator className="w-4 h-4 text-[#2962FF]" />
+          <Calculator className="w-4 h-4" style={{ color: 'var(--tv-accent-text)' }} />
           <div>
             <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold flex items-center gap-2 flex-wrap">
               <span>Kế Hoạch Đi Vốn &amp; Quản Trị Rủi Ro — {ticker}</span>
               {isVn30Futures && (
-                <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-[#2962FF]/15 text-[#2962FF]">
+                <span
+                  className="px-1.5 py-0.5 rounded text-[11px] font-bold"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--tv-accent) 15%, transparent)',
+                    color: 'var(--tv-accent-text)',
+                  }}
+                >
                   Phái sinh VN30F · T+0
                 </span>
               )}
@@ -660,7 +716,159 @@ export const TradePlannerModal: React.FC = () => {
         </button>
       </div>
 
-      <div className="p-4 space-y-3 overflow-y-auto tv-scroll max-h-[75vh]">
+      {/* Tier-2 Pre-Trade Deja-Vu Guard: pinned ABOVE scroll fold, default <= 36px height */}
+      {activeDejaVu && (
+        <div
+          data-testid="pretrade-deja-vu-banner"
+          className="shrink-0 text-[11px]"
+          style={{
+            backgroundColor:
+              activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
+                ? 'color-mix(in srgb, var(--tv-down) 12%, var(--tv-bg-panel))'
+                : activeDejaVu.severity === 'CAUTION'
+                  ? 'color-mix(in srgb, var(--tv-warn-text) 12%, var(--tv-bg-panel))'
+                  : 'color-mix(in srgb, var(--tv-up) 10%, var(--tv-bg-panel))',
+            borderBottom:
+              activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
+                ? '1px solid color-mix(in srgb, var(--tv-down) 45%, var(--tv-border))'
+                : activeDejaVu.severity === 'CAUTION'
+                  ? '1px solid color-mix(in srgb, var(--tv-warn-text) 45%, var(--tv-border))'
+                  : '1px solid color-mix(in srgb, var(--tv-up) 40%, var(--tv-border))',
+          }}
+        >
+          <div className="h-[34px] px-3.5 flex items-center justify-between gap-2 tabular-nums">
+            <div className="min-w-0 flex items-center gap-1.5 truncate">
+              {activeDejaVu.passedClean ? (
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
+              ) : (
+                <ShieldAlert
+                  className="w-3.5 h-3.5 shrink-0"
+                  style={{
+                    color:
+                      activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
+                        ? 'var(--tv-down-text)'
+                        : 'var(--tv-warn-text)',
+                  }}
+                />
+              )}
+              <span className="font-semibold shrink-0">
+                Còi Gác Cổng Vết Xe Đổ ({activeDejaVu.severity})
+              </span>
+              <span className="truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                · Tỷ trọng <strong>{activeDejaVu.currentSymbolWeightPct.toFixed(1)}%</strong> →{' '}
+                <strong>{activeDejaVu.projectedSymbolWeightPct.toFixed(1)}%</strong>/
+                {activeDejaVu.maxSymbolAllocationPct.toFixed(0)}% · Giữ{' '}
+                <strong>
+                  {activeDejaVu.openHoldingsCount}/{activeDejaVu.nineBallMaxHoldings}
+                </strong>{' '}
+                mã
+              </span>
+            </div>
+            <div className="shrink-0 flex items-center gap-1.5">
+              {typeof activeDejaVu.recommendedWaitPriceVnd === 'number' &&
+                activeDejaVu.recommendedWaitPriceVnd > 0 && (
+                  <button
+                    type="button"
+                    className="tv-btn h-6 px-2 text-[10.5px] font-semibold"
+                    style={{ color: 'var(--tv-up-text)' }}
+                    onClick={() =>
+                      setEntryPrice(String(Math.round(activeDejaVu.recommendedWaitPriceVnd!)))
+                    }
+                    title={`Áp giá chờ Chạm 2 (${fmtMoney(activeDejaVu.recommendedWaitPriceVnd, true)})`}
+                  >
+                    Chạm 2: {fmtMoney(activeDejaVu.recommendedWaitPriceVnd, true)}
+                  </button>
+                )}
+              <button
+                type="button"
+                data-testid="trade-planner-dejavu-toggle"
+                aria-expanded={dejaVuExpanded}
+                onClick={() => setDejaVuExpanded((prev) => !prev)}
+                className="tv-btn h-6 px-2 text-[10.5px] font-semibold"
+              >
+                {dejaVuExpanded
+                  ? '▴ Thu gọn'
+                  : `▾ Chi tiết${activeDejaVu.triggeredWarnings.length > 0 ? ` (${activeDejaVu.triggeredWarnings.length})` : ''}`}
+              </button>
+            </div>
+          </div>
+
+          {dejaVuExpanded && (
+            <div
+              className="max-h-36 overflow-y-auto tv-scroll px-3.5 py-2 space-y-1.5"
+              style={{ borderTop: '1px dashed var(--tv-border)' }}
+            >
+              <div style={{ color: 'var(--tv-text-primary)' }}>
+                <FormattedAgentMarkdown text={activeDejaVu.bannerMarkdownVi} />
+              </div>
+              {(activeDejaVu.matchedSymbolPastLosses ?? []).length > 0 && (
+                <div className="space-y-1 pt-1" style={{ borderTop: '1px dashed var(--tv-border)' }}>
+                  {(activeDejaVu.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
+                    const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
+                    return (
+                      <div key={loss.campaignId} className="text-[11px] leading-snug">
+                        {openSummary ? (
+                          <span>{openSummary}</span>
+                        ) : (
+                          <span>
+                            <strong>
+                              {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
+                            </strong>{' '}
+                            <span className="font-semibold" style={{ color: 'var(--tv-down-text)' }}>
+                              {loss.realizedNetPnlVnd >= 0 ? '+' : '-'}
+                              {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              {activeDejaVu.triggeredWarnings.some((w) =>
+                w.warningMessageVi.includes('[Kế hoạch Tuần'),
+              ) && (
+                <div
+                  data-testid="weekly-plan-fomo-warnings"
+                  className="pt-1.5 mt-1 space-y-1"
+                  style={{ borderTop: '1px dashed color-mix(in srgb, var(--tv-down) 35%, var(--tv-border))' }}
+                >
+                  {activeDejaVu.triggeredWarnings
+                    .filter((w) => w.warningMessageVi.includes('[Kế hoạch Tuần'))
+                    .map((w, idx) => (
+                      <div
+                        key={`${w.shortCode}-${idx}`}
+                        className="flex items-start justify-between gap-2 text-[11px]"
+                      >
+                        <span className="inline-flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tv-down-text)' }} />
+                          <FormattedAgentMarkdown text={`**[${w.shortCode}] ${w.titleVi}:** ${w.warningMessageVi}`} />
+                        </span>
+                      </div>
+                    ))}
+                  {typeof activeDejaVu.recommendedWaitPriceVnd === 'number' &&
+                    activeDejaVu.recommendedWaitPriceVnd > 0 && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          className="tv-btn h-6 px-2 text-[11px]"
+                          style={{ color: 'var(--tv-up-text)' }}
+                          onClick={() =>
+                            setEntryPrice(String(Math.round(activeDejaVu.recommendedWaitPriceVnd!)))
+                          }
+                        >
+                          Áp giá chờ Chạm 2 ({fmtMoney(activeDejaVu.recommendedWaitPriceVnd, true)})
+                        </button>
+                      </div>
+                    )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex-1 min-h-0 p-3.5 space-y-2.5 overflow-y-auto tv-scroll">
         {realShield && (
           <div
             className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded text-[11px] tabular-nums"
@@ -670,7 +878,7 @@ export const TradePlannerModal: React.FC = () => {
             }}
           >
             <span className="inline-flex items-center gap-1.5">
-              <Wallet className="w-3.5 h-3.5 text-[#2962FF]" />
+              <Wallet className="w-3.5 h-3.5" style={{ color: 'var(--tv-accent-text)' }} />
               <span>
                 Đã nạp Danh mục thật: <strong>NAV {fmtMoney(realShield.navVnd, true)}</strong> · Tiền mặt{' '}
                 <strong>{fmtMoney(realShield.cashVnd, true)}</strong> ({realShield.cashRatioPct.toFixed(1)}%) · Trần{' '}
@@ -679,7 +887,8 @@ export const TradePlannerModal: React.FC = () => {
             </span>
             <button
               type="button"
-              className="tv-btn h-6 px-2 text-[11px] text-[#2962FF]"
+              className="tv-btn h-6 px-2 text-[11px]"
+              style={{ color: 'var(--tv-accent-text)' }}
               onClick={() => {
                 setEquity(String(Math.round(realShield.navVnd)))
                 setAvailableCash(String(Math.round(Math.max(realShield.cashVnd, 0))))
@@ -854,7 +1063,7 @@ export const TradePlannerModal: React.FC = () => {
         {/* Entry / Stop Loss / Take Profit */}
         <div className="grid grid-cols-3 gap-2 text-[11.5px]">
           <label className="space-y-1">
-            <span className="font-semibold text-[#2962FF]">
+            <span className="font-semibold" style={{ color: 'var(--tv-accent-text)' }}>
               Giá vào (Entry){isBlindMoney || isVn30Futures ? ' · Điểm' : ''}
             </span>
             <input
@@ -863,35 +1072,42 @@ export const TradePlannerModal: React.FC = () => {
               value={entryPrice}
               onChange={(e) => setEntryPrice(e.target.value)}
               className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #2962FF' }}
+              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-accent)' }}
             />
           </label>
           <label className="space-y-1">
-            <span className="font-semibold text-[#F23645]">Điểm cắt lỗ (SL)</span>
+            <span className="font-semibold" style={{ color: 'var(--tv-down-text)' }}>Điểm cắt lỗ (SL)</span>
             <input
               type="number"
               step="any"
               value={stopLoss}
               onChange={(e) => setStopLoss(e.target.value)}
               className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #F23645' }}
+              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-down)' }}
             />
           </label>
           <label className="space-y-1">
-            <span className="font-semibold text-[#089981]">Mục tiêu chốt lời (TP)</span>
+            <span className="font-semibold" style={{ color: 'var(--tv-up-text)' }}>Mục tiêu chốt lời (TP)</span>
             <input
               type="number"
               step="any"
               value={targetPrice}
               onChange={(e) => setTargetPrice(e.target.value)}
               className="w-full px-2 py-1.5 rounded font-semibold tabular-nums no-spinner"
-              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid #089981' }}
+              style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-up)' }}
             />
           </label>
         </div>
 
         {errorMsg && (
-          <div className="p-2.5 rounded text-[11.5px] text-[#F23645]" style={{ backgroundColor: 'rgba(242, 54, 69, 0.12)', border: '1px solid rgba(242, 54, 69, 0.4)' }}>
+          <div
+            className="p-2.5 rounded text-[11.5px]"
+            style={{
+              color: 'var(--tv-down-text)',
+              backgroundColor: 'color-mix(in srgb, var(--tv-down) 12%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--tv-down) 42%, var(--tv-border))',
+            }}
+          >
             {errorMsg}
           </div>
         )}
@@ -909,7 +1125,7 @@ export const TradePlannerModal: React.FC = () => {
                     ? 'Khối lượng chuẩn (Hợp đồng)'
                     : `Khối lượng chuẩn (${isBlindMoney ? 'Dojo' : activePlan.venue})`}
                 </div>
-                <div className="text-[16px] font-bold text-[#2962FF]">
+                <div className="text-[16px] font-bold" style={{ color: 'var(--tv-accent-text)' }}>
                   {activePlan.plannedQuantity.toLocaleString('en-US')}{' '}
                   <span className="text-[11px] font-semibold">
                     {isVn30Futures ? 'HĐ' : isBlindMoney ? 'đv' : 'CP'}
@@ -928,10 +1144,10 @@ export const TradePlannerModal: React.FC = () => {
                   style={{
                     color:
                       activePlan.netRMultiple >= 2
-                        ? 'var(--tv-up)'
+                        ? 'var(--tv-up-text)'
                         : activePlan.netRMultiple >= 1.2
                           ? 'var(--tv-warn-text)'
-                          : 'var(--tv-down)',
+                          : 'var(--tv-down-text)',
                   }}
                 >
                   {activePlan.netRMultiple.toFixed(2)}R
@@ -942,7 +1158,7 @@ export const TradePlannerModal: React.FC = () => {
               </div>
               <div>
                 <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>Rủi ro thực tế</div>
-                <div className="text-[13.5px] font-bold text-[#F23645]">
+                <div className="text-[13.5px] font-bold" style={{ color: 'var(--tv-down-text)' }}>
                   -{fmtMoney(activePlan.plannedRiskAmount)}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -951,7 +1167,7 @@ export const TradePlannerModal: React.FC = () => {
               </div>
               <div>
                 <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>Lợi nhuận ròng dự kiến</div>
-                <div className="text-[13.5px] font-bold text-[#089981]">
+                <div className="text-[13.5px] font-bold" style={{ color: 'var(--tv-up-text)' }}>
                   +{fmtMoney(activePlan.estimatedNetProfit)}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -976,7 +1192,7 @@ export const TradePlannerModal: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold">
                   Cổng Tiền Kiểm QMV × Nukida:{' '}
-                  <strong style={{ color: activePlan.netRMultiple > 1 ? '#089981' : '#F23645' }}>
+                  <strong style={{ color: activePlan.netRMultiple > 1 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                     {activePlan.netRMultiple > 1 ? 'ĐẠT CỔNG RR > 1.0 ✓' : 'KHÔNG ĐẠT RR > 1.0 (BẮT BUỘC ĐIỀU CHỈNH ENTRY/SL)'}
                   </strong>
                 </span>
@@ -1001,7 +1217,7 @@ export const TradePlannerModal: React.FC = () => {
                     {activePlan.trancheTickets.map((tk) => (
                       <div key={tk.trancheIndex} className="flex flex-wrap items-center justify-between gap-2">
                         <span>
-                          <strong className="text-[#2962FF]">{tk.labelVi}</strong>:{' '}
+                          <strong style={{ color: 'var(--tv-accent-text)' }}>{tk.labelVi}</strong>:{' '}
                           <strong>{tk.quantity.toLocaleString('en-US')}</strong> ({tk.orderType} @{' '}
                           {tk.triggerPrice.toLocaleString('en-US')})
                         </span>
@@ -1020,7 +1236,7 @@ export const TradePlannerModal: React.FC = () => {
                           sendBlockedByCashShortfall
                         }
                         onClick={() => void handleSendThreeTranches()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#047857] hover:opacity-90 text-white border-0 cursor-pointer disabled:opacity-50"
                       >
                         <Send className="w-3 h-3" />
                         <span>Rải 3 Lô 1/3 + Chuông T+3</span>
@@ -1049,120 +1265,6 @@ export const TradePlannerModal: React.FC = () => {
               </div>
             )}
           </>
-        )}
-
-        {/* Pre-Trade Deja-Vu Guard (2021–2026 Personal Mistake & Allocation Gate) */}
-        {activeDejaVu && (
-          <div
-            data-testid="pretrade-deja-vu-banner"
-            className="p-2.5 rounded space-y-1.5 text-[11px]"
-            style={{
-              backgroundColor:
-                activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
-                  ? 'rgba(242, 54, 69, 0.11)'
-                  : activeDejaVu.severity === 'CAUTION'
-                    ? 'rgba(251, 192, 45, 0.12)'
-                    : 'rgba(8, 153, 129, 0.10)',
-              border:
-                activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
-                  ? '1px solid rgba(242, 54, 69, 0.45)'
-                  : activeDejaVu.severity === 'CAUTION'
-                    ? '1px solid rgba(251, 192, 45, 0.45)'
-                    : '1px solid rgba(8, 153, 129, 0.40)',
-            }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-semibold">
-                {activeDejaVu.passedClean ? (
-                  <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
-                ) : (
-                  <ShieldAlert
-                    className="w-3.5 h-3.5"
-                    style={{
-                      color:
-                        activeDejaVu.severity === 'HARD_VETO' || activeDejaVu.severity === 'HIGH_RISK_DEJA_VU'
-                          ? '#F23645'
-                          : 'var(--tv-warn-text)',
-                    }}
-                  />
-                )}
-                <span>Còi Gác Cổng Vết Xe Đổ 2021–2026 ({activeDejaVu.severity})</span>
-              </span>
-              <span className="text-[11px] tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
-                Tỷ trọng mã: <strong>{activeDejaVu.currentSymbolWeightPct.toFixed(1)}%</strong> →{' '}
-                <strong>{activeDejaVu.projectedSymbolWeightPct.toFixed(1)}%</strong> / trần{' '}
-                {activeDejaVu.maxSymbolAllocationPct.toFixed(0)}% · Đang giữ{' '}
-                <strong>
-                  {activeDejaVu.openHoldingsCount}/{activeDejaVu.nineBallMaxHoldings}
-                </strong>{' '}
-                mã
-              </span>
-            </div>
-            <div style={{ color: 'var(--tv-text-primary)' }}>
-              <FormattedAgentMarkdown text={activeDejaVu.bannerMarkdownVi} />
-            </div>
-            {(activeDejaVu.matchedSymbolPastLosses ?? []).length > 0 && (
-              <div className="space-y-1 pt-1" style={{ borderTop: '1px dashed var(--tv-border)' }}>
-                {(activeDejaVu.matchedSymbolPastLosses ?? []).slice(0, 2).map((loss) => {
-                  const openSummary = formatMatchedPastLossOpenSummaryVi(loss, fmtMillionShort)
-                  return (
-                    <div key={loss.campaignId} className="text-[11px] leading-snug">
-                      {openSummary ? (
-                        <span>{openSummary}</span>
-                      ) : (
-                        <span>
-                          <strong>
-                            {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
-                          </strong>{' '}
-                          <span className="text-[#F23645] font-semibold">
-                            {loss.realizedNetPnlVnd >= 0 ? '+' : '-'}
-                            {fmtMillionShort(loss.realizedNetPnlVnd)} ({loss.realizedReturnPct.toFixed(1)}%)
-                          </span>
-                        </span>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-            {activeDejaVu.triggeredWarnings.some((w) =>
-              w.warningMessageVi.includes('[Kế hoạch Tuần'),
-            ) && (
-              <div
-                data-testid="weekly-plan-fomo-warnings"
-                className="pt-1.5 mt-1.5 space-y-1"
-                style={{ borderTop: '1px dashed rgba(242, 54, 69, 0.35)' }}
-              >
-                {activeDejaVu.triggeredWarnings
-                  .filter((w) => w.warningMessageVi.includes('[Kế hoạch Tuần'))
-                  .map((w, idx) => (
-                    <div
-                      key={`${w.shortCode}-${idx}`}
-                      className="flex items-start justify-between gap-2 text-[11px]"
-                    >
-                      <span className="inline-flex items-start gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F23645]" />
-                        <FormattedAgentMarkdown text={`**[${w.shortCode}] ${w.titleVi}:** ${w.warningMessageVi}`} />
-                      </span>
-                    </div>
-                  ))}
-                {typeof activeDejaVu.recommendedWaitPriceVnd === 'number' &&
-                  activeDejaVu.recommendedWaitPriceVnd > 0 && (
-                    <div className="pt-1">
-                      <button
-                        type="button"
-                        className="tv-btn h-6 px-2 text-[11px] text-[#089981]"
-                        onClick={() =>
-                          setEntryPrice(String(Math.round(activeDejaVu.recommendedWaitPriceVnd!)))
-                        }
-                      >
-                        Áp giá chờ Chạm 2 ({fmtMoney(activeDejaVu.recommendedWaitPriceVnd, true)})
-                      </button>
-                    </div>
-                  )}
-              </div>
-            )}
-          </div>
         )}
       </div>
 

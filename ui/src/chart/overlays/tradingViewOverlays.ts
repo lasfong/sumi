@@ -339,6 +339,42 @@ export function contrastingPillTextColor(bgHex: string): '#131722' | '#FFFFFF' {
   return contrastWhite >= contrastDark ? '#FFFFFF' : '#131722'
 }
 
+export const ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX = 40
+export const ADJ_CONTROLS_KEEP_OUT_RIGHT_PX = 156
+export const VN_BAND_SECONDARY_LANE_RIGHT_PX = 248
+
+/**
+ * Separates right-edge chart pills into two non-colliding horizontal lanes and dodges
+ * the bottom-right `[D/S/E] [ADJ]` floating control bar (`y >= boundingHeight - 40`):
+ * - `'primary_order'` (`brokerOrderLine` — Giá vốn thật, Stop-Loss Keylevel, working SL/TP/LO):
+ *   anchors at `boundingWidth - 14`, shifting left to `boundingWidth - 156` when inside bottom-right keep-out zone.
+ * - `'secondary_band'` (`vnPriceBandLine` — TRẦN / TC / SÀN):
+ *   anchors in the secondary lane at `boundingWidth - 248` (`>= 234px` left of `primary_order` so even long
+ *   `Stop-Loss Keylevel` / `KH Tuần` pills never overlap `TRẦN / TC / SÀN`) and co-shifts left by the same
+ *   keep-out offset inside `y >= boundingHeight - 40`, with pill-width-safe left clamping on narrow multi-pane slots.
+ */
+export function resolveRightOverlayPillAnchorX(
+  lane: 'primary_order' | 'secondary_band',
+  boundingWidth: number,
+  y: number,
+  boundingHeight: number,
+): number {
+  const safeMaxX = Math.max(8, boundingWidth - 8)
+  const inBottomRightAdjKeepOut =
+    boundingHeight > 80 && y >= boundingHeight - ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX
+  if (lane === 'secondary_band') {
+    const keepOutDelta = inBottomRightAdjKeepOut ? ADJ_CONTROLS_KEEP_OUT_RIGHT_PX - 14 : 0
+    const minRightAlignedX = Math.min(safeMaxX, 76)
+    return Math.min(
+      safeMaxX,
+      Math.max(minRightAlignedX, boundingWidth - (VN_BAND_SECONDARY_LANE_RIGHT_PX + keepOutDelta)),
+    )
+  }
+  const rightInset = inBottomRightAdjKeepOut ? ADJ_CONTROLS_KEEP_OUT_RIGHT_PX : 14
+  const minRightAlignedX = Math.min(safeMaxX, 120)
+  return Math.min(safeMaxX, Math.max(minRightAlignedX, boundingWidth - rightInset))
+}
+
 export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
   name: 'brokerOrderLine',
   totalStep: 2,
@@ -398,7 +434,7 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
       {
         type: 'text',
         attrs: {
-          x: Math.max(8, bounding.width - 14),
+          x: resolveRightOverlayPillAnchorX('primary_order', bounding.width, y, bounding.height),
           y,
           text: label,
           align: 'right',
@@ -464,7 +500,12 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
         type: 'text',
         ignoreEvent: true,
         attrs: {
-          x: Math.max(8, bounding.width - 12),
+          x: resolveRightOverlayPillAnchorX(
+            'secondary_band',
+            bounding.width,
+            y - 3,
+            bounding.height,
+          ),
           y: y - 3,
           text,
           align: 'right',

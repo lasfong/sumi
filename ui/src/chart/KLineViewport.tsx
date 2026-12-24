@@ -47,6 +47,23 @@ import {
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
 
+const DAILY_AND_INTRADAY_VN_BAND_INTERVALS: ReadonlySet<IntervalKey> = new Set([
+  '1m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '4h',
+  '1D',
+])
+
+export function shouldShowDailyVnPriceBands(
+  interval: IntervalKey,
+  showVnBands: boolean,
+): boolean {
+  return Boolean(showVnBands && DAILY_AND_INTRADAY_VN_BAND_INTERVALS.has(interval))
+}
+
 export interface RealHoldingOverlaySpec {
   name: 'brokerOrderLine'
   groupId: 'personal_companion_overlay'
@@ -1913,12 +1930,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearDrawingsNonce])
 
-  // 10. Render Vietnam Ceiling / Reference / Floor band lines
+  // 10. Render Vietnam Ceiling / Reference / Floor band lines (strictly intraday..1D; suppressed on 1W & 1M!)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     chart.removeOverlay({ groupId: 'vn_bands' })
-    if (!pane.showVnBands || !vnBand) return
+    if (!shouldShowDailyVnPriceBands(pane.interval, pane.showVnBands) || !vnBand) return
 
     const isLight = theme === 'light'
     const lines: Array<{ id: string; tag: 'TRẦN' | 'THAM CHIẾU' | 'SÀN'; value: number; color: string }> = [
@@ -1937,7 +1954,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         extendData: { tag: line.tag, color: line.color },
       })
     }
-  }, [pane.showVnBands, pane.slotId, vnBand, theme])
+  }, [pane.showVnBands, pane.interval, pane.slotId, vnBand, theme])
 
   // 10b. Render Vietnam Intraday Session Breaks (`09:00` Morning / `13:00` Afternoon / `14:30` ATC, includes `30m` Audit Fix #3)
   useEffect(() => {
@@ -3178,7 +3195,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     <span className="font-bold">{camp.ticker}</span>
                     <span
                       className="px-1 py-0 rounded text-[10px] font-semibold"
-                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#10B981' }}
+                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: 'var(--tv-up-text)' }}
                     >
                       {camp.playbook} · {camp.pitMoneyTier}
                     </span>
@@ -3189,7 +3206,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       className="px-1 py-0 rounded text-[9.5px] font-semibold"
                       style={{
                         backgroundColor: isAdj ? 'rgba(41, 98, 255, 0.16)' : 'rgba(245, 158, 11, 0.18)',
-                        color: isAdj ? '#60A5FA' : '#FBBF24',
+                        color: isAdj ? 'var(--tv-accent-text)' : 'var(--tv-warn-text)',
                       }}
                     >
                       {isAdj ? 'ADJ Sau chia tách' : 'RAW Khớp gốc'}
@@ -3211,7 +3228,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       style={{
                         backgroundColor: 'rgba(139, 92, 246, 0.18)',
                         borderColor: 'rgba(167, 139, 250, 0.45)',
-                        color: '#C4B5FD',
+                        color: 'var(--tv-purple-text)',
                       }}
                       title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay): Mở phòng tập mù chuẩn hóa 100.00 ngay tại cây nến EOD trước BUY_LO_1"
                     >
@@ -3441,7 +3458,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         {/* Top-Right Status & VN Price Band Pill (formatted to ticker precision — `BUG-039`) */}
         <div className="pointer-events-none absolute top-1.5 right-16 z-10 flex items-center gap-1.5 text-[10px]">
-          {!isMultiPane && vnBand && pane.showVnBands && (() => {
+          {!isMultiPane && vnBand && shouldShowDailyVnPriceBands(pane.interval, pane.showVnBands) && (() => {
             const prec = guessPrecision(pane.ticker).pricePrecision
             const fmtBand = (val: number) =>
               val.toLocaleString('en-US', { minimumFractionDigits: prec, maximumFractionDigits: prec })

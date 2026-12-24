@@ -15,6 +15,7 @@ export const SessionDebriefModal: React.FC = () => {
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
+  const backdropPointerDownOutsideRef = useRef<boolean>(false)
 
   const [report, setReport] = useState<SessionDebriefReport | null>(null)
   const [dojoCard, setDojoCard] = useState<DojoDisciplineScorecardDto | null>(null)
@@ -87,6 +88,50 @@ export const SessionDebriefModal: React.FC = () => {
       className="tv-dialog"
       style={{ maxWidth: 'min(94vw, 700px)' }}
       aria-labelledby="debrief-modal-title"
+      onCancel={(e) => {
+        e.preventDefault()
+        setOpen(false)
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault()
+          e.stopPropagation()
+          setOpen(false)
+        }
+      }}
+      onPointerDown={(e) => {
+        const dlg = dialogRef.current
+        if (!dlg || e.target !== dlg || (e.clientX === 0 && e.clientY === 0)) {
+          backdropPointerDownOutsideRef.current = false
+          return
+        }
+        const rect = dlg.getBoundingClientRect()
+        backdropPointerDownOutsideRef.current =
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+      }}
+      onPointerUp={(e) => {
+        const dlg = dialogRef.current
+        if (
+          backdropPointerDownOutsideRef.current &&
+          dlg &&
+          e.target === dlg &&
+          !(e.clientX === 0 && e.clientY === 0)
+        ) {
+          const rect = dlg.getBoundingClientRect()
+          if (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          ) {
+            setOpen(false)
+          }
+        }
+        backdropPointerDownOutsideRef.current = false
+      }}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
       <div

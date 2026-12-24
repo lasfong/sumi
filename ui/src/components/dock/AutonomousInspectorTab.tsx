@@ -73,31 +73,33 @@ function actionBadgeStyle(actionKind: string, pnlVnd?: number | null): {
 } {
   switch (actionKind) {
     case 'BUY_LO_1':
-      return { bg: 'rgba(8, 153, 129, 0.18)', fg: '#10B981', label: 'MUA LÔ 1/3' }
+      return { bg: 'color-mix(in srgb, var(--tv-up) 16%, transparent)', fg: 'var(--tv-up-text)', label: 'MUA LÔ 1/3' }
     case 'ADD_LO_2':
-      return { bg: 'rgba(0, 191, 165, 0.18)', fg: '#2DD4BF', label: 'BỒI LÔ 2/3' }
+      return { bg: 'color-mix(in srgb, var(--tv-cyan-text) 16%, transparent)', fg: 'var(--tv-cyan-text)', label: 'BỒI LÔ 2/3' }
     case 'ADD_LO_3':
-      return { bg: 'rgba(0, 191, 165, 0.24)', fg: '#5EEAD4', label: 'BỒI LÔ 3/3' }
+      return { bg: 'color-mix(in srgb, var(--tv-cyan-text) 22%, transparent)', fg: 'var(--tv-cyan-text)', label: 'BỒI LÔ 3/3' }
     case 'PARTIAL_TP_50':
-      return { bg: 'rgba(41, 98, 255, 0.20)', fg: '#60A5FA', label: 'CHỐT SÓNG' }
+      return { bg: 'color-mix(in srgb, var(--tv-accent) 18%, transparent)', fg: 'var(--tv-accent-text)', label: 'CHỐT SÓNG' }
     case 'RESCUE_CUT_SETTLED':
-      return { bg: 'rgba(255, 152, 0, 0.20)', fg: '#FBBF24', label: 'CỨU HỘ 1/2' }
+      return { bg: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)', fg: 'var(--tv-warn-text)', label: 'CỨU HỘ 1/2' }
     case 'FLOOR_LOCK_BLOCKED':
-      return { bg: 'rgba(171, 71, 188, 0.22)', fg: '#D8B4FE', label: 'TẮC SÀN' }
+      return { bg: 'color-mix(in srgb, var(--tv-purple-text) 18%, transparent)', fg: 'var(--tv-purple-text)', label: 'TẮC SÀN' }
     case 'HOLD_SL_RATCHET':
-      return { bg: 'rgba(59, 130, 246, 0.18)', fg: '#93C5FD', label: 'GIỮ & DỜI SL' }
+      return { bg: 'color-mix(in srgb, var(--tv-accent) 15%, transparent)', fg: 'var(--tv-accent-text)', label: 'GIỮ & DỜI SL' }
     case 'T_PLUS_LOCKED_EXIT_ALERT':
-      return { bg: 'rgba(245, 158, 11, 0.22)', fg: 'var(--tv-warn-text)', label: 'CHỜ HÀNG T+' }
+      return { bg: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)', fg: 'var(--tv-warn-text)', label: 'CHỜ HÀNG T+' }
     case 'EXIT_ALL': {
       const win = (pnlVnd ?? 0) >= 0
       return {
-        bg: win ? 'rgba(16, 185, 129, 0.20)' : 'rgba(242, 54, 69, 0.20)',
-        fg: win ? '#34D399' : '#F87171',
+        bg: win
+          ? 'color-mix(in srgb, var(--tv-up) 18%, transparent)'
+          : 'color-mix(in srgb, var(--tv-down) 18%, transparent)',
+        fg: win ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
         label: 'THOÁT HẾT',
       }
     }
     default:
-      return { bg: 'rgba(148, 163, 184, 0.16)', fg: '#CBD5E1', label: actionKind }
+      return { bg: 'color-mix(in srgb, var(--tv-muted-badge-text) 14%, transparent)', fg: 'var(--tv-muted-badge-text)', label: actionKind }
   }
 }
 
@@ -347,18 +349,18 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
         <div
           className="pointer-events-none absolute top-1 left-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-1.5 py-0.5 rounded text-[10px] tabular-nums"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 88%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
             border: '1px solid var(--tv-border)',
           }}
         >
           <span className="font-semibold">{activePoint.date}</span>
-          <span style={{ color: '#10B981' }}>
+          <span style={{ color: 'var(--tv-up-text)' }}>
             Sumi: <b>{fmtBillions(activePoint.sumiNavVnd)}</b>
           </span>
-          <span style={{ color: '#60A5FA' }}>
+          <span style={{ color: 'var(--tv-accent-text)' }}>
             VNI: <b>{fmtBillions(activePoint.vnindexNavVnd)}</b>
           </span>
-          <span style={{ color: '#F87171' }}>
+          <span style={{ color: 'var(--tv-down-text)' }}>
             DD: <b>{activePoint.drawdownPct.toFixed(2)}%</b>
           </span>
           <span style={{ color: 'var(--tv-text-secondary)' }}>
@@ -854,7 +856,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                 }}
               >
                 <span className="font-semibold">{CYCLE_SHORT_LABELS[cs.cycleCode] ?? cs.cycleCode}</span>
-                <span style={{ color: pos ? '#089981' : '#F23645', fontWeight: 700 }}>
+                <span style={{ color: pos ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 700 }}>
                   {fmtSignedPct(cs.cycleReturnPct, 1)}
                 </span>
               </button>
@@ -1024,8 +1026,8 @@ export const AutonomousInspectorTab: React.FC = () => {
               className="h-6 px-2 text-[10.5px] font-semibold border-0 cursor-pointer flex items-center gap-1"
               style={{
                 backgroundColor:
-                  ledgerView === 'order_sheet_t1' ? '#089981' : 'var(--tv-bg-panel)',
-                color: ledgerView === 'order_sheet_t1' ? '#FFFFFF' : '#10B981',
+                  ledgerView === 'order_sheet_t1' ? '#047857' : 'var(--tv-bg-panel)',
+                color: ledgerView === 'order_sheet_t1' ? '#FFFFFF' : 'var(--tv-up-text)',
                 borderBottom:
                   ledgerView === 'order_sheet_t1' ? '2px solid #A7F3D0' : '2px solid transparent',
               }}
@@ -1102,9 +1104,9 @@ export const AutonomousInspectorTab: React.FC = () => {
             }
             className="h-6 px-2 rounded text-[10.5px] font-semibold border cursor-pointer flex items-center gap-1 disabled:opacity-45 active:scale-[0.98] transition-transform"
             style={{
-              backgroundColor: 'rgba(139, 92, 246, 0.16)',
-              borderColor: 'rgba(167, 139, 250, 0.45)',
-              color: '#C4B5FD',
+              backgroundColor: 'color-mix(in srgb, var(--tv-purple-text) 14%, transparent)',
+              borderColor: 'color-mix(in srgb, var(--tv-purple-text) 42%, var(--tv-border))',
+              color: 'var(--tv-purple-text)',
             }}
           >
             <Swords className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -1136,7 +1138,7 @@ export const AutonomousInspectorTab: React.FC = () => {
             disabled={syncingEod || offlineMode}
             onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
             title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
-            className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+            className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#047857] hover:bg-[#065f46] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
             {syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}
@@ -1204,24 +1206,24 @@ export const AutonomousInspectorTab: React.FC = () => {
             >
               <div>
                 <div style={{ color: 'var(--tv-text-muted)' }}>NAV Cuối (Vốn gốc 1.00 tỷ →)</div>
-                <div className="font-bold text-[11.5px]" style={{ color: '#10B981' }}>
+                <div className="font-bold text-[11.5px]" style={{ color: 'var(--tv-up-text)' }}>
                   {fmtBillions(bundle.finalNavVnd)} ({fmtSignedPct(bundle.totalReturnPct, 1)})
                 </div>
               </div>
               <div>
                 <div style={{ color: 'var(--tv-text-muted)' }}>CAGR / VNI</div>
                 <div className="font-bold text-[11.5px]">
-                  <span style={{ color: '#10B981' }}>{bundle.cagrPct.toFixed(2)}%</span>
+                  <span style={{ color: 'var(--tv-up-text)' }}>{bundle.cagrPct.toFixed(2)}%</span>
                   <span style={{ color: 'var(--tv-text-muted)' }}> vs </span>
-                  <span style={{ color: '#60A5FA' }}>{bundle.vnindexCagrPct.toFixed(2)}%</span>
+                  <span style={{ color: 'var(--tv-accent-text)' }}>{bundle.vnindexCagrPct.toFixed(2)}%</span>
                 </div>
               </div>
               <div>
                 <div style={{ color: 'var(--tv-text-muted)' }}>MaxDD / VNI DD</div>
                 <div className="font-bold text-[11.5px]">
-                  <span style={{ color: '#FBBF24' }}>{bundle.maxDrawdownPct.toFixed(2)}%</span>
+                  <span style={{ color: 'var(--tv-warn-text)' }}>{bundle.maxDrawdownPct.toFixed(2)}%</span>
                   <span style={{ color: 'var(--tv-text-muted)' }}> / </span>
-                  <span style={{ color: '#F87171' }}>{bundle.vnindexMaxDrawdownPct.toFixed(1)}%</span>
+                  <span style={{ color: 'var(--tv-down-text)' }}>{bundle.vnindexMaxDrawdownPct.toFixed(1)}%</span>
                 </div>
               </div>
               <div>
@@ -1306,13 +1308,16 @@ export const AutonomousInspectorTab: React.FC = () => {
                 }}
               >
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="font-bold text-[11.5px]" style={{ color: '#10B981' }}>
+                  <span className="font-bold text-[11.5px]" style={{ color: 'var(--tv-up-text)' }}>
                     ⚡ Tờ Lệnh Sáng T+1 (Sau phiên {bundle?.endDate ?? '—'})
                   </span>
                   {bundle?.isLiveAutoRefreshed ? (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.18)', color: '#34D399' }}
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--tv-up) 16%, transparent)',
+                        color: 'var(--tv-up-text)',
+                      }}
                     >
                       LIVE EOD TỰ LÀM MỚI
                     </span>
@@ -1320,21 +1325,27 @@ export const AutonomousInspectorTab: React.FC = () => {
                     bundle.vnindexLatestDate > bundle.endDate ? (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                      style={{ backgroundColor: 'rgba(245, 158, 11, 0.22)', color: '#FBBF24' }}
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)',
+                        color: 'var(--tv-warn-text)',
+                      }}
                     >
                       VNINDEX ĐÃ QUA {bundle.vnindexLatestDate} · BẤM TÁI CHẠY
                     </span>
                   ) : (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
-                      style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#93C5FD' }}
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--tv-accent) 15%, transparent)',
+                        color: 'var(--tv-accent-text)',
+                      }}
                     >
                       KHỚP VNINDEX {bundle?.vnindexLatestDate ?? bundle?.endDate ?? '—'}
                     </span>
                   )}
                   <span>
                     Trần 9 Bóng:{' '}
-                    <b style={{ color: '#60A5FA' }}>{bundle?.latestNineBallCeiling ?? '2/3'}</b>
+                    <b style={{ color: 'var(--tv-accent-text)' }}>{bundle?.latestNineBallCeiling ?? '2/3'}</b>
                     {bundle?.latestBbs20Pct !== undefined && (
                       <span style={{ color: 'var(--tv-text-secondary)' }}>
                         {' '}
@@ -1346,7 +1357,10 @@ export const AutonomousInspectorTab: React.FC = () => {
                   {bundle?.latestGuardChangeAlert && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                      style={{ backgroundColor: 'rgba(239, 68, 68, 0.22)', color: '#FCA5A5' }}
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--tv-down) 18%, transparent)',
+                        color: 'var(--tv-down-text)',
+                      }}
                       title="Báo động Đỏ 0/3 Đổi gác: Dòng tiền đầu cơ DT3 sụp đổ sau nhịp nóng trong khi trụ DT1 suy yếu dưới SMA20"
                     >
                       🚨 0/3 ĐỔI GÁC
@@ -1355,7 +1369,10 @@ export const AutonomousInspectorTab: React.FC = () => {
                   {bundle?.latestIndexBreadthDivergence && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                      style={{ backgroundColor: 'rgba(245, 158, 11, 0.22)', color: '#FBBF24' }}
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)',
+                        color: 'var(--tv-warn-text)',
+                      }}
                       title="U7 Phòng thủ kéo trụ xanh vỏ đỏ lòng: VNINDEX tăng trên SMA50 nhưng đa số CP DT1+DT2 tụt lại sau chỉ số"
                     >
                       ⚠️ U7 KÉO TRỤ PHÂN KỲ
@@ -1367,16 +1384,16 @@ export const AutonomousInspectorTab: React.FC = () => {
                       style={{
                         backgroundColor:
                           bundle.tacticalPhase.phaseNumber === 5
-                            ? 'rgba(239, 68, 68, 0.22)'
+                            ? 'color-mix(in srgb, var(--tv-down) 18%, transparent)'
                             : bundle.tacticalPhase.phaseNumber === 4
-                              ? 'rgba(245, 158, 11, 0.22)'
-                              : 'rgba(59, 130, 246, 0.18)',
+                              ? 'color-mix(in srgb, var(--tv-warn-text) 18%, transparent)'
+                              : 'color-mix(in srgb, var(--tv-accent) 16%, transparent)',
                         color:
                           bundle.tacticalPhase.phaseNumber === 5
-                            ? '#FCA5A5'
+                            ? 'var(--tv-down-text)'
                             : bundle.tacticalPhase.phaseNumber === 4
-                              ? '#FBBF24'
-                              : '#93C5FD',
+                              ? 'var(--tv-warn-text)'
+                              : 'var(--tv-accent-text)',
                       }}
                       title={bundle.tacticalPhase.tacticalGuidanceVi}
                     >
@@ -1391,12 +1408,12 @@ export const AutonomousInspectorTab: React.FC = () => {
                       className="px-1.5 py-0.5 rounded text-[9.5px] font-bold border cursor-pointer"
                       style={{
                         backgroundColor: effLockPhase4WeakRs20
-                          ? 'rgba(245, 158, 11, 0.2)'
+                          ? 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)'
                           : 'var(--tv-bg-panel)',
                         borderColor: effLockPhase4WeakRs20
-                          ? 'rgba(245, 158, 11, 0.5)'
+                          ? 'color-mix(in srgb, var(--tv-warn-text) 48%, var(--tv-border))'
                           : 'var(--tv-border)',
-                        color: effLockPhase4WeakRs20 ? '#FBBF24' : 'var(--tv-text-secondary)',
+                        color: effLockPhase4WeakRs20 ? 'var(--tv-warn-text)' : 'var(--tv-text-secondary)',
                       }}
                       title="Bật/tắt minh bạch khóa chiến thuật Pha 4: Ẩn các lệnh mở mua mới BUY_LO_1 có RS20 < 0% tụt lại sau VNINDEX"
                     >
@@ -1407,9 +1424,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                     className="px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
                     style={{
                       backgroundColor: bundle?.qmvRealEnabled
-                        ? 'rgba(16, 185, 129, 0.16)'
+                        ? 'color-mix(in srgb, var(--tv-up) 15%, transparent)'
                         : 'rgba(148, 163, 184, 0.14)',
-                      color: bundle?.qmvRealEnabled ? '#34D399' : 'var(--tv-text-secondary)',
+                      color: bundle?.qmvRealEnabled ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
                     }}
                     title="Nguồn tín hiệu Hộp đen QMV đang áp dụng trên hồ sơ này"
                   >
@@ -1419,7 +1436,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                   </span>
                   <span>
                     Sức mua T+1:{' '}
-                    <b style={{ color: '#10B981' }}>
+                    <b style={{ color: 'var(--tv-up-text)' }}>
                       {fmtBillions(
                         userActualCapitalVnd && bundle && bundle.finalNavVnd > 0
                           ? (bundle.availableCashT1Vnd ?? bundle.finalCashVnd) *
@@ -1482,10 +1499,10 @@ export const AutonomousInspectorTab: React.FC = () => {
                         className="h-6 px-1.5 rounded text-[10px] font-semibold border cursor-pointer"
                         style={{
                           backgroundColor: active
-                            ? 'rgba(16, 185, 129, 0.18)'
+                            ? 'color-mix(in srgb, var(--tv-up) 16%, transparent)'
                             : 'var(--tv-bg-panel)',
-                          borderColor: active ? '#10B981' : 'var(--tv-border)',
-                          color: active ? '#34D399' : 'var(--tv-text-secondary)',
+                          borderColor: active ? 'var(--tv-up)' : 'var(--tv-border)',
+                          color: active ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
                         }}
                       >
                         {preset.label}
@@ -1512,7 +1529,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                   {userActualCapitalVnd && bundle && bundle.finalNavVnd > 0 ? (
                     <span>
                       Đang quy đổi chuẩn bội số <b>100 CP</b> theo vốn{' '}
-                      <b style={{ color: '#34D399' }}>{fmtBillions(userActualCapitalVnd)}</b> (
+                      <b style={{ color: 'var(--tv-up-text)' }}>{fmtBillions(userActualCapitalVnd)}</b> (
                       {((userActualCapitalVnd / bundle.finalNavVnd) * 100).toFixed(2)}% NAV mẫu{' '}
                       {fmtBillions(bundle.finalNavVnd)})
                     </span>
@@ -1688,7 +1705,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                               style={{ borderBottom: '1px solid var(--tv-border)' }}
                             >
                               {scaled.isCustomCapital && scaled.belowMinBoardLot ? (
-                                <div className="font-semibold" style={{ color: '#FBBF24' }}>
+                                <div className="font-semibold" style={{ color: 'var(--tv-warn-text)' }}>
                                   &lt; 100 CP
                                 </div>
                               ) : (
@@ -1712,11 +1729,11 @@ export const AutonomousInspectorTab: React.FC = () => {
                               className="py-1.5 px-1.5 text-right whitespace-nowrap"
                               style={{ borderBottom: '1px solid var(--tv-border)' }}
                             >
-                              <div className="font-bold" style={{ color: '#60A5FA' }}>
+                              <div className="font-bold" style={{ color: 'var(--tv-accent-text)' }}>
                                 {fmtVndPrice(ord.rawOrderPriceVnd)}
                               </div>
                               {ord.rawMaxAtoChaseVnd !== null ? (
-                                <div className="text-[9.5px]" style={{ color: '#FBBF24' }}>
+                                <div className="text-[9.5px]" style={{ color: 'var(--tv-warn-text)' }}>
                                   ATO ≤ {fmtVndPrice(ord.rawMaxAtoChaseVnd)}
                                 </div>
                               ) : (
@@ -1731,10 +1748,10 @@ export const AutonomousInspectorTab: React.FC = () => {
                               className="py-1.5 px-1.5 text-right whitespace-nowrap"
                               style={{ borderBottom: '1px solid var(--tv-border)' }}
                             >
-                              <div style={{ color: '#F87171' }}>
+                              <div style={{ color: 'var(--tv-down-text)' }}>
                                 SL {fmtVndPrice(ord.rawStopLossVnd)} (-{ord.riskPct.toFixed(1)}%)
                               </div>
-                              <div style={{ color: '#10B981' }}>
+                              <div style={{ color: 'var(--tv-up-text)' }}>
                                 TP {fmtVndPrice(ord.rawTargetPriceVnd)}
                               </div>
                             </td>
@@ -1747,7 +1764,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                                 <div
                                   className="text-[9.5px] font-semibold"
                                   style={{
-                                    color: ord.currentReturnPct >= 0 ? '#10B981' : '#F87171',
+                                    color: ord.currentReturnPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                                   }}
                                 >
                                   {fmtSignedPct(ord.currentReturnPct, 1)}
@@ -1763,7 +1780,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                               style={{ borderBottom: '1px solid var(--tv-border)' }}
                             >
                               {ord.pitQuarterLabel && (
-                                <div className="text-[9.5px] font-semibold" style={{ color: '#34D399' }}>
+                                <div className="text-[9.5px] font-semibold" style={{ color: 'var(--tv-up-text)' }}>
                                   PIT {ord.pitQuarterLabel}
                                   {ord.pitRoePct !== null ? ` · ROE ${ord.pitRoePct.toFixed(1)}%` : ''}
                                   {ord.pitEpsYoyPct !== null
@@ -1807,9 +1824,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                                   title="Đẩy giá vào Lập Kế Hoạch Lệnh (Trade Planner)"
                                   className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
                                   style={{
-                                    backgroundColor: 'rgba(41, 98, 255, 0.14)',
-                                    borderColor: 'rgba(96, 165, 250, 0.35)',
-                                    color: '#93C5FD',
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-accent) 12%, transparent)',
+                                    borderColor: 'color-mix(in srgb, var(--tv-accent) 38%, var(--tv-border))',
+                                    color: 'var(--tv-accent-text)',
                                   }}
                                 >
                                   <ClipboardList className="w-2.5 h-2.5" />
@@ -1825,9 +1842,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                                   }
                                   className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
                                   style={{
-                                    backgroundColor: 'rgba(16, 185, 129, 0.14)',
-                                    borderColor: 'rgba(52, 211, 153, 0.35)',
-                                    color: '#34D399',
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-up) 12%, transparent)',
+                                    borderColor: 'color-mix(in srgb, var(--tv-up) 38%, var(--tv-border))',
+                                    color: 'var(--tv-up-text)',
                                   }}
                                 >
                                   <Send className="w-2.5 h-2.5" />
@@ -1859,7 +1876,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                     borderColor: 'rgba(16, 185, 129, 0.35)',
                   }}
                 >
-                  <div className="font-bold text-[11.5px] mb-0.5" style={{ color: '#10B981' }}>
+                  <div className="font-bold text-[11.5px] mb-0.5" style={{ color: 'var(--tv-up-text)' }}>
                     Kiểm Định Nối Chuỗi Độc Lập Ngoài Mẫu (Stitched Single-Account OOS:{' '}
                     {bundle.wfoReport.stitchedOosSummary.startDate} →{' '}
                     {bundle.wfoReport.stitchedOosSummary.endDate})
@@ -1874,7 +1891,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                       <b>{fmtSignedPct(bundle.wfoReport.stitchedOosSummary.vnindexReturnPct)}</b> (MaxDD{' '}
                       {bundle.wfoReport.stitchedOosSummary.vnindexMaxDrawdownPct.toFixed(2)}%)
                     </span>
-                    <span style={{ color: '#10B981' }}>
+                    <span style={{ color: 'var(--tv-up-text)' }}>
                       Alpha ròng OOS:{' '}
                       <b>{fmtSignedPct(bundle.wfoReport.stitchedOosSummary.alphaVsVnindexPct)}</b>
                     </span>
@@ -1923,7 +1940,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                           <td className="py-1 px-1.5 text-right font-semibold">
                             {fmtBillions(st.finalNavVnd)}
                           </td>
-                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: '#10B981' }}>
+                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: 'var(--tv-up-text)' }}>
                             {fmtSignedPct(st.totalReturnPct)}
                           </td>
                           <td
@@ -1931,9 +1948,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                             style={{
                               color:
                                 st.deltaReturnVsPrevPct > 0
-                                  ? '#10B981'
+                                  ? 'var(--tv-up-text)'
                                   : st.deltaReturnVsPrevPct < 0
-                                    ? '#F87171'
+                                    ? 'var(--tv-down-text)'
                                     : 'var(--tv-text-muted)',
                             }}
                           >
@@ -1944,11 +1961,11 @@ export const AutonomousInspectorTab: React.FC = () => {
                           <td className="py-1 px-1.5 text-right">{st.profitFactor.toFixed(2)}</td>
                           <td
                             className="py-1 px-1.5 text-right font-semibold"
-                            style={{ color: st.c5ReturnPct >= 0 ? '#10B981' : '#F87171' }}
+                            style={{ color: st.c5ReturnPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtSignedPct(st.c5ReturnPct)}
                           </td>
-                          <td className="py-1 px-1.5 text-right font-semibold" style={{ color: '#10B981' }}>
+                          <td className="py-1 px-1.5 text-right font-semibold" style={{ color: 'var(--tv-up-text)' }}>
                             {st.dig2022Buys} lệnh
                           </td>
                         </tr>
@@ -1994,14 +2011,14 @@ export const AutonomousInspectorTab: React.FC = () => {
                           <td className="py-1 px-1.5 text-right">{fmtSignedPct(f.isReturnPct)}</td>
                           <td
                             className="py-1 px-1.5 text-right font-bold"
-                            style={{ color: f.oosReturnPct >= 0 ? '#10B981' : '#F87171' }}
+                            style={{ color: f.oosReturnPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtSignedPct(f.oosReturnPct)}
                           </td>
                           <td className="py-1 px-1.5 text-right">{fmtSignedPct(f.oosVnindexReturnPct)}</td>
                           <td
                             className="py-1 px-1.5 text-right font-semibold"
-                            style={{ color: f.oosAlphaPct >= 0 ? '#10B981' : '#F87171' }}
+                            style={{ color: f.oosAlphaPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtSignedPct(f.oosAlphaPct)}
                           </td>
@@ -2078,11 +2095,11 @@ export const AutonomousInspectorTab: React.FC = () => {
                           </td>
                           <td
                             className="py-1 px-1.5 text-right font-semibold"
-                            style={{ color: rk.meanOosAlphaPct >= 0 ? '#10B981' : '#F87171' }}
+                            style={{ color: rk.meanOosAlphaPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtSignedPct(rk.meanOosAlphaPct)}
                           </td>
-                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: '#10B981' }}>
+                          <td className="py-1 px-1.5 text-right font-bold" style={{ color: 'var(--tv-up-text)' }}>
                             {fmtSignedPct(rk.full16yReturnPct)}
                           </td>
                           <td className="py-1 px-1.5 text-right">{rk.full16yCagrPct.toFixed(2)}%</td>
@@ -2179,7 +2196,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                           </td>
                           <td className="px-1.5 font-semibold">{row.nineBallCeiling}</td>
                           <td className="px-1.5 text-right">{fmtVndPrice(row.rawExecPriceVnd)}</td>
-                          <td className="px-1.5 text-right" style={{ color: '#F87171' }}>
+                          <td className="px-1.5 text-right" style={{ color: 'var(--tv-down-text)' }}>
                             {fmtVndPrice(row.rawStopLossVnd)}
                           </td>
                           <td
@@ -2189,8 +2206,8 @@ export const AutonomousInspectorTab: React.FC = () => {
                                 row.realizedPnlVnd === null
                                   ? 'var(--tv-text-muted)'
                                   : row.realizedPnlVnd >= 0
-                                    ? '#10B981'
-                                    : '#F87171',
+                                    ? 'var(--tv-up-text)'
+                                    : 'var(--tv-down-text)',
                             }}
                           >
                             {row.realizedPnlVnd !== null
@@ -2286,13 +2303,13 @@ export const AutonomousInspectorTab: React.FC = () => {
                           <td className="px-1.5 text-right">{fmtVndPrice(camp.rawAvgEntryVnd)}</td>
                           <td
                             className="px-1.5 text-right font-bold"
-                            style={{ color: isWin ? '#10B981' : '#F87171' }}
+                            style={{ color: isWin ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtMillions(camp.netPnlVnd)}
                           </td>
                           <td
                             className="px-1.5 text-right font-semibold"
-                            style={{ color: isWin ? '#10B981' : '#F87171' }}
+                            style={{ color: isWin ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {fmtSignedPct(camp.returnPct, 1)}
                             {camp.rMultiple !== null ? ` (${camp.rMultiple.toFixed(1)}R)` : ''}
@@ -2315,9 +2332,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                               title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay): Ẩn mã & chuẩn hóa giá 100.00 ngay trước nến BUY_LO_1"
                               className="px-1.5 py-0.5 rounded border text-[9.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5 active:scale-[0.97]"
                               style={{
-                                backgroundColor: 'rgba(139, 92, 246, 0.16)',
-                                borderColor: 'rgba(167, 139, 250, 0.40)',
-                                color: '#C4B5FD',
+                                backgroundColor: 'color-mix(in srgb, var(--tv-purple-text) 14%, transparent)',
+                                borderColor: 'color-mix(in srgb, var(--tv-purple-text) 38%, var(--tv-border))',
+                                color: 'var(--tv-purple-text)',
                               }}
                             >
                               <Swords className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
