@@ -338,6 +338,10 @@ pub fn sqlite_backup_atomic(source_db: &Path, target_db: &Path) -> Result<Sqlite
             let backup = Backup::new(&src_conn, &mut dst_conn)?;
             backup.run_to_completion(256, Duration::from_millis(5), None)?;
         }
+        // Reset backup header from inherited WAL flags (0x02/0x02) to self-contained DELETE mode
+        // (0x01/0x01) so external read-only inspectors (`sqlite3 -readonly`, DB Browser) can open
+        // `.sqlite.bak` snapshots directly without requiring `-wal`/`-shm` sidecars.
+        let _ = dst_conn.execute_batch("PRAGMA journal_mode = DELETE;");
         let integrity: String =
             dst_conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
         if !integrity.eq_ignore_ascii_case("ok") {
@@ -512,7 +516,8 @@ mod tests {
 
         assert!(src.is_file(), "source legacy DB must NEVER be deleted");
         assert!(dst.is_file());
-        let check = Connection::open(&dst).unwrap();
+        let check =
+            Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let cnt: i64 = check
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap();

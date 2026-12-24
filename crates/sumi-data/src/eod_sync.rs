@@ -285,10 +285,23 @@ fn resolve_scope_equity_candidates(
     explicit_tickers: Option<&[String]>,
 ) -> Result<Vec<SymbolKey>> {
     let raw_list: Vec<SymbolKey> = match scope_upper {
-        "WATCHLIST" => explicit_tickers
+        "WATCHLIST" | "EXPLICIT" => explicit_tickers
             .unwrap_or_default()
             .iter()
-            .filter_map(|t| SymbolKey::parse(t).ok())
+            .filter_map(|t| {
+                let trimmed = t.trim();
+                if trimmed.is_empty() || trimmed.starts_with("###") {
+                    return None;
+                }
+                SymbolKey::parse(trimmed).ok().or_else(|| {
+                    (!trimmed.contains(':'))
+                        .then(|| {
+                            SymbolKey::new(infer_vn_exchange_for_ticker(trimmed, false), trimmed)
+                                .ok()
+                        })
+                        .flatten()
+                })
+            })
             .collect(),
         "QMV30" => sumi_core::scanner::qmv_universe::QMV30_SYMBOLS
             .iter()
@@ -399,11 +412,12 @@ fn resolve_scope_equity_candidates(
             continue;
         }
         let sym_up = sk.symbol.to_ascii_uppercase();
+        let allow_explicit_etf = matches!(scope_upper, "WATCHLIST" | "EXPLICIT");
         if ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
             || sym_up.starts_with("VN30")
             || sym_up.ends_with("F1!")
             || is_vn_covered_warrant_ticker(&sym_up)
-            || is_vn_etf_or_fund_ticker(&sym_up)
+            || (!allow_explicit_etf && is_vn_etf_or_fund_ticker(&sym_up))
         {
             continue;
         }
@@ -694,6 +708,8 @@ where
     // 1B. Refresh Vietnam listed symbol catalog when explicitly requested or when local VN symbols < 1,100
     let need_catalog_refresh = if cfg.refresh_universe_catalog {
         true
+    } else if eff_scope == "EXPLICIT" {
+        false
     } else {
         tokio::task::spawn_blocking({
             let st = store.clone();
@@ -741,6 +757,8 @@ where
     //     or fewer than 1,000 local VN symbols carry `icb_code` (`0` network egress on mock providers).
     let need_icb_heal = if need_catalog_refresh {
         true
+    } else if eff_scope == "EXPLICIT" {
+        false
     } else {
         let st_icb_cnt = store.clone();
         tokio::task::spawn_blocking(move || {
@@ -823,6 +841,8 @@ where
         stale_unadj: Vec<SymbolKey>,
         splits_meta_by_sym: std::collections::HashMap<String, (i64, usize, usize)>,
         unadj_meta_by_sym: std::collections::HashMap<String, (i64, usize, usize)>,
+        desynced_splits_syms: std::collections::HashSet<String>,
+        desynced_unadj_syms: std::collections::HashSet<String>,
     }
     let scope_for_plan = eff_scope.clone();
     let explicit_clone = cfg.explicit_tickers.clone();
@@ -832,15 +852,18 @@ where
         mut stale_unadj,
         splits_meta_by_sym,
         unadj_meta_by_sym,
+        desynced_splits_syms,
+        desynced_unadj_syms,
     } = tokio::task::spawn_blocking({
         let st = store.clone();
         move || -> Result<PlannedEodTargets> {
             let cands =
                 resolve_scope_equity_candidates(&st, &scope_for_plan, explicit_clone.as_deref())?;
             let active_floor_ms = target_session_ms.saturating_sub(150 * 86_400_000);
-            let is_explicit_watchlist = scope_for_plan == "WATCHLIST"
-                || scope_for_plan == "QMV30"
-                || scope_for_plan == "QMV60";
+            let is_explicit_watchlist = matches!(
+                scope_for_plan.as_str(),
+                "WATCHLIST" | "EXPLICIT" | "QMV30" | "QMV60"
+            );
 
             struct RankedEq {
                 sk: SymbolKey,
@@ -848,6 +871,8 @@ where
                 latest_ms: i64,
                 need_splits: bool,
                 need_unadj: bool,
+                s_lags_u: bool,
+                u_lags_s: bool,
                 splits_info: Option<(i64, usize, usize)>,
                 unadj_info: Option<(i64, usize, usize)>,
             }
@@ -870,41 +895,61 @@ where
                 }
                 let s_missing = s_meta.map(|ts| count_missing_vn_sessions(ts, target_session_ms));
                 let u_missing = u_meta.map(|ts| count_missing_vn_sessions(ts, target_session_ms));
+                let s_lags_u = u_meta.is_some_and(|u| s_meta.is_none_or(|s| s < u));
+                let u_lags_s = s_meta.is_some_and(|s| u_meta.is_none_or(|u| u < s));
 
-                let s_already_checked_0vol = post_close_1505_ready
+                let s_already_checked_0vol = !s_lags_u
+                    && post_close_1505_ready
                     && s_missing.is_some_and(|m| m >= 1)
                     && s_meta_full.as_ref().is_some_and(|m| {
                         m.source == "tradingview" && m.updated_at_ms >= target_close_1505_ict_ms
                     });
-                let u_already_checked_0vol = post_close_1505_ready
+                let u_already_checked_0vol = !u_lags_s
+                    && post_close_1505_ready
                     && u_missing.is_some_and(|m| m >= 1)
                     && u_meta_full.as_ref().is_some_and(|m| {
                         m.source == "tradingview" && m.updated_at_ms >= target_close_1505_ict_ms
                     });
 
-                let s_intraday_unfinalized = post_close_1505_ready
+                let s_intraday_unfinalized = (post_close_1505_ready
                     && s_missing == Some(0)
                     && s_meta_full.as_ref().is_some_and(|m| {
                         m.latest_ms == target_session_ms
-                            && m.updated_at_ms >= target_session_ms
-                            && m.updated_at_ms < target_close_1505_ict_ms
-                    });
-                let u_intraday_unfinalized = post_close_1505_ready
+                            && ((m.updated_at_ms >= target_session_ms
+                                && m.updated_at_ms < target_close_1505_ict_ms)
+                                || m.source == "tradingview_live")
+                    }))
+                    || (!post_close_1505_ready
+                        && scope_for_plan == "EXPLICIT"
+                        && s_missing == Some(0)
+                        && s_meta_full
+                            .as_ref()
+                            .is_some_and(|m| m.updated_at_ms < now_ms.saturating_sub(60_000)));
+                let u_intraday_unfinalized = (post_close_1505_ready
                     && u_missing == Some(0)
                     && u_meta_full.as_ref().is_some_and(|m| {
                         m.latest_ms == target_session_ms
-                            && m.updated_at_ms >= target_session_ms
-                            && m.updated_at_ms < target_close_1505_ict_ms
-                    });
+                            && ((m.updated_at_ms >= target_session_ms
+                                && m.updated_at_ms < target_close_1505_ict_ms)
+                                || m.source == "tradingview_live")
+                    }))
+                    || (!post_close_1505_ready
+                        && scope_for_plan == "EXPLICIT"
+                        && u_missing == Some(0)
+                        && u_meta_full
+                            .as_ref()
+                            .is_some_and(|m| m.updated_at_ms < now_ms.saturating_sub(60_000)));
 
-                let need_splits = match s_missing {
-                    None => true,
-                    Some(m) => (m > 0 && !s_already_checked_0vol) || s_intraday_unfinalized,
-                };
-                let need_unadj = match u_missing {
-                    None => true,
-                    Some(m) => (m > 0 && !u_already_checked_0vol) || u_intraday_unfinalized,
-                };
+                let need_splits = s_lags_u
+                    || match s_missing {
+                        None => true,
+                        Some(m) => (m > 0 && !s_already_checked_0vol) || s_intraday_unfinalized,
+                    };
+                let need_unadj = u_lags_s
+                    || match u_missing {
+                        None => true,
+                        Some(m) => (m > 0 && !u_already_checked_0vol) || u_intraday_unfinalized,
+                    };
                 let in_qmv60 = sumi_core::scanner::qmv_universe::QMV60_SYMBOLS
                     .iter()
                     .any(|q| q.eq_ignore_ascii_case(&sk.symbol));
@@ -918,17 +963,17 @@ where
                 let latest_ms = s_meta.or(u_meta).unwrap_or(0);
                 let splits_info = match (&s_meta_full, s_missing) {
                     (Some(m), Some(miss))
-                        if m.latest_ms > 0 && (miss >= 1 || s_intraday_unfinalized) =>
+                        if m.latest_ms > 0 && (miss >= 1 || s_intraday_unfinalized || s_lags_u) =>
                     {
-                        Some((m.latest_ms, m.bar_count, miss))
+                        Some((m.latest_ms, m.bar_count, miss.max(usize::from(s_lags_u))))
                     }
                     _ => None,
                 };
                 let unadj_info = match (&u_meta_full, u_missing) {
                     (Some(m), Some(miss))
-                        if m.latest_ms > 0 && (miss >= 1 || u_intraday_unfinalized) =>
+                        if m.latest_ms > 0 && (miss >= 1 || u_intraday_unfinalized || u_lags_s) =>
                     {
-                        Some((m.latest_ms, m.bar_count, miss))
+                        Some((m.latest_ms, m.bar_count, miss.max(usize::from(u_lags_s))))
                     }
                     _ => None,
                 };
@@ -938,6 +983,8 @@ where
                     latest_ms,
                     need_splits,
                     need_unadj,
+                    s_lags_u,
+                    u_lags_s,
                     splits_info,
                     unadj_info,
                 });
@@ -955,7 +1002,15 @@ where
             let mut u_out = Vec::new();
             let mut s_info_map = std::collections::HashMap::new();
             let mut u_info_map = std::collections::HashMap::new();
+            let mut desynced_s = std::collections::HashSet::new();
+            let mut desynced_u = std::collections::HashSet::new();
             for r in ranked {
+                if r.s_lags_u {
+                    desynced_s.insert(r.sk.symbol.clone());
+                }
+                if r.u_lags_s {
+                    desynced_u.insert(r.sk.symbol.clone());
+                }
                 if r.need_splits {
                     if let Some(info) = r.splits_info {
                         s_info_map.insert(r.sk.symbol.clone(), info);
@@ -975,6 +1030,8 @@ where
                 stale_unadj: u_out,
                 splits_meta_by_sym: s_info_map,
                 unadj_meta_by_sym: u_info_map,
+                desynced_splits_syms: desynced_s,
+                desynced_unadj_syms: desynced_u,
             })
         }
     })
@@ -988,7 +1045,10 @@ where
     //     - Also skips delisted / non-TradingView shells absent from `vietnam/scan` when `is_complete_catalog` is `true`.
     //     - Falls back to `fetch_vn_zero_volume_symbols_preflight` (`missing == 1` only) when a mock provider
     //       returns `Ok(None)` from `fetch_vn_scan_activity_preflight`.
-    let is_explicit_watchlist_scope = matches!(eff_scope.as_str(), "WATCHLIST" | "QMV30" | "QMV60");
+    let is_explicit_watchlist_scope = matches!(
+        eff_scope.as_str(),
+        "WATCHLIST" | "EXPLICIT" | "QMV30" | "QMV60"
+    );
     if post_close_1505_ready && (!stale_splits.is_empty() || !stale_unadj.is_empty()) {
         let mut preflight_res = service.provider().fetch_vn_scan_activity_preflight().await;
         for attempt in 0..2_usize {
@@ -1010,6 +1070,9 @@ where
                 } else {
                     let mut stamp_keys = Vec::new();
                     stale_splits.retain(|sk| {
+                        if desynced_splits_syms.contains(&sk.symbol) {
+                            return true;
+                        }
                         if let Some(entry) = snap.latest_by_symbol.get(&sk.symbol) {
                             if let Some(&(cached_latest_ms, _, missing)) =
                                 splits_meta_by_sym.get(&sk.symbol)
@@ -1046,6 +1109,9 @@ where
                         true
                     });
                     stale_unadj.retain(|sk| {
+                        if desynced_unadj_syms.contains(&sk.symbol) {
+                            return true;
+                        }
                         if let Some(entry) = snap.latest_by_symbol.get(&sk.symbol) {
                             if let Some(&(cached_latest_ms, _, missing)) =
                                 unadj_meta_by_sym.get(&sk.symbol)
@@ -1103,6 +1169,9 @@ where
                 {
                     let mut stamp_keys = Vec::new();
                     stale_splits.retain(|sk| {
+                        if desynced_splits_syms.contains(&sk.symbol) {
+                            return true;
+                        }
                         if splits_meta_by_sym
                             .get(&sk.symbol)
                             .is_some_and(|&(_, _, miss)| miss == 1)
@@ -1115,6 +1184,9 @@ where
                         }
                     });
                     stale_unadj.retain(|sk| {
+                        if desynced_unadj_syms.contains(&sk.symbol) {
+                            return true;
+                        }
                         if unadj_meta_by_sym
                             .get(&sk.symbol)
                             .is_some_and(|&(_, _, miss)| miss == 1)
@@ -2690,6 +2762,178 @@ mod tests {
                 .unwrap();
         assert_eq!(rep_after_fin.splits_synced_symbols, 0);
         assert_eq!(rep_after_fin.unadjusted_synced_symbols, 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_scope_priority_mini_sync_heals_mbb_unadjusted_lag_without_scanning_universe()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(dir.path().join("sumi_market.db")).unwrap();
+
+        // Thursday 2026-12-24 00:00 UTC (with Wed 2026-12-23 as prior session)
+        let thu_ms = chrono::NaiveDate::from_ymd_opt(2026, 12, 24)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let wed_ms = thu_ms - 86_400_000;
+        let post_close_ms = vn_session_close_1505_ict_ms(thu_ms) + 60_000;
+
+        // Seed 3 symbols in store: MBB (Splits at 24/12, Unadjusted stuck at 23/12 even with post-close stamp!),
+        // VNM (both Splits & Unadjusted stuck at 23/12), and SSI (outside explicit list — must NOT be fetched!).
+        let mbb = SymbolKey::new("HOSE", "MBB").unwrap();
+        let vnm = SymbolKey::new("HOSE", "VNM").unwrap();
+        let ssi = SymbolKey::new("HOSE", "SSI").unwrap();
+
+        let mbb_s = SeriesKey::new(&mbb, Interval::D1, Adjustment::Splits);
+        let mbb_u = SeriesKey::new(&mbb, Interval::D1, Adjustment::Unadjusted);
+        let vnm_s = SeriesKey::new(&vnm, Interval::D1, Adjustment::Splits);
+        let vnm_u = SeriesKey::new(&vnm, Interval::D1, Adjustment::Unadjusted);
+        let ssi_s = SeriesKey::new(&ssi, Interval::D1, Adjustment::Splits);
+
+        let mut seed_batches = Vec::new();
+        let mut seed_syms = Vec::new();
+        for (sk, adj_key, ts) in [
+            (&mbb, &mbb_s, thu_ms),
+            (&mbb, &mbb_u, wed_ms),
+            (&vnm, &vnm_s, wed_ms),
+            (&vnm, &vnm_u, wed_ms),
+            (&ssi, &ssi_s, wed_ms),
+        ] {
+            seed_syms.push(ResolvedSymbol::from_cafef_vn_ticker(
+                &sk.exchange,
+                &sk.symbol,
+                false,
+            ));
+            seed_batches.push((
+                adj_key.clone(),
+                vec![OhlcvBar::new(
+                    ts,
+                    25_000.0,
+                    25_500.0,
+                    24_800.0,
+                    25_200.0,
+                    1_500_000.0,
+                )],
+                "tradingview".to_owned(),
+            ));
+        }
+        store
+            .bulk_import_series_and_symbols(&seed_batches, &seed_syms, true)
+            .unwrap();
+        let wed_post_close_ms = vn_session_close_1505_ict_ms(wed_ms) + 60_000;
+        store
+            .stamp_series_meta_checked_at_ms_batch(
+                &[vnm_s.clone(), vnm_u.clone(), ssi_s.clone()],
+                wed_post_close_ms,
+            )
+            .unwrap();
+        // Even if MBB Unadjusted had a stale post-close checked timestamp on Thursday, `s_meta > u_meta` must still heal it!
+        store
+            .stamp_series_meta_checked_at_ms_batch(&[mbb_s.clone(), mbb_u.clone()], post_close_ms)
+            .unwrap();
+
+        let provider = Arc::new(MockEodProvider {
+            calls: Mutex::new(Vec::new()),
+            latest_ts_ms: thu_ms,
+        });
+        let service =
+            MarketDataService::new(provider.clone(), store.clone(), CachePolicy::default());
+
+        let rep = run_vn_eod_sync_pipeline_at_ms(
+            &service,
+            &EodSyncConfig {
+                scope: "EXPLICIT".to_owned(),
+                explicit_tickers: Some(vec![
+                    "HOSE:VNINDEX".to_owned(),
+                    "HNX:VN30F1!".to_owned(),
+                    "HOSE:MBB".to_owned(),
+                    "VNM".to_owned(),
+                ]),
+                max_symbols: 45,
+                num_bars: 200,
+                batch_chunk_size: 24,
+                include_pit_bctc_check: false,
+                sync_pit_bctc_online: false,
+                refresh_universe_catalog: false,
+            },
+            post_close_ms,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.candidate_equities, 2);
+        assert_eq!(
+            rep.splits_synced_symbols, 1,
+            "only VNM needed Splits; MBB Splits was already fresh"
+        );
+        assert_eq!(
+            rep.unadjusted_synced_symbols, 2,
+            "both MBB and VNM Unadjusted must sync to 24/12"
+        );
+        assert_eq!(
+            store.series_meta(&mbb_u).unwrap().unwrap().latest_ms,
+            thu_ms
+        );
+        assert_eq!(
+            store.series_meta(&vnm_s).unwrap().unwrap().latest_ms,
+            thu_ms
+        );
+        assert_eq!(
+            store.series_meta(&vnm_u).unwrap().unwrap().latest_ms,
+            thu_ms
+        );
+        assert_eq!(
+            store.series_meta(&ssi_s).unwrap().unwrap().latest_ms,
+            wed_ms,
+            "non-priority SSI must remain untouched during EXPLICIT priority mini-sync"
+        );
+
+        // If a live WebSocket tick (`source = "tradingview_live"`) overwrote `VNM` `1D Splits` after 15:05 ICT,
+        // post-close `EXPLICIT` sync MUST re-finalize it to authoritative `"tradingview"` EOD!
+        store
+            .upsert_bars(
+                &vnm_s,
+                &[OhlcvBar::new(
+                    thu_ms,
+                    25_000.0,
+                    25_600.0,
+                    24_800.0,
+                    25_400.0,
+                    1_550_000.0,
+                )],
+                "tradingview_live",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.series_meta(&vnm_s).unwrap().unwrap().source,
+            "tradingview_live"
+        );
+        let rep_finalize_live = run_vn_eod_sync_pipeline_at_ms(
+            &service,
+            &EodSyncConfig {
+                scope: "EXPLICIT".to_owned(),
+                explicit_tickers: Some(vec!["HOSE:VNINDEX".to_owned(), "HOSE:VNM".to_owned()]),
+                max_symbols: 45,
+                num_bars: 200,
+                batch_chunk_size: 24,
+                include_pit_bctc_check: false,
+                sync_pit_bctc_online: false,
+                refresh_universe_catalog: false,
+            },
+            post_close_ms + 30_000,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep_finalize_live.splits_synced_symbols, 1);
+        assert_eq!(
+            store.series_meta(&vnm_s).unwrap().unwrap().source,
+            "tradingview"
+        );
     }
 }
 

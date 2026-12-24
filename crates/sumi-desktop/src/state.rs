@@ -313,12 +313,47 @@ fn resolve_effective_state_data_dir_with_env(
     default_data_dir.to_path_buf()
 }
 
+/// Safely removes an orphaned `0-byte` `<SUMI_DATA_DIR>/sumi_agent_memory.sqlite` file sitting at
+/// the root of `data_dir` (strictly outside `agent_brain/`).
+///
+/// Safety invariants (`[BUG-DATA-04]`):
+/// - NEVER touches `<data_dir>/agent_brain/sumi_agent_memory.sqlite` regardless of size.
+/// - NEVER removes `<data_dir>/sumi_agent_memory.sqlite` if its size is `> 0` bytes.
+pub fn cleanup_orphan_zero_byte_root_agent_memory_sqlite(data_dir: &Path) -> bool {
+    let orphan_path = data_dir.join("sumi_agent_memory.sqlite");
+    let Ok(meta) = std::fs::symlink_metadata(&orphan_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != 0 {
+        return false;
+    }
+    if std::fs::remove_file(&orphan_path).is_ok() {
+        for suffix in [
+            "sumi_agent_memory.sqlite-wal",
+            "sumi_agent_memory.sqlite-shm",
+        ] {
+            let sidecar = data_dir.join(suffix);
+            if std::fs::symlink_metadata(&sidecar).is_ok_and(|sm| sm.is_file() && sm.len() == 0) {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        info!(
+            orphan = %orphan_path.display(),
+            "removed 0-byte orphan root sumi_agent_memory.sqlite outside agent_brain/"
+        );
+        true
+    } else {
+        false
+    }
+}
+
 impl AppState {
     pub fn initialize(market_db_path: PathBuf, workspace_db_path: PathBuf) -> DesktopResult<Self> {
         let data_dir = resolve_effective_state_data_dir(&market_db_path, &workspace_db_path);
         let config_dir = sumi_config_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&config_dir);
+        let _ = cleanup_orphan_zero_byte_root_agent_memory_sqlite(&data_dir);
 
         let market_store = SqliteMarketStore::open(&market_db_path)?;
         maybe_auto_seed_cafef(&market_store);
@@ -1033,5 +1068,30 @@ mod tests {
             ),
             iso_dir
         );
+    }
+
+    #[test]
+    fn v44_cleanup_orphan_zero_byte_root_agent_memory_sqlite_preserves_nonzero_and_agent_brain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let brain_dir = data_dir.join("agent_brain");
+        std::fs::create_dir_all(&brain_dir).unwrap();
+
+        let brain_zero = brain_dir.join("sumi_agent_memory.sqlite");
+        std::fs::write(&brain_zero, b"").unwrap();
+        let root_orphan = data_dir.join("sumi_agent_memory.sqlite");
+        std::fs::write(&root_orphan, b"").unwrap();
+
+        assert!(cleanup_orphan_zero_byte_root_agent_memory_sqlite(data_dir));
+        assert!(!root_orphan.exists(), "0-byte root orphan must be removed");
+        assert!(
+            brain_zero.exists(),
+            "agent_brain/sumi_agent_memory.sqlite must NEVER be touched even when 0 bytes"
+        );
+
+        // Non-zero root file must NEVER be deleted
+        std::fs::write(&root_orphan, b"SQLite format 3\0").unwrap();
+        assert!(!cleanup_orphan_zero_byte_root_agent_memory_sqlite(data_dir));
+        assert!(root_orphan.is_file());
     }
 }

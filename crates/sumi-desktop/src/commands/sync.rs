@@ -7,12 +7,14 @@ use crate::error::{DesktopError, DesktopResult};
 use crate::state::AppState;
 use crate::sync::{
     BidirectionalFolderSyncResult, DoraemiCloudPullResultDto, DoraemiCloudPushResultDto,
-    DoraemiTransportStatusDto, SumiWorkspaceBundleV1, SyncStatusDto, WorkspaceMergeReport,
+    DoraemiTransportStatusDto, SumiBackupRestoreReportDto, SumiBackupSnapshotSummaryDto,
+    SumiWorkspaceBundleV1, SyncStatusDto, WorkspaceMergeReport, create_full_local_backup_snapshot,
     default_export_bundle_path, doraemi_cloud_pull_workspace,
     doraemi_cloud_push_workspace_and_verdicts, get_sync_status, inspect_doraemi_transport_status,
-    load_sync_config, login_doraemi_oauth_standalone, logout_sumi_standalone_doraemi,
-    merge_bundle_into_store, read_bundle_verified, save_sync_config, sync_bidirectional_folder,
-    write_bundle_atomic,
+    list_local_backup_snapshots, load_sync_config, login_doraemi_oauth_standalone,
+    logout_sumi_standalone_doraemi, merge_bundle_into_store, read_bundle_verified,
+    restore_local_backup_snapshot, reveal_local_backup_folder, save_sync_config,
+    sync_bidirectional_folder, write_bundle_atomic,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,18 @@ pub async fn sync_export_bundle(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+async fn invalidate_runtime_caches_after_workspace_mutation(state: &AppState, reset_replay: bool) {
+    if reset_replay {
+        *state.replay.lock().await = None;
+        *state.replay_broker.lock().await = crate::state::PaperBrokerRuntime::default();
+    }
+    // Clear cached ticker key so `ensure_broker_loaded` reloads `paper_broker:*` from `sumi_workspace.db`
+    state.broker.lock().await.ticker.clear();
+    if let Ok(mut guard) = state.screener_cache.write() {
+        guard.clear();
+    }
+}
+
 #[tauri::command]
 pub async fn sync_import_bundle(
     state: State<'_, AppState>,
@@ -74,7 +88,7 @@ pub async fn sync_import_bundle(
 ) -> DesktopResult<WorkspaceMergeReport> {
     let ws = state.workspace.clone();
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let rep = tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(bundle_path.trim());
         if !path.is_file() {
             return Err(DesktopError::Validation(format!(
@@ -86,7 +100,9 @@ pub async fn sync_import_bundle(
         merge_bundle_into_store(&ws, &bundle, &data_dir)
     })
     .await
-    .map_err(|e| DesktopError::Internal(e.to_string()))?
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    invalidate_runtime_caches_after_workspace_mutation(&state, false).await;
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -131,7 +147,7 @@ pub async fn sync_folder_now(
     let ws = state.workspace.clone();
     let data_dir = state.data_dir.clone();
     let config_dir = state.config_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         let cfg = load_sync_config(&config_dir);
         let folder = folder_path
             .as_deref()
@@ -148,7 +164,11 @@ pub async fn sync_folder_now(
         sync_bidirectional_folder(&ws, &data_dir, &config_dir, &folder)
     })
     .await
-    .map_err(|e| DesktopError::Internal(e.to_string()))?
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    if res.pulled_and_merged {
+        invalidate_runtime_caches_after_workspace_mutation(&state, false).await;
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -173,7 +193,11 @@ pub async fn sync_doraemi_pull_now(
     let ws = state.workspace.clone();
     let data_dir = state.data_dir.clone();
     let config_dir = state.config_dir.clone();
-    doraemi_cloud_pull_workspace(&ws, &data_dir, &config_dir, None).await
+    let res = doraemi_cloud_pull_workspace(&ws, &data_dir, &config_dir, None).await?;
+    if res.merged {
+        invalidate_runtime_caches_after_workspace_mutation(&state, false).await;
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -188,4 +212,69 @@ pub async fn sync_doraemi_login_oauth(
 #[tauri::command]
 pub async fn sync_doraemi_logout() -> DesktopResult<DoraemiTransportStatusDto> {
     logout_sumi_standalone_doraemi(None)
+}
+
+#[tauri::command]
+pub async fn backup_create_full_snapshot_cmd(
+    state: State<'_, AppState>,
+    tag: Option<String>,
+) -> DesktopResult<SumiBackupSnapshotSummaryDto> {
+    let ws = state.workspace.clone();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        create_full_local_backup_snapshot(&ws, &data_dir, Some(&config_dir), tag.as_deref())
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn backup_list_snapshots_cmd(
+    state: State<'_, AppState>,
+) -> DesktopResult<Vec<SumiBackupSnapshotSummaryDto>> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || list_local_backup_snapshots(&data_dir))
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn backup_restore_snapshot_cmd(
+    state: State<'_, AppState>,
+    snapshot_id: String,
+) -> DesktopResult<SumiBackupRestoreReportDto> {
+    let _ = state.agent_acp_worker.cancel_active_turn(None);
+    let _ = state.agent_blind_acp_worker.cancel_active_turn(None);
+    invalidate_runtime_caches_after_workspace_mutation(&state, true).await;
+
+    let ws = state.workspace.clone();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    let rep = tokio::task::spawn_blocking(move || {
+        restore_local_backup_snapshot(&ws, &data_dir, Some(&config_dir), snapshot_id.trim())
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    invalidate_runtime_caches_after_workspace_mutation(&state, true).await;
+    Ok(rep)
+}
+
+#[tauri::command]
+pub async fn backup_reveal_folder_cmd(
+    state: State<'_, AppState>,
+    snapshot_id: Option<String>,
+) -> DesktopResult<String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        reveal_local_backup_folder(
+            &data_dir,
+            snapshot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }

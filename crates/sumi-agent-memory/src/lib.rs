@@ -502,6 +502,54 @@ pub struct SkillLedgerEvent {
     pub timestamp_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnedSkillSyncEntryDto {
+    pub name: String,
+    pub markdown: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiAgentBackupCountsDto {
+    pub agent_lessons_count: usize,
+    pub chat_messages_count: usize,
+    pub real_transactions_count: usize,
+    pub learned_skills_count: usize,
+}
+
+#[must_use]
+pub fn contains_secret_sync_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("ya29.")
+        || lower.contains("1//0")
+        || lower.contains("authorization: bearer ")
+        || lower.contains("refresh_token=")
+        || lower.contains("access_token=")
+        || lower.contains("api.telegram.org/bot")
+        || lower.contains("-----begin ")
+}
+
+#[must_use]
+pub fn sanitize_companion_chat_text_for_sync(text: &str) -> String {
+    if !contains_secret_sync_token(text) {
+        return text.to_owned();
+    }
+    text.lines()
+        .map(|line| {
+            if contains_secret_sync_token(line) {
+                "[REDACTED_SENSITIVE_LINE]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // ============================================================================
 // Constitution Compliance Auditor
 // ============================================================================
@@ -2326,6 +2374,342 @@ impl SumiAgentMemoryStore {
         writeln!(f, "{line}")?;
         f.flush()?;
         Ok(())
+    }
+
+    /// Flushes committed WAL frames into `sumi_agent_memory.sqlite` non-blockingly (`0-byte` write
+    /// when `readonly == true` or DB file is absent).
+    pub fn checkpoint_wal_passive(&self) {
+        if self.readonly || !self.db_path.is_file() {
+            return;
+        }
+        if let Ok(conn) = Connection::open(&self.db_path) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(2_500));
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    /// Fast count inspection for `SumiLocalBackupArchiveV1` manifests (`0-byte` disk mutation).
+    #[must_use]
+    pub fn inspect_backup_counts(&self) -> SumiAgentBackupCountsDto {
+        let mut counts = SumiAgentBackupCountsDto::default();
+        let learned_dir = self.brain_dir.join("skills").join("learned");
+        if let Ok(entries) = fs::read_dir(&learned_dir) {
+            counts.learned_skills_count = entries
+                .flatten()
+                .filter(|e| e.path().is_dir() && e.path().join("SKILL.md").is_file())
+                .count();
+        }
+        let Ok(conn) = self.connect_read() else {
+            return counts;
+        };
+        if sqlite_table_exists(&conn, "agent_lessons").unwrap_or(false) {
+            counts.agent_lessons_count = conn
+                .query_row("SELECT COUNT(*) FROM agent_lessons", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0)
+                .max(0) as usize;
+        }
+        if sqlite_table_exists(&conn, "companion_chat_messages").unwrap_or(false) {
+            counts.chat_messages_count = conn
+                .query_row("SELECT COUNT(*) FROM companion_chat_messages", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0)
+                .max(0) as usize;
+        }
+        if sqlite_table_exists(&conn, "real_broker_transactions").unwrap_or(false) {
+            counts.real_transactions_count = conn
+                .query_row("SELECT COUNT(*) FROM real_broker_transactions", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_or(0)
+                .max(0) as usize;
+        }
+        counts
+    }
+
+    /// Exports up to `limit` (`<= 250`) clean `agent_lessons` passing `FinancialSkillsGuard` and
+    /// secret screening for `Mac <-> Windows PC` workspace sync.
+    pub fn export_agent_lessons_for_sync(
+        &self,
+        limit: usize,
+    ) -> MemoryResult<Vec<AgentLessonRecord>> {
+        let conn = self.connect_read()?;
+        if !sqlite_table_exists(&conn, "agent_lessons")? {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 250) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT lesson_id, decision_id, symbol, pattern_tag, created_date, resolved_date, lesson_markdown, status
+             FROM agent_lessons
+             ORDER BY resolved_date DESC, lesson_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |r| {
+            Ok(AgentLessonRecord {
+                lesson_id: r.get(0)?,
+                decision_id: r.get(1)?,
+                symbol: r.get(2)?,
+                pattern_tag: r.get(3)?,
+                created_date: r.get(4)?,
+                resolved_date: r.get(5)?,
+                lesson_markdown: r.get(6)?,
+                status: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rec = row?;
+            if !contains_secret_sync_token(&rec.lesson_markdown)
+                && FinancialSkillsGuard::scan(&rec.lesson_id, &rec.lesson_markdown).is_ok()
+            {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merges incoming `agent_lessons` from a peer workstation using `resolved_date` LWW and
+    /// strict `FinancialSkillsGuard` + ISO `YYYY-MM-DD` validation.
+    pub fn merge_agent_lessons_for_sync(
+        &self,
+        lessons: &[AgentLessonRecord],
+    ) -> MemoryResult<usize> {
+        if lessons.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.connect()?;
+        let mut merged = 0usize;
+        for les in lessons {
+            if les.lesson_id.trim().is_empty()
+                || contains_secret_sync_token(&les.lesson_markdown)
+                || validate_strict_iso_date_yyyy_mm_dd(&les.created_date).is_err()
+                || validate_strict_iso_date_yyyy_mm_dd(&les.resolved_date).is_err()
+                || FinancialSkillsGuard::validate(&les.lesson_id, &les.lesson_markdown).is_err()
+            {
+                continue;
+            }
+            let existing_resolved: Option<String> = conn
+                .query_row(
+                    "SELECT resolved_date FROM agent_lessons WHERE lesson_id = ?1",
+                    params![les.lesson_id.trim()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_resolved
+                .as_deref()
+                .is_some_and(|local_rd| local_rd > les.resolved_date.as_str())
+            {
+                continue;
+            }
+            let sym_norm = les
+                .symbol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase);
+            conn.execute(
+                "INSERT INTO agent_lessons
+                 (lesson_id, decision_id, symbol, pattern_tag, created_date, resolved_date, lesson_markdown, status)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(lesson_id) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    pattern_tag = excluded.pattern_tag,
+                    created_date = excluded.created_date,
+                    resolved_date = excluded.resolved_date,
+                    lesson_markdown = excluded.lesson_markdown,
+                    status = excluded.status",
+                params![
+                    les.lesson_id.trim(),
+                    sym_norm,
+                    les.pattern_tag.trim(),
+                    les.created_date.trim(),
+                    les.resolved_date.trim(),
+                    les.lesson_markdown,
+                    les.status.trim(),
+                ],
+            )?;
+            merged += 1;
+        }
+        Ok(merged)
+    }
+
+    /// Exports up to `limit` (`<= 60`) recent `Sumi AI` companion chat messages with sensitive lines
+    /// scrubbed so conversational continuity carries across `Mac <-> Windows PC` with `0` secret risk.
+    pub fn export_recent_companion_chat_for_sync(
+        &self,
+        limit: usize,
+    ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
+        let cap = limit.clamp(1, 60);
+        let mut msgs = self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), cap)?;
+        for m in &mut msgs {
+            m.content_markdown = sanitize_companion_chat_text_for_sync(&m.content_markdown);
+        }
+        Ok(msgs)
+    }
+
+    /// Merges incoming `recent_companion_chat` messages idempotently by `message_id` (`<= 60`).
+    pub fn merge_recent_companion_chat_for_sync(
+        &self,
+        messages: &[CompanionChatMessageDto],
+    ) -> MemoryResult<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.connect()?;
+        let mut merged = 0usize;
+        for msg in messages.iter().take(60) {
+            if msg.message_id.trim().is_empty() {
+                continue;
+            }
+            let clean_content = sanitize_companion_chat_text_for_sync(&msg.content_markdown);
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO companion_chat_messages (
+                    message_id, session_key, role, symbol_context, trading_date,
+                    content_markdown, engine_source, intent_code, action_chips_json,
+                    agent_action_chips_json, referenced_skills_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    msg.message_id.trim(),
+                    COMPANION_DAILY_SESSION_KEY,
+                    msg.role.trim(),
+                    msg.symbol_context,
+                    msg.trading_date.trim(),
+                    clean_content,
+                    msg.engine_source.trim(),
+                    msg.intent_code,
+                    serde_json::to_string(&msg.action_chips)?,
+                    serde_json::to_string(&msg.agent_action_chips)?,
+                    serde_json::to_string(&msg.referenced_skills)?,
+                    msg.created_at_ms,
+                ],
+            )?;
+            merged += inserted;
+        }
+        Ok(merged)
+    }
+
+    /// Exports user-customized `TRADER_PROFILE.md` when it differs from `EMBEDDED_TRADER_PROFILE_MD`.
+    pub fn export_custom_trader_profile_for_sync(&self) -> MemoryResult<Option<String>> {
+        let p = self.brain_dir.join("TRADER_PROFILE.md");
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty()
+            || raw == EMBEDDED_TRADER_PROFILE_MD
+            || contains_secret_sync_token(&raw)
+            || FinancialSkillsGuard::scan("TRADER_PROFILE.md", &raw).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    /// Merges a user-customized `TRADER_PROFILE.md` when local `TRADER_PROFILE.md` is missing or still
+    /// equal to the default embedded template.
+    pub fn merge_custom_trader_profile_for_sync(&self, custom_md: &str) -> MemoryResult<bool> {
+        let trimmed = custom_md.trim();
+        if trimmed.is_empty()
+            || contains_secret_sync_token(custom_md)
+            || FinancialSkillsGuard::validate("TRADER_PROFILE.md", custom_md).is_err()
+        {
+            return Ok(false);
+        }
+        let p = self.brain_dir.join("TRADER_PROFILE.md");
+        let can_apply = match fs::read_to_string(&p) {
+            Ok(existing) => existing == EMBEDDED_TRADER_PROFILE_MD || existing.trim().is_empty(),
+            Err(_) => true,
+        };
+        if can_apply {
+            write_if_changed(&p, custom_md)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Exports approved active Learned Skills (`skills/learned/<slug>/SKILL.md`) for cross-device sync.
+    pub fn export_learned_skills_for_sync(&self) -> MemoryResult<Vec<LearnedSkillSyncEntryDto>> {
+        let archived =
+            crate::skill_curator::load_archived_learned_skill_set_readonly(&self.brain_dir);
+        let tels = self.list_skill_curator_telemetry().unwrap_or_default();
+        let learned_dir = self.brain_dir.join("skills").join("learned");
+        let Ok(entries) = fs::read_dir(&learned_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut slugs: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        slugs.sort();
+        let mut out = Vec::new();
+        for slug in slugs {
+            if archived.contains(&slug) || crate::skill_curator::is_canonical_sumi_skill(&slug) {
+                continue;
+            }
+            let md_path = learned_dir.join(&slug).join("SKILL.md");
+            if let Ok(body) = fs::read_to_string(&md_path)
+                && !contains_secret_sync_token(&body)
+                && FinancialSkillsGuard::scan(&slug, &body).is_ok()
+            {
+                let pinned = tels
+                    .iter()
+                    .find(|t| t.skill_name == slug)
+                    .is_some_and(|t| t.pinned);
+                out.push(LearnedSkillSyncEntryDto {
+                    name: slug,
+                    sha256: sha256_str(&body),
+                    markdown: body,
+                    pinned,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merges approved Learned Skills from a peer workstation, verifying slug hygiene, `SHA-256`,
+    /// and `FinancialSkillsGuard` before writing to `skills/learned/<slug>/SKILL.md`.
+    pub fn merge_learned_skills_for_sync(
+        &self,
+        skills: &[LearnedSkillSyncEntryDto],
+    ) -> MemoryResult<usize> {
+        if skills.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let today = crate::routine_scheduler::utc_ms_to_ict_datetime(now_ms)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut merged = 0usize;
+        for sk in skills {
+            let Ok(clean_slug) = sanitize_skill_slug(&sk.name) else {
+                continue;
+            };
+            if crate::skill_curator::is_canonical_sumi_skill(&clean_slug)
+                || contains_secret_sync_token(&sk.markdown)
+                || sha256_str(&sk.markdown) != sk.sha256.trim().to_ascii_lowercase()
+                || FinancialSkillsGuard::validate(&clean_slug, &sk.markdown).is_err()
+            {
+                continue;
+            }
+            let skill_dir = self
+                .brain_dir
+                .join("skills")
+                .join("learned")
+                .join(&clean_slug);
+            let md_path = skill_dir.join("SKILL.md");
+            if !md_path.is_file() {
+                fs::create_dir_all(&skill_dir)?;
+                fs::write(&md_path, &sk.markdown)?;
+                merged += 1;
+            }
+            if sk.pinned {
+                let _ = self.set_learned_skill_pinned(&clean_slug, true, &today, now_ms);
+            }
+        }
+        Ok(merged)
     }
 }
 

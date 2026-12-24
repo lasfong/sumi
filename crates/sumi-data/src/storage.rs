@@ -617,7 +617,10 @@ impl SqliteMarketStore {
     /// non-blockingly (`PRAGMA wal_checkpoint(PASSIVE)`), so cross-process read-only / immutable
     /// readers see newly synced rows immediately even when `Sumi.app` holds an idle connection.
     pub fn checkpoint_wal_passive(&self) {
-        if let Ok(conn) = self.conn.lock() {
+        if !self.readonly
+            && self.db_path.as_os_str() != ":memory:"
+            && let Ok(conn) = self.conn.lock()
+        {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
     }
@@ -3525,6 +3528,36 @@ impl SqliteMarketStore {
             .optional()?
             .flatten();
         Ok(max_ts)
+    }
+
+    /// Returns the most recent `(fiscal_year, fiscal_quarter)` period label (`"Q3/2026"`) stored in
+    /// `symbol_pit_quarterly_fundamentals` (`None` if empty or missing).
+    pub fn latest_pit_quarterly_period_label(&self) -> Result<Option<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(None);
+        }
+        let latest: Option<(i32, i32)> = conn
+            .query_row(
+                "SELECT fiscal_year, fiscal_quarter
+                 FROM symbol_pit_quarterly_fundamentals
+                 ORDER BY fiscal_year DESC, fiscal_quarter DESC
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(latest.map(|(yr, q)| format!("Q{q}/{yr}")))
     }
 
     /// Fast `< 0.1ms` read-only watermark (`count:max_updated_ms:max_visible_ms` `<= cutoff`) of

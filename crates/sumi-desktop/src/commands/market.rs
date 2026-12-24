@@ -92,6 +92,50 @@ pub struct DataStatusResponse {
     pub data_dir: String,
     pub config_dir: String,
     pub yumeko_db_detected: bool,
+    #[serde(default)]
+    pub market_db_bytes: u64,
+    #[serde(default)]
+    pub workspace_db_bytes: u64,
+    #[serde(default)]
+    pub agent_memory_db_bytes: u64,
+    #[serde(default)]
+    pub vnindex_latest_date: Option<String>,
+    #[serde(default)]
+    pub pit_bctc_rows: usize,
+    #[serde(default)]
+    pub pit_bctc_latest_period: Option<String>,
+    #[serde(default)]
+    pub real_holdings_total: usize,
+    #[serde(default)]
+    pub real_holdings_dual_fresh: usize,
+    #[serde(default)]
+    pub desynced_holding_symbols: Vec<String>,
+    #[serde(default)]
+    pub real_transactions_count: usize,
+    #[serde(default)]
+    pub real_portfolio_synced_at_ms: Option<i64>,
+    #[serde(default)]
+    pub real_portfolio_borrowed_from_yumeko: bool,
+    #[serde(default)]
+    pub yumeko_qmv_latest_date: Option<String>,
+    #[serde(default)]
+    pub weekly_plan_week_id: Option<String>,
+    #[serde(default)]
+    pub weekly_plan_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorityMiniSyncReportDto {
+    pub checked_symbols: usize,
+    pub updated_splits_symbols: usize,
+    pub updated_unadjusted_symbols: usize,
+    pub updated_bars: usize,
+    pub vnindex_latest_date: Option<String>,
+    pub healed_post_dividend_bars: usize,
+    pub elapsed_ms: u64,
+    pub skipped_fresh: bool,
+    pub updated_tickers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1741,22 +1785,168 @@ pub async fn get_watchlist_snapshots(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+fn sqlite_db_plus_wal_bytes(db_path: &std::path::Path) -> u64 {
+    let base = std::fs::metadata(db_path).map_or(0, |m| m.len());
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = std::fs::metadata(std::path::PathBuf::from(wal_os)).map_or(0, |m| m.len());
+    base.saturating_add(wal)
+}
+
+async fn is_replay_or_blind_active(state: &AppState) -> (bool, bool) {
+    let env_blind = std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let rg = state.replay.lock().await;
+    if let Some(rt) = rg.as_ref().filter(|rt| rt.controller.is_active()) {
+        let blind = env_blind
+            || rt
+                .blind_drill
+                .as_ref()
+                .is_some_and(|b| b.enabled && !b.revealed);
+        (true, blind)
+    } else {
+        (false, env_blind)
+    }
+}
+
 async fn build_data_status(state: &AppState) -> DesktopResult<DataStatusResponse> {
+    let (_replay_active, blind_locked) = is_replay_or_blind_active(state).await;
     let stats = state.active_market_service().store_stats().await?;
     let store = state.market_store.clone();
+    let ws_path = state.workspace.path().to_path_buf();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    let offline_mode = state.is_offline();
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let freshness = tokio::task::spawn_blocking(move || store.vn_freshness_summary(now_ms))
-        .await
-        .map_err(|e| DesktopError::Internal(e.to_string()))??;
-    let yumeko_db_detected = yumeko_data_dir().join("yumeko-app.sqlite").is_file();
-    Ok(DataStatusResponse {
-        stats,
-        offline_mode: state.is_offline(),
-        freshness,
-        data_dir: state.data_dir.display().to_string(),
-        config_dir: state.config_dir.display().to_string(),
-        yumeko_db_detected,
+
+    tokio::task::spawn_blocking(move || {
+        let freshness = store.vn_freshness_summary(now_ms)?;
+        let yumeko_db_detected = yumeko_data_dir().join("yumeko-app.sqlite").is_file();
+        let market_db_bytes = sqlite_db_plus_wal_bytes(store.path());
+        let workspace_db_bytes = sqlite_db_plus_wal_bytes(&ws_path);
+        let brain_dir = sumi_agent_memory::default_agent_brain_dir(Some(&data_dir));
+        let agent_memory_db_bytes =
+            sqlite_db_plus_wal_bytes(&brain_dir.join("sumi_agent_memory.sqlite"));
+
+        if blind_locked {
+            return Ok(DataStatusResponse {
+                stats,
+                offline_mode,
+                freshness,
+                data_dir: data_dir.display().to_string(),
+                config_dir: config_dir.display().to_string(),
+                yumeko_db_detected,
+                market_db_bytes,
+                workspace_db_bytes,
+                agent_memory_db_bytes,
+                vnindex_latest_date: None,
+                pit_bctc_rows: 0,
+                pit_bctc_latest_period: None,
+                real_holdings_total: 0,
+                real_holdings_dual_fresh: 0,
+                desynced_holding_symbols: Vec::new(),
+                real_transactions_count: 0,
+                real_portfolio_synced_at_ms: None,
+                real_portfolio_borrowed_from_yumeko: false,
+                yumeko_qmv_latest_date: None,
+                weekly_plan_week_id: None,
+                weekly_plan_status: None,
+            });
+        }
+
+        let vni_meta = SymbolKey::new("HOSE", "VNINDEX").ok().and_then(|k| {
+            store
+                .series_meta(&SeriesKey::new(&k, Interval::D1, Adjustment::Splits))
+                .ok()
+                .flatten()
+        });
+        let vni_latest_ms = vni_meta.as_ref().map(|m| m.latest_ms).unwrap_or(0);
+        let vnindex_latest_date = (vni_latest_ms > 0)
+            .then(|| sumi_data::format_ymd_utc(vni_latest_ms))
+            .or_else(|| freshness.newest_cached_date.clone());
+
+        let pit_bctc_rows = store.count_pit_quarterly_fundamentals().unwrap_or(0);
+        let pit_bctc_latest_period = store.latest_pit_quarterly_period_label().ok().flatten();
+
+        let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+        let (
+            holding_keys,
+            real_transactions_count,
+            real_portfolio_synced_at_ms,
+            real_portfolio_borrowed_from_yumeko,
+        ) = resolve_unified_real_holding_keys_for_status(&store, &brain_dir, &bridge);
+
+        let mut real_holdings_total = 0usize;
+        let mut real_holdings_dual_fresh = 0usize;
+        let mut desynced_holding_symbols = Vec::new();
+        for sym_key in holding_keys {
+            real_holdings_total += 1;
+            let s_ms = store
+                .series_meta(&SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits))
+                .ok()
+                .flatten()
+                .map_or(0, |m| m.latest_ms);
+            if is_vn_cash_equity(&sym_key) || sym_key.symbol.eq_ignore_ascii_case("VN30F1!") {
+                let u_ms = store
+                    .series_meta(&SeriesKey::new(
+                        &sym_key,
+                        Interval::D1,
+                        Adjustment::Unadjusted,
+                    ))
+                    .ok()
+                    .flatten()
+                    .map_or(0, |m| m.latest_ms);
+                let dual_ok =
+                    s_ms > 0 && s_ms == u_ms && (vni_latest_ms <= 0 || s_ms >= vni_latest_ms);
+                if dual_ok {
+                    real_holdings_dual_fresh += 1;
+                } else {
+                    desynced_holding_symbols.push(sym_key.symbol);
+                }
+            } else if s_ms > 0 && (vni_latest_ms <= 0 || s_ms >= vni_latest_ms) {
+                real_holdings_dual_fresh += 1;
+            } else {
+                desynced_holding_symbols.push(sym_key.symbol);
+            }
+        }
+
+        let yumeko_qmv_latest_date = bridge
+            .get_status()
+            .ok()
+            .and_then(|st| st.latest_as_of_dates.into_iter().next());
+        let (weekly_plan_week_id, weekly_plan_status) = bridge
+            .read_active_weekly_scenario_plan_with_sumi_dir_as_of(None, Some(&data_dir))
+            .ok()
+            .flatten()
+            .map_or((None, None), |p| (Some(p.week_id), Some(p.status)));
+
+        Ok(DataStatusResponse {
+            stats,
+            offline_mode,
+            freshness,
+            data_dir: data_dir.display().to_string(),
+            config_dir: config_dir.display().to_string(),
+            yumeko_db_detected,
+            market_db_bytes,
+            workspace_db_bytes,
+            agent_memory_db_bytes,
+            vnindex_latest_date,
+            pit_bctc_rows,
+            pit_bctc_latest_period,
+            real_holdings_total,
+            real_holdings_dual_fresh,
+            desynced_holding_symbols,
+            real_transactions_count,
+            real_portfolio_synced_at_ms,
+            real_portfolio_borrowed_from_yumeko,
+            yumeko_qmv_latest_date,
+            weekly_plan_week_id,
+            weekly_plan_status,
+        })
     })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
 #[tauri::command]
@@ -1911,6 +2101,16 @@ pub async fn sync_universe_eod(
     crate::commands::autonomous_inspector::mark_eod_sync_completed_for_store(
         state.market_store.path(),
     );
+    state.workspace.checkpoint_wal_passive();
+    let brain_dir_ckpt = sumi_agent_memory::default_agent_brain_dir(Some(&state.data_dir));
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mem) =
+            sumi_agent_memory::SumiAgentMemoryStore::open_fast_if_initialized(&brain_dir_ckpt)
+        {
+            mem.checkpoint_wal_passive();
+        }
+    })
+    .await;
 
     let total_steps = (rep.candidate_equities + 2).max(1);
     let total_bars = rep.splits_bars_written + rep.unadjusted_bars_written;
@@ -1945,6 +2145,386 @@ pub async fn sync_universe_eod(
     };
     let _ = on_progress.send(final_payload.clone());
     Ok(final_payload)
+}
+
+fn resolve_unified_real_holding_keys_for_status(
+    store: &sumi_data::SqliteMarketStore,
+    brain_dir: &std::path::Path,
+    bridge: &sumi_yumeko_bridge::YumekoReadOnlyBridge,
+) -> (Vec<SymbolKey>, usize, Option<i64>, bool) {
+    let mut tx_cnt = 0usize;
+    let mut mem_ws_opt = None;
+    if let Ok(mem) = sumi_agent_memory::SumiAgentMemoryStore::open_fast_if_initialized(brain_dir) {
+        if let Ok((_, _, cnt)) = mem.last_synced_personal_meta() {
+            tx_cnt = cnt;
+        }
+        mem_ws_opt = mem.load_cached_personal_portfolio().ok().flatten();
+    }
+    let yumeko_ro_opt = bridge
+        .read_unified_portfolio_holdings_as_of(None)
+        .ok()
+        .flatten();
+
+    let mut raw_syms: Vec<String> = Vec::new();
+    let mut synced_at_ms = None;
+    let mut borrowed_from_yumeko = false;
+
+    match (mem_ws_opt, yumeko_ro_opt) {
+        (Some(ws_snap), Some((y_as_of, y_items))) if y_as_of > ws_snap.as_of => {
+            borrowed_from_yumeko = true;
+            synced_at_ms = Some(ws_snap.synced_at_ms);
+            for (sym, dto) in y_items {
+                if dto.quantity > 1e-6 {
+                    raw_syms.push(sym);
+                }
+            }
+        }
+        (Some(ws_snap), _) => {
+            synced_at_ms = Some(ws_snap.synced_at_ms);
+            borrowed_from_yumeko = ws_snap.borrowed_from_yumeko;
+            for h in ws_snap.holdings.into_iter().filter(|h| h.quantity > 1e-6) {
+                raw_syms.push(if h.canonical_ticker.trim().is_empty() {
+                    h.symbol
+                } else {
+                    h.canonical_ticker
+                });
+            }
+        }
+        (None, Some((_y_as_of, y_items))) => {
+            borrowed_from_yumeko = true;
+            for (sym, dto) in y_items {
+                if dto.quantity > 1e-6 {
+                    raw_syms.push(sym);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_syms {
+        let sym_key = SymbolKey::parse(&raw).ok().unwrap_or_else(|| {
+            sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(&raw, Some(store))
+        });
+        if seen.insert(sym_key.symbol.clone()) {
+            out.push(sym_key);
+        }
+    }
+    (out, tx_cnt, synced_at_ms, borrowed_from_yumeko)
+}
+
+/// Hard cap (`<= 45` symbols) for Priority Mini-Sync (`HOSE:VNINDEX`, `HNX:VN30F1!`,
+/// `Danh Mục Thật`, explicit pane/watchlist tickers, and persisted `Active Watchlist`).
+pub const MAX_PRIORITY_MINI_SYNC_SYMBOLS: usize = 45;
+
+fn collect_priority_mini_sync_keys(
+    store: &sumi_data::SqliteMarketStore,
+    ws: &crate::workspace_db::WorkspaceStore,
+    holding_keys: Vec<SymbolKey>,
+    explicit_tickers: &[String],
+) -> Vec<SymbolKey> {
+    let mut ordered: Vec<SymbolKey> = Vec::new();
+    let mut seen_symbols: HashSet<String> = HashSet::new();
+    let push_candidate =
+        |raw: &str, ordered: &mut Vec<SymbolKey>, seen_symbols: &mut HashSet<String>| {
+            if ordered.len() >= MAX_PRIORITY_MINI_SYNC_SYMBOLS {
+                return;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("###")
+                || trimmed.starts_with("MÃ ẨN")
+                || is_synthetic_expression(trimmed)
+            {
+                return;
+            }
+            let resolved = if trimmed.contains(':') {
+                SymbolKey::parse(trimmed).ok()
+            } else {
+                Some(
+                    sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
+                        trimmed,
+                        Some(store),
+                    ),
+                )
+            };
+            if let Some(k) = resolved
+                && matches!(k.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                && seen_symbols.insert(k.symbol.clone())
+            {
+                ordered.push(k);
+            }
+        };
+
+    for seed in ["HOSE:VNINDEX", "HNX:VN30F1!"] {
+        push_candidate(seed, &mut ordered, &mut seen_symbols);
+    }
+    for hk in holding_keys {
+        if ordered.len() >= MAX_PRIORITY_MINI_SYNC_SYMBOLS {
+            break;
+        }
+        if matches!(hk.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+            && seen_symbols.insert(hk.symbol.clone())
+        {
+            ordered.push(hk);
+        }
+    }
+    for raw in explicit_tickers {
+        push_candidate(raw, &mut ordered, &mut seen_symbols);
+    }
+    if let Ok(wls) = ws.list_watchlists() {
+        let active_wl_id = ws
+            .get_kv("workspace_settings")
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.get("activeWatchlistId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let active_wl = active_wl_id
+            .as_deref()
+            .and_then(|id| wls.iter().find(|w| w.id == id))
+            .or_else(|| wls.first());
+        if let Some(wl) = active_wl {
+            for wl_tk in &wl.tickers {
+                push_candidate(wl_tk, &mut ordered, &mut seen_symbols);
+            }
+        }
+    }
+    ordered
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LatestD1LegFingerprint {
+    latest_ms: i64,
+    close_bits: u64,
+    volume_bits: u64,
+    is_live_source: bool,
+}
+
+fn latest_d1_leg_fingerprint(
+    store: &sumi_data::SqliteMarketStore,
+    key: &SymbolKey,
+    adj: Adjustment,
+) -> LatestD1LegFingerprint {
+    let series = SeriesKey::new(key, Interval::D1, adj);
+    let meta = store.series_meta(&series).ok().flatten();
+    let latest_ms = meta.as_ref().map_or(0, |m| m.latest_ms);
+    let is_live_source = meta
+        .as_ref()
+        .is_some_and(|m| m.source == "tradingview_live");
+    let last_bar = store
+        .query_bars(&series, BarQueryMode::Init, 1)
+        .ok()
+        .and_then(|page| page.bars.into_iter().last());
+    let (close_bits, volume_bits) =
+        last_bar.map_or((0, 0), |b| (b.close.to_bits(), b.volume.to_bits()));
+    LatestD1LegFingerprint {
+        latest_ms,
+        close_bits,
+        volume_bits,
+        is_live_source,
+    }
+}
+
+/// Priority Mini-Sync (`< 3s` for `<= 45` priority tickers): Atomically synchronizes **both**
+/// `Adjustment::Splits` and `Adjustment::Unadjusted` (`Raw`) for `HOSE:VNINDEX`, `HNX:VN30F1!`,
+/// Real Portfolio Holdings, and Active Watchlist symbols — eliminating `[BUG-DATA-01]` Split-Brain
+/// warnings (`VNM ⚠ Nến 23/12`) and `[BUG-DATA-02]` `MBB` `Splits` vs `Unadjusted` desync!
+#[tauri::command]
+pub async fn refresh_priority_symbols_eod_cmd(
+    state: State<'_, AppState>,
+    tickers: Vec<String>,
+    only_if_stale: Option<bool>,
+) -> DesktopResult<PriorityMiniSyncReportDto> {
+    let started = std::time::Instant::now();
+    let (replay_active, blind_locked) = is_replay_or_blind_active(&state).await;
+    if state.is_offline() || replay_active || blind_locked {
+        return Ok(PriorityMiniSyncReportDto {
+            checked_symbols: 0,
+            updated_splits_symbols: 0,
+            updated_unadjusted_symbols: 0,
+            updated_bars: 0,
+            vnindex_latest_date: None,
+            healed_post_dividend_bars: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            skipped_fresh: true,
+            updated_tickers: Vec::new(),
+        });
+    }
+
+    let store_norm = state.market_store.clone();
+    let ws_norm = state.workspace.clone();
+    let data_dir_norm = state.data_dir.clone();
+    let check_stale_only = only_if_stale.unwrap_or(false);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (priority_keys, pre_meta, all_fresh, vni_pre_date) =
+        tokio::task::spawn_blocking(move || {
+            let brain_dir = sumi_agent_memory::default_agent_brain_dir(Some(&data_dir_norm));
+            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
+            let (holding_keys, _, _, _) =
+                resolve_unified_real_holding_keys_for_status(&store_norm, &brain_dir, &bridge);
+            let ordered =
+                collect_priority_mini_sync_keys(&store_norm, &ws_norm, holding_keys, &tickers);
+
+            let (_target_date, target_session_ms) =
+                sumi_data::latest_expected_vn_trading_session_ms(now_ms);
+            // Post-15:05 ICT (`08:05 UTC`) finalization stamp for `target_session_ms`
+            let finalized_cutoff_ms = target_session_ms + 8 * 3_600_000 + 5 * 60_000;
+            let post_close_ready = now_ms >= finalized_cutoff_ms;
+            let vni_meta = SymbolKey::new("HOSE", "VNINDEX").ok().and_then(|k| {
+                store_norm
+                    .series_meta(&SeriesKey::new(&k, Interval::D1, Adjustment::Splits))
+                    .ok()
+                    .flatten()
+            });
+            let vni_latest_ms = vni_meta.as_ref().map_or(0, |m| m.latest_ms);
+            let vni_pre_date =
+                (vni_latest_ms > 0).then(|| sumi_data::format_ymd_utc(vni_latest_ms));
+            let vni_finalized = vni_meta.as_ref().is_some_and(|m| {
+                m.latest_ms >= target_session_ms
+                    && m.updated_at_ms >= finalized_cutoff_ms
+                    && m.source != "tradingview_live"
+            });
+
+            let mut pre_meta: HashMap<String, (LatestD1LegFingerprint, LatestD1LegFingerprint)> =
+                HashMap::with_capacity(ordered.len());
+            let mut every_symbol_fresh = vni_finalized;
+            for k in &ordered {
+                let s_meta = store_norm
+                    .series_meta(&SeriesKey::new(k, Interval::D1, Adjustment::Splits))
+                    .ok()
+                    .flatten();
+                let s_fp = latest_d1_leg_fingerprint(&store_norm, k, Adjustment::Splits);
+                let s_ms = s_fp.latest_ms;
+                let s_synced = s_meta.as_ref().map_or(0, |m| m.updated_at_ms);
+                let s_live = s_fp.is_live_source;
+                let has_dual_leg = is_vn_cash_equity(k) || k.symbol.eq_ignore_ascii_case("VN30F1!");
+                let u_meta = has_dual_leg
+                    .then(|| {
+                        store_norm
+                            .series_meta(&SeriesKey::new(k, Interval::D1, Adjustment::Unadjusted))
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
+                let u_fp = if has_dual_leg {
+                    latest_d1_leg_fingerprint(&store_norm, k, Adjustment::Unadjusted)
+                } else {
+                    s_fp
+                };
+                let u_ms = u_fp.latest_ms;
+                let u_synced = if has_dual_leg {
+                    u_meta.as_ref().map_or(0, |m| m.updated_at_ms)
+                } else {
+                    s_synced
+                };
+                let u_live = has_dual_leg && u_fp.is_live_source;
+                pre_meta.insert(k.ticker(), (s_fp, u_fp));
+
+                if check_stale_only && every_symbol_fresh {
+                    let dual_aligned = s_ms > 0 && s_ms == u_ms;
+                    let both_finalized = (s_synced >= finalized_cutoff_ms
+                        || s_ms > target_session_ms)
+                        && (u_synced >= finalized_cutoff_ms || u_ms > target_session_ms)
+                        && (!post_close_ready || (!s_live && !u_live));
+                    let at_vni_clock = s_ms >= vni_latest_ms || (both_finalized && dual_aligned);
+                    if !(dual_aligned && at_vni_clock && both_finalized) {
+                        every_symbol_fresh = false;
+                    }
+                }
+            }
+            (
+                ordered,
+                pre_meta,
+                check_stale_only && every_symbol_fresh,
+                vni_pre_date,
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+    let checked_symbols = priority_keys.len();
+    if all_fresh || priority_keys.is_empty() {
+        return Ok(PriorityMiniSyncReportDto {
+            checked_symbols,
+            updated_splits_symbols: 0,
+            updated_unadjusted_symbols: 0,
+            updated_bars: 0,
+            vnindex_latest_date: vni_pre_date,
+            healed_post_dividend_bars: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            skipped_fresh: true,
+            updated_tickers: Vec::new(),
+        });
+    }
+
+    let explicit_tickers: Vec<String> = priority_keys.iter().map(SymbolKey::ticker).collect();
+    let svc = state.active_market_service();
+    let cfg = sumi_data::EodSyncConfig {
+        scope: "EXPLICIT".to_owned(),
+        explicit_tickers: Some(explicit_tickers),
+        max_symbols: MAX_PRIORITY_MINI_SYNC_SYMBOLS,
+        num_bars: 200,
+        batch_chunk_size: 24,
+        include_pit_bctc_check: false,
+        sync_pit_bctc_online: false,
+        refresh_universe_catalog: false,
+    };
+
+    let rep = sumi_data::run_vn_eod_sync_pipeline(&svc, &cfg, |_| {}).await?;
+
+    let store_after = state.market_store.clone();
+    let updated_tickers = tokio::task::spawn_blocking(move || {
+        let mut changed = Vec::new();
+        for k in &priority_keys {
+            let tk = k.ticker();
+            let (old_s, old_u) = pre_meta.get(&tk).copied().unwrap_or_default();
+            let new_s = latest_d1_leg_fingerprint(&store_after, k, Adjustment::Splits);
+            let new_u = if is_vn_cash_equity(k) || k.symbol.eq_ignore_ascii_case("VN30F1!") {
+                latest_d1_leg_fingerprint(&store_after, k, Adjustment::Unadjusted)
+            } else {
+                new_s
+            };
+            if new_s != old_s || new_u != old_u {
+                changed.push(tk);
+            }
+        }
+        changed
+    })
+    .await
+    .unwrap_or_default();
+
+    let total_bars = rep.splits_bars_written + rep.unadjusted_bars_written;
+    if total_bars > 0
+        || rep.splits_synced_symbols > 0
+        || rep.unadjusted_synced_symbols > 0
+        || rep.healed_post_dividend_bars > 0
+    {
+        state.market_service.invalidate_ram_cache();
+        if let Ok(mut guard) = state.screener_cache.write() {
+            guard.clear();
+        }
+        state.invalidate_analog_memory_bank();
+        state.market_store.checkpoint_wal_passive();
+    }
+
+    Ok(PriorityMiniSyncReportDto {
+        checked_symbols,
+        updated_splits_symbols: rep.splits_synced_symbols + usize::from(rep.master_clock_synced),
+        updated_unadjusted_symbols: rep.unadjusted_synced_symbols,
+        updated_bars: total_bars,
+        vnindex_latest_date: rep.vnindex_latest_date,
+        healed_post_dividend_bars: rep.healed_post_dividend_bars,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        skipped_fresh: false,
+        updated_tickers,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1995,13 +2575,29 @@ pub struct CompareSeriesResponse {
     pub series: Vec<CompareSeriesItemDto>,
 }
 
+async fn is_unrevealed_blind_drill_ticker(state: &AppState, ticker: &str) -> bool {
+    if ticker.contains('#') {
+        return true;
+    }
+    let guard = state.replay.lock().await;
+    guard.as_ref().is_some_and(|rt| {
+        rt.controller.is_active()
+            && rt.blind_drill.as_ref().is_some_and(|bd| {
+                bd.enabled
+                    && !bd.revealed
+                    && (bd.alias_code.eq_ignore_ascii_case(ticker)
+                        || rt.ticker.eq_ignore_ascii_case(ticker))
+            })
+    })
+}
+
 /// Returns auto-detected corporate action & earnings markers (`D` Dividend, `S` Split/Bonus, `E` Earnings/BCTC).
 #[tauri::command]
 pub async fn get_corporate_events(
     state: State<'_, AppState>,
     ticker: String,
 ) -> DesktopResult<Vec<CorporateEventMarker>> {
-    if is_synthetic_expression(&ticker) {
+    if is_synthetic_expression(&ticker) || is_unrevealed_blind_drill_ticker(&state, &ticker).await {
         return Ok(Vec::new());
     }
     let sym = SymbolKey::parse(&ticker)?;
@@ -2076,11 +2672,12 @@ pub async fn get_symbol_fundamentals(
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<SymbolFundamentalsResponse> {
-    if is_synthetic_expression(&ticker) {
+    if is_synthetic_expression(&ticker) || is_unrevealed_blind_drill_ticker(&state, &ticker).await {
+        let is_blind = ticker.contains('#');
         return Ok(SymbolFundamentalsResponse {
             ticker: ticker.clone(),
             symbol: ticker,
-            exchange: "EXPR".to_owned(),
+            exchange: if is_blind { "BLIND" } else { "EXPR" }.to_owned(),
             source: "none".to_owned(),
             sector: None,
             industry: None,
@@ -2470,4 +3067,186 @@ pub async fn prewarm_priority_intraday(
     prewarm_priority_universe(&svc, &cfg)
         .await
         .map_err(DesktopError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_db::WorkspaceStore;
+    use sumi_data::SqliteMarketStore;
+
+    #[test]
+    fn priority_mini_sync_selects_active_watchlist_over_first_and_falls_back_when_missing() {
+        let store = SqliteMarketStore::open_in_memory().expect("in-memory market store");
+        let ws = WorkspaceStore::open_in_memory().expect("in-memory workspace store");
+        let first_wl = ws
+            .list_watchlists()
+            .expect("default watchlists")
+            .into_iter()
+            .next()
+            .expect("seeded first watchlist");
+        assert_ne!(first_wl.id, "wl_custom_active");
+
+        ws.create_watchlist("wl_custom_active", "Danh mục theo dõi riêng")
+            .expect("create custom active watchlist");
+        for item in [
+            "###SECTION:Dầu Khí & Viễn Thông",
+            "HNX:PVS",
+            "UPCOM:FOX",
+            "MÃ ẨN #12",
+            "HOSE:FPT/HOSE:VNINDEX",
+            "NASDAQ:AAPL",
+        ] {
+            ws.add_watchlist_symbol("wl_custom_active", item)
+                .expect("add watchlist item");
+        }
+        ws.set_kv(
+            "workspace_settings",
+            &serde_json::json!({ "activeWatchlistId": "wl_custom_active" }),
+        )
+        .expect("persist activeWatchlistId");
+
+        let holdings = vec![
+            SymbolKey::new("HOSE", "VNM").expect("VNM"),
+            SymbolKey::new("HOSE", "MBB").expect("MBB"),
+        ];
+        let keys = collect_priority_mini_sync_keys(&store, &ws, holdings.clone(), &[]);
+        let tickers: Vec<String> = keys.iter().map(SymbolKey::ticker).collect();
+        assert_eq!(
+            tickers,
+            vec![
+                "HOSE:VNINDEX",
+                "HNX:VN30F1!",
+                "HOSE:VNM",
+                "HOSE:MBB",
+                "HNX:PVS",
+                "UPCOM:FOX",
+            ],
+            "must select activeWatchlistId instead of unconditionally appending wls.first()"
+        );
+
+        // Deleted/unknown activeWatchlistId must fall back cleanly to wls.first() and cap <= 45.
+        ws.set_kv(
+            "workspace_settings",
+            &serde_json::json!({ "activeWatchlistId": "wl_deleted_id" }),
+        )
+        .expect("persist stale activeWatchlistId");
+        let fallback_keys = collect_priority_mini_sync_keys(&store, &ws, holdings, &[]);
+        assert!(fallback_keys.len() > 4);
+        assert!(fallback_keys.len() <= MAX_PRIORITY_MINI_SYNC_SYMBOLS);
+        assert_eq!(fallback_keys[0].ticker(), "HOSE:VNINDEX");
+        assert_eq!(fallback_keys[1].ticker(), "HNX:VN30F1!");
+    }
+
+    #[test]
+    fn priority_mini_sync_strictly_caps_at_45_preserving_anchors_and_real_holdings() {
+        let store = SqliteMarketStore::open_in_memory().expect("in-memory market store");
+        let ws = WorkspaceStore::open_in_memory().expect("in-memory workspace store");
+        ws.create_watchlist("wl_big_60", "Big 60 Watchlist")
+            .expect("create big watchlist");
+        for idx in 0..60 {
+            let c1 = (b'A' + ((idx / 26) as u8)) as char;
+            let c2 = (b'A' + ((idx % 26) as u8)) as char;
+            let tk = format!("HOSE:Z{c1}{c2}");
+            ws.add_watchlist_symbol("wl_big_60", &tk)
+                .expect("add symbol");
+        }
+        ws.set_kv(
+            "workspace_settings",
+            &serde_json::json!({ "activeWatchlistId": "wl_big_60" }),
+        )
+        .expect("persist activeWatchlistId");
+
+        let holdings = vec![
+            SymbolKey::new("HOSE", "FPT").expect("FPT"),
+            SymbolKey::new("HOSE", "VNM").expect("VNM"),
+            SymbolKey::new("HOSE", "MBB").expect("MBB"),
+        ];
+        let explicit = vec!["VNM".to_owned(), "HNX:MBS".to_owned()];
+        let keys = collect_priority_mini_sync_keys(&store, &ws, holdings, &explicit);
+        assert_eq!(keys.len(), MAX_PRIORITY_MINI_SYNC_SYMBOLS);
+        assert_eq!(MAX_PRIORITY_MINI_SYNC_SYMBOLS, 45);
+        assert_eq!(keys[0].ticker(), "HOSE:VNINDEX");
+        assert_eq!(keys[1].ticker(), "HNX:VN30F1!");
+        assert_eq!(keys[2].ticker(), "HOSE:FPT");
+        assert_eq!(keys[3].ticker(), "HOSE:VNM");
+        assert_eq!(keys[4].ticker(), "HOSE:MBB");
+        assert_eq!(keys[5].ticker(), "HNX:MBS");
+    }
+
+    #[test]
+    fn latest_d1_leg_fingerprint_detects_same_day_intraday_and_live_to_eod_finalization_without_false_0vol_trigger()
+     {
+        let store = SqliteMarketStore::open_in_memory().expect("in-memory market store");
+        let vnm = SymbolKey::new("HOSE", "VNM").expect("VNM");
+        let vnm_s = SeriesKey::new(&vnm, Interval::D1, Adjustment::Splits);
+        let session_ms = 1_766_534_400_000; // 2026-12-24 00:00 UTC
+
+        store
+            .upsert_bars(
+                &vnm_s,
+                &[sumi_data::OhlcvBar::new(
+                    session_ms,
+                    53_000.0,
+                    53_600.0,
+                    52_900.0,
+                    53_400.0,
+                    1_200_000.0,
+                )],
+                "tradingview_live",
+                None,
+            )
+            .unwrap();
+        let fp_live_1 = latest_d1_leg_fingerprint(&store, &vnm, Adjustment::Splits);
+        assert!(fp_live_1.is_live_source);
+
+        // Same-day intraday quote move (`latest_ms` identical, close/volume changed) MUST change fingerprint!
+        store
+            .upsert_bars(
+                &vnm_s,
+                &[sumi_data::OhlcvBar::new(
+                    session_ms,
+                    53_000.0,
+                    54_100.0,
+                    52_900.0,
+                    53_900.0,
+                    1_850_000.0,
+                )],
+                "tradingview_live",
+                None,
+            )
+            .unwrap();
+        let fp_live_2 = latest_d1_leg_fingerprint(&store, &vnm, Adjustment::Splits);
+        assert_ne!(fp_live_2, fp_live_1);
+
+        // Post-15:05 ICT ATC finalization (`tradingview_live` -> `"tradingview"` even with same OHLCV) MUST change fingerprint!
+        store
+            .upsert_bars(
+                &vnm_s,
+                &[sumi_data::OhlcvBar::new(
+                    session_ms,
+                    53_000.0,
+                    54_100.0,
+                    52_900.0,
+                    53_900.0,
+                    1_850_000.0,
+                )],
+                "tradingview",
+                None,
+            )
+            .unwrap();
+        let fp_eod = latest_d1_leg_fingerprint(&store, &vnm, Adjustment::Splits);
+        assert!(!fp_eod.is_live_source);
+        assert_ne!(fp_eod, fp_live_2);
+
+        // Merely stamping `updated_at_ms` for a 0-volume check MUST NOT falsely change fingerprint!
+        store
+            .stamp_series_meta_checked_at_ms_batch(
+                std::slice::from_ref(&vnm_s),
+                session_ms + 36_000_000,
+            )
+            .unwrap();
+        let fp_after_0vol_stamp = latest_d1_leg_fingerprint(&store, &vnm, Adjustment::Splits);
+        assert_eq!(fp_after_0vol_stamp, fp_eod);
+    }
 }

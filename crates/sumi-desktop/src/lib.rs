@@ -90,11 +90,12 @@ pub fn run() {
             commands::market::import_cafef_dir,
             commands::market::sync_vn_universe_catalog,
             commands::market::sync_universe_eod,
+            commands::market::refresh_priority_symbols_eod_cmd,
             commands::market::get_corporate_events,
             commands::market::get_symbol_fundamentals,
             commands::market::get_compare_series,
             commands::market::prewarm_priority_intraday,
-            // Cross-Device Workspace Sync v1/v2 (Mac <-> Windows PC, .sumi.json + Folder Merge + Doraemi Cloud Sync)
+            // Cross-Device Workspace Sync v1/v2 (Mac <-> Windows PC, .sumi.json + Folder Merge + Doraemi Cloud Sync + Dual-DB Local Backup)
             commands::sync::sync_get_status,
             commands::sync::sync_export_bundle,
             commands::sync::sync_import_bundle,
@@ -105,6 +106,10 @@ pub fn run() {
             commands::sync::sync_doraemi_pull_now,
             commands::sync::sync_doraemi_login_oauth,
             commands::sync::sync_doraemi_logout,
+            commands::sync::backup_create_full_snapshot_cmd,
+            commands::sync::backup_list_snapshots_cmd,
+            commands::sync::backup_restore_snapshot_cmd,
+            commands::sync::backup_reveal_folder_cmd,
             // Workspace, Layouts, Drawings, Indicators, Watchlists, Alerts
             commands::workspace::load_workspace_bootstrap,
             commands::workspace::save_workspace_settings,

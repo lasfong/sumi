@@ -263,6 +263,50 @@ impl WorkspaceStore {
         &self.db_path
     }
 
+    /// Flushes committed WAL frames into `sumi_workspace.db` non-blockingly (`PRAGMA wal_checkpoint(PASSIVE)`).
+    pub fn checkpoint_wal_passive(&self) {
+        if self.db_path.as_os_str() == ":memory:" {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    /// Atomically restores `self` in-place from a verified SQLite snapshot (`sumi_workspace.sqlite.bak`)
+    /// using SQLite's Online Backup API (`rusqlite::backup::Backup`), preserving the live
+    /// `Arc<Mutex<Connection>>` file handle across macOS & Windows NTFS with `0` file-lock errors.
+    pub fn restore_from_sqlite_backup(&self, backup_db_path: &Path) -> DesktopResult<()> {
+        if !backup_db_path.is_file() {
+            return Err(DesktopError::Validation(format!(
+                "Không tìm thấy tệp sao lưu workspace: {}",
+                backup_db_path.display()
+            )));
+        }
+        let src_conn = sumi_data::open_sqlite_readonly_zero_mutation(backup_db_path, 5_000)?;
+        let integrity: String = src_conn
+            .pragma_query_value(None, "integrity_check", |r| r.get(0))
+            .map_err(|e| DesktopError::Validation(format!("Lỗi đọc tệp sao lưu SQLite: {e}")))?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(DesktopError::Validation(format!(
+                "Tệp sao lưu workspace không vượt qua kiểm tra toàn vẹn SQLite ({integrity})"
+            )));
+        }
+        let mut dst_conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        {
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+            backup.run_to_completion(2048, std::time::Duration::from_millis(1), None)?;
+        }
+        Self::configure_and_migrate(&dst_conn, self.db_path.as_os_str() == ":memory:")?;
+        if self.db_path.as_os_str() != ":memory:" {
+            let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        Ok(())
+    }
+
     fn configure_and_migrate(conn: &Connection, in_memory: bool) -> DesktopResult<()> {
         if !in_memory {
             conn.pragma_update(None, "journal_mode", "WAL")?;

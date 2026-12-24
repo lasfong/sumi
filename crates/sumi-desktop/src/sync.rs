@@ -27,12 +27,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sumi_agent_memory::{
-    CompanionRoutineSyncPayloadV1, ForwardShadowEntryDto, SumiAgentMemoryStore,
-    default_agent_brain_dir, verify_forward_entry_integrity,
+    AgentLessonRecord, CompanionChatMessageDto, CompanionRoutineSyncPayloadV1,
+    ForwardShadowEntryDto, LearnedSkillSyncEntryDto, SumiAgentMemoryStore,
+    contains_secret_sync_token, default_agent_brain_dir, verify_forward_entry_integrity,
 };
 use sumi_data::{
-    open_url_in_system_browser, sha256_bytes_hex, sqlite_backup_atomic, sumi_config_dir,
-    sumi_data_dir, write_private_file_0600, yumeko_config_dir,
+    open_url_in_system_browser, sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic,
+    sumi_config_dir, sumi_data_dir, write_private_file_0600, yumeko_config_dir,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
@@ -46,8 +47,11 @@ use crate::workspace_db::{
 };
 
 pub const SUMI_WORKSPACE_BUNDLE_SCHEMA_V1: &str = "sumi_workspace_bundle_v1";
+pub const SUMI_LOCAL_BACKUP_ARCHIVE_SCHEMA_V1: &str = "sumi_local_backup_archive_v1";
 pub const DEFAULT_SYNC_FILENAME: &str = "sumi_workspace_sync.sumi.json";
 const MAX_PRE_SYNC_BACKUPS: usize = 5;
+const MAX_PRE_RESTORE_BACKUPS: usize = 3;
+const MAX_MANUAL_BACKUPS: usize = 10;
 
 /// Persistent sync preferences stored in `~/.config/sumi/sync_config.json` (or `%APPDATA%\sumi\`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,10 +163,18 @@ pub struct SumiWorkspacePayloadV1 {
     pub forward_shadow_scorecard: Vec<ForwardShadowEntryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_routine_sync: Option<CompanionRoutineSyncPayloadV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_lessons: Vec<AgentLessonRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_companion_chat: Vec<CompanionChatMessageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_trader_profile_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned_skills: Vec<LearnedSkillSyncEntryDto>,
     pub tombstones: Vec<SyncTombstoneRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SumiWorkspaceBundleV1 {
     pub schema_version: String,
@@ -170,6 +182,61 @@ pub struct SumiWorkspaceBundleV1 {
     pub exported_at_ms: i64,
     pub payload_sha256: String,
     pub payload: SumiWorkspacePayloadV1,
+    /// Captures `(raw_wire_payload_sha256, parsed_struct_payload_sha256)` at JSON parse time so
+    /// `verify_integrity()` preserves 100% forward/backward additive compatibility across Mac &
+    /// Windows versions while still failing closed on wire tampering OR post-parse struct mutation.
+    #[serde(skip)]
+    raw_payload_snapshot: Option<(String, String)>,
+}
+
+impl<'de> Deserialize<'de> for SumiWorkspaceBundleV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw_val = Value::deserialize(deserializer)?;
+        let obj = raw_val.as_object().ok_or_else(|| {
+            serde::de::Error::custom("expected JSON object for SumiWorkspaceBundleV1")
+        })?;
+        let schema_version = obj
+            .get("schemaVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("schemaVersion"))?
+            .to_owned();
+        let device_id = obj
+            .get("deviceId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("deviceId"))?
+            .to_owned();
+        let exported_at_ms = obj
+            .get("exportedAtMs")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| serde::de::Error::missing_field("exportedAtMs"))?;
+        let payload_sha256 = obj
+            .get("payloadSha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("payloadSha256"))?
+            .to_owned();
+        let raw_payload = obj
+            .get("payload")
+            .ok_or_else(|| serde::de::Error::missing_field("payload"))?;
+        let raw_sha = canonical_sha256_value(raw_payload)
+            .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        let payload: SumiWorkspacePayloadV1 =
+            serde_json::from_value(raw_payload.clone()).map_err(serde::de::Error::custom)?;
+        let parsed_struct_sha = serde_json::to_value(&payload)
+            .ok()
+            .and_then(|v| canonical_sha256_value(&v).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            schema_version,
+            device_id,
+            exported_at_ms,
+            payload_sha256,
+            payload,
+            raw_payload_snapshot: Some((raw_sha, parsed_struct_sha)),
+        })
+    }
 }
 
 fn is_secret_kv_key(key: &str) -> bool {
@@ -194,11 +261,13 @@ impl SumiWorkspaceBundleV1 {
 
         let mut forward_shadow_scorecard = Vec::new();
         let mut companion_routine_sync = None;
+        let mut agent_lessons = Vec::new();
+        let mut recent_companion_chat = Vec::new();
+        let mut custom_trader_profile_md = None;
+        let mut learned_skills = Vec::new();
         if let Some(data_dir) = store.path().parent() {
             let brain_dir = default_agent_brain_dir(Some(data_dir));
-            if brain_dir.join("sumi_agent_memory.sqlite").is_file()
-                && let Ok(mem) = SumiAgentMemoryStore::open(&brain_dir, None)
-            {
+            if let Ok(Some(mem)) = SumiAgentMemoryStore::open_existing_readonly(&brain_dir) {
                 if let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync() {
                     forward_shadow_scorecard = entries;
                 }
@@ -208,6 +277,18 @@ impl SumiWorkspaceBundleV1 {
                         || rt.prefs.as_ref().is_some_and(|p| p.updated_at_ms > 0))
                 {
                     companion_routine_sync = Some(rt);
+                }
+                if let Ok(lessons) = mem.export_agent_lessons_for_sync(200) {
+                    agent_lessons = lessons;
+                }
+                if let Ok(chat) = mem.export_recent_companion_chat_for_sync(60) {
+                    recent_companion_chat = chat;
+                }
+                if let Ok(profile_opt) = mem.export_custom_trader_profile_for_sync() {
+                    custom_trader_profile_md = profile_opt;
+                }
+                if let Ok(skills) = mem.export_learned_skills_for_sync() {
+                    learned_skills = skills;
                 }
             }
         }
@@ -226,6 +307,10 @@ impl SumiWorkspaceBundleV1 {
             symbol_flags: store.list_symbol_flags()?,
             forward_shadow_scorecard,
             companion_routine_sync,
+            agent_lessons,
+            recent_companion_chat,
+            custom_trader_profile_md,
+            learned_skills,
             tombstones: store.list_tombstones()?,
         };
         let payload_val = serde_json::to_value(&payload)?;
@@ -236,11 +321,12 @@ impl SumiWorkspaceBundleV1 {
             exported_at_ms: Utc::now().timestamp_millis(),
             payload_sha256,
             payload,
+            raw_payload_snapshot: None,
         })
     }
 
-    /// Fail-closed SHA-256 verification (both bundle envelope AND per-entry Forward Shadow Scorecard SHA-256)
-    /// before touching any local SQLite state.
+    /// Fail-closed SHA-256 verification (both raw JSON envelope + struct parity AND per-entry
+    /// Forward Shadow Scorecard SHA-256) before touching any local SQLite state.
     pub fn verify_integrity(&self) -> DesktopResult<()> {
         if self.schema_version != SUMI_WORKSPACE_BUNDLE_SCHEMA_V1 {
             return Err(DesktopError::Validation(format!(
@@ -251,7 +337,13 @@ impl SumiWorkspaceBundleV1 {
         let expected = self.payload_sha256.trim().to_ascii_lowercase();
         let payload_val = serde_json::to_value(&self.payload)?;
         let computed = canonical_sha256_value(&payload_val)?;
-        if computed != expected {
+        let raw_verified =
+            self.raw_payload_snapshot
+                .as_ref()
+                .is_some_and(|(raw_sha, parsed_struct_sha)| {
+                    raw_sha == &expected && parsed_struct_sha == &computed
+                });
+        if computed != expected && !raw_verified {
             let mut matched_explicit_empty = false;
             if self.payload.forward_shadow_scorecard.is_empty()
                 && let Value::Object(mut map) = payload_val
@@ -308,42 +400,988 @@ pub struct WorkspaceMergeReport {
     pub merged_forward_scorecard: usize,
     #[serde(default)]
     pub merged_companion_routine: usize,
+    #[serde(default)]
+    pub merged_agent_lessons: usize,
+    #[serde(default)]
+    pub merged_companion_chat: usize,
+    #[serde(default)]
+    pub merged_learned_skills: usize,
     pub applied_tombstones: usize,
 }
 
-/// Rotates pre-sync backups in `<data_dir>/backups/`, keeping at most `MAX_PRE_SYNC_BACKUPS` (5) copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiBackupStatsDto {
+    pub watchlists_count: usize,
+    pub drawings_count: usize,
+    pub layouts_count: usize,
+    pub alerts_count: usize,
+    pub agent_lessons_count: usize,
+    pub chat_messages_count: usize,
+    pub real_transactions_count: usize,
+    pub learned_skills_count: usize,
+    pub weekly_plans_count: usize,
+    pub kt01_verdicts_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiBackupFileEntryDto {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiBackupManifestV1 {
+    pub schema_version: String,
+    pub snapshot_id: String,
+    pub tag: String,
+    pub created_at_ms: i64,
+    pub created_at_utc: String,
+    pub device_id: String,
+    pub os_family: String,
+    pub total_bytes: u64,
+    pub has_workspace_db: bool,
+    pub has_agent_memory_db: bool,
+    pub stats: SumiBackupStatsDto,
+    pub files: Vec<SumiBackupFileEntryDto>,
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiBackupSnapshotSummaryDto {
+    pub snapshot_id: String,
+    pub path: String,
+    pub tag: String,
+    pub created_at_ms: i64,
+    pub created_at_utc: String,
+    pub device_id: String,
+    pub os_family: String,
+    pub total_bytes: u64,
+    pub has_workspace_db: bool,
+    pub has_agent_memory_db: bool,
+    pub integrity_ok: bool,
+    pub manifest_sha256: String,
+    pub stats: SumiBackupStatsDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SumiBackupRestoreReportDto {
+    pub restored_snapshot_id: String,
+    pub pre_restore_snapshot_id: Option<String>,
+    pub restored_workspace_db: bool,
+    pub restored_agent_memory_db: bool,
+    pub restored_files_count: usize,
+    pub manifest_sha256: String,
+    pub stats: SumiBackupStatsDto,
+}
+
+fn current_os_family_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
+fn sanitize_backup_tag(raw: Option<&str>) -> String {
+    let base = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(24)
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        "manual".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_safe_relative_backup_path(rel: &str) -> DesktopResult<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(DesktopError::Validation(format!(
+            "Đường dẫn tệp trong bản sao lưu không hợp lệ: {rel}"
+        )));
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower.contains("doraemi_sync")
+        || lower.contains("alerts_secrets")
+        || lower.contains("vault_master")
+        || lower.ends_with(".key")
+        || lower.ends_with(".dpapi")
+    {
+        return Err(DesktopError::Validation(format!(
+            "Từ chối tệp nhạy cảm trong bản sao lưu: {rel}"
+        )));
+    }
+    Ok(())
+}
+
+fn compute_backup_manifest_sha256(manifest: &SumiBackupManifestV1) -> DesktopResult<String> {
+    let mut unsigned = manifest.clone();
+    unsigned.manifest_sha256 = String::new();
+    let val = serde_json::to_value(&unsigned)?;
+    canonical_sha256_value(&val)
+}
+
+fn verify_backup_manifest_and_files(
+    snap_dir: &Path,
+    manifest: &SumiBackupManifestV1,
+    deep_file_hash_check: bool,
+) -> DesktopResult<()> {
+    if manifest.schema_version != SUMI_LOCAL_BACKUP_ARCHIVE_SCHEMA_V1 {
+        return Err(DesktopError::Validation(format!(
+            "Phiên bản bản sao lưu không hỗ trợ: {}",
+            manifest.schema_version
+        )));
+    }
+    let expected_msha = manifest.manifest_sha256.trim().to_ascii_lowercase();
+    let computed_msha = compute_backup_manifest_sha256(manifest)?;
+    if expected_msha.len() != 64 || expected_msha != computed_msha {
+        return Err(DesktopError::Validation(format!(
+            "Mã kiểm chứng SHA-256 của backup_manifest.json không khớp ({})",
+            manifest.snapshot_id
+        )));
+    }
+    if manifest.files.is_empty() {
+        return Err(DesktopError::Validation(
+            "Bản sao lưu trống, không có tệp dữ liệu nào để khôi phục.".to_owned(),
+        ));
+    }
+    for entry in &manifest.files {
+        validate_safe_relative_backup_path(&entry.relative_path)?;
+        let fp = snap_dir.join(&entry.relative_path);
+        let meta = fs::metadata(&fp).map_err(|_| {
+            DesktopError::Validation(format!(
+                "Thiếu tệp sao lưu `{}` trong {}",
+                entry.relative_path, manifest.snapshot_id
+            ))
+        })?;
+        if !meta.is_file() || meta.len() != entry.size_bytes {
+            return Err(DesktopError::Validation(format!(
+                "Kích thước tệp sao lưu `{}` bị sai lệch (mong đợi {}B, thực tế {}B)",
+                entry.relative_path,
+                entry.size_bytes,
+                meta.len()
+            )));
+        }
+        if deep_file_hash_check {
+            let actual_sha = sha256_file_hex(&fp)?;
+            if actual_sha != entry.sha256.trim().to_ascii_lowercase() {
+                return Err(DesktopError::Validation(format!(
+                    "Mã SHA-256 tệp sao lưu `{}` không khớp (dữ liệu đã bị sửa đổi)",
+                    entry.relative_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_snapshot_files_sorted(
+    root: &Path,
+    precomputed_hashes: &std::collections::HashMap<String, (u64, String)>,
+) -> DesktopResult<Vec<SumiBackupFileEntryDto>> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for ent in fs::read_dir(&dir)?.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(rel_os) = p.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            if rel == "backup_manifest.json" || rel.ends_with(".tmp") || rel.contains(".migrating.")
+            {
+                continue;
+            }
+            validate_safe_relative_backup_path(&rel)?;
+            let (size_bytes, sha256) =
+                if let Some((sz, sha)) = precomputed_hashes.get(&rel).cloned() {
+                    (sz, sha)
+                } else {
+                    (fs::metadata(&p)?.len(), sha256_file_hex(&p)?)
+                };
+            files.push(SumiBackupFileEntryDto {
+                relative_path: rel,
+                size_bytes,
+                sha256,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(files)
+}
+
+fn copy_json_files_flat(src_dir: &Path, dst_dir: &Path) -> DesktopResult<usize> {
+    if !src_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut copied = 0usize;
+    for ent in fs::read_dir(src_dir)?.flatten() {
+        let p = ent.path();
+        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.contains(".tmp.") {
+            continue;
+        }
+        fs::create_dir_all(dst_dir)?;
+        fs::copy(&p, dst_dir.join(fname))?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+fn copy_kt01_verdicts_tree(src_root: &Path, dst_root: &Path) -> DesktopResult<usize> {
+    if !src_root.is_dir() {
+        return Ok(0);
+    }
+    let mut verdicts_count = 0usize;
+    for day_ent in fs::read_dir(src_root)?.flatten() {
+        let dp = day_ent.path();
+        if !dp.is_dir() {
+            continue;
+        }
+        let day_name = day_ent.file_name();
+        let dst_day = dst_root.join(&day_name);
+        for ent in fs::read_dir(&dp)?.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            if !matches!(ext, "json" | "md") {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') || fname.contains(".tmp.") {
+                continue;
+            }
+            let Ok(raw_text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            if contains_secret_sync_token(&raw_text) {
+                continue;
+            }
+            fs::create_dir_all(&dst_day)?;
+            fs::write(dst_day.join(fname), raw_text.as_bytes())?;
+            if ext == "json" && fname != "manifest.json" {
+                verdicts_count += 1;
+            }
+        }
+    }
+    Ok(verdicts_count)
+}
+
+fn restore_kt01_verdicts_tree(verdicts_bak: &Path, dst_root: &Path) -> DesktopResult<usize> {
+    let mut restored_files = 0usize;
+    let mut restored_days: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+
+    if verdicts_bak.is_dir() {
+        for day_ent in fs::read_dir(verdicts_bak)?.flatten() {
+            let dp = day_ent.path();
+            if !dp.is_dir() {
+                continue;
+            }
+            let Some(day_str) = dp.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if day_str.starts_with('.') || day_str.contains("..") {
+                continue;
+            }
+            let dst_day = dst_root.join(&day_str);
+            let mut day_files = std::collections::HashSet::new();
+            for ent in fs::read_dir(&dp)?.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+                if !matches!(ext, "json" | "md") {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.') || fname.contains(".tmp.") {
+                    continue;
+                }
+                let Ok(raw_text) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                if contains_secret_sync_token(&raw_text) {
+                    continue;
+                }
+                fs::create_dir_all(&dst_day)?;
+                fs::write(dst_day.join(fname), raw_text.as_bytes())?;
+                day_files.insert(fname.to_owned());
+                restored_files += 1;
+            }
+            if !day_files.is_empty() {
+                if let Ok(()) = sumi_yumeko_bridge::evidence::write_or_update_export_manifest(
+                    &dst_day, &day_str,
+                ) {
+                    day_files.insert("manifest.json".to_owned());
+                }
+                restored_days.insert(day_str, day_files);
+            }
+        }
+    }
+
+    // Prune post-snapshot KT01 verdict files/directories not present in the restored snapshot
+    // (safe because `.pre_restore` already archived them, keeping `<as_of>/manifest.json` 100% valid).
+    if dst_root.is_dir()
+        && let Ok(existing_days) = fs::read_dir(dst_root)
+    {
+        for day_ent in existing_days.flatten() {
+            let dp = day_ent.path();
+            if !dp.is_dir() {
+                continue;
+            }
+            let Some(day_str) = dp.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(allowed_files) = restored_days.get(day_str) else {
+                let _ = fs::remove_dir_all(&dp);
+                continue;
+            };
+            if let Ok(files_rd) = fs::read_dir(&dp) {
+                let mut pruned_any = false;
+                for fent in files_rd.flatten() {
+                    let fp = fent.path();
+                    if fp.is_file()
+                        && let Some(fname) = fp.file_name().and_then(|n| n.to_str())
+                        && !allowed_files.contains(fname)
+                    {
+                        let _ = fs::remove_file(&fp);
+                        pruned_any = true;
+                    }
+                }
+                if pruned_any {
+                    let _ =
+                        sumi_yumeko_bridge::evidence::write_or_update_export_manifest(&dp, day_str);
+                }
+            }
+        }
+    }
+
+    Ok(restored_files)
+}
+
+fn prune_snapshots_by_tag(backup_dir: &Path, tag: &str, max_keep: usize) {
+    let suffix = format!("_{tag}");
+    let Ok(rd) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut dirs: Vec<(i64, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_owned();
+            if !name.starts_with("snapshot_") || !name.ends_with(&suffix) {
+                return None;
+            }
+            let ts_ms = fs::read_to_string(p.join("backup_manifest.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<SumiBackupManifestV1>(&raw).ok())
+                .map(|m| m.created_at_ms)
+                .or_else(|| {
+                    e.metadata()
+                        .ok()?
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as i64)
+                })
+                .unwrap_or(0);
+            Some((ts_ms, name, p))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_dir) in dirs.into_iter().skip(max_keep) {
+        let _ = fs::remove_dir_all(old_dir);
+    }
+
+    if tag == "pre_sync"
+        && let Ok(rd_legacy) = fs::read_dir(backup_dir)
+    {
+        let mut legacy_files: Vec<(std::time::SystemTime, PathBuf)> = rd_legacy
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if !name.ends_with(".pre_sync.bak") || !p.is_file() {
+                    return None;
+                }
+                Some((e.metadata().ok()?.modified().ok()?, p))
+            })
+            .collect();
+        legacy_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, old_file) in legacy_files {
+            let _ = fs::remove_file(old_file);
+        }
+    }
+}
+
+/// Creates a complete WAL-safe Dual-DB Local Backup Snapshot (`SumiLocalBackupArchiveV1`) under
+/// `<data_dir>/backups/snapshot_<YYYYMMDD_HHMMSS>_<tag>/` (`0` cloud/R2 calls, `0` secrets).
+pub fn create_full_local_backup_snapshot(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+    raw_tag: Option<&str>,
+) -> DesktopResult<SumiBackupSnapshotSummaryDto> {
+    let tag = sanitize_backup_tag(raw_tag);
+    let device_id = config_dir
+        .map(load_sync_config)
+        .map_or_else(default_device_id, |c| c.device_id);
+    let backup_root = data_dir.join("backups");
+    fs::create_dir_all(&backup_root)?;
+
+    workspace.checkpoint_wal_passive();
+    let brain_dir = default_agent_brain_dir(Some(data_dir));
+    let brain_db_path = brain_dir.join("sumi_agent_memory.sqlite");
+    let mut mem_counts = sumi_agent_memory::SumiAgentBackupCountsDto::default();
+    if brain_db_path.is_file() {
+        if let Ok(conn) = rusqlite::Connection::open(&brain_db_path) {
+            let _ = conn.busy_timeout(Duration::from_millis(2_500));
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        if let Ok(Some(mem_ro)) = SumiAgentMemoryStore::open_existing_readonly(&brain_dir) {
+            mem_counts = mem_ro.inspect_backup_counts();
+        }
+    }
+
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let base_ts = now.format("%Y%m%d_%H%M%S");
+    let mut snapshot_id = format!("snapshot_{base_ts}_{tag}");
+    let mut seq = 1u32;
+    while backup_root.join(&snapshot_id).exists() {
+        snapshot_id = format!("snapshot_{base_ts}_{seq:03}_{tag}");
+        seq = seq.saturating_add(1);
+    }
+    let snap_dir = backup_root.join(&snapshot_id);
+    fs::create_dir_all(&snap_dir)?;
+
+    let result: DesktopResult<SumiBackupSnapshotSummaryDto> = (|| {
+        let mut precomputed_hashes: std::collections::HashMap<String, (u64, String)> =
+            std::collections::HashMap::new();
+        let mut has_workspace_db = false;
+        if workspace.path().is_file() {
+            let rec = sqlite_backup_atomic(
+                workspace.path(),
+                &snap_dir.join("sumi_workspace.sqlite.bak"),
+            )?;
+            precomputed_hashes.insert(
+                "sumi_workspace.sqlite.bak".to_owned(),
+                (rec.target_bytes, rec.target_sha256),
+            );
+            has_workspace_db = true;
+        }
+
+        let mut has_agent_memory_db = false;
+        if brain_db_path.is_file() {
+            let rec = sqlite_backup_atomic(
+                &brain_db_path,
+                &snap_dir.join("sumi_agent_memory.sqlite.bak"),
+            )?;
+            precomputed_hashes.insert(
+                "sumi_agent_memory.sqlite.bak".to_owned(),
+                (rec.target_bytes, rec.target_sha256),
+            );
+            has_agent_memory_db = true;
+        }
+
+        let profile_path = brain_dir.join("TRADER_PROFILE.md");
+        if profile_path.is_file()
+            && let Ok(raw_prof) = fs::read_to_string(&profile_path)
+            && !contains_secret_sync_token(&raw_prof)
+        {
+            fs::write(snap_dir.join("TRADER_PROFILE.md"), raw_prof.as_bytes())?;
+        }
+
+        let ledger_path = brain_dir.join("skills").join(".skill_ledger.jsonl");
+        if ledger_path.is_file() {
+            let dst_skills = snap_dir.join("skills");
+            fs::create_dir_all(&dst_skills)?;
+            fs::copy(&ledger_path, dst_skills.join(".skill_ledger.jsonl"))?;
+        }
+
+        let learned_src = brain_dir.join("skills").join("learned");
+        if learned_src.is_dir() {
+            for ent in fs::read_dir(&learned_src)?.flatten() {
+                let p = ent.path();
+                let md_src = p.join("SKILL.md");
+                if p.is_dir()
+                    && md_src.is_file()
+                    && let Some(slug) = p.file_name().and_then(|n| n.to_str())
+                    && let Ok(body) = fs::read_to_string(&md_src)
+                    && !contains_secret_sync_token(&body)
+                {
+                    let dst_slug_dir = snap_dir.join("skills").join("learned").join(slug);
+                    fs::create_dir_all(&dst_slug_dir)?;
+                    fs::write(dst_slug_dir.join("SKILL.md"), body.as_bytes())?;
+                }
+            }
+        }
+
+        let weekly_plans_count = copy_json_files_flat(
+            &data_dir.join("weekly_scenario_plans"),
+            &snap_dir.join("weekly_scenario_plans"),
+        )?;
+        let kt01_verdicts_count = copy_kt01_verdicts_tree(
+            &data_dir.join("kt01_verdicts"),
+            &snap_dir.join("kt01_verdicts"),
+        )?;
+
+        let bundle = SumiWorkspaceBundleV1::build_from_store(workspace, &device_id)?;
+        write_bundle_atomic(&snap_dir.join("workspace_bundle.sumi.json"), &bundle)?;
+
+        let files = collect_snapshot_files_sorted(&snap_dir, &precomputed_hashes)?;
+        let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let stats = SumiBackupStatsDto {
+            watchlists_count: bundle.payload.watchlists.len(),
+            drawings_count: bundle.payload.drawings.len(),
+            layouts_count: bundle.payload.layouts.len(),
+            alerts_count: bundle.payload.alerts.len(),
+            agent_lessons_count: mem_counts.agent_lessons_count,
+            chat_messages_count: mem_counts.chat_messages_count,
+            real_transactions_count: mem_counts.real_transactions_count,
+            learned_skills_count: mem_counts.learned_skills_count,
+            weekly_plans_count,
+            kt01_verdicts_count,
+        };
+
+        let mut manifest = SumiBackupManifestV1 {
+            schema_version: SUMI_LOCAL_BACKUP_ARCHIVE_SCHEMA_V1.to_owned(),
+            snapshot_id: snapshot_id.clone(),
+            tag: tag.clone(),
+            created_at_ms: now_ms,
+            created_at_utc: now.to_rfc3339(),
+            device_id,
+            os_family: current_os_family_label().to_owned(),
+            total_bytes,
+            has_workspace_db,
+            has_agent_memory_db,
+            stats: stats.clone(),
+            files,
+            manifest_sha256: String::new(),
+        };
+        manifest.manifest_sha256 = compute_backup_manifest_sha256(&manifest)?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        write_private_file_0600(&snap_dir.join("backup_manifest.json"), &manifest_bytes)?;
+
+        Ok(SumiBackupSnapshotSummaryDto {
+            snapshot_id: manifest.snapshot_id,
+            path: snap_dir.display().to_string(),
+            tag: manifest.tag,
+            created_at_ms: manifest.created_at_ms,
+            created_at_utc: manifest.created_at_utc,
+            device_id: manifest.device_id,
+            os_family: manifest.os_family,
+            total_bytes: manifest.total_bytes,
+            has_workspace_db: manifest.has_workspace_db,
+            has_agent_memory_db: manifest.has_agent_memory_db,
+            integrity_ok: true,
+            manifest_sha256: manifest.manifest_sha256,
+            stats,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&snap_dir);
+    } else {
+        let max_keep = match tag.as_str() {
+            "pre_sync" => MAX_PRE_SYNC_BACKUPS,
+            "pre_restore" => MAX_PRE_RESTORE_BACKUPS,
+            _ => MAX_MANUAL_BACKUPS,
+        };
+        prune_snapshots_by_tag(&backup_root, &tag, max_keep);
+    }
+    result
+}
+
+/// Lists all local Dual-DB backup snapshots in `<data_dir>/backups/`, sorted newest-first,
+/// checking manifest `SHA-256` and file size integrity without mutating any file.
+#[must_use]
+pub fn list_local_backup_snapshots(data_dir: &Path) -> Vec<SumiBackupSnapshotSummaryDto> {
+    let backup_root = data_dir.join("backups");
+    let Ok(rd) = fs::read_dir(&backup_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let manifest_path = p.join("backup_manifest.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<SumiBackupManifestV1>(&raw) else {
+            continue;
+        };
+        let integrity_ok = verify_backup_manifest_and_files(&p, &manifest, false).is_ok();
+        out.push(SumiBackupSnapshotSummaryDto {
+            snapshot_id: manifest.snapshot_id,
+            path: p.display().to_string(),
+            tag: manifest.tag,
+            created_at_ms: manifest.created_at_ms,
+            created_at_utc: manifest.created_at_utc,
+            device_id: manifest.device_id,
+            os_family: manifest.os_family,
+            total_bytes: manifest.total_bytes,
+            has_workspace_db: manifest.has_workspace_db,
+            has_agent_memory_db: manifest.has_agent_memory_db,
+            integrity_ok,
+            manifest_sha256: manifest.manifest_sha256,
+            stats: manifest.stats,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+    });
+    out
+}
+
+pub fn resolve_safe_backup_target_dir(
+    data_dir: &Path,
+    snapshot_id: Option<&str>,
+) -> DesktopResult<PathBuf> {
+    let backup_root = data_dir.join("backups");
+    fs::create_dir_all(&backup_root)?;
+    let Some(raw_id) = snapshot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(backup_root);
+    };
+    if raw_id.contains('/')
+        || raw_id.contains('\\')
+        || raw_id.contains("..")
+        || raw_id.contains(':')
+        || raw_id == "."
+    {
+        return Err(DesktopError::Validation(format!(
+            "Mã định danh bản sao lưu không hợp lệ: {raw_id}"
+        )));
+    }
+    let target = backup_root.join(raw_id);
+    if !target.is_dir() {
+        return Err(DesktopError::Validation(format!(
+            "Không tìm thấy thư mục bản sao lưu: {raw_id}"
+        )));
+    }
+    Ok(target)
+}
+
+fn restore_sqlite_db_file_online(backup_src: &Path, live_dst: &Path) -> DesktopResult<()> {
+    if let Some(parent) = live_dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let src_conn = sumi_data::open_sqlite_readonly_zero_mutation(backup_src, 5_000)?;
+    let integrity: String = src_conn
+        .pragma_query_value(None, "integrity_check", |r| r.get(0))
+        .map_err(|e| DesktopError::Validation(format!("Lỗi kiểm tra tệp sao lưu SQLite: {e}")))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(DesktopError::Validation(format!(
+            "Tệp sao lưu SQLite không đạt toàn vẹn ({integrity})"
+        )));
+    }
+    let mut dst_conn = rusqlite::Connection::open(live_dst)?;
+    dst_conn.busy_timeout(Duration::from_millis(15_000))?;
+    let _ = dst_conn.pragma_update(None, "journal_mode", "WAL");
+    {
+        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+        backup.run_to_completion(2048, Duration::from_millis(1), None)?;
+    }
+    let _ = dst_conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(())
+}
+
+/// Restores a verified local Dual-DB backup snapshot (`1-Click Restore`), automatically capturing
+/// a `pre_restore` snapshot first and restoring both `sumi_workspace.db` and `sumi_agent_memory.sqlite`
+/// in-place via SQLite's WAL-safe Online Backup API (`0` restart needed, `0` Windows NTFS file lock).
+pub fn restore_local_backup_snapshot(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+    snapshot_id: &str,
+) -> DesktopResult<SumiBackupRestoreReportDto> {
+    let snap_dir = resolve_safe_backup_target_dir(data_dir, Some(snapshot_id))?;
+    let manifest_raw = fs::read_to_string(snap_dir.join("backup_manifest.json")).map_err(|_| {
+        DesktopError::Validation(format!(
+            "Bản sao lưu `{snapshot_id}` thiếu tệp backup_manifest.json."
+        ))
+    })?;
+    let manifest: SumiBackupManifestV1 = serde_json::from_str(&manifest_raw)?;
+    // Deep SHA-256 verification of manifest AND every file before mutating live data!
+    verify_backup_manifest_and_files(&snap_dir, &manifest, true)?;
+
+    // Capture automatic `.pre_restore` snapshot (fail-closed if live user DBs exist) unless restoring a `pre_restore` itself
+    let has_live_user_dbs = workspace.path().is_file()
+        || default_agent_brain_dir(Some(data_dir))
+            .join("sumi_agent_memory.sqlite")
+            .is_file();
+    let pre_restore_snapshot_id = if manifest.tag != "pre_restore" && has_live_user_dbs {
+        Some(
+            create_full_local_backup_snapshot(
+                workspace,
+                data_dir,
+                config_dir,
+                Some("pre_restore"),
+            )?
+            .snapshot_id,
+        )
+    } else {
+        None
+    };
+
+    let ws_bak = snap_dir.join("sumi_workspace.sqlite.bak");
+    let mut restored_workspace_db = false;
+    if ws_bak.is_file() {
+        workspace.restore_from_sqlite_backup(&ws_bak)?;
+        restored_workspace_db = true;
+    } else {
+        let bundle_p = snap_dir.join("workspace_bundle.sumi.json");
+        if bundle_p.is_file() {
+            let bundle = read_bundle_verified(&bundle_p)?;
+            let _ = merge_bundle_into_store(workspace, &bundle, data_dir)?;
+            restored_workspace_db = true;
+        }
+    }
+
+    let brain_dir = default_agent_brain_dir(Some(data_dir));
+    let mem_bak = snap_dir.join("sumi_agent_memory.sqlite.bak");
+    let mut restored_agent_memory_db = false;
+    if mem_bak.is_file() {
+        let live_mem_db = brain_dir.join("sumi_agent_memory.sqlite");
+        restore_sqlite_db_file_online(&mem_bak, &live_mem_db)?;
+        for cache_file in [
+            ".holding_shield_cache_v1.json",
+            ".nine_ball_snapshot_cache_v1.json",
+        ] {
+            let _ = fs::remove_file(brain_dir.join(cache_file));
+        }
+        SumiAgentMemoryStore::evict_process_ram_caches_for_dir(&brain_dir);
+        restored_agent_memory_db = true;
+    }
+
+    let mut restored_files_count = 0usize;
+    let prof_bak = snap_dir.join("TRADER_PROFILE.md");
+    if prof_bak.is_file()
+        && let Ok(raw_prof) = fs::read_to_string(&prof_bak)
+        && !contains_secret_sync_token(&raw_prof)
+        && sumi_agent_memory::FinancialSkillsGuard::scan("TRADER_PROFILE.md", &raw_prof).is_ok()
+    {
+        fs::create_dir_all(&brain_dir)?;
+        fs::write(brain_dir.join("TRADER_PROFILE.md"), raw_prof.as_bytes())?;
+        restored_files_count += 1;
+    }
+
+    let ledger_bak = snap_dir.join("skills").join(".skill_ledger.jsonl");
+    if ledger_bak.is_file() {
+        let dst_skills = brain_dir.join("skills");
+        fs::create_dir_all(&dst_skills)?;
+        fs::copy(&ledger_bak, dst_skills.join(".skill_ledger.jsonl"))?;
+        restored_files_count += 1;
+    }
+
+    let learned_bak = snap_dir.join("skills").join("learned");
+    let live_learned_root = brain_dir.join("skills").join("learned");
+    let mut restored_skill_slugs = std::collections::HashSet::new();
+    if learned_bak.is_dir() {
+        for ent in fs::read_dir(&learned_bak)?.flatten() {
+            let p = ent.path();
+            let md_src = p.join("SKILL.md");
+            if p.is_dir()
+                && md_src.is_file()
+                && let Some(slug) = p.file_name().and_then(|n| n.to_str())
+                && !sumi_agent_memory::is_canonical_sumi_skill(slug)
+                && let Ok(body) = fs::read_to_string(&md_src)
+                && !contains_secret_sync_token(&body)
+                && sumi_agent_memory::FinancialSkillsGuard::validate(slug, &body).is_ok()
+            {
+                let dst = live_learned_root.join(slug);
+                fs::create_dir_all(&dst)?;
+                fs::write(dst.join("SKILL.md"), body.as_bytes())?;
+                restored_skill_slugs.insert(slug.to_owned());
+                restored_files_count += 1;
+            }
+        }
+    }
+    // Prune post-snapshot learned skills not present in the restored snapshot (safe because `.pre_restore` already archived them)
+    if live_learned_root.is_dir()
+        && let Ok(existing_rd) = fs::read_dir(&live_learned_root)
+    {
+        for ent in existing_rd.flatten() {
+            let p = ent.path();
+            if p.is_dir()
+                && let Some(slug) = p.file_name().and_then(|n| n.to_str())
+                && !sumi_agent_memory::is_canonical_sumi_skill(slug)
+                && !restored_skill_slugs.contains(slug)
+            {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+    if !restored_agent_memory_db {
+        let _ = fs::remove_file(brain_dir.join(".fts5_corpus_stamp"));
+    }
+
+    let plans_bak = snap_dir.join("weekly_scenario_plans");
+    let dst_plans = data_dir.join("weekly_scenario_plans");
+    let mut restored_plan_files = std::collections::HashSet::new();
+    if plans_bak.is_dir() {
+        for ent in fs::read_dir(&plans_bak)?.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                && let Ok(raw_plan) = fs::read_to_string(&p)
+                && let Ok(parsed_plan) =
+                    serde_json::from_str::<sumi_yumeko_bridge::WeeklyScenarioPlanV1>(&raw_plan)
+                && parsed_plan.verify_sha256().is_ok()
+            {
+                fs::create_dir_all(&dst_plans)?;
+                let bytes = serde_json::to_vec_pretty(&parsed_plan)?;
+                write_private_file_0600(&dst_plans.join(fname), &bytes)?;
+                restored_plan_files.insert(fname.to_owned());
+                restored_files_count += 1;
+            }
+        }
+    }
+    if dst_plans.is_dir()
+        && let Ok(existing_plans) = fs::read_dir(&dst_plans)
+    {
+        for ent in existing_plans.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                && !restored_plan_files.contains(fname)
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    let verdicts_bak = snap_dir.join("kt01_verdicts");
+    restored_files_count +=
+        restore_kt01_verdicts_tree(&verdicts_bak, &data_dir.join("kt01_verdicts"))?;
+
+    Ok(SumiBackupRestoreReportDto {
+        restored_snapshot_id: manifest.snapshot_id,
+        pre_restore_snapshot_id,
+        restored_workspace_db,
+        restored_agent_memory_db,
+        restored_files_count,
+        manifest_sha256: manifest.manifest_sha256,
+        stats: manifest.stats,
+    })
+}
+
+/// Opens `<data_dir>/backups` (or a specific verified snapshot directory) in Finder (macOS),
+/// Explorer with `CREATE_NO_WINDOW` (Windows 10/11), or `xdg-open` (Linux).
+pub fn reveal_local_backup_folder(
+    data_dir: &Path,
+    snapshot_id: Option<&str>,
+) -> DesktopResult<String> {
+    let target = resolve_safe_backup_target_dir(data_dir, snapshot_id)?;
+    let target_str = target.display().to_string();
+
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(&target)
+        .status()?;
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open")
+        .arg(&target)
+        .status()?;
+    #[cfg(target_os = "windows")]
+    let status = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer")
+            .arg(&target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?
+    };
+
+    // Note: Windows `explorer.exe` sometimes returns exit code 1 even on successful folder reveal,
+    // so only treat OS spawn errors (handled by `?` above) or non-zero Unix exit codes as failures.
+    #[cfg(not(target_os = "windows"))]
+    if !status.success() {
+        return Err(DesktopError::Internal(format!(
+            "Không thể mở thư mục sao lưu (mã thoát {:?})",
+            status.code()
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    let _ = status;
+
+    Ok(target_str)
+}
+
+/// Rotates pre-sync Dual-DB backups in `<data_dir>/backups/`, keeping at most `MAX_PRE_SYNC_BACKUPS` (5) copies.
 pub fn create_rotating_pre_sync_backup(
     workspace: &WorkspaceStore,
     data_dir: &Path,
 ) -> DesktopResult<Option<PathBuf>> {
     let src = workspace.path();
-    if !src.is_file() {
+    let brain_db = default_agent_brain_dir(Some(data_dir)).join("sumi_agent_memory.sqlite");
+    if !src.is_file() && !brain_db.is_file() {
         return Ok(None);
     }
-    let backup_dir = data_dir.join("backups");
-    fs::create_dir_all(&backup_dir)?;
-    let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
-    let dst = backup_dir.join(format!("sumi_workspace_{ts}.pre_sync.bak"));
-    sqlite_backup_atomic(src, &dst)?;
-
-    // Prune oldest backups beyond MAX_PRE_SYNC_BACKUPS
-    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&backup_dir)?
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let name = p.file_name()?.to_str()?;
-            if !name.ends_with(".pre_sync.bak") {
-                return None;
-            }
-            let modified = e.metadata().ok()?.modified().ok()?;
-            Some((modified, p))
-        })
-        .collect();
-    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, old_path) in entries.into_iter().skip(MAX_PRE_SYNC_BACKUPS) {
-        let _ = fs::remove_file(old_path);
-    }
-    Ok(Some(dst))
+    let summary = create_full_local_backup_snapshot(workspace, data_dir, None, Some("pre_sync"))?;
+    Ok(Some(PathBuf::from(summary.path)))
 }
 
 /// Merges an incoming verified `SumiWorkspaceBundleV1` into `workspace` using per-record
@@ -546,6 +1584,38 @@ pub fn merge_bundle_into_store(
             .merge_companion_routine_sync_payload(routine_sync)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
     }
+
+    // 15. Merge `Sumi v4.4` Additive Agent Memory Sync (`Mac <-> Windows PC`: lessons, recent chat, profile, learned skills)
+    if !bundle.payload.agent_lessons.is_empty()
+        || !bundle.payload.recent_companion_chat.is_empty()
+        || bundle.payload.custom_trader_profile_md.is_some()
+        || !bundle.payload.learned_skills.is_empty()
+    {
+        let brain_dir = default_agent_brain_dir(Some(data_dir));
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if !bundle.payload.agent_lessons.is_empty() {
+            report.merged_agent_lessons = mem
+                .merge_agent_lessons_for_sync(&bundle.payload.agent_lessons)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        }
+        if !bundle.payload.recent_companion_chat.is_empty() {
+            report.merged_companion_chat = mem
+                .merge_recent_companion_chat_for_sync(&bundle.payload.recent_companion_chat)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        }
+        if let Some(ref custom_md) = bundle.payload.custom_trader_profile_md {
+            let _ = mem.merge_custom_trader_profile_for_sync(custom_md);
+        }
+        if !bundle.payload.learned_skills.is_empty() {
+            report.merged_learned_skills = mem
+                .merge_learned_skills_for_sync(&bundle.payload.learned_skills)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        }
+        mem.checkpoint_wal_passive();
+    }
+
+    workspace.checkpoint_wal_passive();
 
     if workspace.list_watchlists()?.is_empty() {
         let _ = workspace.create_watchlist("wl_default", "Danh mục mặc định");
@@ -2631,6 +3701,8 @@ pub struct SyncStatusDto {
     pub data_dir: String,
     pub config_dir: String,
     pub pre_sync_backup_count: usize,
+    #[serde(default)]
+    pub manual_backup_count: usize,
     pub doraemi_transport: DoraemiTransportStatusDto,
 }
 
@@ -2641,19 +3713,25 @@ pub fn get_sync_status(data_dir: &Path, config_dir: &Path) -> SyncStatusDto {
         .as_deref()
         .map(|f| Path::new(f).join(DEFAULT_SYNC_FILENAME).is_file())
         .unwrap_or(false);
-    let backup_dir = data_dir.join("backups");
-    let pre_sync_backup_count = fs::read_dir(&backup_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| n.ends_with(".pre_sync.bak"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let snapshots = list_local_backup_snapshots(data_dir);
+    let snap_pre_sync_count = snapshots.iter().filter(|s| s.tag == "pre_sync").count();
+    let manual_backup_count = snapshots.iter().filter(|s| s.tag != "pre_sync").count();
+    let legacy_pre_sync_count = if snap_pre_sync_count == 0 {
+        fs::read_dir(data_dir.join("backups"))
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.ends_with(".pre_sync.bak"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
     SyncStatusDto {
         device_id: cfg.device_id,
         sync_folder: cfg.sync_folder,
@@ -2663,7 +3741,8 @@ pub fn get_sync_status(data_dir: &Path, config_dir: &Path) -> SyncStatusDto {
         last_synced_sha256: cfg.last_synced_sha256,
         data_dir: data_dir.display().to_string(),
         config_dir: config_dir.display().to_string(),
-        pre_sync_backup_count,
+        pre_sync_backup_count: snap_pre_sync_count + legacy_pre_sync_count,
+        manual_backup_count,
         doraemi_transport: inspect_doraemi_transport_status(),
     }
 }
@@ -3886,6 +4965,306 @@ mod tests {
         assert_eq!(
             items[0].get("entity_key").and_then(Value::as_str),
             Some("2026-12-17:FPT")
+        );
+    }
+
+    #[test]
+    fn v44_full_dual_db_local_backup_restore_roundtrip_and_tamper_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("sumi_data");
+        let cfg_dir = tmp.path().join("sumi_cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        // Place a mock secret in config_dir to prove 0% secret leakage into backups!
+        fs::write(
+            cfg_dir.join("doraemi_sync.json"),
+            r#"{"access_token":"ya29.super_secret_token"}"#,
+        )
+        .unwrap();
+
+        let ws = WorkspaceStore::open(data_dir.join("sumi_workspace.db")).unwrap();
+        ws.create_watchlist("wl_v44_real", "Danh Mục Chiến Lược v4.4")
+            .unwrap();
+        ws.add_watchlist_symbol("wl_v44_real", "HOSE:VNM").unwrap();
+        ws.upsert_drawing(SavedDrawingRecord {
+            id: "dr_vnm_kl".to_owned(),
+            ticker: "HOSE:VNM".to_owned(),
+            name: "horizontalRayLine".to_owned(),
+            pane_id: "candle_pane".to_owned(),
+            group_id: "user_drawings".to_owned(),
+            points: json!([{"timestamp": 1_766_534_400_000_i64, "value": 53_900.0}]),
+            styles: None,
+            extend_data: None,
+            lock: false,
+            visible: true,
+            mode: "normal".to_owned(),
+            updated_at_ms: 1_766_534_400_000,
+        })
+        .unwrap();
+
+        let brain_dir = default_agent_brain_dir(Some(&data_dir));
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        mem.record_lesson(&AgentLessonRecord {
+            lesson_id: "les_v44_1".to_owned(),
+            decision_id: None,
+            symbol: Some("HOSE:VNM".to_owned()),
+            pattern_tag: "flip_zone_retest".to_owned(),
+            created_date: "2026-12-20".to_owned(),
+            resolved_date: "2026-12-24".to_owned(),
+            lesson_markdown:
+                "Quan sát tín hiệu nến chạm 2 tiết cung tại Flip-Zone trước khi cân nhắc kịch bản."
+                    .to_owned(),
+            status: "promoted".to_owned(),
+        })
+        .unwrap();
+        mem.append_companion_chat_message(&CompanionChatMessageDto {
+            message_id: "msg_v44_1".to_owned(),
+            session_key: sumi_agent_memory::COMPANION_DAILY_SESSION_KEY.to_owned(),
+            role: "user".to_owned(),
+            symbol_context: Some("HOSE:VNM".to_owned()),
+            trading_date: "2026-12-24".to_owned(),
+            content_markdown: "Kế hoạch hành động hôm nay của tôi là gì?".to_owned(),
+            engine_source: "deterministic_offline".to_owned(),
+            intent_code: Some("routine_and_reminder".to_owned()),
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: vec!["qmv-topdown-9ball".to_owned()],
+            created_at_ms: 1_766_534_400_000,
+        })
+        .unwrap();
+        let learned_dir = brain_dir
+            .join("skills")
+            .join("learned")
+            .join("learned-vnm-flip");
+        fs::create_dir_all(&learned_dir).unwrap();
+        fs::write(
+            learned_dir.join("SKILL.md"),
+            "---\ndescription: Kỷ luật Retest VNM\n---\n# Kỷ luật Retest\nƯu tiên quan sát cấu trúc R:R >= 1.5.",
+        )
+        .unwrap();
+        let kt01_day_dir = data_dir.join("kt01_verdicts").join("2026-12-24");
+        fs::create_dir_all(&kt01_day_dir).unwrap();
+        fs::write(
+            kt01_day_dir.join("VNM_12345678.json"),
+            r#"{"verdict_id":"kt_vnm_1","symbol":"VNM","as_of":"2026-12-24"}"#,
+        )
+        .unwrap();
+        fs::write(
+            kt01_day_dir.join("VNM_12345678.md"),
+            "# KT01 Verdict VNM\nChuẩn Chạm 2 tiết cung.",
+        )
+        .unwrap();
+        sumi_yumeko_bridge::evidence::write_or_update_export_manifest(&kt01_day_dir, "2026-12-24")
+            .unwrap();
+
+        // 1. Create full Dual-DB manual snapshot
+        let snap =
+            create_full_local_backup_snapshot(&ws, &data_dir, Some(&cfg_dir), Some("manual"))
+                .unwrap();
+        assert!(snap.has_workspace_db);
+        assert!(snap.has_agent_memory_db);
+        assert!(snap.integrity_ok);
+        assert_eq!(snap.stats.drawings_count, 1);
+        assert_eq!(snap.stats.agent_lessons_count, 1);
+        assert_eq!(snap.stats.chat_messages_count, 1);
+        assert_eq!(snap.stats.learned_skills_count, 1);
+        assert_eq!(
+            snap.stats.kt01_verdicts_count, 1,
+            "manifest.json and .md companion must not inflate kt01_verdicts_count"
+        );
+
+        // Verify zero secret leakage inside backup folder
+        let snap_path = PathBuf::from(&snap.path);
+        let manifest_txt = fs::read_to_string(snap_path.join("backup_manifest.json")).unwrap();
+        assert!(!manifest_txt.contains("super_secret_token"));
+        assert!(!snap_path.join("doraemi_sync.json").exists());
+
+        // Path traversal guard must reject `../`
+        assert!(resolve_safe_backup_target_dir(&data_dir, Some("../sumi_cfg")).is_err());
+
+        // 2. Mutate live workspace & agent memory (delete drawing, clear chat, delete learned skill, AND add post-snapshot rogue skill/plan)
+        ws.delete_drawing("HOSE:VNM", "dr_vnm_kl").unwrap();
+        assert!(ws.list_drawings("HOSE:VNM").unwrap().is_empty());
+        mem.clear_companion_chat_session(None).unwrap();
+        assert!(
+            mem.list_companion_chat_messages(None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(&learned_dir).unwrap();
+        let rogue_skill_dir = brain_dir
+            .join("skills")
+            .join("learned")
+            .join("learned-post-snap-rogue");
+        fs::create_dir_all(&rogue_skill_dir).unwrap();
+        fs::write(
+            rogue_skill_dir.join("SKILL.md"),
+            "---\ndescription: Rogue skill\n---\n# Rogue\nAdded after snapshot.",
+        )
+        .unwrap();
+        let rogue_plans_dir = data_dir.join("weekly_scenario_plans");
+        fs::create_dir_all(&rogue_plans_dir).unwrap();
+        fs::write(rogue_plans_dir.join("2026-W53-rogue.json"), b"{}").unwrap();
+        fs::remove_file(kt01_day_dir.join("VNM_12345678.md")).unwrap();
+        fs::write(kt01_day_dir.join("ROGUE_99999999.json"), b"{}").unwrap();
+
+        // 3. 1-Click Restore brings back BOTH SQLite DBs + learned skills + paired KT01 (.json + .md + valid manifest.json), prunes post-snapshot rogue artifacts, and creates `pre_restore` snapshot!
+        let restore_rep =
+            restore_local_backup_snapshot(&ws, &data_dir, Some(&cfg_dir), &snap.snapshot_id)
+                .unwrap();
+        assert!(restore_rep.restored_workspace_db);
+        assert!(restore_rep.restored_agent_memory_db);
+        let pre_restore_id = restore_rep
+            .pre_restore_snapshot_id
+            .expect("pre_restore snapshot");
+        assert_eq!(ws.list_drawings("HOSE:VNM").unwrap().len(), 1);
+        assert_eq!(mem.list_companion_chat_messages(None, 10).unwrap().len(), 1);
+        assert!(learned_dir.join("SKILL.md").is_file());
+        assert!(
+            kt01_day_dir.join("VNM_12345678.md").is_file(),
+            "KT01 .md companion file must be preserved & restored alongside .json"
+        );
+        assert!(
+            !kt01_day_dir.join("ROGUE_99999999.json").exists(),
+            "post-snapshot rogue KT01 file must be pruned upon restore"
+        );
+        let kt01_verify =
+            sumi_yumeko_bridge::YumekoReadOnlyBridge::verify_research_export_dir(&kt01_day_dir)
+                .expect("verify restored KT01 export dir manifest");
+        assert!(
+            kt01_verify.valid && kt01_verify.verified_files == 2,
+            "restored kt01_verdicts/<as_of>/manifest.json must pass YumekoReadOnlyBridge SHA-256 audit: {:?}",
+            kt01_verify.failed_files
+        );
+        assert!(
+            !rogue_skill_dir.exists(),
+            "post-snapshot learned skill must be pruned upon restoring earlier snapshot"
+        );
+        assert!(
+            !rogue_plans_dir.join("2026-W53-rogue.json").exists(),
+            "post-snapshot weekly plan file must be pruned upon restoring earlier snapshot"
+        );
+        assert!(
+            data_dir
+                .join("backups")
+                .join(&pre_restore_id)
+                .join("skills/learned/learned-post-snap-rogue/SKILL.md")
+                .is_file(),
+            "pre_restore safety snapshot must preserve the pruned post-snapshot skill!"
+        );
+
+        // 4. Tampering with a backed-up file MUST fail closed on restore!
+        fs::write(snap_path.join("TRADER_PROFILE.md"), b"TAMPERED BY HAND").unwrap();
+        assert!(
+            restore_local_backup_snapshot(&ws, &data_dir, Some(&cfg_dir), &snap.snapshot_id)
+                .is_err(),
+            "Tampered backup file must fail SHA-256 verification before touching live DBs!"
+        );
+    }
+
+    #[test]
+    fn v44_workspace_payload_syncs_lessons_chat_skills_and_accepts_forward_compatible_raw_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_dir = tmp.path().join("mac");
+        let win_dir = tmp.path().join("win");
+
+        let mac_ws = WorkspaceStore::open(mac_dir.join("sumi_workspace.db")).unwrap();
+        let mac_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&mac_dir)), None).unwrap();
+        mac_mem
+            .record_lesson(&AgentLessonRecord {
+                lesson_id: "les_sync_mbb".to_owned(),
+                decision_id: None,
+                symbol: Some("HOSE:MBB".to_owned()),
+                pattern_tag: "no_fomo_chase".to_owned(),
+                created_date: "2026-12-22".to_owned(),
+                resolved_date: "2026-12-24".to_owned(),
+                lesson_markdown: "Không mua đuổi MBB khi giá cách SMA20 trên 6%.".to_owned(),
+                status: "promoted".to_owned(),
+            })
+            .unwrap();
+        mac_mem
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "chat_sync_1".to_owned(),
+                session_key: sumi_agent_memory::COMPANION_DAILY_SESSION_KEY.to_owned(),
+                role: "assistant".to_owned(),
+                symbol_context: Some("HOSE:MBB".to_owned()),
+                trading_date: "2026-12-24".to_owned(),
+                content_markdown: "Kế hoạch giữ MBB trên SMA50.\nAuthorization: Bearer secret123"
+                    .to_owned(),
+                engine_source: "deterministic_offline".to_owned(),
+                intent_code: None,
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_766_534_400_000,
+            })
+            .unwrap();
+        let mac_skill_dir = default_agent_brain_dir(Some(&mac_dir))
+            .join("skills")
+            .join("learned")
+            .join("learned-mbb-pullback");
+        fs::create_dir_all(&mac_skill_dir).unwrap();
+        fs::write(
+            mac_skill_dir.join("SKILL.md"),
+            "---\ndescription: Pullback MBB\n---\n# Pullback MBB\nChờ khối lượng cạn dưới 70% VMA20.",
+        )
+        .unwrap();
+        mac_mem
+            .set_learned_skill_pinned(
+                "learned-mbb-pullback",
+                true,
+                "2026-12-24",
+                1_766_534_400_000,
+            )
+            .unwrap();
+
+        let bundle = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "macos-pro").unwrap();
+        bundle.verify_integrity().unwrap();
+        assert_eq!(bundle.payload.agent_lessons.len(), 1);
+        assert_eq!(bundle.payload.recent_companion_chat.len(), 1);
+        assert!(
+            !bundle.payload.recent_companion_chat[0]
+                .content_markdown
+                .contains("Bearer secret123"),
+            "Sensitive Authorization line must be scrubbed from exported chat!"
+        );
+        assert_eq!(bundle.payload.learned_skills.len(), 1);
+        assert!(bundle.payload.learned_skills[0].pinned);
+
+        // Simulate a future v4.5 peer adding an unknown additive JSON field into `payload` and
+        // recomputing canonical `payloadSha256` on the raw JSON: v4.4 MUST verify & merge cleanly!
+        let mut raw_bundle_json = serde_json::to_value(&bundle).unwrap();
+        raw_bundle_json["payload"]["futureV45TelemetryHint"] = json!({"version": 2});
+        let future_sha = canonical_sha256_value(&raw_bundle_json["payload"]).unwrap();
+        raw_bundle_json["payloadSha256"] = Value::String(future_sha);
+
+        let parsed_from_future: SumiWorkspaceBundleV1 =
+            serde_json::from_value(raw_bundle_json).unwrap();
+        parsed_from_future.verify_integrity().unwrap();
+
+        let win_ws = WorkspaceStore::open(win_dir.join("sumi_workspace.db")).unwrap();
+        let merge_rep = merge_bundle_into_store(&win_ws, &parsed_from_future, &win_dir).unwrap();
+        assert_eq!(merge_rep.merged_agent_lessons, 1);
+        assert_eq!(merge_rep.merged_companion_chat, 1);
+        assert_eq!(merge_rep.merged_learned_skills, 1);
+
+        let win_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&win_dir)), None).unwrap();
+        let recalled = win_mem
+            .recall_pit_memory(Some("HOSE:MBB"), "2026-12-24", 10)
+            .unwrap();
+        assert_eq!(recalled.lessons.len(), 1);
+        assert_eq!(
+            win_mem
+                .list_companion_chat_messages(None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            default_agent_brain_dir(Some(&win_dir))
+                .join("skills/learned/learned-mbb-pullback/SKILL.md")
+                .is_file()
         );
     }
 }
