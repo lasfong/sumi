@@ -372,10 +372,24 @@ type NineBallAndTacticalEntry = (
 type NineBallCacheKey = (String, String, String);
 type NineBallCacheMap = std::collections::HashMap<NineBallCacheKey, NineBallAndTacticalEntry>;
 
+const NINE_BALL_DISK_CACHE_FILE: &str = ".nine_ball_snapshot_cache_v1.json";
+const NINE_BALL_DISK_CACHE_MAX_ENTRIES: usize = 6;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct NineBallDiskCacheV1 {
+    entries: Vec<((String, String), NineBallAndTacticalEntry)>,
+}
+
 fn live_nine_ball_cache() -> &'static std::sync::Mutex<NineBallCacheMap> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<NineBallCacheMap>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn resolve_nine_ball_disk_cache_path(st: &SqliteMarketStore) -> Option<std::path::PathBuf> {
+    let parent = st.path().parent()?;
+    let bd = parent.join("agent_brain");
+    bd.is_dir().then(|| bd.join(NINE_BALL_DISK_CACHE_FILE))
 }
 
 /// Fast `< 0.1ms` D1-only candles watermark combining `series_meta` `1D` (`MAX(latest_ms):SUM(bar_count)`)
@@ -473,11 +487,38 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
     } else {
         String::new()
     };
-    let cache_key = (
-        st.path().display().to_string(),
-        d1_wm,
-        as_of_clean.unwrap_or("LATEST").to_owned(),
-    );
+    let as_of_key = as_of_clean.unwrap_or("LATEST").to_owned();
+    let disk_key = (d1_wm.clone(), as_of_key.clone());
+    let cache_key = (st.path().display().to_string(), d1_wm, as_of_key);
+    if can_cache
+        && let Ok(guard) = live_nine_ball_cache().lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return hit.clone();
+    }
+    let disk_cache_path = if can_cache {
+        resolve_nine_ball_disk_cache_path(st)
+    } else {
+        None
+    };
+    if let Some(ref p) = disk_cache_path
+        && let Ok(raw) = std::fs::read_to_string(p)
+        && let Ok(parsed) = serde_json::from_str::<NineBallDiskCacheV1>(&raw)
+        && let Some((_, hit)) = parsed.entries.into_iter().find(|(k, _)| k == &disk_key)
+    {
+        if let Ok(mut guard) = live_nine_ball_cache().lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(cache_key, hit.clone());
+        }
+        return hit;
+    }
+
+    static NINE_BALL_COMPUTE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _compute_guard = NINE_BALL_COMPUTE_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if can_cache
         && let Ok(guard) = live_nine_ball_cache().lock()
         && let Some(hit) = guard.get(&cache_key)
@@ -731,6 +772,29 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
             guard.clear();
         }
         guard.insert(cache_key, out.clone());
+    }
+    if !st.is_readonly()
+        && !is_mcp_readonly_mode()
+        && !disk_key.0.is_empty()
+        && let Some(ref p) = disk_cache_path
+    {
+        let mut disk = std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<NineBallDiskCacheV1>(&s).ok())
+            .unwrap_or_default();
+        disk.entries.retain(|(k, _)| k != &disk_key);
+        disk.entries.insert(0, (disk_key, out.clone()));
+        if disk.entries.len() > NINE_BALL_DISK_CACHE_MAX_ENTRIES {
+            disk.entries.truncate(NINE_BALL_DISK_CACHE_MAX_ENTRIES);
+        }
+        if let Ok(serialized) = serde_json::to_string(&disk) {
+            let should_write = std::fs::read(p)
+                .map(|existing| existing != serialized.as_bytes())
+                .unwrap_or(true);
+            if should_write {
+                let _ = std::fs::write(p, serialized);
+            }
+        }
     }
     out
 }
@@ -5471,5 +5535,56 @@ mod v432_cache_tests {
         .unwrap();
         let wm_after_new_d1 = compute_d1_candles_watermark(&st, None);
         assert_ne!(wm_after_new_d1, wm_after_same_day_eod);
+
+        // 4. Cold-process simulation: once `>= 15` equities are seeded and `<parent>/agent_brain` exists,
+        // `.nine_ball_snapshot_cache_v1.json` persists across process restarts (RAM cache eviction) and hits in < 15ms!
+        let sample_eq_bars: Vec<OhlcvBar> = (0..65_i64)
+            .map(|i| {
+                let c = 30_000.0 + (i as f64) * 150.0;
+                OhlcvBar::new(
+                    base_ms + i * 86_400_000,
+                    c - 100.0,
+                    c + 200.0,
+                    c - 200.0,
+                    c,
+                    900_000.0,
+                )
+            })
+            .collect();
+        for sym in [
+            "VCB", "TCB", "ACB", "MBB", "BID", "CTG", "HPG", "SSI", "VND", "MWG", "GAS", "REE",
+            "PNJ", "DGC", "GMD",
+        ] {
+            let sk = SymbolKey::new("HOSE", sym).unwrap();
+            st.upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker("HOSE", sym, false))
+                .unwrap();
+            st.upsert_bars(
+                &SeriesKey::new(&sk, Interval::D1, Adjustment::Splits),
+                &sample_eq_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+        let brain_dir = tmp.path().join("agent_brain");
+        std::fs::create_dir_all(&brain_dir).unwrap();
+        if let Ok(mut g) = live_nine_ball_cache().lock() {
+            g.clear();
+        }
+        let seeded_snap = evaluate_live_nine_ball_and_tactical_phase(Some(&st), None);
+        assert_ne!(seeded_snap.0.2, "SPARSE_DB");
+        assert!(brain_dir.join(NINE_BALL_DISK_CACHE_FILE).is_file());
+
+        // Evict in-RAM cache to simulate a brand-new cold OS process start!
+        if let Ok(mut g) = live_nine_ball_cache().lock() {
+            g.clear();
+        }
+        let t_cold = std::time::Instant::now();
+        let cold_hit = evaluate_live_nine_ball_and_tactical_phase(Some(&st), None);
+        assert!(
+            t_cold.elapsed().as_secs_f64() * 1000.0 < 15.0,
+            "Cold-process 9-Ball disk cache hit must complete in < 15ms!"
+        );
+        assert_eq!(cold_hit, seeded_snap);
     }
 }

@@ -236,9 +236,46 @@ fn write_if_changed(path: &Path, bytes: &str) -> std::io::Result<()> {
     fs::write(path, bytes)
 }
 
-/// Max mtime (nanos since epoch) over a docs tree; stat-only walk used as cache key.
-fn tree_mtime_stamp(dir: &Path) -> u64 {
+const FTS5_CORPUS_STAMP_FILE: &str = ".fts5_corpus_stamp";
+const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v433_2";
+
+fn embedded_pack_sha256() -> &'static str {
+    static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHA.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(EMBEDDED_CONSTITUTION_MD.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(EMBEDDED_TRADER_PROFILE_MD.as_bytes());
+        hasher.update(b"\x00");
+        for (gid, title, body) in EMBEDDED_GUIDE_DOCS {
+            hasher.update(gid.as_bytes());
+            hasher.update(b":");
+            hasher.update(title.as_bytes());
+            hasher.update(b":");
+            hasher.update(body.as_bytes());
+            hasher.update(b"\x00");
+        }
+        for (slug, body) in EMBEDDED_CANONICAL_SKILLS {
+            hasher.update(slug.as_bytes());
+            hasher.update(b":");
+            hasher.update(body.as_bytes());
+            hasher.update(b"\x00");
+        }
+        for (fname, body) in EMBEDDED_STEERING_DOCS {
+            hasher.update(fname.as_bytes());
+            hasher.update(b":");
+            hasher.update(body.as_bytes());
+            hasher.update(b"\x00");
+        }
+        hex::encode(hasher.finalize())
+    })
+}
+
+/// Stat-only walk over a docs tree returning `(max_mtime_nanos, markdown_file_count, total_md_bytes)` as cache key.
+fn tree_corpus_stamp(dir: &Path) -> (u64, usize, u64) {
     let mut best = 0u64;
+    let mut md_count = 0usize;
+    let mut total_bytes = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         if let Ok(md) = fs::metadata(&d)
@@ -252,17 +289,43 @@ fn tree_mtime_stamp(dir: &Path) -> u64 {
                 let p = e.path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().and_then(|x| x.to_str()) == Some("md")
-                    && let Ok(md) = e.metadata()
-                    && let Ok(t) = md.modified()
-                    && let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH)
-                {
-                    best = best.max(u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX));
+                } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
+                    md_count += 1;
+                    if let Ok(md) = e.metadata() {
+                        total_bytes = total_bytes.saturating_add(md.len());
+                        if let Ok(t) = md.modified()
+                            && let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            best = best.max(u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX));
+                        }
+                    }
                 }
             }
         }
     }
-    best
+    (best, md_count, total_bytes)
+}
+
+fn compute_fts5_corpus_stamp(docs_root: Option<&Path>) -> (Option<PathBuf>, String) {
+    let resolved_root = docs_root
+        .map(Path::to_path_buf)
+        .filter(|p| p.is_dir())
+        .or_else(default_qmv_research_docs_dir);
+    let (mtime_ns, md_count, total_bytes) = resolved_root
+        .as_deref()
+        .map_or((0, 0, 0), tree_corpus_stamp);
+    let stamp = format!(
+        "{FTS5_CORPUS_STAMP_SCHEMA_TAG}:{}:{mtime_ns}:{md_count}:{total_bytes}",
+        embedded_pack_sha256()
+    );
+    (resolved_root, stamp)
+}
+
+fn indexed_brain_stamps() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, String>> {
+    static INDEXED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+    > = std::sync::OnceLock::new();
+    INDEXED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 // ============================================================================
@@ -465,19 +528,111 @@ fn initialized_brain_dirs() -> &'static std::sync::Mutex<std::collections::HashS
     DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+fn profile_needs_template_upgrade(profile_path: &Path) -> bool {
+    match fs::read_to_string(profile_path) {
+        Ok(existing) => {
+            !existing.contains("Sumi v4.3.1")
+                && (sha256_str(&existing).starts_with("130c6acfdb1b3b3a")
+                    || existing.contains("(TRADER_PROFILE.md — Sumi v4.0)")
+                    || existing.contains("Sumi v3."))
+        }
+        Err(_) => true,
+    }
+}
+
 impl SumiAgentMemoryStore {
-    /// Fast `< 0.05ms` hot-path handle constructor for interactive per-keystroke evaluations
-    /// (`Pre-Trade Deja-Vu Guard`, Companion routine & holding shield). When `brain_dir` has already
-    /// completed [`Self::open`] in this process and `sumi_agent_memory.sqlite` + `CONSTITUTION.md`
-    /// remain present on disk, skips redundant file materialization, schema DDL, and `FTS5` directory walks.
+    /// Evicts process-local RAM fast-open caches for a single `brain_dir` (used by unit tests
+    /// to simulate a true cold OS process restart without racing sibling parallel tests).
+    #[doc(hidden)]
+    pub fn evict_process_ram_caches_for_dir(brain_dir: &Path) {
+        if let Ok(mut g) = initialized_brain_dirs().lock() {
+            g.remove(brain_dir);
+        }
+        if let Ok(mut g) = indexed_brain_stamps().lock() {
+            g.remove(brain_dir);
+        }
+    }
+
+    fn is_cold_disk_ready(brain_dir: &Path, db_path: &Path, expected_stamp: &str) -> bool {
+        let profile_path = brain_dir.join("TRADER_PROFILE.md");
+        if !db_path.is_file()
+            || !profile_path.is_file()
+            || !brain_dir
+                .join("skills")
+                .join(".skill_ledger.jsonl")
+                .is_file()
+        {
+            return false;
+        }
+        let Ok(disk_stamp) = fs::read_to_string(brain_dir.join(FTS5_CORPUS_STAMP_FILE)) else {
+            return false;
+        };
+        if disk_stamp.trim() != expected_stamp {
+            return false;
+        }
+        let Ok(const_bytes) = fs::read(brain_dir.join("CONSTITUTION.md")) else {
+            return false;
+        };
+        if const_bytes != EMBEDDED_CONSTITUTION_MD.as_bytes()
+            || profile_needs_template_upgrade(&profile_path)
+        {
+            return false;
+        }
+        let Ok(conn) = sumi_data::open_sqlite_readonly_zero_mutation(db_path, 2_000) else {
+            return false;
+        };
+        let required_tables = [
+            "knowledge_chunks",
+            "knowledge_chunks_fts",
+            "real_portfolio_workspace_state",
+            "personal_forensics_cache",
+            "companion_routine_prefs",
+            "companion_chat_messages",
+            "agent_turn_checkpoints",
+            "wfo_validation_runs",
+            "forward_shadow_scorecard",
+            "skill_curator_telemetry",
+        ];
+        for tbl in required_tables {
+            if !sqlite_table_exists(&conn, tbl).unwrap_or(false) {
+                return false;
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_chunks LIMIT 1)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_ok_and(|v| v == 1)
+    }
+
+    /// Fast `< 0.05ms` (warm) / `< 1.5ms` (true cold process start) lock-free handle constructor
+    /// for interactive & startup read evaluations (`Pre-Trade Deja-Vu Guard`, Companion routine,
+    /// Real Portfolio Shield, Forensics, Agent Status, Chat History).
+    /// When `brain_dir` has matching on-disk `.fts5_corpus_stamp` and initialized SQLite schema,
+    /// bypasses `BRAIN_INIT_MUTEX`, file materialization, schema DDL, and `FTS5` corpus re-hashing.
     pub fn open_fast_if_initialized(brain_dir: &Path) -> MemoryResult<Self> {
         let db_path = brain_dir.join("sumi_agent_memory.sqlite");
-        let already_init = db_path.is_file()
+        let already_init_in_ram = db_path.is_file()
             && brain_dir.join("CONSTITUTION.md").is_file()
             && initialized_brain_dirs()
                 .lock()
                 .is_ok_and(|g| g.contains(brain_dir));
-        if already_init {
+        if already_init_in_ram {
+            return Ok(Self {
+                brain_dir: brain_dir.to_path_buf(),
+                db_path,
+                readonly: false,
+            });
+        }
+        let (_, expected_stamp) = compute_fts5_corpus_stamp(None);
+        if Self::is_cold_disk_ready(brain_dir, &db_path, &expected_stamp) {
+            if let Ok(mut guard) = initialized_brain_dirs().lock() {
+                guard.insert(brain_dir.to_path_buf());
+            }
+            if let Ok(mut map) = indexed_brain_stamps().lock() {
+                map.insert(brain_dir.to_path_buf(), expected_stamp);
+            }
             return Ok(Self {
                 brain_dir: brain_dir.to_path_buf(),
                 db_path,
@@ -491,10 +646,47 @@ impl SumiAgentMemoryStore {
     /// `CONSTITUTION.md`, `TRADER_PROFILE.md`, `steering/*.md`, `skills/canonical/*/SKILL.md`, and
     /// `skills/learned/`. If `docs_root` is provided (or discoverable), indexes `docs/qmv_research/` into `FTS5`.
     pub fn open(brain_dir: &Path, docs_root: Option<&Path>) -> MemoryResult<Self> {
+        let db_path = brain_dir.join("sumi_agent_memory.sqlite");
+        if docs_root.is_none() {
+            let (_, expected_stamp) = compute_fts5_corpus_stamp(None);
+            if Self::is_cold_disk_ready(brain_dir, &db_path, &expected_stamp) {
+                if let Ok(mut guard) = initialized_brain_dirs().lock() {
+                    guard.insert(brain_dir.to_path_buf());
+                }
+                if let Ok(mut map) = indexed_brain_stamps().lock() {
+                    map.insert(brain_dir.to_path_buf(), expected_stamp);
+                }
+                return Ok(Self {
+                    brain_dir: brain_dir.to_path_buf(),
+                    db_path,
+                    readonly: false,
+                });
+            }
+        }
+
         static BRAIN_INIT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _init_guard = BRAIN_INIT_MUTEX
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Double-checked fast exit for concurrent startup threads that queued behind the first
+        // initializer on a cold upgrade / first launch!
+        if docs_root.is_none() {
+            let (_, expected_stamp) = compute_fts5_corpus_stamp(None);
+            if Self::is_cold_disk_ready(brain_dir, &db_path, &expected_stamp) {
+                if let Ok(mut guard) = initialized_brain_dirs().lock() {
+                    guard.insert(brain_dir.to_path_buf());
+                }
+                if let Ok(mut map) = indexed_brain_stamps().lock() {
+                    map.insert(brain_dir.to_path_buf(), expected_stamp);
+                }
+                return Ok(Self {
+                    brain_dir: brain_dir.to_path_buf(),
+                    db_path,
+                    readonly: false,
+                });
+            }
+        }
 
         fs::create_dir_all(brain_dir)?;
         fs::create_dir_all(brain_dir.join("steering"))?;
@@ -505,16 +697,7 @@ impl SumiAgentMemoryStore {
         // Materialize byte-stable CONSTITUTION.md, guides & embedded canonical skills
         write_if_changed(&brain_dir.join("CONSTITUTION.md"), EMBEDDED_CONSTITUTION_MD)?;
         let profile_path = brain_dir.join("TRADER_PROFILE.md");
-        let should_write_profile = match fs::read_to_string(&profile_path) {
-            Ok(existing) => {
-                !existing.contains("Sumi v4.3.1")
-                    && (sha256_str(&existing).starts_with("130c6acfdb1b3b3a")
-                        || existing.contains("(TRADER_PROFILE.md — Sumi v4.0)")
-                        || existing.contains("Sumi v3."))
-            }
-            Err(_) => true,
-        };
-        if should_write_profile {
+        if profile_needs_template_upgrade(&profile_path) {
             write_if_changed(&profile_path, EMBEDDED_TRADER_PROFILE_MD)?;
         }
         for (fname, body) in EMBEDDED_STEERING_DOCS {
@@ -595,6 +778,16 @@ impl SumiAgentMemoryStore {
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         let _ = conn.pragma_update(None, "foreign_keys", "ON");
         Ok(conn)
+    }
+
+    /// Fast read-only connection skipping `PRAGMA journal_mode = WAL` lock negotiation on hot read paths.
+    pub(crate) fn connect_read(&self) -> MemoryResult<Connection> {
+        if (self.readonly || self.db_path.is_file())
+            && let Ok(conn) = sumi_data::open_sqlite_readonly_zero_mutation(&self.db_path, 5_000)
+        {
+            return Ok(conn);
+        }
+        self.connect()
     }
 
     fn init_schema(&self) -> MemoryResult<()> {
@@ -784,25 +977,29 @@ impl SumiAgentMemoryStore {
     }
 
     fn ensure_knowledge_indexed(&self, docs_root: Option<&Path>) -> MemoryResult<()> {
-        static INDEXED: std::sync::LazyLock<
-            std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
-        > = std::sync::LazyLock::new(Default::default);
-
-        let resolved_root = docs_root
-            .map(Path::to_path_buf)
-            .filter(|p| p.is_dir())
-            .or_else(default_qmv_research_docs_dir);
-        let stamp = resolved_root.as_deref().map_or(0, tree_mtime_stamp);
+        let (resolved_root, stamp) = compute_fts5_corpus_stamp(docs_root);
         let conn = self.connect()?;
         let existing_cnt: i64 =
             conn.query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))?;
         drop(conn);
-        {
-            let map = INDEXED.lock().unwrap_or_else(|p| p.into_inner());
-            if existing_cnt > 0
-                && map.get(&self.brain_dir) == Some(&stamp)
-                && self.db_path.is_file()
+        if existing_cnt > 0 && self.db_path.is_file() {
             {
+                let map = indexed_brain_stamps()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if map.get(&self.brain_dir).is_some_and(|s| s == &stamp) {
+                    return Ok(());
+                }
+            }
+            if docs_root.is_none()
+                && let Ok(disk_stamp) =
+                    fs::read_to_string(self.brain_dir.join(FTS5_CORPUS_STAMP_FILE))
+                && disk_stamp.trim() == stamp
+            {
+                indexed_brain_stamps()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(self.brain_dir.clone(), stamp);
                 return Ok(());
             }
         }
@@ -848,7 +1045,10 @@ impl SumiAgentMemoryStore {
         if let Some(root) = resolved_root {
             self.reindex_qmv_research_dir(&root)?;
         }
-        INDEXED
+        if docs_root.is_none() {
+            let _ = write_if_changed(&self.brain_dir.join(FTS5_CORPUS_STAMP_FILE), &stamp);
+        }
+        indexed_brain_stamps()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(self.brain_dir.clone(), stamp);
@@ -3270,5 +3470,83 @@ mod tests {
             );
         }
         check_constitution_compliance(EMBEDDED_CONSTITUTION_MD).unwrap();
+    }
+
+    #[test]
+    fn v433_persistent_fts5_corpus_stamp_delivers_sub_50ms_true_cold_process_boot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain");
+
+        // Initial seed materializes schema, files, FTS5 corpus, and `.fts5_corpus_stamp`.
+        let seeded = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        assert!(brain_dir.join(FTS5_CORPUS_STAMP_FILE).is_file());
+        drop(seeded);
+
+        // Simulate a brand-new cold OS process start (RAM caches for `brain_dir` completely cleared!).
+        SumiAgentMemoryStore::evict_process_ram_caches_for_dir(&brain_dir);
+        let t0 = std::time::Instant::now();
+        let cold_fast = SumiAgentMemoryStore::open_fast_if_initialized(&brain_dir).unwrap();
+        let shield = cold_fast
+            .evaluate_personal_holding_shield(None, "2026-12-24")
+            .unwrap();
+        let chat = cold_fast
+            .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 50)
+            .unwrap();
+        let skills = cold_fast.list_skills_compact().unwrap();
+        let cold_fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(!shield.synced);
+        assert!(chat.is_empty());
+        assert_eq!(skills.len(), 14);
+        assert!(
+            cold_fast_ms < 50.0,
+            "True cold-process fast-open + startup reads took {cold_fast_ms:.2}ms (must be < 50ms)"
+        );
+
+        // Also verify `SumiAgentMemoryStore::open` itself exits `ensure_knowledge_indexed` in < 50ms
+        // on a cold process when `.fts5_corpus_stamp` matches on disk.
+        SumiAgentMemoryStore::evict_process_ram_caches_for_dir(&brain_dir);
+        let t1 = std::time::Instant::now();
+        let cold_open = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let cold_open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            cold_open_ms < 50.0,
+            "Cold `SumiAgentMemoryStore::open` with matching `.fts5_corpus_stamp` took {cold_open_ms:.2}ms (must be < 50ms)"
+        );
+        assert!(
+            !cold_open
+                .search_knowledge("Quy trình 15 phút", Some("guide"), 3)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Concurrent 5-thread first-upgrade storm (missing `.fts5_corpus_stamp` + cleared RAM caches)
+        // must coalesce cleanly behind the double-checked `BRAIN_INIT_MUTEX` guard!
+        let _ = fs::remove_file(brain_dir.join(FTS5_CORPUS_STAMP_FILE));
+        SumiAgentMemoryStore::evict_process_ram_caches_for_dir(&brain_dir);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..5 {
+                let dir_cl = brain_dir.clone();
+                handles.push(scope.spawn(move || {
+                    let st = SumiAgentMemoryStore::open_fast_if_initialized(&dir_cl).unwrap();
+                    assert_eq!(st.list_skills_compact().unwrap().len(), 14);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert!(brain_dir.join(FTS5_CORPUS_STAMP_FILE).is_file());
+
+        // `tree_corpus_stamp` includes total byte count so same-count edits always rotate the stamp.
+        let docs_dir = tmp.path().join("custom_docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let doc_a = docs_dir.join("a.md");
+        fs::write(&doc_a, "# Alpha\nShort").unwrap();
+        let (_, stamp_a) = compute_fts5_corpus_stamp(Some(&docs_dir));
+        fs::write(&doc_a, "# Alpha\nMuch longer updated markdown content").unwrap();
+        let (_, stamp_b) = compute_fts5_corpus_stamp(Some(&docs_dir));
+        assert_ne!(stamp_a, stamp_b);
     }
 }

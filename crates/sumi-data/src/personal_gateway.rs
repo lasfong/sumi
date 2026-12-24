@@ -1708,30 +1708,63 @@ pub fn resolve_and_stitch_migrated_vn_symbol(
         let Ok(sym_k) = SymbolKey::new(ex, &bare) else {
             continue;
         };
-        let bars = st
-            .query_bars(
-                &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Splits),
-                BarQueryMode::Init,
-                5_000,
-            )
+        let meta_opt = st
+            .series_meta(&SeriesKey::new(&sym_k, Interval::D1, Adjustment::Splits))
             .ok()
-            .filter(|p| !p.bars.is_empty())
+            .flatten()
+            .filter(|m| m.bar_count > 0)
             .or_else(|| {
-                st.query_bars(
-                    &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Unadjusted),
+                st.series_meta(&SeriesKey::new(
+                    &sym_k,
+                    Interval::D1,
+                    Adjustment::Unadjusted,
+                ))
+                .ok()
+                .flatten()
+                .filter(|m| m.bar_count > 0)
+            });
+        if let Some(meta) = meta_opt {
+            let rank = (
+                meta.latest_ms,
+                u8::from(ex == fallback_ex),
+                meta.bar_count.min(5_000),
+            );
+            if best_rank.is_none_or(|cur| rank > cur) {
+                best_rank = Some(rank);
+                best_ex = ex;
+            }
+        }
+    }
+    if best_rank.is_none() {
+        for ex in ["HOSE", "HNX", "UPCOM"] {
+            let Ok(sym_k) = SymbolKey::new(ex, &bare) else {
+                continue;
+            };
+            let bars = st
+                .query_bars(
+                    &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Splits),
                     BarQueryMode::Init,
                     5_000,
                 )
                 .ok()
                 .filter(|p| !p.bars.is_empty())
-            })
-            .map(|p| p.bars)
-            .unwrap_or_default();
-        if let Some(last_bar) = bars.last() {
-            let rank = (last_bar.timestamp, u8::from(ex == fallback_ex), bars.len());
-            if best_rank.is_none_or(|cur| rank > cur) {
-                best_rank = Some(rank);
-                best_ex = ex;
+                .or_else(|| {
+                    st.query_bars(
+                        &SeriesKey::new(&sym_k, Interval::D1, Adjustment::Unadjusted),
+                        BarQueryMode::Init,
+                        5_000,
+                    )
+                    .ok()
+                    .filter(|p| !p.bars.is_empty())
+                })
+                .map(|p| p.bars)
+                .unwrap_or_default();
+            if let Some(last_bar) = bars.last() {
+                let rank = (last_bar.timestamp, u8::from(ex == fallback_ex), bars.len());
+                if best_rank.is_none_or(|cur| rank > cur) {
+                    best_rank = Some(rank);
+                    best_ex = ex;
+                }
             }
         }
     }

@@ -239,6 +239,90 @@ fn invalidate_forensics_ram_cache_for_db(db_path: &std::path::Path) {
     }
 }
 
+const HOLDING_SHIELD_CACHE_FILE: &str = ".holding_shield_cache_v1.json";
+const HOLDING_SHIELD_CACHE_MAX_ENTRIES: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct HoldingShieldDiskCacheV1 {
+    entries: Vec<(String, RealPortfolioShieldReportDto)>,
+}
+
+type HoldingShieldRamCacheMap =
+    std::collections::HashMap<(String, String), RealPortfolioShieldReportDto>;
+
+fn holding_shield_ram_cache() -> &'static std::sync::Mutex<HoldingShieldRamCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HoldingShieldRamCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn invalidate_holding_shield_cache_for_db(db_path: &std::path::Path, brain_dir: &std::path::Path) {
+    let key_prefix = db_path.display().to_string();
+    if let Ok(mut guard) = holding_shield_ram_cache().lock() {
+        guard.retain(|(p, _), _| p != &key_prefix);
+    }
+    let _ = std::fs::remove_file(brain_dir.join(HOLDING_SHIELD_CACHE_FILE));
+}
+
+fn sqlite_header_and_wal_fingerprint(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "missing".to_owned();
+    };
+    let (len, mtime_ns) = f
+        .metadata()
+        .ok()
+        .map(|md| {
+            let mt = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            (md.len(), mt)
+        })
+        .unwrap_or((0, 0));
+    let mut hdr = [0u8; 100];
+    let n_hdr = f.read(&mut hdr).unwrap_or(0);
+    let (chg_cnt, ver_valid) = if n_hdr >= 96 {
+        (
+            u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+            u32::from_be_bytes([hdr[92], hdr[93], hdr[94], hdr[95]]),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_os);
+    let wal_part = if let Ok(mut wf) = std::fs::File::open(&wal_path) {
+        let (wlen, wmtime) = wf
+            .metadata()
+            .ok()
+            .map(|md| {
+                let mt = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0u128, |d| d.as_nanos());
+                (md.len(), mt)
+            })
+            .unwrap_or((0, 0));
+        let mut tail = [0u8; 32];
+        let n_tail = if wlen > 0 && wf.seek(SeekFrom::Start(wlen.saturating_sub(32))).is_ok() {
+            wf.read(&mut tail).unwrap_or(0)
+        } else {
+            0
+        };
+        format!("{wlen}:{wmtime}:{}", hex::encode(&tail[..n_tail]))
+    } else {
+        "nowal".to_owned()
+    };
+
+    format!("{len}:{mtime_ns}:{chg_cnt}:{ver_valid}:{wal_part}")
+}
+
 #[derive(Debug, Clone)]
 struct CachedPretradeSymbolTech {
     vni_gearbox_max_slots: Option<u8>,
@@ -452,7 +536,7 @@ impl SumiAgentMemoryStore {
     pub fn last_synced_personal_meta(
         &self,
     ) -> MemoryResult<(Option<String>, Option<String>, usize)> {
-        let conn = self.connect()?;
+        let conn = self.connect_read()?;
         let rev: Option<String> = if sqlite_table_exists(&conn, "real_portfolio_workspace_state")? {
             conn.query_row(
                 "SELECT workspace_revision FROM real_portfolio_workspace_state WHERE id = 1",
@@ -622,6 +706,7 @@ impl SumiAgentMemoryStore {
         }
         tx.commit()?;
         invalidate_forensics_ram_cache_for_db(self.db_path());
+        invalidate_holding_shield_cache_for_db(self.db_path(), &self.brain_dir);
 
         Ok(PersonalPortfolioSyncSummaryDto {
             workspace_revision: ws.workspace_revision.clone(),
@@ -754,6 +839,130 @@ impl SumiAgentMemoryStore {
     /// projecting each open holding's `Engine A` average cost onto `Medio Keylevel` & `SMA20/SMA50`
     /// via the Unified Read-Only Portfolio Resolver (`0` `personal:write`, Guardrail #6 & Spec §6.2).
     pub fn evaluate_personal_holding_shield(
+        &self,
+        market_store: Option<&SqliteMarketStore>,
+        as_of: &str,
+    ) -> MemoryResult<RealPortfolioShieldReportDto> {
+        let cache_key = self.build_holding_shield_cache_key(market_store, as_of)?;
+        let db_key = self.db_path().display().to_string();
+        if let Ok(guard) = holding_shield_ram_cache().lock()
+            && let Some(hit) = guard.get(&(db_key.clone(), cache_key.clone()))
+        {
+            return Ok(hit.clone());
+        }
+        let disk_cache_path = self.brain_dir.join(HOLDING_SHIELD_CACHE_FILE);
+        if let Ok(raw) = std::fs::read_to_string(&disk_cache_path)
+            && let Ok(parsed) = serde_json::from_str::<HoldingShieldDiskCacheV1>(&raw)
+            && let Some((_, hit)) = parsed.entries.into_iter().find(|(k, _)| k == &cache_key)
+        {
+            if let Ok(mut guard) = holding_shield_ram_cache().lock() {
+                if guard.len() >= 128 {
+                    guard.clear();
+                }
+                guard.insert((db_key, cache_key), hit.clone());
+            }
+            return Ok(hit);
+        }
+
+        let computed = self.evaluate_personal_holding_shield_uncached(market_store, as_of)?;
+
+        if let Ok(mut guard) = holding_shield_ram_cache().lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert((db_key, cache_key.clone()), computed.clone());
+        }
+        if !self.readonly && self.brain_dir.is_dir() {
+            let mut disk = std::fs::read_to_string(&disk_cache_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<HoldingShieldDiskCacheV1>(&s).ok())
+                .unwrap_or_default();
+            disk.entries.retain(|(k, _)| k != &cache_key);
+            disk.entries.insert(0, (cache_key, computed.clone()));
+            if disk.entries.len() > HOLDING_SHIELD_CACHE_MAX_ENTRIES {
+                disk.entries.truncate(HOLDING_SHIELD_CACHE_MAX_ENTRIES);
+            }
+            if let Ok(serialized) = serde_json::to_string(&disk) {
+                let _ = crate::write_if_changed(&disk_cache_path, &serialized);
+            }
+        }
+        Ok(computed)
+    }
+
+    fn build_holding_shield_cache_key(
+        &self,
+        market_store: Option<&SqliteMarketStore>,
+        as_of: &str,
+    ) -> MemoryResult<String> {
+        let conn = self.connect_read()?;
+        let ws_stamp = if sqlite_table_exists(&conn, "real_portfolio_workspace_state")? {
+            let row: Option<(String, String, i64, String)> = conn
+                .query_row(
+                    "SELECT workspace_revision, as_of, synced_at_ms, workspace_json
+                     FROM real_portfolio_workspace_state WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            match row {
+                Some((rev, dt, ts, json)) => {
+                    format!("{rev}:{dt}:{ts}:{}", crate::sha256_str(&json))
+                }
+                None => "empty".to_owned(),
+            }
+        } else {
+            "notbl".to_owned()
+        };
+        let tx_stamp = if sqlite_table_exists(&conn, "real_broker_transactions")? {
+            let (cnt, qsum, gsum, max_ts, max_dt): (i64, f64, f64, i64, String) = conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(quantity), 0.0),
+                        COALESCE(SUM(gross_amount_vnd), 0.0),
+                        COALESCE(MAX(synced_at_ms), 0),
+                        COALESCE(MAX(trade_date), '')
+                 FROM real_broker_transactions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            format!("{cnt}:{qsum:.4}:{gsum:.2}:{max_ts}:{max_dt}")
+        } else {
+            "0".to_owned()
+        };
+        let div_stamp = if sqlite_table_exists(&conn, "real_broker_dividends")? {
+            let (cnt, ssum, csum, max_ts, max_dt): (i64, f64, f64, i64, String) = conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(stock_shares), 0.0),
+                        COALESCE(SUM(cash_vnd), 0.0),
+                        COALESCE(MAX(synced_at_ms), 0),
+                        COALESCE(MAX(ex_or_pay_date), '')
+                 FROM real_broker_dividends",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            format!("{cnt}:{ssum:.4}:{csum:.2}:{max_ts}:{max_dt}")
+        } else {
+            "0".to_owned()
+        };
+        let mkt_stamp = match market_store {
+            Some(st) => {
+                let cutoff_ms = parse_iso_ymd_days(as_of)
+                    .map(|(_, _, _, d)| d.saturating_add(2).saturating_mul(86_400_000));
+                let d1_wm = st.d1_candles_watermark_as_of(cutoff_ms).unwrap_or_default();
+                let bctc_wm = st.pit_bctc_watermark_as_of(cutoff_ms).unwrap_or_default();
+                format!("d1={d1_wm}|bctc={bctc_wm}")
+            }
+            None => "no_mkt".to_owned(),
+        };
+        let ymk_stamp = resolve_companion_yumeko_bridge_for_memory_db(self.db_path()).map_or_else(
+            || "no_ymk".to_owned(),
+            |b| sqlite_header_and_wal_fingerprint(b.sqlite_path()),
+        );
+        Ok(format!(
+            "v433_shield_v1|as_of={as_of}|ws={ws_stamp}|tx={tx_stamp}|div={div_stamp}|mkt={mkt_stamp}|ymk={ymk_stamp}"
+        ))
+    }
+
+    fn evaluate_personal_holding_shield_uncached(
         &self,
         market_store: Option<&SqliteMarketStore>,
         as_of: &str,
@@ -1179,7 +1388,7 @@ impl SumiAgentMemoryStore {
                         let arc = std::sync::Arc::new(parsed);
                         if can_ram_cache && let Ok(mut guard) = forensics_report_ram_cache().lock()
                         {
-                            if guard.len() >= 16 {
+                            if guard.len() >= 128 {
                                 guard.clear();
                             }
                             guard.insert(ram_k, std::sync::Arc::clone(&arc));
@@ -1234,7 +1443,7 @@ impl SumiAgentMemoryStore {
                             if can_ram_cache
                                 && let Ok(mut guard) = forensics_report_ram_cache().lock()
                             {
-                                if guard.len() >= 16 {
+                                if guard.len() >= 128 {
                                     guard.clear();
                                 }
                                 guard.insert(ram_k, std::sync::Arc::clone(&arc));
@@ -1572,7 +1781,7 @@ impl SumiAgentMemoryStore {
                 && can_ram_cache
                 && let Ok(mut guard) = forensics_report_ram_cache().lock()
             {
-                if guard.len() >= 16 {
+                if guard.len() >= 128 {
                     guard.clear();
                 }
                 guard.insert(
@@ -1583,7 +1792,7 @@ impl SumiAgentMemoryStore {
         } else if let Some(tk) = transient_ram_key
             && let Ok(mut guard) = forensics_report_ram_cache().lock()
         {
-            if guard.len() >= 16 {
+            if guard.len() >= 128 {
                 guard.clear();
             }
             guard.insert(tk, std::sync::Arc::clone(&report_arc));
@@ -2084,7 +2293,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
             if let Some(tk) = tech_cache_key
                 && let Ok(mut guard) = pretrade_symbol_tech_cache().lock()
             {
-                if guard.len() >= 32 {
+                if guard.len() >= 128 {
                     guard.clear();
                 }
                 guard.insert(tk, std::sync::Arc::clone(&arc));
@@ -2734,14 +2943,54 @@ fn build_holding_shield_item_with_vni(
 
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+        let cutoff_end_ms = if cutoff_days == i64::MAX {
+            i64::MAX
+        } else {
+            // End of ICT day (`UTC+7`) in Unix milliseconds (+1 day slack; filtered strictly by `candle_ict_civil_days <= cutoff_days` below)
+            cutoff_days.saturating_add(2).saturating_mul(86_400_000)
+        };
         let resolved_latest = resolve_and_stitch_migrated_vn_symbol(&h.symbol, Some(st));
-        let mut splits_bars =
-            query_stitched_d1_bars_readonly(st, &resolved_latest, Adjustment::Splits, 5_000);
+        let has_legacy_exchange_bars = ["HOSE", "HNX", "UPCOM"].into_iter().any(|ex| {
+            ex != resolved_latest.exchange
+                && SymbolKey::new(ex, &resolved_latest.symbol)
+                    .ok()
+                    .and_then(|sk| {
+                        st.series_meta(&sumi_data::SeriesKey::new(
+                            &sk,
+                            Interval::D1,
+                            Adjustment::Splits,
+                        ))
+                        .ok()
+                        .flatten()
+                    })
+                    .is_some_and(|m| m.bar_count > 0)
+        });
+
+        let query_d1_window = |sk: &SymbolKey, adj: Adjustment| -> Vec<sumi_data::OhlcvBar> {
+            if has_legacy_exchange_bars {
+                return query_stitched_d1_bars_readonly(st, sk, adj, 5_000);
+            }
+            let qmode = if cutoff_end_ms == i64::MAX {
+                sumi_data::BarQueryMode::Init
+            } else {
+                sumi_data::BarQueryMode::Forward {
+                    before_ms: cutoff_end_ms,
+                }
+            };
+            st.query_bars(
+                &sumi_data::SeriesKey::new(sk, Interval::D1, adj),
+                qmode,
+                420,
+            )
+            .map(|p| p.bars)
+            .unwrap_or_default()
+        };
+
+        let mut splits_bars = query_d1_window(&resolved_latest, Adjustment::Splits);
         let sym_key = if !splits_bars.is_empty() {
             resolved_latest
         } else if let Ok(parsed_hint) = SymbolKey::parse(&h.canonical_ticker) {
-            splits_bars =
-                query_stitched_d1_bars_readonly(st, &parsed_hint, Adjustment::Splits, 5_000);
+            splits_bars = query_d1_window(&parsed_hint, Adjustment::Splits);
             parsed_hint
         } else {
             resolved_latest
@@ -2754,12 +3003,11 @@ fn build_holding_shield_item_with_vni(
         if splits.len() > 400 {
             splits = splits.split_off(splits.len() - 400);
         }
-        let mut unadj: Vec<_> =
-            query_stitched_d1_bars_readonly(st, &sym_key, Adjustment::Unadjusted, 5_000)
-                .into_iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
-                .collect();
+        let mut unadj: Vec<_> = query_d1_window(&sym_key, Adjustment::Unadjusted)
+            .into_iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .filter(|c| candle_ict_civil_days(c.timestamp) <= cutoff_days)
+            .collect();
         if unadj.len() > 400 {
             unadj = unadj.split_off(unadj.len() - 400);
         }
@@ -3091,6 +3339,44 @@ fn build_holding_shield_item_with_vni(
     }
 }
 
+fn resolve_single_symbol_sector_fast(
+    market_store: Option<&SqliteMarketStore>,
+    symbol: &str,
+) -> sumi_core::scanner::QmvSector {
+    let sym_up = symbol
+        .split(':')
+        .next_back()
+        .unwrap_or(symbol)
+        .trim()
+        .to_ascii_uppercase();
+    if let Some(p) = sumi_core::scanner::lookup_qmv_profile(&sym_up) {
+        return p.sector;
+    }
+    if let Some(st) = market_store {
+        for ex in ["HOSE", "HNX", "UPCOM"] {
+            if let Ok(sk) = SymbolKey::new(ex, &sym_up)
+                && let Ok(Some((meta, _))) = st.get_symbol(&sk)
+            {
+                if let Some(sec) = meta
+                    .qmv_sector
+                    .as_deref()
+                    .and_then(sumi_core::scanner::QmvSector::parse_str)
+                {
+                    return sec;
+                }
+                if let Some((_, sec)) = sumi_core::scanner::map_icb_to_qmv_sector(
+                    meta.icb_code.as_deref(),
+                    meta.icb_name.as_deref(),
+                ) {
+                    return sec;
+                }
+                break;
+            }
+        }
+    }
+    sumi_core::scanner::resolve_vn_sector_and_group(&sym_up).1
+}
+
 fn infer_fallback_bctc_game_basket(
     symbol: &str,
     sleeve_style: Option<&str>,
@@ -3108,8 +3394,7 @@ fn infer_fallback_bctc_game_basket(
     {
         return "heavy_accrual_debt_wrap".to_owned();
     }
-    let (_, sector) =
-        sumi_data::PitUniverseTierCache::global().resolve_symbol_sector(market_store, symbol, None);
+    let sector = resolve_single_symbol_sector_fast(market_store, symbol);
     if matches!(
         sector,
         sumi_core::scanner::QmvSector::Brokerage
@@ -5868,6 +6153,132 @@ mod tests {
         assert_ne!(
             wm_after_bctc, wm_after_same_day_eod,
             "sync-pit-bctc upsert MUST invalidate pretrade_symbol_tech_cache watermark!"
+        );
+    }
+
+    #[test]
+    fn v433_cold_process_holding_shield_disk_cache_hits_and_invalidates_on_eod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain");
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let mkt = SqliteMarketStore::open_in_memory().unwrap();
+
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap();
+        let d_1222 = days_from_civil(2026, 12, 22);
+        let d_1223 = days_from_civil(2026, 12, 23);
+        let seed_bars = vec![
+            OhlcvBar::new(
+                d_1222 * 86_400_000,
+                129_000.0,
+                131_000.0,
+                128_500.0,
+                130_000.0,
+                1_500_000.0,
+            ),
+            OhlcvBar::new(
+                d_1223 * 86_400_000,
+                130_000.0,
+                133_000.0,
+                129_500.0,
+                132_000.0,
+                1_700_000.0,
+            ),
+        ];
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, adj),
+                &seed_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        let mut ws = sample_workspace("rev_v433_1");
+        ws.as_of = "2026-12-22".to_owned();
+        ws.nav_vnd = 230_000_000.0;
+        ws.cash_vnd = 100_000_000.0;
+        ws.market_value_vnd = 130_000_000.0;
+        ws.holdings = vec![RealHoldingItemDto {
+            symbol: "FPT".to_owned(),
+            canonical_ticker: "HOSE:FPT".to_owned(),
+            instrument_kind: sumi_data::classify_vn_personal_instrument("FPT"),
+            state: "open".to_owned(),
+            quantity: 1_000.0,
+            sellable_qty: Some(1_000.0),
+            locked_t2_qty: Some(0.0),
+            avg_cost_vnd: 120_000.0,
+            cost_basis_vnd: 120_000_000.0,
+            market_price_vnd: 130_000.0,
+            market_value_vnd: 130_000_000.0,
+            unrealized_pnl_vnd: Some(10_000_000.0),
+            unrealized_pnl_pct: Some(8.333_333),
+            realized_pnl_vnd: None,
+            nav_weight_pct: Some(56.52),
+        }];
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        let first = mem
+            .evaluate_personal_holding_shield(Some(&mkt), "2026-12-23")
+            .unwrap();
+        assert!((first.holdings[0].market_price_vnd - 132_000.0).abs() < 1e-6);
+        assert!(brain_dir.join(HOLDING_SHIELD_CACHE_FILE).is_file());
+
+        // Simulate a cold OS process restart by evicting both RAM caches:
+        SumiAgentMemoryStore::evict_process_ram_caches_for_dir(&brain_dir);
+        holding_shield_ram_cache().lock().unwrap().clear();
+
+        let t0 = std::time::Instant::now();
+        let cold_mem = SumiAgentMemoryStore::open_fast_if_initialized(&brain_dir).unwrap();
+        let cached = cold_mem
+            .evaluate_personal_holding_shield(Some(&mkt), "2026-12-23")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 25,
+            "Cold-process open_fast + holding_shield disk cache hit must finish < 25ms, took {:?}",
+            elapsed
+        );
+        assert_eq!(
+            cached.holdings[0].market_price_vnd,
+            first.holdings[0].market_price_vnd
+        );
+
+        // New 1D bar (or same-day EOD close update) MUST automatically invalidate the cache:
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let eod_bar = OhlcvBar::new(
+            d_1223 * 86_400_000,
+            130_000.0,
+            141_000.0,
+            129_500.0,
+            140_000.0,
+            2_100_000.0,
+        );
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, adj),
+                &[eod_bar],
+                "eod_1505",
+                Some(false),
+            )
+            .unwrap();
+        }
+        let refreshed = cold_mem
+            .evaluate_personal_holding_shield(Some(&mkt), "2026-12-23")
+            .unwrap();
+        assert!(
+            (refreshed.holdings[0].market_price_vnd - 140_000.0).abs() < 1e-6,
+            "Same-day EOD bar update must bust holding_shield cache and reprice FPT to 140,000đ, got {}",
+            refreshed.holdings[0].market_price_vnd
         );
     }
 }

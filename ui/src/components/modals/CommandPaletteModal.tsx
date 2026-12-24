@@ -18,6 +18,8 @@ import {
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { GridLayoutKind, IntervalKey, SymbolSearchResult } from '../../types/market'
+import { SUMI_WORKSTATION_VERSION } from '../../utils/platform'
+import { matchesViQuery } from '../../utils/vnMarket'
 
 export interface PaletteCommandItem {
   id: string
@@ -30,14 +32,10 @@ export interface PaletteCommandItem {
 }
 
 export function filterPaletteCommands(items: PaletteCommandItem[], rawQuery: string): PaletteCommandItem[] {
-  const q = rawQuery.replace(/^>\s*/, '').trim().toLowerCase()
+  const q = rawQuery.replace(/^>\s*/, '').trim()
   if (!q) return items
-  return items.filter(
-    (item) =>
-      item.title.toLowerCase().includes(q) ||
-      item.subtitle.toLowerCase().includes(q) ||
-      item.category.toLowerCase().includes(q) ||
-      item.keywords.toLowerCase().includes(q),
+  return items.filter((item) =>
+    matchesViQuery(q, item.title, item.subtitle, item.category, item.keywords),
   )
 }
 
@@ -64,8 +62,11 @@ export const CommandPaletteModal: React.FC = () => {
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
   const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
+  const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
+  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
 
   const dialogRef = useRef<HTMLDialogElement | null>(null)
+  const backdropPointerDownOutsideRef = useRef<boolean>(false)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [query, setQuery] = useState('')
   const [symbolHits, setSymbolHits] = useState<SymbolSearchResult[]>([])
@@ -208,45 +209,138 @@ export const CommandPaletteModal: React.FC = () => {
       {
         id: 'cmd-trade-planner',
         category: 'Thực thi',
-        title: 'Mở Kế hoạch Lệnh (Trade Planner · Lô 100 / R:R)',
-        subtitle: 'Tính khối lượng rủi ro chuẩn sàn VN & gửi thẳng Paper Broker',
-        keywords: 'trade planner ke hoach lenh risk rr lot',
+        title: 'Mở Kế hoạch Lệnh & Đi Vốn (Trade Planner · Lô 100 / R:R)',
+        subtitle: 'Tính khối lượng 1 Slot 12.5% NAV chuẩn sàn VN & gửi thẳng Paper Broker',
+        keywords: 'trade planner ke hoach lenh ke hoach di von quan tri rui ro slot 12.5 risk rr lot sl tp',
         run: () => {
           close()
           openTradePlanner()
         },
       },
       {
-        id: 'cmd-screener',
-        category: 'Bộ lọc',
-        title: 'Mở Bộ lọc Cổ phiếu 2.0 (MTF 1W/1D/1H + DN01 + QMV)',
-        subtitle: 'Lọc đa khung giờ và lưu bộ lọc tùy chỉnh',
-        keywords: 'screener bo loc co phieu mtf',
+        id: 'cmd-paper-broker',
+        category: 'Thực thi',
+        title: 'Mở Sổ Giao Dịch Giả Lập (Paper Broker VN T+2)',
+        subtitle: 'Quản lý lệnh chờ LO/STOP, vị thế T+2 FIFO & nhật ký lệnh nháp',
+        keywords: 'paper broker gia lap t+2 so lenh nhap khop lenh',
         run: () => {
           close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('paper')
+        },
+      },
+      {
+        id: 'cmd-screener',
+        category: 'Bộ lọc',
+        title: 'Mở Bộ lọc Cổ phiếu QMV (MTF 1W/1D/1H + DN01 + BB v4.1)',
+        subtitle: 'Tầm soát toàn thị trường theo dòng tiền DT1/DT2 & Pháp y BCTC PIT',
+        keywords: 'screener bo loc co phieu qmv tam soat mtf',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
           setBottomDockTab('screener')
         },
       },
       {
         id: 'cmd-strategy',
         category: 'Kiểm định',
-        title: 'Mở Strategy Tester 2.0 (Backtest / WFO / Monte Carlo)',
+        title: 'Mở Kiểm Định Chiến Lược QMV (Backtest / WFO / Monte Carlo)',
         subtitle: 'Pyramiding, TP1 Scale-out, Bar Magnifier 1H, Heatmap Tháng',
-        keywords: 'backtest strategy wfo monte carlo kiem dinh',
+        keywords: 'backtest strategy wfo monte carlo kiem dinh chien luoc',
         run: () => {
           close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
           setBottomDockTab('strategy')
         },
       },
       {
         id: 'cmd-breadth',
         category: 'Thị trường',
-        title: 'Mở Độ rộng Thị trường & Sức mạnh Ngành (Breadth / RRG)',
+        title: 'Mở Độ rộng Thị trường & Bản Đồ Ngành (Breadth / RRG)',
         subtitle: 'A/D Line, McClellan, % > MA50/200 & Biểu đồ RRG 19 ngành',
-        keywords: 'breadth rrg do rong thi truong nganh',
+        keywords: 'breadth rrg ban do nganh do rong thi truong heatmap',
         run: () => {
           close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
           setBottomDockTab('breadth')
+        },
+      },
+      {
+        id: 'cmd-scorecard',
+        category: 'Kiểm định',
+        title: 'Mở Sổ Tiền Kiểm Hàng Ngày (Forward Shadow Scorecard SHA-256)',
+        subtitle: 'Niêm phong dự báo trước phiên & tự động chấm điểm T+3 / T+10 / T+20',
+        keywords: 'scorecard so tien kiem sha256 niem phong tien kiem',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('scorecard')
+        },
+      },
+      {
+        id: 'cmd-autonomous-16y',
+        category: 'Kiểm định',
+        title: 'Mở Đài Khảo Nghiệm Tự Hành 16 Năm (2010–2026 & Tờ Lệnh Sáng T+1)',
+        subtitle: 'Đường cong NAV 5 chu kỳ lịch sử VN, Bút toán giải trình & Tờ Lệnh T+1',
+        keywords: 'autonomous inspector dai khao nghiem 16 nam 16n to lenh sang t+1',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('autonomous')
+        },
+      },
+      {
+        id: 'cmd-watchlist-panel',
+        category: 'Biểu đồ',
+        title: 'Mở Danh Sách Mã Theo Dõi (Watchlist — Tách Biệt Danh Mục Thật)',
+        subtitle: 'Xem bảng báo giá trực tiếp, cờ màu và các nhóm danh mục theo dõi QMV',
+        keywords: 'watchlist theo doi danh sach ma bao gia',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setRightTab('watchlist')
+        },
+      },
+      {
+        id: 'cmd-alerts-panel',
+        category: 'Biểu đồ',
+        title: 'Mở Bảng Cảnh Báo Giá & Tín Hiệu Kỹ Thuật',
+        subtitle: 'Quản lý chuông cảnh báo mức giá, đường vẽ và nhật ký kích hoạt',
+        keywords: 'alerts canh bao gia chuong tin hieu',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setRightTab('alerts')
+        },
+      },
+      {
+        id: 'cmd-objects-panel',
+        category: 'Biểu đồ',
+        title: 'Mở Cây Nét Vẽ & Chỉ Báo Trên Biểu Đồ (Object Tree)',
+        subtitle: 'Ẩn/hiện, khóa hoặc xóa từng nét vẽ và lớp chỉ báo đang mở',
+        keywords: 'objects net ve cay doi tuong hinh ve object tree',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setRightTab('objects')
+        },
+      },
+      {
+        id: 'cmd-copilot-panel',
+        category: 'Biểu đồ',
+        title: 'Mở Bảng Chẩn Đoán Nhanh Co-Pilot (Phễu 2 Bước QMV × Medio × Nukida)',
+        subtitle: 'Hồ sơ Tính nết Cáo (Fox DNA), Gác cổng Deja-Vu & Phễu dòng tiền v4',
+        keywords: 'copilot chan doan nhanh fox dna pheu 2 buoc medio nukida',
+        run: () => {
+          close()
+          setUiMode('pro')
+          setRightTab('copilot')
         },
       },
       {
@@ -257,7 +351,32 @@ export const CommandPaletteModal: React.FC = () => {
         keywords: 'yumeko topdown vm01 hp01 dn01 dm01',
         run: () => {
           close()
+          setUiMode('pro')
           setRightTab('yumeko')
+        },
+      },
+      {
+        id: 'cmd-focus-ai-reader',
+        category: 'Bố cục',
+        title: 'Bật / Tắt Chế Độ 💬 Đọc Rộng Khung Chat Sumi Agent',
+        subtitle: 'Mở rộng khung đọc AI thoáng đãng trên cả Trang Đồng Hành & Chuyên Sâu',
+        shortcut: 'Alt+C',
+        keywords: 'focus ai doc rong chat sumi agent alt+c',
+        run: () => {
+          close()
+          toggleCompanionFocusAi()
+        },
+      },
+      {
+        id: 'cmd-zen-chart',
+        category: 'Bố cục',
+        title: 'Bật / Tắt Chế Độ 📈 Zen Chart (Tập Trung 100% Biểu Đồ Nến)',
+        subtitle: 'Thu gọn tạm thời các thanh bên & bảng dưới để soi nến toàn màn hình',
+        shortcut: 'Alt+Z',
+        keywords: 'zen chart toan man hinh tap trung bieu do alt+z',
+        run: () => {
+          close()
+          toggleZenChartMode()
         },
       },
       {
@@ -269,6 +388,7 @@ export const CommandPaletteModal: React.FC = () => {
         keywords: 'maximize zoom full pane phong to o bieu do',
         run: () => {
           close()
+          setUiMode('pro')
           toggleMaximizeSlot()
         },
       },
@@ -321,10 +441,11 @@ export const CommandPaletteModal: React.FC = () => {
         id: `cmd-layout-${ly.id}`,
         category: 'Bố cục',
         title: ly.label,
-        subtitle: `Chuyển lưới biểu đồ sang chế độ ${ly.id}`,
-        keywords: `layout grid bo cuc ${ly.id}`,
+        subtitle: `Chuyển lưới biểu đồ Chuyên Sâu sang chế độ ${ly.id}`,
+        keywords: `layout grid bo cuc luoi bieu do ${ly.id}`,
         run: () => {
           close()
+          setUiMode('pro')
           setGridLayout(ly.id)
         },
       })),
@@ -344,7 +465,22 @@ export const CommandPaletteModal: React.FC = () => {
     undoIndicatorChange,
     setActiveInterval,
     setGridLayout,
+    setUiMode,
+    setCompanionCard,
+    setHelpGuideModalOpen,
+    syncRealPortfolioNow,
+    setBottomDockOpen,
+    toggleCompanionFocusAi,
+    toggleZenChartMode,
   ])
+
+  useEffect(() => {
+    const dlg = dialogRef.current
+    if (!dlg) return
+    const onClose = () => setCommandPaletteOpen(false)
+    dlg.addEventListener('close', onClose)
+    return () => dlg.removeEventListener('close', onClose)
+  }, [setCommandPaletteOpen])
 
   useEffect(() => {
     const dlg = dialogRef.current
@@ -459,9 +595,47 @@ export const CommandPaletteModal: React.FC = () => {
         e.preventDefault()
         setCommandPaletteOpen(false)
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) setCommandPaletteOpen(false)
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault()
+          e.stopPropagation()
+          setCommandPaletteOpen(false)
+        }
       }}
+      onPointerDown={(e) => {
+        const dlg = dialogRef.current
+        if (!dlg || e.target !== dlg || (e.clientX === 0 && e.clientY === 0)) {
+          backdropPointerDownOutsideRef.current = false
+          return
+        }
+        const rect = dlg.getBoundingClientRect()
+        backdropPointerDownOutsideRef.current =
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+      }}
+      onPointerUp={(e) => {
+        const dlg = dialogRef.current
+        if (
+          backdropPointerDownOutsideRef.current &&
+          dlg &&
+          e.target === dlg &&
+          !(e.clientX === 0 && e.clientY === 0)
+        ) {
+          const rect = dlg.getBoundingClientRect()
+          if (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          ) {
+            setCommandPaletteOpen(false)
+          }
+        }
+        backdropPointerDownOutsideRef.current = false
+      }}
+      {...({ closedby: 'any' } as Record<string, string>)}
       className="tv-dialog p-0 rounded-lg shadow-2xl w-[620px] overflow-hidden backdrop:bg-black/60"
       style={{
         maxWidth: 'min(94vw, 620px)',
@@ -625,7 +799,7 @@ export const CommandPaletteModal: React.FC = () => {
           style={{ borderTop: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}
         >
           <span>Mẹo: Gõ &gt; để lọc riêng câu lệnh · ↑↓ di chuyển · Enter thực thi</span>
-          <span>Sumi v4.3.2 Command Palette</span>
+          <span>Sumi {SUMI_WORKSTATION_VERSION} Command Palette</span>
         </div>
       </div>
     </dialog>

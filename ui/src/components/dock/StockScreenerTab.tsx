@@ -1968,7 +1968,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               <span>🔒 Đang Thi Mù Dojo — Tạm Khóa Bảng Tầm Soát Chống Lộ Đề</span>
             </div>
             <p className="m-0 max-w-xl">
-              Bảng lọc 475 mã đang được ẩn tạm thời trong phiên Luyện Mù ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) để không tiết lộ tên mã thật hay phân ngành. Nhấn <strong>&ldquo;Lật Mở Mã Thật&rdquo;</strong> trên thanh Dojo để mở lại toàn bộ bảng tầm soát.
+              Bảng lọc {result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} đang được ẩn tạm thời trong phiên Luyện Mù ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) để không tiết lộ tên mã thật hay phân ngành. Nhấn <strong>&ldquo;Lật Mở Mã Thật&rdquo;</strong> trên thanh Dojo để mở lại toàn bộ bảng tầm soát.
             </p>
           </div>
         ) : (
@@ -1977,7 +1977,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{ borderCollapse: 'separate', borderSpacing: 0 }}
         >
           <caption id="screener-table-caption" className="sr-only-live">
-            Bảng lọc kỹ thuật chuẩn QMV (475 mã Việt Nam · Phân nhóm Ngành & Dòng tiền DT1/DT2/DT3)
+            Bảng lọc kỹ thuật chuẩn QMV ({result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} Việt Nam · Phân nhóm Ngành &amp; Dòng tiền DT1/DT2/DT3)
           </caption>
           <thead>
             <tr>
@@ -2023,7 +2023,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               <tr>
                 <td colSpan={hasYumekoPlugin ? 16 : 15} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
                   {scanning
-                    ? 'Đang quét 475 mã Việt Nam theo bộ tiêu chí QMV...'
+                    ? `Đang quét ${result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} Việt Nam theo bộ tiêu chí QMV...`
                     : 'Không có cổ phiếu nào khớp tổ hợp điều kiện hiện tại. Nhấn "Gỡ bộ lọc mặc định" để mở rộng.'}
                 </td>
               </tr>

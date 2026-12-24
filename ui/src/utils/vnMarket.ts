@@ -11,6 +11,27 @@ export type TimeframeVisibilityPreset = 'all' | 'intraday' | 'swing' | 'current'
 export const INTRADAY_INTERVALS: IntervalKey[] = ['1m', '5m', '15m', '30m', '1h', '4h']
 export const SWING_INTERVALS: IntervalKey[] = ['1D', '1W', '1M']
 
+const DAILY_AND_INTRADAY_VN_BAND_INTERVALS: ReadonlySet<IntervalKey> = new Set([
+  '1m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '4h',
+  '1D',
+])
+
+/**
+ * Daily statutory Vietnam fluctuation bands (`TRẦN / TC / SÀN` ±7%/±10%/±15%) apply only to
+ * `1D` and intraday intervals (`1m..4h`); suppress them on `1W` and `1M`.
+ */
+export function shouldShowDailyVnPriceBands(
+  interval: IntervalKey,
+  showVnBands: boolean,
+): boolean {
+  return Boolean(showVnBands && DAILY_AND_INTRADAY_VN_BAND_INTERVALS.has(interval))
+}
+
 /**
  * Returns true if `ticker` belongs to a Vietnamese exchange (`HOSE`, `HNX`, `UPCOM`).
  */
@@ -221,6 +242,41 @@ export function formatMistakeChipVi(rawCode: string): string {
   const clean = rawCode.trim()
   const prefix = clean.toUpperCase().slice(0, 3)
   return MISTAKE_SHORT_LABEL_VI[prefix] ?? clean
+}
+
+export function formatMistakeCodeShort(rawCode: string): string {
+  const clean = rawCode.trim().toUpperCase()
+  const m = /^M\d{2}/.exec(clean)
+  return m ? m[0] : clean.slice(0, 6)
+}
+
+/**
+ * Normalizes Vietnamese text (NFC/NFD diacritics + `đ/Đ -> d`) to lowercase ASCII space-separated tokens.
+ */
+export function normalizeViSearch(raw: string | null | undefined): string {
+  if (!raw) return ''
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+/**
+ * Tokenized `AND` accent-insensitive Vietnamese search across one or more fields.
+ */
+export function matchesViQuery(
+  rawQuery: string | null | undefined,
+  ...fields: Array<string | null | undefined>
+): boolean {
+  const qNorm = normalizeViSearch(rawQuery)
+  if (!qNorm) return true
+  const tokens = qNorm.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  const haystack = fields.map((f) => normalizeViSearch(f)).filter(Boolean).join(' ')
+  return tokens.every((tok) => haystack.includes(tok))
 }
 
 export type HoldingActionTierCode =

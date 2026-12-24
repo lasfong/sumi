@@ -180,7 +180,7 @@ pub async fn companion_sync_real_portfolio_cmd(
     .await
     .map_err(|e| DesktopError::Validation(format!("[{}] {}", e.code, e.message)))?;
 
-    tokio::task::spawn_blocking(move || {
+    let summary = tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let summary = mem
@@ -189,10 +189,18 @@ pub async fn companion_sync_real_portfolio_cmd(
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
         let bridge = YumekoReadOnlyBridge::discover_default();
         let _ = mem.compute_personal_forensics(st_ro.as_ref(), Some(&bridge), &summary.as_of, true);
-        Ok(summary)
+        Ok::<_, DesktopError>(summary)
     })
     .await
-    .map_err(|e| DesktopError::Internal(e.to_string()))?
+    .map_err(|e| DesktopError::Internal(e.to_string()))??;
+
+    if do_backfill {
+        state.market_service.invalidate_ram_cache();
+        if let Ok(mut guard) = state.screener_cache.write() {
+            guard.clear();
+        }
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -231,14 +239,15 @@ pub async fn companion_get_real_portfolio_shield_cmd(
     let replay_active = guard.replay_active;
     let doraemi_st = crate::sync::inspect_doraemi_transport_status();
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let market_store = state.market_store.clone();
 
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let shield = mem
-            .evaluate_personal_holding_shield(st_ro.as_ref(), &eff_as_of)
+            .evaluate_personal_holding_shield(Some(&market_store), &eff_as_of)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let workspace = if replay_active {
             None
@@ -286,16 +295,17 @@ pub async fn companion_get_forensics_report_cmd(
     let eff_as_of = resolve_replay_clamped_as_of(as_of.as_deref(), &guard);
     let allow_cache_write = !guard.replay_active;
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let market_store = state.market_store.clone();
 
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db).ok();
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let bridge = YumekoReadOnlyBridge::discover_default();
         let mut rep = mem
             .compute_personal_forensics(
-                st_ro.as_ref(),
+                Some(&market_store),
                 Some(&bridge),
                 &eff_as_of,
                 allow_cache_write,

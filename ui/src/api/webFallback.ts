@@ -217,6 +217,8 @@ let webReplay: {
 } | null = null
 
 let webBrokerOrders: BrokerStateSnapshot['orders'] = []
+import { matchesViQuery } from '../utils/vnMarket'
+
 let webBrokerInitialCash = 500_000_000
 let webBrokerCash = 500_000_000
 let webBrokerPos: BrokerStateSnapshot['openPosition'] = null
@@ -226,7 +228,7 @@ let webNextId = 1
 
 export const webFallbackApi = {
   searchSymbols(query: string, category?: string): SymbolSearchResult[] {
-    const q = query.trim().toUpperCase()
+    const q = query.trim()
     const cat = (category ?? 'all').toLowerCase()
     return CURATED_SYMBOLS.filter((item) => {
       if (cat === 'hose' && item.exchange !== 'HOSE') return false
@@ -235,7 +237,7 @@ export const webFallbackApi = {
       if (cat === 'derivatives' && item.marketType !== 'futures') return false
       if (cat === 'crypto' && item.marketType !== 'crypto') return false
       if (cat === 'global' && (['HOSE', 'HNX', 'UPCOM'].includes(item.exchange) || item.marketType === 'crypto')) return false
-      return !q || item.symbol.includes(q) || item.ticker.includes(q) || item.description.toUpperCase().includes(q)
+      return !q || matchesViQuery(q, item.symbol, item.ticker, item.description)
     }).map((item) => ({
       ticker: item.ticker,
       exchange: item.exchange,

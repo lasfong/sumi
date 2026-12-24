@@ -416,8 +416,15 @@ fn classify_hourly_timing(h1_candles: &[Candle]) -> Option<String> {
     }
 }
 
-const SCREENER_CACHE_TTL: Duration = Duration::from_secs(60);
-const PRESERVED_BREADTH_TTL: Duration = Duration::from_secs(900);
+const SCREENER_CACHE_TTL: Duration = Duration::from_secs(1800);
+const PRESERVED_BREADTH_TTL: Duration = Duration::from_secs(1800);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScreenerDataSignature {
+    pub d1_candles_watermark: String,
+    pub pit_bctc_watermark: String,
+    pub yumeko_db_mtime: u64,
+}
 
 #[derive(Clone, Copy)]
 struct CompactCatalogPoint {
@@ -430,7 +437,7 @@ struct CompactCatalogPoint {
 #[derive(Clone)]
 struct CachedSymbolScanEntry {
     sym_key: SymbolKey,
-    description_upper: String,
+    search_haystack_norm: String,
     eff_sg: QmvSectorGroup,
     eff_sector: QmvSector,
     eff_mt: QmvMoneyTier,
@@ -454,8 +461,7 @@ type PersistedSymbolTaxonomyTuple = (
 struct CachedScreenerAuxMaps {
     as_of_key: String,
     replay_cutoff_ms: Option<i64>,
-    market_mtime_ms: u64,
-    yumeko_mtime_ms: u64,
+    data_sig: ScreenerDataSignature,
     created_at: Instant,
     local_funda_map: HashMap<String, FundamentalSnapshot>,
     raw_unadj_map: HashMap<String, f64>,
@@ -512,8 +518,7 @@ fn resolve_screener_symbol_taxonomy(
 
 struct CachedUniverseSnapshot {
     created_at: Instant,
-    market_mtime_ms: u64,
-    yumeko_mtime_ms: u64,
+    data_sig: ScreenerDataSignature,
     analog_epoch: u64,
     replay_cutoff_ms: Option<i64>,
     entries: Vec<CachedSymbolScanEntry>,
@@ -636,22 +641,39 @@ fn normalize_vn_cache_scope(ex_upper: &str) -> Option<&'static str> {
     }
 }
 
+fn compute_screener_data_signature(
+    store: &SqliteMarketStore,
+    bridge: &YumekoReadOnlyBridge,
+    replay_cutoff_ms: Option<i64>,
+) -> ScreenerDataSignature {
+    let d1_candles_watermark = store
+        .d1_candles_watermark_as_of(replay_cutoff_ms)
+        .unwrap_or_else(|_| format!("mtime:{}", sqlite_family_mtime_ms(store.path())));
+    let pit_bctc_watermark = store
+        .pit_bctc_watermark_as_of(replay_cutoff_ms)
+        .unwrap_or_else(|_| "0:0:0".to_owned());
+    let yumeko_db_mtime = sqlite_family_mtime_ms(bridge.sqlite_path());
+    ScreenerDataSignature {
+        d1_candles_watermark,
+        pit_bctc_watermark,
+        yumeko_db_mtime,
+    }
+}
+
 fn load_or_build_aux_maps(
     cache_lock: &std::sync::RwLock<ScreenerRuntimeCache>,
     store: &SqliteMarketStore,
     bridge: &YumekoReadOnlyBridge,
     as_of_str: Option<&str>,
     replay_cutoff_ms: Option<i64>,
-    market_mtime_ms: u64,
-    yumeko_mtime_ms: u64,
+    data_sig: &ScreenerDataSignature,
 ) -> Arc<CachedScreenerAuxMaps> {
     let as_of_key = as_of_str.unwrap_or("__LATEST__").to_owned();
     if let Ok(guard) = cache_lock.read()
         && let Some(ref existing) = guard.aux_maps
         && existing.as_of_key == as_of_key
         && existing.replay_cutoff_ms == replay_cutoff_ms
-        && existing.market_mtime_ms == market_mtime_ms
-        && existing.yumeko_mtime_ms == yumeko_mtime_ms
+        && existing.data_sig == *data_sig
         && existing.created_at.elapsed() < SCREENER_CACHE_TTL
     {
         return Arc::clone(existing);
@@ -803,8 +825,7 @@ fn load_or_build_aux_maps(
     let built = Arc::new(CachedScreenerAuxMaps {
         as_of_key,
         replay_cutoff_ms,
-        market_mtime_ms,
-        yumeko_mtime_ms,
+        data_sig: data_sig.clone(),
         created_at: Instant::now(),
         local_funda_map,
         raw_unadj_map,
@@ -842,8 +863,7 @@ fn build_universe_snapshot(
     mut universe_series: Vec<UniverseSymbolSeriesItem>,
     aux: Option<&CachedScreenerAuxMaps>,
     blind_masked: bool,
-    market_mtime_ms: u64,
-    yumeko_mtime_ms: u64,
+    data_sig: ScreenerDataSignature,
     analog_epoch: u64,
     replay_cutoff_ms: Option<i64>,
 ) -> CachedUniverseSnapshot {
@@ -1594,9 +1614,18 @@ fn build_universe_snapshot(
                             && y_qmv.is_some_and(|q| q.fresh_within_5_sessions),
                     };
 
+                    let search_haystack_norm = sumi_data::normalize_vi_search_ascii(&format!(
+                        "{} {} {} {} {}",
+                        sym_key.symbol,
+                        base_row.ticker,
+                        description,
+                        eff_sector.code(),
+                        base_row.qmv_sector_label,
+                    ));
+
                     local.push(CachedSymbolScanEntry {
                         sym_key: sym_key.clone(),
-                        description_upper: description.to_ascii_uppercase(),
+                        search_haystack_norm,
                         eff_sg: *eff_sg,
                         eff_sector: *eff_sector,
                         eff_mt: *eff_mt,
@@ -1624,8 +1653,7 @@ fn build_universe_snapshot(
 
     CachedUniverseSnapshot {
         created_at: Instant::now(),
-        market_mtime_ms,
-        yumeko_mtime_ms,
+        data_sig,
         analog_epoch,
         replay_cutoff_ms,
         entries,
@@ -1651,12 +1679,6 @@ pub async fn run_stock_screener(
     let store = state.market_store.clone();
     let max_symbols = input.max_symbols.unwrap_or(1_500).clamp(10, 2_500);
     let ex_upper = input.exchange_filter.trim().to_ascii_uppercase();
-    let q_upper = input
-        .search_query
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
 
     let enable_mtf_1h = input.enable_mtf_1h.unwrap_or(false);
     let respect_replay = input.respect_replay_cursor.unwrap_or(true);
@@ -1708,6 +1730,47 @@ pub async fn run_stock_screener(
     } else {
         normalize_vn_cache_scope(&ex_upper)
     };
+    let force_hydrate = ex_upper == "WATCHLIST";
+    let want_refresh_stale = input.auto_refresh_stale.unwrap_or(false);
+    let analog_epoch = state
+        .analog_cache_epoch
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let screener_cache_arc = Arc::clone(&state.screener_cache);
+
+    // Fast path: check triple-watermark `ScreenerRuntimeCache` BEFORE querying `symbols` table!
+    let prechecked_warm_snap: Option<Arc<CachedUniverseSnapshot>> = if let Some(scope_name) =
+        cacheable_vn_scope
+        && !force_hydrate
+        && !want_refresh_stale
+    {
+        let st_chk = store.clone();
+        let cache_chk = Arc::clone(&screener_cache_arc);
+        let scope_owned = scope_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let as_of_ymd_opt = replay_cutoff_ms.map(sumi_data::format_ymd_utc);
+            let scope_key = format!(
+                "{scope_owned}::{}",
+                as_of_ymd_opt.as_deref().unwrap_or("__LATEST__")
+            );
+            let bridge = YumekoReadOnlyBridge::discover_default();
+            let data_sig = compute_screener_data_signature(&st_chk, &bridge, replay_cutoff_ms);
+            cache_chk
+                .read()
+                .ok()
+                .and_then(|g| g.universes.get(&scope_key).cloned())
+                .filter(|u| {
+                    u.data_sig == data_sig
+                        && u.analog_epoch == analog_epoch
+                        && u.replay_cutoff_ms == replay_cutoff_ms
+                        && u.created_at.elapsed() < SCREENER_CACHE_TTL
+                })
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
 
     // Gather candidate symbols only when NOT hitting a warm cached VN snapshot!
     let store_candidates = store.clone();
@@ -1715,10 +1778,15 @@ pub async fn run_stock_screener(
     let q_for_sql = if cacheable_vn_scope.is_some() {
         String::new()
     } else {
-        q_upper.clone()
+        input
+            .search_query
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_owned()
     };
     let explicit_tickers = input.tickers.clone();
-    let candidates: Vec<(SymbolKey, String)> = if blind_masked {
+    let candidates: Vec<(SymbolKey, String)> = if blind_masked || prechecked_warm_snap.is_some() {
         Vec::new()
     } else {
         tokio::task::spawn_blocking(move || {
@@ -1789,9 +1857,10 @@ pub async fn run_stock_screener(
                                 matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                             };
                             let matches_q = q_for_sql.is_empty()
-                                || h.symbol.contains(&q_for_sql)
-                                || h.ticker.contains(&q_for_sql)
-                                || h.description.to_ascii_uppercase().contains(&q_for_sql);
+                                || sumi_data::matches_vi_search_query(
+                                    &q_for_sql,
+                                    &[&h.symbol, &h.ticker, &h.description],
+                                );
                             matches_ex && matches_q
                         })
                         .filter_map(|h| {
@@ -1808,9 +1877,11 @@ pub async fn run_stock_screener(
 
     // Hydrate cold-start (<15 series) or explicit `auto_refresh_stale` / `WATCHLIST` only when needed
     // (skipping 475 sequential `series_meta` checks on warm seeded DBs — `BUG-V32-010`!).
-    let force_hydrate = ex_upper == "WATCHLIST";
-    let want_refresh_stale = input.auto_refresh_stale.unwrap_or(false);
-    if !blind_masked && !state.is_offline() && !candidates.is_empty() {
+    if !blind_masked
+        && prechecked_warm_snap.is_none()
+        && !state.is_offline()
+        && !candidates.is_empty()
+    {
         let already_seeded = !force_hydrate
             && !want_refresh_stale
             && store
@@ -1880,12 +1951,7 @@ pub async fn run_stock_screener(
         }
     }
 
-    let screener_cache_arc = Arc::clone(&state.screener_cache);
-    let analog_epoch = state
-        .analog_cache_epoch
-        .load(std::sync::atomic::Ordering::Relaxed);
     let store_stage1 = store.clone();
-    let state_data_dir = state.data_dir.clone();
 
     // Run Stage-1 universe snapshot + fast in-RAM filter pipeline
     let mut response = tokio::task::spawn_blocking(move || {
@@ -1904,25 +1970,18 @@ pub async fn run_stock_screener(
         let as_of_str = as_of_ymd_opt.as_deref();
 
         let bridge = YumekoReadOnlyBridge::discover_default();
-        let market_mtime_ms = sqlite_family_mtime_ms(store_stage1.path());
-        let agent_mem_mtime_ms = sqlite_family_mtime_ms(
-            &state_data_dir
-                .join("agent_brain")
-                .join("sumi_agent_memory.sqlite"),
-        );
-        let yumeko_mtime_ms = sqlite_family_mtime_ms(bridge.sqlite_path()).max(agent_mem_mtime_ms);
+        let data_sig = compute_screener_data_signature(&store_stage1, &bridge, replay_cutoff_ms);
 
-        let universe_snap: Arc<CachedUniverseSnapshot> = if let Some(scope_name) =
-            cacheable_vn_scope
-        {
+        let universe_snap: Arc<CachedUniverseSnapshot> = if let Some(hit) = prechecked_warm_snap {
+            hit
+        } else if let Some(scope_name) = cacheable_vn_scope {
             let scope_key = format!("{scope_name}::{}", as_of_str.unwrap_or("__LATEST__"));
             let cached_hit = screener_cache_arc
                 .read()
                 .ok()
                 .and_then(|g| g.universes.get(&scope_key).cloned())
                 .filter(|u| {
-                    u.market_mtime_ms == market_mtime_ms
-                        && u.yumeko_mtime_ms == yumeko_mtime_ms
+                    u.data_sig == data_sig
                         && u.analog_epoch == analog_epoch
                         && u.replay_cutoff_ms == replay_cutoff_ms
                         && u.created_at.elapsed() < SCREENER_CACHE_TTL
@@ -1937,8 +1996,7 @@ pub async fn run_stock_screener(
                     &bridge,
                     as_of_str,
                     replay_cutoff_ms,
-                    market_mtime_ms,
-                    yumeko_mtime_ms,
+                    &data_sig,
                 );
                 let bar_qmode = match replay_cutoff_ms {
                     Some(cut) => BarQueryMode::Forward {
@@ -2032,8 +2090,7 @@ pub async fn run_stock_screener(
                     universe_series,
                     Some(&aux),
                     false,
-                    market_mtime_ms,
-                    yumeko_mtime_ms,
+                    data_sig,
                     analog_epoch,
                     replay_cutoff_ms,
                 ));
@@ -2059,8 +2116,7 @@ pub async fn run_stock_screener(
                     &bridge,
                     as_of_str,
                     replay_cutoff_ms,
-                    market_mtime_ms,
-                    yumeko_mtime_ms,
+                    &data_sig,
                 ))
             };
             let mut universe_series = Vec::new();
@@ -2173,8 +2229,7 @@ pub async fn run_stock_screener(
                 universe_series,
                 aux_opt.as_deref(),
                 blind_masked,
-                market_mtime_ms,
-                yumeko_mtime_ms,
+                data_sig,
                 analog_epoch,
                 replay_cutoff_ms,
             ))
@@ -2284,13 +2339,16 @@ pub async fn run_stock_screener(
         };
 
         // Stage-2A: Fast symbol/basket/sector/money-tier pre-filters on cached entries
+        let q_norm =
+            sumi_data::normalize_vi_search_ascii(input.search_query.as_deref().unwrap_or(""));
+        let q_norm_tokens: Vec<&str> = q_norm.split_whitespace().collect();
         let mut pre_filtered: Vec<&CachedSymbolScanEntry> =
             Vec::with_capacity(universe_snap.entries.len());
         for entry in &universe_snap.entries {
-            if !q_upper.is_empty()
-                && !entry.sym_key.symbol.contains(&q_upper)
-                && !entry.base_row.ticker.contains(&q_upper)
-                && !entry.description_upper.contains(&q_upper)
+            if !q_norm_tokens.is_empty()
+                && !q_norm_tokens
+                    .iter()
+                    .all(|tok| entry.search_haystack_norm.contains(tok))
             {
                 continue;
             }
@@ -2745,6 +2803,161 @@ pub fn delete_screen(state: State<'_, AppState>, id: String) -> DesktopResult<()
     state.workspace.delete_screen(id.trim())
 }
 
+/// Strictly Read-Only (`0` network calls, `0-byte` SQLite writes) background Screener pre-warm
+/// launched `1.5s` after app startup so the user's first visit to `Bộ Lọc QMV` opens in `< 100ms`.
+/// Skips immediately if Replay / Blind Dojo is active or if `sumi_market.db` is not seeded yet.
+pub async fn prewarm_screener_cache_readonly(app_handle: tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(state) = app_handle.try_state::<AppState>() else {
+        return;
+    };
+    let replay_or_blind = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().is_some_and(|rt| rt.controller.is_active())
+    } || std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if replay_or_blind {
+        return;
+    }
+
+    let store = state.market_store.clone();
+    let screener_cache_arc = Arc::clone(&state.screener_cache);
+    let analog_epoch = state
+        .analog_cache_epoch
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let has_seeded_universe = store
+            .stats()
+            .map(|s| s.total_symbols >= 50)
+            .unwrap_or(false);
+        if !has_seeded_universe {
+            return;
+        }
+        let bridge = YumekoReadOnlyBridge::discover_default();
+        let data_sig = compute_screener_data_signature(&store, &bridge, None);
+        let scope_key = "ALL_VN::__LATEST__".to_owned();
+        if let Ok(g) = screener_cache_arc.read()
+            && let Some(existing) = g.universes.get(&scope_key)
+            && existing.data_sig == data_sig
+            && existing.analog_epoch == analog_epoch
+            && existing.replay_cutoff_ms.is_none()
+            && existing.created_at.elapsed() < SCREENER_CACHE_TTL
+        {
+            return;
+        }
+
+        let Ok(hits) = store.search_local_symbols("", None, 5_000) else {
+            return;
+        };
+        let aux =
+            load_or_build_aux_maps(&screener_cache_arc, &store, &bridge, None, None, &data_sig);
+        let mut universe_series = Vec::with_capacity(hits.len());
+        for h in hits.into_iter().take(2_500) {
+            if h.market_type == "index"
+                || h.market_type == "futures"
+                || h.symbol.ends_with("F1!")
+                || h.symbol.starts_with("VN30F")
+                || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&h.symbol)
+            {
+                continue;
+            }
+            let Ok(sym_key) = SymbolKey::parse(&h.ticker) else {
+                continue;
+            };
+            let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
+            let Ok(res) = store.query_bars(&series, BarQueryMode::Init, 260) else {
+                continue;
+            };
+            let mut candles: Vec<Candle> = res
+                .bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
+            if candles.len() > 260 {
+                candles.drain(..candles.len() - 260);
+            }
+            if candles.len() < 55 {
+                continue;
+            }
+            let sym_up = sym_key.symbol.to_ascii_uppercase();
+            let prof_opt = lookup_qmv_profile(&sym_up);
+            let div_opt = aux.yumeko_div_map.get(&sym_up);
+            let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
+                &sym_up,
+                prof_opt,
+                aux.symbol_taxonomy_map.get(&sym_up),
+                div_opt,
+            );
+            let mut eff_mt = prof_opt
+                .map(|p| p.money_tier)
+                .or_else(|| div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code)))
+                .unwrap_or(QmvMoneyTier::Dt3);
+            let raw_px_chk = aux
+                .raw_unadj_map
+                .get(&sym_up)
+                .copied()
+                .or_else(|| candles.last().map(|c| c.close))
+                .unwrap_or(0.0);
+            if raw_px_chk > 0.0
+                && raw_px_chk < 10_000.0
+                && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                eff_mt = QmvMoneyTier::Dt3;
+            }
+            let unadj_series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
+            let mut unadj_candles: Vec<Candle> = store
+                .query_bars(&unadj_series, BarQueryMode::Init, 260)
+                .ok()
+                .map(|p| {
+                    p.bars
+                        .iter()
+                        .map(|b| b.to_core_candle(Interval::D1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if unadj_candles.len() > 260 {
+                unadj_candles.drain(..unadj_candles.len() - 260);
+            }
+            let splits_sourced = store
+                .query_sourced_daily_valuation_bars(&series, None, 260)
+                .unwrap_or_default();
+            let unadj_sourced = store
+                .query_sourced_daily_valuation_bars(&unadj_series, None, 260)
+                .unwrap_or_default();
+            universe_series.push(UniverseSymbolSeriesItem {
+                sym_key,
+                description: h.description,
+                candles,
+                unadj_candles,
+                splits_sourced,
+                unadj_sourced,
+                eff_sg,
+                eff_sector,
+                eff_mt,
+            });
+        }
+        let built = Arc::new(build_universe_snapshot(
+            universe_series,
+            Some(&aux),
+            false,
+            data_sig,
+            analog_epoch,
+            None,
+        ));
+        if let Ok(mut g) = screener_cache_arc.write() {
+            if let Some(b) = built.pit_breadth_above_sma50_pct {
+                g.preserved_pit_breadth.insert(None, (built.created_at, b));
+            }
+            g.universes.insert(scope_key, built);
+        }
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2915,7 +3128,18 @@ mod tests {
     #[test]
     fn single_symbol_unadjusted_heal_preserves_pit_breadth_for_slot_gearbox_hud_pill() {
         let mut cache = ScreenerRuntimeCache::default();
-        let snap = build_universe_snapshot(Vec::new(), None, false, 100, 200, 1, None);
+        let snap = build_universe_snapshot(
+            Vec::new(),
+            None,
+            false,
+            ScreenerDataSignature {
+                d1_candles_watermark: "100:500".to_owned(),
+                pit_bctc_watermark: "10:20:30".to_owned(),
+                yumeko_db_mtime: 200,
+            },
+            1,
+            None,
+        );
         let expected_breadth = snap.pit_breadth_above_sma50_pct;
         assert!(expected_breadth.is_some());
         cache
@@ -2981,8 +3205,11 @@ mod tests {
             }],
             None,
             true,
-            1,
-            0,
+            ScreenerDataSignature {
+                d1_candles_watermark: "1:60".to_owned(),
+                pit_bctc_watermark: "0:0:0".to_owned(),
+                yumeko_db_mtime: 0,
+            },
             1,
             None,
         );
@@ -3060,14 +3287,18 @@ mod tests {
         let absent_bridge = YumekoReadOnlyBridge::new(tmp.path().join("missing.sqlite"), None);
         let cache = std::sync::RwLock::new(ScreenerRuntimeCache::default());
 
+        let sig_absent = ScreenerDataSignature {
+            d1_candles_watermark: "1:0".to_owned(),
+            pit_bctc_watermark: "0:0:0".to_owned(),
+            yumeko_db_mtime: 0,
+        };
         let aux_absent = load_or_build_aux_maps(
             &cache,
             &store,
             &absent_bridge,
             Some("2026-12-15"),
             None,
-            1,
-            0,
+            &sig_absent,
         );
         assert!(aux_absent.yumeko_baskets.is_none());
         assert!(aux_absent.qmv_portfolio_set.is_empty());
@@ -3101,8 +3332,7 @@ mod tests {
             vec![make_series("HOSE:FPT"), make_series("HOSE:HPG")],
             Some(&aux_absent),
             false,
-            1,
-            0,
+            sig_absent,
             1,
             None,
         );
@@ -3166,22 +3396,25 @@ mod tests {
 
         let present_bridge = YumekoReadOnlyBridge::new(yumeko_db, None);
         cache.write().unwrap().clear();
+        let sig_present = ScreenerDataSignature {
+            d1_candles_watermark: "1:0".to_owned(),
+            pit_bctc_watermark: "0:0:0".to_owned(),
+            yumeko_db_mtime: 2,
+        };
         let aux_present = load_or_build_aux_maps(
             &cache,
             &store,
             &present_bridge,
             Some("2026-12-15"),
             None,
-            1,
-            2,
+            &sig_present,
         );
         assert!(aux_present.yumeko_baskets.is_some());
         let snap_present = build_universe_snapshot(
             vec![make_series("HOSE:FPT"), make_series("HOSE:HPG")],
             Some(&aux_present),
             false,
-            1,
-            2,
+            sig_present,
             1,
             None,
         );
@@ -3271,8 +3504,11 @@ mod tests {
             ],
             None,
             false,
-            2,
-            0,
+            ScreenerDataSignature {
+                d1_candles_watermark: "2:130".to_owned(),
+                pit_bctc_watermark: "0:0:0".to_owned(),
+                yumeko_db_mtime: 0,
+            },
             2,
             None,
         );
@@ -3313,5 +3549,110 @@ mod tests {
             .unwrap();
         assert_eq!(liq.base_row.avg_vol_20, Some(250_000.0));
         assert!(liq.base_row.native_bb_priority_score > 0.0);
+    }
+
+    #[test]
+    fn v433_triple_watermark_screener_cache_and_accent_insensitive_sector_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("market.db")).unwrap();
+        let yumeko_path = tmp.path().join("yumeko.sqlite");
+        let bridge = YumekoReadOnlyBridge::new(yumeko_path.clone(), None);
+        let cache = std::sync::RwLock::new(ScreenerRuntimeCache::default());
+
+        let sig0 = compute_screener_data_signature(&store, &bridge, None);
+        let aux0 = load_or_build_aux_maps(&cache, &store, &bridge, None, None, &sig0);
+        let aux0_hit = load_or_build_aux_maps(&cache, &store, &bridge, None, None, &sig0);
+        assert!(
+            Arc::ptr_eq(&aux0, &aux0_hit),
+            "Matching triple watermark must hit CachedScreenerAuxMaps"
+        );
+
+        // 1. Upserting a 1D bar advances `d1_candles_watermark` -> invalidates aux_maps
+        let vcb_key = SymbolKey::parse("HOSE:VCB").unwrap();
+        let vcb_d1 = SeriesKey::new(&vcb_key, Interval::D1, Adjustment::Splits);
+        store
+            .upsert_bars(
+                &vcb_d1,
+                &[sumi_data::OhlcvBar::new(
+                    1_760_000_000_000,
+                    90_000.0,
+                    91_000.0,
+                    89_500.0,
+                    90_500.0,
+                    1_500_000.0,
+                )],
+                "tradingview",
+                Some(false),
+            )
+            .unwrap();
+        let sig1 = compute_screener_data_signature(&store, &bridge, None);
+        assert_ne!(sig0.d1_candles_watermark, sig1.d1_candles_watermark);
+        let aux1 = load_or_build_aux_maps(&cache, &store, &bridge, None, None, &sig1);
+        assert!(!Arc::ptr_eq(&aux0, &aux1));
+
+        // 2. Upserting a PIT BCTC row advances `pit_bctc_watermark` -> invalidates aux_maps
+        store
+            .upsert_pit_quarterly_fundamentals(&[sumi_data::PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: "VCB".to_owned(),
+                fiscal_year: 2024,
+                fiscal_quarter: 2,
+                fye_month: Some(12),
+                period_end_ms: 1_719_705_600_000,
+                published_at_ms: None,
+                public_visible_ts_ms: 0,
+                eps_ttm: Some(5_200.0),
+                eps_yoy_pct: Some(14.0),
+                roe_pct: Some(21.5),
+                net_profit_yoy_pct: Some(14.0),
+                dilution_pct: Some(0.0),
+                source: "test".to_owned(),
+                updated_at_ms: 1_760_000_100_000,
+            }])
+            .unwrap();
+        let sig2 = compute_screener_data_signature(&store, &bridge, None);
+        assert_ne!(sig1.pit_bctc_watermark, sig2.pit_bctc_watermark);
+        let aux2 = load_or_build_aux_maps(&cache, &store, &bridge, None, None, &sig2);
+        assert!(!Arc::ptr_eq(&aux1, &aux2));
+
+        // 3. Touching `yumeko.sqlite` advances `yumeko_db_mtime` -> invalidates aux_maps
+        std::fs::write(&yumeko_path, b"").unwrap();
+        let sig3 = compute_screener_data_signature(&store, &bridge, None);
+        assert_ne!(sig2.yumeko_db_mtime, sig3.yumeko_db_mtime);
+        let aux3 = load_or_build_aux_maps(&cache, &store, &bridge, None, None, &sig3);
+        assert!(!Arc::ptr_eq(&aux2, &aux3));
+
+        // 4. Verify `search_haystack_norm` matches accentless `"ngan hang"` on Banking symbols
+        let sample_bars: Vec<Candle> = (0..65_i64)
+            .map(|i| Candle {
+                timestamp: 1_760_000_000 + i * 86_400,
+                open: 90_000.0 + (i as f64) * 100.0,
+                high: 91_000.0 + (i as f64) * 100.0,
+                low: 89_500.0 + (i as f64) * 100.0,
+                close: 90_500.0 + (i as f64) * 100.0,
+                volume: 1_200_000.0,
+                date_label: String::new(),
+            })
+            .collect();
+        let snap = build_universe_snapshot(
+            vec![UniverseSymbolSeriesItem {
+                sym_key: vcb_key,
+                description: "Vietcombank".to_owned(),
+                candles: sample_bars,
+                unadj_candles: Vec::new(),
+                splits_sourced: Vec::new(),
+                unadj_sourced: Vec::new(),
+                eff_sg: QmvSectorGroup::Group1FinancialLeverage,
+                eff_sector: QmvSector::Banking,
+                eff_mt: QmvMoneyTier::Dt1,
+            }],
+            None,
+            false,
+            sig3,
+            1,
+            None,
+        );
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries[0].search_haystack_norm.contains("ngan hang"));
     }
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Eye, EyeOff, Plus, Search, Settings, Sliders, Trash2, X } from 'lucide-react'
 import { INDICATOR_CATALOG, findIndicatorMeta, type IndicatorCatalogEntry } from '../../chart/indicators/catalog'
 import { INDICATOR_COLOR_PALETTE, useWorkspaceStore } from '../../store/workspaceStore'
+import { matchesViQuery } from '../../utils/vnMarket'
 
 const CATEGORIES = [
   'Tất cả',
@@ -80,15 +81,11 @@ export const IndicatorsModal: React.FC = () => {
   }, [setIndicatorsModalOpen])
 
   const filteredCatalog = useMemo(() => {
-    const q = query.trim().toLowerCase()
+    const q = query.trim()
     return INDICATOR_CATALOG.filter((item) => {
       if (category !== 'Tất cả' && item.category !== category) return false
       if (!q) return true
-      return (
-        item.name.toLowerCase().includes(q) ||
-        item.titleVi.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q)
-      )
+      return matchesViQuery(q, item.name, item.titleVi, item.description, item.category)
     })
   }, [query, category])
 

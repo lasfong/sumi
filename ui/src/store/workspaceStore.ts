@@ -431,6 +431,7 @@ export interface WorkspaceState {
   bottomDockMaximized: boolean
   bottomDockHeight: number
   bottomDockTab: BottomDockTab
+  userPickedDockTab: boolean
 
   // Yumeko v3.0 Read-Only Top-Down Bridge & KT01 Evidence (Wave 2)
   yumekoStatus: YumekoBridgeStatus | null
@@ -532,6 +533,7 @@ export interface WorkspaceState {
   realPortfolioOverview: CompanionPortfolioOverviewDto | null
   personalForensics: PersonalForensicsFullReportDto | null
   companionRoutineStatus: CompanionRoutineStatusDto | null
+  companionHydrating: boolean
   inspectedRealCampaign: RealTradeCampaignDto | null
   syncingRealPortfolio: boolean
   lastPostAtcPersonalSyncDate: string | null
@@ -869,6 +871,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bottomDockMaximized: false,
   bottomDockHeight: 276,
   bottomDockTab: 'paper',
+  userPickedDockTab: false,
 
   yumekoStatus: null,
   yumekoAsOf: null,
@@ -951,6 +954,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   realPortfolioOverview: null,
   personalForensics: null,
   companionRoutineStatus: null,
+  companionHydrating: false,
   inspectedRealCampaign: null,
   syncingRealPortfolio: false,
   lastPostAtcPersonalSyncDate: null,
@@ -1099,6 +1103,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
           .catch(() => {}),
       ])
+
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          const cur = get()
+          const blindActive = Boolean(
+            cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
+          )
+          if (!cur.replay?.active && !blindActive) {
+            void api
+              .runStockScreener({
+                exchangeFilter: 'ALL_VN',
+                autoRefreshStale: false,
+                respectReplayCursor: true,
+                maxSymbols: 1500,
+              })
+              .catch(() => {})
+          }
+        }, 1500)
+      }
     } catch (err) {
       set({ initialized: true })
       get().pushToast('error', `Khởi tạo workspace lỗi: ${String(err)}`)
@@ -1884,15 +1907,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       void get().loadYumekoForActiveTicker()
     }
     if (payload.tab === 'yumeko' || payload.tab === 'kt01') {
-      set({ rightPanelOpen: true, rightTab: 'yumeko' })
+      set({ rightPanelOpen: true, rightTab: 'yumeko', proZenMode: false, proZenRestoreSnapshot: null })
     } else if (payload.tab === 'screener') {
-      set({ bottomDockOpen: true, bottomDockTab: 'screener' })
+      set({ bottomDockOpen: true, bottomDockTab: 'screener', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
     } else if (payload.tab === 'backtest' || payload.tab === 'strategy') {
-      set({ bottomDockOpen: true, bottomDockTab: 'strategy' })
+      set({ bottomDockOpen: true, bottomDockTab: 'strategy', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
     } else if (payload.tab === 'paper') {
-      set({ bottomDockOpen: true, bottomDockTab: 'paper' })
+      set({ bottomDockOpen: true, bottomDockTab: 'paper', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
     } else {
-      set({ rightPanelOpen: true, rightTab: 'yumeko' })
+      set({ rightPanelOpen: true, rightTab: 'yumeko', proZenMode: false, proZenRestoreSnapshot: null })
     }
     get().pushToast(
       'info',
@@ -1928,6 +1951,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({
       bottomDockTab,
       bottomDockOpen: true,
+      userPickedDockTab: true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
@@ -2284,6 +2308,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
           .catch(() => {}),
       ])
+
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          const cur = get()
+          const blindActive = Boolean(
+            cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
+          )
+          if (!cur.replay?.active && !blindActive) {
+            void api
+              .runStockScreener({
+                exchangeFilter: 'ALL_VN',
+                autoRefreshStale: false,
+                respectReplayCursor: true,
+                maxSymbols: 1500,
+              })
+              .catch(() => {})
+          }
+        }, 1500)
+      }
       get().pushToast(
         'success',
         `Đã nạp ${summary.distinct_symbols.toLocaleString('en-US')} mã (${summary.total_bars_written.toLocaleString('en-US')} nến${includeRaw ? ', kèm RAW' : ''}) vào SQLite trong ${summary.elapsed_ms}ms`,
@@ -2368,6 +2411,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           .then((cfg) => setOsNotificationEnabled(Boolean(cfg.osNotificationEnabled)))
           .catch(() => {}),
       ])
+
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          const cur = get()
+          const blindActive = Boolean(
+            cur.replay?.active && cur.replay.blindDrill?.enabled && !cur.replay.blindDrill.revealed,
+          )
+          if (!cur.replay?.active && !blindActive) {
+            void api
+              .runStockScreener({
+                exchangeFilter: 'ALL_VN',
+                autoRefreshStale: false,
+                respectReplayCursor: true,
+                maxSymbols: 1500,
+              })
+              .catch(() => {})
+          }
+        }, 1500)
+      }
       const stale = status.freshness?.stale_series ?? 0
       const vniDate =
         summary.vnindexLatestDate ?? status.freshness?.expected_session_date ?? 'phiên mới nhất'
@@ -2974,7 +3036,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ sumiAgentWidth: clamped, sumiAgentPreWideWidth: null })
     const s = get()
     persistDeviceLayoutGeometry({
-      companionLeftWidth: s.companionLeftWidth,
+      companionLeftWidth: s.companionPrePresetSnapshot
+        ? s.companionPrePresetSnapshot.leftWidth
+        : s.companionLeftWidth,
       companionTopCardHeight: s.companionTopCardHeight,
       sumiAgentWidth: clamped,
       leftRailCollapsed: s.leftRailCollapsed,
@@ -2991,34 +3055,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         w,
       )
       set({ sumiAgentWidth: restored, sumiAgentPreWideWidth: null, sumiAgentOpen: true })
-      persistDeviceLayoutGeometry({
-        companionLeftWidth: s.companionLeftWidth,
-        companionTopCardHeight: s.companionTopCardHeight,
-        sumiAgentWidth: restored,
-        leftRailCollapsed: s.leftRailCollapsed,
-      })
     } else {
       set({
         sumiAgentPreWideWidth: s.sumiAgentWidth,
         sumiAgentWidth: wideTarget,
         sumiAgentOpen: true,
       })
-      persistDeviceLayoutGeometry({
-        companionLeftWidth: s.companionLeftWidth,
-        companionTopCardHeight: s.companionTopCardHeight,
-        sumiAgentWidth: wideTarget,
-        leftRailCollapsed: s.leftRailCollapsed,
-      })
     }
   },
 
   setLeftRailCollapsed: (leftRailCollapsed) => {
-    set({ leftRailCollapsed })
+    set((s) => ({
+      leftRailCollapsed,
+      proZenMode: !leftRailCollapsed ? false : s.proZenMode,
+      proZenRestoreSnapshot: !leftRailCollapsed ? null : s.proZenRestoreSnapshot,
+    }))
     const s = get()
     persistDeviceLayoutGeometry({
-      companionLeftWidth: s.companionLeftWidth,
+      companionLeftWidth: s.companionPrePresetSnapshot
+        ? s.companionPrePresetSnapshot.leftWidth
+        : s.companionLeftWidth,
       companionTopCardHeight: s.companionTopCardHeight,
-      sumiAgentWidth: s.sumiAgentWidth,
+      sumiAgentWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
       leftRailCollapsed,
     })
   },
@@ -3036,24 +3094,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setCompanionCard: (card) => set({ companionCard: card }),
 
   setCompanionCardExpanded: (companionCardExpanded) =>
-    set((s) => ({
+    set({
       companionCardExpanded,
-      companionPreset:
-        companionCardExpanded && s.companionPreset === 'focus_ai' ? 'balanced' : s.companionPreset,
-    })),
+    }),
 
   setCompanionLeftWidth: (width) => {
     const { w } = currentViewportSize()
     const clamped = width === null ? null : clampCompanionLeftWidth(width, w)
-    set((s) => ({
+    set({
       companionLeftWidth: clamped,
-      companionPreset: s.companionPreset === 'zen_chart' ? 'balanced' : s.companionPreset,
-    }))
+      companionPreset: 'balanced',
+      companionPrePresetSnapshot: null,
+    })
     const s = get()
     persistDeviceLayoutGeometry({
       companionLeftWidth: clamped,
       companionTopCardHeight: s.companionTopCardHeight,
-      sumiAgentWidth: s.sumiAgentWidth,
+      sumiAgentWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
       leftRailCollapsed: s.leftRailCollapsed,
     })
   },
@@ -3068,7 +3125,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     persistDeviceLayoutGeometry({
       companionLeftWidth: null,
       companionTopCardHeight: s.companionTopCardHeight,
-      sumiAgentWidth: s.sumiAgentWidth,
+      sumiAgentWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
       leftRailCollapsed: s.leftRailCollapsed,
     })
   },
@@ -3079,9 +3136,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ companionTopCardHeight: clamped })
     const s = get()
     persistDeviceLayoutGeometry({
-      companionLeftWidth: s.companionLeftWidth,
+      companionLeftWidth: s.companionPrePresetSnapshot
+        ? s.companionPrePresetSnapshot.leftWidth
+        : s.companionLeftWidth,
       companionTopCardHeight: clamped,
-      sumiAgentWidth: s.sumiAgentWidth,
+      sumiAgentWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
       leftRailCollapsed: s.leftRailCollapsed,
     })
   },
@@ -3090,9 +3149,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ companionTopCardHeight: DEFAULT_COMPANION_TOP_CARD_HEIGHT, companionCardExpanded: true })
     const s = get()
     persistDeviceLayoutGeometry({
-      companionLeftWidth: s.companionLeftWidth,
+      companionLeftWidth: s.companionPrePresetSnapshot
+        ? s.companionPrePresetSnapshot.leftWidth
+        : s.companionLeftWidth,
       companionTopCardHeight: DEFAULT_COMPANION_TOP_CARD_HEIGHT,
-      sumiAgentWidth: s.sumiAgentWidth,
+      sumiAgentWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
       leftRailCollapsed: s.leftRailCollapsed,
     })
   },
@@ -3227,27 +3288,57 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshCompanionData: async (dispatchDueNotifications = false) => {
     try {
       const stateNow = get()
+      if (!stateNow.realPortfolioOverview) {
+        set({ companionHydrating: true })
+      }
       const asOf = api.resolveReplayClampedCompanionAsOf(stateNow.yumekoAsOf, stateNow.replay)
       let pfOk = false
       let routineOk = false
+      const pfPromise = api
+        .companionGetRealPortfolioShield(asOf)
+        .then((pf) => {
+          pfOk = true
+          set((s) => ({
+            realPortfolioOverview: pf,
+            companionHydrating: false,
+            bottomDockTab:
+              !s.userPickedDockTab && s.bottomDockTab === 'paper' && pf.shield.synced
+                ? 'real_portfolio'
+                : s.bottomDockTab,
+            userActualCapitalVnd:
+              s.userActualCapitalVnd !== null
+                ? s.userActualCapitalVnd
+                : pf.shield.synced && pf.shield.navVnd > 0
+                  ? Math.round(pf.shield.navVnd)
+                  : null,
+          }))
+          return pf
+        })
+        .catch(() => {
+          set({ companionHydrating: false })
+          return null
+        })
+      const forensicsPromise = api
+        .companionGetForensicsReport({ asOf })
+        .then((forensics) => {
+          set({ personalForensics: forensics })
+          return forensics
+        })
+        .catch(() => null)
+      const routinePromise = api
+        .companionGetRoutineStatus({
+          dispatchDueNotifications,
+        })
+        .then((v) => {
+          routineOk = true
+          return v
+        })
+        .catch(() => null)
+
       const [pf, forensics, routine] = await Promise.all([
-        api
-          .companionGetRealPortfolioShield(asOf)
-          .then((v) => {
-            pfOk = true
-            return v
-          })
-          .catch(() => null),
-        api.companionGetForensicsReport({ asOf }).catch(() => null),
-        api
-          .companionGetRoutineStatus({
-            dispatchDueNotifications,
-          })
-          .then((v) => {
-            routineOk = true
-            return v
-          })
-          .catch(() => null),
+        pfPromise,
+        forensicsPromise,
+        routinePromise,
       ])
       set((s) => {
         let mergedRoutine = routine ?? s.companionRoutineStatus
@@ -3271,6 +3362,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           realPortfolioOverview: pf ?? s.realPortfolioOverview,
           personalForensics: forensics ?? s.personalForensics,
           companionRoutineStatus: mergedRoutine,
+          companionHydrating: false,
+          bottomDockTab:
+            !s.userPickedDockTab && s.bottomDockTab === 'paper' && pf?.shield.synced
+              ? 'real_portfolio'
+              : s.bottomDockTab,
           userActualCapitalVnd:
             s.userActualCapitalVnd !== null
               ? s.userActualCapitalVnd

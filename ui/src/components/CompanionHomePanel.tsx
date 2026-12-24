@@ -32,6 +32,7 @@ import { formatShortcut } from '../utils/platform'
 import {
   formatMatchedPastLossOpenSummaryVi,
   formatMistakeChipVi,
+  formatMistakeCodeShort,
   formatYmdShortDdMm,
   isSyntheticFormulaTicker,
   resolveHoldingActionTierMeta,
@@ -65,6 +66,7 @@ export const CompanionHomePanel: React.FC = () => {
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const companionHydrating = useWorkspaceStore((s) => s.companionHydrating)
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
@@ -559,7 +561,7 @@ export const CompanionHomePanel: React.FC = () => {
                       />
                       <button
                         type="submit"
-                        className="px-2 py-1 rounded text-[10px] font-semibold bg-[#089981] text-white border-0 cursor-pointer flex items-center gap-1"
+                        className="px-2 py-1 rounded text-[10px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1"
                       >
                         <Bell className="w-3 h-3" />
                         <span>Hẹn</span>
@@ -642,7 +644,7 @@ export const CompanionHomePanel: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="font-bold text-[11.5px] flex items-center gap-1">
-                        <ShieldCheck className="w-3.5 h-3.5 text-[#089981]" />
+                        <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--tv-up-text)' }} />
                         <span>Khiên Danh Mục Thật (Read-Only 100% · 4 Tầng QMV)</span>
                       </div>
                       {shield?.synced && (
@@ -688,7 +690,7 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         disabled={syncingRealPortfolio}
                         onClick={() => void syncRealPortfolioNow(false)}
-                        className="px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3 h-3 ${syncingRealPortfolio ? 'animate-spin' : ''}`} />
                         <span>{syncingRealPortfolio ? 'Đang tải...' : 'Đồng bộ'}</span>
@@ -698,8 +700,10 @@ export const CompanionHomePanel: React.FC = () => {
 
                   {!shield?.synced ? (
                     <div className="p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
-                      {shield?.summaryVi ??
-                        'Bấm Đồng bộ để tải Danh mục thật & toàn bộ lịch sử khớp lệnh 2021–2026 từ Doraemi/Yumeko.'}
+                      {companionHydrating
+                        ? 'Đang nạp Danh mục thật từ kho cục bộ...'
+                        : (shield?.summaryVi ??
+                          'Bấm Đồng bộ để tải Danh mục thật & toàn bộ lịch sử khớp lệnh 2021–2026 từ Doraemi/Yumeko.')}
                     </div>
                   ) : shield.holdings.length === 0 ? (
                     <div className="p-2 rounded text-[11px]" style={{ backgroundColor: 'var(--tv-bg-panel)' }}>
@@ -728,13 +732,13 @@ export const CompanionHomePanel: React.FC = () => {
                             <span>
                               <strong>{shield.holdings.length} mã:</strong>
                             </span>
-                            <span style={{ color: counts[1] > 0 ? '#DC2626' : undefined }}>
+                            <span style={{ color: counts[1] > 0 ? 'var(--tv-down-text)' : undefined }}>
                               🔴 T1 Gãy SL: <strong>{counts[1]}</strong>
                             </span>
                             <span style={{ color: counts[2] > 0 ? 'var(--tv-warn-text)' : undefined }}>
                               🟠 T2 Quá trần: <strong>{counts[2]}</strong>
                             </span>
-                            <span style={{ color: counts[3] > 0 ? '#089981' : undefined }}>
+                            <span style={{ color: counts[3] > 0 ? 'var(--tv-up-text)' : undefined }}>
                               🟢 T3 Khóa lãi: <strong>{counts[3]}</strong>
                             </span>
                             <span>
@@ -846,13 +850,13 @@ export const CompanionHomePanel: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="font-bold text-[11px] flex items-center gap-1">
-                        <AlertTriangle className="w-3.5 h-3.5 text-[#F23645]" />
+                        <AlertTriangle className="w-3.5 h-3.5" style={{ color: 'var(--tv-down-text)' }} />
                         <span>Gương Sai Lầm 2021–2026 (Dual-Plane)</span>
                       </div>
                       {fp && (
                         <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
                           Tuân thủ: <strong>{fp.overallComplianceRatePct.toFixed(1)}%</strong> · Học phí rò rỉ:{' '}
-                          <strong className="text-[#F23645]">-{fmtMillionVnd(fp.totalDisciplineLeakVnd)}</strong>
+                          <strong style={{ color: 'var(--tv-down-text)' }}>-{fmtMillionVnd(fp.totalDisciplineLeakVnd)}</strong>
                         </div>
                       )}
                     </div>
@@ -881,98 +885,122 @@ export const CompanionHomePanel: React.FC = () => {
                   {(fp?.topMistakes ?? []).slice(0, 3).map((b) => (
                     <div
                       key={b.shortCode}
-                      className="px-2 py-1.5 rounded text-[10px] flex items-center justify-between gap-2"
+                      className="px-2 py-1 rounded text-[10px] flex items-center justify-between gap-2"
                       style={{
-                        backgroundColor: 'rgba(242, 54, 69, 0.09)',
-                        border: '1px solid rgba(242, 54, 69, 0.3)',
+                        backgroundColor: 'color-mix(in srgb, var(--tv-down) 9%, transparent)',
+                        border: '1px solid color-mix(in srgb, var(--tv-down) 32%, var(--tv-border))',
                       }}
                     >
                       <span className="truncate">
                         <strong>{b.shortCode}:</strong> {b.titleVi} ({b.losingCount}/{b.campaignCount} lệnh thua)
                       </span>
-                      <span className="font-bold text-[#F23645] shrink-0">
+                      <span className="font-bold shrink-0" style={{ color: 'var(--tv-down-text)' }}>
                         -{fmtMillionVnd(b.financialDamageVnd)}
                       </span>
                     </div>
                   ))}
 
-                  {/* Campaign Rows — Click to Draw MUA THẬT / BÁN THẬT on Chart or Dojo Replay */}
+                  {/* Compact 36px/Row Campaign List — Click to Draw MUA THẬT / BÁN THẬT on Chart or Dojo Replay */}
                   <div className="space-y-1">
                     {filteredCampaigns.slice(0, 20).map((c) => {
                       const active = inspectedRealCampaign?.campaignId === c.campaignId
+                      const hasOpen3Layer =
+                        c.status === 'open' &&
+                        (c.totalSellQtyNominal > 0 || (c.openUnrealizedPnlVnd ?? 0) !== 0)
                       return (
                         <div
                           key={c.campaignId}
-                          className="p-1.5 rounded flex items-center justify-between gap-1.5"
+                          className="min-h-[34px] px-2 py-1 rounded flex items-center justify-between gap-1.5 tabular-nums"
                           style={{
-                            backgroundColor: active ? 'rgba(41, 98, 255, 0.16)' : 'var(--tv-bg-panel)',
-                            border: active ? '1px solid #2962FF' : '1px solid var(--tv-border)',
+                            backgroundColor: active
+                              ? 'color-mix(in srgb, var(--tv-accent) 15%, var(--tv-bg-panel))'
+                              : 'var(--tv-bg-panel)',
+                            border: active ? '1px solid var(--tv-accent)' : '1px solid var(--tv-border)',
                           }}
                         >
                           <button
                             type="button"
                             onClick={() => inspectRealCampaignOnChart(c)}
-                            className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0"
+                            title={
+                              hasOpen3Layer
+                                ? `${c.symbol} (${c.entryDate} → Đang giữ) · Đã chốt: ${fmtMillionVnd(c.realizedPartialPnlVnd ?? c.realizedNetPnlVnd)} · Đang cầm: ${fmtMillionVnd(c.openUnrealizedPnlVnd ?? 0)}`
+                                : `${c.symbol} (${c.entryDate} → ${c.exitDate ?? 'Đang giữ'})`
+                            }
+                            className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0 flex items-center justify-between gap-1.5"
                             style={{ color: 'var(--tv-text-primary)' }}
                           >
-                            <div className="font-bold text-[11px] flex items-center gap-1 flex-wrap">
-                              <span>{c.symbol}</span>
-                              <span className="font-normal opacity-75 text-[11px] whitespace-nowrap">
-                                {c.entryDate} → {c.exitDate ?? 'Đang giữ'}
+                            <div className="min-w-0 flex items-center gap-1 truncate">
+                              <span className="font-bold text-[11px] shrink-0">{c.symbol}</span>
+                              <span className="text-[10.5px] shrink-0" style={{ color: 'var(--tv-text-secondary)' }}>
+                                {c.entryDate}→{c.exitDate ? formatYmdShortDdMm(c.exitDate) : 'Mở'}
                               </span>
-                              {c.mistakeCodes.map((mc) => (
+                              {c.mistakeCodes.slice(0, 3).map((mc) => (
                                 <span
                                   key={mc}
-                                  className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645]"
+                                  title={formatMistakeChipVi(mc)}
+                                  className="px-1 py-0 rounded text-[10px] font-semibold shrink-0"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-down) 16%, transparent)',
+                                    color: 'var(--tv-down-text)',
+                                  }}
                                 >
-                                  {formatMistakeChipVi(mc)}
+                                  {formatMistakeCodeShort(mc)}
                                 </span>
                               ))}
+                              {c.mistakeCodes.length > 3 && (
+                                <span
+                                  title={c.mistakeCodes.map(formatMistakeChipVi).join(' · ')}
+                                  className="px-1 py-0 rounded text-[10px] font-semibold shrink-0"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-down) 12%, transparent)',
+                                    color: 'var(--tv-down-text)',
+                                  }}
+                                >
+                                  +{c.mistakeCodes.length - 3}
+                                </span>
+                              )}
                               {c.isRoundTripGiveback && (
-                                <span className="px-1 rounded text-[11px] bg-[#FF9800]/20 text-[#FF9800]">
-                                  🎢 Tàu lượn
+                                <span
+                                  title="🎢 Tàu lượn trả lại đỉnh lãi"
+                                  className="px-1 rounded text-[10px] shrink-0"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                                    color: 'var(--tv-warn-text)',
+                                  }}
+                                >
+                                  🎢
                                 </span>
                               )}
                               {c.isLuckyQuarantineWin && (
-                                <span className="px-1 rounded text-[11px] bg-[#FF9800]/20 text-[#FF9800]">
-                                  🍀 Ăn may Node 6–7 (Quarantine)
+                                <span
+                                  title="🍀 Ăn may Node 6–7 (Quarantine)"
+                                  className="px-1 rounded text-[10px] shrink-0"
+                                  style={{
+                                    backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
+                                    color: 'var(--tv-warn-text)',
+                                  }}
+                                >
+                                  🍀
                                 </span>
                               )}
-                              {c.mistakeCodes.length === 0 && (
-                                <CheckCircle2 className="w-3 h-3 text-[#089981]" />
+                              {c.mistakeCodes.length === 0 && !c.isRoundTripGiveback && !c.isLuckyQuarantineWin && (
+                                <CheckCircle2 className="w-3 h-3 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
                               )}
                             </div>
-                            <div className="text-[11px] opacity-85">
-                              Lãi/Lỗ thật:{' '}
-                              <strong
-                                style={{ color: c.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645' }}
-                              >
-                                {c.realizedNetPnlVnd >= 0 ? '+' : ''}
-                                {fmtMillionVnd(c.realizedNetPnlVnd)} ({c.realizedReturnPct.toFixed(1)}%)
-                              </strong>
-                              {c.status === 'open' &&
-                                (c.totalSellQtyNominal > 0 ||
-                                  (c.openUnrealizedPnlVnd ?? 0) !== 0) && (
-                                  <span style={{ color: 'var(--tv-text-secondary)' }}>
-                                    {' '}
-                                    · Đã chốt:{' '}
-                                    {fmtMillionVnd(
-                                      c.realizedPartialPnlVnd ?? c.realizedNetPnlVnd,
-                                    )}{' '}
-                                    · Đang cầm: {fmtMillionVnd(c.openUnrealizedPnlVnd ?? 0)}
-                                    {c.cashDividendsVnd > 0
-                                      ? ` · Cổ tức: +${fmtMillionVnd(c.cashDividendsVnd)}`
-                                      : ''}
-                                  </span>
-                                )}
-                            </div>
+                            <span
+                              className="text-[11px] font-bold shrink-0 whitespace-nowrap"
+                              style={{ color: c.realizedNetPnlVnd >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
+                            >
+                              {c.realizedNetPnlVnd >= 0 ? '+' : ''}
+                              {fmtMillionVnd(c.realizedNetPnlVnd)} ({c.realizedReturnPct.toFixed(1)}%)
+                            </span>
                           </button>
                           <button
                             type="button"
                             onClick={() =>
                               void startRealCampaignDojoReplay(c.canonicalTicker, c.entryDate)
                             }
-                            className="px-2 py-1 rounded text-[9.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-1"
+                            className="h-6 px-1.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-0.5"
                             title="Đánh lại mù tình huống này trong Phòng Tập Dojo"
                           >
                             <Play className="w-2.5 h-2.5" />

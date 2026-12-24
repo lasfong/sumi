@@ -10,14 +10,54 @@ import { RealPortfolioAndForensicsTab } from './dock/RealPortfolioAndForensicsTa
 import { StockScreenerTab } from './dock/StockScreenerTab'
 import { StrategyTesterTab } from './dock/StrategyTesterTab'
 
-const DOCK_TABS: Array<{ id: BottomDockTab; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'real_portfolio', label: 'Danh Mục Thật & Giải Phẫu 2021–2026', Icon: ShieldCheck },
-  { id: 'paper', label: 'Giao dịch Giả lập (VN T+2)', Icon: Briefcase },
-  { id: 'strategy', label: 'Kiểm định Chiến lược QMV (WFO / MC)', Icon: FlaskConical },
-  { id: 'screener', label: 'Bộ lọc Kỹ thuật QMV (Screener)', Icon: Radar },
-  { id: 'breadth', label: 'Thị trường & RRG (Heatmap)', Icon: Compass },
-  { id: 'scorecard', label: 'Sổ Tiền Kiểm (SHA-256)', Icon: ShieldCheck },
-  { id: 'autonomous', label: 'Đài Khảo Nghiệm 16 Năm (2010–2026)', Icon: History },
+const DOCK_TABS: Array<{
+  id: BottomDockTab
+  label: string
+  fullTitle: string
+  Icon: React.ComponentType<{ className?: string }>
+}> = [
+  {
+    id: 'real_portfolio',
+    label: 'Danh Mục Thật',
+    fullTitle: 'Danh Mục Thật & Giải Phẫu 2021–2026',
+    Icon: ShieldCheck,
+  },
+  {
+    id: 'paper',
+    label: 'Giả Lập T+2',
+    fullTitle: 'Giao dịch Giả lập (VN T+2)',
+    Icon: Briefcase,
+  },
+  {
+    id: 'strategy',
+    label: 'Kiểm Định WFO',
+    fullTitle: 'Kiểm định Chiến lược QMV (WFO / MC)',
+    Icon: FlaskConical,
+  },
+  {
+    id: 'screener',
+    label: 'Bộ Lọc QMV',
+    fullTitle: 'Bộ lọc Kỹ thuật QMV (Screener)',
+    Icon: Radar,
+  },
+  {
+    id: 'breadth',
+    label: 'Bản Đồ RRG',
+    fullTitle: 'Thị trường & RRG (Heatmap)',
+    Icon: Compass,
+  },
+  {
+    id: 'scorecard',
+    label: 'Sổ Tiền Kiểm',
+    fullTitle: 'Sổ Tiền Kiểm (SHA-256)',
+    Icon: ShieldCheck,
+  },
+  {
+    id: 'autonomous',
+    label: 'Khảo Nghiệm 16N',
+    fullTitle: 'Đài Khảo Nghiệm 16 Năm (2010–2026)',
+    Icon: History,
+  },
 ]
 
 export const BottomTradingDock: React.FC = () => {
@@ -115,21 +155,22 @@ export const BottomTradingDock: React.FC = () => {
               }
             }}
           >
-            {DOCK_TABS.map(({ id, label, Icon }) => (
+            {DOCK_TABS.map(({ id, label, fullTitle, Icon }) => (
               <button
                 key={id}
                 type="button"
                 role="tab"
                 id={`dock-tab-${id}`}
+                title={fullTitle}
                 tabIndex={bottomDockTab === id ? 0 : -1}
                 aria-selected={bottomDockOpen && bottomDockTab === id}
-                className="tv-tab text-[12px] shrink-0"
+                className="tv-tab !px-2 !gap-1 text-[11.5px] shrink-0"
                 onClick={(e) => {
                   setBottomDockTab(id)
                   e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
                 }}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span>{label}</span>
               </button>
             ))}

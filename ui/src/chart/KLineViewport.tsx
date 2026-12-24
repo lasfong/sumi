@@ -44,25 +44,11 @@ import {
   isBlindDrillMoneyContext,
   isDrawingVisibleOnInterval,
   isVietnamTicker,
+  shouldShowDailyVnPriceBands,
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
 
-const DAILY_AND_INTRADAY_VN_BAND_INTERVALS: ReadonlySet<IntervalKey> = new Set([
-  '1m',
-  '5m',
-  '15m',
-  '30m',
-  '1h',
-  '4h',
-  '1D',
-])
-
-export function shouldShowDailyVnPriceBands(
-  interval: IntervalKey,
-  showVnBands: boolean,
-): boolean {
-  return Boolean(showVnBands && DAILY_AND_INTRADAY_VN_BAND_INTERVALS.has(interval))
-}
+export { shouldShowDailyVnPriceBands }
 
 export interface RealHoldingOverlaySpec {
   name: 'brokerOrderLine'

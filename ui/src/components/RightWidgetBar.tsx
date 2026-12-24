@@ -620,7 +620,7 @@ export const RightWidgetBar: React.FC = () => {
         className="flex items-center justify-between gap-0.5 px-1 shrink-0 overflow-hidden"
         style={{ height: 38, borderBottom: '1px solid var(--tv-border)' }}
       >
-        <div role="tablist" aria-label="Chuyển đổi bảng phải" className="grid grid-cols-5 flex-1 min-w-0 h-full gap-0.5">
+        <div role="tablist" aria-label="Chuyển đổi bảng phải" className="flex items-stretch flex-1 min-w-0 h-full gap-0.5">
           <button
             type="button"
             role="tab"
@@ -628,7 +628,7 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Theo dõi"
             aria-selected={rightTab === 'watchlist'}
             title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục Thật)"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
+            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('watchlist')}
           >
             <List className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
@@ -641,14 +641,14 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Cảnh báo"
             aria-selected={rightTab === 'alerts'}
             title="Cảnh báo giá & tín hiệu kỹ thuật"
-            className="tv-tab relative min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
+            className="tv-tab relative flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('alerts')}
           >
             <Bell className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
             <span className="max-w-full truncate">Cảnh báo</span>
             {armedAlertsCount > 0 && (
               <span
-                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[11px] font-bold leading-tight"
+                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[10px] font-bold leading-tight"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 {armedAlertsCount}
@@ -659,30 +659,30 @@ export const RightWidgetBar: React.FC = () => {
             type="button"
             role="tab"
             id="rw-tab-objects"
-            aria-label="Đối tượng"
+            aria-label="Nét vẽ"
             aria-selected={rightTab === 'objects'}
             title="Cây đối tượng hình vẽ & chỉ báo"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
+            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => {
               setRightTab('objects')
               reloadTickerDrawings()
             }}
           >
             <Layers className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Đối tượng</span>
+            <span className="max-w-full truncate">Nét vẽ</span>
           </button>
           <button
             type="button"
             role="tab"
             id="rw-tab-copilot"
-            aria-label="Chẩn đoán Nhanh"
+            aria-label="Co-Pilot"
             aria-selected={rightTab === 'copilot'}
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
+            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('copilot')}
             title="Chẩn đoán Nhanh 6 bước QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
           >
             <Compass className="w-[13px] h-[13px] shrink-0" style={{ color: 'var(--tv-cyan-text)' }} aria-hidden="true" />
-            <span className="max-w-full truncate">Chẩn đoán Nhanh</span>
+            <span className="max-w-full truncate">Co-Pilot</span>
           </button>
           <button
             type="button"
@@ -691,7 +691,7 @@ export const RightWidgetBar: React.FC = () => {
             aria-label="Yumeko"
             aria-selected={rightTab === 'yumeko'}
             title="Cầu nối Chỉ Đọc Yumeko Top-Down & Xuất KT01"
-            className="tv-tab min-w-0 w-full px-0.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
+            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('yumeko')}
           >
             <Database className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />

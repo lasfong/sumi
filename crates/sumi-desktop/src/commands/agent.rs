@@ -40,6 +40,27 @@ use crate::state::AppState;
 
 pub const SUMI_AGENT_STREAM_EVENT: &str = "sumi://agent-stream";
 static TURN_CHECKPOINT_RECONCILE_LOCK: StdMutex<()> = StdMutex::new(());
+type AgyProbeCacheEntry = (Option<std::ffi::OsString>, Instant, AgyProbeStatus);
+static AGY_PROBE_CACHE: std::sync::OnceLock<StdMutex<Option<AgyProbeCacheEntry>>> =
+    std::sync::OnceLock::new();
+const AGY_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn probe_agy_binary_cached() -> AgyProbeStatus {
+    let env_key = std::env::var_os("SUMI_AGY_BIN");
+    let cache = AGY_PROBE_CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ref prev_key, checked_at, ref cached)) = *guard
+        && *prev_key == env_key
+        && checked_at.elapsed() < AGY_PROBE_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let fresh = probe_agy_binary(None);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((env_key, Instant::now(), fresh.clone()));
+    }
+    fresh
+}
 
 struct ActiveTurnCheckpointGuard {
     active_set: Arc<StdMutex<HashSet<String>>>,
@@ -178,9 +199,11 @@ pub async fn agent_get_status_cmd(state: State<'_, AppState>) -> DesktopResult<S
     let now_ms = Utc::now().timestamp_millis();
 
     tokio::task::spawn_blocking(move || {
-        let agy_probe = probe_agy_binary(None);
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let agy_probe = probe_agy_binary_cached();
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         reconcile_orphaned_turns_synchronized(&mem, &active_chk_ids, now_ms);
         let skills = mem
             .list_skills_compact()
@@ -1067,8 +1090,10 @@ pub async fn agent_list_companion_chat_cmd(
     let active_chk_ids = Arc::clone(&state.active_checkpoint_turn_ids);
     let now_ms = Utc::now().timestamp_millis();
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         reconcile_orphaned_turns_synchronized(&mem, &active_chk_ids, now_ms);
         mem.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), limit.unwrap_or(120))
             .map_err(|e| DesktopError::Internal(e.to_string()))
@@ -1247,8 +1272,10 @@ pub async fn agent_list_skills_and_proposals_cmd(
     };
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let now_ms = Utc::now().timestamp_millis();
         let today_ict = utc_ms_to_ict_datetime(now_ms)
             .date_naive()
@@ -1400,8 +1427,10 @@ pub async fn agent_view_skill_cmd(
 ) -> DesktopResult<SkillViewDto> {
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.view_skill(&skill_name)
             .map_err(|e| DesktopError::Validation(e.to_string()))
     })
@@ -1608,8 +1637,10 @@ pub async fn forward_scorecard_get_dashboard_cmd(
     let mkt_db = state.market_store.path().to_path_buf();
     let mode = seal_mode.unwrap_or_else(|| "live_eod".to_owned());
     tokio::task::spawn_blocking(move || {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
         if let Ok(store) = sumi_data::SqliteMarketStore::open(&mkt_db) {
             let _ = mem.settle_forward_shadow_outcomes(&store, &mode);
         }

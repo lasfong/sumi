@@ -1297,6 +1297,75 @@ pub struct LiveQuote {
     pub currency: Option<String>,
 }
 
+/// Normalizes Vietnamese text (both NFC precomposed vowels, NFD combining diacritics, and `đ/Đ`)
+/// to lowercase space-separated ASCII alphanumeric tokens for accent-insensitive search.
+#[must_use]
+pub fn normalize_vi_search_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        ) {
+            continue;
+        }
+        let folded = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ'
+            | 'Ă' | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ' => Some('a'),
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'È' | 'É' | 'Ẹ'
+            | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => Some('e'),
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => Some('i'),
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' | 'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ'
+            | 'Ơ' | 'Ờ' | 'Ớ' | 'Ợ' | 'Ở' | 'Ỡ' => Some('o'),
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'Ù' | 'Ú' | 'Ụ'
+            | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => Some('u'),
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => {
+                Some('y')
+            }
+            'đ' | 'Đ' => Some('d'),
+            c if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+        if let Some(c) = folded {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Tokenized `AND` accent-insensitive Vietnamese search predicate across one or more fields.
+#[must_use]
+pub fn matches_vi_search_query(query: &str, fields: &[&str]) -> bool {
+    let q_norm = normalize_vi_search_ascii(query);
+    if q_norm.is_empty() {
+        return true;
+    }
+    let mut combined = String::new();
+    for field in fields {
+        let f_norm = normalize_vi_search_ascii(field);
+        if !f_norm.is_empty() {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(&f_norm);
+        }
+    }
+    q_norm.split_whitespace().all(|tok| combined.contains(tok))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,5 +1481,30 @@ mod tests {
         assert_eq!(norm[1].timestamp, 2_000);
         assert_eq!(norm[1].close, 12.5);
         assert_eq!(norm[1].turnover, 12.5 * 200.0);
+    }
+
+    #[test]
+    fn vietnamese_accent_insensitive_tokenized_search_handles_nfc_nfd_and_d_stroke() {
+        assert_eq!(
+            normalize_vi_search_ascii("Ngân hàng TMCP Đầu tư & Phát triển (BIDV)"),
+            "ngan hang tmcp dau tu phat trien bidv"
+        );
+        // NFD decomposed combining accents (`a\u{0302}\u{0300}` etc.)
+        assert_eq!(
+            normalize_vi_search_ascii("Chư\u{0301}ng khoa\u{0301}n Đô\u{0300}ng Ha\u{0300}nh"),
+            "chung khoan dong hanh"
+        );
+        assert!(matches_vi_search_query(
+            "ngan hang",
+            &["VCB", "Ngân hàng TMCP Ngoại thương Việt Nam"]
+        ));
+        assert!(matches_vi_search_query(
+            "đầu tư thép",
+            &["HPG", "Tập đoàn Hòa Phát", "Xây dựng & Thép · Đầu tư công"]
+        ));
+        assert!(!matches_vi_search_query(
+            "ngan hang dau khi",
+            &["VCB", "Ngân hàng TMCP Ngoại thương Việt Nam"]
+        ));
     }
 }

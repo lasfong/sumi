@@ -540,11 +540,12 @@ pub async fn search_symbols(
         if !matches_category(&item, category.as_deref()) {
             continue;
         }
-        let hit = q_upper.is_empty()
-            || item.symbol.contains(&q_upper)
-            || (!q_canonical.is_empty() && item.symbol.contains(&q_canonical))
-            || item.ticker.contains(&q_upper)
-            || item.description.to_ascii_uppercase().contains(&q_upper);
+        let hit = q_trimmed.is_empty()
+            || sumi_data::matches_vi_search_query(
+                &q_for_db,
+                &[&item.symbol, &item.ticker, &item.description],
+            )
+            || (!q_canonical.is_empty() && item.symbol.contains(&q_canonical));
         if hit && seen.insert(item.ticker.clone()) {
             combined.push(item);
         }
@@ -1832,6 +1833,9 @@ pub async fn sync_vn_universe_catalog(
     let upserted = tokio::task::spawn_blocking(move || store.upsert_symbols_bulk(&symbols))
         .await
         .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    if let Ok(mut guard) = state.screener_cache.write() {
+        guard.clear();
+    }
     Ok(VnUniverseSyncSummary {
         discovered_symbols: discovered,
         upserted_symbols: upserted,

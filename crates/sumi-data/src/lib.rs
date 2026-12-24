@@ -113,7 +113,8 @@ pub use types::{
     HistoryFetchOutput, Interval, KLinePeriod, LiveBarEvent, LiveQuote, OhlcvBar, ResolvedSymbol,
     SeriesKey, SymbolKey, SymbolSearchResult, VariableTickTable, VariableTickTier,
     VietnamPriceBand, canonicalize_bar_timestamp_ms, compute_price_precision,
-    infer_vn_exchange_for_ticker, normalize_bars, normalize_exchange_alias,
+    infer_vn_exchange_for_ticker, matches_vi_search_query, normalize_bars,
+    normalize_exchange_alias, normalize_vi_search_ascii,
 };
 
 /// Installs the deterministic process-level `ring` [`rustls::crypto::CryptoProvider`] once.

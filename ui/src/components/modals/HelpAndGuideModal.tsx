@@ -3,6 +3,8 @@ import { BookOpen, Compass, HelpCircle, Search, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { CompanionGuideChapterDto } from '../../types/market'
+import { SUMI_WORKSTATION_VERSION } from '../../utils/platform'
+import { matchesViQuery } from '../../utils/vnMarket'
 import { FormattedAgentMarkdown } from '../SumiAgentDrawer'
 
 export const HelpAndGuideModal: React.FC = () => {
@@ -44,11 +46,9 @@ export const HelpAndGuideModal: React.FC = () => {
   }, [setHelpGuideModalOpen])
 
   const filteredChapters = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
+    const q = searchQuery.trim()
     if (!q) return chapters
-    return chapters.filter(
-      (c) => c.title.toLowerCase().includes(q) || c.markdown.toLowerCase().includes(q),
-    )
+    return chapters.filter((c) => matchesViQuery(q, c.title, c.markdown))
   }, [chapters, searchQuery])
 
   const currentChapter =
@@ -74,6 +74,17 @@ export const HelpAndGuideModal: React.FC = () => {
       className="tv-dialog"
       style={{ maxWidth: 'min(94vw, 860px)', maxHeight: 'min(86vh, 720px)' }}
       aria-labelledby="sumi-help-guide-title"
+      onCancel={(e) => {
+        e.preventDefault()
+        setHelpGuideModalOpen(false)
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault()
+          e.stopPropagation()
+          setHelpGuideModalOpen(false)
+        }
+      }}
       onPointerDown={(e) => {
         const dlg = dialogRef.current
         backdropPointerDownOutsideRef.current = Boolean(
@@ -101,27 +112,45 @@ export const HelpAndGuideModal: React.FC = () => {
           style={{ borderBottom: '1px solid var(--tv-border)' }}
         >
           <div className="flex items-center gap-2">
-            <HelpCircle className="w-4 h-4 text-[#2962FF]" />
+            <HelpCircle className="w-4 h-4" style={{ color: 'var(--tv-accent-text)' }} />
             <h2 id="sumi-help-guide-title" className="text-[14px] font-bold m-0">
-              Cẩm Nang Sử Dụng Sumi v4.3.1 — Người Bạn Đồng Hành 15 Phút/Ngày (F1)
+              Cẩm Nang Sử Dụng Sumi {SUMI_WORKSTATION_VERSION} — Người Bạn Đồng Hành 15 Phút/Ngày (F1)
             </h2>
           </div>
           <div className="flex items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 opacity-60" />
+            <div className="relative flex items-center">
+              <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 opacity-60 pointer-events-none" />
               <input
-                type="search"
+                type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm thuật ngữ (VD: Keylevel, M02, T+2)..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setHelpGuideModalOpen(false)
+                  }
+                }}
+                placeholder="Tìm không dấu (VD: ke hoach, Keylevel, M02)..."
                 aria-label="Tìm trong cẩm nang"
-                className="pl-7 pr-2.5 py-1 rounded text-[11.5px] w-64"
+                className="pl-7 pr-6 py-1 rounded text-[11.5px] w-64"
                 style={{
                   backgroundColor: 'var(--tv-bg-input)',
                   color: 'var(--tv-text-primary)',
                   border: '1px solid var(--tv-border)',
                 }}
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Xóa từ khóa tìm cẩm nang"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-4 h-4 flex items-center justify-center rounded bg-transparent border-0 cursor-pointer opacity-70 hover:opacity-100"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
             </div>
             <button
               type="button"

@@ -354,6 +354,7 @@ pub struct SqliteMarketStore {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
     instance_id: u64,
+    readonly: bool,
 }
 
 static NEXT_STORE_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -552,6 +553,7 @@ impl SqliteMarketStore {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path_buf,
             instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            readonly: false,
         })
     }
 
@@ -565,6 +567,7 @@ impl SqliteMarketStore {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path_buf,
             instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            readonly: true,
         })
     }
 
@@ -576,7 +579,14 @@ impl SqliteMarketStore {
             conn: Arc::new(Mutex::new(conn)),
             db_path: PathBuf::from(":memory:"),
             instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            readonly: false,
         })
+    }
+
+    /// `true` when opened via [`Self::open_readonly`].
+    #[must_use]
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
     }
 
     /// `true` for ephemeral `:memory:` stores.
@@ -2581,22 +2591,23 @@ impl SqliteMarketStore {
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
         let cutoff = as_of_cutoff_ms.unwrap_or(i64::MAX);
-        let (meta_max, meta_cnt): (Option<i64>, i64) = conn.query_row(
-            "SELECT MAX(latest_ms), COALESCE(SUM(bar_count), 0) FROM series_meta WHERE interval = '1D'",
+        let (meta_max, meta_cnt, meta_upd): (Option<i64>, i64, i64) = conn.query_row(
+            "SELECT MAX(latest_ms), COALESCE(SUM(bar_count), 0), COALESCE(MAX(updated_at_ms), 0)
+             FROM series_meta WHERE interval = '1D'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         if let Some(m) = meta_max
             && m <= cutoff
         {
-            return Ok(format!("{m}:{meta_cnt}"));
+            return Ok(format!("{m}:{meta_cnt}:{meta_upd}"));
         }
         let (bar_max, bar_cnt): (Option<i64>, i64) = conn.query_row(
             "SELECT MAX(timestamp_ms), COUNT(*) FROM bars WHERE interval = '1D' AND timestamp_ms <= ?1",
             params![cutoff],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(format!("{}:{bar_cnt}", bar_max.unwrap_or(0)))
+        Ok(format!("{}:{bar_cnt}:{meta_upd}", bar_max.unwrap_or(0)))
     }
 
     /// Reads cached metadata (`earliest_ms`, `latest_ms`, `bar_count`, `reached_start`) for a series.
@@ -3516,6 +3527,35 @@ impl SqliteMarketStore {
         Ok(max_ts)
     }
 
+    /// Fast `< 0.1ms` read-only watermark (`count:max_updated_ms:max_visible_ms` `<= cutoff`) of
+    /// `symbol_pit_quarterly_fundamentals` so `ScreenerRuntimeCache` invalidates deterministically
+    /// whenever `sync_pit_bctc` or `sync_eod` lands or updates PIT BCTC rows.
+    pub fn pit_bctc_watermark_as_of(&self, as_of_cutoff_ms: Option<i64>) -> Result<String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok("0:0:0".to_owned());
+        }
+        let cutoff = as_of_cutoff_ms.unwrap_or(i64::MAX);
+        let (cnt, max_upd, max_vis): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0), COALESCE(MAX(public_visible_ts_ms), 0)
+             FROM symbol_pit_quarterly_fundamentals
+             WHERE public_visible_ts_ms <= ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(format!("{cnt}:{max_upd}:{max_vis}"))
+    }
+
     /// Counts HOSE/HNX/UPCOM symbols in `symbols` whose `metadata_json` already carries `icb_code`.
     pub fn count_vn_symbols_with_icb_code(&self) -> Result<usize> {
         let conn = self
@@ -4163,7 +4203,9 @@ impl SqliteMarketStore {
         }
     }
 
-    /// Searches locally cached symbols (100% offline capable, prefix matches ranked first).
+    /// Searches locally cached symbols (100% offline capable, accent-insensitive Vietnamese
+    /// tokenized search across symbol, ticker, description, and ICB/QMV sector metadata;
+    /// exact & prefix matches ranked first).
     pub fn search_local_symbols(
         &self,
         query: &str,
@@ -4174,42 +4216,30 @@ impl SqliteMarketStore {
             .conn
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
-        let q_upper = query.trim().to_ascii_uppercase();
-        let like_pattern = format!("%{q_upper}%");
-        let prefix_pattern = format!("{q_upper}%");
+        let q_trimmed = query.trim();
         let ex_filter = exchange
             .map(normalize_exchange_alias)
             .filter(|s| !s.is_empty());
-        let max_rows = limit.max(1) as i64;
+        let max_rows = limit.max(1);
 
-        let mut stmt = conn.prepare_cached(
-            r#"
-            SELECT exchange, symbol, ticker, description, market_type, currency
-            FROM symbols
-            WHERE (?1 IS NULL OR exchange = ?1)
-              AND (
-                  UPPER(symbol) LIKE ?2
-                  OR UPPER(ticker) LIKE ?2
-                  OR UPPER(description) LIKE ?2
-              )
-            ORDER BY
-                CASE
-                    WHEN ?3 != '' AND UPPER(symbol) = ?3 THEN 0
-                    WHEN ?3 != '' AND UPPER(symbol) LIKE ?4 THEN 1
-                    WHEN ?3 != '' AND UPPER(ticker) LIKE ?4 THEN 2
-                    WHEN ?3 = '' AND exchange = 'HOSE' THEN 0
-                    WHEN ?3 = '' AND exchange = 'HNX' THEN 1
-                    WHEN ?3 = '' AND exchange = 'UPCOM' THEN 2
-                    ELSE 3
-                END,
-                symbol ASC
-            LIMIT ?5
-            "#,
-        )?;
-
-        let iter = stmt.query_map(
-            params![ex_filter, like_pattern, q_upper, prefix_pattern, max_rows],
-            |row| {
+        if q_trimmed.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT exchange, symbol, ticker, description, market_type, currency
+                FROM symbols
+                WHERE (?1 IS NULL OR exchange = ?1)
+                ORDER BY
+                    CASE
+                        WHEN exchange = 'HOSE' THEN 0
+                        WHEN exchange = 'HNX' THEN 1
+                        WHEN exchange = 'UPCOM' THEN 2
+                        ELSE 3
+                    END,
+                    symbol ASC
+                LIMIT ?2
+                "#,
+            )?;
+            let iter = stmt.query_map(params![ex_filter, max_rows as i64], |row| {
                 let exchange: String = row.get(0)?;
                 let symbol: String = row.get(1)?;
                 let ticker: String = row.get(2)?;
@@ -4242,14 +4272,147 @@ impl SqliteMarketStore {
                     provider_id: "local_cache".to_owned(),
                     type_specs: Vec::new(),
                 })
-            },
-        )?;
-
-        let mut out = Vec::new();
-        for item in iter {
-            out.push(item?);
+            })?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item?);
+            }
+            return Ok(out);
         }
-        Ok(out)
+
+        let q_norm = crate::types::normalize_vi_search_ascii(q_trimmed);
+        let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+        if q_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT exchange, symbol, ticker, description, market_type, currency, metadata_json
+            FROM symbols
+            WHERE (?1 IS NULL OR exchange = ?1)
+            "#,
+        )?;
+        let rows = stmt.query_map(params![ex_filter], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut scored: Vec<(u8, u8, SymbolSearchResult)> = Vec::new();
+        for item in rows {
+            let (exchange, symbol, ticker, description, raw_market_type, currency, metadata_json) =
+                item?;
+            let sym_up = symbol.trim().to_ascii_uppercase();
+            let sym_norm = crate::types::normalize_vi_search_ascii(&symbol);
+            let ticker_norm = crate::types::normalize_vi_search_ascii(&ticker);
+            let desc_norm = crate::types::normalize_vi_search_ascii(&description);
+            let is_vn = matches!(exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
+            let qmv_sector_vi = if is_vn
+                && !crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
+                && !sym_up.starts_with("VN30F")
+                && !sym_up.ends_with("F1!")
+            {
+                let (_, sec) = sumi_core::scanner::resolve_vn_sector_and_group(&sym_up);
+                sec.label_vi()
+            } else {
+                ""
+            };
+            let sector_norm = crate::types::normalize_vi_search_ascii(qmv_sector_vi);
+
+            let primary_match = q_tokens.iter().all(|tok| {
+                sym_norm.contains(tok)
+                    || ticker_norm.contains(tok)
+                    || desc_norm.contains(tok)
+                    || sector_norm.contains(tok)
+            });
+
+            let meta_match = !primary_match
+                && (metadata_json.contains("icb_name")
+                    || metadata_json.contains("sector")
+                    || metadata_json.contains("industry"))
+                && serde_json::from_str::<ResolvedSymbol>(&metadata_json)
+                    .ok()
+                    .is_some_and(|m| {
+                        crate::types::matches_vi_search_query(
+                            q_trimmed,
+                            &[
+                                &symbol,
+                                &ticker,
+                                &description,
+                                qmv_sector_vi,
+                                m.icb_name.as_deref().unwrap_or(""),
+                                m.qmv_sector.as_deref().unwrap_or(""),
+                                m.sector.as_deref().unwrap_or(""),
+                                m.industry.as_deref().unwrap_or(""),
+                            ],
+                        )
+                    });
+
+            if !primary_match && !meta_match {
+                continue;
+            }
+
+            let match_rank = if sym_norm == q_norm || ticker_norm == q_norm {
+                0
+            } else if sym_norm.starts_with(&q_norm) {
+                1
+            } else if ticker_norm.starts_with(&q_norm) {
+                2
+            } else if q_tokens.iter().all(|tok| desc_norm.contains(tok)) {
+                3
+            } else {
+                4
+            };
+            let ex_rank = match exchange.as_str() {
+                "HOSE" => 0,
+                "HNX" => 1,
+                "UPCOM" => 2,
+                _ => 3,
+            };
+            let market_type = if crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym_up) {
+                "index".to_owned()
+            } else if sym_up.starts_with("VN30F") || sym_up.ends_with("F1!") {
+                "futures".to_owned()
+            } else {
+                raw_market_type
+            };
+            let country_code = if is_vn {
+                "VN".to_owned()
+            } else {
+                String::new()
+            };
+            scored.push((
+                match_rank,
+                ex_rank,
+                SymbolSearchResult {
+                    ticker,
+                    exchange: exchange.clone(),
+                    prefix: exchange,
+                    symbol,
+                    description,
+                    market_type,
+                    currency_code: currency,
+                    country_code,
+                    provider_id: "local_cache".to_owned(),
+                    type_specs: Vec::new(),
+                },
+            ));
+        }
+
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.symbol.cmp(&b.2.symbol))
+        });
+        scored.truncate(max_rows);
+        Ok(scored.into_iter().map(|(_, _, r)| r).collect())
     }
 
     /// Merges symbols, OHLCV bars, and `series_meta` from another SQLite market database
