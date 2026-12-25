@@ -77,7 +77,17 @@ export function resolveMarketGearboxSummary(
       color: 'var(--tv-down-text)',
     }
   }
-  const code = (nineBallCeilingCode ?? '2/3').trim()
+  const code = (nineBallCeilingCode ?? '').trim()
+  if (!code) {
+    return {
+      trafficBadge: '⏳ Đang nạp Hộp số Vĩ mô',
+      slotLabel: 'Chờ xác nhận (0 Slot tạm khóa)',
+      shortSlot: 'Đang nạp...',
+      commandVi:
+        '⏳ Đang đối chiếu trần vốn 9 Quả Bóng & VNINDEX — chưa mở mua mới khi chưa xác nhận.',
+      color: 'var(--tv-text-secondary)',
+    }
+  }
   if (code === '0/3') {
     return {
       trafficBadge: '🔴 Pha 5 · Phòng Thủ',

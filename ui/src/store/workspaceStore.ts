@@ -73,7 +73,7 @@ export type CompanionLayoutPreset = 'balanced' | 'focus_ai' | 'zen_chart'
 
 export const LAYOUT_GEOMETRY_STORAGE_KEY = 'sumi_layout_geom_v433'
 export const UI_MODE_CACHE_STORAGE_KEY = 'sumi_ui_mode_cache'
-export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 220
+export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 256
 export const DEFAULT_SUMI_AGENT_WIDTH = 380
 
 export interface DeviceLayoutGeometryV433 {
@@ -824,6 +824,24 @@ export function parseIctMinutesSinceMidnight(nowIctIso: string | null | undefine
 }
 
 function buildWorkspaceSettingsPayload(state: WorkspaceState): Record<string, unknown> {
+  const safeFallbackTicker =
+    state.preBlindDrillState?.ticker && !state.preBlindDrillState.ticker.startsWith('MÃ ẨN')
+      ? state.preBlindDrillState.ticker
+      : (state.panes.find((p) => !p.ticker.startsWith('MÃ ẨN'))?.ticker ?? 'HOSE:FPT')
+  const safeFallbackIsVn =
+    safeFallbackTicker.startsWith('HOSE:') ||
+    safeFallbackTicker.startsWith('HNX:') ||
+    safeFallbackTicker.startsWith('UPCOM:')
+  const persistedPanes = state.panes.map((p) =>
+    p.ticker.startsWith('MÃ ẨN')
+      ? {
+          ...p,
+          ticker: safeFallbackTicker,
+          interval: state.preBlindDrillState?.interval ?? p.interval,
+          showVnBands: state.preBlindDrillState?.showVnBands ?? safeFallbackIsVn,
+        }
+      : p,
+  )
   return {
     settingsVersion: SETTINGS_SCHEMA_VERSION,
     theme: state.theme,
@@ -831,7 +849,7 @@ function buildWorkspaceSettingsPayload(state: WorkspaceState): Record<string, un
     gridLayout: state.gridLayout,
     sync: state.sync,
     activeSlotId: state.activeSlotId,
-    panes: state.panes,
+    panes: persistedPanes,
     rightPanelOpen: state.rightPanelOpen,
     rightPanelWidth: state.rightPanelWidth,
     bottomDockOpen: state.bottomDockOpen,
@@ -1044,6 +1062,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       panes = panes.map((p, idx) =>
         hydratedInds[idx] && hydratedInds[idx].length > 0 ? { ...p, indicators: hydratedInds[idx] } : p,
       )
+      // Never hydrate an ephemeral Blind Dojo alias (`MÃ ẨN #...`) when no active Replay runtime owns it
+      if (!activeReplay?.active) {
+        const cleanFallback = panes.find((p) => !p.ticker.startsWith('MÃ ẨN'))?.ticker ?? 'HOSE:FPT'
+        const cleanIsVn =
+          cleanFallback.startsWith('HOSE:') ||
+          cleanFallback.startsWith('HNX:') ||
+          cleanFallback.startsWith('UPCOM:')
+        panes = panes.map((p) =>
+          p.ticker.startsWith('MÃ ẨN') ? { ...p, ticker: cleanFallback, showVnBands: cleanIsVn } : p,
+        )
+      }
 
       // Migrate v2.0.0 workspace settings to v2.1.0 Multi-Timeframe TradingView defaults:
       // sync.symbol = true, sync.interval = false, and multi-timeframe intervals (1D / 4h / 1h / 15m).

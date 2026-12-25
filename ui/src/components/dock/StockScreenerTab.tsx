@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
+import { matchesViQuery } from '../../utils/vnMarket'
 import type {
   MarketTacticalPhaseSnapshotDto,
   ScreenerExchangeFilter,
@@ -707,7 +708,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   }
 
   const sortedRows = useMemo(() => {
-    const rows = [...(result?.rows ?? [])]
+    const q = searchQuery.trim()
+    const base = result?.rows ?? []
+    const rows = q
+      ? base.filter((r) =>
+          matchesViQuery(q, r.ticker, r.symbol, r.description, r.qmvSectorLabel, r.moneyTier),
+        )
+      : [...base]
     const factor = sortDir === 'ascending' ? 1 : -1
     rows.sort((a: ScreenerRowDto, b: ScreenerRowDto) => {
       if (sortCol === 'symbol') return factor * collator.compare(a.symbol, b.symbol)
@@ -716,7 +723,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
       return factor * (va - vb)
     })
     return rows
-  }, [result, sortCol, sortDir])
+  }, [result, searchQuery, sortCol, sortDir])
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null)
   const [hasScrollLeft, setHasScrollLeft] = useState<boolean>(false)
@@ -865,9 +872,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
 
   return (
     <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Bar 1 (`32px` compact single-row toolbar — `BUG-V32-003`) */}
+      {/* Bar 1 (responsive wrapping toolbar so Search / Lọc QMV / Lọc sâu never clip off-screen at 1280px–1440px) */}
       <div
-        className="h-[32px] flex items-center gap-1.5 px-2.5 py-0.5 flex-nowrap overflow-x-auto no-scrollbar shrink-0 text-[10.5px]"
+        className="min-h-[32px] flex flex-wrap items-center gap-1.5 px-2.5 py-1 shrink-0 text-[10.5px]"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
         <select
@@ -1129,8 +1136,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             onKeyDown={(e) => {
               if (e.key === 'Enter') void runScan()
             }}
-            placeholder="Tìm mã..."
-            className="w-18 px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
+            placeholder="Tìm mã / ngành..."
+            className="w-32 sm:w-36 px-2 py-0.5 rounded text-[10.5px] shrink-0"
             style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
           />
           <button

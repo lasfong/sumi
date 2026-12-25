@@ -544,14 +544,14 @@ export const App: React.FC = () => {
       <TradePlannerModal />
       <SessionDebriefModal />
 
-      {/* Non-intrusive Toast Stack (top-right below header, auto-shifting left of SumiAgentDrawer ⌘J) */}
+      {/* Non-intrusive Toast Stack (bottom-right, auto-shifting left of SumiAgentDrawer ⌘J so TopHeader popovers stay 100% uncovered) */}
       {toasts.length > 0 && (
         <div
           role="region"
           aria-label="Thông báo hệ thống"
           aria-live="polite"
           data-testid="workstation-toast-stack"
-          className="fixed top-12 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-[right] duration-150"
+          className="fixed bottom-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-[right] duration-150"
           style={{
             right:
               uiMode === 'pro' && sumiAgentOpen

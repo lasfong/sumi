@@ -152,6 +152,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
   })
 
   it('renders `📋 Kế Hoạch` with Market Gearbox, sealed `WeeklyScenarioPlanV1`, honest Fallback sheet, direct holding `[Lập lệnh]`, and Blind Dojo anti-spoiler lock', async () => {
+    expect(resolveMarketGearboxSummary(null, false).shortSlot).toBe('Đang nạp...')
     expect(resolveMarketGearboxSummary('0/3', false).shortSlot).toBe('0/6 Slot')
     expect(resolveMarketGearboxSummary('1/3', false).shortSlot).toBe('2/6 Slot')
     expect(resolveMarketGearboxSummary('2/3', false).shortSlot).toBe('4/6 Slot')

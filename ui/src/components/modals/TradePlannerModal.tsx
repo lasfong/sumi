@@ -1581,15 +1581,25 @@ export const TradePlannerModal: React.FC = () => {
                 ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
                 : undefined
           }
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"
+          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold text-white border-0 cursor-pointer disabled:cursor-not-allowed ${
+            sendBlockedByAveragingDownVeto
+              ? 'bg-[#B91C1C] disabled:opacity-85'
+              : sendBlockedByCashShortfall
+                ? 'bg-[#B45309] disabled:opacity-85'
+                : 'bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-50'
+          }`}
         >
           <Send className="w-3.5 h-3.5" />
           <span>
             {submitting
               ? 'Đang gửi...'
-              : isVn30Futures
-                ? 'Gửi Lệnh Hợp Đồng T+0 + SL/TP'
-                : 'Gửi Lệnh LO Chuẩn 1 Slot + SL/TP'}
+              : sendBlockedByAveragingDownVeto
+                ? '⛔ Khóa Mua Nhồi [M03] (Mã Đang Lỗ / Gãy SL)'
+                : sendBlockedByCashShortfall
+                  ? '⛔ Thiếu Tiền Mặt Khả Dụng'
+                  : isVn30Futures
+                    ? 'Gửi Lệnh Hợp Đồng T+0 + SL/TP'
+                    : 'Gửi Lệnh LO Chuẩn 1 Slot + SL/TP'}
           </span>
         </button>
       </div>
