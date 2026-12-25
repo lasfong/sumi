@@ -199,6 +199,7 @@ pub async fn companion_sync_real_portfolio_cmd(
         if let Ok(mut guard) = state.screener_cache.write() {
             guard.clear();
         }
+        crate::state::bump_rrg_cache_epoch();
     }
     Ok(summary)
 }
@@ -227,6 +228,8 @@ pub async fn companion_get_real_portfolio_shield_cmd(
                 holdings: Vec::new(),
                 urgent_alert_count: 0,
                 summary_vi: "Đang ở chế độ Blind Dojo chưa lật đề — ẩn danh mục và dữ liệu định danh cá nhân 100% để chống lộ đáp án.".to_owned(),
+                day_pnl_total_vnd: 0.0,
+                day_pnl_pct_nav: 0.0,
             },
             workspace: None,
             doraemi_connected: false,

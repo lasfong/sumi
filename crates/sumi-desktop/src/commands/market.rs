@@ -78,6 +78,10 @@ pub struct WatchlistQuoteSnapshot {
     pub change: Option<f64>,
     pub change_percent: Option<f64>,
     pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rvol20: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_vol20: Option<f64>,
     pub price_precision: u32,
     pub vn_band: Option<VnBandLevels>,
     pub timestamp_ms: Option<i64>,
@@ -1249,6 +1253,7 @@ pub async fn get_bars(
                         }
                         if healed > 0 {
                             bg_svc.invalidate_ram_cache();
+                            crate::state::bump_rrg_cache_epoch();
                         }
                         if let Ok(mut guard) = bg_screener_cache.write() {
                             guard.invalidate_single_symbol_preserving_breadth(
@@ -1279,6 +1284,7 @@ pub async fn get_bars(
                 }
                 if healed > 0 {
                     bg_svc.invalidate_ram_cache();
+                    crate::state::bump_rrg_cache_epoch();
                 }
                 if let Ok(mut guard) = bg_screener_cache.write() {
                     guard.invalidate_single_symbol_preserving_breadth(&bg_series.symbol_key());
@@ -1652,6 +1658,37 @@ pub async fn unsubscribe_quotes(state: State<'_, AppState>) -> DesktopResult<()>
     Ok(())
 }
 
+/// Computes causal 20-session `(rvol20, avg_vol20)` for the latest bar in chronologically ordered
+/// `1D` `bars` strictly from the prior 20 sessions `bars[n - 21 .. n - 1]` (excluding `bars[n - 1]`).
+pub(crate) fn compute_snapshot_rvol20_from_d1_bars(
+    bars: &[OhlcvBar],
+) -> (Option<f64>, Option<f64>) {
+    let n = bars.len();
+    if n < 21 {
+        return (None, None);
+    }
+    let prior_20 = &bars[n - 21..n - 1];
+    let mut sum = 0.0_f64;
+    for b in prior_20 {
+        if !b.volume.is_finite() || b.volume < 0.0 {
+            return (None, None);
+        }
+        sum += b.volume;
+    }
+    let avg20 = sum / 20.0;
+    if !avg20.is_finite() || avg20 <= 0.0 {
+        return (None, None);
+    }
+    let last_vol = bars[n - 1].volume;
+    let rvol20 = if last_vol.is_finite() && last_vol >= 0.0 {
+        let rv = last_vol / avg20;
+        rv.is_finite().then_some(rv)
+    } else {
+        None
+    };
+    (rvol20, Some(avg20))
+}
+
 #[tauri::command]
 pub async fn get_watchlist_snapshots(
     state: State<'_, AppState>,
@@ -1706,9 +1743,10 @@ pub async fn get_watchlist_snapshots(
 
             let series = SeriesKey::new(&key, Interval::D1, Adjustment::Splits);
             let bars = store
-                .query_bars(&series, BarQueryMode::Init, 2)
+                .query_bars(&series, BarQueryMode::Init, 25)
                 .map(|r| r.bars)
                 .unwrap_or_default();
+            let (rvol20, avg_vol20) = compute_snapshot_rvol20_from_d1_bars(&bars);
 
             let (
                 last_price,
@@ -1774,6 +1812,8 @@ pub async fn get_watchlist_snapshots(
                 change,
                 change_percent,
                 volume,
+                rvol20,
+                avg_vol20,
                 price_precision: sym_info.price_precision,
                 vn_band,
                 timestamp_ms,
@@ -1998,6 +2038,7 @@ pub async fn import_cafef_dir(
     .map_err(|e| DesktopError::Internal(e.to_string()))??;
     state.market_service.invalidate_ram_cache();
     state.invalidate_analog_memory_bank();
+    crate::state::bump_rrg_cache_epoch();
     Ok(summary)
 }
 
@@ -2026,6 +2067,7 @@ pub async fn sync_vn_universe_catalog(
     if let Ok(mut guard) = state.screener_cache.write() {
         guard.clear();
     }
+    crate::state::bump_rrg_cache_epoch();
     Ok(VnUniverseSyncSummary {
         discovered_symbols: discovered,
         upserted_symbols: upserted,
@@ -2098,6 +2140,7 @@ pub async fn sync_universe_eod(
         guard.clear();
     }
     state.invalidate_analog_memory_bank();
+    crate::state::bump_rrg_cache_epoch();
     crate::commands::autonomous_inspector::mark_eod_sync_completed_for_store(
         state.market_store.path(),
     );
@@ -2511,6 +2554,7 @@ pub async fn refresh_priority_symbols_eod_cmd(
             guard.clear();
         }
         state.invalidate_analog_memory_bank();
+        crate::state::bump_rrg_cache_epoch();
         state.market_store.checkpoint_wal_passive();
     }
 
@@ -3248,5 +3292,57 @@ mod tests {
             .unwrap();
         let fp_after_0vol_stamp = latest_d1_leg_fingerprint(&store, &vnm, Adjustment::Splits);
         assert_eq!(fp_after_0vol_stamp, fp_eod);
+    }
+
+    #[test]
+    fn compute_snapshot_rvol20_from_d1_bars_matches_causal_20_session_window() {
+        let day_ms = 86_400_000_i64;
+        let t0 = 1_760_000_000_000_i64;
+
+        // Fewer than 21 bars (< 20 prior bars) must return (None, None) without look-ahead bias.
+        let short_bars: Vec<sumi_data::OhlcvBar> = (0..20)
+            .map(|i| {
+                sumi_data::OhlcvBar::new(
+                    t0 + i * day_ms,
+                    1280.0,
+                    1285.0,
+                    1275.0,
+                    1282.0,
+                    600_000_000.0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            compute_snapshot_rvol20_from_d1_bars(&short_bars),
+            (None, None)
+        );
+
+        // 20 prior sessions @ 600M + today @ 810M -> avg_vol20 = 600M, rvol20 = 1.35x.
+        let mut vni_bars = short_bars;
+        vni_bars.push(sumi_data::OhlcvBar::new(
+            t0 + 20 * day_ms,
+            1282.0,
+            1292.0,
+            1280.0,
+            1290.5,
+            810_000_000.0,
+        ));
+        let (rvol20, avg_vol20) = compute_snapshot_rvol20_from_d1_bars(&vni_bars);
+        assert!((avg_vol20.expect("avg_vol20") - 600_000_000.0).abs() < 1e-6);
+        assert!((rvol20.expect("rvol20") - 1.35).abs() < 1e-6);
+
+        // Pre-open 0-volume bar preserves positive avg_vol20 for live WS tick recomputation while reporting 0.0x RVol.
+        vni_bars.push(sumi_data::OhlcvBar::new(
+            t0 + 21 * day_ms,
+            1290.5,
+            1290.5,
+            1290.5,
+            1290.5,
+            0.0,
+        ));
+        let (rvol_preopen, avg_preopen) = compute_snapshot_rvol20_from_d1_bars(&vni_bars);
+        // Prior 20 sessions now include nineteen 600M bars + one 810M bar -> avg = 610.5M
+        assert!((avg_preopen.expect("avg_preopen") - 610_500_000.0).abs() < 1e-6);
+        assert!((rvol_preopen.expect("rvol_preopen") - 0.0).abs() < 1e-6);
     }
 }

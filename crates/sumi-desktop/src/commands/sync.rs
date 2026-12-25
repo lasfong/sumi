@@ -79,6 +79,7 @@ async fn invalidate_runtime_caches_after_workspace_mutation(state: &AppState, re
     if let Ok(mut guard) = state.screener_cache.write() {
         guard.clear();
     }
+    crate::state::bump_rrg_cache_epoch();
 }
 
 #[tauri::command]

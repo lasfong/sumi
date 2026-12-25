@@ -31,6 +31,19 @@ pub struct ActiveQuoteStream {
     pub forwarder: JoinHandle<()>,
 }
 
+static RRG_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Bumps the shared RRG cache generation epoch from `state` or sibling command modules without
+/// creating an upward `state -> commands::analytics` or cyclic `market <-> analytics` import.
+pub fn bump_rrg_cache_epoch() -> u64 {
+    RRG_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[must_use]
+pub fn current_rrg_cache_epoch() -> u64 {
+    RRG_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedBrokerSnapshot {
@@ -434,6 +447,7 @@ impl AppState {
         if let Ok(mut guard) = self.screener_cache.write() {
             guard.clear();
         }
+        bump_rrg_cache_epoch();
     }
 
     pub fn active_market_service(&self) -> MarketDataService<TradingViewFeed> {

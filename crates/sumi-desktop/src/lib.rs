@@ -55,11 +55,17 @@ pub fn run() {
             let data_dir_for_ipc = app_state.data_dir.clone();
             let blind_worker_reaper = app_state.agent_blind_acp_worker.clone();
             let app_handle_for_prewarm = app.handle().clone();
+            let app_handle_for_rrg_prewarm = app.handle().clone();
             app.manage(app_state);
 
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
                 commands::scanner::prewarm_screener_cache_readonly(app_handle_for_prewarm).await;
+            });
+
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+                commands::analytics::prewarm_rrg_cache_readonly(app_handle_for_rrg_prewarm).await;
             });
 
             tauri::async_runtime::spawn(async move {

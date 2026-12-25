@@ -1946,6 +1946,7 @@ pub async fn run_stock_screener(
                 if let Ok(mut g) = state.screener_cache.write() {
                     g.clear();
                 }
+                crate::state::bump_rrg_cache_epoch();
                 crate::commands::autonomous_inspector::invalidate_autonomous_inspector_live_cache();
             }
         }

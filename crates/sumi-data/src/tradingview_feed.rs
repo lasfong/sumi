@@ -1193,21 +1193,16 @@ struct QuoteStreamHandler {
     merged_state: Mutex<HashMap<String, LiveQuote>>,
 }
 
-impl Handler for QuoteStreamHandler {
-    fn handle_events(&self, _event: TradingViewDataEvent, _message: &[Value]) {
-        // Quote frames are processed exclusively in `handle_quote_data` to prevent double delivery.
-    }
-
-    fn handle_quote_data(&self, message: &[Value]) {
-        let Some(payload) = message.get(1) else {
-            return;
-        };
-        let Ok(qd) = QuoteData::deserialize(payload) else {
-            return;
-        };
+impl QuoteStreamHandler {
+    fn merge_quote_payload_with_fallback_clock(
+        &self,
+        payload: &Value,
+        fallback_now_ms: i64,
+    ) -> Option<LiveQuote> {
+        let qd = QuoteData::deserialize(payload).ok()?;
         let raw_name = qd.name.as_str().trim();
         if raw_name.is_empty() {
-            return;
+            return None;
         }
         let (exchange, symbol, ticker) = match SymbolKey::parse(raw_name) {
             Ok(key) => {
@@ -1252,84 +1247,111 @@ impl Handler for QuoteStreamHandler {
             }
         };
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let ts_ms = qd
+        let explicit_lp_ts_ms = qd
             .value
             .timestamp
             .filter(|t| t.is_finite() && *t > 0.0)
-            .map_or(now_ms, |secs| (secs as i64).saturating_mul(1_000));
+            .map(|secs| (secs as i64).saturating_mul(1_000));
+        let incoming_price = qd.value.price.filter(|x| x.is_finite() && *x > 0.0);
 
-        let snapshot = {
-            let mut map = self
-                .merged_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = map.entry(ticker.clone()).or_insert_with(|| LiveQuote {
-                ticker: ticker.clone(),
-                exchange: exchange.clone(),
-                symbol: symbol.clone(),
-                timestamp_ms: ts_ms,
-                last_price: None,
-                bid: None,
-                bid_size: None,
-                ask: None,
-                ask_size: None,
-                open: None,
-                high: None,
-                low: None,
-                prev_close: None,
-                change: None,
-                change_percent: None,
-                volume: None,
-                currency: None,
-            });
-            entry.timestamp_ms = ts_ms;
-            if let Some(v) = qd.value.price.filter(|x| x.is_finite()) {
-                entry.last_price = Some(v);
+        let mut map = self
+            .merged_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(ticker.clone()).or_insert_with(|| LiveQuote {
+            ticker: ticker.clone(),
+            exchange: exchange.clone(),
+            symbol: symbol.clone(),
+            timestamp_ms: explicit_lp_ts_ms.unwrap_or(0),
+            last_price: None,
+            bid: None,
+            bid_size: None,
+            ask: None,
+            ask_size: None,
+            open: None,
+            high: None,
+            low: None,
+            prev_close: None,
+            change: None,
+            change_percent: None,
+            volume: None,
+            currency: None,
+        });
+        let price_changed = incoming_price.is_some_and(|px| entry.last_price != Some(px));
+        if let Some(v) = incoming_price {
+            entry.last_price = Some(v);
+        }
+        if let Some(v) = qd.value.bid.filter(|x| x.is_finite()) {
+            entry.bid = Some(v);
+        }
+        if let Some(v) = qd.value.bid_size.filter(|x| x.is_finite()) {
+            entry.bid_size = Some(v);
+        }
+        if let Some(v) = qd.value.ask.filter(|x| x.is_finite()) {
+            entry.ask = Some(v);
+        }
+        if let Some(v) = qd.value.ask_size.filter(|x| x.is_finite()) {
+            entry.ask_size = Some(v);
+        }
+        if let Some(v) = qd.value.open.filter(|x| x.is_finite()) {
+            entry.open = Some(v);
+        }
+        if let Some(v) = qd.value.high.filter(|x| x.is_finite()) {
+            entry.high = Some(v);
+        }
+        if let Some(v) = qd.value.low.filter(|x| x.is_finite()) {
+            entry.low = Some(v);
+        }
+        if let Some(v) = qd.value.prev_close.filter(|x| x.is_finite()) {
+            entry.prev_close = Some(v);
+        }
+        if let Some(v) = qd.value.change.filter(|x| x.is_finite()) {
+            entry.change = Some(v);
+        }
+        if let Some(v) = qd.value.change_percent.filter(|x| x.is_finite()) {
+            entry.change_percent = Some(v);
+        }
+        if let Some(v) = qd.value.volume.filter(|x| x.is_finite()) {
+            entry.volume = Some(v);
+        }
+        if let Some(cur) = qd.value.currency {
+            let s = cur.as_str().trim();
+            if !s.is_empty() {
+                entry.currency = Some(s.to_owned());
             }
-            if let Some(v) = qd.value.bid.filter(|x| x.is_finite()) {
-                entry.bid = Some(v);
-            }
-            if let Some(v) = qd.value.bid_size.filter(|x| x.is_finite()) {
-                entry.bid_size = Some(v);
-            }
-            if let Some(v) = qd.value.ask.filter(|x| x.is_finite()) {
-                entry.ask = Some(v);
-            }
-            if let Some(v) = qd.value.ask_size.filter(|x| x.is_finite()) {
-                entry.ask_size = Some(v);
-            }
-            if let Some(v) = qd.value.open.filter(|x| x.is_finite()) {
-                entry.open = Some(v);
-            }
-            if let Some(v) = qd.value.high.filter(|x| x.is_finite()) {
-                entry.high = Some(v);
-            }
-            if let Some(v) = qd.value.low.filter(|x| x.is_finite()) {
-                entry.low = Some(v);
-            }
-            if let Some(v) = qd.value.prev_close.filter(|x| x.is_finite()) {
-                entry.prev_close = Some(v);
-            }
-            if let Some(v) = qd.value.change.filter(|x| x.is_finite()) {
-                entry.change = Some(v);
-            }
-            if let Some(v) = qd.value.change_percent.filter(|x| x.is_finite()) {
-                entry.change_percent = Some(v);
-            }
-            if let Some(v) = qd.value.volume.filter(|x| x.is_finite()) {
-                entry.volume = Some(v);
-            }
-            if let Some(cur) = qd.value.currency {
-                let s = cur.as_str().trim();
-                if !s.is_empty() {
-                    entry.currency = Some(s.to_owned());
-                }
-            }
-            entry.clone()
+        }
+
+        let has_market_fields = entry.last_price.is_some()
+            || entry.bid.is_some()
+            || entry.ask.is_some()
+            || entry.volume.is_some();
+
+        // Preserve authentic exchange `lp_time` across weekend / pre-open metadata & orderbook
+        // delta frames that omit `lp_time`, falling back to `fallback_now_ms` only when a genuinely
+        // new trade price arrives without `lp_time` or no exchange timestamp has been recorded yet.
+        if let Some(lp_ts) = explicit_lp_ts_ms {
+            entry.timestamp_ms = lp_ts;
+        } else if price_changed || (has_market_fields && entry.timestamp_ms <= 0) {
+            entry.timestamp_ms = fallback_now_ms;
+        }
+
+        has_market_fields.then(|| entry.clone())
+    }
+}
+
+impl Handler for QuoteStreamHandler {
+    fn handle_events(&self, _event: TradingViewDataEvent, _message: &[Value]) {
+        // Quote frames are processed exclusively in `handle_quote_data` to prevent double delivery.
+    }
+
+    fn handle_quote_data(&self, message: &[Value]) {
+        let Some(payload) = message.get(1) else {
+            return;
         };
-
-        let _ = self.tx.try_send(snapshot);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(snapshot) = self.merge_quote_payload_with_fallback_clock(payload, now_ms) {
+            let _ = self.tx.try_send(snapshot);
+        }
     }
 
     fn handle_series_data(&self, _event: TradingViewDataEvent, _messages: &[Value]) {}
@@ -1586,5 +1608,85 @@ mod tests {
         let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
         assert_eq!(map_to_tv_wire_symbol(&fpt), fpt);
         assert_eq!(map_from_tv_wire_symbol(&fpt), fpt);
+    }
+
+    #[test]
+    fn quote_stream_handler_preserves_authentic_lp_time_across_non_trade_delta_frames() {
+        let (tx, _rx) = mpsc::channel::<LiveQuote>(16);
+        let handler = QuoteStreamHandler {
+            tx,
+            merged_state: Mutex::new(HashMap::new()),
+        };
+
+        let friday_1445_secs = 1_766_648_700_i64; // 2026-12-25 07:45:00 UTC (14:45 ICT)
+        let monday_preopen_ms = 1_766_887_500_000_i64; // 2026-12-28 02:05:00 UTC (09:05 ICT)
+
+        // 1. Header-only metadata `qsd` frame must NOT emit a `last_price: None` quote stamped with Monday wall-clock.
+        let header_frame = serde_json::json!({
+            "n": "HOSE:FPT",
+            "s": "ok",
+            "v": {
+                "short_name": "FPT",
+                "exchange": "HOSE",
+                "currency_id": "VND"
+            }
+        });
+        assert!(
+            handler
+                .merge_quote_payload_with_fallback_clock(&header_frame, monday_preopen_ms)
+                .is_none()
+        );
+
+        // 2. Trade snapshot `qsd` frame carrying Friday's `lp_time` preserves Friday's exchange timestamp.
+        let friday_trade_frame = serde_json::json!({
+            "n": "HOSE:FPT",
+            "s": "ok",
+            "v": {
+                "lp": 138_000.0,
+                "lp_time": friday_1445_secs as f64,
+                "ch": 3_000.0,
+                "chp": 2.22,
+                "prev_close_price": 135_000.0,
+                "volume": 2_400_000.0
+            }
+        });
+        let q1 = handler
+            .merge_quote_payload_with_fallback_clock(&friday_trade_frame, monday_preopen_ms)
+            .expect("trade frame emits LiveQuote");
+        assert_eq!(q1.timestamp_ms, friday_1445_secs * 1_000);
+        assert_eq!(q1.last_price, Some(138_000.0));
+        assert_eq!(q1.currency.as_deref(), Some("VND"));
+
+        // 3. Subsequent Monday pre-open ATO orderbook / metadata delta frame without `lp_time`
+        // MUST preserve Friday's `lp_time` rather than stamping Monday wall-clock onto Friday's close!
+        let preopen_bid_ask_frame = serde_json::json!({
+            "n": "HOSE:FPT",
+            "s": "ok",
+            "v": {
+                "bid": 138_500.0,
+                "ask": 139_000.0
+            }
+        });
+        let q2 = handler
+            .merge_quote_payload_with_fallback_clock(&preopen_bid_ask_frame, monday_preopen_ms)
+            .expect("orderbook frame emits updated bid/ask");
+        assert_eq!(q2.timestamp_ms, friday_1445_secs * 1_000);
+        assert_eq!(q2.bid, Some(138_500.0));
+        assert_eq!(q2.ask, Some(139_000.0));
+
+        // 4. Genuine new intraday trade price (`lp = 139_200`) omitting `lp_time` advances to fallback clock.
+        let monday_ato_ms = 1_766_888_105_000_i64; // 09:15:05 ICT
+        let price_only_delta = serde_json::json!({
+            "n": "HOSE:FPT",
+            "s": "ok",
+            "v": {
+                "lp": 139_200.0
+            }
+        });
+        let q3 = handler
+            .merge_quote_payload_with_fallback_clock(&price_only_delta, monday_ato_ms)
+            .expect("new trade delta emits LiveQuote");
+        assert_eq!(q3.timestamp_ms, monday_ato_ms);
+        assert_eq!(q3.last_price, Some(139_200.0));
     }
 }

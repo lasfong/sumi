@@ -113,6 +113,14 @@ pub struct RealHoldingShieldItemDto {
     pub latest_candle_date: Option<String>,
     #[serde(default)]
     pub candle_lags_vnindex: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_close_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_change_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_pnl_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_rvol20: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +141,10 @@ pub struct RealPortfolioShieldReportDto {
     pub holdings: Vec<RealHoldingShieldItemDto>,
     pub urgent_alert_count: usize,
     pub summary_vi: String,
+    #[serde(default)]
+    pub day_pnl_total_vnd: f64,
+    #[serde(default)]
+    pub day_pnl_pct_nav: f64,
 }
 
 // ============================================================================
@@ -854,6 +866,11 @@ impl SumiAgentMemoryStore {
         if let Ok(raw) = std::fs::read_to_string(&disk_cache_path)
             && let Ok(parsed) = serde_json::from_str::<HoldingShieldDiskCacheV1>(&raw)
             && let Some((_, hit)) = parsed.entries.into_iter().find(|(k, _)| k == &cache_key)
+            && !(market_store.is_some()
+                && hit
+                    .holdings
+                    .iter()
+                    .any(|h| h.current_close_splits.is_some() && h.day_change_pct.is_none()))
         {
             if let Ok(mut guard) = holding_shield_ram_cache().lock() {
                 if guard.len() >= 128 {
@@ -958,7 +975,7 @@ impl SumiAgentMemoryStore {
             |b| sqlite_header_and_wal_fingerprint(b.sqlite_path()),
         );
         Ok(format!(
-            "v433_shield_v1|as_of={as_of}|ws={ws_stamp}|tx={tx_stamp}|div={div_stamp}|mkt={mkt_stamp}|ymk={ymk_stamp}"
+            "v450_shield_v2|as_of={as_of}|ws={ws_stamp}|tx={tx_stamp}|div={div_stamp}|mkt={mkt_stamp}|ymk={ymk_stamp}"
         ))
     }
 
@@ -1081,6 +1098,21 @@ impl SumiAgentMemoryStore {
                     true
                 };
                 sort_holding_shield_items_surgically(&mut shield_items);
+                let day_pnl_total_vnd: f64 = shield_items
+                    .iter()
+                    .filter_map(|i| i.day_pnl_vnd)
+                    .filter(|v| v.is_finite())
+                    .sum();
+                let prev_nav_vnd = if eff_nav_out - day_pnl_total_vnd > 1.0 {
+                    eff_nav_out - day_pnl_total_vnd
+                } else {
+                    eff_nav_out.max(1.0)
+                };
+                let day_pnl_pct_nav = if eff_nav_out > 0.0 && !shield_items.is_empty() {
+                    (day_pnl_total_vnd / prev_nav_vnd) * 100.0
+                } else {
+                    0.0
+                };
                 let summary_vi = format!(
                     "Khiên Danh Mục Thật (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
                     shield_items.len()
@@ -1101,6 +1133,8 @@ impl SumiAgentMemoryStore {
                     holdings: shield_items,
                     urgent_alert_count,
                     summary_vi,
+                    day_pnl_total_vnd,
+                    day_pnl_pct_nav,
                 });
             }
             return Ok(RealPortfolioShieldReportDto {
@@ -1119,6 +1153,8 @@ impl SumiAgentMemoryStore {
                 holdings: Vec::new(),
                 urgent_alert_count: 0,
                 summary_vi: "Chưa đồng bộ Danh mục thật từ Doraemi/Yumeko. Bấm `Đồng bộ Danh mục thật` để kết nối Read-Only lịch sử 2021–2026.".to_owned(),
+                day_pnl_total_vnd: 0.0,
+                day_pnl_pct_nav: 0.0,
             });
         };
 
@@ -1286,6 +1322,22 @@ impl SumiAgentMemoryStore {
             )
         };
 
+        let day_pnl_total_vnd: f64 = shield_items
+            .iter()
+            .filter_map(|i| i.day_pnl_vnd)
+            .filter(|v| v.is_finite())
+            .sum();
+        let prev_nav_vnd = if eff_nav_out - day_pnl_total_vnd > 1.0 {
+            eff_nav_out - day_pnl_total_vnd
+        } else {
+            eff_nav_out.max(1.0)
+        };
+        let day_pnl_pct_nav = if eff_nav_out > 0.0 && !shield_items.is_empty() {
+            (day_pnl_total_vnd / prev_nav_vnd) * 100.0
+        } else {
+            0.0
+        };
+
         Ok(RealPortfolioShieldReportDto {
             synced: true,
             workspace_revision: Some(ws.workspace_revision),
@@ -1302,6 +1354,8 @@ impl SumiAgentMemoryStore {
             holdings: shield_items,
             urgent_alert_count,
             summary_vi,
+            day_pnl_total_vnd,
+            day_pnl_pct_nav,
         })
     }
 
@@ -2940,6 +2994,10 @@ fn build_holding_shield_item_with_vni(
     let mut sma50_vnd_opt: Option<f64> = None;
     let mut latest_candle_date: Option<String> = None;
     let mut candle_lags_vnindex = false;
+    let mut prev_close_vnd_opt: Option<f64> = None;
+    let mut day_change_pct_opt: Option<f64> = None;
+    let mut day_pnl_vnd_opt: Option<f64> = None;
+    let mut day_rvol20_opt: Option<f64> = None;
 
     if let Some(st) = market_store {
         let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
@@ -3014,26 +3072,101 @@ fn build_holding_shield_item_with_vni(
 
         if let Some(last_s) = splits.last() {
             close_splits_opt = Some(last_s.close);
-            let k =
+            let k_raw =
                 sumi_core::forensics::causal_same_day_split_factor_k(&splits, &unadj, cutoff_days);
             let ds = candle_ict_civil_days(last_s.timestamp);
-            let last_u = unadj
+            let same_day_u_opt = unadj
                 .iter()
                 .rfind(|u| candle_ict_civil_days(u.timestamp) <= ds)
                 .filter(|u| u.close > 0.0 && candle_ict_civil_days(u.timestamp) == ds)
-                .map(|u| u.close)
-                .unwrap_or_else(|| {
-                    if k > 1e-6 {
-                        last_s.close / k
-                    } else {
-                        last_s.close
-                    }
-                });
+                .map(|u| u.close);
             let bar_dt = candle_ymd_string(last_s.timestamp);
+            // When `Unadjusted` lags `Splits` by 1 bar (`same_day_u_opt.is_none()`) on an ex-dividend
+            // or ex-split session (`ds`), `causal_same_day_split_factor_k` sees only `T-1` (`k_raw = k(T-1)`).
+            // At the head of `sumi_market.db`'s `Adjustment::Splits` series (`ds >= splits_head_days`),
+            // backward-adjusted `Splits` is already in `ds`'s `1.0x` nominal VND scale — so projecting
+            // through `k(T-1)` would mix `T-1` (`anchor_u`, `sma50`, `kl`) with `T` (`cur_px`) on `<= 8%`
+            // cash dividends or `>= 2%` intraday moves and falsely trigger `ACTION_BREACH_SL`.
+            let splits_head_days = st
+                .series_meta(&sumi_data::SeriesKey::new(
+                    &sym_key,
+                    Interval::D1,
+                    Adjustment::Splits,
+                ))
+                .ok()
+                .flatten()
+                .filter(|m| m.bar_count > 0 && m.latest_ms > 0)
+                .map(|m| candle_ict_civil_days(m.latest_ms.div_euclid(1_000)));
+            let (ws_matches_post_event_splits, synthetic_non_unit_head) = if same_day_u_opt
+                .is_none()
+                && bar_dt.as_str() == ws_as_of
+                && cur_px > 0.0
+                && last_s.close > 0.0
+                && k_raw > 1e-6
+                && (k_raw - 1.0).abs() > 0.015
+            {
+                let projected_prev_scale = last_s.close / k_raw;
+                let rel_diff_splits = (cur_px - last_s.close).abs() / last_s.close;
+                let rel_diff_prev = (cur_px - projected_prev_scale).abs() / projected_prev_scale;
+                (
+                    rel_diff_splits + 0.015 < rel_diff_prev,
+                    rel_diff_prev + 0.015 < rel_diff_splits,
+                )
+            } else {
+                (false, false)
+            };
+            let k = if same_day_u_opt.is_none()
+                && !synthetic_non_unit_head
+                && (splits_head_days.is_some_and(|hd| ds >= hd) || ws_matches_post_event_splits)
+            {
+                1.0
+            } else {
+                k_raw
+            };
+            let last_u = same_day_u_opt.unwrap_or_else(|| {
+                if k > 1e-6 {
+                    last_s.close / k
+                } else {
+                    last_s.close
+                }
+            });
             candle_lags_vnindex = vni_latest_ymd.is_some_and(|vni_dt| bar_dt.as_str() < vni_dt);
             if cur_px <= 0.0 || (last_u > 0.0 && (as_of < ws_as_of || bar_dt.as_str() > ws_as_of)) {
                 cur_px = last_u;
                 repriced_from_store = true;
+            }
+            let rvol_tail = &splits[splits.len().saturating_sub(25)..];
+            day_rvol20_opt = sumi_core::scanner::compute_causal_rvol(rvol_tail, 20)
+                .last()
+                .copied()
+                .flatten()
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            if last_s.close > 0.0
+                && let Some(prev_s) = splits
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find(|c| candle_ict_civil_days(c.timestamp) < ds && c.close > 0.0)
+            {
+                let anchor_u = if last_u > 0.0 { last_u } else { cur_px };
+                let eff_today_px =
+                    if bar_dt.as_str() < ws_as_of && !repriced_from_store && anchor_u > 0.0 {
+                        anchor_u
+                    } else if cur_px > 0.0 {
+                        cur_px
+                    } else {
+                        anchor_u
+                    };
+                let prev_ref_vnd = anchor_u * (prev_s.close / last_s.close);
+                if prev_ref_vnd.is_finite() && prev_ref_vnd > 0.0 && eff_today_px > 0.0 {
+                    let chg_pct = ((eff_today_px - prev_ref_vnd) / prev_ref_vnd) * 100.0;
+                    let day_pnl = (eff_today_px - prev_ref_vnd) * h.quantity;
+                    if chg_pct.is_finite() && day_pnl.is_finite() {
+                        prev_close_vnd_opt = Some(prev_ref_vnd);
+                        day_change_pct_opt = Some(chg_pct);
+                        day_pnl_vnd_opt = Some(day_pnl);
+                    }
+                }
             }
             latest_candle_date = Some(bar_dt);
             split_factor_k_opt = Some(k);
@@ -3336,6 +3469,10 @@ fn build_holding_shield_item_with_vni(
         action_tier_label_vi,
         latest_candle_date,
         candle_lags_vnindex,
+        prev_close_vnd: prev_close_vnd_opt,
+        day_change_pct: day_change_pct_opt,
+        day_pnl_vnd: day_pnl_vnd_opt,
+        day_rvol20: day_rvol20_opt,
     }
 }
 
@@ -6280,5 +6417,405 @@ mod tests {
             "Same-day EOD bar update must bust holding_shield cache and reprice FPT to 140,000đ, got {}",
             refreshed.holdings[0].market_price_vnd
         );
+    }
+
+    #[test]
+    fn v45_holding_shield_intraday_delta_prevents_fake_ex_dividend_crash_and_self_heals_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain_dir = dir.path().join("agent_brain");
+        let mkt_path = dir.path().join("market_v45_gdkhq.db");
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let mkt = SqliteMarketStore::open(&mkt_path).unwrap();
+
+        let fpt_sk = SymbolKey::new("HOSE", "FPT").unwrap();
+        let mbb_sk = SymbolKey::new("HOSE", "MBB").unwrap();
+        let d_base = sumi_core::data::days_from_civil(2026, 11, 20);
+        // 21 warmup sessions (indices 0..=20) + index 21 (2026-12-21, GDKHQ 20% stock dividend on MBB)
+        let mut fpt_bars = Vec::new();
+        let mut mbb_splits = Vec::new();
+        let mut mbb_unadj = Vec::new();
+        for i in 0..=20_i64 {
+            let ts = (d_base + i) * 86_400_000;
+            // FPT steady 100,000 VND, volume 1,000,000
+            fpt_bars.push(OhlcvBar::new(
+                ts,
+                99_500.0,
+                100_500.0,
+                99_000.0,
+                100_000.0,
+                1_000_000.0,
+            ));
+            // MBB pre-split raw = 30,000 VND; split-adjusted (1.2x on day 21) = 25,000
+            mbb_unadj.push(OhlcvBar::new(
+                ts,
+                29_800.0,
+                30_200.0,
+                29_500.0,
+                30_000.0,
+                2_000_000.0,
+            ));
+            mbb_splits.push(OhlcvBar::new(
+                ts,
+                24_833.333_333,
+                25_166.666_667,
+                24_583.333_333,
+                25_000.0,
+                2_400_000.0,
+            ));
+        }
+        // Day 21 (`2026-12-11` civil):
+        // - FPT rises +3.0% (100,000 -> 103,000 VND) on 2.5x volume (2,500,000 vs 1,000,000)
+        // - MBB has 20% stock dividend GDKHQ: reference drops 30,000 -> 25,000 VND, closes at 25,500 VND (+2.00%, 1.5x RVol)
+        let d_gdkhq = d_base + 21;
+        let ts_gdkhq = d_gdkhq * 86_400_000;
+        let (yr, mo, dy) = sumi_core::data::civil_from_days(d_gdkhq);
+        let as_of_gdkhq = format!("{yr:04}-{mo:02}-{dy:02}");
+        fpt_bars.push(OhlcvBar::new(
+            ts_gdkhq,
+            100_500.0,
+            103_500.0,
+            100_000.0,
+            103_000.0,
+            2_500_000.0,
+        ));
+        mbb_unadj.push(OhlcvBar::new(
+            ts_gdkhq,
+            25_100.0,
+            25_600.0,
+            25_000.0,
+            25_500.0,
+            3_600_000.0,
+        ));
+        mbb_splits.push(OhlcvBar::new(
+            ts_gdkhq,
+            25_100.0,
+            25_600.0,
+            25_000.0,
+            25_500.0,
+            3_600_000.0,
+        ));
+
+        for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+            mkt.upsert_bars(
+                &SeriesKey::new(&fpt_sk, Interval::D1, adj),
+                &fpt_bars,
+                "cafef",
+                Some(false),
+            )
+            .unwrap();
+        }
+        mkt.upsert_bars(
+            &SeriesKey::new(&mbb_sk, Interval::D1, Adjustment::Splits),
+            &mbb_splits,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+        mkt.upsert_bars(
+            &SeriesKey::new(&mbb_sk, Interval::D1, Adjustment::Unadjusted),
+            &mbb_unadj,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+
+        let mut ws = sample_workspace("rev_v45_gdkhq");
+        ws.as_of = as_of_gdkhq.clone();
+        ws.cash_vnd = 47_500_000.0;
+        // FPT: 1,000 shares @ 103,000 = 103,000,000; MBB: 2,000 post-split shares @ 25,500 = 51,000,000
+        // Total market value = 154,000,000; NAV = 201,500,000 (yesterday NAV = 197,500,000, day PnL = +4,000,000)
+        ws.market_value_vnd = 154_000_000.0;
+        ws.nav_vnd = 201_500_000.0;
+        ws.holdings = vec![
+            RealHoldingItemDto {
+                symbol: "FPT".to_owned(),
+                canonical_ticker: "HOSE:FPT".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "open".to_owned(),
+                quantity: 1_000.0,
+                sellable_qty: Some(1_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 95_000.0,
+                cost_basis_vnd: 95_000_000.0,
+                market_price_vnd: 103_000.0,
+                market_value_vnd: 103_000_000.0,
+                unrealized_pnl_vnd: Some(8_000_000.0),
+                unrealized_pnl_pct: Some(8.421),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+            RealHoldingItemDto {
+                symbol: "MBB".to_owned(),
+                canonical_ticker: "HOSE:MBB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "open".to_owned(),
+                quantity: 2_000.0,
+                sellable_qty: Some(2_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 24_000.0,
+                cost_basis_vnd: 48_000_000.0,
+                market_price_vnd: 25_500.0,
+                market_value_vnd: 51_000_000.0,
+                unrealized_pnl_vnd: Some(3_000_000.0),
+                unrealized_pnl_pct: Some(6.25),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+        ];
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        let shield = mem
+            .evaluate_personal_holding_shield(Some(&mkt), &as_of_gdkhq)
+            .unwrap();
+        let fpt = shield
+            .holdings
+            .iter()
+            .find(|h| h.symbol == "FPT")
+            .expect("FPT holding");
+        let mbb = shield
+            .holdings
+            .iter()
+            .find(|h| h.symbol == "MBB")
+            .expect("MBB holding");
+
+        assert!((fpt.prev_close_vnd.unwrap() - 100_000.0).abs() < 1e-4);
+        assert!((fpt.day_change_pct.unwrap() - 3.0).abs() < 1e-4);
+        assert!((fpt.day_pnl_vnd.unwrap() - 3_000_000.0).abs() < 1e-2);
+        assert!((fpt.day_rvol20.unwrap() - 2.5).abs() < 1e-4);
+
+        // Ex-dividend / ex-split guard: MBB MUST report +2.0% vs 25,000 VND GDKHQ reference (NEVER -15.0% vs 30,000 VND!)
+        assert!((mbb.prev_close_vnd.unwrap() - 25_000.0).abs() < 1e-4);
+        assert!((mbb.day_change_pct.unwrap() - 2.0).abs() < 1e-4);
+        assert!((mbb.day_pnl_vnd.unwrap() - 1_000_000.0).abs() < 1e-2);
+        assert!((mbb.day_rvol20.unwrap() - 1.5).abs() < 1e-4);
+
+        // Portfolio aggregate day PnL = +3.0M + +1.0M = +4.0M VND (+2.0253% vs 197.5M start-of-day NAV)
+        assert!((shield.day_pnl_total_vnd - 4_000_000.0).abs() < 1e-2);
+        let expected_nav_pct = (4_000_000.0 / 197_500_000.0) * 100.0;
+        assert!((shield.day_pnl_pct_nav - expected_nav_pct).abs() < 1e-4);
+
+        // Simulate a legacy disk cache entry missing `day_change_pct` under the current cache key -> MUST self-heal!
+        let cache_key = mem
+            .build_holding_shield_cache_key(Some(&mkt), &as_of_gdkhq)
+            .unwrap();
+        let mut degraded = shield.clone();
+        degraded.holdings[0].day_change_pct = None;
+        degraded.holdings[0].prev_close_vnd = None;
+        let legacy_disk = HoldingShieldDiskCacheV1 {
+            entries: vec![(cache_key, degraded)],
+        };
+        std::fs::write(
+            brain_dir.join(HOLDING_SHIELD_CACHE_FILE),
+            serde_json::to_string(&legacy_disk).unwrap(),
+        )
+        .unwrap();
+        holding_shield_ram_cache().lock().unwrap().clear();
+
+        let healed = mem
+            .evaluate_personal_holding_shield(Some(&mkt), &as_of_gdkhq)
+            .unwrap();
+        assert!(healed.holdings.iter().all(|h| h.day_change_pct.is_some()));
+    }
+
+    #[test]
+    fn v45_holding_shield_unadjusted_1bar_lag_on_cash_dividend_and_intraday_split_never_mixes_scales()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let brain_dir = dir.path().join("agent_brain");
+        let mkt_path = dir.path().join("market_v45_u_lag_gdkhq.db");
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let mkt = SqliteMarketStore::open(&mkt_path).unwrap();
+
+        // 1) ACB: 5% cash dividend (`<= 8%`: 30,000 -> GDKHQ ref 28,500 -> close 28,800 = +1.0526%),
+        //    where `Splits` updated to Day T while `Unadjusted` lags at Day T-1 (30,000).
+        // 2) MBB: 20% stock split (30,000 -> GDKHQ ref 25,000 -> morning `Splits` bar 25,500 ->
+        //    afternoon live portfolio price 26,500 = +6.00%, `>= 2%` intraday drift from `last_s`),
+        //    where `Unadjusted` ALSO lags at Day T-1 (30,000).
+        let acb_sk = SymbolKey::new("HOSE", "ACB").unwrap();
+        let mbb_sk = SymbolKey::new("HOSE", "MBB").unwrap();
+        let d_base = sumi_core::data::days_from_civil(2026, 10, 1);
+        let mut acb_splits = Vec::new();
+        let mut acb_unadj = Vec::new();
+        let mut mbb_splits = Vec::new();
+        let mut mbb_unadj = Vec::new();
+
+        for i in 0..=55_i64 {
+            let ts = (d_base + i) * 86_400_000;
+            acb_unadj.push(OhlcvBar::new(
+                ts,
+                29_800.0,
+                30_200.0,
+                29_600.0,
+                30_000.0,
+                1_500_000.0,
+            ));
+            acb_splits.push(OhlcvBar::new(
+                ts,
+                28_310.0,
+                28_690.0,
+                28_120.0,
+                28_500.0,
+                1_500_000.0,
+            ));
+            mbb_unadj.push(OhlcvBar::new(
+                ts,
+                29_700.0,
+                30_300.0,
+                29_500.0,
+                30_000.0,
+                2_000_000.0,
+            ));
+            mbb_splits.push(OhlcvBar::new(
+                ts,
+                24_750.0,
+                25_250.0,
+                24_583.333_333,
+                25_000.0,
+                2_400_000.0,
+            ));
+        }
+
+        let d_t = d_base + 56;
+        let ts_t = d_t * 86_400_000;
+        let (yr, mo, dy) = sumi_core::data::civil_from_days(d_t);
+        let as_of_t = format!("{yr:04}-{mo:02}-{dy:02}");
+        // Only `Splits` receives Day T; `Unadjusted` intentionally lags at T-1!
+        acb_splits.push(OhlcvBar::new(
+            ts_t,
+            28_550.0,
+            28_900.0,
+            28_450.0,
+            28_800.0,
+            1_800_000.0,
+        ));
+        mbb_splits.push(OhlcvBar::new(
+            ts_t,
+            25_100.0,
+            25_700.0,
+            25_000.0,
+            25_500.0,
+            3_000_000.0,
+        ));
+
+        mkt.upsert_bars(
+            &SeriesKey::new(&acb_sk, Interval::D1, Adjustment::Splits),
+            &acb_splits,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+        mkt.upsert_bars(
+            &SeriesKey::new(&acb_sk, Interval::D1, Adjustment::Unadjusted),
+            &acb_unadj,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+        mkt.upsert_bars(
+            &SeriesKey::new(&mbb_sk, Interval::D1, Adjustment::Splits),
+            &mbb_splits,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+        mkt.upsert_bars(
+            &SeriesKey::new(&mbb_sk, Interval::D1, Adjustment::Unadjusted),
+            &mbb_unadj,
+            "tradingview",
+            Some(false),
+        )
+        .unwrap();
+
+        let mut ws = sample_workspace("rev_v45_u_lag");
+        ws.as_of = as_of_t.clone();
+        ws.cash_vnd = 50_000_000.0;
+        ws.market_value_vnd = 28_800_000.0 + 53_000_000.0;
+        ws.nav_vnd = 50_000_000.0 + ws.market_value_vnd;
+        ws.holdings = vec![
+            RealHoldingItemDto {
+                symbol: "ACB".to_owned(),
+                canonical_ticker: "HOSE:ACB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "open".to_owned(),
+                quantity: 1_000.0,
+                sellable_qty: Some(1_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 27_000.0,
+                cost_basis_vnd: 27_000_000.0,
+                market_price_vnd: 28_800.0,
+                market_value_vnd: 28_800_000.0,
+                unrealized_pnl_vnd: Some(1_800_000.0),
+                unrealized_pnl_pct: Some(6.6667),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+            RealHoldingItemDto {
+                symbol: "MBB".to_owned(),
+                canonical_ticker: "HOSE:MBB".to_owned(),
+                instrument_kind: RealInstrumentKind::Equity,
+                state: "open".to_owned(),
+                quantity: 2_000.0,
+                sellable_qty: Some(2_000.0),
+                locked_t2_qty: Some(0.0),
+                avg_cost_vnd: 24_500.0,
+                cost_basis_vnd: 49_000_000.0,
+                market_price_vnd: 26_500.0, // afternoon live price (+3.92% above morning `last_s = 25,500`)
+                market_value_vnd: 53_000_000.0,
+                unrealized_pnl_vnd: Some(4_000_000.0),
+                unrealized_pnl_pct: Some(8.1633),
+                realized_pnl_vnd: None,
+                nav_weight_pct: None,
+            },
+        ];
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        let shield = mem
+            .evaluate_personal_holding_shield(Some(&mkt), &as_of_t)
+            .unwrap();
+        let acb = shield
+            .holdings
+            .iter()
+            .find(|h| h.symbol == "ACB")
+            .expect("ACB holding");
+        let mbb = shield
+            .holdings
+            .iter()
+            .find(|h| h.symbol == "MBB")
+            .expect("MBB holding");
+
+        // ACB 5% cash dividend: ref = 28,500 -> 28,800 (+1.0526%, +300,000 VND), NEVER -4.00% vs 30,000!
+        assert_eq!(acb.split_factor_k, Some(1.0));
+        assert!((acb.prev_close_vnd.unwrap() - 28_500.0).abs() < 1e-4);
+        let expected_acb_pct = ((28_800.0 - 28_500.0) / 28_500.0) * 100.0;
+        assert!((acb.day_change_pct.unwrap() - expected_acb_pct).abs() < 1e-4);
+        assert!((acb.day_pnl_vnd.unwrap() - 300_000.0).abs() < 1e-2);
+        assert_ne!(acb.action_tier, "ACTION_BREACH_SL");
+
+        // MBB 20% stock split + afternoon live price 26,500: ref = 25,000 -> 26,500 (+6.00%, +3,000,000 VND),
+        // `split_factor_k = 1.0`, and `sma50_vnd` / `stop_loss_keylevel_vnd` stay in post-split `~25k` scale!
+        assert_eq!(mbb.split_factor_k, Some(1.0));
+        assert!((mbb.prev_close_vnd.unwrap() - 25_000.0).abs() < 1e-4);
+        assert!((mbb.day_change_pct.unwrap() - 6.0).abs() < 1e-4);
+        assert!((mbb.day_pnl_vnd.unwrap() - 3_000_000.0).abs() < 1e-2);
+        assert!(mbb.sma50_vnd.unwrap() < 26_000.0);
+        assert_ne!(mbb.action_tier, "ACTION_BREACH_SL");
     }
 }

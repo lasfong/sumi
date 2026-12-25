@@ -287,6 +287,33 @@ impl PitUniverseTierCache {
             .load_vn_unadjusted_close_map(cutoff_ms_opt)
             .unwrap_or_default();
 
+        let anchor_ms = store
+            .d1_candles_watermark_as_of(cutoff_ms_opt)
+            .ok()
+            .and_then(|wm| wm.split(':').next().and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or(0);
+        let eff_anchor_ms = match (cutoff_ms_opt, (anchor_ms > 0).then_some(anchor_ms)) {
+            (Some(c), Some(a)) => c.min(a),
+            (Some(c), None) => c,
+            (None, Some(a)) => a,
+            (None, None) => 0,
+        };
+        let min_batch_ts_ms = if eff_anchor_ms > 0 {
+            eff_anchor_ms.saturating_sub(560 * 86_400_000)
+        } else {
+            0
+        };
+        let mut splits_batch = store
+            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)
+            .unwrap_or_default();
+        let mut unadj_batch = store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                cutoff_ms_opt,
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default();
+
         let all_syms = store
             .search_local_symbols("", None, 3_000)
             .unwrap_or_default();
@@ -307,35 +334,69 @@ impl PitUniverseTierCache {
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
                 continue;
             };
-            let Ok(page) = store.query_bars(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                qmode,
-                QUARTER_WINDOW_BARS,
-            ) else {
-                continue;
+            let tk_key = key.ticker();
+            let splits_bars = match splits_batch.remove(&tk_key) {
+                Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
+                Some(b)
+                    if store
+                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+                {
+                    b
+                }
+                _ => match store.query_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                    qmode,
+                    QUARTER_WINDOW_BARS,
+                ) {
+                    Ok(p) => p.bars,
+                    Err(_) => continue,
+                },
             };
-            if page.bars.len() < 20 {
+            let splits_slice = if splits_bars.len() > QUARTER_WINDOW_BARS {
+                &splits_bars[splits_bars.len() - QUARTER_WINDOW_BARS..]
+            } else {
+                splits_bars.as_slice()
+            };
+            if splits_slice.len() < 20 {
                 continue;
             }
-            let candles: Vec<Candle> = page
-                .bars
+            let candles: Vec<Candle> = splits_slice
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            let mut raw_candles: Vec<Candle> = store
-                .query_bars(
-                    &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
-                    qmode,
-                    QUARTER_WINDOW_BARS,
-                )
-                .ok()
-                .map(|p| {
-                    p.bars
-                        .iter()
-                        .map(|b| b.to_core_candle(Interval::D1))
-                        .collect()
-                })
-                .unwrap_or_default();
+
+            let unadj_bars = match unadj_batch.remove(&tk_key) {
+                Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
+                Some(b)
+                    if store
+                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+                {
+                    b
+                }
+                _ => store
+                    .query_bars(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                        qmode,
+                        QUARTER_WINDOW_BARS,
+                    )
+                    .map(|p| p.bars)
+                    .unwrap_or_default(),
+            };
+            let unadj_slice = if unadj_bars.len() > QUARTER_WINDOW_BARS {
+                &unadj_bars[unadj_bars.len() - QUARTER_WINDOW_BARS..]
+            } else {
+                unadj_bars.as_slice()
+            };
+            let mut raw_candles: Vec<Candle> = unadj_slice
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
             if raw_candles.is_empty() {
                 let sym_up = s.symbol.to_ascii_uppercase();
                 if let (Some(&rpx), Some(last_c)) = (

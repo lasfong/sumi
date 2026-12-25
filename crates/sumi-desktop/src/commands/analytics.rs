@@ -240,6 +240,79 @@ fn rrg_response_cache() -> &'static std::sync::Mutex<RrgResponseCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+static LAST_SEEN_RRG_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn sync_rrg_caches_to_current_epoch() {
+    let cur = crate::state::current_rrg_cache_epoch();
+    let prev = LAST_SEEN_RRG_CACHE_EPOCH.swap(cur, std::sync::atomic::Ordering::SeqCst);
+    if prev != cur {
+        if let Ok(mut guard) = rrg_universe_base_cache().lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = rrg_response_cache().lock() {
+            guard.clear();
+        }
+    }
+}
+
+/// Invalidates in-RAM RRG universe base and per-scope response caches whenever `1D` market
+/// candles are updated (`sync_universe_eod`, `refresh_priority_symbols_eod_cmd`, `import_cafef_dir`).
+pub fn invalidate_rrg_caches() {
+    let cur = crate::state::bump_rrg_cache_epoch();
+    LAST_SEEN_RRG_CACHE_EPOCH.store(cur, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = rrg_universe_base_cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = rrg_response_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Strictly Read-Only (`0` network calls, `0-byte` SQLite writes) background RRG & Sector Breadth
+/// pre-warm launched `2.2s` after app startup so opening `Bản Đồ Ngành RRG` (`PIT_DT1_DT2` & `ALL_VN`)
+/// resolves instantaneously in `< 50ms`. Skips immediately if Replay / Blind Dojo is active.
+pub async fn prewarm_rrg_cache_readonly(app_handle: tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(state) = app_handle.try_state::<AppState>() else {
+        return;
+    };
+    let replay_or_blind = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().is_some_and(|rt| rt.controller.is_active())
+    } || std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if replay_or_blind {
+        return;
+    }
+
+    let store = state.market_store.clone();
+    let tier_cache = Arc::clone(&state.pit_tier_cache);
+    let _ = tokio::task::spawn_blocking(move || {
+        let has_seeded_universe = store
+            .stats()
+            .map(|s| s.total_symbols >= 20)
+            .unwrap_or(false);
+        if !has_seeded_universe {
+            return;
+        }
+        for scope in ["PIT_DT1_DT2", "ALL_VN"] {
+            let t0 = std::time::Instant::now();
+            let _ = compute_market_breadth_rrg_inner(
+                &store,
+                &tier_cache,
+                scope.to_owned(),
+                None,
+                None,
+                false,
+                t0,
+            );
+        }
+    })
+    .await;
+}
+
 fn compute_market_breadth_rrg_inner(
     store: &sumi_data::SqliteMarketStore,
     tier_cache: &sumi_data::PitUniverseTierCache,
@@ -259,11 +332,14 @@ fn compute_market_breadth_rrg_inner(
         completed_days.saturating_mul(86_400).saturating_add(86_399)
     });
     let cutoff_ms_opt = d1_eod_cutoff_secs.map(|s| s.saturating_mul(1_000));
+    sync_rrg_caches_to_current_epoch();
     let can_cache = store.path().is_file();
     let d1_wm = if can_cache {
         sumi_cli::agent_tools::compute_d1_candles_watermark(store, cutoff_ms_opt)
     } else {
-        String::new()
+        store
+            .d1_candles_watermark_as_of(cutoff_ms_opt)
+            .unwrap_or_default()
     };
     let db_path_str = store.path().display().to_string();
     let resp_key = (
@@ -283,7 +359,7 @@ fn compute_market_breadth_rrg_inner(
         return Ok(resp);
     }
 
-    let base_key = (db_path_str, d1_wm, d1_eod_cutoff_secs);
+    let base_key = (db_path_str, d1_wm.clone(), d1_eod_cutoff_secs);
     let cached_base_opt = if can_cache {
         rrg_universe_base_cache()
             .lock()
@@ -300,28 +376,70 @@ fn compute_market_breadth_rrg_inner(
             cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
                 before_ms: cut.saturating_add(1),
             });
+        let wm_latest_ms = d1_wm
+            .split(':')
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let anchor_ms = match (cutoff_ms_opt, (wm_latest_ms > 0).then_some(wm_latest_ms)) {
+            (Some(c), Some(w)) => c.min(w),
+            (Some(c), None) => c,
+            (None, Some(w)) => w,
+            (None, None) => 0,
+        };
+        // `560` calendar days (`~380` VN trading sessions) covers `320` benchmark bars and `220` equity bars.
+        let min_batch_ts_ms = if anchor_ms > 0 {
+            anchor_ms.saturating_sub(560 * 86_400_000)
+        } else {
+            0
+        };
+        let mut d1_splits_batch =
+            store.load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)?;
+
         let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
-        let bench_bars = store
-            .query_bars(
-                &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
-                bar_query_mode,
-                320,
-            )
-            .map(|p| p.bars)
-            .unwrap_or_default();
-        let bench_candles: Vec<Candle> = bench_bars
+        let bench_bars = match d1_splits_batch.remove("HOSE:VNINDEX") {
+            Some(b) if b.len() >= 320 || min_batch_ts_ms == 0 => b,
+            Some(b)
+                if store
+                    .series_meta(&SeriesKey::new(
+                        &bench_sym,
+                        Interval::D1,
+                        Adjustment::Splits,
+                    ))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+            {
+                b
+            }
+            _ => store
+                .query_bars(
+                    &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
+                    bar_query_mode,
+                    320,
+                )
+                .map(|p| p.bars)
+                .unwrap_or_default(),
+        };
+        let bench_slice = if bench_bars.len() > 320 {
+            &bench_bars[bench_bars.len() - 320..]
+        } else {
+            bench_bars.as_slice()
+        };
+        let bench_candles: Vec<Candle> = bench_slice
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
 
-        // Load full 3-exchange VN universe (`ex_filter = None`) once so `ALL_VN`, `HOSE`, `HNX`, `UPCOM`,
-        // `PIT_DT1_DT2`, and `QMV30/60` all share a single `CachedRrgUniverseBase` (`8.3s -> < 15ms`).
+        // Load full 3-exchange VN universe (`ex_filter = None`) once over the single-connection
+        // batch map so `ALL_VN`, `HOSE`, `HNX`, `UPCOM`, `PIT_DT1_DT2`, and `QMV30/60` all share
+        // a single `CachedRrgUniverseBase` (`6–8s -> < 150ms` cold, `< 15ms` warm).
         let symbols = store.search_local_symbols("", None, 2_500)?;
         let unadj_map = store
             .load_vn_unadjusted_close_map(cutoff_ms_opt)
             .unwrap_or_default();
 
-        let mut owned_all = Vec::new();
+        let mut owned_all = Vec::with_capacity(symbols.len().min(1_800));
         for s in symbols {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
@@ -335,14 +453,33 @@ fn compute_market_breadth_rrg_inner(
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
                 continue;
             };
-            let Ok(page) = store.query_bars(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                bar_query_mode,
-                220,
-            ) else {
-                continue;
+            let tk_key = key.ticker();
+            let raw_bars = match d1_splits_batch.remove(&tk_key) {
+                Some(b) if b.len() >= 220 || min_batch_ts_ms == 0 => b,
+                Some(b)
+                    if store
+                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+                {
+                    b
+                }
+                _ => match store.query_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                    bar_query_mode,
+                    220,
+                ) {
+                    Ok(p) => p.bars,
+                    Err(_) => continue,
+                },
             };
-            if page.bars.len() < 30 {
+            let bar_slice = if raw_bars.len() > 220 {
+                &raw_bars[raw_bars.len() - 220..]
+            } else {
+                raw_bars.as_slice()
+            };
+            if bar_slice.len() < 30 {
                 continue;
             }
             let sym_up = s.symbol.to_ascii_uppercase();
@@ -358,8 +495,7 @@ fn compute_market_breadth_rrg_inner(
             {
                 mt = QmvMoneyTier::Dt3;
             }
-            let candles: Vec<Candle> = page
-                .bars
+            let candles: Vec<Candle> = bar_slice
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
@@ -2766,5 +2902,43 @@ mod tests {
             );
             assert_eq!(ex_res.snapshot.rotations[0].symbol, expected_sym);
         }
+
+        invalidate_rrg_caches();
+        let t_cold = std::time::Instant::now();
+        let cold_pit = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "PIT_DT1_DT2".to_owned(),
+            None,
+            None,
+            false,
+            t_cold,
+        )
+        .unwrap();
+        assert_eq!(cold_pit.scope, "PIT_DT1_DT2");
+
+        let t_warm = std::time::Instant::now();
+        let warm_pit = compute_market_breadth_rrg_inner(
+            &store,
+            &tier_cache,
+            "PIT_DT1_DT2".to_owned(),
+            None,
+            None,
+            false,
+            t_warm,
+        )
+        .unwrap();
+        assert!(
+            t_warm.elapsed().as_millis() < 50,
+            "Warm PIT_DT1_DT2 RRG response must resolve < 50ms"
+        );
+        assert_eq!(warm_pit.scope, "PIT_DT1_DT2");
+
+        // Downward epoch invalidation from `state` / `market` clears cached entries on next read without cyclic imports
+        assert!(!rrg_response_cache().lock().unwrap().is_empty());
+        crate::state::bump_rrg_cache_epoch();
+        sync_rrg_caches_to_current_epoch();
+        assert!(rrg_response_cache().lock().unwrap().is_empty());
+        assert!(rrg_universe_base_cache().lock().unwrap().is_empty());
     }
 }
