@@ -46,7 +46,7 @@ import {
 
 describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pills & Vi Search', () => {
   it('normalizes NFC/NFD Vietnamese diacritics & đ/Đ across Command Palette, Guides, and Symbol Search', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.4.0')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.0')
     expect(normalizeViSearch('')).toBe('')
     expect(normalizeViSearch('   ')).toBe('')
     expect(normalizeViSearch('Ngân hàng TMCP Đầu tư & Phát triển (BIDV)')).toBe(
@@ -186,15 +186,15 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
     expect(rightHtml).toContain('Chẩn đoán Nhanh 6 bước QMV')
 
     const helpHtml = renderToStaticMarkup(React.createElement(HelpAndGuideModal))
-    expect(helpHtml).toContain('Sumi v4.4.0')
+    expect(helpHtml).toContain('Sumi v4.5.0')
     expect(helpHtml).toContain('type="text"')
     expect(helpHtml).not.toContain('type="search"')
 
     const paletteHtml = renderToStaticMarkup(React.createElement(CommandPaletteModal))
-    expect(paletteHtml).toContain('Sumi v4.4.0 Command Palette')
+    expect(paletteHtml).toContain('Sumi v4.5.0 Command Palette')
   })
 
-  it('preserves Companion Balanced snapshot across card expansion in Focus AI and exits Pro Zen Mode on panel open', () => {
+  it('opens unified wide Slide-Over Sumi AI on Alt+C while preserving Companion Balanced width and exits Pro Zen Mode on panel open', () => {
     useWorkspaceStore.setState({
       uiMode: 'companion',
       companionPreset: 'balanced',
@@ -202,19 +202,20 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
       companionTopCardHeight: 185,
       companionCardExpanded: true,
       companionPrePresetSnapshot: null,
+      sumiAgentOpen: false,
+      sumiAgentWidth: 380,
+      sumiAgentPreWideWidth: null,
     })
 
-    // Enter Focus AI -> expand top card -> toggle Focus AI back to Balanced: must restore 480px!
+    // Alt+C (`toggleCompanionFocusAi`) opens unified Slide-Over Sumi AI in Wide Reader mode without shrinking left cockpit!
     useWorkspaceStore.getState().toggleCompanionFocusAi()
-    expect(useWorkspaceStore.getState().companionPreset).toBe('focus_ai')
-    expect(useWorkspaceStore.getState().companionLeftWidth).toBeGreaterThan(600)
-
-    useWorkspaceStore.getState().setCompanionCardExpanded(true)
-    expect(useWorkspaceStore.getState().companionCardExpanded).toBe(true)
-    expect(useWorkspaceStore.getState().companionPreset).toBe('focus_ai')
+    expect(useWorkspaceStore.getState().sumiAgentOpen).toBe(true)
+    expect(useWorkspaceStore.getState().sumiAgentWidth).toBeGreaterThan(600)
+    expect(useWorkspaceStore.getState().companionLeftWidth).toBe(480)
 
     useWorkspaceStore.getState().toggleCompanionFocusAi()
-    expect(useWorkspaceStore.getState().companionPreset).toBe('balanced')
+    expect(useWorkspaceStore.getState().sumiAgentOpen).toBe(false)
+    expect(useWorkspaceStore.getState().sumiAgentWidth).toBe(380)
     expect(useWorkspaceStore.getState().companionLeftWidth).toBe(480)
 
     // Enter Pro Zen Mode -> opening Bottom Dock or Right Panel must exit proZenMode so panels render!

@@ -27,7 +27,24 @@ export type LabToolKey =
   | 'autonomous_16y'
   | 'scorecard'
   | 'ai_skill_lab'
-export type CompanionFocusCard = 'checklist' | 'portfolio' | 'forensics'
+export type CompanionFocusCard = 'plan' | 'portfolio' | 'opportunities'
+export type CompanionFocusCardInput =
+  | CompanionFocusCard
+  | 'checklist'
+  | 'forensics'
+  | 'discipline'
+
+export type SymbolPlanNoteStance = 'BUY_WATCH' | 'HOLD' | 'TRIM_WATCH' | 'OBSERVE'
+
+export interface SymbolPlanNoteV1 {
+  ticker: string
+  stance: SymbolPlanNoteStance
+  triggerPriceVnd: number | null
+  stopLossVnd: number | null
+  targetPriceVnd: number | null
+  noteVi: string
+  updatedAtMs: number
+}
 
 export interface OhlcvBar {
   timestamp: number
@@ -159,6 +176,9 @@ export interface WatchlistQuoteSnapshot {
   change: number | null
   changePercent: number | null
   volume: number | null
+  rvol20?: number | null
+  avgVol20?: number | null
+  isLiveQuote?: boolean
   open?: number | null
   high?: number | null
   low?: number | null
@@ -3642,6 +3662,10 @@ export interface RealHoldingShieldItemDto {
   actionTierLabelVi?: string
   latestCandleDate?: string | null
   candleLagsVnindex?: boolean
+  prevCloseVnd?: number | null
+  dayChangePct?: number | null
+  dayPnlVnd?: number | null
+  dayRvol20?: number | null
 }
 
 export interface RealPortfolioShieldReportDto {
@@ -3660,6 +3684,8 @@ export interface RealPortfolioShieldReportDto {
   holdings: RealHoldingShieldItemDto[]
   urgentAlertCount: number
   summaryVi: string
+  dayPnlTotalVnd?: number
+  dayPnlPctNav?: number
 }
 
 export interface RealAnnualPerformanceRowDto {

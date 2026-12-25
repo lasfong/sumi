@@ -91,6 +91,7 @@ export const TopHeader: React.FC = () => {
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
   const companionPreset = useWorkspaceStore((s) => s.companionPreset)
   const setCompanionPreset = useWorkspaceStore((s) => s.setCompanionPreset)
+  const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
@@ -959,14 +960,14 @@ export const TopHeader: React.FC = () => {
                     testId: 'companion-preset-balanced',
                     shortLabel: '◫',
                     label: '◫ Cân bằng',
-                    title: 'Bố cục Cân bằng: Thẻ trên (185px) + Hội thoại Sumi AI + Biểu đồ (~62%)',
+                    title: 'Bố cục Cân bằng: Cột Tác Chiến Hàng Ngày 100% chiều cao + Biểu đồ (~62%)',
                   },
                   {
                     key: 'focus_ai' as const,
                     testId: 'companion-preset-focus-ai',
                     shortLabel: '💬 AI',
-                    label: '💬 Đọc rộng AI',
-                    title: `Đọc rộng hội thoại Sumi AI 54% (${formatShortcut('C', { alt: true })}) — Bấm lại để khôi phục`,
+                    label: '💬 Hộp Chat AI',
+                    title: `Mở Hộp Chat Box Sumi AI trượt rộng (${formatShortcut('J', { mod: true })} / ${formatShortcut('C', { alt: true })}, Esc thu gọn)`,
                   },
                   {
                     key: 'zen_chart' as const,
@@ -977,7 +978,12 @@ export const TopHeader: React.FC = () => {
                   },
                 ] as const
               ).map((preset) => {
-                const active = companionPreset === preset.key
+                const active =
+                  preset.key === 'focus_ai'
+                    ? sumiAgentOpen
+                    : preset.key === 'balanced'
+                      ? companionPreset === 'balanced' && !sumiAgentOpen
+                      : companionPreset === preset.key
                 return (
                   <button
                     key={preset.key}
@@ -985,11 +991,20 @@ export const TopHeader: React.FC = () => {
                     data-testid={preset.testId}
                     aria-pressed={active}
                     title={preset.title}
-                    onClick={() =>
+                    onClick={() => {
+                      if (preset.key === 'focus_ai') {
+                        toggleCompanionFocusAi()
+                        return
+                      }
+                      if (sumiAgentOpen && preset.key === 'balanced') {
+                        useWorkspaceStore.getState().setSumiAgentOpen(false)
+                      }
                       setCompanionPreset(
-                        active && preset.key !== 'balanced' ? 'balanced' : preset.key,
+                        companionPreset === preset.key && preset.key !== 'balanced'
+                          ? 'balanced'
+                          : preset.key,
                       )
-                    }
+                    }}
                     className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer whitespace-nowrap"
                     style={{
                       backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
@@ -2206,23 +2221,26 @@ export const TopHeader: React.FC = () => {
             >
               <PanelRight className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={toggleSumiAgentDrawer}
-              data-active={sumiAgentOpen}
-              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
-              style={{
-                backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
-                borderColor: 'rgba(41, 98, 255, 0.45)',
-                color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
-              }}
-              title={`Mở/Đóng Cộng sự AI Sumi Agent (${formatShortcut('J', { mod: true })})`}
-            >
-              <Bot className="w-3.5 h-3.5" />
-              <span className="hidden 2xl:inline">Sumi&nbsp;</span><span>AI</span>
-            </button>
           </>
         )}
+        <div className="tv-divider-v" />
+        <button
+          type="button"
+          data-testid="topheader-toggle-sumi-ai-btn"
+          onClick={toggleSumiAgentDrawer}
+          data-active={sumiAgentOpen}
+          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+          style={{
+            backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+            borderColor: 'rgba(41, 98, 255, 0.45)',
+            color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
+          }}
+          title={`Mở/Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+        >
+          <Bot className="w-3.5 h-3.5" />
+          <span className="hidden 2xl:inline">Sumi&nbsp;</span>
+          <span>AI</span>
+        </button>
       </div>
     </header>
   )

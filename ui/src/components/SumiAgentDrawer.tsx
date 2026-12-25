@@ -7,12 +7,12 @@ import {
   Lightbulb,
   Maximize2,
   Minimize2,
+  Minus,
   Pin,
   RotateCcw,
   Send,
   Settings,
   ShieldAlert,
-  X,
   XCircle,
 } from 'lucide-react'
 import * as api from '../api/tauri'
@@ -25,7 +25,6 @@ import type {
   AgentSkillLabSnapshotDto,
   AutonomousDojoSparringReportDto,
   CompanionActionChipDto,
-  CompanionFocusCard,
   CompanionRenderedChatItem,
   BottomDockTab,
   HumanVsAgentArenaReportDto,
@@ -251,6 +250,8 @@ export const SumiAgentDrawer: React.FC<{
   const setAgentBacktestSync = useWorkspaceStore((s) => s.setAgentBacktestSync)
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
+  const pendingAgentQuickPrompt = useWorkspaceStore((s) => s.pendingAgentQuickPrompt)
+  const consumePendingAgentQuickPrompt = useWorkspaceStore((s) => s.consumePendingAgentQuickPrompt)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane =
@@ -288,6 +289,7 @@ export const SumiAgentDrawer: React.FC<{
   const chatBusyRef = useRef<boolean>(false)
   const activeTurnBlindRef = useRef<boolean | null>(null)
   const activeTurnSessionKeyRef = useRef<string | null>(null)
+  const sendPromptRef = useRef<((customText?: string) => Promise<void>) | null>(null)
   const [blindMessages, setBlindMessages] = useState<CompanionRenderedChatItem[]>([])
   const messages = isBlindMasked ? blindMessages : companionMessages
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
@@ -449,7 +451,7 @@ export const SumiAgentDrawer: React.FC<{
   }, [open, isBlindMasked])
 
   useEffect(() => {
-    if (!open || !chatBusy) return
+    if (!open) return
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape' || ev.defaultPrevented) return
       if (runtimePopoverOpenRef.current) return
@@ -462,17 +464,26 @@ export const SumiAgentDrawer: React.FC<{
         st.indicatorsModalOpen ||
         st.editingIndicator ||
         st.tradePlannerOpen ||
-        st.debriefModalOpen
+        st.debriefModalOpen ||
+        (!chatBusy && (Boolean(st.activeDrawingTool) || st.replaySelectingCut))
       ) {
         return
       }
-      ev.preventDefault()
-      ev.stopPropagation()
-      void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
+      if (chatBusy) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        void api.agentCancelChatTurn(activeTurnSessionKeyRef.current)
+        return
+      }
+      if (!isEmbedded && drawerOpen) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setSumiAgentOpen(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, chatBusy])
+  }, [open, chatBusy, isEmbedded, drawerOpen, setSumiAgentOpen])
 
   useEffect(() => {
     if (!open || (messages.length === 0 && !liveStreamText)) return
@@ -541,6 +552,22 @@ export const SumiAgentDrawer: React.FC<{
     const nextH = promptInput ? Math.min(96, Math.max(30, el.scrollHeight)) : 30
     el.style.height = `${nextH}px`
   }, [promptInput, open, tab])
+
+  useEffect(() => {
+    if (!open || isEmbedded) return
+    if (pendingAgentQuickPrompt) {
+      const queued = consumePendingAgentQuickPrompt()
+      if (queued?.prompt) {
+        window.requestAnimationFrame(() => {
+          void sendPromptRef.current?.(queued.prompt)
+        })
+      }
+      return
+    }
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus()
+    })
+  }, [open, isEmbedded, pendingAgentQuickPrompt, consumePendingAgentQuickPrompt])
 
   if (!open) return null
 
@@ -624,6 +651,7 @@ export const SumiAgentDrawer: React.FC<{
       setLiveStreamTools([])
     }
   }
+  sendPromptRef.current = sendPrompt
 
   const cancelActiveTurn = () => {
     if (!chatBusy) return
@@ -636,11 +664,19 @@ export const SumiAgentDrawer: React.FC<{
         setHelpGuideModalOpen(true, chip.target ?? 'guide_01')
         break
       case 'focus_companion_card':
+        if (chip.target === 'forensics') {
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('real_portfolio')
+          break
+        }
         setUiMode('companion')
         if (chip.target === 'plan' || chip.target === 'checklist') {
-          setCompanionCard('checklist')
-        } else if (chip.target === 'portfolio' || chip.target === 'forensics') {
-          setCompanionCard(chip.target as CompanionFocusCard)
+          setCompanionCard('plan')
+        } else if (chip.target === 'portfolio') {
+          setCompanionCard('portfolio')
+        } else if (chip.target === 'opportunities' || chip.target === 'discipline') {
+          setCompanionCard('opportunities')
         }
         break
       case 'open_campaign_on_chart': {
@@ -998,7 +1034,7 @@ export const SumiAgentDrawer: React.FC<{
             : 'Trợ lý Hội thoại Sumi AI'
       }
       className={`relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
-        !isEmbedded && compactSlideOver
+        !isEmbedded && (compactSlideOver || uiMode !== 'pro')
           ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
           : ''
       }`}
@@ -1273,11 +1309,13 @@ export const SumiAgentDrawer: React.FC<{
           {!isEmbedded && (
             <button
               type="button"
+              data-testid="sumi-agent-collapse-btn"
+              aria-label="Thu gọn hộp chat Sumi AI"
               onClick={() => setSumiAgentOpen(false)}
               className="tv-icon-btn w-6 h-6"
-              title={`Đóng Sumi AI (${formatShortcut('J', { mod: true })})`}
+              title={`Thu gọn hộp chat Sumi AI (Esc / ${formatShortcut('J', { mod: true })})`}
             >
-              <X className="w-3.5 h-3.5" />
+              <Minus className="w-3.5 h-3.5" />
             </button>
           )}
         </div>

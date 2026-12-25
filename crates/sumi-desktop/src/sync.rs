@@ -1384,6 +1384,138 @@ pub fn create_rotating_pre_sync_backup(
     Ok(Some(PathBuf::from(summary.path)))
 }
 
+fn bare_plan_note_symbol(raw_key: &str) -> String {
+    let trimmed = raw_key.trim().trim_start_matches('@').to_ascii_uppercase();
+    trimmed
+        .rsplit_once(':')
+        .map_or(trimmed.as_str(), |(_, bare)| bare)
+        .trim()
+        .to_owned()
+}
+
+/// Performs per-symbol LWW + delete-tombstone merging on `workspace_settings.symbolPlanNotes`
+/// (`SymbolPlanNoteV1`) while preserving top-level `workspace_settings` LWW for layout/theme fields.
+fn merge_workspace_settings_with_plan_notes_lww(
+    local_val: &Value,
+    local_ts: i64,
+    incoming_val: &Value,
+    incoming_ts: i64,
+) -> (Value, i64) {
+    let merged_ts = incoming_ts.max(local_ts);
+    let incoming_is_newer = incoming_ts >= local_ts;
+    let mut base = if incoming_is_newer {
+        incoming_val.clone()
+    } else {
+        local_val.clone()
+    };
+    let (Some(local_obj), Some(incoming_obj)) = (local_val.as_object(), incoming_val.as_object())
+    else {
+        return (base, merged_ts);
+    };
+
+    let mut tombstones: HashMap<String, i64> = HashMap::new();
+    for obj in [local_obj, incoming_obj] {
+        if let Some(tombs) = obj
+            .get("symbolPlanNoteTombstones")
+            .and_then(Value::as_object)
+        {
+            for (k, v) in tombs {
+                if let Some(ts) = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
+                    && ts > 0
+                {
+                    let bare = bare_plan_note_symbol(k);
+                    if !bare.is_empty() {
+                        let cur = tombstones.entry(bare).or_insert(0);
+                        if ts > *cur {
+                            *cur = ts;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `bare_sym -> (canonical_key, note_json, updated_at_ms, from_incoming)`
+    let mut best_notes: HashMap<String, (String, Value, i64, bool)> = HashMap::new();
+    for (obj, from_incoming) in [(local_obj, false), (incoming_obj, true)] {
+        if let Some(notes_map) = obj.get("symbolPlanNotes").and_then(Value::as_object) {
+            for (k, note_val) in notes_map {
+                let Some(note_obj) = note_val.as_object() else {
+                    continue;
+                };
+                let key_raw = note_obj
+                    .get("ticker")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(k.as_str());
+                let bare = bare_plan_note_symbol(key_raw);
+                if bare.is_empty() || bare.starts_with("MÃ ẨN") || bare.starts_with("###") {
+                    continue;
+                }
+                let note_ts = note_obj
+                    .get("updatedAtMs")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                    .unwrap_or(0);
+                if tombstones
+                    .get(&bare)
+                    .is_some_and(|&del_ts| del_ts >= note_ts)
+                {
+                    continue;
+                }
+                let canon_key = key_raw.trim().trim_start_matches('@').to_ascii_uppercase();
+                let replace = match best_notes.get(&bare) {
+                    None => true,
+                    Some((_, _, prev_ts, _)) => {
+                        note_ts > *prev_ts
+                            || (note_ts == *prev_ts && from_incoming && incoming_is_newer)
+                    }
+                };
+                if replace {
+                    best_notes.insert(bare, (canon_key, note_val.clone(), note_ts, from_incoming));
+                }
+            }
+        }
+    }
+
+    for (bare, (_, _, win_ts, _)) in &best_notes {
+        if tombstones.get(bare).is_some_and(|&del_ts| del_ts < *win_ts) {
+            tombstones.remove(bare);
+        }
+    }
+
+    if let Some(base_obj) = base.as_object_mut() {
+        if !best_notes.is_empty()
+            || local_obj.contains_key("symbolPlanNotes")
+            || incoming_obj.contains_key("symbolPlanNotes")
+        {
+            let mut notes_json = serde_json::Map::new();
+            let mut sorted_notes: Vec<_> = best_notes.into_values().collect();
+            sorted_notes.sort_by(|a, b| a.0.cmp(&b.0));
+            for (canon_key, note_val, _, _) in sorted_notes {
+                notes_json.insert(canon_key, note_val);
+            }
+            base_obj.insert("symbolPlanNotes".to_owned(), Value::Object(notes_json));
+        }
+        if !tombstones.is_empty()
+            || local_obj.contains_key("symbolPlanNoteTombstones")
+            || incoming_obj.contains_key("symbolPlanNoteTombstones")
+        {
+            let mut sorted_tombs: Vec<_> = tombstones.into_iter().collect();
+            sorted_tombs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            sorted_tombs.truncate(128);
+            let mut tombs_json = serde_json::Map::new();
+            for (bare, ts) in sorted_tombs {
+                tombs_json.insert(bare, Value::Number(ts.into()));
+            }
+            base_obj.insert(
+                "symbolPlanNoteTombstones".to_owned(),
+                Value::Object(tombs_json),
+            );
+        }
+    }
+    (base, merged_ts)
+}
+
 /// Merges an incoming verified `SumiWorkspaceBundleV1` into `workspace` using per-record
 /// Last-Write-Wins (LWW) + Tombstone deletion semantics (deletions never resurrect!).
 pub fn merge_bundle_into_store(
@@ -1442,9 +1574,33 @@ pub fn merge_bundle_into_store(
         }
     }
 
-    // 2. Merge KV entries (excluding secrets)
+    // 2. Merge KV entries (excluding secrets), applying per-symbol LWW + delete tombstones on
+    // `workspace_settings.symbolPlanNotes` so benign ticker clicks (`kv_store.updated_at_ms`) on
+    // one workstation never drop or overwrite tactical chart plan notes authored on a peer device.
+    let mut local_ws_settings_entry = workspace
+        .list_all_kv()?
+        .into_iter()
+        .find(|r| r.key == "workspace_settings");
     for kv in &bundle.payload.kv_entries {
         if is_secret_kv_key(&kv.key) {
+            continue;
+        }
+        if kv.key == "workspace_settings"
+            && let Some(ref local_rec) = local_ws_settings_entry
+        {
+            let (merged_val, merged_ts) = merge_workspace_settings_with_plan_notes_lww(
+                &local_rec.value,
+                local_rec.updated_at_ms,
+                &kv.value,
+                kv.updated_at_ms,
+            );
+            workspace.set_kv_with_ts(&kv.key, &merged_val, merged_ts)?;
+            local_ws_settings_entry = Some(crate::workspace_db::KvRecord {
+                key: kv.key.clone(),
+                value: merged_val,
+                updated_at_ms: merged_ts,
+            });
+            report.merged_kv += 1;
             continue;
         }
         workspace.set_kv_with_ts(&kv.key, &kv.value, kv.updated_at_ms)?;
@@ -5265,6 +5421,138 @@ mod tests {
             default_agent_brain_dir(Some(&win_dir))
                 .join("skills/learned/learned-mbb-pullback/SKILL.md")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn v45_workspace_settings_symbol_plan_notes_survive_peer_ticker_clicks_and_propagate_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_dir = tmp.path().join("mac_data");
+        let win_dir = tmp.path().join("win_data");
+        fs::create_dir_all(&mac_dir).unwrap();
+        fs::create_dir_all(&win_dir).unwrap();
+
+        let mac_ws = WorkspaceStore::open(mac_dir.join("sumi_workspace.db")).unwrap();
+        let win_ws = WorkspaceStore::open(win_dir.join("sumi_workspace.db")).unwrap();
+
+        // 1. At t1 = 1_000, Mac authors tactical plan notes on HOSE:FPT & HNX:VN30F1!
+        mac_ws
+            .set_kv_with_ts(
+                "workspace_settings",
+                &json!({
+                    "uiMode": "companion",
+                    "companionCard": "plan",
+                    "symbolPlanNotes": {
+                        "HOSE:FPT": {
+                            "ticker": "HOSE:FPT",
+                            "stance": "BUY_WATCH",
+                            "triggerPriceVnd": 132000,
+                            "stopLossVnd": 124500,
+                            "targetPriceVnd": 152000,
+                            "noteVi": "Canh Chạm 2 tiết cung",
+                            "updatedAtMs": 1_000
+                        },
+                        "HNX:VN30F1!": {
+                            "ticker": "HNX:VN30F1!",
+                            "stance": "TRIM_WATCH",
+                            "triggerPriceVnd": 1345.5,
+                            "stopLossVnd": 1339.8,
+                            "targetPriceVnd": 1362.5,
+                            "noteVi": "Short S11 khi thủng 1345.5",
+                            "updatedAtMs": 1_050
+                        }
+                    },
+                    "symbolPlanNoteTombstones": {}
+                }),
+                1_100,
+            )
+            .unwrap();
+        let mac_bundle_1 = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac-pro").unwrap();
+
+        // 2. At t2 = 2_000 (> t1!), Windows switches active ticker before pulling (`symbolPlanNotes: {}`)
+        //    AND adds an independent note on HOSE:MWG (`updatedAtMs = 1_900`).
+        win_ws
+            .set_kv_with_ts(
+                "workspace_settings",
+                &json!({
+                    "uiMode": "pro",
+                    "symbolPlanNotes": {
+                        "HOSE:MWG": {
+                            "ticker": "HOSE:MWG",
+                            "stance": "BUY_WATCH",
+                            "triggerPriceVnd": 60500,
+                            "stopLossVnd": 56800,
+                            "targetPriceVnd": 69000,
+                            "noteVi": "Chờ vượt cản 60.5k",
+                            "updatedAtMs": 1_900
+                        }
+                    },
+                    "symbolPlanNoteTombstones": {}
+                }),
+                2_000,
+            )
+            .unwrap();
+
+        // Pull Mac bundle onto Windows: Windows keeps `uiMode: "pro"` (t2 > t1) AND preserves ALL 3 notes!
+        merge_bundle_into_store(&win_ws, &mac_bundle_1, &win_dir).unwrap();
+        let win_after_1 = win_ws.get_kv("workspace_settings").unwrap().unwrap();
+        assert_eq!(win_after_1["uiMode"], "pro");
+        assert_eq!(
+            win_after_1["symbolPlanNotes"]["HOSE:FPT"]["triggerPriceVnd"],
+            132000
+        );
+        assert_eq!(
+            win_after_1["symbolPlanNotes"]["HNX:VN30F1!"]["triggerPriceVnd"],
+            1345.5
+        );
+        assert_eq!(
+            win_after_1["symbolPlanNotes"]["HOSE:MWG"]["triggerPriceVnd"],
+            60500
+        );
+
+        // 3. Windows pushes merged bundle back to Mac -> Mac gets HOSE:MWG too!
+        let win_bundle_1 = SumiWorkspaceBundleV1::build_from_store(&win_ws, "win-pc").unwrap();
+        merge_bundle_into_store(&mac_ws, &win_bundle_1, &mac_dir).unwrap();
+        let mac_after_1 = mac_ws.get_kv("workspace_settings").unwrap().unwrap();
+        assert_eq!(
+            mac_after_1["symbolPlanNotes"]["HOSE:MWG"]["triggerPriceVnd"],
+            60500
+        );
+
+        // 4. At t3 = 3_000, Mac deletes `HOSE:FPT` (`symbolPlanNoteTombstones: { "FPT": 3_000 }`).
+        mac_ws
+            .set_kv_with_ts(
+                "workspace_settings",
+                &json!({
+                    "uiMode": "companion",
+                    "symbolPlanNotes": {
+                        "HNX:VN30F1!": mac_after_1["symbolPlanNotes"]["HNX:VN30F1!"].clone(),
+                        "HOSE:MWG": mac_after_1["symbolPlanNotes"]["HOSE:MWG"].clone()
+                    },
+                    "symbolPlanNoteTombstones": {
+                        "FPT": 3_000
+                    }
+                }),
+                3_000,
+            )
+            .unwrap();
+        let mac_bundle_2 = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac-pro").unwrap();
+
+        // Even if Windows bumped `workspace_settings` again at t4 = 4_000 (`> 3_000`), pulling Mac's
+        // tombstone (`3_000 > FPT.updatedAtMs 1_000`) MUST delete `HOSE:FPT` without touching `MWG` or `VN30F1!`!
+        win_ws
+            .set_kv_with_ts("workspace_settings", &win_after_1, 4_000)
+            .unwrap();
+        merge_bundle_into_store(&win_ws, &mac_bundle_2, &win_dir).unwrap();
+        let win_after_2 = win_ws.get_kv("workspace_settings").unwrap().unwrap();
+        assert!(win_after_2["symbolPlanNotes"].get("HOSE:FPT").is_none());
+        assert_eq!(
+            win_after_2["symbolPlanNotes"]["HNX:VN30F1!"]["triggerPriceVnd"],
+            1345.5
+        );
+        assert_eq!(
+            win_after_2["symbolPlanNotes"]["HOSE:MWG"]["triggerPriceVnd"],
+            60500
         );
     }
 }

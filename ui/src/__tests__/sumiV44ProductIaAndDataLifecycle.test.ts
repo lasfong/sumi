@@ -132,7 +132,7 @@ const SAMPLE_SEALED_WEEKLY_PLAN: WeeklyScenarioPlanV1 = {
 
 describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Data/Backup Lifecycle', () => {
   it('exposes 3 independent workspaces (`🧭 Hôm Nay`, `📈 Phân Tích & Lọc Mã`, `🧪 Luyện Tập & Lab`) and direct `🎯 Lập Lệnh` on TopHeader', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.4.0')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.0')
 
     const headerHtml = renderSsrWithStorePatch(React.createElement(TopHeader), {
       uiMode: 'companion',
@@ -168,7 +168,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
 
     // 1. Active sealed WeeklyScenarioPlanV1 view
     const activePlanHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
-      companionCard: 'checklist',
+      companionCard: 'plan',
       companionWeeklyPlan: SAMPLE_SEALED_WEEKLY_PLAN,
       yumekoAsOf: '2026-12-24',
       realPortfolioOverview: baseOverview,
@@ -184,7 +184,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
 
     // 2. Honest Fallback "Tờ Việc Cần Làm Hôm Nay" when current week has no sealed plan
     const fallbackHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
-      companionCard: 'checklist',
+      companionCard: 'plan',
       companionWeeklyPlan: null,
       yumekoAsOf: '2026-12-24',
       realPortfolioOverview: baseOverview,
@@ -197,7 +197,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
     // 3. Blind Dojo lock on `📋 Kế Hoạch` -> MUST mask focus symbols & week_id
     const blindSnap = await api.replayStartRandomBlindDrill('1D')
     const blindPlanHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
-      companionCard: 'checklist',
+      companionCard: 'plan',
       companionWeeklyPlan: SAMPLE_SEALED_WEEKLY_PLAN,
       realPortfolioOverview: baseOverview,
       replay: blindSnap,
@@ -228,7 +228,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
 
     const baseRoutine = useWorkspaceStore.getState().companionRoutineStatus!
     const dueReminderHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
-      companionCard: 'checklist',
+      companionCard: 'plan',
       companionRoutineStatus: {
         ...baseRoutine,
         dueReminders: [
@@ -497,7 +497,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
       tab: 'plan',
     })
     expect(useWorkspaceStore.getState().uiMode).toBe('companion')
-    expect(useWorkspaceStore.getState().companionCard).toBe('checklist')
+    expect(useWorkspaceStore.getState().companionCard).toBe('plan')
   })
 
   it('eliminates Split-Brain stale candle warnings via `notifySymbolBarsRefreshed`, guards Priority Mini-Sync in Blind Dojo, and manages Dual-DB backup snapshots', async () => {

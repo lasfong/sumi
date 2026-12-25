@@ -4,6 +4,7 @@ import type {
   OhlcvBar,
   RealHoldingShieldItemDto,
   ThemeMode,
+  WatchlistQuoteSnapshot,
 } from '../types/market'
 
 export type TimeframeVisibilityPreset = 'all' | 'intraday' | 'swing' | 'current'
@@ -46,6 +47,35 @@ export function isVietnamTicker(ticker: string): boolean {
 export function isVn30FuturesTicker(ticker: string): boolean {
   const upper = ticker.trim().toUpperCase()
   return upper.includes('VN30F') || upper.includes('VN301!')
+}
+
+/**
+ * Formats a tactical plan price (`SymbolPlanNoteV1`) with venue-appropriate precision and unit:
+ * - `HNX:VN30F*` derivatives & non-VN foreign/crypto tickers: preserves fractional ticks (`1,345.5`) without `đ`.
+ * - Vietnam cash equities (`HOSE`/`HNX`/`UPCOM` or bare VN symbols): appends `đ` for `>= 1,000` VND.
+ */
+export function formatPlanPriceLabel(
+  value: number | null | undefined,
+  ticker?: string | null,
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) {
+    return '—'
+  }
+  const tk = (ticker ?? '').trim().toUpperCase()
+  const isDerivOrForeign =
+    isVn30FuturesTicker(tk) || (tk.includes(':') && !isVietnamTicker(tk))
+  if (isDerivOrForeign) {
+    return value.toLocaleString('en-US', {
+      minimumFractionDigits: Number.isInteger(value) ? 0 : 1,
+      maximumFractionDigits: 2,
+    })
+  }
+  if (value >= 1000) {
+    return Number.isInteger(value)
+      ? `${Math.round(value).toLocaleString('en-US')}đ`
+      : `${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}đ`
+  }
+  return value.toLocaleString('en-US', { maximumFractionDigits: 2 })
 }
 
 /**
@@ -442,4 +472,235 @@ export function formatMatchedPastLossOpenSummaryVi(
     return `Chiến dịch đang mở từ ${loss.entryDate}: ${parts.join(', ')}; riêng ${openStr}`
   }
   return `Chiến dịch đang mở từ ${loss.entryDate}: ${openStr}`
+}
+
+const KNOWN_HNX_PLAN_SYMBOLS: ReadonlySet<string> = new Set([
+  'IDC',
+  'MBS',
+  'PVS',
+  'SHS',
+  'CEO',
+  'TNG',
+  'VCS',
+  'LAS',
+  'HUT',
+  'NTP',
+  'VC3',
+  'DTD',
+])
+
+const KNOWN_UPCOM_PLAN_SYMBOLS: ReadonlySet<string> = new Set([
+  'DDV',
+  'STH',
+  'VGI',
+  'ACV',
+  'VEA',
+  'QNS',
+  'OIL',
+  'FOX',
+  'BSR',
+  'MCH',
+  'MVN',
+])
+
+/**
+ * Resolves a raw or bare `SymbolPlanNoteV1` ticker (`"FPT"`, `"PVS"`, `"VN30F1!"`, `"HOSE:FPT"`)
+ * into a canonical `"EXCHANGE:SYMBOL"` ticker so bare-ticker plan notes also receive SQLite bar
+ * snapshots, live WebSocket quote subscriptions, and `🔔 Cần Chú Ý` trigger proximity checks.
+ */
+export function resolveCanonicalPlanNoteTicker(
+  rawTicker: string,
+  context?: {
+    holdings?: ReadonlyArray<Pick<RealHoldingShieldItemDto, 'symbol' | 'canonicalTicker'>> | null
+    watchlists?: ReadonlyArray<{ tickers: ReadonlyArray<string> }> | null
+    quotesMap?: Record<string, WatchlistQuoteSnapshot> | null
+  },
+): string {
+  const clean = rawTicker.trim().replace(/^@+/, '').toUpperCase()
+  if (!clean) return ''
+  if (clean.includes(':')) return clean
+  if (isVn30FuturesTicker(clean)) return `HNX:${clean}`
+
+  const fromHolding = context?.holdings?.find(
+    (h) => h.symbol.trim().toUpperCase() === clean && h.canonicalTicker.includes(':'),
+  )?.canonicalTicker
+  if (fromHolding) return fromHolding.trim().toUpperCase()
+
+  for (const wl of context?.watchlists ?? []) {
+    for (const tk of wl.tickers) {
+      const trimmed = tk.trim().toUpperCase()
+      if (!trimmed || trimmed.startsWith('###') || !trimmed.includes(':')) continue
+      if (trimmed.split(':').pop() === clean) return trimmed
+    }
+  }
+
+  const qMap = context?.quotesMap
+  if (qMap) {
+    for (const ex of ['HOSE', 'HNX', 'UPCOM'] as const) {
+      const candidate = `${ex}:${clean}`
+      if (qMap[candidate]) return candidate
+    }
+  }
+
+  if (KNOWN_HNX_PLAN_SYMBOLS.has(clean)) return `HNX:${clean}`
+  if (KNOWN_UPCOM_PLAN_SYMBOLS.has(clean)) return `UPCOM:${clean}`
+  return `HOSE:${clean}`
+}
+
+export interface EffectiveHoldingLiveMetrics {
+  useLiveQuote: boolean
+  effMarketPriceVnd: number
+  dayChangePct: number | null
+  dayPnlVnd: number | null
+  rvol20: number | null
+  effUnrealizedPnlVnd: number
+  effUnrealizedPnlPct: number
+  effDistToSlPct: number | null
+  navDeltaFromBaseVnd: number
+}
+
+/**
+ * Resolves live effective intraday & total position metrics for a real holding (`h`) by merging
+ * either a newer-session quote (`liveQYmd > h.latestCandleDate`) OR a same-day streaming WebSocket
+ * tick (`liveQ.isLiveQuote && liveQYmd === h.latestCandleDate`), while respecting PIT locks
+ * (`replayActive`, `yumekoAsOf`) and anchoring same-day deltas to causal GDKHQ-safe `h.prevCloseVnd`.
+ */
+export function resolveEffectiveHoldingLiveMetrics(
+  h: RealHoldingShieldItemDto,
+  liveQ: WatchlistQuoteSnapshot | undefined,
+  replayActive: boolean,
+  yumekoAsOf?: string | null,
+): EffectiveHoldingLiveMetrics {
+  const liveQYmd = !replayActive ? timestampMsToIctYmd(liveQ?.timestampMs) : null
+  const pitAllowed = !yumekoAsOf || (liveQYmd !== null && liveQYmd <= yumekoAsOf)
+  const hasValidLivePx = Boolean(
+    !replayActive &&
+      pitAllowed &&
+      liveQ &&
+      typeof liveQ.lastPrice === 'number' &&
+      Number.isFinite(liveQ.lastPrice) &&
+      liveQ.lastPrice > 0 &&
+      liveQYmd !== null,
+  )
+  const isNewerSession = Boolean(
+    hasValidLivePx && h.latestCandleDate && liveQYmd && liveQYmd > h.latestCandleDate,
+  )
+  const isSameDayLiveTick = Boolean(
+    hasValidLivePx &&
+      liveQ?.isLiveQuote &&
+      (!h.latestCandleDate || (liveQYmd && liveQYmd === h.latestCandleDate)),
+  )
+  const useLiveQuote = isNewerSession || isSameDayLiveTick
+
+  if (useLiveQuote && liveQ && typeof liveQ.lastPrice === 'number') {
+    const effMarketPriceVnd = liveQ.lastPrice
+    let dayChangePct: number | null = null
+    let dayPnlVnd: number | null = null
+
+    if (
+      isSameDayLiveTick &&
+      typeof h.prevCloseVnd === 'number' &&
+      Number.isFinite(h.prevCloseVnd) &&
+      h.prevCloseVnd > 0
+    ) {
+      const chgPerShare = effMarketPriceVnd - h.prevCloseVnd
+      dayChangePct = (chgPerShare / h.prevCloseVnd) * 100
+      dayPnlVnd = chgPerShare * h.quantity
+    } else if (typeof liveQ.change === 'number' && Number.isFinite(liveQ.change)) {
+      dayPnlVnd = liveQ.change * h.quantity
+      dayChangePct =
+        typeof liveQ.changePercent === 'number' && Number.isFinite(liveQ.changePercent)
+          ? liveQ.changePercent
+          : typeof liveQ.prevClose === 'number' && liveQ.prevClose > 0
+            ? (liveQ.change / liveQ.prevClose) * 100
+            : h.marketPriceVnd > 0
+              ? ((effMarketPriceVnd - h.marketPriceVnd) / h.marketPriceVnd) * 100
+              : null
+    } else if (typeof liveQ.prevClose === 'number' && liveQ.prevClose > 0) {
+      const chgPerShare = effMarketPriceVnd - liveQ.prevClose
+      dayChangePct = (chgPerShare / liveQ.prevClose) * 100
+      dayPnlVnd = chgPerShare * h.quantity
+    } else if (isNewerSession && h.marketPriceVnd > 0) {
+      const chgPerShare = effMarketPriceVnd - h.marketPriceVnd
+      dayChangePct = (chgPerShare / h.marketPriceVnd) * 100
+      dayPnlVnd = chgPerShare * h.quantity
+    } else {
+      dayChangePct =
+        typeof h.dayChangePct === 'number' && Number.isFinite(h.dayChangePct)
+          ? h.dayChangePct
+          : null
+      dayPnlVnd =
+        typeof h.dayPnlVnd === 'number' && Number.isFinite(h.dayPnlVnd) ? h.dayPnlVnd : null
+    }
+
+    const rvol20 =
+      typeof liveQ.rvol20 === 'number' && Number.isFinite(liveQ.rvol20)
+        ? liveQ.rvol20
+        : isSameDayLiveTick && typeof h.dayRvol20 === 'number' && Number.isFinite(h.dayRvol20)
+          ? h.dayRvol20
+          : null
+    const effUnrealizedPnlVnd = (effMarketPriceVnd - h.avgCostVnd) * h.quantity
+    const effUnrealizedPnlPct =
+      h.avgCostVnd > 0
+        ? ((effMarketPriceVnd - h.avgCostVnd) / h.avgCostVnd) * 100
+        : h.unrealizedPnlPct
+    const effDistToSlPct =
+      typeof h.stopLossKeylevelVnd === 'number' && h.stopLossKeylevelVnd > 0
+        ? ((effMarketPriceVnd - h.stopLossKeylevelVnd) / h.stopLossKeylevelVnd) * 100
+        : (h.distToStopLossPct ?? null)
+    const navDeltaFromBaseVnd =
+      h.marketPriceVnd > 0 ? (effMarketPriceVnd - h.marketPriceVnd) * h.quantity : 0
+
+    return {
+      useLiveQuote: true,
+      effMarketPriceVnd,
+      dayChangePct,
+      dayPnlVnd,
+      rvol20,
+      effUnrealizedPnlVnd,
+      effUnrealizedPnlPct,
+      effDistToSlPct,
+      navDeltaFromBaseVnd,
+    }
+  }
+
+  const dayChangePct =
+    typeof h.dayChangePct === 'number' && Number.isFinite(h.dayChangePct)
+      ? h.dayChangePct
+      : !replayActive &&
+          pitAllowed &&
+          typeof liveQ?.changePercent === 'number' &&
+          Number.isFinite(liveQ.changePercent)
+        ? liveQ.changePercent
+        : null
+  const dayPnlVnd =
+    typeof h.dayPnlVnd === 'number' && Number.isFinite(h.dayPnlVnd)
+      ? h.dayPnlVnd
+      : !replayActive &&
+          pitAllowed &&
+          typeof liveQ?.change === 'number' &&
+          Number.isFinite(liveQ.change)
+        ? liveQ.change * h.quantity
+        : null
+  const rvol20 =
+    typeof h.dayRvol20 === 'number' && Number.isFinite(h.dayRvol20)
+      ? h.dayRvol20
+      : !replayActive &&
+          pitAllowed &&
+          typeof liveQ?.rvol20 === 'number' &&
+          Number.isFinite(liveQ.rvol20)
+        ? liveQ.rvol20
+        : null
+
+  return {
+    useLiveQuote: false,
+    effMarketPriceVnd: h.marketPriceVnd,
+    dayChangePct,
+    dayPnlVnd,
+    rvol20,
+    effUnrealizedPnlVnd: Number.isFinite(h.unrealizedPnlVnd) ? h.unrealizedPnlVnd : 0,
+    effUnrealizedPnlPct: h.unrealizedPnlPct,
+    effDistToSlPct: h.distToStopLossPct ?? null,
+    navDeltaFromBaseVnd: 0,
+  }
 }

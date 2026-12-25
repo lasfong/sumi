@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Maximize2, Minimize2 } from 'lucide-react'
+import { Maximize2, Minimize2, Pencil, Pin } from 'lucide-react'
 import { dispose, init } from 'klinecharts'
 import type { Chart, KLineData, Overlay, OverlayEvent } from 'klinecharts'
 import * as api from '../api/tauri'
@@ -12,10 +12,16 @@ import type {
   IntervalKey,
   RealHoldingShieldItemDto,
   SavedDrawingRecord,
+  SymbolPlanNoteStance,
+  SymbolPlanNoteV1,
   VnBandLevels,
   WeeklyScenarioPlanV1,
 } from '../types/market'
-import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
+import {
+  resolveSymbolPlanNote,
+  useWorkspaceStore,
+  type TimezoneMode,
+} from '../store/workspaceStore'
 import { crosshairBus, timeRangeBus } from './crosshairBus'
 import { emitLiveBarPulse } from './liveBarPulseBus'
 import { drawingSyncBus } from './drawingSyncBus'
@@ -41,9 +47,12 @@ import { ChartContextMenu, type ChartContextMenuState } from '../components/Char
 import {
   computeVnSessionBreaks,
   formatMistakeChipVi,
+  formatPlanPriceLabel,
   isBlindDrillMoneyContext,
   isDrawingVisibleOnInterval,
+  isSyntheticFormulaTicker,
   isVietnamTicker,
+  isVn30FuturesTicker,
   shouldShowDailyVnPriceBands,
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
@@ -116,6 +125,101 @@ export function buildRealHoldingOverlaySpecs(
       })
     }
   }
+  return out
+}
+
+function planNoteStanceShortVi(stance: SymbolPlanNoteStance): string {
+  switch (stance) {
+    case 'BUY_WATCH':
+      return 'Canh mua'
+    case 'TRIM_WATCH':
+      return 'Canh hạ'
+    case 'HOLD':
+      return 'Nắm giữ'
+    case 'OBSERVE':
+    default:
+      return 'Quan sát'
+  }
+}
+
+export function buildSymbolPlanNoteOverlaySpecs(
+  planNote: SymbolPlanNoteV1 | null | undefined,
+  kLatest = 1,
+  existingHoldingSlVnd?: number | null,
+): RealHoldingOverlaySpec[] {
+  if (!planNote) return []
+  const effK = Number.isFinite(kLatest) && kLatest > 0 ? kLatest : 1
+  const fmtPx = (v: number) => formatPlanPriceLabel(v, planNote.ticker)
+  const isDerivOrForeign =
+    isVn30FuturesTicker(planNote.ticker) ||
+    (planNote.ticker.includes(':') && !isVietnamTicker(planNote.ticker))
+  const slDupEpsilon =
+    existingHoldingSlVnd && existingHoldingSlVnd > 0
+      ? isDerivOrForeign
+        ? 0.05
+        : Math.min(50, Math.max(10, existingHoldingSlVnd * 0.001))
+      : 50
+  const stanceShort = planNoteStanceShortVi(planNote.stance)
+  const out: RealHoldingOverlaySpec[] = []
+
+  if (planNote.triggerPriceVnd && planNote.triggerPriceVnd > 0) {
+    const plotVal = planNote.triggerPriceVnd * effK
+    if (Number.isFinite(plotVal) && plotVal > 0) {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'personal_companion_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: plotVal }],
+        extendData: {
+          label: `🎯 Mốc Kế Hoạch ${stanceShort} (${fmtPx(planNote.triggerPriceVnd)})`,
+          color: planNote.stance === 'TRIM_WATCH' ? '#F59E0B' : '#089981',
+          dashed: true,
+        },
+      })
+    }
+  }
+
+  if (planNote.targetPriceVnd && planNote.targetPriceVnd > 0) {
+    const plotVal = planNote.targetPriceVnd * effK
+    if (Number.isFinite(plotVal) && plotVal > 0) {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'personal_companion_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: plotVal }],
+        extendData: {
+          label: `🎯 Mục Tiêu Kế Hoạch (${fmtPx(planNote.targetPriceVnd)})`,
+          color: '#10B981',
+          dashed: true,
+        },
+      })
+    }
+  }
+
+  if (
+    planNote.stopLossVnd &&
+    planNote.stopLossVnd > 0 &&
+    (!existingHoldingSlVnd || Math.abs(planNote.stopLossVnd - existingHoldingSlVnd) >= slDupEpsilon)
+  ) {
+    const plotVal = planNote.stopLossVnd * effK
+    if (Number.isFinite(plotVal) && plotVal > 0) {
+      out.push({
+        name: 'brokerOrderLine',
+        groupId: 'personal_companion_overlay',
+        paneId: 'candle_pane',
+        lock: true,
+        points: [{ value: plotVal }],
+        extendData: {
+          label: `🛡️ SL Kế Hoạch (${fmtPx(planNote.stopLossVnd)})`,
+          color: '#EF4444',
+          dashed: true,
+        },
+      })
+    }
+  }
+
   return out
 }
 
@@ -554,11 +658,48 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const clearAutonomousCampaignOverlay = useWorkspaceStore((s) => s.clearAutonomousCampaignOverlay)
   const startCampaignDojoBlindDrill = useWorkspaceStore((s) => s.startCampaignDojoBlindDrill)
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
+  const symbolPlanNotes = useWorkspaceStore((s) => s.symbolPlanNotes)
+  const upsertSymbolPlanNote = useWorkspaceStore((s) => s.upsertSymbolPlanNote)
+  const deleteSymbolPlanNote = useWorkspaceStore((s) => s.deleteSymbolPlanNote)
   const inspectedRealCampaign = useWorkspaceStore((s) => s.inspectedRealCampaign)
   const inspectRealCampaignOnChart = useWorkspaceStore((s) => s.inspectRealCampaignOnChart)
   const startRealCampaignDojoReplay = useWorkspaceStore((s) => s.startRealCampaignDojoReplay)
   const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const replay = useWorkspaceStore((s) => s.replay)
+
+  const [planNotePopoverOpen, setPlanNotePopoverOpen] = useState<boolean>(false)
+  const [planDraftStance, setPlanDraftStance] = useState<SymbolPlanNoteStance>('BUY_WATCH')
+  const [planDraftTrigger, setPlanDraftTrigger] = useState<string>('')
+  const [planDraftSl, setPlanDraftSl] = useState<string>('')
+  const [planDraftTp, setPlanDraftTp] = useState<string>('')
+  const [planDraftText, setPlanDraftText] = useState<string>('')
+  const planPopoverWrapRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setPlanNotePopoverOpen(false)
+  }, [pane.ticker])
+
+  useEffect(() => {
+    if (!planNotePopoverOpen) return
+    const onPointerDown = (ev: PointerEvent) => {
+      if (planPopoverWrapRef.current && !planPopoverWrapRef.current.contains(ev.target as Node)) {
+        setPlanNotePopoverOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setPlanNotePopoverOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [planNotePopoverOpen])
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
   const replayResetNonce = useWorkspaceStore((s) => s.replayResetNonce)
@@ -2582,14 +2723,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const openHolding = realPortfolioOverview?.shield.holdings.find(
       (h) => h.symbol.toUpperCase() === paneSym && h.quantity > 0,
     )
-    if (
-      openHolding &&
-      !inspectedRealCampaign &&
-      !isThisPaneReplaying &&
-      !isHistoricalPitBeforeWorkspace
-    ) {
-      for (const spec of buildRealHoldingOverlaySpecs(openHolding, isAdj)) {
-        chart.createOverlay(spec)
+    const activePlanNote = resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
+    const kLatestForPlan = isAdj
+      ? openHolding?.splitFactorK && openHolding.splitFactorK > 0
+        ? openHolding.splitFactorK
+        : openHolding?.currentCloseSplits && openHolding.marketPriceVnd > 0
+          ? openHolding.currentCloseSplits / openHolding.marketPriceVnd
+          : 1
+      : 1
+    if (!inspectedRealCampaign && !isThisPaneReplaying && !isHistoricalPitBeforeWorkspace) {
+      if (openHolding) {
+        for (const spec of buildRealHoldingOverlaySpecs(openHolding, isAdj)) {
+          chart.createOverlay(spec)
+        }
+      }
+      if (activePlanNote) {
+        for (const spec of buildSymbolPlanNoteOverlaySpecs(
+          activePlanNote,
+          kLatestForPlan,
+          openHolding?.stopLossKeylevelVnd ?? null,
+        )) {
+          chart.createOverlay(spec)
+        }
       }
     }
 
@@ -2666,6 +2821,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [
     realPortfolioOverview,
+    symbolPlanNotes,
     inspectedRealCampaign,
     pane.ticker,
     pane.interval,
@@ -3509,6 +3665,284 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             ))}
           </div>
         )}
+
+        {/* Sumi v4.5.0 Sticky Chart Plan Note Pill (`0%` visible in unrevealed Blind Dojo!) */}
+        {(() => {
+          const isBlindUnrevealedNow = Boolean(
+            replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+          )
+          const rawShort = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+          if (
+            isBlindUnrevealedNow ||
+            pane.ticker.startsWith('MÃ ẨN') ||
+            isSyntheticFormulaTicker(pane.ticker) ||
+            rawShort === 'VNINDEX' ||
+            rawShort === 'VN30' ||
+            Boolean(inspectedRealCampaign) ||
+            Boolean(inspectedAutonomousCampaign)
+          ) {
+            return null
+          }
+          const savedNote = resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
+          const visibleMainInds = pane.indicators.filter(
+            (ind) => ind.visible !== false && (ind.isMain || ind.paneId === 'candle_pane'),
+          ).length
+          const topOffsetPx = Math.min(
+            82,
+            Math.max(32, 16 + (1 + Math.min(2, visibleMainInds)) * 18) +
+              ((compareTickers?.length ?? 0) > 0 ? 18 : 0),
+          )
+          const fmtNoteVnd = (v: number | null) =>
+            v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
+          const openEditor = (ev: React.MouseEvent) => {
+            ev.stopPropagation()
+            if (!planNotePopoverOpen) {
+              setPlanDraftStance(savedNote?.stance ?? 'BUY_WATCH')
+              setPlanDraftTrigger(
+                savedNote?.triggerPriceVnd ? String(savedNote.triggerPriceVnd) : '',
+              )
+              setPlanDraftSl(savedNote?.stopLossVnd ? String(savedNote.stopLossVnd) : '')
+              setPlanDraftTp(savedNote?.targetPriceVnd ? String(savedNote.targetPriceVnd) : '')
+              setPlanDraftText(savedNote?.noteVi ?? '')
+            }
+            setPlanNotePopoverOpen((v) => !v)
+          }
+          const parseOptVnd = (s: string): number | null => {
+            const c = s.replace(/[,_\sđĐ]/g, '').trim()
+            if (!c) return null
+            const n = Number(c)
+            return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null
+          }
+
+          return (
+            /* unslop-anything-ignore clickable-div */
+            <div
+              ref={planPopoverWrapRef}
+              data-testid="chart-sticky-plan-note"
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="absolute left-2.5 z-20 max-w-[min(560px,calc(100%-150px))]"
+              style={{ top: topOffsetPx }}
+            >
+              {savedNote ? (
+                <div
+                  className="inline-flex items-center gap-1.5 h-[24px] px-2 rounded text-[11px] shadow-md max-w-full"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--tv-bg-elevated) 92%, transparent)',
+                    border:
+                      savedNote.stance === 'TRIM_WATCH'
+                        ? '1px solid rgba(245, 158, 11, 0.55)'
+                        : '1px solid rgba(8, 153, 129, 0.55)',
+                    color: 'var(--tv-text-primary)',
+                    backdropFilter: 'blur(4px)',
+                  }}
+                >
+                  <span className="truncate tabular-nums">
+                    📌 <strong>Kế hoạch @{rawShort}</strong> [{planNoteStanceShortVi(savedNote.stance)}
+                    {fmtNoteVnd(savedNote.triggerPriceVnd)
+                      ? ` · Mốc ${fmtNoteVnd(savedNote.triggerPriceVnd)}`
+                      : ''}
+                    {fmtNoteVnd(savedNote.stopLossVnd)
+                      ? ` · SL ${fmtNoteVnd(savedNote.stopLossVnd)}`
+                      : ''}
+                    {fmtNoteVnd(savedNote.targetPriceVnd)
+                      ? ` · TP ${fmtNoteVnd(savedNote.targetPriceVnd)}`
+                      : ''}
+                    ]{savedNote.noteVi ? `: ${savedNote.noteVi}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="chart-sticky-plan-note-edit-btn"
+                    onClick={openEditor}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded text-[11px] font-semibold border-0 bg-transparent cursor-pointer shrink-0"
+                    style={{ color: 'var(--tv-accent-text)' }}
+                    title={`Sửa ghi chú kế hoạch @${rawShort}`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Sửa</span>
+                  </button>
+                </div>
+              ) : (
+                !isMultiPane && (
+                  <button
+                    type="button"
+                    data-testid="chart-sticky-plan-note-add-btn"
+                    onClick={openEditor}
+                    className="inline-flex items-center gap-1 h-[22px] px-2 rounded text-[11px] font-semibold border cursor-pointer opacity-75 hover:opacity-100 transition-opacity"
+                    style={{
+                      backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 84%, transparent)',
+                      borderColor: 'var(--tv-border)',
+                      color: 'var(--tv-text-secondary)',
+                    }}
+                    title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
+                  >
+                    <Pin className="w-3 h-3 text-[#2962FF]" />
+                    <span>+ Ghi kế hoạch @{rawShort}</span>
+                  </button>
+                )
+              )}
+
+              {planNotePopoverOpen && (
+                <form
+                  data-testid="chart-plan-note-popover"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const triggerPriceVnd = parseOptVnd(planDraftTrigger)
+                    const stopLossVnd = parseOptVnd(planDraftSl)
+                    const targetPriceVnd = parseOptVnd(planDraftTp)
+                    const noteVi = planDraftText.trim()
+                    if (
+                      !noteVi &&
+                      triggerPriceVnd === null &&
+                      stopLossVnd === null &&
+                      targetPriceVnd === null
+                    ) {
+                      deleteSymbolPlanNote(pane.ticker)
+                      setPlanNotePopoverOpen(false)
+                      pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
+                      return
+                    }
+                    upsertSymbolPlanNote({
+                      ticker: pane.ticker,
+                      stance: planDraftStance,
+                      triggerPriceVnd,
+                      stopLossVnd,
+                      targetPriceVnd,
+                      noteVi,
+                    })
+                    setPlanNotePopoverOpen(false)
+                    pushToast('success', `📌 Đã lưu kế hoạch @${rawShort} lên biểu đồ!`)
+                  }}
+                  className="mt-1 w-80 rounded-md p-2.5 shadow-2xl space-y-2 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-elevated)',
+                    border: '1px solid var(--tv-border)',
+                    color: 'var(--tv-text-primary)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold">📌 Kế hoạch @{rawShort}</span>
+                    <select
+                      aria-label={`Trạng thái kế hoạch đồ thị ${rawShort}`}
+                      value={planDraftStance}
+                      onChange={(e) =>
+                        setPlanDraftStance(e.target.value as SymbolPlanNoteStance)
+                      }
+                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      <option value="BUY_WATCH">🎯 Canh mua</option>
+                      <option value="HOLD">🛡️ Nắm giữ</option>
+                      <option value="TRIM_WATCH">✂️ Canh hạ / Chốt</option>
+                      <option value="OBSERVE">👀 Quan sát</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 tabular-nums">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Mốc giá kích hoạt trên đồ thị (VND)"
+                      value={planDraftTrigger}
+                      onChange={(e) => setPlanDraftTrigger(e.target.value)}
+                      placeholder="Kích hoạt (đ)"
+                      className="px-1.5 py-1 rounded text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Cắt lỗ kế hoạch trên đồ thị (VND)"
+                      value={planDraftSl}
+                      onChange={(e) => setPlanDraftSl(e.target.value)}
+                      placeholder="SL (đ)"
+                      className="px-1.5 py-1 rounded text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Mục tiêu TP trên đồ thị (VND)"
+                      value={planDraftTp}
+                      onChange={(e) => setPlanDraftTp(e.target.value)}
+                      placeholder="TP (đ)"
+                      className="px-1.5 py-1 rounded text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-input)',
+                        color: 'var(--tv-text-primary)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="Ghi chú 1 dòng trên đồ thị"
+                    value={planDraftText}
+                    onChange={(e) => setPlanDraftText(e.target.value)}
+                    placeholder="Ghi chú chiến thuật 1 dòng..."
+                    className="w-full px-2 py-1 rounded text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-input)',
+                      color: 'var(--tv-text-primary)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  />
+                  <div className="flex items-center justify-between gap-1.5">
+                    {savedNote ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          deleteSymbolPlanNote(pane.ticker)
+                          setPlanNotePopoverOpen(false)
+                          pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
+                        }}
+                        className="px-2 py-1 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
+                        style={{
+                          borderColor: 'var(--tv-border)',
+                          color: 'var(--tv-down-text)',
+                        }}
+                      >
+                        Xóa
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPlanNotePopoverOpen(false)}
+                        className="px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer"
+                        style={{
+                          borderColor: 'var(--tv-border)',
+                          color: 'var(--tv-text-secondary)',
+                        }}
+                      >
+                        Đóng
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
+                      >
+                        Lưu
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
+          )
+        })()}
 
         {/* Top-Right Status & VN Price Band Pill (formatted to ticker precision — `BUG-039`) */}
         <div className="pointer-events-none absolute top-1.5 right-16 z-10 flex items-center gap-1.5 text-[10px]">

@@ -23,6 +23,10 @@ import { SymbolSearchModal } from './components/modals/SymbolSearchModal'
 import { TradePlannerModal } from './components/modals/TradePlannerModal'
 import { useWorkspaceStore } from './store/workspaceStore'
 import { formatShortcut } from './utils/platform'
+import {
+  isSyntheticFormulaTicker,
+  resolveCanonicalPlanNoteTicker,
+} from './utils/vnMarket'
 
 export const App: React.FC = () => {
   const bootstrap = useWorkspaceStore((s) => s.bootstrap)
@@ -34,9 +38,12 @@ export const App: React.FC = () => {
   const rightPanelWidth = useWorkspaceStore((s) => s.rightPanelWidth)
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
   const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
+  const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
   const bottomDockHeight = useWorkspaceStore((s) => s.bottomDockHeight)
   const watchlists = useWorkspaceStore((s) => s.watchlists)
   const activeWatchlistId = useWorkspaceStore((s) => s.activeWatchlistId)
+  const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
+  const symbolPlanNotes = useWorkspaceStore((s) => s.symbolPlanNotes)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const replay = useWorkspaceStore((s) => s.replay)
   const toasts = useWorkspaceStore((s) => s.toasts)
@@ -149,13 +156,49 @@ export const App: React.FC = () => {
     }
   }, [])
 
-  // 2. Live Quote streaming for active watchlist symbols via Tauri Channel (exclude ###SECTION headers, `W6-02`)
+  // 2. Live Quote streaming for active watchlist + VNINDEX + real portfolio holdings via Tauri Channel
+  const isBlindDrillUnrevealed = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
   const activeWatchlistTickersKey = useMemo(() => {
     const activeWl = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0]
-    return (activeWl?.tickers ?? [])
-      .filter((t) => Boolean(t) && !t.trim().startsWith('###'))
+    const holdingTickers = !isBlindDrillUnrevealed
+      ? (realPortfolioOverview?.shield.holdings ?? []).map((h) => h.canonicalTicker)
+      : []
+    const planNoteTickers = !isBlindDrillUnrevealed
+      ? Object.values(symbolPlanNotes)
+          .map((n) =>
+            resolveCanonicalPlanNoteTicker(n.ticker, {
+              holdings: realPortfolioOverview?.shield.holdings,
+              watchlists,
+            }),
+          )
+          .filter((t) => t.includes(':'))
+      : []
+    const combined = Array.from(
+      new Set([
+        ...(activeWl?.tickers ?? []),
+        ...holdingTickers,
+        ...planNoteTickers,
+        ...(!isBlindDrillUnrevealed ? ['HOSE:VNINDEX'] : []),
+      ]),
+    )
+    return combined
+      .filter(
+        (t) =>
+          Boolean(t) &&
+          !t.trim().startsWith('###') &&
+          !t.trim().startsWith('MÃ ẨN') &&
+          !isSyntheticFormulaTicker(t),
+      )
       .join(',')
-  }, [watchlists, activeWatchlistId])
+  }, [
+    watchlists,
+    activeWatchlistId,
+    realPortfolioOverview?.shield.holdings,
+    symbolPlanNotes,
+    isBlindDrillUnrevealed,
+  ])
 
   useEffect(() => {
     if (!activeWatchlistTickersKey || dataStatus?.offlineMode) return
@@ -367,7 +410,8 @@ export const App: React.FC = () => {
     }
   }, [draggingHandle, setRightPanelWidth, setBottomDockHeight])
 
-  const isBlindDrillUnrevealed = Boolean(replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed)
+  const isDetachedWindow =
+    typeof window !== 'undefined' && Boolean(window.location?.search?.includes('detached=1'))
 
   const visiblePanes = useMemo(() => {
     if (isBlindDrillUnrevealed) {
@@ -401,139 +445,145 @@ export const App: React.FC = () => {
       {/* 38px Supercharts Top Header */}
       <TopHeader />
 
-      {/* Main Workstation Body: 3 Clean Workspaces (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) */}
-      {uiMode === 'companion' &&
-      !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
-        <CompanionHomePanel />
-      ) : uiMode === 'lab' &&
-        !(typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) ? (
-        <LabWorkspacePanel />
-      ) : (
-        <div className="flex flex-1 min-h-0 overflow-hidden relative">
-          {/* 42px Left Drawing Rail (37+ tools, collapsible) */}
-          {!proZenMode && <LeftDrawingRail />}
+      {/* Main Workstation Body: 3 Clean Workspaces (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) + Unified Slide-Over `⌘J` Sumi AI Chat Box */}
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        {uiMode === 'companion' && !isDetachedWindow ? (
+          <CompanionHomePanel />
+        ) : uiMode === 'lab' && !isDetachedWindow ? (
+          <LabWorkspacePanel />
+        ) : (
+          <div className="flex flex-1 min-h-0 overflow-hidden relative">
+            {/* 42px Left Drawing Rail (37+ tools, collapsible) */}
+            {!proZenMode && <LeftDrawingRail />}
 
-          {/* Center Workspace Column */}
-          <main className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
-            {/* Causal Bar Replay Floating Control Strip (when active) */}
-            <ReplayControlBar />
+            {/* Center Workspace Column */}
+            <main className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
+              {/* Causal Bar Replay Floating Control Strip (when active) */}
+              <ReplayControlBar />
 
-            {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
-            {!proZenMode && <TopDownContextStrip />}
+              {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
+              {!proZenMode && <TopDownContextStrip />}
 
-            {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
-            <div className={`relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`}>
-              {proZenMode && (
-                <button
-                  type="button"
-                  data-testid="pro-zen-restore-pill"
-                  onClick={toggleZenChartMode}
-                  className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--tv-bg-elevated)',
-                    border: '1px solid var(--tv-accent)',
-                    color: 'var(--tv-text-primary)',
-                  }}
-                  title={`Thoát chế độ Zen Chart và khôi phục các thanh công cụ (${formatShortcut('Z', { alt: true })})`}
-                >
-                  <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
-                </button>
-              )}
-              {maximizedSlotId && gridLayout !== '1' && (
-                <button
-                  type="button"
-                  onClick={() => toggleMaximizeSlot(maximizedSlotId)}
-                  className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
-                  title={`Thu gọn về lưới đa biểu đồ (${formatShortcut('Enter', { alt: true })})`}
-                >
-                  Đang phóng to 1 ô · Nhấn để khôi phục lưới ({formatShortcut('Enter', { alt: true })})
-                </button>
-              )}
-              {visiblePanes.map((pane, idx) => (
+              {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
+              <div
+                className={
+                  !proZenMode && bottomDockOpen && bottomDockFullTableMode
+                    ? 'hidden'
+                    : `relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`
+                }
+              >
+                {proZenMode && (
+                  <button
+                    type="button"
+                    data-testid="pro-zen-restore-pill"
+                    onClick={toggleZenChartMode}
+                    className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-elevated)',
+                      border: '1px solid var(--tv-accent)',
+                      color: 'var(--tv-text-primary)',
+                    }}
+                    title={`Thoát chế độ Zen Chart và khôi phục các thanh công cụ (${formatShortcut('Z', { alt: true })})`}
+                  >
+                    <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
+                  </button>
+                )}
+                {maximizedSlotId && gridLayout !== '1' && (
+                  <button
+                    type="button"
+                    onClick={() => toggleMaximizeSlot(maximizedSlotId)}
+                    className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 shadow-lg cursor-pointer"
+                    title={`Thu gọn về lưới đa biểu đồ (${formatShortcut('Enter', { alt: true })})`}
+                  >
+                    Đang phóng to 1 ô · Nhấn để khôi phục lưới ({formatShortcut('Enter', { alt: true })})
+                  </button>
+                )}
+                {visiblePanes.map((pane, idx) => (
+                  <div
+                    key={pane.slotId}
+                    className={`min-w-0 min-h-0 overflow-hidden ${
+                      !maximizedSlotId && gridLayout === '3' && idx === 0 ? 'row-span-2' : ''
+                    }`}
+                  >
+                    <KLineViewport
+                      pane={pane}
+                      isActive={pane.slotId === activeSlotId}
+                      isMultiPane={gridLayout !== '1'}
+                      gridLayout={gridLayout}
+                      onActivate={() => setActiveSlotId(pane.slotId)}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {/* Horizontal Resize Handle for Bottom Trading Dock */}
+              {!proZenMode && bottomDockOpen && !bottomDockMaximized && !bottomDockFullTableMode && (
                 <div
-                  key={pane.slotId}
-                  className={`min-w-0 min-h-0 overflow-hidden ${
-                    !maximizedSlotId && gridLayout === '3' && idx === 0 ? 'row-span-2' : ''
-                  }`}
-                >
-                  <KLineViewport
-                    pane={pane}
-                    isActive={pane.slotId === activeSlotId}
-                    isMultiPane={gridLayout !== '1'}
-                    gridLayout={gridLayout}
-                    onActivate={() => setActiveSlotId(pane.slotId)}
-                  />
-                </div>
-              ))}
-            </div>
+                  role="separator"
+                  tabIndex={0}
+                  aria-orientation="horizontal"
+                  aria-label="Kéo thay đổi chiều cao thanh giao dịch dưới"
+                  aria-valuemin={150}
+                  aria-valuemax={540}
+                  aria-valuenow={bottomDockHeight}
+                  className="split-handle-h"
+                  data-dragging={draggingHandle === 'bottom'}
+                  onPointerDown={(e) => {
+                    dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: bottomDockHeight }
+                    setDraggingHandle('bottom')
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setBottomDockHeight(bottomDockHeight + 24)
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setBottomDockHeight(bottomDockHeight - 24)
+                    }
+                  }}
+                />
+              )}
 
-            {/* Horizontal Resize Handle for Bottom Trading Dock */}
-            {!proZenMode && bottomDockOpen && !bottomDockMaximized && (
+              {/* Bottom Trading Dock (Real Portfolio & Forensics / Paper Trading VN T+2 / Screener / RRG) */}
+              {!proZenMode && <BottomTradingDock />}
+            </main>
+
+            {/* Vertical Resize Handle for Right Widgetbar */}
+            {!proZenMode && rightPanelOpen && (
               <div
                 role="separator"
                 tabIndex={0}
-                aria-orientation="horizontal"
-                aria-label="Kéo thay đổi chiều cao thanh giao dịch dưới"
-                aria-valuemin={150}
-                aria-valuemax={540}
-                aria-valuenow={bottomDockHeight}
-                className="split-handle-h"
-                data-dragging={draggingHandle === 'bottom'}
+                aria-orientation="vertical"
+                aria-label="Kéo thay đổi độ rộng bảng Watchlist"
+                aria-valuemin={220}
+                aria-valuemax={460}
+                aria-valuenow={rightPanelWidth}
+                className="split-handle-v"
+                data-dragging={draggingHandle === 'right'}
                 onPointerDown={(e) => {
-                  dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: bottomDockHeight }
-                  setDraggingHandle('bottom')
+                  dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: rightPanelWidth }
+                  setDraggingHandle('right')
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'ArrowUp') {
+                  if (e.key === 'ArrowLeft') {
                     e.preventDefault()
-                    setBottomDockHeight(bottomDockHeight + 24)
-                  } else if (e.key === 'ArrowDown') {
+                    setRightPanelWidth(rightPanelWidth + 24)
+                  } else if (e.key === 'ArrowRight') {
                     e.preventDefault()
-                    setBottomDockHeight(bottomDockHeight - 24)
+                    setRightPanelWidth(rightPanelWidth - 24)
                   }
                 }}
               />
             )}
 
-            {/* Bottom Trading Dock (Real Portfolio & Forensics / Paper Trading VN T+2 / Strategy Tester / Screener) */}
-            {!proZenMode && <BottomTradingDock />}
-          </main>
+            {/* Right Widgetbar (Theo dõi Realtime + Chẩn đoán Nhanh + Cảnh báo + Yumeko) */}
+            {!proZenMode && rightPanelOpen && <RightWidgetBar />}
+          </div>
+        )}
 
-          {/* Vertical Resize Handle for Right Widgetbar */}
-          {!proZenMode && rightPanelOpen && (
-            <div
-              role="separator"
-              tabIndex={0}
-              aria-orientation="vertical"
-              aria-label="Kéo thay đổi độ rộng bảng Watchlist"
-              aria-valuemin={220}
-              aria-valuemax={460}
-              aria-valuenow={rightPanelWidth}
-              className="split-handle-v"
-              data-dragging={draggingHandle === 'right'}
-              onPointerDown={(e) => {
-                dragStartRef.current = { x: e.clientX, y: e.clientY, startSize: rightPanelWidth }
-                setDraggingHandle('right')
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowLeft') {
-                  e.preventDefault()
-                  setRightPanelWidth(rightPanelWidth + 24)
-                } else if (e.key === 'ArrowRight') {
-                  e.preventDefault()
-                  setRightPanelWidth(rightPanelWidth - 24)
-                }
-              }}
-            />
-          )}
-
-          {/* Right Widgetbar (Theo dõi Realtime + Chẩn đoán Nhanh + Cảnh báo + Yumeko) */}
-          {!proZenMode && rightPanelOpen && <RightWidgetBar />}
-
-          {/* Sumi Agent Co-Pilot, Dojo Sparring, Twin-Track Arena & WFO Skill Lab Drawer (⌘J) */}
-          <SumiAgentDrawer />
-        </div>
-      )}
+        {/* Unified Full-Height Resizable Slide-Over Sumi AI Chat Box (`⌘J`, `Esc` / `[—]` to collapse) */}
+        {!isDetachedWindow && <SumiAgentDrawer />}
+      </div>
 
       {/* Native <dialog> Modals */}
       <CommandPaletteModal />
@@ -553,10 +603,7 @@ export const App: React.FC = () => {
           data-testid="workstation-toast-stack"
           className="fixed bottom-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-[right] duration-150"
           style={{
-            right:
-              uiMode === 'pro' && sumiAgentOpen
-                ? 'calc(var(--sumi-agent-open-w, 380px) + 16px)'
-                : '16px',
+            right: sumiAgentOpen ? 'calc(var(--sumi-agent-open-w, 380px) + 16px)' : '16px',
           }}
         >
           {toasts.map((t) => (

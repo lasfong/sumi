@@ -305,6 +305,21 @@ export const webFallbackApi = {
   getWatchlistSnapshots(tickers: string[]): WatchlistQuoteSnapshot[] {
     return tickers.map((ticker) => {
       const res = this.resolveSymbol(ticker)
+      const bars = generateSeries(ticker, '1D', 60)
+      const last = bars[bars.length - 1]
+      let avgVol20: number | null = null
+      let rvol20: number | null = null
+      if (bars.length >= 21 && last) {
+        const prior20 = bars.slice(bars.length - 21, bars.length - 1)
+        const sum20 = prior20.reduce(
+          (acc, b) => acc + (Number.isFinite(b.volume) && b.volume >= 0 ? b.volume : 0),
+          0,
+        )
+        if (sum20 > 0) {
+          avgVol20 = sum20 / 20
+          rvol20 = last.volume / avgVol20
+        }
+      }
       return {
         ticker: res.symbolInfo.ticker,
         exchange: res.symbolInfo.exchange,
@@ -315,6 +330,8 @@ export const webFallbackApi = {
         change: res.change,
         changePercent: res.changePercent,
         volume: res.volume,
+        rvol20,
+        avgVol20,
         pricePrecision: res.symbolInfo.price_precision,
         vnBand: res.vnBand,
         timestampMs: Date.now(),
@@ -4188,6 +4205,8 @@ export const webFallbackApi = {
         urgentAlertCount: 0,
         summaryVi:
           'Khiên Danh Mục Thật an toàn: đang giữ 2 mã (Tiền mặt 30.0% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.',
+        dayPnlTotalVnd: 11_700_000,
+        dayPnlPctNav: 0.945,
         holdings: [
           {
             symbol: 'FPT',
@@ -4209,6 +4228,10 @@ export const webFallbackApi = {
             distToStopLossPct: 6.67,
             shieldStance: 'GIU_THEO_SONG',
             shieldNoteVi: 'Cấu trúc ổn định trên Keylevel (127,500đ) · Lưu ý tỷ trọng 43.5% > trần 20% NAV.',
+            prevCloseVnd: 133_800,
+            dayChangePct: 1.644,
+            dayPnlVnd: 8_800_000,
+            dayRvol20: 1.38,
           },
           {
             symbol: 'ACB',
@@ -4223,6 +4246,10 @@ export const webFallbackApi = {
             unrealizedPnlVnd: 16_000_000,
             unrealizedPnlPct: 5.08,
             currentCloseSplits: 26_480,
+            prevCloseVnd: 26_248,
+            dayChangePct: 0.884,
+            dayPnlVnd: 2_900_000,
+            dayRvol20: 1.12,
             splitFactorK: 1,
             stopLossKeylevelVnd: 24_600,
             sma20Vnd: 25_800,

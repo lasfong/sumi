@@ -38,7 +38,7 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
   it('defaults to Companion mode on startup and toggles cleanly between Companion and Supercharts Pro', () => {
     const st0 = useWorkspaceStore.getState()
     expect(st0.uiMode).toBe('companion')
-    expect(st0.companionCard).toBe('checklist')
+    expect(st0.companionCard).toBe('plan')
 
     st0.setCompanionCard('portfolio')
     expect(useWorkspaceStore.getState().companionCard).toBe('portfolio')
@@ -48,7 +48,7 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
 
     st0.setUiMode('companion')
     expect(useWorkspaceStore.getState().uiMode).toBe('companion')
-    st0.setCompanionCard('checklist')
+    st0.setCompanionCard('plan')
   })
 
   it('serves all 5 Vietnamese user guides (guide_01..guide_05) and opens HelpAndGuideModal (F1)', async () => {
@@ -382,16 +382,16 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
       expect(compPortfolioHtml).not.toContain(`<span>${h.symbol}</span>`)
     }
 
-    const compForensicsHtml = renderSsrWithState(React.createElement(CompanionHomePanel), {
+    const compOpportunitiesHtml = renderSsrWithState(React.createElement(CompanionHomePanel), {
       realPortfolioOverview: baseOverview,
       personalForensics: baseForensics,
       replay: blindSnap,
-      companionCard: 'forensics',
+      companionCard: 'opportunities',
     })
-    expect(compForensicsHtml).toContain('blind-forensics-spoiler-guard')
+    expect(compOpportunitiesHtml).toContain('blind-opportunities-spoiler-guard')
     for (const c of baseForensics.campaigns) {
-      expect(compForensicsHtml).not.toContain(c.entryDate)
-      expect(compForensicsHtml).not.toContain(`<span>${c.symbol}</span>`)
+      expect(compOpportunitiesHtml).not.toContain(c.entryDate)
+      expect(compOpportunitiesHtml).not.toContain(`<span>${c.symbol}</span>`)
     }
 
     const dockBlindHtml = renderSsrWithState(React.createElement(RealPortfolioAndForensicsTab), {
@@ -416,7 +416,7 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(redacted).toContain('MÃ ẨN')
 
     await api.replayStop()
-    useWorkspaceStore.setState({ replay: null, companionCard: 'checklist' })
+    useWorkspaceStore.setState({ replay: null, companionCard: 'plan' })
   })
 
   it('clears inspectedRealCampaign on setActiveTicker so open holding brokerOrderLine overlays are never stuck suppressed', async () => {

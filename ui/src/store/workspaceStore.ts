@@ -10,6 +10,7 @@ import type {
   ChartPaneConfig,
   ChartStyleKind,
   CompanionFocusCard,
+  CompanionFocusCardInput,
   CompanionPortfolioOverviewDto,
   CompanionRenderedChatItem,
   CompanionRoutineStatusDto,
@@ -38,6 +39,8 @@ import type {
   StrategyPresetSlug,
   SumiBackupSnapshotSummaryDto,
   SymbolFundamentalsResponse,
+  SymbolPlanNoteStance,
+  SymbolPlanNoteV1,
   SyncProgressPayload,
   SyncStatusDto,
   ThemeMode,
@@ -52,7 +55,12 @@ import * as api from '../api/tauri'
 import { setFundamentalsCache } from '../chart/indicators/fundamentalIndicators'
 import { setQmvRealSeriesCache } from '../chart/indicators/qmvRealIndicators'
 import { notifyAlertTriggered, setOsNotificationEnabled } from '../utils/alertSound'
-import { isSyntheticFormulaTicker, snapPriceToVenueTick } from '../utils/vnMarket'
+import {
+  isSyntheticFormulaTicker,
+  resolveCanonicalPlanNoteTicker,
+  snapPriceToVenueTick,
+  timestampMsToIctYmd,
+} from '../utils/vnMarket'
 
 const SETTINGS_SCHEMA_VERSION = 2
 
@@ -87,6 +95,198 @@ export function defaultCompanionLeftWidth(viewportW: number): number {
   if (viewportW >= 1800) return 560
   if (viewportW >= 1360) return 520
   return 480
+}
+
+export function normalizeCompanionFocusCard(raw: unknown): CompanionFocusCard {
+  if (raw === 'portfolio') return 'portfolio'
+  if (raw === 'opportunities' || raw === 'discipline' || raw === 'forensics') {
+    return 'opportunities'
+  }
+  return 'plan'
+}
+
+/**
+ * Merges a SQLite `get_watchlist_snapshots` bar snapshot (`snap`, whose `timestampMs` is the `1D`
+ * bar's session-open timestamp) into an existing `quotesMap` entry (`cur`), ensuring a fresher
+ * live WebSocket tick from `applyLiveQuote` (`cur.isLiveQuote === true`) is never clobbered by the
+ * session-open bar while still hydrating static symbol metadata (`vnBand`, `avgVol20`, `pricePrecision`).
+ */
+export function mergeWatchlistSnapshotPreservingLiveQuote(
+  cur: WatchlistQuoteSnapshot | undefined,
+  snap: WatchlistQuoteSnapshot,
+): WatchlistQuoteSnapshot {
+  if (
+    !cur?.isLiveQuote ||
+    typeof cur.timestampMs !== 'number' ||
+    !Number.isFinite(cur.timestampMs) ||
+    cur.timestampMs <= 0
+  ) {
+    return snap
+  }
+  if (
+    typeof snap.timestampMs === 'number' &&
+    Number.isFinite(snap.timestampMs) &&
+    snap.timestampMs > cur.timestampMs
+  ) {
+    return snap
+  }
+  const curYmd = timestampMsToIctYmd(cur.timestampMs)
+  const snapYmd = timestampMsToIctYmd(snap.timestampMs)
+  if (snapYmd && curYmd && snapYmd > curYmd) {
+    return snap
+  }
+
+  const avgVol20 =
+    typeof snap.avgVol20 === 'number' && Number.isFinite(snap.avgVol20) && snap.avgVol20 > 0
+      ? snap.avgVol20
+      : typeof cur.avgVol20 === 'number' && Number.isFinite(cur.avgVol20) && cur.avgVol20 > 0
+        ? cur.avgVol20
+        : null
+  const curVol =
+    typeof cur.volume === 'number' && Number.isFinite(cur.volume) && cur.volume >= 0
+      ? cur.volume
+      : null
+  const snapVol =
+    typeof snap.volume === 'number' && Number.isFinite(snap.volume) && snap.volume >= 0
+      ? snap.volume
+      : null
+  const volume =
+    curYmd && snapYmd && curYmd === snapYmd && curVol !== null && snapVol !== null
+      ? Math.max(curVol, snapVol)
+      : (curVol ?? snapVol ?? null)
+  const rvol20 =
+    avgVol20 !== null &&
+    avgVol20 > 0 &&
+    typeof volume === 'number' &&
+    Number.isFinite(volume) &&
+    volume >= 0
+      ? volume / avgVol20
+      : (cur.rvol20 ?? snap.rvol20 ?? null)
+  const prevClose = cur.prevClose ?? snap.prevClose ?? null
+  const lastPrice = cur.lastPrice ?? snap.lastPrice ?? null
+  const change =
+    cur.change ??
+    (lastPrice !== null && prevClose !== null && prevClose > 0
+      ? lastPrice - prevClose
+      : snap.change)
+  const changePercent =
+    cur.changePercent ??
+    (change !== null && prevClose !== null && prevClose > 0
+      ? (change / prevClose) * 100
+      : snap.changePercent)
+
+  return {
+    ...snap,
+    ...cur,
+    exchange: snap.exchange || cur.exchange,
+    symbol: snap.symbol || cur.symbol,
+    description: snap.description || cur.description,
+    pricePrecision: snap.pricePrecision,
+    vnBand: snap.vnBand ?? cur.vnBand ?? null,
+    prevClose,
+    lastPrice,
+    change,
+    changePercent,
+    volume,
+    avgVol20,
+    rvol20,
+    timestampMs: cur.timestampMs,
+    isLiveQuote: true,
+  }
+}
+
+const VALID_PLAN_NOTE_STANCES: ReadonlySet<SymbolPlanNoteStance> = new Set([
+  'BUY_WATCH',
+  'HOLD',
+  'TRIM_WATCH',
+  'OBSERVE',
+])
+
+export function normalizePlanNoteTickerKey(ticker: string): string {
+  return ticker.trim().replace(/^@+/, '').toUpperCase()
+}
+
+export function resolveSymbolPlanNote(
+  notes: Record<string, SymbolPlanNoteV1> | null | undefined,
+  ticker: string | null | undefined,
+): SymbolPlanNoteV1 | null {
+  if (!notes || !ticker) return null
+  const clean = normalizePlanNoteTickerKey(ticker)
+  if (!clean || clean.startsWith('MÃ ẨN') || clean.startsWith('###')) return null
+  if (notes[clean]) return notes[clean]
+  const bare = clean.includes(':') ? (clean.split(':').pop() ?? clean) : clean
+  if (notes[bare]) return notes[bare]
+  for (const [k, v] of Object.entries(notes)) {
+    const kBare = k.includes(':') ? (k.split(':').pop() ?? k) : k
+    if (kBare === bare) return v
+  }
+  return null
+}
+
+function sanitizeNullablePositiveVnd(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null
+  return Math.round(raw * 100) / 100
+}
+
+export function sanitizeSymbolPlanNoteTombstonesMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const entries: Array<[string, number]> = []
+  for (const [rawKey, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) continue
+    const clean = normalizePlanNoteTickerKey(rawKey)
+    if (!clean || clean.startsWith('MÃ ẨN') || clean.startsWith('###')) continue
+    const bare = clean.includes(':') ? (clean.split(':').pop() ?? clean) : clean
+    if (!bare) continue
+    entries.push([bare, Math.round(val)])
+  }
+  entries.sort((a, b) => b[1] - a[1])
+  const out: Record<string, number> = {}
+  for (const [bare, ts] of entries) {
+    if (out[bare] === undefined) {
+      out[bare] = ts
+      if (Object.keys(out).length >= 128) break
+    }
+  }
+  return out
+}
+
+export function sanitizeSymbolPlanNotesMap(raw: unknown): Record<string, SymbolPlanNoteV1> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, SymbolPlanNoteV1> = {}
+  for (const [rawKey, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!val || typeof val !== 'object') continue
+    const rec = val as Record<string, unknown>
+    const key = normalizePlanNoteTickerKey(
+      typeof rec.ticker === 'string' && rec.ticker.trim() ? rec.ticker : rawKey,
+    )
+    if (!key || key.startsWith('MÃ ẨN') || key.startsWith('###')) continue
+    const stance: SymbolPlanNoteStance = VALID_PLAN_NOTE_STANCES.has(
+      rec.stance as SymbolPlanNoteStance,
+    )
+      ? (rec.stance as SymbolPlanNoteStance)
+      : 'OBSERVE'
+    const triggerPriceVnd = sanitizeNullablePositiveVnd(rec.triggerPriceVnd)
+    const stopLossVnd = sanitizeNullablePositiveVnd(rec.stopLossVnd)
+    const targetPriceVnd = sanitizeNullablePositiveVnd(rec.targetPriceVnd)
+    const noteVi = typeof rec.noteVi === 'string' ? rec.noteVi.trim().slice(0, 280) : ''
+    const updatedAtMs =
+      typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs > 0
+        ? Math.round(rec.updatedAtMs)
+        : 0
+    if (!noteVi && triggerPriceVnd === null && stopLossVnd === null && targetPriceVnd === null) {
+      continue
+    }
+    out[key] = {
+      ticker: key,
+      stance,
+      triggerPriceVnd,
+      stopLossVnd,
+      targetPriceVnd,
+      noteVi,
+      updatedAtMs,
+    }
+  }
+  return out
 }
 
 export function clampCompanionLeftWidth(width: number, viewportW: number): number {
@@ -434,6 +634,7 @@ export interface WorkspaceState {
   restoreRightPanelAfterAgent: boolean
   bottomDockOpen: boolean
   bottomDockMaximized: boolean
+  bottomDockFullTableMode: boolean
   bottomDockHeight: number
   bottomDockTab: BottomDockTab
   userPickedDockTab: boolean
@@ -549,6 +750,9 @@ export interface WorkspaceState {
   syncingRealPortfolio: boolean
   lastPostAtcPersonalSyncDate: string | null
   companionChatMessages: CompanionRenderedChatItem[]
+  symbolPlanNotes: Record<string, SymbolPlanNoteV1>
+  symbolPlanNoteTombstones: Record<string, number>
+  pendingAgentQuickPrompt: { prompt: string; nonce: number } | null
 
   // Actions
   bootstrap: (options?: { skipStartupTimers?: boolean }) => Promise<void>
@@ -619,11 +823,19 @@ export interface WorkspaceState {
   setRightTab: (tab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko') => void
   setBottomDockOpen: (open: boolean) => void
   setBottomDockMaximized: (max: boolean) => void
+  setBottomDockFullTableMode: (full: boolean) => void
+  toggleBottomDockFullTableMode: () => void
   setBottomDockHeight: (height: number) => void
   setBottomDockTab: (tab: BottomDockTab) => void
   setSumiAgentOpen: (open: boolean) => void
   toggleSumiAgentDrawer: () => void
   setSumiAgentWidth: (width: number) => void
+  submitQuickAskToSumiAgent: (prompt?: string) => void
+  consumePendingAgentQuickPrompt: () => { prompt: string; nonce: number } | null
+  upsertSymbolPlanNote: (
+    input: Omit<SymbolPlanNoteV1, 'updatedAtMs'> & { updatedAtMs?: number },
+  ) => void
+  deleteSymbolPlanNote: (ticker: string) => void
 
   // Yumeko Top-Down Bridge & Deep-Link actions (Wave 2)
   refreshYumekoStatus: () => Promise<void>
@@ -767,7 +979,7 @@ export interface WorkspaceState {
   setUiMode: (mode: UiMode) => void
   setActiveLabTool: (tool: LabToolKey) => void
   openLabTool: (tool: LabToolKey) => void
-  setCompanionCard: (card: CompanionFocusCard) => void
+  setCompanionCard: (card: CompanionFocusCardInput) => void
   setCompanionCardExpanded: (expanded: boolean) => void
   setCompanionLeftWidth: (width: number | null) => void
   resetCompanionLeftWidth: () => void
@@ -862,6 +1074,9 @@ function buildWorkspaceSettingsPayload(state: WorkspaceState): Record<string, un
     inspectorUseYumekoQmvReal: state.inspectorUseYumekoQmvReal,
     uiMode: state.uiMode,
     activeLabTool: state.activeLabTool,
+    companionCard: state.companionCard,
+    symbolPlanNotes: state.symbolPlanNotes,
+    symbolPlanNoteTombstones: state.symbolPlanNoteTombstones,
   }
 }
 
@@ -936,6 +1151,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   restoreRightPanelAfterAgent: false,
   bottomDockOpen: true,
   bottomDockMaximized: false,
+  bottomDockFullTableMode: false,
   bottomDockHeight: 276,
   bottomDockTab: 'real_portfolio',
   userPickedDockTab: false,
@@ -1012,7 +1228,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   uiMode: readCachedUiMode(),
   activeLabTool: 'dojo_t2',
   companionWeeklyPlan: null,
-  companionCard: 'checklist',
+  companionCard: 'plan',
   companionCardExpanded: true,
   companionLeftWidth: initialDeviceGeom.companionLeftWidth,
   companionTopCardHeight: initialDeviceGeom.companionTopCardHeight,
@@ -1032,6 +1248,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   syncingRealPortfolio: false,
   lastPostAtcPersonalSyncDate: null,
   companionChatMessages: [],
+  symbolPlanNotes: {},
+  symbolPlanNoteTombstones: {},
+  pendingAgentQuickPrompt: null,
 
   bootstrap: async (options) => {
     try {
@@ -1187,6 +1406,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             ? rawLab
             : 'dojo_t2'
         })(),
+        companionCard: normalizeCompanionFocusCard(saved.companionCard),
+        symbolPlanNotes: sanitizeSymbolPlanNotesMap(saved.symbolPlanNotes),
+        symbolPlanNoteTombstones: sanitizeSymbolPlanNoteTombstonesMap(
+          saved.symbolPlanNoteTombstones,
+        ),
         dataStatus: status,
         syncStatus,
         replay: activeReplay?.active ? activeReplay : null,
@@ -1273,7 +1497,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const curActive = get().activeSlotId
     const visibleIds = get().panes.slice(0, visibleCount).map((p) => p.slotId)
     const nextActive = visibleIds.includes(curActive) ? curActive : (visibleIds[0] ?? 'pane-0')
-    set({ gridLayout, activeSlotId: nextActive })
+    set({ gridLayout, activeSlotId: nextActive, bottomDockFullTableMode: false })
     schedulePersistSettings(get())
   },
 
@@ -1530,13 +1754,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   toggleMaximizeSlot: (slotId) => {
     const state = get()
     if (state.gridLayout === '1') {
-      if (state.maximizedSlotId !== null) set({ maximizedSlotId: null })
+      if (state.maximizedSlotId !== null || state.bottomDockFullTableMode) {
+        set({ maximizedSlotId: null, bottomDockFullTableMode: false })
+      }
       return
     }
     const target = slotId ?? state.activeSlotId
     set((s) => ({
       maximizedSlotId: s.maximizedSlotId === target ? null : target,
       activeSlotId: target,
+      bottomDockFullTableMode: false,
     }))
   },
 
@@ -2042,7 +2269,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set({ uiMode: 'pro', bottomDockOpen: true, bottomDockTab: 'real_portfolio', userPickedDockTab: true, proZenMode: false, proZenRestoreSnapshot: null })
       writeCachedUiMode('pro')
     } else if (payload.tab === 'plan' || payload.tab === 'companion' || payload.tab === 'checklist') {
-      set({ uiMode: 'companion', companionCard: 'checklist', companionCardExpanded: true, activeSlotId: 'pane-0' })
+      set({ uiMode: 'companion', companionCard: 'plan', companionCardExpanded: true, activeSlotId: 'pane-0' })
+      writeCachedUiMode('companion')
+    } else if (payload.tab === 'opportunities' || payload.tab === 'watchlist') {
+      set({ uiMode: 'companion', companionCard: 'opportunities', companionCardExpanded: true, activeSlotId: 'pane-0' })
       writeCachedUiMode('companion')
     } else if (payload.tab === 'backtest' || payload.tab === 'strategy' || payload.tab === 'wfo') {
       get().openLabTool('wfo')
@@ -2087,6 +2317,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       bottomDockOpen,
       bottomDockMaximized: bottomDockOpen ? s.bottomDockMaximized : false,
+      bottomDockFullTableMode: bottomDockOpen ? s.bottomDockFullTableMode : false,
       proZenMode: bottomDockOpen ? false : s.proZenMode,
       proZenRestoreSnapshot: bottomDockOpen ? null : s.proZenRestoreSnapshot,
     }))
@@ -2095,7 +2326,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setBottomDockMaximized: (bottomDockMaximized) => {
     set({
       bottomDockMaximized,
+      bottomDockFullTableMode: false,
       bottomDockOpen: true,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
+  },
+  setBottomDockFullTableMode: (bottomDockFullTableMode) => {
+    set({
+      bottomDockFullTableMode,
+      bottomDockOpen: true,
+      bottomDockMaximized: false,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
+  },
+  toggleBottomDockFullTableMode: () => {
+    const next = !get().bottomDockFullTableMode
+    set({
+      bottomDockFullTableMode: next,
+      bottomDockOpen: true,
+      bottomDockMaximized: false,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
@@ -2165,23 +2416,59 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
     }
     const freshState = get()
+    const freshBlind = Boolean(
+      freshState.replay?.active &&
+        freshState.replay.blindDrill?.enabled &&
+        !freshState.replay.blindDrill.revealed,
+    )
+    const holdingTickers = !freshBlind
+      ? (freshState.realPortfolioOverview?.shield.holdings ?? [])
+          .map((h) => h.canonicalTicker)
+          .filter(Boolean)
+      : []
+    const planNoteTickers = !freshBlind
+      ? Object.values(freshState.symbolPlanNotes)
+          .map((n) =>
+            resolveCanonicalPlanNoteTicker(n.ticker, {
+              holdings: freshState.realPortfolioOverview?.shield.holdings,
+              watchlists: freshState.watchlists,
+              quotesMap: freshState.quotesMap,
+            }),
+          )
+          .filter((t) => t.includes(':'))
+      : []
     const baseTickers = Array.from(
       new Set([
         ...freshState.watchlists.flatMap((w) => w.tickers),
         ...freshState.panes.map((p) => p.ticker),
+        ...holdingTickers,
+        ...planNoteTickers,
+        ...(!freshBlind ? ['HOSE:VNINDEX'] : []),
       ]),
-    ).filter((t) => Boolean(t) && !t.trim().startsWith('###') && !isSyntheticFormulaTicker(t))
+    ).filter(
+      (t) =>
+        Boolean(t) &&
+        !t.trim().startsWith('###') &&
+        !t.trim().startsWith('MÃ ẨN') &&
+        !isSyntheticFormulaTicker(t),
+    )
     if (baseTickers.length === 0) return
-    const allTickers = baseTickers.some((t) => t.toUpperCase() === 'HOSE:VNINDEX')
-      ? baseTickers
-      : [...baseTickers, 'HOSE:VNINDEX']
+    const allTickers =
+      freshBlind || baseTickers.some((t) => t.toUpperCase() === 'HOSE:VNINDEX')
+        ? baseTickers
+        : [...baseTickers, 'HOSE:VNINDEX']
     try {
       const snaps = await api.getWatchlistSnapshots(allTickers)
-      const nextMap: Record<string, WatchlistQuoteSnapshot> = { ...get().quotesMap }
-      for (const snap of snaps) {
-        nextMap[snap.ticker] = snap
-      }
-      set({ quotesMap: nextMap })
+      set((s) => {
+        const nextMap: Record<string, WatchlistQuoteSnapshot> = { ...s.quotesMap }
+        for (const snap of snaps) {
+          nextMap[snap.ticker] = mergeWatchlistSnapshotPreservingLiveQuote(
+            nextMap[snap.ticker],
+            snap,
+          )
+        }
+        return { quotesMap: nextMap }
+      })
     } catch {
       // ignore transient error
     }
@@ -2237,7 +2524,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             set((s) => {
               const nextMap = { ...s.quotesMap }
               for (const snap of snaps) {
-                nextMap[snap.ticker] = snap
+                nextMap[snap.ticker] = mergeWatchlistSnapshotPreservingLiveQuote(
+                  nextMap[snap.ticker],
+                  snap,
+                )
               }
               return { quotesMap: nextMap }
             })
@@ -2314,6 +2604,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       )
       .slice(0, 45)
 
+    const syncStartedAtMs = Date.now()
     set({ miniSyncingPriority: true })
     try {
       const rep = await api.refreshPrioritySymbolsEod(priorityList, onlyIfStale)
@@ -2326,7 +2617,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           rep.healedPostDividendBars > 0 ||
           rep.updatedTickers.length > 0)
       if (didChange) {
-        set((s) => ({ eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1 }))
+        set((s) => {
+          const updatedSet = new Set(rep.updatedTickers.map((t) => t.toUpperCase()))
+          const nextQuotesMap: Record<string, WatchlistQuoteSnapshot> = {}
+          for (const [k, v] of Object.entries(s.quotesMap)) {
+            const touched =
+              updatedSet.size === 0 || updatedSet.has(k.toUpperCase())
+            nextQuotesMap[k] =
+              touched && v.isLiveQuote && (v.timestampMs ?? 0) < syncStartedAtMs
+                ? { ...v, isLiveQuote: false }
+                : v
+          }
+          return {
+            eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1,
+            quotesMap: nextQuotesMap,
+          }
+        })
         const [status] = await Promise.all([
           api.getDataStatus().catch(() => null),
           get().refreshWatchlistQuotes(false),
@@ -2471,10 +2777,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   applyLiveQuote: (quote) => {
     const prevSnap = get().quotesMap[quote.ticker]
+    const prevYmd = timestampMsToIctYmd(prevSnap?.timestampMs)
+    const incomingYmd = timestampMsToIctYmd(quote.timestamp_ms)
+    if (prevSnap && prevYmd && incomingYmd && incomingYmd < prevYmd) {
+      return
+    }
+    const hasIncomingPrice =
+      typeof quote.last_price === 'number' &&
+      Number.isFinite(quote.last_price) &&
+      quote.last_price > 0
     const prevPrice = prevSnap?.lastPrice
-    const nextPrice = quote.last_price ?? prevPrice ?? null
+    const nextPrice = hasIncomingPrice ? quote.last_price! : (prevPrice ?? null)
     const flashDir: 'up' | 'down' | null =
-      prevPrice !== null && prevPrice !== undefined && nextPrice !== null && nextPrice !== prevPrice
+      hasIncomingPrice &&
+      prevPrice !== null &&
+      prevPrice !== undefined &&
+      nextPrice !== null &&
+      nextPrice !== prevPrice
         ? nextPrice > prevPrice
           ? 'up'
           : 'down'
@@ -2482,24 +2801,79 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     set((s) => {
       const cur = s.quotesMap[quote.ticker]
+      const curYmd = timestampMsToIctYmd(cur?.timestampMs)
+      if (cur && curYmd && incomingYmd && incomingYmd < curYmd) {
+        return s
+      }
+      const sameSessionAsCur = !curYmd || !incomingYmd || curYmd === incomingYmd
+      const nextIsLiveQuote = Boolean(hasIncomingPrice || (sameSessionAsCur && cur?.isLiveQuote))
+      const nextTimestampMs = nextIsLiveQuote
+        ? quote.timestamp_ms
+        : (cur?.timestampMs ?? quote.timestamp_ms)
+      const prevClose =
+        quote.prev_close ??
+        (sameSessionAsCur ? cur?.prevClose : cur?.lastPrice) ??
+        null
+      const curPriceForDelta = hasIncomingPrice ? quote.last_price! : (cur?.lastPrice ?? null)
+      const change =
+        quote.change !== null && quote.change !== undefined
+          ? quote.change
+          : curPriceForDelta !== null && prevClose !== null && prevClose > 0
+            ? curPriceForDelta - prevClose
+            : sameSessionAsCur
+              ? (cur?.change ?? null)
+              : null
+      const changePercent =
+        quote.change_percent !== null && quote.change_percent !== undefined
+          ? quote.change_percent
+          : change !== null && prevClose !== null && prevClose > 0
+            ? (change / prevClose) * 100
+            : sameSessionAsCur
+              ? (cur?.changePercent ?? null)
+              : null
+      const avgVol20 =
+        typeof cur?.avgVol20 === 'number' && Number.isFinite(cur.avgVol20) && cur.avgVol20 > 0
+          ? cur.avgVol20
+          : typeof cur?.volume === 'number' &&
+              cur.volume > 0 &&
+              typeof cur?.rvol20 === 'number' &&
+              Number.isFinite(cur.rvol20) &&
+              cur.rvol20 > 0
+            ? cur.volume / cur.rvol20
+            : null
+      const nextVolume =
+        quote.volume ?? (sameSessionAsCur ? (cur?.volume ?? null) : null)
+      const nextRvol20 =
+        avgVol20 !== null &&
+        avgVol20 > 0 &&
+        typeof nextVolume === 'number' &&
+        Number.isFinite(nextVolume) &&
+        nextVolume >= 0
+          ? nextVolume / avgVol20
+          : sameSessionAsCur && typeof cur?.rvol20 === 'number' && Number.isFinite(cur.rvol20)
+            ? cur.rvol20
+            : null
       const updated: WatchlistQuoteSnapshot = {
         ticker: quote.ticker,
         exchange: cur?.exchange ?? quote.exchange,
         symbol: cur?.symbol ?? quote.symbol,
         description: cur?.description ?? quote.symbol,
-        lastPrice: nextPrice,
-        prevClose: quote.prev_close ?? cur?.prevClose ?? null,
-        change: quote.change ?? cur?.change ?? null,
-        changePercent: quote.change_percent ?? cur?.changePercent ?? null,
-        volume: quote.volume ?? cur?.volume ?? null,
-        open: quote.open ?? cur?.open ?? null,
-        high: quote.high ?? cur?.high ?? null,
-        low: quote.low ?? cur?.low ?? null,
-        bid: quote.bid ?? cur?.bid ?? null,
-        ask: quote.ask ?? cur?.ask ?? null,
+        lastPrice: curPriceForDelta,
+        prevClose,
+        change,
+        changePercent,
+        volume: nextVolume,
+        rvol20: nextRvol20,
+        avgVol20,
+        isLiveQuote: nextIsLiveQuote,
+        open: quote.open ?? (sameSessionAsCur ? (cur?.open ?? null) : null),
+        high: quote.high ?? (sameSessionAsCur ? (cur?.high ?? null) : null),
+        low: quote.low ?? (sameSessionAsCur ? (cur?.low ?? null) : null),
+        bid: quote.bid ?? (sameSessionAsCur ? (cur?.bid ?? null) : null),
+        ask: quote.ask ?? (sameSessionAsCur ? (cur?.ask ?? null) : null),
         pricePrecision: cur?.pricePrecision ?? 2,
-        vnBand: cur?.vnBand ?? null,
-        timestampMs: quote.timestamp_ms,
+        vnBand: sameSessionAsCur ? (cur?.vnBand ?? null) : null,
+        timestampMs: nextTimestampMs,
       }
       const nextFlash = { ...s.quoteFlashMap }
       const nowMs = Date.now()
@@ -2856,6 +3230,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       },
     })
     try {
+      const syncStartedAtMs = Date.now()
       const wl = get().watchlists.find((w) => w.id === get().activeWatchlistId)
       const summary = await api.syncUniverseEod(
         {
@@ -2867,12 +3242,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         (progress) => set({ eodSyncProgress: progress }),
       )
       const status = await api.getDataStatus()
-      set((s) => ({
-        dataStatus: status,
-        syncingEod: false,
-        eodSyncProgress: summary,
-        eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1,
-      }))
+      set((s) => {
+        const resetLiveFlagsMap: Record<string, WatchlistQuoteSnapshot> =
+          summary.updatedBars > 0
+            ? Object.fromEntries(
+                Object.entries(s.quotesMap).map(([k, v]) => [
+                  k,
+                  v.isLiveQuote && (v.timestampMs ?? 0) < syncStartedAtMs
+                    ? { ...v, isLiveQuote: false }
+                    : v,
+                ]),
+              )
+            : s.quotesMap
+        return {
+          dataStatus: status,
+          syncingEod: false,
+          eodSyncProgress: summary,
+          eodSyncCompletedNonce: s.eodSyncCompletedNonce + 1,
+          quotesMap: resetLiveFlagsMap,
+        }
+      })
       await Promise.all([
         get().refreshWatchlistQuotes(false),
         get().refreshBroker(),
@@ -3594,7 +3983,112 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     schedulePersistSettings(get())
   },
 
-  setCompanionCard: (card) => set({ companionCard: card }),
+  submitQuickAskToSumiAgent: (prompt) => {
+    const clean = (prompt ?? '').trim()
+    set((s) => ({
+      sumiAgentOpen: true,
+      pendingAgentQuickPrompt: clean
+        ? { prompt: clean, nonce: (s.pendingAgentQuickPrompt?.nonce ?? 0) + 1 }
+        : s.pendingAgentQuickPrompt,
+    }))
+  },
+
+  consumePendingAgentQuickPrompt: () => {
+    const cur = get().pendingAgentQuickPrompt
+    if (!cur) return null
+    set({ pendingAgentQuickPrompt: null })
+    return cur
+  },
+
+  upsertSymbolPlanNote: (input) => {
+    const cleanTicker = normalizePlanNoteTickerKey(input.ticker)
+    if (
+      !cleanTicker ||
+      cleanTicker.startsWith('MÃ ẨN') ||
+      cleanTicker.startsWith('###') ||
+      isSyntheticFormulaTicker(cleanTicker)
+    ) {
+      return
+    }
+    const stance: SymbolPlanNoteStance = VALID_PLAN_NOTE_STANCES.has(input.stance)
+      ? input.stance
+      : 'OBSERVE'
+    const triggerPriceVnd = sanitizeNullablePositiveVnd(input.triggerPriceVnd)
+    const stopLossVnd = sanitizeNullablePositiveVnd(input.stopLossVnd)
+    const targetPriceVnd = sanitizeNullablePositiveVnd(input.targetPriceVnd)
+    const noteVi = (input.noteVi ?? '').trim().slice(0, 280)
+    const bare = cleanTicker.includes(':')
+      ? (cleanTicker.split(':').pop() ?? cleanTicker)
+      : cleanTicker
+
+    set((s) => {
+      const next: Record<string, SymbolPlanNoteV1> = {}
+      for (const [k, v] of Object.entries(s.symbolPlanNotes)) {
+        const kBare = k.includes(':') ? (k.split(':').pop() ?? k) : k
+        if (kBare !== bare) {
+          next[k] = v
+        }
+      }
+      const nextTombs = { ...s.symbolPlanNoteTombstones }
+      const tsNow =
+        typeof input.updatedAtMs === 'number' && input.updatedAtMs > 0
+          ? Math.round(input.updatedAtMs)
+          : Date.now()
+      if (noteVi || triggerPriceVnd !== null || stopLossVnd !== null || targetPriceVnd !== null) {
+        delete nextTombs[bare]
+        next[cleanTicker] = {
+          ticker: cleanTicker,
+          stance,
+          triggerPriceVnd,
+          stopLossVnd,
+          targetPriceVnd,
+          noteVi,
+          updatedAtMs: tsNow,
+        }
+      } else {
+        nextTombs[bare] = tsNow
+      }
+      return {
+        symbolPlanNotes: next,
+        symbolPlanNoteTombstones: sanitizeSymbolPlanNoteTombstonesMap(nextTombs),
+      }
+    })
+    schedulePersistSettings(get())
+  },
+
+  deleteSymbolPlanNote: (ticker) => {
+    const clean = normalizePlanNoteTickerKey(ticker)
+    if (!clean) return
+    const bare = clean.includes(':') ? (clean.split(':').pop() ?? clean) : clean
+    const delTs = Date.now()
+    set((s) => {
+      const next: Record<string, SymbolPlanNoteV1> = {}
+      let newestNoteTs = 0
+      for (const [k, v] of Object.entries(s.symbolPlanNotes)) {
+        const kBare = k.includes(':') ? (k.split(':').pop() ?? k) : k
+        if (kBare !== bare) {
+          next[k] = v
+        } else if (v.updatedAtMs > newestNoteTs) {
+          newestNoteTs = v.updatedAtMs
+        }
+      }
+      const nextTombs = {
+        ...s.symbolPlanNoteTombstones,
+        [bare]: Math.max(delTs, newestNoteTs + 1),
+      }
+      return {
+        symbolPlanNotes: next,
+        symbolPlanNoteTombstones: sanitizeSymbolPlanNoteTombstonesMap(nextTombs),
+      }
+    })
+    schedulePersistSettings(get())
+  },
+
+  setCompanionCard: (card) =>
+    set({
+      companionCard: normalizeCompanionFocusCard(card),
+      companionCardExpanded: true,
+    }),
 
   setCompanionCardExpanded: (companionCardExpanded) =>
     set({
@@ -3717,16 +4211,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   toggleCompanionFocusAi: () => {
     const s = get()
-    if (s.uiMode === 'pro') {
-      if (!s.sumiAgentOpen) {
-        s.setSumiAgentOpen(true)
-        s.toggleSumiAgentWideReader()
-      } else {
+    if (!s.sumiAgentOpen) {
+      s.setSumiAgentOpen(true)
+      if (s.sumiAgentPreWideWidth === null) {
         s.toggleSumiAgentWideReader()
       }
       return
     }
-    s.setCompanionPreset(s.companionPreset === 'focus_ai' ? 'balanced' : 'focus_ai')
+    if (s.uiMode === 'pro') {
+      s.toggleSumiAgentWideReader()
+      return
+    }
+    if (s.sumiAgentPreWideWidth !== null) {
+      s.toggleSumiAgentWideReader()
+    }
+    s.setSumiAgentOpen(false)
   },
 
   toggleZenChartMode: () => {
@@ -3963,7 +4462,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set({ lastPostAtcPersonalSyncDate: routine.tradingDate })
       const afterChk = get().companionRoutineStatus?.checklist
       if (afterChk && afterChk.todayNewFillsCount > 0 && !afterChk.eod5sChoice) {
-        set({ companionCard: 'checklist' })
+        set({ companionCard: 'plan' })
         get().pushToast(
           'info',
           `⚡ Phát hiện ${afterChk.todayNewFillsCount} lệnh khớp mới hôm nay — mời bạn chọn thẻ Phản tư 5 giây (A/B/C)!`,
@@ -4016,6 +4515,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const isVn = tk.startsWith('HOSE:') || tk.startsWith('HNX:') || tk.startsWith('UPCOM:')
     set((s) => ({
       yumekoAsOf: null,
+      bottomDockFullTableMode: false,
       inspectedAutonomousCampaign: null,
       inspectedRealCampaign: campaign,
       panes: s.panes.map((p) =>

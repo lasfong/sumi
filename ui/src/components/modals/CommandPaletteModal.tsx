@@ -153,6 +153,18 @@ export const CommandPaletteModal: React.FC = () => {
         },
       },
       {
+        id: 'cmd-companion-opportunities',
+        category: 'Hôm Nay',
+        title: 'Mở 🔭 Theo Dõi & Cơ Hội (Cần Chú Ý · Watchlist · Cơ Hội QMV)',
+        subtitle: 'Xem cảnh báo sát SL / chạm mốc kế hoạch, Watchlist và ứng viên tiền vào QMV',
+        keywords: 'opportunities theo doi co hoi can chu y watchlist qmv',
+        run: () => {
+          close()
+          setUiMode('companion')
+          setCompanionCard('opportunities')
+        },
+      },
+      {
         id: 'cmd-mistake-mirror',
         category: 'Danh Mục Thật',
         title: 'Mở 🪞 Gương Sai Lầm 2021–2026 (10 Bệnh M01–M10 Dual-Plane)',
@@ -160,8 +172,9 @@ export const CommandPaletteModal: React.FC = () => {
         keywords: 'forensics guong sai lam hoc phi m01 m02 fomo bagholding',
         run: () => {
           close()
-          setUiMode('companion')
-          setCompanionCard('forensics')
+          setUiMode('pro')
+          setBottomDockOpen(true)
+          setBottomDockTab('real_portfolio')
         },
       },
       {
