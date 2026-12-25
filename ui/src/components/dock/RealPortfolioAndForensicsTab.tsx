@@ -14,10 +14,12 @@ import {
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
+import type { RealTradeCampaignDto } from '../../types/market'
 import {
   formatMistakeChipVi,
   formatMistakeCodeShort,
   formatYmdShortDdMm,
+  resolveEffectiveHoldingLiveMetrics,
   resolveHoldingActionTierMeta,
 } from '../../utils/vnMarket'
 
@@ -31,8 +33,42 @@ function fmtMillion(v: number | null | undefined): string {
   return `${(v / 1_000_000).toFixed(2)} tr`
 }
 
-export const RealPortfolioAndForensicsTab: React.FC = () => {
+export function isInteractiveRowChildTarget(
+  target: EventTarget | null,
+  selector = 'button, a, input, select, textarea',
+): boolean {
+  const raw = target as { closest?: (sel: string) => unknown; parentElement?: unknown } | null
+  if (!raw) return false
+  if (typeof raw.closest === 'function') {
+    return Boolean(raw.closest(selector))
+  }
+  const parent = raw.parentElement as { closest?: (sel: string) => unknown } | null | undefined
+  if (parent && typeof parent.closest === 'function') {
+    return Boolean(parent.closest(selector))
+  }
+  return false
+}
+
+export function handleCampaignRowDoubleClick(
+  target: EventTarget | null,
+  campaign: RealTradeCampaignDto,
+  onInspect: (campaign: RealTradeCampaignDto) => void,
+): boolean {
+  if (isInteractiveRowChildTarget(target)) return false
+  onInspect(campaign)
+  return true
+}
+
+export interface RealPortfolioAndForensicsTabProps {
+  initialSubTab?: 'holdings' | 'annual' | 'campaigns'
+}
+
+export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTabProps> = ({
+  initialSubTab = 'holdings',
+}) => {
   const replay = useWorkspaceStore((s) => s.replay)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
+  const quotesMap = useWorkspaceStore((s) => s.quotesMap)
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionHydrating = useWorkspaceStore((s) => s.companionHydrating)
@@ -47,9 +83,10 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
   const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const setBottomDockFullTableMode = useWorkspaceStore((s) => s.setBottomDockFullTableMode)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const [subTab, setSubTab] = useState<'holdings' | 'annual' | 'campaigns'>('holdings')
+  const [subTab, setSubTab] = useState<'holdings' | 'annual' | 'campaigns'>(initialSubTab)
   const [yearFilter, setYearFilter] = useState<string>('ALL')
   const [mistakeFilter, setMistakeFilter] = useState<string>('ALL')
   const [expandedCampaignId, setExpandedCampaignId] = useState<string | null>(null)
@@ -300,6 +337,12 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                     {shield.holdings.map((h) => {
                       const tierMeta = resolveHoldingActionTierMeta(h, theme)
                       const lockedQty = h.lockedT2Qty ?? 0
+                      const eff = resolveEffectiveHoldingLiveMetrics(
+                        h,
+                        quotesMap[h.canonicalTicker],
+                        Boolean(replay?.active),
+                        yumekoAsOf,
+                      )
                       return (
                         /* unslop-anything-ignore clickable-div */
                         <tr
@@ -307,6 +350,19 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                           onClick={() => {
                             inspectRealCampaignOnChart(null)
                             setActiveTicker(h.canonicalTicker)
+                          }}
+                          onDoubleClick={(e) => {
+                            if (
+                              isInteractiveRowChildTarget(
+                                e.target,
+                                '[data-testid^="dock-holding-plan-order-"]',
+                              )
+                            ) {
+                              return
+                            }
+                            inspectRealCampaignOnChart(null)
+                            setActiveTicker(h.canonicalTicker)
+                            setBottomDockFullTableMode(false)
                           }}
                           className="group h-[36px] cursor-pointer hover:bg-[var(--tv-hover)]"
                         >
@@ -375,7 +431,7 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                             )}
                           </td>
                           <td className="h-[36px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(h.avgCostVnd)}</td>
-                          <td className="h-[36px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(h.marketPriceVnd)}</td>
+                          <td className="h-[36px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(eff.effMarketPriceVnd)}</td>
                           <td className="h-[36px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                             <span
                               className={h.exceedsMaxWeightCap ? 'font-bold' : ''}
@@ -390,12 +446,12 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                           <td
                             className="h-[36px] px-2 text-right font-bold whitespace-nowrap"
                             style={{
-                              color: h.unrealizedPnlPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
+                              color: eff.effUnrealizedPnlPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                               borderBottom: '1px solid var(--tv-border)',
                             }}
                           >
-                            {h.unrealizedPnlPct >= 0 ? '+' : ''}
-                            {h.unrealizedPnlPct.toFixed(2)}% ({fmtMillion(h.unrealizedPnlVnd)})
+                            {eff.effUnrealizedPnlPct >= 0 ? '+' : ''}
+                            {eff.effUnrealizedPnlPct.toFixed(2)}% ({fmtMillion(eff.effUnrealizedPnlVnd)})
                           </td>
                           <td
                             className="h-[36px] px-2.5 text-[11px] max-w-[300px] truncate"
@@ -420,8 +476,8 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                                   stopLoss:
                                     h.stopLossKeylevelVnd &&
                                     h.stopLossKeylevelVnd > 0 &&
-                                    (h.marketPriceVnd <= 0 ||
-                                      h.stopLossKeylevelVnd < h.marketPriceVnd)
+                                    (eff.effMarketPriceVnd <= 0 ||
+                                      h.stopLossKeylevelVnd < eff.effMarketPriceVnd)
                                       ? h.stopLossKeylevelVnd
                                       : undefined,
                                 })
@@ -645,7 +701,15 @@ export const RealPortfolioAndForensicsTab: React.FC = () => {
                   const extraMistakeCount = Math.max(0, c.mistakeCodes.length - 3)
                   return (
                     <React.Fragment key={c.campaignId}>
-                      <tr className="group h-[36px] hover:bg-[var(--tv-hover)]">
+                      {/* unslop-anything-ignore clickable-div */}
+                      <tr
+                        data-testid={`real-campaign-row-${c.campaignId}`}
+                        onDoubleClick={(e) => {
+                          handleCampaignRowDoubleClick(e.target, c, inspectRealCampaignOnChart)
+                        }}
+                        title={`Nhấp đúp dòng hoặc bấm Chart để soi chiến dịch ${c.symbol} (${c.entryDate}) trên biểu đồ`}
+                        className="group h-[36px] cursor-pointer hover:bg-[var(--tv-hover)]"
+                      >
                         <td
                           className="h-[36px] px-2.5 font-bold whitespace-nowrap sticky left-0 z-10 bg-[var(--tv-bg-panel)] group-hover:bg-[var(--tv-hover)]"
                           style={{ borderBottom: '1px solid var(--tv-border)', borderRight: '1px solid color-mix(in srgb, var(--tv-border) 65%, transparent)' }}

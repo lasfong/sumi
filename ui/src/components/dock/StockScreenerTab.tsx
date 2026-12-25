@@ -41,12 +41,169 @@ type SortKey =
   | 'qmvRealTmc'
   | 'healthScore'
 
-type SumiV4QuickPresetMode =
+export type SumiV4QuickPresetMode =
   | 'none'
   | 'flipzone_dryup'
   | 'stealth_accum'
   | 'tier1_only'
   | 'exit_warning'
+
+export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
+
+export interface PersistedScreenerFilterV45 {
+  exchangeFilter: ScreenerExchangeFilter
+  sectorGroupFilter: string
+  sectorFilter: string
+  moneyTierFilter: string
+  priceTierFilter: string
+  defaultLiq50k: boolean
+  hideBoCung: boolean
+  onlySafeAntiDelisting: boolean
+  onlyU6QualityPass: boolean
+  onlyU3LeaderPass: boolean
+  v4PresetMode: SumiV4QuickPresetMode
+  categoryFilter: string
+  selectedSignals: string[]
+  regimeFilter: string
+  minRsi: string
+  maxRsi: string
+  minRvol: string
+  minChangePct: string
+  macdFilter: 'all' | 'positive' | 'negative'
+  minHealthScore: string
+  weeklyRegimeFilter: string
+  enableMtf1h: boolean
+  maxPe: string
+  maxPb: string
+  minRoe: string
+  onlyMoneyInToday: boolean
+  minQmvTmc: string
+}
+
+/** Smart QMV first-open default: `★ Ứng Viên Tiền Vào Chuẩn QMV` (`~15–35` high-conviction inflow candidates). */
+export const DEFAULT_V45_QMV_SCREENER_FILTER: PersistedScreenerFilterV45 = {
+  exchangeFilter: 'PIT_DT1_DT2',
+  sectorGroupFilter: '',
+  sectorFilter: '',
+  moneyTierFilter: '',
+  priceTierFilter: '',
+  defaultLiq50k: true,
+  hideBoCung: true,
+  onlySafeAntiDelisting: true,
+  onlyU6QualityPass: false,
+  onlyU3LeaderPass: false,
+  v4PresetMode: 'tier1_only',
+  categoryFilter: 'all',
+  selectedSignals: [],
+  regimeFilter: '',
+  minRsi: '',
+  maxRsi: '',
+  minRvol: '',
+  minChangePct: '',
+  macdFilter: 'all',
+  minHealthScore: '',
+  weeklyRegimeFilter: '',
+  enableMtf1h: false,
+  maxPe: '',
+  maxPb: '',
+  minRoe: '',
+  onlyMoneyInToday: false,
+  minQmvTmc: '',
+}
+
+const VALID_V4_PRESET_MODES: ReadonlySet<SumiV4QuickPresetMode> = new Set([
+  'none',
+  'flipzone_dryup',
+  'stealth_accum',
+  'tier1_only',
+  'exit_warning',
+])
+
+function resolveBrowserStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const ls = window.localStorage
+    return ls && typeof ls.getItem === 'function' ? ls : null
+  } catch {
+    return null
+  }
+}
+
+export function readInitialScreenerFilterV45(
+  storage: Pick<Storage, 'getItem'> | null = resolveBrowserStorage(),
+): PersistedScreenerFilterV45 {
+  if (!storage) return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
+  try {
+    const raw = storage.getItem(SCREENER_LAST_FILTER_STORAGE_KEY)
+    if (!raw) return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
+    }
+    const rawPreset = parsed.v4PresetMode as SumiV4QuickPresetMode
+    const rawMacd = parsed.macdFilter
+    return {
+      exchangeFilter:
+        typeof parsed.exchangeFilter === 'string' && parsed.exchangeFilter.trim()
+          ? (parsed.exchangeFilter as ScreenerExchangeFilter)
+          : DEFAULT_V45_QMV_SCREENER_FILTER.exchangeFilter,
+      sectorGroupFilter: String(parsed.sectorGroupFilter ?? ''),
+      sectorFilter: String(parsed.sectorFilter ?? ''),
+      moneyTierFilter: String(parsed.moneyTierFilter ?? ''),
+      priceTierFilter: String(parsed.priceTierFilter ?? ''),
+      defaultLiq50k:
+        typeof parsed.defaultLiq50k === 'boolean'
+          ? parsed.defaultLiq50k
+          : DEFAULT_V45_QMV_SCREENER_FILTER.defaultLiq50k,
+      hideBoCung:
+        typeof parsed.hideBoCung === 'boolean'
+          ? parsed.hideBoCung
+          : DEFAULT_V45_QMV_SCREENER_FILTER.hideBoCung,
+      onlySafeAntiDelisting:
+        typeof parsed.onlySafeAntiDelisting === 'boolean'
+          ? parsed.onlySafeAntiDelisting
+          : DEFAULT_V45_QMV_SCREENER_FILTER.onlySafeAntiDelisting,
+      onlyU6QualityPass: Boolean(parsed.onlyU6QualityPass ?? false),
+      onlyU3LeaderPass: Boolean(parsed.onlyU3LeaderPass ?? false),
+      v4PresetMode: VALID_V4_PRESET_MODES.has(rawPreset)
+        ? rawPreset
+        : DEFAULT_V45_QMV_SCREENER_FILTER.v4PresetMode,
+      categoryFilter: String(parsed.categoryFilter ?? 'all'),
+      selectedSignals: Array.isArray(parsed.selectedSignals)
+        ? parsed.selectedSignals.filter((x): x is string => typeof x === 'string')
+        : [],
+      regimeFilter: String(parsed.regimeFilter ?? ''),
+      minRsi: String(parsed.minRsi ?? ''),
+      maxRsi: String(parsed.maxRsi ?? ''),
+      minRvol: String(parsed.minRvol ?? ''),
+      minChangePct: String(parsed.minChangePct ?? ''),
+      macdFilter:
+        rawMacd === 'positive' || rawMacd === 'negative' ? rawMacd : 'all',
+      minHealthScore: String(parsed.minHealthScore ?? ''),
+      weeklyRegimeFilter: String(parsed.weeklyRegimeFilter ?? ''),
+      enableMtf1h: Boolean(parsed.enableMtf1h ?? false),
+      maxPe: String(parsed.maxPe ?? ''),
+      maxPb: String(parsed.maxPb ?? ''),
+      minRoe: String(parsed.minRoe ?? ''),
+      onlyMoneyInToday: Boolean(parsed.onlyMoneyInToday ?? false),
+      minQmvTmc: String(parsed.minQmvTmc ?? ''),
+    }
+  } catch {
+    return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
+  }
+}
+
+export function persistScreenerFilterV45(
+  filter: PersistedScreenerFilterV45,
+  storage: Pick<Storage, 'setItem'> | null = resolveBrowserStorage(),
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(SCREENER_LAST_FILTER_STORAGE_KEY, JSON.stringify(filter))
+  } catch {
+    // ignore quota / sandbox errors
+  }
+}
 
 export interface ScreenerActiveFilterCheckInput {
   defaultLiq50k: boolean
@@ -245,6 +402,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const setBottomDockFullTableMode = useWorkspaceStore((s) => s.setBottomDockFullTableMode)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const savedScreens = useWorkspaceStore((s) => s.savedScreens)
   const refreshSavedScreens = useWorkspaceStore((s) => s.refreshSavedScreens)
@@ -252,48 +410,68 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   const deleteScreenerPreset = useWorkspaceStore((s) => s.deleteScreenerPreset)
   const createWatchlistWithSymbols = useWorkspaceStore((s) => s.createWatchlistWithSymbols)
 
+  const initialPersisted = useMemo(() => readInitialScreenerFilterV45(), [])
+
   const [catalog, setCatalog] = useState<SignalCatalogItemDto[]>([])
   const [showDeprecatedSignals, setShowDeprecatedSignals] = useState(false)
-  const [v4PresetMode, setV4PresetMode] = useState<SumiV4QuickPresetMode>('none')
+  const [v4PresetMode, setV4PresetMode] = useState<SumiV4QuickPresetMode>(
+    initialPersisted.v4PresetMode,
+  )
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
 
-  // QMV Universe & Taxonomy filters
-  const [exchangeFilter, setExchangeFilter] = useState<ScreenerExchangeFilter>('ALL_VN')
-  const [sectorGroupFilter, setSectorGroupFilter] = useState<string>('')
-  const [sectorFilter, setSectorFilter] = useState<string>('')
-  const [moneyTierFilter, setMoneyTierFilter] = useState<string>('')
-  const [priceTierFilter, setPriceTierFilter] = useState<string>('')
-  const [defaultLiq50k, setDefaultLiq50k] = useState<boolean>(true)
-  const [hideBoCung, setHideBoCung] = useState<boolean>(true)
-  const [onlySafeAntiDelisting, setOnlySafeAntiDelisting] = useState<boolean>(false)
-  const [onlyU6QualityPass, setOnlyU6QualityPass] = useState<boolean>(false)
-  const [onlyU3LeaderPass, setOnlyU3LeaderPass] = useState<boolean>(false)
+  // QMV Universe & Taxonomy filters (remembers last filter; defaults first-open to `★ Ứng Viên Tiền Vào Chuẩn QMV`)
+  const [exchangeFilter, setExchangeFilter] = useState<ScreenerExchangeFilter>(
+    initialPersisted.exchangeFilter,
+  )
+  const [sectorGroupFilter, setSectorGroupFilter] = useState<string>(
+    initialPersisted.sectorGroupFilter,
+  )
+  const [sectorFilter, setSectorFilter] = useState<string>(initialPersisted.sectorFilter)
+  const [moneyTierFilter, setMoneyTierFilter] = useState<string>(initialPersisted.moneyTierFilter)
+  const [priceTierFilter, setPriceTierFilter] = useState<string>(initialPersisted.priceTierFilter)
+  const [defaultLiq50k, setDefaultLiq50k] = useState<boolean>(initialPersisted.defaultLiq50k)
+  const [hideBoCung, setHideBoCung] = useState<boolean>(initialPersisted.hideBoCung)
+  const [onlySafeAntiDelisting, setOnlySafeAntiDelisting] = useState<boolean>(
+    initialPersisted.onlySafeAntiDelisting,
+  )
+  const [onlyU6QualityPass, setOnlyU6QualityPass] = useState<boolean>(
+    initialPersisted.onlyU6QualityPass,
+  )
+  const [onlyU3LeaderPass, setOnlyU3LeaderPass] = useState<boolean>(
+    initialPersisted.onlyU3LeaderPass,
+  )
   const [showNineBallRadar, setShowNineBallRadar] = useState<boolean>(true)
   const replay = useWorkspaceStore((s) => s.replay)
 
   // Multi-Signal `AND` Builder
-  const [categoryFilter, setCategoryFilter] = useState<string>('all')
-  const [selectedSignals, setSelectedSignals] = useState<string[]>([])
+  const [categoryFilter, setCategoryFilter] = useState<string>(initialPersisted.categoryFilter)
+  const [selectedSignals, setSelectedSignals] = useState<string[]>(initialPersisted.selectedSignals)
   const [pendingSignalId, setPendingSignalId] = useState<string>('')
-  const [regimeFilter, setRegimeFilter] = useState<string>('')
+  const [regimeFilter, setRegimeFilter] = useState<string>(initialPersisted.regimeFilter)
   const [searchQuery, setSearchQuery] = useState<string>('')
 
   // Numeric filters
-  const [minRsi, setMinRsi] = useState<string>('')
-  const [maxRsi, setMaxRsi] = useState<string>('')
-  const [minRvol, setMinRvol] = useState<string>('')
-  const [minChangePct, setMinChangePct] = useState<string>('')
-  const [macdFilter, setMacdFilter] = useState<'all' | 'positive' | 'negative'>('all')
-  const [minHealthScore, setMinHealthScore] = useState<string>('')
+  const [minRsi, setMinRsi] = useState<string>(initialPersisted.minRsi)
+  const [maxRsi, setMaxRsi] = useState<string>(initialPersisted.maxRsi)
+  const [minRvol, setMinRvol] = useState<string>(initialPersisted.minRvol)
+  const [minChangePct, setMinChangePct] = useState<string>(initialPersisted.minChangePct)
+  const [macdFilter, setMacdFilter] = useState<'all' | 'positive' | 'negative'>(
+    initialPersisted.macdFilter,
+  )
+  const [minHealthScore, setMinHealthScore] = useState<string>(initialPersisted.minHealthScore)
 
   // Wave 4 MTF + Fundamentals + Yumeko Blackbox + Saved Screens + Auto-Refresh
-  const [weeklyRegimeFilter, setWeeklyRegimeFilter] = useState<string>('')
-  const [enableMtf1h, setEnableMtf1h] = useState<boolean>(false)
-  const [maxPe, setMaxPe] = useState<string>('')
-  const [maxPb, setMaxPb] = useState<string>('')
-  const [minRoe, setMinRoe] = useState<string>('')
-  const [onlyMoneyInToday, setOnlyMoneyInToday] = useState<boolean>(false)
-  const [minQmvTmc, setMinQmvTmc] = useState<string>('')
+  const [weeklyRegimeFilter, setWeeklyRegimeFilter] = useState<string>(
+    initialPersisted.weeklyRegimeFilter,
+  )
+  const [enableMtf1h, setEnableMtf1h] = useState<boolean>(initialPersisted.enableMtf1h)
+  const [maxPe, setMaxPe] = useState<string>(initialPersisted.maxPe)
+  const [maxPb, setMaxPb] = useState<string>(initialPersisted.maxPb)
+  const [minRoe, setMinRoe] = useState<string>(initialPersisted.minRoe)
+  const [onlyMoneyInToday, setOnlyMoneyInToday] = useState<boolean>(
+    initialPersisted.onlyMoneyInToday,
+  )
+  const [minQmvTmc, setMinQmvTmc] = useState<string>(initialPersisted.minQmvTmc)
   const [autoRefreshSec, setAutoRefreshSec] = useState<0 | 30 | 60>(0)
   const [saveScreenName, setSaveScreenName] = useState<string>('')
   const [selectedSavedId, setSelectedSavedId] = useState<string>('')
@@ -503,6 +681,105 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     setOnlyMoneyInToday(false)
     setMinQmvTmc('')
   }
+
+  /** Khôi phục 1 chạm bộ lọc thông minh `★ Ứng Viên Tiền Vào Chuẩn QMV` (`PIT_DT1_DT2 · KL20 >= 50k · Ẩn Bo cung · Không được chết · Tầng 1 Native BB`). */
+  const handleApplySmartQmvDefaultFilter = () => {
+    setExchangeFilter(DEFAULT_V45_QMV_SCREENER_FILTER.exchangeFilter)
+    setDefaultLiq50k(DEFAULT_V45_QMV_SCREENER_FILTER.defaultLiq50k)
+    setHideBoCung(DEFAULT_V45_QMV_SCREENER_FILTER.hideBoCung)
+    setOnlySafeAntiDelisting(DEFAULT_V45_QMV_SCREENER_FILTER.onlySafeAntiDelisting)
+    setOnlyU6QualityPass(DEFAULT_V45_QMV_SCREENER_FILTER.onlyU6QualityPass)
+    setOnlyU3LeaderPass(DEFAULT_V45_QMV_SCREENER_FILTER.onlyU3LeaderPass)
+    setPhase4WeakRs20Override(null)
+    setV4PresetMode(DEFAULT_V45_QMV_SCREENER_FILTER.v4PresetMode)
+    setSelectedSignals([])
+    setPendingSignalId('')
+    setCategoryFilter('all')
+    setSectorGroupFilter('')
+    setSectorFilter('')
+    setMoneyTierFilter('')
+    setPriceTierFilter('')
+    setRegimeFilter('')
+    setMinRsi('')
+    setMaxRsi('')
+    setMinRvol('')
+    setMinChangePct('')
+    setMacdFilter('all')
+    setMinHealthScore('')
+    setWeeklyRegimeFilter('')
+    setEnableMtf1h(false)
+    setMaxPe('')
+    setMaxPb('')
+    setMinRoe('')
+    setOnlyMoneyInToday(false)
+    setMinQmvTmc('')
+  }
+
+  /** Mở rộng 1 chạm sang `🌐 Toàn sàn 1,500 mã` (gỡ giới hạn rổ PIT & Tầng 1 để quan sát toàn thị trường). */
+  const handleExpandToAllVn1500 = () => {
+    setExchangeFilter('ALL_VN')
+    handleClearAllDefaultFilters()
+  }
+
+  useEffect(() => {
+    persistScreenerFilterV45({
+      exchangeFilter,
+      sectorGroupFilter,
+      sectorFilter,
+      moneyTierFilter,
+      priceTierFilter,
+      defaultLiq50k,
+      hideBoCung,
+      onlySafeAntiDelisting,
+      onlyU6QualityPass,
+      onlyU3LeaderPass,
+      v4PresetMode,
+      categoryFilter,
+      selectedSignals,
+      regimeFilter,
+      minRsi,
+      maxRsi,
+      minRvol,
+      minChangePct,
+      macdFilter,
+      minHealthScore,
+      weeklyRegimeFilter,
+      enableMtf1h,
+      maxPe,
+      maxPb,
+      minRoe,
+      onlyMoneyInToday,
+      minQmvTmc,
+    })
+  }, [
+    exchangeFilter,
+    sectorGroupFilter,
+    sectorFilter,
+    moneyTierFilter,
+    priceTierFilter,
+    defaultLiq50k,
+    hideBoCung,
+    onlySafeAntiDelisting,
+    onlyU6QualityPass,
+    onlyU3LeaderPass,
+    v4PresetMode,
+    categoryFilter,
+    selectedSignals,
+    regimeFilter,
+    minRsi,
+    maxRsi,
+    minRvol,
+    minChangePct,
+    macdFilter,
+    minHealthScore,
+    weeklyRegimeFilter,
+    enableMtf1h,
+    maxPe,
+    maxPb,
+    minRoe,
+    onlyMoneyInToday,
+    minQmvTmc,
+  ])
 
   const snapshotCurrentFilterJson = (): Record<string, unknown> => ({
     exchangeFilter,
@@ -910,6 +1187,66 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             </optgroup>
           )}
         </select>
+
+        <button
+          type="button"
+          data-testid="screener-preset-qmv-default-btn"
+          onClick={handleApplySmartQmvDefaultFilter}
+          className="px-2 py-0.5 rounded text-[11px] font-bold border cursor-pointer shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor:
+              exchangeFilter === 'PIT_DT1_DT2' &&
+              defaultLiq50k &&
+              hideBoCung &&
+              onlySafeAntiDelisting &&
+              v4PresetMode === 'tier1_only'
+                ? 'rgba(8, 153, 129, 0.18)'
+                : 'var(--tv-bg-panel)',
+            borderColor:
+              exchangeFilter === 'PIT_DT1_DT2' &&
+              defaultLiq50k &&
+              hideBoCung &&
+              onlySafeAntiDelisting &&
+              v4PresetMode === 'tier1_only'
+                ? '#089981'
+                : 'var(--tv-border)',
+            color:
+              exchangeFilter === 'PIT_DT1_DT2' &&
+              defaultLiq50k &&
+              hideBoCung &&
+              onlySafeAntiDelisting &&
+              v4PresetMode === 'tier1_only'
+                ? 'var(--tv-up-text)'
+                : 'var(--tv-text-primary)',
+          }}
+          title="★ Ứng Viên Tiền Vào Chuẩn QMV: Rổ PIT DT1+DT2 · KL20 ≥ 50k · Ẩn Bo cung · Không được chết · Tầng 1 Native BB"
+        >
+          ★ Mặc định QMV
+        </button>
+
+        <button
+          type="button"
+          data-testid="screener-preset-all-vn-1500-btn"
+          onClick={handleExpandToAllVn1500}
+          className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor:
+              exchangeFilter === 'ALL_VN' && !hasAnyActiveFilter
+                ? 'rgba(41, 98, 255, 0.16)'
+                : 'var(--tv-bg-panel)',
+            borderColor:
+              exchangeFilter === 'ALL_VN' && !hasAnyActiveFilter
+                ? 'var(--tv-accent)'
+                : 'var(--tv-border)',
+            color:
+              exchangeFilter === 'ALL_VN' && !hasAnyActiveFilter
+                ? 'var(--tv-accent-text)'
+                : 'var(--tv-text-secondary)',
+          }}
+          title="Mở rộng toàn thị trường Việt Nam (~1,500 mã HOSE / HNX / UPCOM, gỡ lọc mặc định)"
+        >
+          🌐 Toàn sàn 1,500 mã
+        </button>
 
         {hasYumekoPlugin && yumekoBaskets && (
           <div className="inline-flex items-center gap-1 shrink-0">
@@ -2045,7 +2382,11 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     key={row.ticker}
                     className="cursor-pointer"
                     onClick={() => setActiveTicker(row.ticker)}
-                    title={`Nhấp để mở biểu đồ ${row.ticker} (${row.qmvSectorLabel ?? row.exchange})`}
+                    onDoubleClick={() => {
+                      setActiveTicker(row.ticker)
+                      setBottomDockFullTableMode(false)
+                    }}
+                    title={`Nhấp chọn mã · Nhấp đúp mở biểu đồ ${row.ticker} (${row.qmvSectorLabel ?? row.exchange})`}
                   >
                     <td
                       data-testid="screener-sticky-symbol-col"

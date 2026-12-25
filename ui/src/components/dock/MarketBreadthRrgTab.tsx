@@ -5,8 +5,8 @@ import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { MarketBreadthRrgResponse, RrgQuadrant, SymbolBreadthRotation } from '../../types/market'
 
 const SCOPES = [
-  { id: 'ALL_VN', label: 'Toàn VN' },
   { id: 'PIT_DT1_DT2', label: '★ PIT DT1+DT2' },
+  { id: 'ALL_VN', label: 'Toàn VN' },
   { id: 'QMV60', label: 'QMV60' },
   { id: 'QMV30', label: 'QMV30' },
   { id: 'DT1', label: 'DT1' },
@@ -14,6 +14,44 @@ const SCOPES = [
   { id: 'HNX', label: 'HNX' },
   { id: 'UPCOM', label: 'UPCOM' },
 ] as const
+
+export const RRG_SCOPE_STORAGE_KEY = 'sumi_rrg_scope_v45'
+
+const VALID_RRG_SCOPES: ReadonlySet<string> = new Set(SCOPES.map((s) => s.id))
+
+function resolveRrgBrowserStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const ls = window.localStorage
+    return ls && typeof ls.getItem === 'function' ? ls : null
+  } catch {
+    return null
+  }
+}
+
+export function readInitialRrgScopeV45(
+  storage: Pick<Storage, 'getItem'> | null = resolveRrgBrowserStorage(),
+): string {
+  if (!storage) return 'PIT_DT1_DT2'
+  try {
+    const saved = storage.getItem(RRG_SCOPE_STORAGE_KEY)?.trim().toUpperCase()
+    return saved && VALID_RRG_SCOPES.has(saved) ? saved : 'PIT_DT1_DT2'
+  } catch {
+    return 'PIT_DT1_DT2'
+  }
+}
+
+export function persistRrgScopeV45(
+  scope: string,
+  storage: Pick<Storage, 'setItem'> | null = resolveRrgBrowserStorage(),
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(RRG_SCOPE_STORAGE_KEY, scope)
+  } catch {
+    // ignore quota / sandbox errors
+  }
+}
 
 const QUAD_COLORS_DARK: Record<RrgQuadrant, string> = {
   Leading: '#089981',
@@ -195,8 +233,9 @@ const RrgScatterPlot: React.FC<{
   rotations: SymbolBreadthRotation[]
   selectedQuad: RrgQuadrant | 'ALL'
   theme: 'dark' | 'light'
+  tallMode?: boolean
   onSelectSymbol: (ticker: string) => void
-}> = ({ rotations, selectedQuad, theme, onSelectSymbol }) => {
+}> = ({ rotations, selectedQuad, theme, tallMode = false, onSelectSymbol }) => {
   const [hovered, setHovered] = useState<SymbolBreadthRotation | null>(null)
   const quadColors = resolveRrgQuadrantColors(theme)
 
@@ -210,7 +249,7 @@ const RrgScatterPlot: React.FC<{
   }, [rotations, selectedQuad])
 
   const W = 520
-  const H = 220
+  const H = tallMode ? 480 : 220
   const pad = 26
 
   const { minX, maxX, minY, maxY } = useMemo(() => {
@@ -252,7 +291,7 @@ const RrgScatterPlot: React.FC<{
       minY: pad + 12,
       maxY: H - pad - 12,
     })
-  }, [visible, hovered?.instrument_id, minX, maxX, minY, maxY])
+  }, [visible, hovered?.instrument_id, minX, maxX, minY, maxY, H])
 
   return (
     <div
@@ -374,14 +413,21 @@ const RrgScatterPlot: React.FC<{
 
 export const MarketBreadthRrgTab: React.FC = () => {
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const setBottomDockFullTableMode = useWorkspaceStore((s) => s.setBottomDockFullTableMode)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const replay = useWorkspaceStore((s) => s.replay)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const theme = useWorkspaceStore((s) => s.theme)
+  const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
+  const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const quadColors = resolveRrgQuadrantColors(theme)
 
-  const [scope, setScope] = useState<string>('QMV60')
+  const [scope, setScopeState] = useState<string>(() => readInitialRrgScopeV45())
+  const setScope = useCallback((nextScope: string) => {
+    setScopeState(nextScope)
+    persistRrgScopeV45(nextScope)
+  }, [])
   const [subMode, setSubMode] = useState<'rrg' | 'heatmap'>('rrg')
   const [heatMetric, setHeatMetric] = useState<'change' | 'flow'>('change')
   const [selectedQuad, setSelectedQuad] = useState<RrgQuadrant | 'ALL'>('ALL')
@@ -574,6 +620,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
               rotations={snap.rotations}
               selectedQuad={selectedQuad}
               theme={theme}
+              tallMode={bottomDockFullTableMode || bottomDockMaximized}
               onSelectSymbol={(t) => setActiveTicker(t)}
             />
 
@@ -629,6 +676,10 @@ export const MarketBreadthRrgTab: React.FC = () => {
                           key={r.instrument_id}
                           className="cursor-pointer"
                           onClick={() => setActiveTicker(r.instrument_id)}
+                          onDoubleClick={() => {
+                            setActiveTicker(r.instrument_id)
+                            setBottomDockFullTableMode(false)
+                          }}
                         >
                           <td className="font-bold text-[#2962FF]">
                             <button
@@ -707,6 +758,10 @@ export const MarketBreadthRrgTab: React.FC = () => {
                       key={st.ticker}
                       type="button"
                       onClick={() => setActiveTicker(st.ticker)}
+                      onDoubleClick={() => {
+                        setActiveTicker(st.ticker)
+                        setBottomDockFullTableMode(false)
+                      }}
                       title={`${st.ticker}: ${st.lastClose.toLocaleString('en-US')} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%) · Flow Mua ${st.buyFlowRatioPct.toFixed(0)}% · RRG ${st.quadrant}`}
                       className="rounded px-1 py-1 text-center border-0 cursor-pointer transition-opacity hover:opacity-90"
                       style={heatTileStyle(theme, heatMetric, st.changePct, st.buyFlowRatioPct)}

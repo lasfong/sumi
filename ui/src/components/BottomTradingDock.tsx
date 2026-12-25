@@ -43,12 +43,14 @@ const REPLAY_PAPER_TAB = {
 export const BottomTradingDock: React.FC = () => {
   const bottomDockOpen = useWorkspaceStore((s) => s.bottomDockOpen)
   const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
+  const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
   const bottomDockHeight = useWorkspaceStore((s) => s.bottomDockHeight)
   const bottomDockTab = useWorkspaceStore((s) => s.bottomDockTab)
   const replayActive = useWorkspaceStore((s) => Boolean(s.replay?.active))
 
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockMaximized = useWorkspaceStore((s) => s.setBottomDockMaximized)
+  const toggleBottomDockFullTableMode = useWorkspaceStore((s) => s.toggleBottomDockFullTableMode)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
 
   const dockTabs = useMemo(
@@ -85,16 +87,24 @@ export const BottomTradingDock: React.FC = () => {
     el.scrollBy({ left: deltaPx, behavior: 'smooth' })
   }
 
+  const isFullTable = bottomDockOpen && bottomDockFullTableMode
+
   const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
-    : bottomDockMaximized
-      ? { height: 'min(62vh, calc(100vh - 300px))' }
-      : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
+    : isFullTable
+      ? {}
+      : bottomDockMaximized
+        ? { height: 'min(62vh, calc(100vh - 300px))' }
+        : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
 
   return (
     <section
       aria-label="Thanh giao dịch, Backtest và Bộ lọc cổ phiếu"
-      className="flex flex-col shrink-0 overflow-hidden"
+      className={
+        isFullTable
+          ? 'flex flex-col flex-1 min-h-0 overflow-hidden'
+          : 'flex flex-col shrink-0 overflow-hidden'
+      }
       style={{
         ...heightStyle,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -195,8 +205,31 @@ export const BottomTradingDock: React.FC = () => {
           </button>
         )}
 
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           {bottomDockOpen && (
+            <button
+              type="button"
+              data-testid="dock-toggle-hide-chart-btn"
+              aria-pressed={bottomDockFullTableMode}
+              onClick={toggleBottomDockFullTableMode}
+              className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: bottomDockFullTableMode
+                  ? '#2962FF'
+                  : 'rgba(41, 98, 255, 0.12)',
+                borderColor: 'rgba(41, 98, 255, 0.45)',
+                color: bottomDockFullTableMode ? '#FFFFFF' : 'var(--tv-accent-text)',
+              }}
+              title={
+                bottomDockFullTableMode
+                  ? 'Hiện lại Đồ thị phía trên'
+                  : 'Ẩn tạm Đồ thị để mở rộng Full bảng 100% chiều cao cho Bộ lọc / RRG / 141 Chiến dịch (nhấp đúp dòng hoặc bấm 📍 Chart tự mở lại đồ thị)'
+              }
+            >
+              {bottomDockFullTableMode ? '📈 Hiện lại Đồ thị' : '⤢ Ẩn đồ thị · Full bảng'}
+            </button>
+          )}
+          {bottomDockOpen && !bottomDockFullTableMode && (
             <button
               type="button"
               aria-label={bottomDockMaximized ? 'Thu về kích thước thường' : 'Phóng to bảng dưới'}

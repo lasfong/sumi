@@ -384,6 +384,11 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
   createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const y = coordinates[0].y
+    if (y < -2 || (bounding.height > 0 && y > bounding.height + 2)) {
+      return []
+    }
+    const minTopY = bounding.width < 560 ? 52 : 34
+    const pillY = bounding.height > 100 && y < minTopY ? minTopY : y
     const ext = overlay.extendData
     const color = ext?.color ?? '#2962FF'
     const priceVal = overlay.points[0]?.value
@@ -434,8 +439,8 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
       {
         type: 'text',
         attrs: {
-          x: resolveRightOverlayPillAnchorX('primary_order', bounding.width, y, bounding.height),
-          y,
+          x: resolveRightOverlayPillAnchorX('primary_order', bounding.width, pillY, bounding.height),
+          y: pillY,
           text: label,
           align: 'right',
           baseline: 'middle',
@@ -472,6 +477,11 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
   createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const y = coordinates[0].y
+    if (y < -2 || (bounding.height > 0 && y > bounding.height + 2)) {
+      return []
+    }
+    const minTopY = bounding.width < 560 ? 52 : 34
+    const pillY = bounding.height > 100 && y < minTopY ? minTopY : y
     const ext = overlay.extendData
     const color = ext?.color ?? '#FBC02D'
     const tag = ext?.tag ?? 'THAM CHIẾU'
@@ -503,10 +513,10 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
           x: resolveRightOverlayPillAnchorX(
             'secondary_band',
             bounding.width,
-            y - 3,
+            pillY - 3,
             bounding.height,
           ),
-          y: y - 3,
+          y: pillY - 3,
           text,
           align: 'right',
           baseline: 'bottom',
