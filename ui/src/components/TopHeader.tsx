@@ -229,7 +229,7 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'companion'}
             onClick={() => setUiMode('companion')}
             data-testid="mode-switch-companion"
-            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'companion' ? '#089981' : 'transparent',
               color: uiMode === 'companion' ? '#FFFFFF' : 'var(--tv-text-secondary)',
@@ -244,14 +244,14 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'pro'}
             onClick={() => setUiMode('pro')}
             data-testid="mode-switch-pro"
-            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
               color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Không gian 2 — Phân Tích & Lọc Mã (Đa biểu đồ Supercharts, 41 chỉ báo, 43 công cụ vẽ, Bộ lọc QMV & Bản đồ RRG)"
+            title="Không gian 2 — 📈 Phân Tích & Lọc Mã (Đa biểu đồ Supercharts, 41 chỉ báo, 43 công cụ vẽ, Bộ lọc QMV & Bản đồ RRG)"
           >
-            📈 Phân Tích &amp; Lọc Mã
+            📈 Phân Tích<span className="hidden 2xl:inline"> &amp; Lọc Mã</span>
           </button>
           <button
             type="button"
@@ -259,14 +259,14 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'lab'}
             onClick={() => setUiMode('lab')}
             data-testid="mode-switch-lab"
-            className="px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'lab' ? '#7E22CE' : 'transparent',
               color: uiMode === 'lab' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Không gian 3 — Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Lệnh Thật vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
+            title="Không gian 3 — 🧪 Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Lệnh Thật vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
           >
-            🧪 Luyện Tập &amp; Lab
+            🧪 Luyện Tập<span className="hidden 2xl:inline"> &amp; Lab</span>
           </button>
         </div>
 
@@ -562,7 +562,7 @@ export const TopHeader: React.FC = () => {
           title="Chỉ báo kỹ thuật (26+ chỉ báo gốc + Ichimoku, SuperTrend, VWAP, ATR, StochRSI)"
         >
           <Activity className="w-4 h-4" />
-          <span className="hidden lg:inline">Chỉ báo</span>
+          <span className="hidden 2xl:inline">Chỉ báo</span>
           {activePane.indicators.length > 0 && (
             <span
               className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
@@ -957,18 +957,21 @@ export const TopHeader: React.FC = () => {
                   {
                     key: 'balanced' as const,
                     testId: 'companion-preset-balanced',
+                    shortLabel: '◫',
                     label: '◫ Cân bằng',
                     title: 'Bố cục Cân bằng: Thẻ trên (185px) + Hội thoại Sumi AI + Biểu đồ (~62%)',
                   },
                   {
                     key: 'focus_ai' as const,
                     testId: 'companion-preset-focus-ai',
+                    shortLabel: '💬 AI',
                     label: '💬 Đọc rộng AI',
                     title: `Đọc rộng hội thoại Sumi AI 54% (${formatShortcut('C', { alt: true })}) — Bấm lại để khôi phục`,
                   },
                   {
                     key: 'zen_chart' as const,
                     testId: 'companion-preset-zen-chart',
+                    shortLabel: '📈 Zen',
                     label: '📈 Zen Chart',
                     title: `Toàn màn hình biểu đồ 100% (${formatShortcut('Z', { alt: true })}) — Bấm lại để khôi phục`,
                   },
@@ -993,7 +996,8 @@ export const TopHeader: React.FC = () => {
                       color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                     }}
                   >
-                    {preset.label}
+                    <span className="2xl:hidden">{preset.shortLabel}</span>
+                    <span className="hidden 2xl:inline">{preset.label}</span>
                   </button>
                 )
               })}
@@ -1255,7 +1259,10 @@ export const TopHeader: React.FC = () => {
                     style={{ color: desyncCount > 0 ? 'var(--tv-warn-text)' : undefined }}
                   />
                 )}
-                <span className="hidden xl:inline whitespace-nowrap">
+                <span className="2xl:hidden whitespace-nowrap">
+                  {shortDdMm ?? 'Data'}
+                </span>
+                <span className="hidden 2xl:inline whitespace-nowrap">
                   Dữ Liệu{shortDdMm ? ` (${shortDdMm})` : ''}
                 </span>
               </button>
@@ -2145,7 +2152,7 @@ export const TopHeader: React.FC = () => {
           aria-label="Cẩm Nang (F1)"
           onClick={() => setHelpGuideModalOpen(true)}
           data-testid="open-help-guide-btn"
-          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+          className="flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
           style={{
             borderColor: 'var(--tv-border)',
             color: 'var(--tv-text-primary)',
@@ -2153,7 +2160,7 @@ export const TopHeader: React.FC = () => {
           title="Mở Cẩm nang hướng dẫn sử dụng Sumi 5 tập bằng tiếng Việt đời thường (Phím tắt F1)"
         >
           <HelpCircle className="w-3.5 h-3.5 text-[#089981]" />
-          <span className="hidden lg:inline">Cẩm Nang (F1)</span>
+          <span className="hidden 2xl:inline">Cẩm Nang (F1)</span>
         </button>
 
         {/* Dark / Light Theme Toggle */}
@@ -2166,11 +2173,10 @@ export const TopHeader: React.FC = () => {
           {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
 
-        <div className="tv-divider-v" />
-
         {/* Dock & Right Panel Visibility Toggles (Pro Mode) */}
         {uiMode === 'pro' && (
           <>
+            <div className="tv-divider-v" />
             <button
               type="button"
               data-testid="pro-zen-toggle-btn"
@@ -2213,7 +2219,7 @@ export const TopHeader: React.FC = () => {
               title={`Mở/Đóng Cộng sự AI Sumi Agent (${formatShortcut('J', { mod: true })})`}
             >
               <Bot className="w-3.5 h-3.5" />
-              <span>Sumi AI</span>
+              <span className="hidden 2xl:inline">Sumi&nbsp;</span><span>AI</span>
             </button>
           </>
         )}
