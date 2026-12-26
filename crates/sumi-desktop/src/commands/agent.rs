@@ -239,8 +239,8 @@ pub async fn agent_get_status_cmd(state: State<'_, AppState>) -> DesktopResult<S
 }
 
 #[tauri::command]
-pub async fn agent_cancel_chat_turn_cmd(
-    app: tauri::AppHandle,
+pub async fn agent_cancel_chat_turn_cmd<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     session_key: Option<String>,
 ) -> DesktopResult<bool> {
@@ -266,8 +266,8 @@ pub async fn agent_cancel_chat_turn_cmd(
 }
 
 #[tauri::command]
-pub async fn agent_chat_turn_cmd(
-    app: tauri::AppHandle,
+pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     input: AgentChatTurnInputDto,
 ) -> DesktopResult<AgentChatTurnResponseDto> {

@@ -1383,8 +1383,8 @@ pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
 }
 
 #[tauri::command]
-pub async fn autonomous_inspector_load_cmd(
-    app: tauri::AppHandle,
+pub async fn autonomous_inspector_load_cmd<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     profile: Option<String>,
     use_yumeko_qmv_real: Option<bool>,

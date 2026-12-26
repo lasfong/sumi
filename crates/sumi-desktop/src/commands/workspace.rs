@@ -1231,8 +1231,8 @@ pub(crate) fn evaluate_replay_bar_alerts(
 
 /// Opens a synchronized detached OS window for multi-monitor setups (`BUG-043`, URL-encoded `W6-02`).
 #[tauri::command]
-pub async fn open_detached_window(
-    app: tauri::AppHandle,
+pub async fn open_detached_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     ticker: String,
     interval: String,
 ) -> DesktopResult<String> {
@@ -1282,8 +1282,8 @@ pub async fn take_pending_deeplink(
 
 /// Broadcasts a real-time sync event (Replay step/cut, Drawing update, Symbol change) across all OS windows (`BUG-043`).
 #[tauri::command]
-pub async fn broadcast_sync_event(
-    app: tauri::AppHandle,
+pub async fn broadcast_sync_event<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     event_name: String,
     payload: serde_json::Value,
 ) -> DesktopResult<()> {

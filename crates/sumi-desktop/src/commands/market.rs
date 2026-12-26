@@ -844,8 +844,8 @@ fn is_vn_cash_equity(sym: &SymbolKey) -> bool {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn get_bars(
-    app: AppHandle,
+pub async fn get_bars<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     ticker: String,
     interval: String,
