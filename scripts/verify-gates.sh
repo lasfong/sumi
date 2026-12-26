@@ -22,7 +22,7 @@ cd "$ROOT_DIR"
 echo "==> [1/8] Tracked secret & SQLite hygiene scan"
 bash scripts/check_tracked_secrets.sh
 
-echo "==> [2/8] Cross-platform LF/CRLF & Anti-Doc-Bloat / FTS5 Hygiene verification"
+echo "==> [2/8] Cross-platform LF/CRLF, Anti-Doc-Bloat / FTS5 Hygiene & Guide-to-UI Parity Gate"
 BAD_CRLF="$(git ls-files --eol | awk '/i\/crlf/ && !/\.(ps1|cmd|bat)$/ {print $NF}' || true)"
 if [ -n "$BAD_CRLF" ]; then
   echo "FAIL: non-Windows script files stored with CRLF in Git index:" >&2
@@ -78,7 +78,58 @@ leaked_prompts = [
 if leaked_prompts:
     print(f"FAIL: session PROMPT/HANDOFF files found in active docs/ outside docs/archive/: {leaked_prompts}", file=sys.stderr)
     sys.exit(1)
-print(f"Sumi canonical doc truth ({lines} lines) & active FTS5 hygiene: PASS")
+
+# Guide-to-UI Parity & ActionChip Target Gate (v4.5.1 anti-patchwork lock)
+parity_files = sorted((root / "agent_pack/guides").glob("guide_0*.md")) + [
+    root / "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md",
+    root / "crates/sumi-agent-memory/src/companion_chat.rs",
+    root / "ui/src/components/modals/HelpAndGuideModal.tsx",
+    root / "ui/src/components/modals/CommandPaletteModal.tsx",
+    root / "ui/src/components/SumiAgentDrawer.tsx",
+    root / "ui/src/components/BottomTradingDock.tsx",
+    root / "ui/src/components/TopHeader.tsx",
+]
+banned_case_insensitive = [
+    "chế độ đồng hành",
+    "về chế độ đồng hành",
+    "supercharts chuyên sâu",
+    "kỷ luật & sai lầm",
+    "mở gương sai lầm",
+    "gương sai lầm 2021",
+]
+banned_exact = [
+    "setBottomDockTab('strategy')",
+    'setBottomDockTab("strategy")',
+    "setCompanionCard('checklist')",
+    'setCompanionCard("checklist")',
+    "setCompanionCard('forensics')",
+    'setCompanionCard("forensics")',
+    "setCompanionCard('discipline')",
+    'setCompanionCard("discipline")',
+    'target: Some("checklist"',
+    'target: Some("forensics"',
+    'target: Some("discipline"',
+    "dock-toggle-hide-chart-btn",
+    "companion-preset-focus-ai",
+    "companion-layout-presets",
+]
+for pf in parity_files:
+    if not pf.is_file():
+        print(f"FAIL: missing Guide-to-UI parity file: {pf}", file=sys.stderr)
+        sys.exit(1)
+    raw = pf.read_text(encoding="utf-8")
+    prod_text = raw.split("#[cfg(test)]", 1)[0] if pf.suffix == ".rs" else raw
+    lowered = prod_text.lower()
+    for needle in banned_case_insensitive:
+        if needle in lowered:
+            print(f"FAIL: stale pre-v4.5.1 UI phrase '{needle}' reappeared in {pf}", file=sys.stderr)
+            sys.exit(1)
+    for needle in banned_exact:
+        if needle in prod_text:
+            print(f"FAIL: dead/patchwork UI target or duplicate button '{needle}' reappeared in {pf}", file=sys.stderr)
+            sys.exit(1)
+
+print(f"Sumi canonical doc truth ({lines} lines), active FTS5 hygiene & Guide-to-UI parity ({len(parity_files)} files): PASS")
 PY
 
 echo "==> [3/8] npm --prefix ui run typecheck"

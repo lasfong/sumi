@@ -46,7 +46,7 @@ import {
 
 describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pills & Vi Search', () => {
   it('normalizes NFC/NFD Vietnamese diacritics & đ/Đ across Command Palette, Guides, and Symbol Search', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.0')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.1')
     expect(normalizeViSearch('')).toBe('')
     expect(normalizeViSearch('   ')).toBe('')
     expect(normalizeViSearch('Ngân hàng TMCP Đầu tư & Phát triển (BIDV)')).toBe(
@@ -186,12 +186,12 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
     expect(rightHtml).toContain('Chẩn đoán Nhanh 6 bước QMV')
 
     const helpHtml = renderToStaticMarkup(React.createElement(HelpAndGuideModal))
-    expect(helpHtml).toContain('Sumi v4.5.0')
+    expect(helpHtml).toContain('Sumi v4.5.1')
     expect(helpHtml).toContain('type="text"')
     expect(helpHtml).not.toContain('type="search"')
 
     const paletteHtml = renderToStaticMarkup(React.createElement(CommandPaletteModal))
-    expect(paletteHtml).toContain('Sumi v4.5.0 Command Palette')
+    expect(paletteHtml).toContain('Sumi v4.5.1 Command Palette')
   })
 
   it('opens unified wide Slide-Over Sumi AI on Alt+C while preserving Companion Balanced width and exits Pro Zen Mode on panel open', () => {

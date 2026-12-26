@@ -132,7 +132,7 @@ const SAMPLE_SEALED_WEEKLY_PLAN: WeeklyScenarioPlanV1 = {
 
 describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Data/Backup Lifecycle', () => {
   it('exposes 3 independent workspaces (`🧭 Hôm Nay`, `📈 Phân Tích & Lọc Mã`, `🧪 Luyện Tập & Lab`) and direct `🎯 Lập Lệnh` on TopHeader', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.0')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.1')
 
     const headerHtml = renderSsrWithStorePatch(React.createElement(TopHeader), {
       uiMode: 'companion',
