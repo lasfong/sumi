@@ -256,6 +256,7 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     for (const id of ['sub_vol', 'sub_flow', 'sub_am']) {
       expect(collapsedThree664.heightsBySpecId.get(id)).toEqual({
         collapsed: true,
+        autoCollapsed: false,
         heightPx: 22,
         minHeightPx: 22,
       })
@@ -826,5 +827,54 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
         yAxis: {} as never,
       }),
     ).toBe(false)
+  })
+
+  it('Group F — Zero-Zombie-Subpane auto-collapse (>= 52px open or 22px minimized) & strict sub-pixel price monotonicity (TP above GV)', async () => {
+    const { computeSubPaneHeightBudget } = await import('../chart/KLineViewport')
+    const { solveVerticalPillCollisions } = await import('../chart/overlays/labelCollisionSolver')
+
+    // 1. In a 274px WFO/16y slot with 4 sub-panes, 0 sub-panes become 18..38px zombies: all 4 auto-collapse to 22px and candle_pane >= 150px
+    const fourSubs = [
+      { id: 'vol', visible: true },
+      { id: 'flow', visible: true },
+      { id: 'am', visible: true },
+      { id: 'ff', visible: true },
+    ]
+    const wfoBudget = computeSubPaneHeightBudget({
+      containerHeight: 274,
+      isMultiPane: false,
+      subSpecs: fourSubs,
+    })
+    expect(wfoBudget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(150)
+    for (const entry of wfoBudget.heightsBySpecId.values()) {
+      expect(entry.collapsed ? entry.heightPx === 22 : entry.heightPx >= 52).toBe(true)
+    }
+
+    // 2. In a 348px Split-Dock / Dojo slot with 4 sub-panes, `preferredOpenSpecId` promotes the user's clicked `[⌃]` sub-pane to `>= 52px`
+    const splitBudget = computeSubPaneHeightBudget({
+      containerHeight: 348,
+      isMultiPane: false,
+      preferredOpenSpecId: 'ff',
+      subSpecs: fourSubs,
+    })
+    expect(splitBudget.openSlotsCount).toBeGreaterThanOrEqual(1)
+    expect(splitBudget.heightsBySpecId.get('ff')?.collapsed).toBe(false)
+    expect(splitBudget.heightsBySpecId.get('ff')?.heightPx).toBeGreaterThanOrEqual(52)
+    for (const entry of splitBudget.heightsBySpecId.values()) {
+      expect(entry.collapsed ? entry.heightPx === 22 : entry.heightPx >= 52).toBe(true)
+    }
+
+    // 3. Sub-pixel price separation (`|rawΔy| = 0.08px < 0.25px`, e.g. TP 60,400 above GV 60,270 in compact WFO chart) NEVER inverts Y-order
+    const solved = solveVerticalPillCollisions(
+      [
+        { id: 'tp_60400', rawY: 98.12, priority: 60 },
+        { id: 'gv_60270', rawY: 98.2, priority: 90 },
+      ],
+      { minGapPx: 20, minTopY: 16, maxBottomY: 220 },
+    )
+    const yTp = solved.get('tp_60400')!
+    const yGv = solved.get('gv_60270')!
+    expect(yTp).toBeLessThan(yGv)
+    expect(yGv - yTp).toBeGreaterThanOrEqual(19.99)
   })
 })

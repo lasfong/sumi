@@ -101,19 +101,23 @@ export const BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS: ReadonlySet<string> = new
 
 export interface SubPaneBudgetEntry {
   collapsed: boolean
+  autoCollapsed?: boolean
   heightPx: number
   minHeightPx: number
 }
 
 /**
- * Pure Proportional Sub-Pane Height Budget Solver (`Zero-0px-Candle-Crush` Law):
- * Guarantees `candle_pane` retains `>= max(150px, 52% of availH)` by collapsing hidden/minimized
- * sub-panes to `22px` title strips and proportionally scaling `'normal'` sub-panes whenever their
- * requested heights exceed `availH - minCandleH`.
+ * Pure Proportional Sub-Pane Height Budget Solver (`Zero-0px-Candle-Crush` & `Zero-Zombie-Subpane` Law):
+ * 1. Guarantees `candle_pane` retains `>= 150px` (`>= 180px` in `isMultiPane` cells when space permits).
+ * 2. Guarantees every open (`collapsed: false`) sub-pane is `>= 52px` tall (`50px` in `isMultiPane`) —
+ *    never rendering `18..38px` half-sliced sub-panes with clipped titles or Y-axis badges!
+ * 3. Auto-collapses excess lower-priority sub-panes cleanly to `22px` minimized title strips (`autoCollapsed: true`),
+ *    prioritizing `preferredOpenSpecId` (user-focused `[⌃]` sub-pane) followed by top-to-bottom order.
  */
 export function computeSubPaneHeightBudget(params: {
   containerHeight: number
   isMultiPane: boolean
+  preferredOpenSpecId?: string | null
   subSpecs: ReadonlyArray<{
     id: string
     visible: boolean
@@ -123,44 +127,110 @@ export function computeSubPaneHeightBudget(params: {
 }): {
   minCandleHeightPx: number
   estimatedCandleHeightPx: number
+  openSlotsCount: number
   heightsBySpecId: Map<string, SubPaneBudgetEntry>
 } {
-  const { containerHeight, isMultiPane, subSpecs } = params
+  const { containerHeight, isMultiPane, preferredOpenSpecId = null, subSpecs } = params
   const heightsBySpecId = new Map<string, SubPaneBudgetEntry>()
-  const collapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
-  const normalSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
+  const explicitCollapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
+  const candidateOpenSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
   const separatorOverhead = subSpecs.length
-  const netContainerAvail =
-    Math.floor(containerHeight) - 26 - separatorOverhead - collapsedSpecs.length * 22
-  const availH = Math.max(180, netContainerAvail)
-  const minCandleHeightPx = Math.max(150, Math.floor(availH * 0.52))
-  const maxSubTotal = Math.max(36, availH - minCandleHeightPx)
+  const minOpenPanePx = isMultiPane ? 50 : 52
 
-  for (const s of collapsedSpecs) {
-    heightsBySpecId.set(s.id, { collapsed: true, heightPx: 22, minHeightPx: 22 })
+  for (const s of explicitCollapsedSpecs) {
+    heightsBySpecId.set(s.id, {
+      collapsed: true,
+      autoCollapsed: false,
+      heightPx: 22,
+      minHeightPx: 22,
+    })
+  }
+
+  const rawNetAvailAfterExplicit =
+    Math.floor(containerHeight) - 26 - separatorOverhead - explicitCollapsedSpecs.length * 22
+  const baseAvailForRatio = Math.max(180, rawNetAvailAfterExplicit)
+  const targetMinCandle = isMultiPane
+    ? Math.max(180, Math.floor(baseAvailForRatio * 0.58))
+    : Math.max(150, Math.floor(baseAvailForRatio * 0.52))
+  // Ensure `minCandleHeightPx` never forces negative budget when all sub-panes collapse to `22px`
+  const maxPossibleCandleWhenAll22 = Math.max(
+    150,
+    rawNetAvailAfterExplicit - candidateOpenSpecs.length * 22,
+  )
+  const minCandleHeightPx = isMultiPane
+    ? Math.min(targetMinCandle, maxPossibleCandleWhenAll22)
+    : targetMinCandle
+
+  const totalSubBudget = Math.max(0, baseAvailForRatio - minCandleHeightPx)
+
+  // Determine maximum count `openK` (`0..candidateOpenSpecs.length`) that fits at `>= minOpenPanePx` each
+  // while the remaining `(candidateOpenSpecs.length - openK)` auto-collapse to `22px` strips!
+  let openK = candidateOpenSpecs.length
+  while (openK > 0) {
+    const autoCollapsedCount = candidateOpenSpecs.length - openK
+    const minRequired = openK * minOpenPanePx + autoCollapsedCount * 22
+    if (minRequired <= totalSubBudget) {
+      break
+    }
+    openK -= 1
+  }
+
+  // Select which `openK` candidate specs remain open (`preferredOpenSpecId` promoted first, then top-down)
+  const chosenOpenIds = new Set<string>()
+  if (openK > 0) {
+    if (
+      preferredOpenSpecId &&
+      candidateOpenSpecs.some((s) => s.id === preferredOpenSpecId)
+    ) {
+      chosenOpenIds.add(preferredOpenSpecId)
+    }
+    for (const s of candidateOpenSpecs) {
+      if (chosenOpenIds.size >= openK) break
+      chosenOpenIds.add(s.id)
+    }
+  }
+
+  const activeOpenSpecs: typeof candidateOpenSpecs = []
+  let autoCollapsedTotalPx = 0
+  for (const s of candidateOpenSpecs) {
+    if (chosenOpenIds.has(s.id)) {
+      activeOpenSpecs.push(s)
+    } else {
+      heightsBySpecId.set(s.id, {
+        collapsed: true,
+        autoCollapsed: true,
+        heightPx: 22,
+        minHeightPx: 22,
+      })
+      autoCollapsedTotalPx += 22
+    }
   }
 
   let totalNormalPx = 0
-  if (normalSpecs.length > 0) {
-    const defaultH = isMultiPane ? 52 : 84
-    const rawHeights = normalSpecs.map((s) =>
-      typeof s.paneHeightPx === 'number' && Number.isFinite(s.paneHeightPx) && s.paneHeightPx >= 34
+  if (activeOpenSpecs.length > 0) {
+    const openSubBudget = Math.max(
+      activeOpenSpecs.length * minOpenPanePx,
+      totalSubBudget - autoCollapsedTotalPx,
+    )
+    const defaultH = isMultiPane ? 56 : 84
+    const rawHeights = activeOpenSpecs.map((s) =>
+      typeof s.paneHeightPx === 'number' &&
+      Number.isFinite(s.paneHeightPx) &&
+      s.paneHeightPx >= minOpenPanePx
         ? Math.round(s.paneHeightPx)
         : defaultH,
     )
     const sumRaw = rawHeights.reduce((acc, h) => acc + h, 0)
-    const perPaneFloor = Math.min(
-      36,
-      Math.max(18, Math.floor(maxSubTotal / Math.max(1, normalSpecs.length))),
-    )
-    const scale = sumRaw > maxSubTotal ? maxSubTotal / Math.max(1, sumRaw) : 1
+    const scale = sumRaw > openSubBudget ? openSubBudget / Math.max(1, sumRaw) : 1
     const resolved = rawHeights.map((rawH) =>
-      sumRaw > maxSubTotal ? Math.max(perPaneFloor, Math.floor(rawH * scale)) : Math.max(36, rawH),
+      sumRaw > openSubBudget
+        ? Math.max(minOpenPanePx, Math.floor(rawH * scale))
+        : Math.max(minOpenPanePx, rawH),
     )
     let curSum = resolved.reduce((acc, h) => acc + h, 0)
-    while (curSum > maxSubTotal) {
+    while (curSum > openSubBudget) {
       let maxIdx = -1
-      let maxVal = 18
+      let maxVal = minOpenPanePx
       for (let i = 0; i < resolved.length; i++) {
         if (resolved[i]! > maxVal) {
           maxVal = resolved[i]!
@@ -172,21 +242,26 @@ export function computeSubPaneHeightBudget(params: {
       curSum -= 1
     }
     totalNormalPx = curSum
-    normalSpecs.forEach((s, idx) => {
+    activeOpenSpecs.forEach((s, idx) => {
       const resolvedH = resolved[idx]!
       heightsBySpecId.set(s.id, {
         collapsed: false,
+        autoCollapsed: false,
         heightPx: resolvedH,
-        minHeightPx: Math.min(34, resolvedH),
+        minHeightPx: Math.min(minOpenPanePx, resolvedH),
       })
     })
   }
 
-  const estimatedCandleHeightPx = Math.max(0, netContainerAvail - totalNormalPx)
+  const estimatedCandleHeightPx = Math.max(
+    0,
+    rawNetAvailAfterExplicit - autoCollapsedTotalPx - totalNormalPx,
+  )
 
   return {
     minCandleHeightPx,
     estimatedCandleHeightPx,
+    openSlotsCount: activeOpenSpecs.length,
     heightsBySpecId,
   }
 }
@@ -870,6 +945,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       heightPx: number
       rightPx: number
       collapsed: boolean
+      autoCollapsed: boolean
       isMaximized: boolean
       canMoveUp: boolean
       canMoveDown: boolean
@@ -927,6 +1003,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const [planDraftSl, setPlanDraftSl] = useState<string>('')
   const [planDraftTp, setPlanDraftTp] = useState<string>('')
   const [planDraftText, setPlanDraftText] = useState<string>('')
+  const [focusedSubPaneSpecId, setFocusedSubPaneSpecId] = useState<string | null>(null)
+  const openSubPaneSlotsRef = useRef<number>(0)
   const planPopoverWrapRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -1048,6 +1126,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       heightPx: number
       rightPx: number
       collapsed: boolean
+      autoCollapsed: boolean
       isMaximized: boolean
       canMoveUp: boolean
       canMoveDown: boolean
@@ -1058,16 +1137,20 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       const subRoot = chart.getSize(tracked.paneId, 'root')
       const subYAxis = chart.getSize(tracked.paneId, 'yAxis')
       if (!subRoot || subRoot.height < 18) return
+      const roundedH = Math.round(subRoot.height)
+      const explicitCol = Boolean(spec.collapsed) || spec.visible === false
+      const isEffCol = explicitCol || roundedH <= 26
       nextBars.push({
         specId: spec.id,
         paneId: tracked.paneId,
         name: spec.name,
         topPx: Math.round(subRoot.top ?? 0),
-        heightPx: Math.round(subRoot.height),
+        heightPx: roundedH,
         rightPx: Math.round(
           (subYAxis?.width && subYAxis.width > 0 ? subYAxis.width : yAxisWidthPx) + 4,
         ),
-        collapsed: Boolean(spec.collapsed) || spec.visible === false,
+        collapsed: isEffCol,
+        autoCollapsed: !explicitCol && roundedH <= 26,
         isMaximized: curPane.maximizedPaneId === tracked.paneId,
         canMoveUp: idx > 0,
         canMoveDown: idx < mountedSubs.length - 1,
@@ -1083,6 +1166,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             p.heightPx === nextBars[i]?.heightPx &&
             p.rightPx === nextBars[i]?.rightPx &&
             p.collapsed === nextBars[i]?.collapsed &&
+            p.autoCollapsed === nextBars[i]?.autoCollapsed &&
             p.isMaximized === nextBars[i]?.isMaximized &&
             p.canMoveUp === nextBars[i]?.canMoveUp &&
             p.canMoveDown === nextBars[i]?.canMoveDown,
@@ -2050,10 +2134,33 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       ensureQmvFallbackSlotGearbox(pane.ticker, fallbackSlotGearbox)
     }
 
-    // Suppress external Yumeko/BCTC sub-panes during unrevealed Blind Dojo (keeping `pane.indicators` untouched in store!)
-    const mountableIndicators = pane.indicators.filter(
+    const liveContainerH =
+      containerRef.current?.clientHeight && containerRef.current.clientHeight > 40
+        ? containerRef.current.clientHeight
+        : containerHeightPx
+
+    // Suppress external Yumeko/BCTC sub-panes during unrevealed Blind Dojo, and in compact multi-chart
+    // mini-cells (`4-Grid` `< 320px` height) cap mounted sub-panes to top 2 so `candle_pane >= 185px`
+    // while preserving `pane.indicators` 100% untouched in `workspaceStore`!
+    const blindFilteredIndicators = pane.indicators.filter(
       (ind) => !(isBlindPane && !ind.isMain && BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS.has(ind.name)),
     )
+    const maxCompactGridSubPanes =
+      isMultiPane && liveContainerH > 0 && liveContainerH < 320 ? 2 : Number.MAX_SAFE_INTEGER
+    let keptSubCount = 0
+    const mountableIndicators = blindFilteredIndicators.filter((ind) => {
+      if (ind.isMain) return true
+      if (
+        pane.maximizedPaneId === `pane_${ind.id}` ||
+        focusedSubPaneSpecId === ind.id
+      ) {
+        keptSubCount += 1
+        return true
+      }
+      if (keptSubCount >= maxCompactGridSubPanes) return false
+      keptSubCount += 1
+      return true
+    })
     const desiredMap = new Map(mountableIndicators.map((ind) => [ind.id, ind]))
     const activeMap = createdIndicatorIdsRef.current
 
@@ -2106,11 +2213,23 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
     const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
     const fallbackGearboxRev = `${fallbackSlotGearbox.maxSlots}`
-    const liveContainerH =
-      containerRef.current?.clientHeight && containerRef.current.clientHeight > 40
-        ? containerRef.current.clientHeight
-        : containerHeightPx
-    const autoCompactSubPanes = isMultiPane && liveContainerH > 0 && liveContainerH < 245
+
+    // Compute proportional height & auto-collapse budget BEFORE creating/overriding indicators so
+    // `22px` collapsed sub-panes (`collapsed: true`) suppress built-in curves/bars & legends cleanly!
+    const desiredSubSpecs = mountableIndicators.filter((ind) => !ind.isMain)
+    const budget = computeSubPaneHeightBudget({
+      containerHeight: liveContainerH,
+      isMultiPane,
+      preferredOpenSpecId: focusedSubPaneSpecId,
+      subSpecs: desiredSubSpecs,
+    })
+    openSubPaneSlotsRef.current = budget.openSlotsCount
+    const validMaxPaneId =
+      pane.maximizedPaneId === 'candle_pane'
+        ? 'candle_pane'
+        : desiredSubSpecs.some((s) => `pane_${s.id}` === pane.maximizedPaneId)
+          ? pane.maximizedPaneId!
+          : null
 
     for (const spec of mountableIndicators) {
       const isSumiV4SigInd =
@@ -2152,19 +2271,36 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             : undefined
       const builtinTooltipOverride = !isCustomRegisteredIndicatorName(spec.name)
         ? {
-            createTooltipDataSource: ({ indicator }: { indicator: Indicator<unknown> }) =>
-              ({
-                features:
-                  (indicator.styles as { tooltip?: { features?: unknown[] } } | null)?.tooltip
-                    ?.features ?? [],
-              }) as unknown as IndicatorTooltipData,
+            createTooltipDataSource: ({
+              chart: c,
+              indicator,
+            }: {
+              chart: Chart
+              indicator: Indicator<unknown>
+            }) => {
+              const features =
+                (indicator.styles as { tooltip?: { features?: unknown[] } } | null)?.tooltip
+                  ?.features ?? []
+              const sz =
+                !spec.isMain && typeof c?.getSize === 'function'
+                  ? c.getSize(indicator.paneId, 'main')
+                  : null
+              if (
+                !spec.isMain &&
+                (indicator.visible === false ||
+                  (sz != null && (sz.height <= 28 || sz.width < 560)))
+              ) {
+                return { legends: [], features } as unknown as IndicatorTooltipData
+              }
+              return { features } as unknown as IndicatorTooltipData
+            },
           }
         : {}
+      const budgetEntry = !spec.isMain ? budget.heightsBySpecId.get(spec.id) : undefined
       const isSubCollapsedForRender =
         !spec.isMain &&
-        (Boolean(spec.collapsed) ||
-          spec.visible === false ||
-          (autoCompactSubPanes && pane.maximizedPaneId !== `pane_${spec.id}`))
+        validMaxPaneId !== `pane_${spec.id}` &&
+        (Boolean(budgetEntry?.collapsed) || Boolean(spec.collapsed) || spec.visible === false)
       const effectiveKlineVisible = spec.visible !== false && !isSubCollapsedForRender
       const signature = JSON.stringify({
         name: spec.name,
@@ -2218,22 +2354,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const mountedSubSpecs = mountableIndicators.filter(
       (ind) => !ind.isMain && activeMap.has(ind.id),
     )
-    const budgetSpecs = autoCompactSubPanes
-      ? mountedSubSpecs.map((s) =>
-          pane.maximizedPaneId === `pane_${s.id}` ? s : { ...s, collapsed: true },
-        )
-      : mountedSubSpecs
-    const budget = computeSubPaneHeightBudget({
-      containerHeight: liveContainerH,
-      isMultiPane,
-      subSpecs: budgetSpecs,
-    })
-    const validMaxPaneId =
-      pane.maximizedPaneId === 'candle_pane'
-        ? 'candle_pane'
-        : mountedSubSpecs.some((s) => `pane_${s.id}` === pane.maximizedPaneId)
-          ? pane.maximizedPaneId!
-          : null
 
     chart.setPaneOptions({
       id: 'candle_pane',
@@ -2247,11 +2367,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (!tracked) return
       const targetPaneId = tracked.paneId
       const entry = budget.heightsBySpecId.get(spec.id)
-      const isCollapsed =
-        Boolean(spec.collapsed) ||
-        spec.visible === false ||
-        (autoCompactSubPanes && validMaxPaneId !== targetPaneId)
       const isMax = validMaxPaneId === targetPaneId
+      const isCollapsed =
+        !isMax &&
+        (Boolean(entry?.collapsed) || Boolean(spec.collapsed) || spec.visible === false)
       const order = (subIdx + 1) * 10
 
       if (isMax) {
@@ -2314,6 +2433,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     syncCandlePaneAnchor,
     pane.indicators,
     pane.maximizedPaneId,
+    focusedSubPaneSpecId,
     pane.ticker,
     pane.interval,
     curAdj,
@@ -4612,7 +4732,17 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   ? `Mở rộng lại khung ${sub.name} (⌃)`
                   : `Thu gọn khung ${sub.name} về 22px trả chỗ cho nến (⌄)`
               }
-              onClick={() => toggleSubPaneCollapsed(pane.slotId, sub.specId)}
+              onClick={() => {
+                if (sub.autoCollapsed) {
+                  if (openSubPaneSlotsRef.current >= 1) {
+                    setFocusedSubPaneSpecId(sub.specId)
+                  } else {
+                    toggleChartSubPaneMaximized(pane.slotId, sub.paneId)
+                  }
+                  return
+                }
+                toggleSubPaneCollapsed(pane.slotId, sub.specId)
+              }}
               className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
                 color: sub.collapsed ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',

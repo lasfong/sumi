@@ -169,6 +169,15 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
     },
     createTooltipDataSource: (params) => {
       const features = extractIndicatorTooltipFeatures(params.indicator as Indicator<unknown>)
+      const paneMainSz =
+        isSubPaneSeries && typeof params.chart?.getSize === 'function'
+          ? params.chart.getSize(params.indicator.paneId, 'main')
+          : null
+      const suppressSubLegends =
+        isSubPaneSeries &&
+        (params.indicator.visible === false ||
+          (paneMainSz != null && (paneMainSz.height <= 28 || paneMainSz.width < 560)))
+
       if (typeof origCreateTooltip === 'function') {
         const base = origCreateTooltip(params)
         if (isSumiV4Flow) {
@@ -178,14 +187,21 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
               typeof base.name === 'string'
                 ? normalizeSumiV4ProvenanceCopy(base.name)
                 : base.name,
-            legends: compactSumiV4FlowLegends(base.legends),
+            legends: suppressSubLegends ? [] : compactSumiV4FlowLegends(base.legends),
             features: features.length > 0 ? features : (base.features ?? []),
           }
         }
         return {
           ...base,
+          legends: suppressSubLegends ? [] : base.legends,
           features: features.length > 0 ? features : (base.features ?? []),
         }
+      }
+      if (suppressSubLegends) {
+        return {
+          legends: [],
+          features,
+        } as unknown as IndicatorTooltipData
       }
       // Runtime `klinecharts@10.1.1` (`IndicatorTooltipView.getIndicatorTooltipData`) preserves
       // default `name`, `calcParamsText`, and `legends` whenever those keys are omitted (`undefined`).
@@ -205,10 +221,10 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
       }
       if (isSumiV4Flow) {
         const rawWidth = params.bounding.width
-        if (rawWidth < 500) {
+        if (rawWidth < 500 || params.bounding.height < 48) {
           return false
         }
-        const shiftToSecondRow = rawWidth < 920
+        const shiftToSecondRow = rawWidth < 1080
         const targetRightEdge = shiftToSecondRow ? rawWidth : Math.max(240, rawWidth - 118)
         const adjWidth = Math.min(targetRightEdge, 879)
         const shiftRightPx = Math.max(0, targetRightEdge - adjWidth)

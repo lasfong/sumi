@@ -237,7 +237,7 @@ fn write_if_changed(path: &Path, bytes: &str) -> std::io::Result<()> {
 }
 
 const FTS5_CORPUS_STAMP_FILE: &str = ".fts5_corpus_stamp";
-const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v46_1";
+const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v46_2";
 
 fn embedded_pack_sha256() -> &'static str {
     static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -3147,7 +3147,27 @@ fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, String
     }
 }
 
+fn strip_leading_yaml_frontmatter(markdown: &str) -> &str {
+    let trimmed = markdown.trim_start_matches('\u{feff}');
+    let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    else {
+        return markdown;
+    };
+    let mut byte_offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        byte_offset += line.len();
+        let clean = line.trim_end_matches(['\r', '\n']);
+        if clean == "---" {
+            return &rest[byte_offset..];
+        }
+    }
+    markdown
+}
+
 fn split_markdown_sections(markdown: &str) -> Vec<(String, String)> {
+    let markdown = strip_leading_yaml_frontmatter(markdown);
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut current_heading = "Tổng quan".to_owned();
     let mut current_buf = String::new();

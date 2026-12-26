@@ -54,11 +54,11 @@ function solveSingleLane(
     return
   }
 
-  // Sort by `rawY` ascending; when nearly identical (`|Δy| < 0.25px`), higher priority orders first
-  // with deterministic `id` tie-break.
+  // Sort strictly by true `rawY` ascending so higher prices on Y-axis never invert below lower prices;
+  // only break exact identical-coordinate ties (`|Δy| <= 1e-6`) by higher semantic priority then `id`.
   const sorted = [...laneItems].sort((a, b) => {
     const dy = a.rawY - b.rawY
-    if (Math.abs(dy) >= 0.25) return dy
+    if (Math.abs(dy) > 1e-6) return dy
     if (b.priority !== a.priority) return b.priority - a.priority
     return a.id.localeCompare(b.id)
   })

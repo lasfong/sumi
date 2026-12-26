@@ -417,7 +417,8 @@ function resolveCoordinatedHorizontalPillY(params: {
   boundingHeight: number
 }): number {
   const { chart, yAxis, paneId, overlayId, rawY, boundingWidth, boundingHeight } = params
-  const minTopY = boundingWidth < 560 ? 38 : 22
+  const minTopY =
+    boundingWidth < 560 && boundingHeight >= 140 ? 56 : boundingWidth < 560 ? 38 : 22
   const maxBottomY = Math.max(minTopY, boundingHeight - 14)
   const fallbackClamped =
     boundingHeight > 60 ? Math.max(minTopY, Math.min(maxBottomY, rawY)) : rawY

@@ -81,7 +81,7 @@ const BLIND_REPLAY_SNAPSHOT: ReplaySnapshotResponse = {
 describe('Sumi Supercharts v4.5.1 — Subtractive Unslop Consolidation, 100% Full-Screen Multi-Session Sumi AI & Guide Parity', () => {
   it('renders TopHeader, BottomTradingDock, CompanionHomePanel, SumiAgentDrawer (drawer & fullscreen) and HelpAndGuideModal SSR-safely without window', () => {
     expect(typeof window).toBe('undefined')
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.1')
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.6')
 
     for (const uiMode of ['companion', 'pro', 'lab'] as const) {
       const headerHtml = renderSsrWithStorePatch(React.createElement(TopHeader), { uiMode })
@@ -160,7 +160,7 @@ describe('Sumi Supercharts v4.5.1 — Subtractive Unslop Consolidation, 100% Ful
     const paletteHtml = renderSsrWithStorePatch(React.createElement(CommandPaletteModal), {
       commandPaletteOpen: true,
     })
-    expect(paletteHtml).toContain('Sumi v4.5.1 Command Palette')
+    expect(paletteHtml).toContain('Sumi v4.6 Command Palette')
     const paletteSrc = fs.readFileSync(
       path.join(REPO_ROOT, 'ui/src/components/modals/CommandPaletteModal.tsx'),
       'utf8',
@@ -350,7 +350,7 @@ describe('Sumi Supercharts v4.5.1 — Subtractive Unslop Consolidation, 100% Ful
       interval: '1D',
       sessionKey: sessionB.sessionKey,
     })
-    expect(turnB.replyMarkdown).toContain('v4.5.1')
+    expect(turnB.replyMarkdown).toContain('v4.6')
     expect(turnB.replyMarkdown).toContain('🧭 Hôm Nay')
 
     const sessionsList = await api.agentListCompanionChatSessions(40)

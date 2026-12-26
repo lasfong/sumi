@@ -310,8 +310,8 @@ const SAMPLE_FORENSICS_V45: PersonalForensicsFullReportDto = {
 }
 
 describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Unified ⌘J Chat Box & <50ms Analytics', () => {
-  it('migrates legacy companion tabs cleanly and exposes workstation version v4.5.1', () => {
-    expect(SUMI_WORKSTATION_VERSION).toBe('v4.5.1')
+  it('migrates legacy companion tabs cleanly and exposes workstation version v4.6', () => {
+    expect(SUMI_WORKSTATION_VERSION).toBe('v4.6')
     expect(normalizeCompanionFocusCard('plan')).toBe('plan')
     expect(normalizeCompanionFocusCard('checklist')).toBe('plan')
     expect(normalizeCompanionFocusCard('portfolio')).toBe('portfolio')

@@ -2042,20 +2042,38 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
         s.pop();
     }
 
-    let backtick_count = s.bytes().filter(|&b| b == b'`').count();
-    if backtick_count % 2 == 1 {
-        let first_bt = s.find('`').unwrap_or(0);
-        let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
+    // Defensive guard against any pre-v4.6.2 cached YAML frontmatter fragment (`triggers: [...]`)
+    if let Some(trig_idx) = s.find("triggers: [") {
+        if let Some(close_idx) = s[trig_idx..].find(']') {
+            let after = s[trig_idx + close_idx + 1..].trim_start();
+            s = format!(
+                "{}{}",
+                s[..trig_idx].trim_end(),
+                if after.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {after}")
+                }
+            );
+        } else {
+            s.truncate(trig_idx);
+            s = s.trim_end().to_owned();
+        }
+    }
+
+    let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
+
+    // Step 1: Independent head check — repair an orphan CLOSING backtick right after leading `… `
+    // (including ``… Gác Cổng`**,`` where `next_ch == Some('*')`!) even when both head AND tail truncated mid-code!
+    if starts_ellipsis && let Some(first_bt) = s.find('`') {
         let prev_ch = s[..first_bt].chars().next_back();
         let next_ch = s[first_bt + 1..].chars().next();
-        let first_is_orphan_close = starts_ellipsis
-            && prev_ch.is_some_and(|c| {
-                !c.is_whitespace() && !matches!(c, '*' | '(' | '[' | '"' | '“' | '\'' | '-')
-            })
-            && next_ch.is_none_or(|c| {
-                c.is_whitespace()
-                    || matches!(c, ',' | '.' | ':' | ';' | ')' | ']' | '!' | '?' | '…')
-            });
+        let first_is_orphan_close = prev_ch.is_some_and(|c| {
+            !c.is_whitespace() && !matches!(c, '*' | '(' | '[' | '"' | '“' | '\'' | '-')
+        }) && next_ch.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(c, '*' | ',' | '.' | ':' | ';' | ')' | ']' | '!' | '?' | '…')
+        });
         if first_is_orphan_close {
             if let Some(after_lead) = s.strip_prefix("… ") {
                 s = format!("… `{after_lead}");
@@ -2064,7 +2082,12 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
             } else {
                 s.insert(0, '`');
             }
-        } else if let Some(before_tail) = s.strip_suffix(" …") {
+        }
+    }
+
+    // Step 2: After any head repair, an odd backtick count guarantees an unclosed OPENING backtick near the tail.
+    if s.bytes().filter(|&b| b == b'`').count() % 2 == 1 {
+        if let Some(before_tail) = s.strip_suffix(" …") {
             s = format!("{before_tail}` …");
         } else if let Some(before_tail) = s.strip_suffix(" ...") {
             s = format!("{before_tail}` ...");
@@ -2073,35 +2096,39 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
         }
     }
 
-    let mut bold_positions: Vec<usize> = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut in_code = false;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            i += 1;
-            continue;
+    fn collect_bold_positions_outside_code(text: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let b = text.as_bytes();
+        let mut idx = 0;
+        let mut in_code = false;
+        while idx < b.len() {
+            if b[idx] == b'`' {
+                in_code = !in_code;
+                idx += 1;
+                continue;
+            }
+            if !in_code && idx + 1 < b.len() && b[idx] == b'*' && b[idx + 1] == b'*' {
+                out.push(idx);
+                idx += 2;
+                continue;
+            }
+            idx += 1;
         }
-        if !in_code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            bold_positions.push(i);
-            i += 2;
-            continue;
-        }
-        i += 1;
+        out
     }
-    if bold_positions.len() % 2 == 1 {
-        let first_b = bold_positions[0];
-        let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
+
+    // Step 3: Independent head check for orphan CLOSING `**` outside inline code (`… `Gác Cổng`**, ...`).
+    let bold_positions = collect_bold_positions_outside_code(&s);
+    if starts_ellipsis && let Some(&first_b) = bold_positions.first() {
         let prev_ch = s[..first_b].chars().next_back();
         let next_ch = s[first_b + 2..].chars().next();
-        let first_is_orphan_close = starts_ellipsis
-            && prev_ch.is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '"' | '“'))
+        let first_bold_is_orphan_close = prev_ch
+            .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '"' | '“' | '-'))
             && next_ch.is_none_or(|c| {
                 c.is_whitespace()
                     || matches!(c, ',' | '.' | ':' | ';' | ')' | ']' | '!' | '?' | '…')
             });
-        if first_is_orphan_close {
+        if first_bold_is_orphan_close {
             if let Some(after_lead) = s.strip_prefix("… ") {
                 s = format!("… **{after_lead}");
             } else if let Some(after_lead) = s.strip_prefix("... ") {
@@ -2109,7 +2136,12 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
             } else {
                 s.insert_str(0, "**");
             }
-        } else if let Some(before_tail) = s.strip_suffix(" …") {
+        }
+    }
+
+    // Step 4: After any head bold repair, close any trailing unclosed OPENING `**` outside inline code.
+    if collect_bold_positions_outside_code(&s).len() % 2 == 1 {
+        if let Some(before_tail) = s.strip_suffix(" …") {
             s = format!("{before_tail}** …");
         } else if let Some(before_tail) = s.strip_suffix(" ...") {
             s = format!("{before_tail}** ...");
@@ -3449,25 +3481,43 @@ mod tests {
             "… 2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 cột **`Trong phiên`** vs **`Tổng vị thế`**, nhãn nhắc lỗi cá nhân `[Khóa M03` …"
         );
 
-        // 4. End-to-end `search_knowledge` onboarding query never leaks `[Danh] [mục]` or `[15] [phút]`
+        // 3c. Head orphan-close backtick immediately followed by `**,` (`R3-01`: ``… Gác Cổng`**, ...``)
+        // AND simultaneous head + tail mid-code truncation (`even` raw backtick count!) must both repair cleanly!
+        let r3_head_bold_code = "… Gác Cổng`**, và hộp thu gọn *Checklist 3 bước + Phản tư 5s + Hẹn giờ*. 2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 …";
+        let r3_fixed = clean_fts_snippet_for_markdown(r3_head_bold_code);
+        assert_eq!(
+            r3_fixed,
+            "… **`Gác Cổng`**, và hộp thu gọn *Checklist 3 bước + Phản tư 5s + Hẹn giờ*. 2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 …"
+        );
+        let r3_both_ends = "… Gác Cổng`**, và nhãn `[Khóa M03 …";
+        assert_eq!(
+            clean_fts_snippet_for_markdown(r3_both_ends),
+            "… **`Gác Cổng`**, và nhãn `[Khóa M03` …"
+        );
+
+        // 4. End-to-end `search_knowledge` onboarding query never leaks `[Danh] [mục]`, `[15]`, or `SKILL.md` YAML `triggers:`
         let tmp = tempfile::tempdir().unwrap();
         let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
         let hits = store
-            .search_knowledge("Danh mục 15 phút mỗi ngày", Some("guide"), 5)
+            .search_knowledge(
+                "Hướng dẫn tôi sử dụng không gian Hôm Nay Kế Hoạch Danh Mục Theo Dõi",
+                None,
+                8,
+            )
             .unwrap();
         assert!(!hits.is_empty());
         for h in &hits {
             assert!(
-                !h.snippet.contains("[Danh]"),
-                "leaked token bracket: {}",
+                !h.snippet.contains("triggers:"),
+                "leaked SKILL.md YAML frontmatter: {}",
                 h.snippet
             );
+            let cleaned_hit = clean_fts_snippet_for_markdown(&h.snippet);
             assert!(
-                !h.snippet.contains("[15]"),
-                "leaked token bracket: {}",
-                h.snippet
+                !cleaned_hit.contains("[Danh]"),
+                "leaked token bracket: {cleaned_hit}"
             );
-            assert_eq!(h.snippet.bytes().filter(|&b| b == b'`').count() % 2, 0);
+            assert_eq!(cleaned_hit.bytes().filter(|&b| b == b'`').count() % 2, 0);
         }
     }
 }

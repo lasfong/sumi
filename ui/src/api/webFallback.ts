@@ -3065,7 +3065,7 @@ export const webFallbackApi = {
           },
         ]
     const replyMarkdown = isOnboardingPrompt
-      ? `### 🧭 Hướng Dẫn Sử Dụng Sumi \`v4.5.1\` (\`15 Phút/Ngày\`)\n\n` +
+      ? `### 🧭 Hướng Dẫn Sử Dụng Sumi \`v4.6\` (\`15 Phút/Ngày\`)\n\n` +
         `- **Không gian \`🧭 Hôm Nay\`:** Nhìn \`Market Pulse Strip\` (\`VNINDEX · RVol\` + Hộp số \`0/2/4/6 Slot\`), viết & ghim \`📌 Kế hoạch mã\` ở thẻ **\`📋 Kế Hoạch\`**, rà 2 cột *Trong phiên / Tổng vị thế* ở **\`💼 Danh Mục\`**, và lướt **\`🔭 Theo Dõi & Cơ Hội\`** (\`🔔 Cần Chú Ý · ⭐ Watchlist · 🎯 Cơ Hội QMV\`).\n` +
         `- **Không gian \`📈 Phân Tích & Lọc Mã\`:** Bấm **1 nút phóng to chuẩn \`[⤢]\`** trên thanh Dock để mở \`100%\` chiều cao cho \`🛡️ Danh Mục & 141 Chiến Dịch\`, \`🔍 Bộ Lọc QMV\` hoặc \`🧭 Bản Đồ Ngành RRG\` (nhấp đúp dòng mã mở lại đồ thị).\n` +
         `- **Không gian \`🧪 Luyện Tập & Lab\` & \`🤖 Sumi AI Toàn Màn Hình\`:** Rèn phản xạ \`🥋 Dojo & Giả Lập T+2\`, và bấm \`[⤢]\` (\`⌘⇧J\` / \`Alt+C\`) mở **Sumi AI Toàn màn hình 100%** kèm cột trái \`🕘 Lịch sử Session\`!`
