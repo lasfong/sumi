@@ -32,15 +32,17 @@ function compactSumiV4FlowLegends(rawLegends: TooltipLegend[] | undefined): Tool
   const out: TooltipLegend[] = []
   for (const item of rawLegends) {
     const rawTitle = typeof item.title === 'string' ? item.title : item.title?.text ?? ''
-    if (rawTitle.startsWith('Trạng thái') || rawTitle.startsWith('Ưu tiên Slot')) {
+    if (
+      rawTitle.startsWith('Trạng thái') ||
+      rawTitle.startsWith('Ưu tiên Slot') ||
+      rawTitle.startsWith('RS20')
+    ) {
       continue
     }
     if (rawTitle.startsWith('TMC / TMA20')) {
       out.push({ ...item, title: 'TMC/TMA20: ' })
     } else if (rawTitle.startsWith('EM03 / MPICP')) {
       out.push({ ...item, title: 'EM03/MPICP: ' })
-    } else if (rawTitle.startsWith('RS20')) {
-      out.push({ ...item, title: 'RS20: ' })
     } else {
       out.push(item)
     }
@@ -191,31 +193,37 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
         features,
       } as unknown as IndicatorTooltipData
     },
-    draw: origDraw
-      ? (params) => {
-          if (isSubPaneSeries && params.bounding.height <= 26) {
-            return false
-          }
-          if (isSumiV4Flow) {
-            const rawWidth = params.bounding.width
-            const shiftToSecondRow = rawWidth < 1180
-            const adjWidth = shiftToSecondRow
-              ? Math.min(rawWidth, 879)
-              : Math.max(220, rawWidth - 116)
-            const shiftRightPx = shiftToSecondRow ? Math.max(0, rawWidth - adjWidth) : 0
-            const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow, shiftRightPx)
-            return origDraw({
-              ...params,
-              ctx: proxiedCtx,
-              bounding: {
-                ...params.bounding,
-                width: adjWidth,
-              },
-            })
-          }
-          return origDraw(params)
+    draw: (params) => {
+      if (params.indicator.visible === false) {
+        return true
+      }
+      if (isSubPaneSeries && params.bounding.height <= 26) {
+        return true
+      }
+      if (!origDraw) {
+        return false
+      }
+      if (isSumiV4Flow) {
+        const rawWidth = params.bounding.width
+        if (rawWidth < 500) {
+          return false
         }
-      : undefined,
+        const shiftToSecondRow = rawWidth < 920
+        const targetRightEdge = shiftToSecondRow ? rawWidth : Math.max(240, rawWidth - 118)
+        const adjWidth = Math.min(targetRightEdge, 879)
+        const shiftRightPx = Math.max(0, targetRightEdge - adjWidth)
+        const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow, shiftRightPx)
+        return origDraw({
+          ...params,
+          ctx: proxiedCtx,
+          bounding: {
+            ...params.bounding,
+            width: adjWidth,
+          },
+        })
+      }
+      return origDraw(params)
+    },
   }
 }
 

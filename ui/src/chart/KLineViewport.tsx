@@ -2106,6 +2106,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
     const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
     const fallbackGearboxRev = `${fallbackSlotGearbox.maxSlots}`
+    const liveContainerH =
+      containerRef.current?.clientHeight && containerRef.current.clientHeight > 40
+        ? containerRef.current.clientHeight
+        : containerHeightPx
+    const autoCompactSubPanes = isMultiPane && liveContainerH > 0 && liveContainerH < 245
 
     for (const spec of mountableIndicators) {
       const isSumiV4SigInd =
@@ -2155,10 +2160,17 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }) as unknown as IndicatorTooltipData,
           }
         : {}
+      const isSubCollapsedForRender =
+        !spec.isMain &&
+        (Boolean(spec.collapsed) ||
+          spec.visible === false ||
+          (autoCompactSubPanes && pane.maximizedPaneId !== `pane_${spec.id}`))
+      const effectiveKlineVisible = spec.visible !== false && !isSubCollapsedForRender
       const signature = JSON.stringify({
         name: spec.name,
         calcParams: spec.calcParams,
         visible: spec.visible,
+        effectiveVisible: effectiveKlineVisible,
         isMain: spec.isMain,
         styles: spec.styles ?? null,
         theme,
@@ -2177,7 +2189,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             name: spec.name,
             paneId: targetPaneId,
             calcParams: spec.calcParams,
-            visible: spec.visible,
+            visible: effectiveKlineVisible,
             extendData,
             styles: mergedStyles as Record<string, unknown>,
             ...builtinTooltipOverride,
@@ -2193,7 +2205,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           name: spec.name,
           paneId: existing.paneId,
           calcParams: spec.calcParams,
-          visible: spec.visible,
+          visible: effectiveKlineVisible,
           extendData,
           styles: mergedStyles as Record<string, unknown>,
           ...builtinTooltipOverride,
@@ -2206,14 +2218,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const mountedSubSpecs = mountableIndicators.filter(
       (ind) => !ind.isMain && activeMap.has(ind.id),
     )
-    const liveContainerH =
-      containerRef.current?.clientHeight && containerRef.current.clientHeight > 40
-        ? containerRef.current.clientHeight
-        : containerHeightPx
+    const budgetSpecs = autoCompactSubPanes
+      ? mountedSubSpecs.map((s) =>
+          pane.maximizedPaneId === `pane_${s.id}` ? s : { ...s, collapsed: true },
+        )
+      : mountedSubSpecs
     const budget = computeSubPaneHeightBudget({
       containerHeight: liveContainerH,
       isMultiPane,
-      subSpecs: mountedSubSpecs,
+      subSpecs: budgetSpecs,
     })
     const validMaxPaneId =
       pane.maximizedPaneId === 'candle_pane'
@@ -2234,7 +2247,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (!tracked) return
       const targetPaneId = tracked.paneId
       const entry = budget.heightsBySpecId.get(spec.id)
-      const isCollapsed = Boolean(spec.collapsed) || spec.visible === false
+      const isCollapsed =
+        Boolean(spec.collapsed) ||
+        spec.visible === false ||
+        (autoCompactSubPanes && validMaxPaneId !== targetPaneId)
       const isMax = validMaxPaneId === targetPaneId
       const order = (subIdx + 1) * 10
 
@@ -2246,6 +2262,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           state: 'maximize',
           dragEnabled: false,
         })
+        chart.overrideYAxis({
+          paneId: targetPaneId,
+          gap: { top: 0.22, bottom: 0.08 },
+          createTicks: ({ defaultTicks }) => defaultTicks,
+        })
+        const yDom =
+          typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
+        if (yDom) yDom.style.visibility = 'visible'
       } else if (isCollapsed) {
         chart.setPaneOptions({
           id: targetPaneId,
@@ -2255,6 +2279,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           state: 'minimize',
           dragEnabled: false,
         })
+        chart.overrideYAxis({
+          paneId: targetPaneId,
+          createTicks: () => [],
+        })
+        const yDom =
+          typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
+        if (yDom) yDom.style.visibility = 'hidden'
       } else {
         const normalH = entry?.heightPx ?? (isMultiPane ? 52 : 84)
         chart.setPaneOptions({
@@ -2265,6 +2296,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           state: 'normal',
           dragEnabled: true,
         })
+        chart.overrideYAxis({
+          paneId: targetPaneId,
+          gap: { top: normalH < 110 ? 0.34 : 0.26, bottom: 0.08 },
+          createTicks: ({ defaultTicks }) => defaultTicks,
+        })
+        const yDom =
+          typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
+        if (yDom) yDom.style.visibility = 'visible'
       }
     })
 
@@ -4680,8 +4719,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           )
         })()}
 
-        {/* Floating Drawing Toolbar (appears when a user drawing is selected, fixes BUG-008!) */}
-        {isActive && selectedDrawing && !replaySelectingCut && (
+        {/* Floating Drawing Toolbar (appears when a user drawing is selected, hidden when a sub-pane is maximized!) */}
+        {isActive &&
+          selectedDrawing &&
+          !replaySelectingCut &&
+          (!pane.maximizedPaneId || pane.maximizedPaneId === 'candle_pane') && (
           <FloatingDrawingToolbar
             selected={selectedDrawing}
             boundsRef={containerRef}
@@ -4886,10 +4928,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 : undefined
             }
           >
-            {!(
-              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
-              pane.ticker.startsWith('MÃ ẨN')
-            ) &&
+            {!isMultiPane &&
+              !(
+                (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+                pane.ticker.startsWith('MÃ ẨN')
+              ) &&
               isVietnamTicker(pane.ticker) &&
               !isSyntheticFormulaTicker(pane.ticker) &&
               ['1m', '5m', '15m', '30m', '1h', '4h', '1D'].includes(pane.interval) && (
@@ -4924,10 +4967,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
               )}
 
-            {!(
-              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
-              pane.ticker.startsWith('MÃ ẨN')
-            ) &&
+            {!isMultiPane &&
+              !(
+                (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+                pane.ticker.startsWith('MÃ ẨN')
+              ) &&
               !isSyntheticFormulaTicker(pane.ticker) && (
                 <button
                   type="button"

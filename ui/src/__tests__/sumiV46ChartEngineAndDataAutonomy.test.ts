@@ -774,4 +774,57 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     expect(quickStripBlindHtml).not.toContain('HOSE:FPT')
     expect(quickStripBlindHtml).not.toContain('@FPT')
   })
+
+  it('Group E — Indicator Presentation Adapter suppresses custom & built-in figure drawing when hidden (`visible === false`) or collapsed (`<= 26px`)', async () => {
+    const { wrapIndicatorPresentationAdapter } = await import('../chart/indicators/registerAll')
+    let customDrawCalls = 0
+    const mainWrapped = wrapIndicatorPresentationAdapter({
+      name: 'TEST_MAIN_CUSTOM',
+      series: 'price',
+      calc: () => [],
+      draw: () => {
+        customDrawCalls += 1
+        return false
+      },
+    })
+    // R2-01: `visible: false` on a custom-draw main indicator returns `true` (suppressing both custom draw & built-in figures)
+    expect(
+      mainWrapped.draw?.({
+        ctx: {} as CanvasRenderingContext2D,
+        chart: {} as never,
+        indicator: { visible: false } as never,
+        bounding: { width: 900, height: 320, left: 0, right: 900, top: 0, bottom: 320 },
+        xAxis: {} as never,
+        yAxis: {} as never,
+      }),
+    ).toBe(true)
+    expect(customDrawCalls).toBe(0)
+
+    // R2-02: `bounding.height <= 26` on a sub-pane indicator (even without `origDraw`) returns `true` (suppressing built-in figures in 22px strip)
+    const subFigureOnlyWrapped = wrapIndicatorPresentationAdapter({
+      name: 'TEST_SUB_FIGURES',
+      series: 'normal',
+      calc: () => [],
+    })
+    expect(
+      subFigureOnlyWrapped.draw?.({
+        ctx: {} as CanvasRenderingContext2D,
+        chart: {} as never,
+        indicator: { visible: true } as never,
+        bounding: { width: 900, height: 22, left: 0, right: 900, top: 0, bottom: 22 },
+        xAxis: {} as never,
+        yAxis: {} as never,
+      }),
+    ).toBe(true)
+    expect(
+      subFigureOnlyWrapped.draw?.({
+        ctx: {} as CanvasRenderingContext2D,
+        chart: {} as never,
+        indicator: { visible: true } as never,
+        bounding: { width: 900, height: 84, left: 0, right: 900, top: 0, bottom: 84 },
+        xAxis: {} as never,
+        yAxis: {} as never,
+      }),
+    ).toBe(false)
+  })
 })

@@ -1612,12 +1612,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const curActive = get().activeSlotId
     const visibleIds = get().panes.slice(0, visibleCount).map((p) => p.slotId)
     const nextActive = visibleIds.includes(curActive) ? curActive : (visibleIds[0] ?? 'pane-0')
-    set({
+    const isTwoRowGrid = gridLayout === '2h' || gridLayout === '3' || gridLayout === '4'
+    const compactScreen = typeof window !== 'undefined' ? window.innerHeight < 920 : false
+    set((s) => ({
       gridLayout,
       activeSlotId: nextActive,
       bottomDockMaximized: false,
       bottomDockFullTableMode: false,
-    })
+      bottomDockOpen: isTwoRowGrid && compactScreen ? false : s.bottomDockOpen,
+    }))
     schedulePersistSettings(get())
   },
 

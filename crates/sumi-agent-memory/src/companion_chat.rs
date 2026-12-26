@@ -2045,10 +2045,18 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
     let backtick_count = s.bytes().filter(|&b| b == b'`').count();
     if backtick_count % 2 == 1 {
         let first_bt = s.find('`').unwrap_or(0);
-        let last_bt = s.rfind('`').unwrap_or(0);
         let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
-        let ends_ellipsis = s.ends_with('…') || s.ends_with("...");
-        if starts_ellipsis && (!ends_ellipsis || first_bt < s.len().saturating_sub(last_bt)) {
+        let prev_ch = s[..first_bt].chars().next_back();
+        let next_ch = s[first_bt + 1..].chars().next();
+        let first_is_orphan_close = starts_ellipsis
+            && prev_ch.is_some_and(|c| {
+                !c.is_whitespace() && !matches!(c, '*' | '(' | '[' | '"' | '“' | '\'' | '-')
+            })
+            && next_ch.is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(c, ',' | '.' | ':' | ';' | ')' | ']' | '!' | '?' | '…')
+            });
+        if first_is_orphan_close {
             if let Some(after_lead) = s.strip_prefix("… ") {
                 s = format!("… `{after_lead}");
             } else if let Some(after_lead) = s.strip_prefix("... ") {
@@ -2084,10 +2092,16 @@ pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
     }
     if bold_positions.len() % 2 == 1 {
         let first_b = bold_positions[0];
-        let last_b = *bold_positions.last().unwrap();
         let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
-        let ends_ellipsis = s.ends_with('…') || s.ends_with("...");
-        if starts_ellipsis && (!ends_ellipsis || first_b < s.len().saturating_sub(last_b)) {
+        let prev_ch = s[..first_b].chars().next_back();
+        let next_ch = s[first_b + 2..].chars().next();
+        let first_is_orphan_close = starts_ellipsis
+            && prev_ch.is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '"' | '“'))
+            && next_ch.is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(c, ',' | '.' | ':' | ';' | ')' | ']' | '!' | '?' | '…')
+            });
+        if first_is_orphan_close {
             if let Some(after_lead) = s.strip_prefix("… ") {
                 s = format!("… **{after_lead}");
             } else if let Some(after_lead) = s.strip_prefix("... ") {
@@ -3425,6 +3439,15 @@ mod tests {
         let head_fixed = clean_fts_snippet_for_markdown(head_trunc);
         assert_eq!(head_fixed.bytes().filter(|&b| b == b'`').count() % 2, 0);
         assert_eq!(head_fixed, "… **`15 Phút/Ngày`)** giúp tiết kiệm thời gian");
+
+        // 3b. Dual-ellipsis (`… ... …`) with valid opening `**`+backtick near start and truncated `[Khóa M03 …` at tail
+        // must close at the tail (`R2-06`) instead of inverting backtick polarity across the entire snippet!
+        let dual_ellipsis = "… 2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 cột **`Trong phiên`** vs **`Tổng vị thế`**, nhãn nhắc lỗi cá nhân `[Khóa M03 …";
+        let dual_fixed = clean_fts_snippet_for_markdown(dual_ellipsis);
+        assert_eq!(
+            dual_fixed,
+            "… 2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 cột **`Trong phiên`** vs **`Tổng vị thế`**, nhãn nhắc lỗi cá nhân `[Khóa M03` …"
+        );
 
         // 4. End-to-end `search_knowledge` onboarding query never leaks `[Danh] [mục]` or `[15] [phút]`
         let tmp = tempfile::tempdir().unwrap();
