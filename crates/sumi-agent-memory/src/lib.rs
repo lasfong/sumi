@@ -45,7 +45,7 @@ pub const EMBEDDED_GUIDE_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "guide_02",
-        "2. Bản Đồ Đồng Hành vs. Chuyên Sâu",
+        "2. Bản Đồ 3 Không Gian & Sumi AI",
         include_str!("../../../agent_pack/guides/guide_02_companion_vs_pro_map.md"),
     ),
     (
@@ -55,7 +55,7 @@ pub const EMBEDDED_GUIDE_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "guide_04",
-        "4. Danh Mục Thật & Gương Sai Lầm 2021–2026",
+        "4. Danh Mục Thật & Giải Phẫu 141 Chiến Dịch",
         include_str!("../../../agent_pack/guides/guide_04_real_portfolio_and_mistake_mirror.md"),
     ),
     (
@@ -237,7 +237,7 @@ fn write_if_changed(path: &Path, bytes: &str) -> std::io::Result<()> {
 }
 
 const FTS5_CORPUS_STAMP_FILE: &str = ".fts5_corpus_stamp";
-const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v433_2";
+const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v451_1";
 
 fn embedded_pack_sha256() -> &'static str {
     static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -636,6 +636,7 @@ impl SumiAgentMemoryStore {
             "personal_forensics_cache",
             "companion_routine_prefs",
             "companion_chat_messages",
+            "companion_chat_sessions",
             "agent_turn_checkpoints",
             "wfo_validation_runs",
             "forward_shadow_scorecard",
@@ -1373,7 +1374,8 @@ impl SumiAgentMemoryStore {
             let mut stmt = conn.prepare(
                 "SELECT message_id, session_key, role, COALESCE(symbol_context, ''), trading_date, content_markdown
                  FROM companion_chat_messages
-                 WHERE trading_date <= ?1
+                 WHERE session_key GLOB 'copilot:*'
+                   AND trading_date <= ?1
                    AND created_at_ms <= ?2
                    AND length(trim(content_markdown)) > 0
                  ORDER BY trading_date DESC, created_at_ms DESC
@@ -2535,21 +2537,65 @@ impl SumiAgentMemoryStore {
         Ok(merged)
     }
 
-    /// Exports up to `limit` (`<= 60`) recent `Sumi AI` companion chat messages with sensitive lines
-    /// scrubbed so conversational continuity carries across `Mac <-> Windows PC` with `0` secret risk.
+    /// Exports up to `limit` (`<= 60`) recent `Sumi AI` companion chat messages across all
+    /// non-blind `copilot:*` sessions (`ORDER BY created_at_ms DESC`, reversed to ascending order)
+    /// with sensitive lines scrubbed so multi-session conversational continuity carries across
+    /// `Mac <-> Windows PC` with `0` secret risk and `0` wire schema breakage.
     pub fn export_recent_companion_chat_for_sync(
         &self,
         limit: usize,
     ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
-        let cap = limit.clamp(1, 60);
-        let mut msgs = self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), cap)?;
-        for m in &mut msgs {
+        let cap = limit.clamp(1, 60) as i64;
+        let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_messages")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT message_id, session_key, role, symbol_context, trading_date,
+                    content_markdown, engine_source, intent_code, action_chips_json,
+                    agent_action_chips_json, referenced_skills_json, created_at_ms
+             FROM (
+                 SELECT * FROM companion_chat_messages
+                 WHERE session_key GLOB 'copilot:*'
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?1
+             )
+             ORDER BY created_at_ms ASC, message_id ASC",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            let chips_raw: String = r.get(8)?;
+            let agent_chips_raw: String = r.get(9)?;
+            let skills_raw: String = r.get(10)?;
+            Ok(CompanionChatMessageDto {
+                message_id: r.get(0)?,
+                session_key: r.get(1)?,
+                role: r.get(2)?,
+                symbol_context: r.get(3)?,
+                trading_date: r.get(4)?,
+                content_markdown: r.get(5)?,
+                engine_source: r.get(6)?,
+                intent_code: r.get(7)?,
+                action_chips: serde_json::from_str(&chips_raw).unwrap_or_default(),
+                agent_action_chips: serde_json::from_str(&agent_chips_raw).unwrap_or_default(),
+                referenced_skills: serde_json::from_str(&skills_raw).unwrap_or_default(),
+                created_at_ms: r.get(11)?,
+            })
+        })?;
+        let mut msgs = Vec::new();
+        for row in rows {
+            let mut m = row?;
+            if !crate::companion_chat::is_valid_copilot_session_key(&m.session_key) {
+                continue;
+            }
             m.content_markdown = sanitize_companion_chat_text_for_sync(&m.content_markdown);
+            msgs.push(m);
         }
         Ok(msgs)
     }
 
-    /// Merges incoming `recent_companion_chat` messages idempotently by `message_id` (`<= 60`).
+    /// Merges incoming `recent_companion_chat` messages idempotently by `message_id` (`<= 60`),
+    /// preserving valid `copilot:*` `session_key` threads and reconstructing missing session rows
+    /// in `companion_chat_sessions` (`INSERT OR IGNORE`).
     pub fn merge_recent_companion_chat_for_sync(
         &self,
         messages: &[CompanionChatMessageDto],
@@ -2558,11 +2604,21 @@ impl SumiAgentMemoryStore {
             return Ok(0);
         }
         let conn = self.connect()?;
+        let has_sessions = sqlite_table_exists(&conn, "companion_chat_sessions")?;
         let mut merged = 0usize;
         for msg in messages.iter().take(60) {
             if msg.message_id.trim().is_empty() {
                 continue;
             }
+            if msg
+                .session_key
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("blind:")
+            {
+                continue;
+            }
+            let sk = crate::companion_chat::normalize_companion_session_key(Some(&msg.session_key));
             let clean_content = sanitize_companion_chat_text_for_sync(&msg.content_markdown);
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO companion_chat_messages (
@@ -2572,11 +2628,11 @@ impl SumiAgentMemoryStore {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     msg.message_id.trim(),
-                    COMPANION_DAILY_SESSION_KEY,
+                    &sk,
                     msg.role.trim(),
                     msg.symbol_context,
                     msg.trading_date.trim(),
-                    clean_content,
+                    &clean_content,
                     msg.engine_source.trim(),
                     msg.intent_code,
                     serde_json::to_string(&msg.action_chips)?,
@@ -2585,6 +2641,53 @@ impl SumiAgentMemoryStore {
                     msg.created_at_ms,
                 ],
             )?;
+            if has_sessions {
+                let fallback_title = if sk == COMPANION_DAILY_SESSION_KEY {
+                    crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI
+                } else {
+                    crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
+                };
+                let derived_title = if msg.role.trim() == "user" {
+                    crate::companion_chat::derive_companion_session_title_or(
+                        &clean_content,
+                        fallback_title,
+                    )
+                } else {
+                    fallback_title.to_owned()
+                };
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO companion_chat_sessions (
+                        session_key, title, pinned, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, 0, ?3, ?3)",
+                    params![&sk, &derived_title, msg.created_at_ms],
+                );
+                if msg.role.trim() == "user" && !clean_content.trim().is_empty() {
+                    let _ = conn.execute(
+                        "UPDATE companion_chat_sessions
+                         SET title = CASE
+                                 WHEN TRIM(title) = '' OR title = ?4 THEN ?2
+                                 ELSE title
+                             END,
+                             created_at_ms = MIN(created_at_ms, ?3),
+                             updated_at_ms = MAX(updated_at_ms, ?3)
+                         WHERE session_key = ?1",
+                        params![
+                            &sk,
+                            &derived_title,
+                            msg.created_at_ms,
+                            crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI,
+                        ],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE companion_chat_sessions
+                         SET created_at_ms = MIN(created_at_ms, ?2),
+                             updated_at_ms = MAX(updated_at_ms, ?2)
+                         WHERE session_key = ?1",
+                        params![&sk, msg.created_at_ms],
+                    );
+                }
+            }
             merged += inserted;
         }
         Ok(merged)

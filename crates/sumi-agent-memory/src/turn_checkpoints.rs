@@ -250,6 +250,7 @@ impl SumiAgentMemoryStore {
 
         let mut reconciled = Vec::new();
         let has_chat_tbl = sqlite_table_exists(&tx, "companion_chat_messages")?;
+        let has_sessions_tbl = sqlite_table_exists(&tx, "companion_chat_sessions")?;
 
         for mut rec in candidates {
             if active_turn_ids.is_some_and(|set| set.contains(&rec.turn_id)) {
@@ -273,10 +274,15 @@ impl SumiAgentMemoryStore {
             rec.interrupt_reason = Some("sleep_or_restart_reconciled".to_owned());
             rec.updated_at_ms = now_ms;
 
-            if has_chat_tbl && rec.session_key == COMPANION_DAILY_SESSION_KEY {
+            if has_chat_tbl && crate::companion_chat::is_valid_copilot_session_key(&rec.session_key)
+            {
                 let u_msg_id = format!("msg_u_chk_{}", rec.turn_id);
                 let a_msg_id = format!("msg_a_chk_{}", rec.turn_id);
                 let sym_opt = (!rec.symbol.trim().is_empty()).then(|| rec.symbol.clone());
+                let assistant_ts_ms = rec
+                    .started_at_ms
+                    .saturating_add(1)
+                    .max(Uuid::nil().as_u128() as i64);
                 if !rec.user_prompt_clean.trim().is_empty() {
                     tx.execute(
                         "INSERT OR IGNORE INTO companion_chat_messages
@@ -286,7 +292,7 @@ impl SumiAgentMemoryStore {
                          VALUES (?1, ?2, 'user', ?3, ?4, ?5, 'human', NULL, '[]', '[]', '[]', ?6)",
                         params![
                             u_msg_id,
-                            COMPANION_DAILY_SESSION_KEY,
+                            &rec.session_key,
                             sym_opt,
                             rec.as_of_date,
                             rec.user_prompt_clean,
@@ -310,15 +316,46 @@ impl SumiAgentMemoryStore {
                      VALUES (?1, ?2, 'assistant', ?3, ?4, ?5, 'turn_checkpoint_recovery', NULL, '[]', '[]', '[]', ?6)",
                     params![
                         a_msg_id,
-                        COMPANION_DAILY_SESSION_KEY,
+                        &rec.session_key,
                         sym_opt,
                         rec.as_of_date,
                         assistant_body,
-                        rec.started_at_ms
-                            .saturating_add(1)
-                            .max(Uuid::nil().as_u128() as i64)
+                        assistant_ts_ms
                     ],
                 )?;
+
+                if has_sessions_tbl {
+                    let fallback_title = if rec.session_key == COMPANION_DAILY_SESSION_KEY {
+                        crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI
+                    } else {
+                        crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
+                    };
+                    let derived_title = crate::companion_chat::derive_companion_session_title_or(
+                        &rec.user_prompt_clean,
+                        fallback_title,
+                    );
+                    tx.execute(
+                        "INSERT INTO companion_chat_sessions (
+                            session_key, title, pinned, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, 0, ?3, ?4)
+                         ON CONFLICT(session_key) DO UPDATE SET
+                             title = CASE
+                                 WHEN TRIM(companion_chat_sessions.title) = ''
+                                   OR companion_chat_sessions.title = ?5
+                                 THEN excluded.title
+                                 ELSE companion_chat_sessions.title
+                             END,
+                             created_at_ms = MIN(companion_chat_sessions.created_at_ms, excluded.created_at_ms),
+                             updated_at_ms = MAX(companion_chat_sessions.updated_at_ms, excluded.updated_at_ms)",
+                        params![
+                            &rec.session_key,
+                            &derived_title,
+                            rec.started_at_ms,
+                            assistant_ts_ms,
+                            crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI,
+                        ],
+                    )?;
+                }
             }
 
             reconciled.push(rec);
@@ -386,6 +423,89 @@ mod tests {
         assert_eq!(
             live_chk.status, "in_flight",
             "270s live turn in RAM must NEVER be cut by 180s orphan reconciliation!"
+        );
+    }
+
+    #[test]
+    fn v451_reconciles_interrupted_turn_checkpoint_into_custom_copilot_thread_and_skips_blind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        let thread = store
+            .create_companion_chat_session(None, 2_000_000)
+            .unwrap();
+        store
+            .begin_turn_checkpoint_with_boot_id(
+                "turn_thread_crashed",
+                &thread.session_key,
+                "HOSE:HPG",
+                "2026-12-26",
+                "Phân tích cấu trúc Flip-Zone của HPG phiên hôm nay",
+                2_000_100,
+                "boot-old-crashed",
+            )
+            .unwrap();
+        store
+            .update_turn_checkpoint_partial(
+                "turn_thread_crashed",
+                "HPG đang giữ vững nền Flip-Zone 26,800đ với VPA tiết cung...",
+                2_000_500,
+            )
+            .unwrap();
+
+        // Blind session checkpoint (if ever written) must NEVER leak into `companion_chat_messages`
+        store
+            .begin_turn_checkpoint_with_boot_id(
+                "turn_blind_crashed",
+                "blind:MA_AN_02",
+                "MÃ ẨN #2",
+                "2026-12-26",
+                "Phân tích mã ẩn",
+                2_000_200,
+                "boot-old-crashed",
+            )
+            .unwrap();
+
+        let reconciled = store
+            .reconcile_orphaned_in_flight_turns_with_context(
+                180_000,
+                2_001_000,
+                Some(current_sumi_boot_instance_id()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(reconciled.len(), 2);
+
+        let msgs = store
+            .list_companion_chat_messages(Some(&thread.session_key), 20)
+            .unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "Interrupted turn in custom copilot:thread_* must recover both user prompt and partial stream!"
+        );
+        assert_eq!(msgs[0].role, "user");
+        assert!(msgs[0].content_markdown.contains("Flip-Zone của HPG"));
+        assert_eq!(msgs[1].role, "assistant");
+        assert!(msgs[1].content_markdown.contains("26,800đ"));
+        assert!(msgs[1].content_markdown.contains(INTERRUPTED_TURN_NOTE_VI));
+
+        let sessions = store.list_companion_chat_sessions(20).unwrap();
+        let found = sessions
+            .iter()
+            .find(|s| s.session_key == thread.session_key)
+            .expect("custom thread present");
+        assert_eq!(found.message_count, 2);
+        assert!(
+            found.title.contains("Flip-Zone của HPG"),
+            "Placeholder title must auto-upgrade from recovered user prompt, got: {}",
+            found.title
+        );
+        assert!(
+            sessions
+                .iter()
+                .all(|s| !s.session_key.starts_with("blind:")),
+            "Blind checkpoint must never appear in session list"
         );
     }
 }

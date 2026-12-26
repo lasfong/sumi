@@ -1,29 +1,35 @@
-# Cẩm Nang 2: Bản Đồ 3 Không Gian Làm Việc Của Sumi v4.4.0 (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)
+# Cẩm Nang 2: Bản Đồ 3 Không Gian Làm Việc & Khung Hội Thoại `Sumi AI` 3 Nấc (`Sumi v4.5.1`)
 
-Từ phiên bản **`Sumi v4.4.0`**, toàn bộ ứng dụng được quy hoạch thành **3 Không Gian Độc Lập** theo đúng luồng tư duy thực tế của nhà giao dịch để màn hình tiền thật luôn sạch gọn 100%, không bao giờ bị lẫn với các công cụ thử nghiệm:
+Toàn bộ **`Sumi v4.5.1`** được quy hoạch thành **3 Không Gian Độc Lập** trên thanh tiêu đề cùng **Trợ Lý `Sumi AI` Đa Phiên 3 Nấc** dùng chung xuyên suốt, tuân thủ nguyên tắc *1 hành động = 1 nút chuẩn duy nhất*, không có nút thừa gây rối mắt:
 
 ## 1. Không Gian 1: `🧭 Hôm Nay` (Mặc định — Bàn điều hành tiền thật 15 phút/ngày)
-- **Cụm 3 Thẻ Điều Hành Bên Trái:**
-  1. **`📋 Kế Hoạch` (Mở mặc định):** Hiển thị Đèn giao thông Pha thị trường & Hộp số đi vốn (`0 / 2 / 4 / 6 Slot × 12.5% NAV`), Kịch bản Chiến lược Tuần từ Yumeko (hoặc *Tờ Việc Cần Làm Hôm Nay* trung thực), nút trung tâm **`🎯 Lập Kế Hoạch Lệnh & Kiểm Tra Gác Cổng`**, và thanh thu gọn *Checklist 3 bước + Phản tư 5s + Hẹn giờ tự nhiên*.
-  2. **`🛡️ Danh Mục Thật`:** Toàn bộ cổ phiếu & tiền mặt thật (Read-Only), phân 4 tầng hành động QMV kèm nút **`🎯 Lập lệnh`** ngay trên từng mã.
-  3. **`🪞 Kỷ Luật & Sai Lầm`:** Giải phẫu 6 năm lịch sử khớp lệnh (`2021–2026`), chỉ rõ Top 3 tật xấu làm rò rỉ tiền và nút **`🥋 Dojo`** đưa thẳng sang phòng tập mù để sửa lỗi.
-- **Trợ Lý Hội Thoại `Sumi AI` Thuần Khiết:** Khung trò chuyện 100% tập trung vào hội thoại tiếng Việt tự nhiên và các nút hành động 1 chạm (đã gỡ bỏ toàn bộ các tab nghiên cứu khỏi khung chat).
-- **1 Biểu Đồ Sạch Duy Nhất Bên Phải:** Tự động kẻ đường Giá vốn thật, Stop-Loss Keylevel và ghim mũi tên `MUA THẬT / BÁN THẬT`.
+- **Cột Trái (`100%` chiều cao tác chiến):**
+  - **`Market Pulse Strip` ghim trên đỉnh:** Chỉ số `VNINDEX ±điểm (±%) · RVol` và Hộp số đi vốn `0 / 2 / 4 / 6 Slot × 12.5% NAV`.
+  - **3 Thẻ Tác Chiến Gọn Sạch:**
+    1. **`📋 Kế Hoạch` (Mở mặc định):** Kịch bản Tuần `WeeklyScenarioPlanV1` niêm phong `SHA-256` (hoặc *Tờ Việc Cần Làm Hôm Nay*), ô viết **`📌 Ghi chú kế hoạch theo mã`** đồng bộ đa máy, nút **`🎯 Lập Kế Hoạch Lệnh & Kiểm Tra Gác Cổng`**, và hộp thu gọn *Checklist 3 bước + Phản tư 5s + Hẹn giờ*.
+    2. **`💼 Danh Mục`:** Hiển thị `Δ Hôm nay` của toàn danh mục cùng 2 cột **`Trong phiên`** vs **`Tổng vị thế`**, nhãn nhắc lỗi cá nhân `[Khóa M03] / [Tránh M0x]` và nút **`🎯 Lập lệnh`** trên từng mã.
+    3. **`🔭 Theo Dõi & Cơ Hội`:** Gồm 3 mục 1 chạm **`🔔 Cần Chú Ý`** (cảnh báo nổ + mã sát SL `< 2%` + mã kế hoạch trong `±1.5%` mốc kích hoạt) · **`⭐ Watchlist`** · **`🎯 Cơ Hội QMV` (`< 5ms`)**.
+  - **Thanh Hỏi Nhanh `Sumi AI` (`40px`) dưới đáy cột trái:** Gõ câu hỏi `Enter` hoặc bấm mở khung chat ngay lập tức.
+- **Cột Phải (Biểu đồ nến sạch):** Tự động ghim pill **`📌 Kế hoạch @MÃ`** (sửa nhanh tại chỗ), vạch nét đứt **`🎯 Mốc Kế Hoạch`**, đường `💼 Giá vốn thật`, `🛡️ Stop-Loss Keylevel` và mũi tên `MUA / BÁN` lịch sử. Bấm nút icon **`[⤢]` (`Alt+Z`)** trên thanh đầu để mở `Zen Chart` 100% biểu đồ (kèm pill nổi *Thoát Zen Chart* ngay góc trái biểu đồ).
 
-## 2. Không Gian 2: `📈 Phân Tích & Lọc Mã` (Supercharts & Tầm soát thực chiến)
-- **Thanh trên cùng:** Đa biểu đồ (`1–4` ô), `41` chỉ báo, nút trực diện **`🎯 Lập Lệnh`** và trung tâm **`🗄️ Dữ Liệu & Sao Lưu`** (bảng minh bạch 4 nguồn dữ liệu + sao lưu/khôi phục 1 chạm).
-- **Khung dưới đáy (`BottomTradingDock` tinh gọn 3 tab tiền thật):**
-  1. **`🛡️ Danh Mục & 141 Chiến Dịch`** (Bảng hiệu suất từng năm `2021..2026` & bộ lọc `M01..M10`).
-  2. **`🔍 Bộ Lọc QMV`** (Tầm soát Phễu 2 Bước Sumi v4 + Pháp y BCTC 59 cột).
-  3. **`🧭 Bản Đồ Ngành RRG`** (Độ rộng thị trường & vòng xoay 19 ngành).
-  *(Tab thứ 4 `📝 Sổ Lệnh Tập Replay T+2` chỉ tự xuất hiện khi bạn đang bật chế độ tua nến Replay).*
+## 2. Không Gian 2: `📈 Phân Tích & Lọc Mã` (Supercharts & Phân tích toàn khung)
+- **Thanh trên cùng & Biểu đồ:** Đa biểu đồ (`1–4` ô), `41` chỉ báo, `43` công cụ vẽ, dải ngữ cảnh `Top-Down Yumeko (KT01)`, nút **`🎯 Lập Lệnh`** và hộp **`🗄️ Dữ Liệu & Sao Lưu`**.
+- **Khung Phân Tích Dưới Đáy (`BottomTradingDock` — 3 tab tiền thật + 1 nút phóng to chuẩn `[⤢]`):**
+  1. **`🛡️ Danh Mục & 141 Chiến Dịch`:** Bảng hiệu suất từng năm `2021..2026`, giải phẫu `M01..M10` và toàn bộ `141` chiến dịch lịch sử.
+  2. **`🔍 Bộ Lọc QMV` (`< 100ms`):** Mặc định thông minh `★ Mặc định QMV` (`PIT DT1+DT2 · KL20 >= 50k · Ẩn Bo cung · Không được chết · Tầng 1 Native BB`), tự nhớ bộ lọc cuối và có nút 1 chạm `[🌐 Toàn sàn 1,500 mã]`.
+  3. **`🧭 Bản Đồ Ngành RRG` (`< 50ms`):** Vòng xoay dòng tiền 19 ngành ICB mặc định trên rổ chất lượng `★ PIT DT1+DT2`.
+  - **Mẹo phóng to `100%` chiều cao:** Bấm nút icon **`[⤢]`** góc phải thanh Dock để ẩn tạm đồ thị, dành trọn `100%` màn hình đọc bảng lọc hoặc bản đồ RRG; nhấp đúp dòng mã bất kỳ (hoặc bấm **`📍 Chart`** / **`[⤡]`**) để mở lại đồ thị ngay!
 
-## 3. Không Gian 3: `🧪 Luyện Tập & Lab` (Phòng rèn phản xạ & Kiểm định định lượng)
-Quy tụ gọn gàng 6 công cụ chuyên sâu kèm giải thích tiếng Việt bình dân 1 dòng:
-- **Nhóm A — Dojo & Tập Lệnh:** `🥋 Phòng Tập Mù Dojo & Giả Lập T+2` · `⚔️ Đối Chiếu Lệnh Thật vs Máy (So Găng)`.
-- **Nhóm B — Quant & AI Lab:** `🔬 Kiểm Định Chiến Lược (WFO/MC)` · `🏛️ Đài Khảo Nghiệm 16 Năm` · `📜 Sổ Tiền Kiểm SHA-256` · `🧬 Phòng Lab Huấn Luyện AI (Tự Dojo & Skills WFO)`.
+## 3. Không Gian 3: `🧪 Luyện Tập & Lab` (6 Công cụ rèn phản xạ & Kiểm định định lượng)
+- **Nhóm A — Dojo & Tập Lệnh:** `🥋 Dojo & Giả Lập T+2` (`0%` lộ mã/lịch sử chat tiền thật) · `⚔️ So Găng Thật vs Máy`.
+- **Nhóm B — Quant & AI Lab:** `🔬 Kiểm Định WFO/MC` · `🏛️ Khảo Nghiệm 16 Năm` · `📜 Sổ Tiền Kiểm SHA-256` · `🧬 Phòng Lab AI`.
 
-## 4. Ba Phím Tắt Duy Nhất Đáng Nhớ
-- **`F1`**: Mở Cẩm nang hướng dẫn sử dụng 5 tập bất cứ lúc nào.
-- **`⌘K`** (`Ctrl+K`): Tìm nhanh mã chứng khoán hoặc nhảy thẳng tới bất kỳ công cụ nào trong cả 3 không gian.
-- **`⌘J`** (`Ctrl+J`): Bật/tắt nhanh ngăn hội thoại `Sumi AI` khi đang ở không gian `📈 Phân Tích & Lọc Mã`.
+## 4. Không Gian Hội Thoại `Sumi AI` 3 Nấc & Đa Phiên (`Multi-Session`)
+Chỉ có **1 nút `[🤖 Sumi AI]` duy nhất** ở góc phải thanh trên cùng, hỗ trợ 3 nấc mượt mà:
+1. **Thanh hỏi nhanh `40px`** dưới đáy cột trái `🧭 Hôm Nay`.
+2. **Ngăn kéo cạnh (`⌘J` / `Ctrl+J`):** Rộng `300..760px`, trên thanh đầu có **`[🕘 Lịch sử ▾]`** chuyển nhanh phiên cũ, **`[+ Mới]`** tạo phiên sạch mà không mất phiên cũ, và **`[📖 Hướng dẫn]`** mở 4 thẻ hướng dẫn thực hành 1 chạm.
+3. **Không gian Chat AI Toàn Màn Hình `100%` (`⌘⇧J` / `Alt+C` / nút `[⤢]`):** Che toàn bộ đồ thị phía sau, mở **Cột trái `248px`** quản lý **`[+ Cuộc trò chuyện mới]`**, tìm kiếm không dấu, đổi tên/xóa riêng từng **`🕘 Lịch sử Session`** và **`📖 Cẩm Nang Sumi`**, cùng **Cột đọc trung tâm `768px`** thoáng rộng.
+
+## 5. Bảng Phím Tắt Tốc Độ Cao
+- **`F1`**: Mở sách Cẩm nang 5 tập · **`⌘K`** (`Ctrl+K`): Bảng lệnh & tìm mã nhanh.
+- **`⌘J`** (`Ctrl+J`): Mở/đóng ngăn `Sumi AI` · **`⌘⇧J`** / **`Alt+C`**: Bật/tắt **`Sumi AI` Toàn màn hình `100%`** · **`Alt+Z`**: Bật/tắt `Zen Chart`.

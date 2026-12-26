@@ -12,6 +12,10 @@ use crate::routine_scheduler::{fold_vn_ascii, utc_ms_to_ict_datetime};
 use crate::{MemoryResult, SumiAgentMemoryStore, sqlite_table_exists};
 
 pub const COMPANION_DAILY_SESSION_KEY: &str = "copilot:daily_companion";
+pub const DEFAULT_NEW_SESSION_TITLE_VI: &str = "Cuộc trò chuyện mới";
+pub const DEFAULT_DAILY_SESSION_TITLE_VI: &str = "Phiên đồng hành chính";
+pub const MAX_SESSION_TITLE_CHARS: usize = 56;
+pub const MAX_SESSION_PREVIEW_CHARS: usize = 90;
 pub const MAX_RECENT_COMPANION_DIALOGUE_MESSAGES: usize = 6;
 pub const MAX_RECENT_COMPANION_DIALOGUE_BYTES: usize = 2_400;
 
@@ -69,6 +73,20 @@ pub struct CompanionChatMessageDto {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionChatSessionSummaryDto {
+    pub session_key: String,
+    pub title: String,
+    pub last_symbol_context: Option<String>,
+    pub last_trading_date: Option<String>,
+    pub preview_snippet: String,
+    pub message_count: usize,
+    pub pinned: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct RoutedCompanionOutcome {
     pub intent: CompanionIntentKind,
@@ -95,7 +113,90 @@ pub(crate) const COMPANION_CHAT_DDL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_companion_chat_session_time
         ON companion_chat_messages(session_key, created_at_ms ASC);
+
+    CREATE TABLE IF NOT EXISTS companion_chat_sessions (
+        session_key             TEXT PRIMARY KEY,
+        title                   TEXT NOT NULL,
+        pinned                  INTEGER NOT NULL DEFAULT 0,
+        created_at_ms           INTEGER NOT NULL,
+        updated_at_ms           INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_companion_chat_sessions_updated
+        ON companion_chat_sessions(pinned DESC, updated_at_ms DESC);
 ";
+
+/// Normalizes an optional `session_key` into a safe non-blind `"copilot:*"` thread key,
+/// rejecting `"blind:*"`, control/whitespace characters, or oversized keys and falling back to
+/// [`COMPANION_DAILY_SESSION_KEY`].
+#[must_use]
+pub fn normalize_companion_session_key(session_key: Option<&str>) -> String {
+    let Some(raw) = session_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return COMPANION_DAILY_SESSION_KEY.to_owned();
+    };
+    if is_valid_copilot_session_key(raw) {
+        raw.to_owned()
+    } else {
+        COMPANION_DAILY_SESSION_KEY.to_owned()
+    }
+}
+
+/// Validates an explicit `"copilot:*"` session key for mutating operations (rename / delete).
+pub fn validate_explicit_companion_session_key(raw: &str) -> MemoryResult<String> {
+    let trimmed = raw.trim();
+    if !is_valid_copilot_session_key(trimmed) {
+        return Err(crate::AgentMemoryError::Validation(
+            "Khóa phiên hội thoại không hợp lệ (chỉ chấp nhận phiên copilot:* ngoài chế độ thi mù)."
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[must_use]
+pub fn is_valid_copilot_session_key(raw: &str) -> bool {
+    let suffix = match raw.strip_prefix("copilot:") {
+        Some(s) => s,
+        None => return false,
+    };
+    !suffix.is_empty()
+        && raw.len() <= 96
+        && !raw.to_ascii_lowercase().starts_with("blind:")
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+}
+
+#[must_use]
+pub(crate) fn collapse_and_truncate_utf8_chars(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = chars.by_ref().take(keep).collect();
+    if let Some(next_ch) = chars.next() {
+        if chars.next().is_none() {
+            out.push(next_ch);
+        } else {
+            out.push('…');
+        }
+    }
+    out
+}
+
+#[must_use]
+pub(crate) fn derive_companion_session_title_or(raw_prompt: &str, fallback: &str) -> String {
+    let cleaned = raw_prompt
+        .trim()
+        .trim_start_matches(['#', '-', '*', '>', ' ']);
+    let snippet = collapse_and_truncate_utf8_chars(cleaned, MAX_SESSION_TITLE_CHARS);
+    if snippet.is_empty() {
+        fallback.to_owned()
+    } else {
+        snippet
+    }
+}
 
 /// Classifies a Vietnamese or English user prompt into one of the 5 canonical Companion intents.
 #[must_use]
@@ -732,10 +833,7 @@ impl SumiAgentMemoryStore {
         session_key: Option<&str>,
         limit: usize,
     ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
-        let sk = session_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(COMPANION_DAILY_SESSION_KEY);
+        let sk = normalize_companion_session_key(session_key);
         let conn = self.connect()?;
         if !sqlite_table_exists(&conn, "companion_chat_messages")? {
             return Ok(Vec::new());
@@ -779,19 +877,360 @@ impl SumiAgentMemoryStore {
     }
 
     pub fn clear_companion_chat_session(&self, session_key: Option<&str>) -> MemoryResult<usize> {
-        let sk = session_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(COMPANION_DAILY_SESSION_KEY);
+        let sk = normalize_companion_session_key(session_key);
         let conn = self.connect()?;
-        if !sqlite_table_exists(&conn, "companion_chat_messages")? {
-            return Ok(0);
+        let mut deleted = 0usize;
+        if sqlite_table_exists(&conn, "companion_chat_messages")? {
+            deleted = conn.execute(
+                "DELETE FROM companion_chat_messages WHERE session_key = ?1",
+                params![&sk],
+            )?;
         }
-        let deleted = conn.execute(
-            "DELETE FROM companion_chat_messages WHERE session_key = ?1",
-            params![sk],
-        )?;
+        if sqlite_table_exists(&conn, "companion_chat_sessions")? {
+            let _ = conn.execute(
+                "DELETE FROM companion_chat_sessions WHERE session_key = ?1",
+                params![&sk],
+            )?;
+        }
+        if sqlite_table_exists(&conn, "agent_turn_checkpoints")? {
+            let _ = conn.execute(
+                "DELETE FROM agent_turn_checkpoints WHERE session_key = ?1",
+                params![&sk],
+            )?;
+        }
         Ok(deleted)
+    }
+
+    /// Lists all persisted non-blind (`copilot:*`) `Sumi AI` conversation threads, seamlessly merging
+    /// `companion_chat_sessions` metadata with legacy/synced `companion_chat_messages` rows and strictly
+    /// excluding any `blind:*` keys (`0%` spoiler leakage).
+    pub fn list_companion_chat_sessions(
+        &self,
+        limit: usize,
+    ) -> MemoryResult<Vec<CompanionChatSessionSummaryDto>> {
+        let conn = self.connect()?;
+        let has_msgs = sqlite_table_exists(&conn, "companion_chat_messages")?;
+        let has_sessions = sqlite_table_exists(&conn, "companion_chat_sessions")?;
+        if !has_msgs && !has_sessions {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 200) as i64;
+        let sql = match (has_sessions, has_msgs) {
+            (true, true) => {
+                "WITH all_keys AS (
+                    SELECT session_key FROM companion_chat_sessions
+                    WHERE session_key GLOB 'copilot:*'
+                    UNION
+                    SELECT DISTINCT session_key FROM companion_chat_messages
+                    WHERE session_key GLOB 'copilot:*'
+                ),
+                msg_agg AS (
+                    SELECT
+                        session_key,
+                        COUNT(*) AS msg_cnt,
+                        MIN(created_at_ms) AS min_ts,
+                        MAX(created_at_ms) AS max_ts
+                    FROM companion_chat_messages
+                    WHERE session_key GLOB 'copilot:*'
+                    GROUP BY session_key
+                )
+                SELECT
+                    k.session_key,
+                    s.title,
+                    COALESCE(s.pinned, 0) AS pinned,
+                    CASE
+                        WHEN s.created_at_ms IS NOT NULL AND a.min_ts IS NOT NULL
+                            THEN MIN(s.created_at_ms, a.min_ts)
+                        ELSE COALESCE(s.created_at_ms, a.min_ts, 0)
+                    END AS created_at_ms,
+                    MAX(COALESCE(s.updated_at_ms, 0), COALESCE(a.max_ts, 0)) AS updated_at_ms,
+                    COALESCE(a.msg_cnt, 0) AS message_count,
+                    (
+                        SELECT m.symbol_context
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = k.session_key
+                          AND m.symbol_context IS NOT NULL
+                          AND TRIM(m.symbol_context) != ''
+                          AND m.symbol_context NOT LIKE 'MÃ ẨN%'
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_symbol_context,
+                    (
+                        SELECT m.trading_date
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = k.session_key
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_trading_date,
+                    (
+                        SELECT m.content_markdown
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = k.session_key
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_content,
+                    (
+                        SELECT m.content_markdown
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = k.session_key AND m.role = 'user'
+                        ORDER BY m.created_at_ms ASC, m.rowid ASC
+                        LIMIT 1
+                    ) AS first_user_content
+                FROM all_keys k
+                LEFT JOIN companion_chat_sessions s ON s.session_key = k.session_key
+                LEFT JOIN msg_agg a ON a.session_key = k.session_key
+                ORDER BY COALESCE(s.pinned, 0) DESC, updated_at_ms DESC, k.session_key ASC
+                LIMIT ?1"
+            }
+            (false, true) => {
+                "WITH msg_agg AS (
+                    SELECT
+                        session_key,
+                        COUNT(*) AS msg_cnt,
+                        MIN(created_at_ms) AS min_ts,
+                        MAX(created_at_ms) AS max_ts
+                    FROM companion_chat_messages
+                    WHERE session_key GLOB 'copilot:*'
+                    GROUP BY session_key
+                )
+                SELECT
+                    a.session_key,
+                    NULL AS title,
+                    0 AS pinned,
+                    COALESCE(a.min_ts, 0) AS created_at_ms,
+                    COALESCE(a.max_ts, 0) AS updated_at_ms,
+                    a.msg_cnt AS message_count,
+                    (
+                        SELECT m.symbol_context
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = a.session_key
+                          AND m.symbol_context IS NOT NULL
+                          AND TRIM(m.symbol_context) != ''
+                          AND m.symbol_context NOT LIKE 'MÃ ẨN%'
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_symbol_context,
+                    (
+                        SELECT m.trading_date
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = a.session_key
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_trading_date,
+                    (
+                        SELECT m.content_markdown
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = a.session_key
+                        ORDER BY m.created_at_ms DESC, m.rowid DESC
+                        LIMIT 1
+                    ) AS last_content,
+                    (
+                        SELECT m.content_markdown
+                        FROM companion_chat_messages m
+                        WHERE m.session_key = a.session_key AND m.role = 'user'
+                        ORDER BY m.created_at_ms ASC, m.rowid ASC
+                        LIMIT 1
+                    ) AS first_user_content
+                FROM msg_agg a
+                ORDER BY updated_at_ms DESC, a.session_key ASC
+                LIMIT ?1"
+            }
+            (true, false) => {
+                "SELECT
+                    s.session_key,
+                    s.title,
+                    s.pinned,
+                    s.created_at_ms,
+                    s.updated_at_ms,
+                    0 AS message_count,
+                    NULL AS last_symbol_context,
+                    NULL AS last_trading_date,
+                    NULL AS last_content,
+                    NULL AS first_user_content
+                FROM companion_chat_sessions s
+                WHERE s.session_key GLOB 'copilot:*'
+                ORDER BY s.pinned DESC, s.updated_at_ms DESC, s.session_key ASC
+                LIMIT ?1"
+            }
+            (false, false) => unreachable!(),
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![cap], |r| {
+            let session_key: String = r.get(0)?;
+            let raw_title: Option<String> = r.get(1)?;
+            let pinned_i: i64 = r.get(2)?;
+            let created_at_ms: i64 = r.get(3)?;
+            let updated_at_ms: i64 = r.get(4)?;
+            let message_count_i: i64 = r.get(5)?;
+            let last_symbol_context: Option<String> = r.get(6)?;
+            let last_trading_date: Option<String> = r.get(7)?;
+            let last_content: Option<String> = r.get(8)?;
+            let first_user_content: Option<String> = r.get(9)?;
+
+            let default_fallback = if session_key == COMPANION_DAILY_SESSION_KEY {
+                DEFAULT_DAILY_SESSION_TITLE_VI
+            } else {
+                DEFAULT_NEW_SESSION_TITLE_VI
+            };
+            let title = match raw_title.as_deref().map(str::trim) {
+                Some(t)
+                    if !t.is_empty()
+                        && !(t == DEFAULT_NEW_SESSION_TITLE_VI
+                            && first_user_content
+                                .as_deref()
+                                .is_some_and(|u| !u.trim().is_empty())) =>
+                {
+                    collapse_and_truncate_utf8_chars(t, MAX_SESSION_TITLE_CHARS)
+                }
+                _ => match first_user_content.as_deref() {
+                    Some(u) if !u.trim().is_empty() => {
+                        derive_companion_session_title_or(u, default_fallback)
+                    }
+                    _ => default_fallback.to_owned(),
+                },
+            };
+            let preview_snippet = last_content
+                .as_deref()
+                .map(|c| collapse_and_truncate_utf8_chars(c, MAX_SESSION_PREVIEW_CHARS))
+                .unwrap_or_default();
+
+            Ok(CompanionChatSessionSummaryDto {
+                session_key,
+                title,
+                last_symbol_context: last_symbol_context.filter(|s| !s.trim().is_empty()),
+                last_trading_date: last_trading_date.filter(|s| !s.trim().is_empty()),
+                preview_snippet,
+                message_count: message_count_i.max(0) as usize,
+                pinned: pinned_i != 0,
+                created_at_ms,
+                updated_at_ms,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if is_valid_copilot_session_key(&item.session_key) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_companion_chat_session(
+        &self,
+        title: Option<&str>,
+        now_ms: i64,
+    ) -> MemoryResult<CompanionChatSessionSummaryDto> {
+        let short8 = &Uuid::new_v4().simple().to_string()[..8];
+        let session_key = format!("copilot:thread_{now_ms}_{short8}");
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
+            || DEFAULT_NEW_SESSION_TITLE_VI.to_owned(),
+            |s| collapse_and_truncate_utf8_chars(s, MAX_SESSION_TITLE_CHARS),
+        );
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO companion_chat_sessions (
+                session_key, title, pinned, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 0, ?3, ?3)",
+            params![&session_key, &clean_title, now_ms],
+        )?;
+        Ok(CompanionChatSessionSummaryDto {
+            session_key,
+            title: clean_title,
+            last_symbol_context: None,
+            last_trading_date: None,
+            preview_snippet: String::new(),
+            message_count: 0,
+            pinned: false,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    pub fn rename_companion_chat_session(
+        &self,
+        session_key: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> MemoryResult<CompanionChatSessionSummaryDto> {
+        let clean_sk = validate_explicit_companion_session_key(session_key)?;
+        let clean_title = collapse_and_truncate_utf8_chars(title.trim(), MAX_SESSION_TITLE_CHARS);
+        if clean_title.is_empty() {
+            return Err(crate::AgentMemoryError::Validation(
+                "Tiêu đề phiên hội thoại không được để trống.".to_owned(),
+            ));
+        }
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO companion_chat_sessions (session_key, title, pinned, created_at_ms, updated_at_ms)
+             VALUES (
+                 ?1,
+                 ?2,
+                 COALESCE((SELECT pinned FROM companion_chat_sessions WHERE session_key = ?1), 0),
+                 COALESCE(
+                     (SELECT created_at_ms FROM companion_chat_sessions WHERE session_key = ?1),
+                     (SELECT MIN(created_at_ms) FROM companion_chat_messages WHERE session_key = ?1),
+                     ?3
+                 ),
+                 ?3
+             )
+             ON CONFLICT(session_key) DO UPDATE SET
+                 title = excluded.title,
+                 updated_at_ms = MAX(companion_chat_sessions.updated_at_ms, excluded.updated_at_ms)",
+            params![&clean_sk, &clean_title, now_ms],
+        )?;
+        drop(conn);
+        let sessions = self.list_companion_chat_sessions(200)?;
+        sessions
+            .into_iter()
+            .find(|s| s.session_key == clean_sk)
+            .ok_or_else(|| crate::AgentMemoryError::NotFound(clean_sk))
+    }
+
+    /// Updates `companion_chat_sessions` after a non-blind user turn, automatically upgrading
+    /// placeholder titles (`"Cuộc trò chuyện mới"`) to the user's first question while preserving
+    /// any custom renamed title.
+    pub fn touch_companion_chat_session_on_turn(
+        &self,
+        session_key: &str,
+        user_prompt: &str,
+        now_ms: i64,
+    ) -> MemoryResult<()> {
+        let sk = normalize_companion_session_key(Some(session_key));
+        let default_fallback = if sk == COMPANION_DAILY_SESSION_KEY {
+            DEFAULT_DAILY_SESSION_TITLE_VI
+        } else {
+            DEFAULT_NEW_SESSION_TITLE_VI
+        };
+        let auto_title = derive_companion_session_title_or(user_prompt, default_fallback);
+        let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_sessions")? {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO companion_chat_sessions (session_key, title, pinned, created_at_ms, updated_at_ms)
+             VALUES (
+                 ?1,
+                 ?2,
+                 0,
+                 COALESCE(
+                     (SELECT MIN(created_at_ms) FROM companion_chat_messages WHERE session_key = ?1),
+                     ?3
+                 ),
+                 ?3
+             )
+             ON CONFLICT(session_key) DO UPDATE SET
+                 title = CASE
+                     WHEN TRIM(companion_chat_sessions.title) = ''
+                       OR companion_chat_sessions.title = ?4
+                     THEN excluded.title
+                     ELSE companion_chat_sessions.title
+                 END,
+                 updated_at_ms = MAX(companion_chat_sessions.updated_at_ms, excluded.updated_at_ms)",
+            params![&sk, &auto_title, now_ms, DEFAULT_NEW_SESSION_TITLE_VI],
+        )?;
+        Ok(())
     }
 
     /// Formats up to `max_messages` (`<= 6`) recent turns from `companion_chat_messages`
@@ -807,13 +1246,30 @@ impl SumiAgentMemoryStore {
         max_messages: usize,
         max_bytes: usize,
     ) -> MemoryResult<String> {
-        if blind_masked {
+        self.build_recent_companion_dialogue_xml_for_session(
+            Some(COMPANION_DAILY_SESSION_KEY),
+            blind_masked,
+            max_messages,
+            max_bytes,
+        )
+    }
+
+    pub fn build_recent_companion_dialogue_xml_for_session(
+        &self,
+        session_key: Option<&str>,
+        blind_masked: bool,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> MemoryResult<String> {
+        if blind_masked
+            || session_key.is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("blind:"))
+        {
             return Ok(String::new());
         }
+        let sk = normalize_companion_session_key(session_key);
         let cap_msgs = max_messages.clamp(1, MAX_RECENT_COMPANION_DIALOGUE_MESSAGES);
         let cap_bytes = max_bytes.clamp(256, MAX_RECENT_COMPANION_DIALOGUE_BYTES);
-        let msgs =
-            self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), cap_msgs)?;
+        let msgs = self.list_companion_chat_messages(Some(&sk), cap_msgs)?;
         if msgs.is_empty() {
             return Ok(String::new());
         }
@@ -924,9 +1380,27 @@ impl SumiAgentMemoryStore {
         active_symbol: &str,
         blind_masked: bool,
     ) -> String {
-        if blind_masked {
+        self.resolve_followup_companion_symbol_for_session(
+            Some(COMPANION_DAILY_SESSION_KEY),
+            user_prompt,
+            active_symbol,
+            blind_masked,
+        )
+    }
+
+    pub fn resolve_followup_companion_symbol_for_session(
+        &self,
+        session_key: Option<&str>,
+        user_prompt: &str,
+        active_symbol: &str,
+        blind_masked: bool,
+    ) -> String {
+        if blind_masked
+            || session_key.is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("blind:"))
+        {
             return active_symbol.trim().to_owned();
         }
+        let sk = normalize_companion_session_key(session_key);
         let intent = classify_companion_intent(user_prompt);
         if let Some(explicit) = extract_vn_ticker_token_for_intent(user_prompt, true, intent) {
             return explicit;
@@ -938,9 +1412,7 @@ impl SumiAgentMemoryStore {
             || f.contains("co phieu thu 2");
         if asks_second_symbol {
             // 1. Check recent dialogue turns first if >= 2 distinct VN tickers were discussed (e.g. "So sánh FPT và MWG")
-            if let Ok(msgs) =
-                self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
-            {
+            if let Ok(msgs) = self.list_companion_chat_messages(Some(&sk), 6) {
                 for m in msgs.iter().rev() {
                     if m.intent_code.as_deref() == Some("real_portfolio_shield") {
                         break;
@@ -975,8 +1447,7 @@ impl SumiAgentMemoryStore {
             || f.contains("diem cat lo o dau")
             || f.contains("mua them duoc khong");
         if is_pronoun_followup
-            && let Ok(msgs) =
-                self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
+            && let Ok(msgs) = self.list_companion_chat_messages(Some(&sk), 6)
             && let Some(prev_sym) = msgs
                 .iter()
                 .rev()
@@ -1007,7 +1478,39 @@ impl SumiAgentMemoryStore {
         blind_mode: bool,
         readonly: bool,
     ) -> MemoryResult<RoutedCompanionOutcome> {
-        if blind_mode {
+        self.route_companion_turn_for_session(
+            Some(COMPANION_DAILY_SESSION_KEY),
+            user_prompt,
+            active_symbol,
+            nine_ball_ceiling,
+            guard_change_alert,
+            market_store,
+            yumeko_bridge,
+            as_of_override,
+            now_utc_ms,
+            blind_mode,
+            readonly,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_companion_turn_for_session(
+        &self,
+        session_key: Option<&str>,
+        user_prompt: &str,
+        active_symbol: &str,
+        nine_ball_ceiling: &str,
+        guard_change_alert: bool,
+        market_store: Option<&SqliteMarketStore>,
+        yumeko_bridge: Option<&YumekoReadOnlyBridge>,
+        as_of_override: Option<&str>,
+        now_utc_ms: i64,
+        blind_mode: bool,
+        readonly: bool,
+    ) -> MemoryResult<RoutedCompanionOutcome> {
+        if blind_mode
+            || session_key.is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("blind:"))
+        {
             return Ok(RoutedCompanionOutcome {
                 intent: CompanionIntentKind::PreTradeSymbolCheck,
                 injected_context_xml: String::new(),
@@ -1019,6 +1522,7 @@ impl SumiAgentMemoryStore {
             });
         }
 
+        let sk = normalize_companion_session_key(session_key);
         let intent = classify_companion_intent(user_prompt);
         let dt_ict = utc_ms_to_ict_datetime(now_utc_ms);
         let today_str = dt_ict.date_naive().format("%Y-%m-%d").to_string();
@@ -1040,7 +1544,12 @@ impl SumiAgentMemoryStore {
             now_utc_ms
         };
 
-        let raw_sym = self.resolve_followup_companion_symbol(user_prompt, active_symbol, false);
+        let raw_sym = self.resolve_followup_companion_symbol_for_session(
+            Some(&sk),
+            user_prompt,
+            active_symbol,
+            false,
+        );
         let target_sym = if !raw_sym.contains(':') && !raw_sym.trim().is_empty() {
             sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
                 &raw_sym,
@@ -1059,9 +1568,7 @@ impl SumiAgentMemoryStore {
                 let recent_step_excerpt: Option<String> = requested_step.and_then(|step_n| {
                     let prefix_num = format!("{step_n}.");
                     let prefix_buoc = format!("buoc {step_n}");
-                    let msgs = self
-                        .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 6)
-                        .ok()?;
+                    let msgs = self.list_companion_chat_messages(Some(&sk), 6).ok()?;
                     msgs.iter()
                         .rev()
                         .filter(|m| m.role == "assistant")
@@ -1083,7 +1590,7 @@ impl SumiAgentMemoryStore {
                     .and_then(|h| {
                         if h.is_empty() || requested_step.is_some() {
                             self.search_knowledge(
-                                "Quy trình 15 phút mỗi ngày Đồng Hành",
+                                "Quy trình 15 phút mỗi ngày Hôm Nay Kế Hoạch",
                                 Some("guide"),
                                 2,
                             )
@@ -1110,22 +1617,23 @@ impl SumiAgentMemoryStore {
                     }
                 }
 
-                let mut md =
-                    String::from("### 🧭 Hướng Dẫn Nhanh Cùng Sumi (`10 – 15 Phút/Ngày`)\n\n");
+                let mut md = String::from(
+                    "### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.5.1` (`10 – 15 Phút/Ngày`)\n\n",
+                );
                 if let (Some(step_n), Some(excerpt)) = (requested_step, recent_step_excerpt) {
                     md.push_str(&format!(
                         "- **Nhắc lại Bước {step_n} (từ mạch hội thoại gần nhất):** {excerpt}\n"
                     ));
                 } else if requested_step == Some(2) {
                     md.push_str(
-                        "- **Bước 2 (`08:40` Sáng — Soi Khiên Bảo Vệ Danh Mục Thật, 2 phút):** Mở thẻ `💼 Danh Mục Thật` kiểm tra các mã đang nắm giữ còn nằm trên đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) hay chạm mốc chốt lãi một nửa (`>= +24%`) không.\n",
+                        "- **Bước 2 (`08:40` Sáng — Rà Khiên Bảo Vệ Danh Mục, 1p30s):** Mở thẻ `💼 Danh Mục` ở không gian `🧭 Hôm Nay` kiểm tra 2 cột `Trong phiên` vs `Tổng vị thế`, đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) và mốc chốt lãi một nửa (`>= +24%`).\n",
                     );
                 }
                 if hits.is_empty() {
                     md.push_str(
-                        "- **Buổi sáng (`08:40` — 3 phút):** Nhìn `9 Quả Bóng` biết trần vốn hôm nay -> Kiểm tra đường `Stop-Loss Keylevel` của các mã đang cầm trong `💼 Danh Mục Thật` -> Bấm cam kết tránh Top 1 tật cũ.\n\
-                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm tự bật, chỉ hỏi Sumi trước khi định mua mã mới.\n\
-                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Phản tư 1 chạm nếu có lệnh mới và luyện 1 ván `🥋 Dojo Replay` để giữ `Chuỗi Ngày Kỷ Luật 🔥`.\n",
+                        "- **Buổi sáng (`08:40` — 3 phút tại `🧭 Hôm Nay`):** Nhìn `Market Pulse Strip` & Hộp số `0/2/4/6 Slot` -> Đọc `📋 Kế Hoạch` & ghim `📌 Kế hoạch mã` lên biểu đồ -> Rà `💼 Danh Mục` & `🔭 Theo Dõi & Cơ Hội` (`🔔 Cần Chú Ý`).\n\
+                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm; bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi đặt lệnh thật.\n\
+                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Bấm `🗄️ Dữ Liệu → 🔄 Làm Mới Toàn Bộ (1 Chạm)` -> Lọc mã tại `📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV` (bấm `[⤢]` phóng full bảng) -> Tập 1 ván `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`.\n",
                     );
                 } else {
                     for h in &hits {
@@ -1133,7 +1641,7 @@ impl SumiAgentMemoryStore {
                     }
                 }
                 md.push_str(
-                    "\n💡 *Mẹo:* Bạn đang có thể chuyển đổi 1 chạm giữa **`🧭 Đồng Hành`** (tối giản 2 cột) và **`📈 Chuyên Sâu`** (đầy đủ 41 chỉ báo) ngay góc trên, hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
+                    "\n💡 *Mẹo:* Bạn có thể chuyển nhanh giữa **3 Không gian (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)** trên thanh đầu, bấm **`[⤢]` (`⌘⇧J` / `Alt+C`)** để mở **`Sumi AI` Toàn màn hình 100%** (có cột trái `🕘 Lịch sử Session`), hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
                 );
 
                 let chips = vec![
@@ -1145,15 +1653,15 @@ impl SumiAgentMemoryStore {
                     },
                     CompanionActionChipDto {
                         chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        label: "🔥 Xem Checklist Hôm Nay".to_owned(),
+                        label: "📋 Mở Thẻ Kế Hoạch Hôm Nay".to_owned(),
                         action_kind: "focus_companion_card".to_owned(),
-                        target: Some("checklist".to_owned()),
+                        target: Some("plan".to_owned()),
                     },
                     CompanionActionChipDto {
                         chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        label: "💼 Mở Danh Mục Thật".to_owned(),
-                        action_kind: "focus_companion_card".to_owned(),
-                        target: Some("portfolio".to_owned()),
+                        label: "🔍 Mở Bộ Lọc Cơ Hội QMV".to_owned(),
+                        action_kind: "open_dock_tab".to_owned(),
+                        target: Some("screener".to_owned()),
                     },
                 ];
 
@@ -1286,9 +1794,9 @@ impl SumiAgentMemoryStore {
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_mirror".to_owned(),
-                    label: "🪞 Mở Gương Sai Lầm 2021–2026".to_owned(),
-                    action_kind: "focus_companion_card".to_owned(),
-                    target: Some("forensics".to_owned()),
+                    label: "🛡️ Mở Bảng 141 Chiến Dịch & Giải Phẫu".to_owned(),
+                    action_kind: "open_dock_tab".to_owned(),
+                    target: Some("real_portfolio".to_owned()),
                 }];
                 if let Some(bad_camp) = rep
                     .campaigns
@@ -1381,7 +1889,7 @@ impl SumiAgentMemoryStore {
                 }
 
                 md.push_str(&format!(
-                    "### 🔥 Nhịp Đồng Hành Hôm Nay (`{}`)\n\n\
+                    "### 🔥 Nhịp Kỷ Luật Hôm Nay (`{}`)\n\n\
                      - **Trạng thái phiên:** {}\n\
                      - **Lời nhắn HLV:** {}\n\
                      - **Tiến độ Checklist:** `{}/{}` mục hoàn thành · **Chuỗi Ngày Kỷ Luật:** **`🔥 {} ngày`** (Kỷ lục: `{}` ngày).\n",
@@ -1402,14 +1910,14 @@ impl SumiAgentMemoryStore {
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_chk".to_owned(),
-                    label: "🔥 Mở Checklist & Streak".to_owned(),
+                    label: "📋 Mở Kế Hoạch & Lịch Nhắc".to_owned(),
                     action_kind: "focus_companion_card".to_owned(),
-                    target: Some("checklist".to_owned()),
+                    target: Some("plan".to_owned()),
                 }];
                 if let Some(dojo) = &status.checklist.suggested_dojo_replay {
                     chips.push(CompanionActionChipDto {
                         chip_id: "chip_dojo_today".to_owned(),
-                        label: "🥋 Luyện 1 Ván Dojo Hôm Nay".to_owned(),
+                        label: "🥋 Tập 1 Ván Mù Dojo".to_owned(),
                         action_kind: "start_dojo_replay".to_owned(),
                         target: Some(format!("{}|{}", dojo.canonical_ticker, dojo.entry_date)),
                     });
@@ -1484,7 +1992,7 @@ impl SumiAgentMemoryStore {
                     },
                     CompanionActionChipDto {
                         chip_id: "chip_pro".to_owned(),
-                        label: "📈 Soi Chuyên Sâu 41 Chỉ Báo".to_owned(),
+                        label: "📈 Mở Phân Tích & 41 Chỉ Báo".to_owned(),
                         action_kind: "switch_ui_mode".to_owned(),
                         target: Some("pro".to_owned()),
                     },
@@ -2585,6 +3093,221 @@ mod tests {
         assert_eq!(
             extract_all_vn_ticker_tokens("So sánh mã M10 và mã S99", true),
             vec!["M10".to_owned(), "S99".to_owned()]
+        );
+    }
+
+    #[test]
+    fn v451_multi_session_chat_preserves_legacy_daily_isolates_pronouns_blocks_blind_and_syncs_cross_os()
+     {
+        let tmp_mac = tempfile::tempdir().unwrap();
+        let mem_mac = SumiAgentMemoryStore::open(tmp_mac.path(), None).unwrap();
+
+        // 1. Legacy `"copilot:daily_companion"` messages WITHOUT an explicit `companion_chat_sessions` row
+        mem_mac
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "leg_u1".to_owned(),
+                session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                role: "user".to_owned(),
+                symbol_context: Some("HOSE:SSI".to_owned()),
+                trading_date: "2026-12-25".to_owned(),
+                content_markdown: "Kiểm tra giúp tôi điểm cắt lỗ của mã SSI trong danh mục"
+                    .to_owned(),
+                engine_source: "user".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_766_600_001_000,
+            })
+            .unwrap();
+        mem_mac
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "leg_a1".to_owned(),
+                session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                role: "assistant".to_owned(),
+                symbol_context: Some("HOSE:SSI".to_owned()),
+                trading_date: "2026-12-25".to_owned(),
+                content_markdown: "Keylevel bảo vệ của SSI đang ở 25,800đ.".to_owned(),
+                engine_source: "deterministic_offline".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_766_600_002_000,
+            })
+            .unwrap();
+
+        // Also inject a rogue `blind:MÃ ẨN #7` row -> MUST NEVER appear in session list or sync export!
+        mem_mac
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "blind_u1".to_owned(),
+                session_key: "blind:MA_AN_07".to_owned(),
+                role: "user".to_owned(),
+                symbol_context: Some("MÃ ẨN #7".to_owned()),
+                trading_date: "2026-12-26".to_owned(),
+                content_markdown: "Phân tích đề thi mù".to_owned(),
+                engine_source: "user".to_owned(),
+                intent_code: None,
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_766_600_999_000,
+            })
+            .unwrap();
+
+        let initial_sessions = mem_mac.list_companion_chat_sessions(50).unwrap();
+        assert_eq!(initial_sessions.len(), 1);
+        assert_eq!(initial_sessions[0].session_key, COMPANION_DAILY_SESSION_KEY);
+        assert_eq!(initial_sessions[0].message_count, 2);
+        assert_eq!(
+            initial_sessions[0].last_symbol_context.as_deref(),
+            Some("HOSE:SSI")
+        );
+        assert!(initial_sessions[0].title.contains("SSI"));
+
+        // 2. Create a brand-new thread -> legacy session remains 100% intact, pronoun resolution isolated!
+        let new_thread = mem_mac
+            .create_companion_chat_session(None, 1_766_700_000_000)
+            .unwrap();
+        assert!(new_thread.session_key.starts_with("copilot:thread_"));
+        assert_eq!(new_thread.title, DEFAULT_NEW_SESSION_TITLE_VI);
+        assert_eq!(new_thread.message_count, 0);
+
+        // Pronoun follow-up inside `new_thread` MUST NOT bleed `HOSE:SSI` from `copilot:daily_companion`!
+        assert_eq!(
+            mem_mac.resolve_followup_companion_symbol_for_session(
+                Some(&new_thread.session_key),
+                "Còn mã đó điểm cắt lỗ ở đâu?",
+                "HOSE:FPT",
+                false,
+            ),
+            "HOSE:FPT"
+        );
+        assert!(
+            mem_mac
+                .build_recent_companion_dialogue_xml_for_session(
+                    Some(&new_thread.session_key),
+                    false,
+                    6,
+                    2_400,
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Meanwhile switching back to `copilot:daily_companion` still resolves `HOSE:SSI`!
+        assert_eq!(
+            mem_mac.resolve_followup_companion_symbol_for_session(
+                Some(COMPANION_DAILY_SESSION_KEY),
+                "Còn mã đó điểm cắt lỗ ở đâu?",
+                "HOSE:FPT",
+                false,
+            ),
+            "HOSE:SSI"
+        );
+
+        // 3. First user turn in `new_thread` auto-upgrades title from placeholder, and manual rename sticks
+        mem_mac
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "nt_u1".to_owned(),
+                session_key: new_thread.session_key.clone(),
+                role: "user".to_owned(),
+                symbol_context: Some("HOSE:FPT".to_owned()),
+                trading_date: "2026-12-26".to_owned(),
+                content_markdown: "Hướng dẫn tôi quy trình 15 phút mỗi ngày trên Sumi v4.5.1"
+                    .to_owned(),
+                engine_source: "user".to_owned(),
+                intent_code: Some("onboarding_and_guide".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_766_700_005_000,
+            })
+            .unwrap();
+        mem_mac
+            .touch_companion_chat_session_on_turn(
+                &new_thread.session_key,
+                "Hướng dẫn tôi quy trình 15 phút mỗi ngày trên Sumi v4.5.1",
+                1_766_700_005_000,
+            )
+            .unwrap();
+
+        let after_first_turn = mem_mac.list_companion_chat_sessions(50).unwrap();
+        assert_eq!(after_first_turn.len(), 2);
+        assert_eq!(after_first_turn[0].session_key, new_thread.session_key);
+        assert!(after_first_turn[0].title.contains("15 phút"));
+
+        let renamed = mem_mac
+            .rename_companion_chat_session(
+                &new_thread.session_key,
+                "Cẩm nang làm chủ Sumi tuần 52",
+                1_766_700_010_000,
+            )
+            .unwrap();
+        assert_eq!(renamed.title, "Cẩm nang làm chủ Sumi tuần 52");
+        // Subsequent turn does NOT clobber custom renamed title
+        mem_mac
+            .touch_companion_chat_session_on_turn(
+                &new_thread.session_key,
+                "Câu hỏi tiếp theo về RRG",
+                1_766_700_020_000,
+            )
+            .unwrap();
+        let after_rename_turn = mem_mac.list_companion_chat_sessions(50).unwrap();
+        assert_eq!(after_rename_turn[0].title, "Cẩm nang làm chủ Sumi tuần 52");
+
+        // Blind session key rename MUST be rejected
+        assert!(
+            mem_mac
+                .rename_companion_chat_session("blind:MA_AN_07", "Hack", 1_766_700_030_000)
+                .is_err()
+        );
+
+        // 4. Cross-OS (`Mac <-> Windows PC`) sync preserves multiple `copilot:*` threads & excludes `blind:*`
+        let exported = mem_mac.export_recent_companion_chat_for_sync(60).unwrap();
+        assert_eq!(exported.len(), 3);
+        assert!(
+            exported
+                .iter()
+                .all(|m| m.session_key.starts_with("copilot:"))
+        );
+
+        let tmp_win = tempfile::tempdir().unwrap();
+        let mem_win = SumiAgentMemoryStore::open(tmp_win.path(), None).unwrap();
+        let merged = mem_win
+            .merge_recent_companion_chat_for_sync(&exported)
+            .unwrap();
+        assert_eq!(merged, 3);
+        let win_sessions = mem_win.list_companion_chat_sessions(50).unwrap();
+        assert_eq!(win_sessions.len(), 2);
+        assert_eq!(
+            mem_win
+                .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 50)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            mem_win
+                .list_companion_chat_messages(Some(&new_thread.session_key), 50)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 5. Deleting one thread keeps sibling threads 100% intact
+        let deleted = mem_mac
+            .clear_companion_chat_session(Some(&new_thread.session_key))
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = mem_mac.list_companion_chat_sessions(50).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_key, COMPANION_DAILY_SESSION_KEY);
+        assert_eq!(
+            mem_mac
+                .list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), 50)
+                .unwrap()
+                .len(),
+            2
         );
     }
 }

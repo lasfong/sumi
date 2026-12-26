@@ -18,11 +18,12 @@ use sumi_agent_acp::{
 };
 use sumi_agent_memory::{
     AgentLessonRecord, COMPANION_DAILY_SESSION_KEY, CompanionActionChipDto,
-    CompanionChatMessageDto, CompanionIntentKind, ForwardScorecardDashboardDto,
-    ForwardShadowEntryDto, SealBatchReceiptDto, SkillCompactEntry, SkillEvolutionProposal,
-    SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore, SumiSkillCuratorTelemetry,
-    WfoValidationInput, current_sumi_boot_instance_id, default_agent_brain_dir,
-    is_canonical_sumi_skill, sha256_str, utc_ms_to_ict_datetime,
+    CompanionChatMessageDto, CompanionChatSessionSummaryDto, CompanionIntentKind,
+    ForwardScorecardDashboardDto, ForwardShadowEntryDto, SealBatchReceiptDto, SkillCompactEntry,
+    SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore,
+    SumiSkillCuratorTelemetry, WfoValidationInput, current_sumi_boot_instance_id,
+    default_agent_brain_dir, is_canonical_sumi_skill, normalize_companion_session_key, sha256_str,
+    utc_ms_to_ict_datetime, validate_explicit_companion_session_key,
 };
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
@@ -130,6 +131,8 @@ pub struct AgentChatTurnInputDto {
     pub model: Option<String>,
     pub thought_level: Option<String>,
     pub prefer_live_acp: Option<bool>,
+    #[serde(default)]
+    pub session_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,18 +176,20 @@ pub struct AgentSkillLabSnapshotDto {
     pub recent_lessons: Vec<AgentLessonRecord>,
 }
 
+async fn is_blind_dojo_locked(state: &AppState) -> bool {
+    let rg = state.replay.lock().await;
+    rg.as_ref().is_some_and(|rt| {
+        rt.controller.is_active()
+            && rt
+                .blind_drill
+                .as_ref()
+                .is_some_and(|b| b.enabled && !b.revealed)
+    })
+}
+
 #[tauri::command]
 pub async fn agent_get_status_cmd(state: State<'_, AppState>) -> DesktopResult<SumiAgentStatusDto> {
-    let blind_locked = {
-        let rg = state.replay.lock().await;
-        rg.as_ref().is_some_and(|rt| {
-            rt.controller.is_active()
-                && rt
-                    .blind_drill
-                    .as_ref()
-                    .is_some_and(|b| b.enabled && !b.revealed)
-        })
-    };
+    let blind_locked = is_blind_dojo_locked(&state).await;
     if !blind_locked {
         let _ = state
             .agent_blind_acp_worker
@@ -293,6 +298,8 @@ pub async fn agent_chat_turn_cmd(
     let iv_in = input.interval.clone();
     let as_of_in = input.as_of_date.clone();
     let prompt_in = input.prompt.clone();
+    let resolved_copilot_sk = normalize_companion_session_key(input.session_key.as_deref());
+    let sk_for_routing = resolved_copilot_sk.clone();
     let now_ms = Utc::now().timestamp_millis();
 
     let (
@@ -487,7 +494,12 @@ pub async fn agent_chat_turn_cmd(
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let dialogue_xml = mem
-                    .build_recent_companion_dialogue_xml(blind, 6, 2_400)
+                    .build_recent_companion_dialogue_xml_for_session(
+                        Some(&sk_for_routing),
+                        blind,
+                        6,
+                        2_400,
+                    )
                     .unwrap_or_default();
                 let val = serde_json::to_value(&ctx)
                     .map_err(|e| DesktopError::Internal(e.to_string()))?;
@@ -506,7 +518,12 @@ pub async fn agent_chat_turn_cmd(
         }
 
         let st_ro = sumi_data::SqliteMarketStore::open_readonly(&mkt_db_path).ok();
-        let extracted_sym = mem.resolve_followup_companion_symbol(&prompt_in, &ticker_in, false);
+        let extracted_sym = mem.resolve_followup_companion_symbol_for_session(
+            Some(&sk_for_routing),
+            &prompt_in,
+            &ticker_in,
+            false,
+        );
         let target_ticker = if extracted_sym != ticker_in.trim() && !extracted_sym.contains(':') {
             sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
                 &extracted_sym,
@@ -553,7 +570,8 @@ pub async fn agent_chat_turn_cmd(
 
         let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
         let routed = mem
-            .route_companion_turn(
+            .route_companion_turn_for_session(
+                Some(&sk_for_routing),
                 &prompt_in,
                 &target_ticker,
                 &ceiling_short,
@@ -604,7 +622,7 @@ pub async fn agent_chat_turn_cmd(
             .collect::<Vec<_>>()
             .join("\n\n");
         let dialogue_xml = mem
-            .build_recent_companion_dialogue_xml(false, 6, 2_400)
+            .build_recent_companion_dialogue_xml_for_session(Some(&sk_for_routing), false, 6, 2_400)
             .unwrap_or_default();
         Ok((
             diag_val,
@@ -678,7 +696,7 @@ pub async fn agent_chat_turn_cmd(
             .map_or(effective_ticker.as_str(), |c| c.display_symbol.as_str());
         format!("blind:{disp_sym}")
     } else {
-        COMPANION_DAILY_SESSION_KEY.to_owned()
+        resolved_copilot_sk.clone()
     };
 
     let mut final_resp: Option<AgentChatTurnResponseDto> = None;
@@ -999,6 +1017,7 @@ pub async fn agent_chat_turn_cmd(
             persisted_assistant_id.unwrap_or_else(|| format!("msg_a_{}_{short_nonce}", now_ms + 1));
         let tool_calls_persist = resp.tool_calls.clone();
         let tid_finish = checkpoint_turn_id.clone();
+        let sk_persist = resolved_copilot_sk;
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(mem) =
                 SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir_persist)), None)
@@ -1038,11 +1057,11 @@ pub async fn agent_chat_turn_cmd(
                 }
                 let _ = mem.append_companion_chat_message(&CompanionChatMessageDto {
                     message_id: u_id,
-                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    session_key: sk_persist.clone(),
                     role: "user".to_owned(),
                     symbol_context: Some(tk_ctx.clone()),
                     trading_date: trading_date.clone(),
-                    content_markdown: user_txt,
+                    content_markdown: user_txt.clone(),
                     engine_source: "user".to_owned(),
                     intent_code: intent_persist.clone(),
                     action_chips: Vec::new(),
@@ -1052,7 +1071,7 @@ pub async fn agent_chat_turn_cmd(
                 });
                 let _ = mem.append_companion_chat_message(&CompanionChatMessageDto {
                     message_id: a_id,
-                    session_key: COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    session_key: sk_persist.clone(),
                     role: "assistant".to_owned(),
                     symbol_context: Some(tk_ctx),
                     trading_date,
@@ -1064,6 +1083,8 @@ pub async fn agent_chat_turn_cmd(
                     referenced_skills: skills_persist,
                     created_at_ms: now_ms + 1,
                 });
+                let _ =
+                    mem.touch_companion_chat_session_on_turn(&sk_persist, &user_txt, now_ms + 1);
                 if let Some((chk_status, chk_partial, chk_reason, chk_ts)) = pending_chk_finish {
                     let _ = mem.finish_turn_checkpoint(
                         &tid_finish,
@@ -1084,8 +1105,13 @@ pub async fn agent_chat_turn_cmd(
 #[tauri::command]
 pub async fn agent_list_companion_chat_cmd(
     state: State<'_, AppState>,
+    session_key: Option<String>,
     limit: Option<usize>,
 ) -> DesktopResult<Vec<CompanionChatMessageDto>> {
+    if is_blind_dojo_locked(&state).await {
+        return Ok(Vec::new());
+    }
+    let resolved_sk = normalize_companion_session_key(session_key.as_deref());
     let data_dir = state.data_dir.clone();
     let active_chk_ids = Arc::clone(&state.active_checkpoint_turn_ids);
     let now_ms = Utc::now().timestamp_millis();
@@ -1095,7 +1121,7 @@ pub async fn agent_list_companion_chat_cmd(
         )))
         .map_err(|e| DesktopError::Internal(e.to_string()))?;
         reconcile_orphaned_turns_synchronized(&mem, &active_chk_ids, now_ms);
-        mem.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), limit.unwrap_or(120))
+        mem.list_companion_chat_messages(Some(&resolved_sk), limit.unwrap_or(120))
             .map_err(|e| DesktopError::Internal(e.to_string()))
     })
     .await
@@ -1103,21 +1129,108 @@ pub async fn agent_list_companion_chat_cmd(
 }
 
 #[tauri::command]
-pub async fn agent_clear_companion_chat_cmd(state: State<'_, AppState>) -> DesktopResult<usize> {
+pub async fn agent_clear_companion_chat_cmd(
+    state: State<'_, AppState>,
+    session_key: Option<String>,
+) -> DesktopResult<usize> {
+    if is_blind_dojo_locked(&state).await {
+        return Err(DesktopError::Validation(
+            "Đang thi mù Blind Dojo — lịch sử phiên tiền thật đang được khóa bảo mật.".to_owned(),
+        ));
+    }
+    let resolved_sk = match session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => validate_explicit_companion_session_key(raw)
+            .map_err(|e| DesktopError::Validation(e.to_string()))?,
+        None => COMPANION_DAILY_SESSION_KEY.to_owned(),
+    };
+    let sk_for_db = resolved_sk.clone();
     let data_dir = state.data_dir.clone();
     let cleared = tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        mem.clear_companion_chat_session(Some(COMPANION_DAILY_SESSION_KEY))
+        mem.clear_companion_chat_session(Some(&sk_for_db))
             .map_err(|e| DesktopError::Internal(e.to_string()))
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))??;
     state
         .agent_acp_worker
-        .invalidate_session(COMPANION_DAILY_SESSION_KEY)
+        .invalidate_session(&resolved_sk)
         .await;
     Ok(cleared)
+}
+
+#[tauri::command]
+pub async fn agent_list_companion_chat_sessions_cmd(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> DesktopResult<Vec<CompanionChatSessionSummaryDto>> {
+    if is_blind_dojo_locked(&state).await {
+        return Ok(Vec::new());
+    }
+    let data_dir = state.data_dir.clone();
+    let cap = limit.unwrap_or(60);
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
+            &data_dir,
+        )))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.list_companion_chat_sessions(cap)
+            .map_err(|e| DesktopError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn agent_create_companion_chat_session_cmd(
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> DesktopResult<CompanionChatSessionSummaryDto> {
+    if is_blind_dojo_locked(&state).await {
+        return Err(DesktopError::Validation(
+            "Đang thi mù Blind Dojo — không tạo phiên hội thoại tiền thật mới khi chưa lật đề."
+                .to_owned(),
+        ));
+    }
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.create_companion_chat_session(title.as_deref(), now_ms)
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn agent_rename_companion_chat_session_cmd(
+    state: State<'_, AppState>,
+    session_key: String,
+    title: String,
+) -> DesktopResult<CompanionChatSessionSummaryDto> {
+    if is_blind_dojo_locked(&state).await {
+        return Err(DesktopError::Validation(
+            "Đang thi mù Blind Dojo — không đổi tên phiên hội thoại tiền thật khi chưa lật đề."
+                .to_owned(),
+        ));
+    }
+    let data_dir = state.data_dir.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        mem.rename_companion_chat_session(&session_key, &title, now_ms)
+            .map_err(|e| DesktopError::Validation(e.to_string()))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
 #[tauri::command]

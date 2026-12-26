@@ -1633,6 +1633,7 @@ struct PooledWorkerInner {
     init: InitializeResult,
     catalog: AcpSessionCatalog,
     sessions_by_thread: HashMap<String, String>,
+    applied_configs_by_thread: HashMap<String, (Option<String>, Option<String>)>,
     last_grounded_sigs: HashMap<String, String>,
     last_used_at: Instant,
 }
@@ -1726,6 +1727,7 @@ impl PooledAgyAcpWorker {
         let mut guard = self.inner.lock().await;
         if let Some(worker) = guard.as_mut() {
             worker.sessions_by_thread.remove(thread_key);
+            worker.applied_configs_by_thread.remove(thread_key);
             worker.last_grounded_sigs.remove(thread_key);
         }
     }
@@ -1748,7 +1750,12 @@ impl PooledAgyAcpWorker {
                 self.mcp_servers.clone(),
             )
             .await?;
-        worker.catalog = resumed.extract_catalog();
+        let cat = resumed.extract_catalog();
+        worker.applied_configs_by_thread.insert(
+            thread_key.to_owned(),
+            (cat.current_model.clone(), cat.current_thought_level.clone()),
+        );
+        worker.catalog = cat;
         worker
             .sessions_by_thread
             .insert(thread_key.to_owned(), resumed.session_id);
@@ -1988,6 +1995,7 @@ impl PooledAgyAcpWorker {
                 init,
                 catalog: AcpSessionCatalog::default(),
                 sessions_by_thread: HashMap::new(),
+                applied_configs_by_thread: HashMap::new(),
                 last_grounded_sigs: HashMap::new(),
                 last_used_at: Instant::now(),
             });
@@ -2038,7 +2046,12 @@ impl PooledAgyAcpWorker {
                     return Err(classified);
                 }
             };
-            worker.catalog = sess.extract_catalog();
+            let cat = sess.extract_catalog();
+            worker.applied_configs_by_thread.insert(
+                thread_key.to_owned(),
+                (cat.current_model.clone(), cat.current_thought_level.clone()),
+            );
+            worker.catalog = cat;
             worker
                 .sessions_by_thread
                 .insert(thread_key.to_owned(), sess.session_id.clone());
@@ -2046,8 +2059,19 @@ impl PooledAgyAcpWorker {
             sess.session_id
         };
 
+        let (mut thread_applied_model, mut thread_applied_thought) = worker
+            .applied_configs_by_thread
+            .get(thread_key)
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    worker.catalog.current_model.clone(),
+                    worker.catalog.current_thought_level.clone(),
+                )
+            });
+
         if let Some(m) = model.filter(|s| !s.trim().is_empty())
-            && worker.catalog.current_model.as_deref() != Some(m)
+            && thread_applied_model.as_deref() != Some(m)
             && let Ok(Ok(updated)) = tokio::time::timeout(
                 Duration::from_secs(15),
                 worker.client.set_config_option(&session_id, "model", m),
@@ -2058,10 +2082,10 @@ impl PooledAgyAcpWorker {
             if !cat.models.is_empty() {
                 worker.catalog.models = cat.models;
             }
-            worker.catalog.current_model = Some(m.to_owned());
+            thread_applied_model = Some(m.to_owned());
         }
         if let Some(tl) = thought_level.filter(|s| !s.trim().is_empty())
-            && worker.catalog.current_thought_level.as_deref() != Some(tl)
+            && thread_applied_thought.as_deref() != Some(tl)
         {
             let cfg_id = worker.catalog.thought_config_id.clone();
             if tokio::time::timeout(
@@ -2071,12 +2095,24 @@ impl PooledAgyAcpWorker {
             .await
             .is_ok_and(|r| r.is_ok())
             {
-                worker.catalog.current_thought_level = Some(tl.to_owned());
+                thread_applied_thought = Some(tl.to_owned());
             }
         }
+        worker
+            .catalog
+            .current_model
+            .clone_from(&thread_applied_model);
+        worker
+            .catalog
+            .current_thought_level
+            .clone_from(&thread_applied_thought);
+        worker.applied_configs_by_thread.insert(
+            thread_key.to_owned(),
+            (thread_applied_model.clone(), thread_applied_thought),
+        );
 
-        let effective_model = model
-            .map(ToOwned::to_owned)
+        let effective_model = thread_applied_model
+            .or_else(|| model.map(ToOwned::to_owned))
             .or_else(|| worker.catalog.current_model.clone());
 
         let sig_unchanged = !is_new_session
@@ -2258,6 +2294,7 @@ impl PooledAgyAcpWorker {
                     }
                     if inline_fail.invalidate_session {
                         worker.sessions_by_thread.remove(thread_key);
+                        worker.applied_configs_by_thread.remove(thread_key);
                         worker.last_grounded_sigs.remove(thread_key);
                     }
                     if worker.child.try_wait().ok().flatten().is_some() {
@@ -2355,6 +2392,7 @@ impl PooledAgyAcpWorker {
                                 }
                                 if rec_fail.invalidate_session {
                                     worker.sessions_by_thread.remove(thread_key);
+                                    worker.applied_configs_by_thread.remove(thread_key);
                                     worker.last_grounded_sigs.remove(thread_key);
                                 }
                                 return Err(rec_fail);
@@ -3055,14 +3093,16 @@ mod tests {
         // 4. `reap_if_idle` gracefully closes `ChildStdin` and reaps idle blind worker.
         let mock_agy = tmp.path().join("mock-sumi-agy");
         let log_file = tmp.path().join("prompts.log");
+        let cfg_log_file = tmp.path().join("configs.log");
         let script = r#"#!/usr/bin/env python3
 import json, pathlib, sys, time
 log_p = pathlib.Path(__LOG_PATH__)
+cfg_p = pathlib.Path(__CFG_LOG_PATH__)
 if "--version" in sys.argv:
     print("mock-agy 1.5.14")
     sys.exit(0)
 assert "--disable-telemetry" in sys.argv
-active_req_id = None
+sess_seq = 0
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -3075,12 +3115,18 @@ for raw in sys.stdin:
     elif m == "authenticate":
         raise SystemExit("FORBIDDEN: PooledAgyAcpWorker MUST NOT call authenticate automatically!")
     elif m == "session/new":
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sess_sumi_live_1"}}), flush=True)
+        sess_seq += 1
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":f"sess_sumi_live_{sess_seq}"}}), flush=True)
+    elif m == "session/set_config_option":
+        p = msg.get("params", {})
+        with cfg_p.open("a", encoding="utf-8") as cf:
+            cf.write(json.dumps({"sessionId": p.get("sessionId"), "configId": p.get("configId"), "value": p.get("value")}) + "\n")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}}), flush=True)
     elif m == "session/prompt":
         sid = msg["params"]["sessionId"]
         ptxt = msg["params"]["prompt"][0]["text"]
         with log_p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"len": len(ptxt), "text": ptxt}) + "\n")
+            f.write(json.dumps({"sessionId": sid, "len": len(ptxt), "text": ptxt}) + "\n")
         if "SLOW_CANCEL_TEST" in ptxt:
             print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Đang suy luận..."}}}}), flush=True)
             # Wait on stdin for session/cancel while keeping process alive!
@@ -3097,6 +3143,10 @@ for raw in sys.stdin:
         .replace(
             "__LOG_PATH__",
             &serde_json::to_string(&log_file.display().to_string()).unwrap(),
+        )
+        .replace(
+            "__CFG_LOG_PATH__",
+            &serde_json::to_string(&cfg_log_file.display().to_string()).unwrap(),
         );
         std::fs::write(&mock_agy, script).unwrap();
         let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
@@ -3241,6 +3291,71 @@ for raw in sys.stdin:
                 ..
             }
         ));
+
+        // Turn 5 & 6 (v4.5.1 Multi-Session ACP Config Isolation):
+        // Switching to a second thread `"copilot:thread_2"` with `claude-opus-4-6-thinking` / `low`
+        // and then switching back to `"companion_daily"` with `claude-opus-4-6-thinking` / `low`
+        // MUST issue `session/set_config_option` to BOTH `sess_sumi_live_2` AND `sess_sumi_live_1`!
+        let _out5 = worker_arc
+            .run_prompt_turn_streaming_cancelable(
+                "copilot:thread_2",
+                "CONSTITUTION_PREFIX",
+                None,
+                &heavy_grounded,
+                "Phiên 2",
+                Some("sig_vcb_1d"),
+                Some("claude-opus-4-6-thinking"),
+                Some("low"),
+                Some(&mock_agy),
+                |_| {},
+            )
+            .await
+            .expect("thread 2 ok");
+        let _out6 = worker_arc
+            .run_prompt_turn_streaming_cancelable(
+                "companion_daily",
+                "CONSTITUTION_PREFIX",
+                None,
+                &heavy_grounded,
+                "Quay lại phiên 1 với model mới",
+                Some("sig_fpt_1d_bar100"),
+                Some("claude-opus-4-6-thinking"),
+                Some("low"),
+                Some(&mock_agy),
+                |_| {},
+            )
+            .await
+            .expect("thread 1 model sync ok");
+
+        let cfg_logged: Vec<Value> = std::fs::read_to_string(&cfg_log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            cfg_logged.iter().any(|c| {
+                c["sessionId"] == "sess_sumi_live_2"
+                    && c["configId"] == "model"
+                    && c["value"] == "claude-opus-4-6-thinking"
+            }),
+            "Thread 2 must receive set_config_option(model)"
+        );
+        assert!(
+            cfg_logged.iter().any(|c| {
+                c["sessionId"] == "sess_sumi_live_1"
+                    && c["configId"] == "model"
+                    && c["value"] == "claude-opus-4-6-thinking"
+            }),
+            "Returning to Thread 1 with newly selected model MUST apply set_config_option(model) on sess_sumi_live_1!"
+        );
+        assert!(
+            cfg_logged.iter().any(|c| {
+                c["sessionId"] == "sess_sumi_live_1"
+                    && c["configId"] == "thought_level"
+                    && c["value"] == "low"
+            }),
+            "Returning to Thread 1 with newly selected thought_level MUST apply set_config_option(thought_level) on sess_sumi_live_1!"
+        );
 
         assert!(
             worker_arc.reap_if_idle(Duration::ZERO).await,
