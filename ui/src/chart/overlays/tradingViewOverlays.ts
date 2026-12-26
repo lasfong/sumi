@@ -431,6 +431,7 @@ function resolveCoordinatedHorizontalPillY(params: {
     return fallbackClamped
   }
 
+  const isReverse = Boolean((yAxis as { isReverse?: () => boolean } | null)?.isReverse?.())
   const items: VerticalPillItem[] = []
   for (const ov of siblings) {
     if (!ov || ov.visible === false) continue
@@ -451,10 +452,12 @@ function resolveCoordinatedHorizontalPillY(params: {
       const topY = Math.min(py0, py1)
       const bottomY = Math.max(py0, py1)
       if (boundingHeight > 0 && (bottomY < 0 || topY > boundingHeight)) continue
+      const midVal = (v0 + v1) / 2
       const ext = ov.extendData as { label?: string; priority?: number } | null | undefined
       items.push({
         id: ov.id,
         rawY: (topY + bottomY) / 2,
+        yOrderKey: isReverse ? midVal : -midVal,
         priority: inferHorizontalPillPriority(ext?.label, ext?.priority ?? 70),
         lane: 'primary_order',
       })
@@ -475,6 +478,7 @@ function resolveCoordinatedHorizontalPillY(params: {
       items.push({
         id: ov.id,
         rawY: py,
+        yOrderKey: isReverse ? v0 : -v0,
         priority,
         lane,
       })

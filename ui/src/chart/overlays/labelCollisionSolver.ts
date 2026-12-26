@@ -17,6 +17,13 @@ export interface VerticalPillItem {
   id: string
   rawY: number
   priority: number
+  /**
+   * Optional sub-pixel / price-space monotonic tie-breaker (`-price` on normal Y-axis,
+   * `+price` on reversed Y-axis). Needed because `klinecharts` `yAxis.convertToPixel(v)`
+   * returns `Math.round(...)` integers, which can round nearby prices (e.g. `TP 60,400`
+   * and `GV 60,270` on a `160px` compact pane) to the exact same integer `rawY`.
+   */
+  yOrderKey?: number
   lane?: OverlayPillLane
 }
 
@@ -54,11 +61,21 @@ function solveSingleLane(
     return
   }
 
-  // Sort strictly by true `rawY` ascending so higher prices on Y-axis never invert below lower prices;
-  // only break exact identical-coordinate ties (`|Δy| <= 1e-6`) by higher semantic priority then `id`.
+  // Sort strictly by true `rawY` ascending, then by sub-pixel price order `yOrderKey` when
+  // `klinecharts` integer rounding produces `dy === 0`, so higher prices on Y-axis NEVER invert
+  // below lower prices; only break truly identical price ties by higher semantic priority then `id`.
   const sorted = [...laneItems].sort((a, b) => {
     const dy = a.rawY - b.rawY
     if (Math.abs(dy) > 1e-6) return dy
+    if (
+      typeof a.yOrderKey === 'number' &&
+      typeof b.yOrderKey === 'number' &&
+      Number.isFinite(a.yOrderKey) &&
+      Number.isFinite(b.yOrderKey) &&
+      Math.abs(a.yOrderKey - b.yOrderKey) > 1e-9
+    ) {
+      return a.yOrderKey - b.yOrderKey
+    }
     if (b.priority !== a.priority) return b.priority - a.priority
     return a.id.localeCompare(b.id)
   })

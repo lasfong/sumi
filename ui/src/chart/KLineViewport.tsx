@@ -64,6 +64,7 @@ import { buildAutonomousCampaignOverlayPlan } from './overlays/autonomousCampaig
 import { registerAllCustomOverlays } from './overlays/registerAll'
 import {
   clearChartAdjKeepOutRightPx,
+  getChartAdjKeepOutRightPx,
   setChartAdjKeepOutRightPx,
 } from './overlays/tradingViewOverlays'
 import {
@@ -1189,6 +1190,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       })
     })
   }, [syncCandlePaneAnchor])
+
+  useEffect(() => {
+    const syncAdjKeepOut = () => {
+      const chart = chartRef.current
+      const el = adjBarRef.current
+      if (!chart?.id || !el) return
+      const measuredW = el.offsetWidth
+      if (measuredW > 20) {
+        const nextKeepOut = measuredW + 24
+        if (getChartAdjKeepOutRightPx(chart.id) !== nextKeepOut) {
+          setChartAdjKeepOutRightPx(chart.id, nextKeepOut)
+          chart.resize()
+        }
+      }
+    }
+    syncAdjKeepOut()
+    if (typeof ResizeObserver === 'undefined' || !adjBarRef.current) return
+    const ro = new ResizeObserver(() => {
+      syncAdjKeepOut()
+    })
+    ro.observe(adjBarRef.current)
+    return () => ro.disconnect()
+  }, [corpEvents.length, isMultiPane, pane.interval, dataReadyNonce])
 
   const suppressOverlayRemovedPersistRef = useRef<number>(0)
   const removeUserOverlaysProgrammatically = useCallback(

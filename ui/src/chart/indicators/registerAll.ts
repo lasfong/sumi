@@ -170,13 +170,17 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
     createTooltipDataSource: (params) => {
       const features = extractIndicatorTooltipFeatures(params.indicator as Indicator<unknown>)
       const paneMainSz =
-        isSubPaneSeries && typeof params.chart?.getSize === 'function'
+        typeof params.chart?.getSize === 'function'
           ? params.chart.getSize(params.indicator.paneId, 'main')
           : null
       const suppressSubLegends =
         isSubPaneSeries &&
         (params.indicator.visible === false ||
           (paneMainSz != null && (paneMainSz.height <= 28 || paneMainSz.width < 560)))
+      const suppressMainCustomLegends =
+        !isSubPaneSeries &&
+        (params.indicator.visible === false ||
+          (paneMainSz != null && (paneMainSz.width < 640 || paneMainSz.height < 210)))
 
       if (typeof origCreateTooltip === 'function') {
         const base = origCreateTooltip(params)
@@ -193,7 +197,9 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
         }
         return {
           ...base,
-          legends: suppressSubLegends ? [] : base.legends,
+          legends: (isSubPaneSeries ? suppressSubLegends : suppressMainCustomLegends)
+            ? []
+            : base.legends,
           features: features.length > 0 ? features : (base.features ?? []),
         }
       }

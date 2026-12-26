@@ -364,7 +364,7 @@ export const LabWorkspacePanel: React.FC = () => {
           <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
             {!chartCollapsedInLab && (
               <div
-                className="h-[42%] min-h-[190px] shrink-0 overflow-hidden"
+                className="h-[50%] min-h-[304px] shrink-0 overflow-hidden"
                 style={{ borderBottom: '1px solid var(--tv-border)' }}
               >
                 <KLineViewport
@@ -387,7 +387,7 @@ export const LabWorkspacePanel: React.FC = () => {
           <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
             {!chartCollapsedInLab && (
               <div
-                className="h-[42%] min-h-[190px] shrink-0 overflow-hidden"
+                className="h-[50%] min-h-[304px] shrink-0 overflow-hidden"
                 style={{ borderBottom: '1px solid var(--tv-border)' }}
               >
                 <KLineViewport

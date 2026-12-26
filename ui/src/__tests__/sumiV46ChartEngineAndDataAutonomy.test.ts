@@ -864,7 +864,8 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       expect(entry.collapsed ? entry.heightPx === 22 : entry.heightPx >= 52).toBe(true)
     }
 
-    // 3. Sub-pixel price separation (`|rawΔy| = 0.08px < 0.25px`, e.g. TP 60,400 above GV 60,270 in compact WFO chart) NEVER inverts Y-order
+    // 3. Sub-pixel price separation (`|rawΔy| = 0.08px < 0.25px`) AND identical integer-rounded `rawY: 38`
+    //    (`klinecharts` `Math.round` rounding on compact 160px panes, e.g. TP 60,400 above GV 60,270) NEVER inverts Y-order
     const solved = solveVerticalPillCollisions(
       [
         { id: 'tp_60400', rawY: 98.12, priority: 60 },
@@ -876,5 +877,61 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     const yGv = solved.get('gv_60270')!
     expect(yTp).toBeLessThan(yGv)
     expect(yGv - yTp).toBeGreaterThanOrEqual(19.99)
+
+    const solvedIntegerTie = solveVerticalPillCollisions(
+      [
+        { id: 'gv_60270', rawY: 38, yOrderKey: -60270, priority: 90 },
+        { id: 'tp_60400', rawY: 38, yOrderKey: -60400, priority: 60 },
+      ],
+      { minGapPx: 20, minTopY: 22, maxBottomY: 170 },
+    )
+    const yTpTie = solvedIntegerTie.get('tp_60400')!
+    const yGvTie = solvedIntegerTie.get('gv_60270')!
+    expect(yTpTie).toBeLessThan(yGvTie)
+    expect(yGvTie - yTpTie).toBeGreaterThanOrEqual(19.99)
+
+    // 4. Compact 4-Grid (`width = 330 < 640`) & short Split/Lab panes (`height = 164 < 210`) suppress
+    //    verbose multi-item main-pane custom legends (`SUMI_V4_PA_STRUCTURE`) while preserving 1-line title + `[👁 ⚙ ✕]`
+    const { wrapIndicatorPresentationAdapter } = await import('../chart/indicators/registerAll')
+    const mainCustomWrapped = wrapIndicatorPresentationAdapter({
+      name: 'SUMI_V4_PA_STRUCTURE',
+      series: 'price' as never,
+      createTooltipDataSource: () => ({
+        name: 'Sumi v4 · Cấu Trúc PA × VP60',
+        calcParamsText: '',
+        features: [],
+        legends: [
+          { title: { text: 'Điểm mua: ', color: '#787B86' }, value: { text: 'M2/M3', color: '#089981' } },
+          { title: { text: 'Flip-Zone: ', color: '#787B86' }, value: { text: '45,600', color: '#F59E0B' } },
+        ],
+      }),
+    } as never)
+
+    const narrow4GridTip = mainCustomWrapped.createTooltipDataSource?.({
+      chart: { getSize: () => ({ width: 330, height: 220, left: 0, right: 330, top: 0, bottom: 220 }) } as never,
+      indicator: { paneId: 'candle_pane', visible: true } as never,
+    } as never)
+    expect(narrow4GridTip?.name).toBe('Sumi v4 · Cấu Trúc PA × VP60')
+    expect(narrow4GridTip?.legends).toEqual([])
+
+    const shortLabTip = mainCustomWrapped.createTooltipDataSource?.({
+      chart: { getSize: () => ({ width: 920, height: 164, left: 0, right: 920, top: 0, bottom: 164 }) } as never,
+      indicator: { paneId: 'candle_pane', visible: true } as never,
+    } as never)
+    expect(shortLabTip?.legends).toEqual([])
+
+    const fullChartTip = mainCustomWrapped.createTooltipDataSource?.({
+      chart: { getSize: () => ({ width: 960, height: 380, left: 0, right: 960, top: 0, bottom: 380 }) } as never,
+      indicator: { paneId: 'candle_pane', visible: true } as never,
+    } as never)
+    expect(fullChartTip?.legends?.length).toBe(2)
+
+    // 5. LabWorkspacePanel `min-h-[304px]` (`278px` KLineViewport after `26px` ChartQuickStrip) guarantees `candle_pane >= 156px >= 150px` with 4 sub-panes
+    const lab304Budget = computeSubPaneHeightBudget({
+      containerHeight: 278,
+      isMultiPane: false,
+      subSpecs: fourSubs,
+    })
+    expect(lab304Budget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(156)
   })
 })
