@@ -1,7 +1,11 @@
 import type { Period } from 'klinecharts'
 import type { IntervalKey } from '../types/market'
 
-export const ALL_INTERVALS: Array<{ key: IntervalKey; label: string; group: 'Phút' | 'Giờ' | 'Ngày' }> = [
+export const ALL_INTERVALS: Array<{
+  key: IntervalKey
+  label: string
+  group: 'Phút' | 'Giờ' | 'Ngày' | 'Tuần' | 'Tháng'
+}> = [
   { key: '1m', label: '1m', group: 'Phút' },
   { key: '5m', label: '5m', group: 'Phút' },
   { key: '15m', label: '15m', group: 'Phút' },
@@ -9,8 +13,8 @@ export const ALL_INTERVALS: Array<{ key: IntervalKey; label: string; group: 'Ph�
   { key: '1h', label: '1H', group: 'Giờ' },
   { key: '4h', label: '4H', group: 'Giờ' },
   { key: '1D', label: '1D', group: 'Ngày' },
-  { key: '1W', label: '1W', group: 'Ngày' },
-  { key: '1M', label: '1M', group: 'Ngày' },
+  { key: '1W', label: '1W', group: 'Tuần' },
+  { key: '1M', label: '1M', group: 'Tháng' },
 ]
 
 export const QUICK_INTERVALS: IntervalKey[] = ['15m', '1h', '1D', '1W']

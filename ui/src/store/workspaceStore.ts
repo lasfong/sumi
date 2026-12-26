@@ -60,9 +60,18 @@ import { notifyAlertTriggered, setOsNotificationEnabled } from '../utils/alertSo
 import {
   isSyntheticFormulaTicker,
   resolveCanonicalPlanNoteTicker,
+  resolveEffectiveShowVnBands,
   snapPriceToVenueTick,
   timestampMsToIctYmd,
 } from '../utils/vnMarket'
+import {
+  clampVnQuoteTimestampMs,
+  isVnExchangeTicker,
+  isVnExchangeTradingDayYmd,
+  lastCompletedVnEodSessionYmd,
+  latestActiveOrCompletedVnSessionYmd,
+  toIctYmdString,
+} from '../utils/vnSessionClock'
 
 const SETTINGS_SCHEMA_VERSION = 2
 
@@ -515,6 +524,46 @@ export const DEFAULT_SYNC: SyncOptions = {
   drawings: true,
 }
 
+const LEGACY_SEEDED_V22_TEMPLATE_IDS: ReadonlySet<string> = new Set([
+  'tpl_qmv_safe_bottom',
+  'tpl_qmv_core_vpa',
+  'tpl_qmv_ichimoku_v7',
+  'tpl_pa_medio_nukida',
+])
+
+function reconcileQuotesMapWithVnSessionClock(
+  quotesMap: Record<string, WatchlistQuoteSnapshot>,
+  clearBeforeTsMs?: number,
+): Record<string, WatchlistQuoteSnapshot> {
+  const nowMs = Date.now()
+  const activeYmd = latestActiveOrCompletedVnSessionYmd(nowMs)
+  const completedEodYmd = lastCompletedVnEodSessionYmd(nowMs)
+  const sessionSettled = activeYmd === completedEodYmd
+  const nextMap: Record<string, WatchlistQuoteSnapshot> = {}
+  for (const [k, v] of Object.entries(quotesMap)) {
+    const tk = v.ticker || k
+    const clampedTs =
+      typeof v.timestampMs === 'number' && Number.isFinite(v.timestampMs) && v.timestampMs > 0
+        ? clampVnQuoteTimestampMs(tk, v.timestampMs, nowMs)
+        : v.timestampMs
+    const quoteYmd = toIctYmdString(clampedTs)
+    const shouldClearLive =
+      Boolean(v.isLiveQuote) &&
+      ((typeof clearBeforeTsMs === 'number' && (clampedTs ?? 0) < clearBeforeTsMs) ||
+        (isVnExchangeTicker(tk) && sessionSettled && (!quoteYmd || quoteYmd <= completedEodYmd)))
+    if (clampedTs !== v.timestampMs || shouldClearLive) {
+      nextMap[k] = {
+        ...v,
+        timestampMs: clampedTs ?? null,
+        isLiveQuote: shouldClearLive ? false : v.isLiveQuote,
+      }
+    } else {
+      nextMap[k] = v
+    }
+  }
+  return nextMap
+}
+
 const DEFAULT_PANES: ChartPaneConfig[] = [
   {
     slotId: 'pane-0',
@@ -522,7 +571,10 @@ const DEFAULT_PANES: ChartPaneConfig[] = [
     interval: '1D',
     chartStyle: 'candle_solid',
     priceScale: 'normal',
-    showVnBands: true,
+    showVnBands: false,
+    vnBandsMode: 'auto',
+    showPositionPlanLines: true,
+    maximizedPaneId: null,
     showCountdown: true,
     indicators: [
       { id: 'ind_vol_0', name: 'VOL', paneId: 'pane_vol_0', isMain: false, calcParams: [5, 20], visible: true },
@@ -543,6 +595,9 @@ const DEFAULT_PANES: ChartPaneConfig[] = [
     chartStyle: 'candle_solid',
     priceScale: 'normal',
     showVnBands: true,
+    vnBandsMode: 'auto',
+    showPositionPlanLines: true,
+    maximizedPaneId: null,
     showCountdown: true,
     indicators: [
       { id: 'ind_vol_1', name: 'VOL', paneId: 'pane_vol_1', isMain: false, calcParams: [5, 20], visible: true },
@@ -563,6 +618,9 @@ const DEFAULT_PANES: ChartPaneConfig[] = [
     chartStyle: 'candle_solid',
     priceScale: 'normal',
     showVnBands: true,
+    vnBandsMode: 'auto',
+    showPositionPlanLines: true,
+    maximizedPaneId: null,
     showCountdown: true,
     indicators: [
       { id: 'ind_vol_2', name: 'VOL', paneId: 'pane_vol_2', isMain: false, calcParams: [5, 20], visible: true },
@@ -583,6 +641,9 @@ const DEFAULT_PANES: ChartPaneConfig[] = [
     chartStyle: 'candle_solid',
     priceScale: 'normal',
     showVnBands: true,
+    vnBandsMode: 'auto',
+    showPositionPlanLines: true,
+    maximizedPaneId: null,
     showCountdown: true,
     indicators: [
       { id: 'ind_vol_3', name: 'VOL', paneId: 'pane_vol_3', isMain: false, calcParams: [5, 20], visible: true },
@@ -755,6 +816,8 @@ export interface WorkspaceState {
   inspectedRealCampaign: RealTradeCampaignDto | null
   syncingRealPortfolio: boolean
   lastPostAtcPersonalSyncDate: string | null
+  lastAutonomousEodSettleDate: string | null
+  lastAutoDailyBackupCheckAtMs: number
   companionChatMessages: CompanionRenderedChatItem[]
   symbolPlanNotes: Record<string, SymbolPlanNoteV1>
   symbolPlanNoteTombstones: Record<string, number>
@@ -775,6 +838,12 @@ export interface WorkspaceState {
   setActivePriceScale: (scale: PriceScaleKind) => void
   togglePaneAdjustment: (slotId?: string) => void
   toggleActiveVnBands: () => void
+  togglePaneVnBands: (paneId: string) => void
+  togglePanePositionPlanLines: (paneId: string) => void
+  toggleSubPaneCollapsed: (paneId: string, specId: string) => void
+  toggleChartSubPaneMaximized: (paneId: string, targetKLinePaneId: string) => void
+  moveSubPaneIndicator: (paneId: string, specId: string, dir: 'up' | 'down') => void
+  setSubPaneCustomHeight: (paneId: string, specId: string, heightPx: number) => void
   toggleActiveCountdown: () => void
 
   addIndicatorToActivePane: (spec: Omit<SavedIndicatorSpec, 'id'>, slotId?: string) => void
@@ -1014,6 +1083,7 @@ export interface WorkspaceState {
   dismissDueCompanionReminder: (reminderId: string) => Promise<void>
   syncRealPortfolioNow: (forceFull?: boolean) => Promise<void>
   maybeRunPostAtcPersonalFillSync: () => Promise<boolean>
+  maybeRunAutonomousPostAtcSettle: (reason: 'startup' | 'interval_60s') => Promise<boolean>
   completeDojoPracticeSession: () => Promise<void>
   inspectRealCampaignOnChart: (campaign: RealTradeCampaignDto | null) => void
   startRealCampaignDojoReplay: (canonicalTicker: string, entryDate: string) => Promise<void>
@@ -1129,6 +1199,7 @@ let brokerRequestSeq = 0
 let pendingBarsRefreshedTimer: ReturnType<typeof setTimeout> | null = null
 let startupMiniSyncTimer: number | null = null
 let startupScreenerPrewarmTimer: number | null = null
+let autonomousPostAtcSettleInFlight = false
 const pendingBarsRefreshedTickers = new Set<string>()
 const pendingBarsRefreshedResolvers: Array<() => void> = []
 const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth < 1800
@@ -1264,6 +1335,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   inspectedRealCampaign: null,
   syncingRealPortfolio: false,
   lastPostAtcPersonalSyncDate: null,
+  lastAutonomousEodSettleDate: null,
+  lastAutoDailyBackupCheckAtMs: 0,
   companionChatMessages: [],
   symbolPlanNotes: {},
   symbolPlanNoteTombstones: {},
@@ -1301,14 +1374,33 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       // Never hydrate an ephemeral Blind Dojo alias (`MÃ ẨN #...`) when no active Replay runtime owns it
       if (!activeReplay?.active) {
         const cleanFallback = panes.find((p) => !p.ticker.startsWith('MÃ ẨN'))?.ticker ?? 'HOSE:FPT'
-        const cleanIsVn =
-          cleanFallback.startsWith('HOSE:') ||
-          cleanFallback.startsWith('HNX:') ||
-          cleanFallback.startsWith('UPCOM:')
         panes = panes.map((p) =>
-          p.ticker.startsWith('MÃ ẨN') ? { ...p, ticker: cleanFallback, showVnBands: cleanIsVn } : p,
+          p.ticker.startsWith('MÃ ẨN')
+            ? {
+                ...p,
+                ticker: cleanFallback,
+                showVnBands: resolveEffectiveShowVnBands(
+                  p.interval,
+                  cleanFallback,
+                  p.vnBandsMode,
+                  p.showVnBands,
+                ),
+              }
+            : p,
         )
       }
+
+      // Normalize hydrated panes to timeframe-aware `vnBandsMode` (`OFF` on `1D/1W/1M`, `ON` on intraday `1m..4h` by default)
+      panes = panes.map((p) => {
+        const mode = p.vnBandsMode ?? (p.showVnBands === false ? 'off' : 'auto')
+        return {
+          ...p,
+          vnBandsMode: mode,
+          showPositionPlanLines: p.showPositionPlanLines ?? true,
+          maximizedPaneId: p.maximizedPaneId ?? null,
+          showVnBands: resolveEffectiveShowVnBands(p.interval, p.ticker, mode, p.showVnBands),
+        }
+      })
 
       // Migrate v2.0.0 workspace settings to v2.1.0 Multi-Timeframe TradingView defaults:
       // sync.symbol = true, sync.interval = false, and multi-timeframe intervals (1D / 4h / 1h / 15m).
@@ -1319,17 +1411,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       if (savedVersion < SETTINGS_SCHEMA_VERSION) {
         const primaryTicker = panes[0]?.ticker ?? 'HOSE:FPT'
-        const isVnPrimary =
-          primaryTicker.startsWith('HOSE:') ||
-          primaryTicker.startsWith('HNX:') ||
-          primaryTicker.startsWith('UPCOM:')
         const mtfIntervals: IntervalKey[] = ['1D', '4h', '1h', '15m']
-        panes = panes.map((p, idx) => ({
-          ...p,
-          ticker: primaryTicker,
-          interval: mtfIntervals[idx] ?? p.interval,
-          showVnBands: isVnPrimary,
-        }))
+        panes = panes.map((p, idx) => {
+          const nextIv = mtfIntervals[idx] ?? p.interval
+          return {
+            ...p,
+            ticker: primaryTicker,
+            interval: nextIv,
+            vnBandsMode: 'auto',
+            showVnBands: resolveEffectiveShowVnBands(nextIv, primaryTicker, 'auto', true),
+          }
+        })
         sync = DEFAULT_SYNC
       }
 
@@ -1346,12 +1438,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         bottomDockOpen = false
         if (dTicker || dInterval) {
           const t = dTicker || panes[0].ticker
-          const isVn = t.startsWith('HOSE:') || t.startsWith('HNX:') || t.startsWith('UPCOM:')
-          panes = panes.map((p, idx) =>
-            idx === 0
-              ? { ...p, ticker: t, interval: dInterval || p.interval, showVnBands: isVn }
-              : p,
-          )
+          panes = panes.map((p, idx) => {
+            if (idx !== 0) return p
+            const nextIv = dInterval || p.interval
+            return {
+              ...p,
+              ticker: t,
+              interval: nextIv,
+              showVnBands: resolveEffectiveShowVnBands(nextIv, t, p.vnBandsMode, p.showVnBands),
+            }
+          })
         }
       }
 
@@ -1387,7 +1483,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         activeWatchlistId,
         alerts: boot.alerts,
         layouts: boot.layouts,
-        indicatorTemplates: boot.indicatorTemplates ?? [],
+        indicatorTemplates: (boot.indicatorTemplates ?? []).filter(
+          (tpl) => !LEGACY_SEEDED_V22_TEMPLATE_IDS.has(tpl.id),
+        ),
         replaySessions: boot.replaySessions ?? [],
         symbolFlags: Object.fromEntries(
           (boot.symbolFlags ?? []).map((f) => [f.ticker.trim().toUpperCase(), f.color]),
@@ -1547,7 +1645,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setActiveTicker: (ticker, slotId) => {
     const targetSlot = slotId ?? get().activeSlotId
     const syncSymbol = get().sync.symbol
-    const isVn = ticker.startsWith('HOSE:') || ticker.startsWith('HNX:') || ticker.startsWith('UPCOM:')
     const activeRep = get().replay
     if (activeRep?.active && activeRep.ticker.toUpperCase() !== ticker.toUpperCase()) {
       void get().stopReplay()
@@ -1557,7 +1654,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       inspectedRealCampaign: null,
       panes: s.panes.map((p) =>
         syncSymbol || p.slotId === targetSlot
-          ? { ...p, ticker, showVnBands: isVn }
+          ? {
+              ...p,
+              ticker,
+              showVnBands: resolveEffectiveShowVnBands(
+                p.interval,
+                ticker,
+                p.vnBandsMode,
+                p.showVnBands,
+              ),
+            }
           : p,
       ),
     }))
@@ -1583,7 +1689,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     )
     set((s) => ({
       replaySelectingCut: false,
-      panes: s.panes.map((p) => (syncIv || p.slotId === targetSlot ? { ...p, interval } : p)),
+      panes: s.panes.map((p) =>
+        syncIv || p.slotId === targetSlot
+          ? {
+              ...p,
+              interval,
+              showVnBands: resolveEffectiveShowVnBands(
+                interval,
+                p.ticker,
+                p.vnBandsMode,
+                p.showVnBands,
+              ),
+            }
+          : p,
+      ),
     }))
     schedulePersistSettings(get())
     if (!keepReplayAlive) {
@@ -1620,11 +1739,158 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   toggleActiveVnBands: () => {
-    const slot = get().activeSlotId
+    const slot = get().uiMode !== 'pro' ? (get().panes[0]?.slotId ?? 'pane-0') : get().activeSlotId
+    get().togglePaneVnBands(slot)
+  },
+
+  togglePaneVnBands: (paneId) => {
     set((s) => ({
-      panes: s.panes.map((p) => (p.slotId === slot ? { ...p, showVnBands: !p.showVnBands } : p)),
+      panes: s.panes.map((p) => {
+        if (p.slotId !== paneId) return p
+        const curOn = resolveEffectiveShowVnBands(
+          p.interval,
+          p.ticker,
+          p.vnBandsMode,
+          p.showVnBands,
+        )
+        const nextOn = !curOn
+        return {
+          ...p,
+          vnBandsMode: nextOn ? 'on' : 'off',
+          showVnBands: nextOn,
+        }
+      }),
     }))
     schedulePersistSettings(get())
+  },
+
+  togglePanePositionPlanLines: (paneId) => {
+    set((s) => ({
+      panes: s.panes.map((p) =>
+        p.slotId === paneId
+          ? { ...p, showPositionPlanLines: !(p.showPositionPlanLines ?? true) }
+          : p,
+      ),
+    }))
+    schedulePersistSettings(get())
+  },
+
+  toggleSubPaneCollapsed: (paneId, specId) => {
+    set((s) => ({
+      panes: s.panes.map((p) => {
+        if (p.slotId !== paneId) return p
+        let nextMaximized = p.maximizedPaneId ?? null
+        const nextIndicators = p.indicators.map((ind) => {
+          if (ind.id !== specId || ind.isMain) return ind
+          const currentlyCollapsed = Boolean(ind.collapsed) || ind.visible === false
+          if (currentlyCollapsed) {
+            if (nextMaximized === 'candle_pane') {
+              nextMaximized = null
+            }
+            return { ...ind, collapsed: false, visible: true }
+          }
+          if (nextMaximized === `pane_${ind.id}`) {
+            nextMaximized = null
+          }
+          return { ...ind, collapsed: true }
+        })
+        return {
+          ...p,
+          maximizedPaneId: nextMaximized,
+          indicators: nextIndicators,
+        }
+      }),
+    }))
+    const pane = get().panes.find((p) => p.slotId === paneId)
+    if (pane) {
+      void api.savePaneIndicators(paneId, pane.indicators)
+    }
+    schedulePersistSettings(get())
+  },
+
+  toggleChartSubPaneMaximized: (paneId, targetKLinePaneId) => {
+    set((s) => ({
+      panes: s.panes.map((p) => {
+        if (p.slotId !== paneId) return p
+        const nextMax = p.maximizedPaneId === targetKLinePaneId ? null : targetKLinePaneId
+        const nextIndicators =
+          nextMax && nextMax !== 'candle_pane'
+            ? p.indicators.map((ind) =>
+                `pane_${ind.id}` === nextMax
+                  ? { ...ind, collapsed: false, visible: true }
+                  : ind,
+              )
+            : p.indicators
+        return {
+          ...p,
+          maximizedPaneId: nextMax,
+          indicators: nextIndicators,
+        }
+      }),
+    }))
+    const pane = get().panes.find((p) => p.slotId === paneId)
+    if (pane) {
+      void api.savePaneIndicators(paneId, pane.indicators)
+    }
+    schedulePersistSettings(get())
+  },
+
+  moveSubPaneIndicator: (paneId, specId, dir) => {
+    set((s) => ({
+      panes: s.panes.map((p) => {
+        if (p.slotId !== paneId) return p
+        const subIndices: number[] = []
+        p.indicators.forEach((ind, idx) => {
+          if (!ind.isMain && ind.paneId !== 'candle_pane') {
+            subIndices.push(idx)
+          }
+        })
+        const subPos = subIndices.findIndex((i) => p.indicators[i]?.id === specId)
+        if (subPos < 0) return p
+        const swapPos = dir === 'up' ? subPos - 1 : subPos + 1
+        if (swapPos < 0 || swapPos >= subIndices.length) return p
+        const idxA = subIndices[subPos]!
+        const idxB = subIndices[swapPos]!
+        const nextIndicators = [...p.indicators]
+        const tmp = nextIndicators[idxA]!
+        nextIndicators[idxA] = nextIndicators[idxB]!
+        nextIndicators[idxB] = tmp
+        return {
+          ...p,
+          indicators: nextIndicators,
+        }
+      }),
+    }))
+    const pane = get().panes.find((p) => p.slotId === paneId)
+    if (pane) {
+      void api.savePaneIndicators(paneId, pane.indicators)
+    }
+    schedulePersistSettings(get())
+  },
+
+  setSubPaneCustomHeight: (paneId, specId, heightPx) => {
+    const clamped = Math.max(36, Math.min(480, Math.round(heightPx)))
+    if (!Number.isFinite(clamped)) return
+    let changed = false
+    set((s) => ({
+      panes: s.panes.map((p) => {
+        if (p.slotId !== paneId) return p
+        const nextIndicators = p.indicators.map((ind) => {
+          if (ind.id !== specId || ind.isMain) return ind
+          if (ind.paneHeightPx === clamped) return ind
+          changed = true
+          return { ...ind, paneHeightPx: clamped }
+        })
+        return changed ? { ...p, indicators: nextIndicators } : p
+      }),
+    }))
+    if (changed) {
+      const pane = get().panes.find((p) => p.slotId === paneId)
+      if (pane) {
+        void api.savePaneIndicators(paneId, pane.indicators)
+      }
+      schedulePersistSettings(get())
+    }
   },
 
   toggleActiveCountdown: () => {
@@ -1697,7 +1963,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         p.slotId === slot
           ? {
               ...p,
-              indicators: p.indicators.map((ind) => (ind.id === id ? { ...ind, ...patch } : ind)),
+              indicators: p.indicators.map((ind) => {
+                if (ind.id !== id) return ind
+                const clearCollapsed =
+                  patch.visible === true && patch.collapsed === undefined ? { collapsed: false } : {}
+                return { ...ind, ...clearCollapsed, ...patch }
+              }),
             }
           : p,
       ),
@@ -1717,7 +1988,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       indicatorUndoStack: [...s.indicatorUndoStack.slice(-24), { slotId: slot, indicators: prevIndicators }],
       indicatorRedoStack: [],
       panes: s.panes.map((p) =>
-        p.slotId === slot ? { ...p, indicators: p.indicators.filter((ind) => ind.id !== id) } : p,
+        p.slotId === slot
+          ? {
+              ...p,
+              maximizedPaneId:
+                p.maximizedPaneId === `pane_${id}` ? null : (p.maximizedPaneId ?? null),
+              indicators: p.indicators.filter((ind) => ind.id !== id),
+            }
+          : p,
       ),
       editingIndicator:
         s.editingIndicator?.slotId === slot && s.editingIndicator?.indicatorId === id
@@ -1849,8 +2127,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : visiblePanes.find((p) => p.interval === '1D') ?? activePane
     const targetSlotId = targetPane.slotId
     const upperTicker = entry.ticker.toUpperCase()
-    const isVn =
-      upperTicker.startsWith('HOSE:') || upperTicker.startsWith('HNX:') || upperTicker.startsWith('UPCOM:')
     const syncSymbol = state.sync.symbol
     const sortedEvents = [...events].sort((a, b) => a.seq - b.seq)
 
@@ -1860,10 +2136,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       yumekoAsOf: unlockYumeko ? null : s.yumekoAsOf,
       panes: s.panes.map((p) => {
         if (p.slotId === targetSlotId) {
-          return { ...p, ticker: upperTicker, interval: '1D' as IntervalKey, showVnBands: isVn }
+          return {
+            ...p,
+            ticker: upperTicker,
+            interval: '1D' as IntervalKey,
+            showVnBands: resolveEffectiveShowVnBands(
+              '1D',
+              upperTicker,
+              p.vnBandsMode,
+              p.showVnBands,
+            ),
+          }
         }
         if (syncSymbol) {
-          return { ...p, ticker: upperTicker, showVnBands: isVn }
+          return {
+            ...p,
+            ticker: upperTicker,
+            showVnBands: resolveEffectiveShowVnBands(
+              p.interval,
+              upperTicker,
+              p.vnBandsMode,
+              p.showVnBands,
+            ),
+          }
         }
         return p
       }),
@@ -2659,8 +2954,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (didChange) {
         set((s) => {
           const updatedSet = new Set(rep.updatedTickers.map((t) => t.toUpperCase()))
+          const baseReconciled = reconcileQuotesMapWithVnSessionClock(s.quotesMap)
           const nextQuotesMap: Record<string, WatchlistQuoteSnapshot> = {}
-          for (const [k, v] of Object.entries(s.quotesMap)) {
+          for (const [k, v] of Object.entries(baseReconciled)) {
             const touched =
               updatedSet.size === 0 || updatedSet.has(k.toUpperCase())
             nextQuotesMap[k] =
@@ -2688,19 +2984,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             `Đã cập nhật ${Math.max(1, rep.updatedTickers.length || rep.updatedSplitsSymbols)} mã ưu tiên (Splits + Raw · VNINDEX ${rep.vnindexLatestDate ?? 'mới nhất'})`,
           )
         }
-      } else if (!onlyIfStale) {
-        const [status] = await Promise.all([
-          api.getDataStatus().catch(() => null),
-          get().refreshWatchlistQuotes(false),
-        ])
-        if (status) {
-          set({ dataStatus: status })
-        }
-        if (!silent) {
-          get().pushToast(
-            'info',
-            `Bảng giá & Danh mục đã đồng bộ phiên mới nhất (${rep.vnindexLatestDate ?? 'hiện tại'})`,
-          )
+      } else {
+        set((s) => ({
+          quotesMap: reconcileQuotesMapWithVnSessionClock(s.quotesMap),
+        }))
+        if (!onlyIfStale) {
+          const [status] = await Promise.all([
+            api.getDataStatus().catch(() => null),
+            get().refreshWatchlistQuotes(false),
+          ])
+          if (status) {
+            set({ dataStatus: status })
+          }
+          if (!silent) {
+            get().pushToast(
+              'info',
+              `Bảng giá & Danh mục đã đồng bộ phiên mới nhất (${rep.vnindexLatestDate ?? 'hiện tại'})`,
+            )
+          }
         }
       }
       return rep
@@ -2817,8 +3118,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   applyLiveQuote: (quote) => {
     const prevSnap = get().quotesMap[quote.ticker]
-    const prevYmd = timestampMsToIctYmd(prevSnap?.timestampMs)
-    const incomingYmd = timestampMsToIctYmd(quote.timestamp_ms)
+    const rawIncomingMs =
+      quote.timestamp_ms != null && Number.isFinite(quote.timestamp_ms) && quote.timestamp_ms > 0
+        ? quote.timestamp_ms < 1e11
+          ? quote.timestamp_ms * 1000
+          : quote.timestamp_ms
+        : 0
+    const incomingRefMs = rawIncomingMs > 0 ? rawIncomingMs : Date.now()
+    const clampedIncomingTsMs = clampVnQuoteTimestampMs(
+      quote.ticker,
+      rawIncomingMs,
+      incomingRefMs,
+    )
+    const clampedPrevTsMs =
+      prevSnap?.timestampMs != null && prevSnap.timestampMs > 0
+        ? clampVnQuoteTimestampMs(
+            quote.ticker,
+            prevSnap.timestampMs,
+            prevSnap.timestampMs < 1e11 ? prevSnap.timestampMs * 1000 : prevSnap.timestampMs,
+          )
+        : null
+    const prevYmd = timestampMsToIctYmd(clampedPrevTsMs)
+    const incomingYmd = timestampMsToIctYmd(clampedIncomingTsMs)
     if (prevSnap && prevYmd && incomingYmd && incomingYmd < prevYmd) {
       return
     }
@@ -2841,15 +3162,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     set((s) => {
       const cur = s.quotesMap[quote.ticker]
-      const curYmd = timestampMsToIctYmd(cur?.timestampMs)
+      const curClampedTsMs =
+        cur?.timestampMs != null && cur.timestampMs > 0
+          ? clampVnQuoteTimestampMs(
+              quote.ticker,
+              cur.timestampMs,
+              cur.timestampMs < 1e11 ? cur.timestampMs * 1000 : cur.timestampMs,
+            )
+          : null
+      const curYmd = timestampMsToIctYmd(curClampedTsMs)
       if (cur && curYmd && incomingYmd && incomingYmd < curYmd) {
         return s
       }
       const sameSessionAsCur = !curYmd || !incomingYmd || curYmd === incomingYmd
       const nextIsLiveQuote = Boolean(hasIncomingPrice || (sameSessionAsCur && cur?.isLiveQuote))
       const nextTimestampMs = nextIsLiveQuote
-        ? quote.timestamp_ms
-        : (cur?.timestampMs ?? quote.timestamp_ms)
+        ? clampedIncomingTsMs
+        : (curClampedTsMs ?? clampedIncomingTsMs)
       const prevClose =
         quote.prev_close ??
         (sameSessionAsCur ? cur?.prevClose : cur?.lastPrice) ??
@@ -3116,18 +3445,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 
   applyIndicatorTemplate: (tpl) => {
-    const slot = get().activeSlotId
+    const slot = get().uiMode !== 'pro' ? (get().panes[0]?.slotId ?? 'pane-0') : get().activeSlotId
     const curPane = get().panes.find((p) => p.slotId === slot)
     const prevIndicators = curPane ? curPane.indicators.map((i) => ({ ...i })) : []
+    const nowTag = Date.now()
     const freshIndicators = tpl.indicators.map((ind, idx) => ({
       ...ind,
-      id: `${ind.name.toLowerCase()}_${Date.now()}_${idx}`,
-      paneId: ind.isMain ? 'candle_pane' : `pane_${ind.name.toLowerCase()}_${Date.now()}_${idx}`,
+      collapsed: false,
+      visible: true,
+      id: `${ind.name.toLowerCase()}_${nowTag}_${idx}`,
+      paneId: ind.isMain ? 'candle_pane' : `pane_${ind.name.toLowerCase()}_${nowTag}_${idx}`,
     }))
     set((s) => ({
       indicatorUndoStack: [...s.indicatorUndoStack.slice(-24), { slotId: slot, indicators: prevIndicators }],
       indicatorRedoStack: [],
-      panes: s.panes.map((p) => (p.slotId === slot ? { ...p, indicators: freshIndicators } : p)),
+      panes: s.panes.map((p) =>
+        p.slotId === slot
+          ? { ...p, maximizedPaneId: null, indicators: freshIndicators }
+          : p,
+      ),
     }))
     void api.savePaneIndicators(slot, freshIndicators)
     schedulePersistSettings(get())
@@ -3283,17 +3619,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       )
       const status = await api.getDataStatus()
       set((s) => {
-        const resetLiveFlagsMap: Record<string, WatchlistQuoteSnapshot> =
-          summary.updatedBars > 0
-            ? Object.fromEntries(
-                Object.entries(s.quotesMap).map(([k, v]) => [
-                  k,
-                  v.isLiveQuote && (v.timestampMs ?? 0) < syncStartedAtMs
-                    ? { ...v, isLiveQuote: false }
-                    : v,
-                ]),
-              )
-            : s.quotesMap
+        const resetLiveFlagsMap = reconcileQuotesMapWithVnSessionClock(
+          s.quotesMap,
+          summary.updatedBars > 0 ? syncStartedAtMs : undefined,
+        )
         return {
           dataStatus: status,
           syncingEod: false,
@@ -3334,9 +3663,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           }
         }, 1800)
       }
-      const stale = status.freshness?.stale_series ?? 0
+      const stale = status.freshness?.staleSeries ?? 0
       const vniDate =
-        summary.vnindexLatestDate ?? status.freshness?.expected_session_date ?? 'phiên mới nhất'
+        summary.vnindexLatestDate ?? status.freshness?.expectedSessionDate ?? 'phiên mới nhất'
       const rawNote = summary.syncedUnadjustedSymbols
         ? `, +${summary.syncedUnadjustedSymbols} mã Raw VND`
         : ''
@@ -3494,12 +3823,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const snap = await api.replayRevealBlindDrill()
       const bd = snap.blindDrill
       const slot = get().activeSlotId
-      const isVn = Boolean(
-        bd?.realTicker &&
-          (bd.realTicker.startsWith('HOSE:') ||
-            bd.realTicker.startsWith('HNX:') ||
-            bd.realTicker.startsWith('UPCOM:')),
-      )
       set((s) => ({
         preBlindDrillState: null,
         replay: snap,
@@ -3508,14 +3831,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         debriefModalOpen: true,
         broker: snap.broker ?? s.broker,
         panes: bd?.realTicker
-          ? s.panes.map((p) => (p.slotId === slot ? { ...p, ticker: bd.realTicker, showVnBands: isVn } : p))
+          ? s.panes.map((p) =>
+              p.slotId === slot
+                ? {
+                    ...p,
+                    ticker: bd.realTicker,
+                    showVnBands: resolveEffectiveShowVnBands(
+                      p.interval,
+                      bd.realTicker,
+                      p.vnBandsMode,
+                      p.showVnBands,
+                    ),
+                  }
+                : p,
+            )
           : s.panes,
         replayResetNonce: s.replayResetNonce + 1,
       }))
       if (bd?.realTicker) {
         get().pushToast(
           'info',
-          `👁 Đã lật mở mã thật: ${bd.realTicker} (Mốc cắt lịch sử: ${bd.cutDate})`,
+          `👁 Đã lật mở đề — Mã gốc: ${bd.realTicker} (Mốc cắt lịch sử: ${bd.cutDate})`,
         )
       }
       await get().completeDojoPracticeSession()
@@ -4543,10 +4879,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     )
     if (!hasPersonalRead) return false
     const routine = st.companionRoutineStatus
-    if (!routine || !routine.isVnTradingDay || routine.isVnHoliday) return false
-    const ictMins = parseIctMinutesSinceMidnight(routine.nowIctIso)
-    if (ictMins === null || ictMins < 15 * 60 + 10) return false
-    if (st.lastPostAtcPersonalSyncDate === routine.tradingDate) return false
+    const parsedRoutineMs = routine?.nowIctIso ? Date.parse(routine.nowIctIso) : Number.NaN
+    const refNowMs = Number.isFinite(parsedRoutineMs) ? parsedRoutineMs : Date.now()
+    const targetCompletedYmd =
+      routine?.phaseCode === 'post_close_1510' &&
+      routine.tradingDate &&
+      isVnExchangeTradingDayYmd(routine.tradingDate)
+        ? routine.tradingDate
+        : lastCompletedVnEodSessionYmd(refNowMs)
+    if (st.lastPostAtcPersonalSyncDate && st.lastPostAtcPersonalSyncDate >= targetCompletedYmd) {
+      return false
+    }
 
     set({ syncingRealPortfolio: true })
     try {
@@ -4558,7 +4901,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!refreshedOk) {
         return false
       }
-      set({ lastPostAtcPersonalSyncDate: routine.tradingDate })
+      set({ lastPostAtcPersonalSyncDate: targetCompletedYmd })
       const afterChk = get().companionRoutineStatus?.checklist
       if (afterChk && afterChk.todayNewFillsCount > 0 && !afterChk.eod5sChoice) {
         set({ companionCard: 'plan' })
@@ -4572,6 +4915,82 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return false
     } finally {
       set({ syncingRealPortfolio: false })
+    }
+  },
+
+  maybeRunAutonomousPostAtcSettle: async (reason) => {
+    const st = get()
+    const isBlindDrillUnrevealed = Boolean(
+      st.replay?.active && st.replay.blindDrill?.enabled && !st.replay.blindDrill.revealed,
+    )
+    if (
+      autonomousPostAtcSettleInFlight ||
+      st.dataStatus?.offlineMode ||
+      st.replay?.active ||
+      isBlindDrillUnrevealed ||
+      st.syncingEod
+    ) {
+      return false
+    }
+
+    autonomousPostAtcSettleInFlight = true
+    try {
+      const nowMs = Date.now()
+      // 1. Trigger `< 150ms` rolling 7-day `auto_daily` Dual-DB local backup check on startup & hourly
+      if (
+        reason === 'startup' ||
+        nowMs - get().lastAutoDailyBackupCheckAtMs >= 3_600_000
+      ) {
+        set({ lastAutoDailyBackupCheckAtMs: nowMs })
+        void api
+          .backupMaybeRunAutoDaily()
+          .then((snap) => {
+            if (snap) {
+              void get().refreshBackupSnapshots()
+            }
+          })
+          .catch(() => {})
+      }
+
+      // 2. Reconcile any lingering weekend/pre-open live quote flags
+      set((s) => ({
+        quotesMap: reconcileQuotesMapWithVnSessionClock(s.quotesMap),
+      }))
+
+      // 3. Settle full VN EOD universe once per completed EOD session (`>= 15:10 ICT`) when stale
+      let ds = get().dataStatus
+      if (!ds) {
+        ds = await api.getDataStatus().catch(() => null)
+        if (ds) set({ dataStatus: ds })
+      }
+      if (!ds || ds.offlineMode) return false
+
+      const targetCompletedYmd = lastCompletedVnEodSessionYmd(Date.now())
+      const staleCount = ds.freshness?.staleSeries ?? 0
+      const vniLatest = ds.vnindexLatestDate ?? ds.freshness?.newestCachedDate ?? ''
+      const needsEodSettle =
+        get().lastAutonomousEodSettleDate !== targetCompletedYmd &&
+        (staleCount > 0 || vniLatest < targetCompletedYmd)
+
+      let didSettle = false
+      if (needsEodSettle && !get().syncingEod && !get().replay?.active) {
+        set({ lastAutonomousEodSettleDate: targetCompletedYmd })
+        await get().syncUniverseEod('ALL_VN', 1500)
+        const afterDs = get().dataStatus
+        const afterVni = afterDs?.vnindexLatestDate ?? afterDs?.freshness?.newestCachedDate ?? ''
+        if ((afterDs?.freshness?.staleSeries ?? 0) > 0 && afterVni < targetCompletedYmd) {
+          // Allow retry on a subsequent tick if network was transiently unreachable
+          set({ lastAutonomousEodSettleDate: null })
+        } else {
+          didSettle = true
+        }
+      }
+
+      // 4. Also catch up post-ATC portfolio fills (including Friday fills when opened on Saturday!)
+      void get().maybeRunPostAtcPersonalFillSync()
+      return didSettle
+    } finally {
+      autonomousPostAtcSettleInFlight = false
     }
   },
 
@@ -4595,10 +5014,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       await get().refreshCompanionData(false)
       get().pushToast(
         'success',
-        `Đã đồng bộ Read-Only danh mục thật (${summary.openHoldingsCount} mã · ${summary.totalTransactionsStored} giao dịch 2021–2026)!`,
+        `Đã đồng bộ Read-Only danh mục (${summary.openHoldingsCount} mã · ${summary.totalTransactionsStored} giao dịch 2021–2026)!`,
       )
     } catch (err) {
-      get().pushToast('error', `Đồng bộ Danh mục thật lỗi: ${String(err)}`)
+      get().pushToast('error', `Đồng bộ Danh mục lỗi: ${String(err)}`)
     } finally {
       set({ syncingRealPortfolio: false })
     }
@@ -4611,7 +5030,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     const slot = get().activeSlotId
     const tk = campaign.canonicalTicker || `HOSE:${campaign.symbol}`
-    const isVn = tk.startsWith('HOSE:') || tk.startsWith('HNX:') || tk.startsWith('UPCOM:')
     set((s) => ({
       yumekoAsOf: null,
       bottomDockMaximized: false,
@@ -4621,7 +5039,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       inspectedRealCampaign: campaign,
       panes: s.panes.map((p) =>
         p.slotId === slot || (s.uiMode === 'companion' && p.slotId === 'pane-0')
-          ? { ...p, ticker: tk, interval: '1D', showVnBands: isVn }
+          ? {
+              ...p,
+              ticker: tk,
+              interval: '1D',
+              showVnBands: resolveEffectiveShowVnBands('1D', tk, p.vnBandsMode, p.showVnBands),
+            }
           : p,
       ),
       scrollToTimestampCmd: {
@@ -4676,7 +5099,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }))
       get().pushToast(
         'success',
-        `🥋 Đã mở Phòng Tập Mù Dojo (${snap.ticker} · Chuẩn hóa 100.00 — 0% lộ mã thật)! Hoàn tất & Lật mở đề để ghi nhận tiến độ Dojo.`,
+        `🥋 Đã mở Phòng Tập Mù Dojo (${snap.ticker} · Chuẩn hóa 100.00 — 0% lộ mã gốc)! Hoàn tất & Lật Mở Đề để ghi nhận tiến độ Dojo.`,
       )
     } catch (err) {
       get().pushToast('error', `Không thể mở Dojo Replay: ${String(err)}`)

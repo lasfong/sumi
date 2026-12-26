@@ -5,12 +5,13 @@
  * Strictly zero runtime `klinecharts` import (`import type` only) so pure calculation helpers
  * remain unit-testable in Node/Vitest without DOM `window`.
  */
-import type { IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
+import type { Indicator, IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
 import type {
   CompareSeriesResponse,
   SymbolFundamentalsResponse,
   ValuationQuarterDto,
 } from '../../types/market'
+import { isVn30FuturesTicker } from '../../utils/vnMarket'
 
 export const COMPARE_COLORS = [
   '#FF9800',
@@ -238,26 +239,69 @@ export function buildQuarterlyStepSeries(
   return out
 }
 
+function isLightDocumentTheme(): boolean {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'light'
+}
+
+function shouldUpdateOnExtendRev<D>(prev: Indicator<D>, current: Indicator<D>): { calc: boolean; draw: boolean } {
+  const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown } | null | undefined
+  const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown } | null | undefined
+  const calc =
+    prevExt?.calcRev !== curExt?.calcRev ||
+    prevExt?.ticker !== curExt?.ticker ||
+    prevExt?.nonce !== curExt?.nonce ||
+    JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams)
+  const draw =
+    calc ||
+    prev.visible !== current.visible ||
+    prev.extendData !== current.extendData ||
+    JSON.stringify(prev.styles) !== JSON.stringify(current.styles)
+  return { calc, draw }
+}
+
 function drawFundaBadge(
   ctx: CanvasRenderingContext2D,
   boundingWidth: number,
+  boundingHeight: number,
   label: string,
   hasData: boolean,
 ): void {
+  if (boundingHeight <= 26) return
+  const isLight = isLightDocumentTheme()
   ctx.save()
-  ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+  ctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
   const tw = ctx.measureText(label).width
   const bw = tw + 12
-  const bx = Math.max(6, boundingWidth - bw - 8)
-  const by = 5
-  ctx.fillStyle = hasData ? 'rgba(41, 98, 255, 0.16)' : 'rgba(120, 123, 134, 0.18)'
-  ctx.strokeStyle = hasData ? '#2962FF' : '#787B86'
+  const placeBelowWindowBar = boundingHeight >= 42
+  const rightInset = placeBelowWindowBar ? 8 : 114
+  const bx = Math.max(6, boundingWidth - bw - rightInset)
+  const by = placeBelowWindowBar ? 22 : 4
+  ctx.fillStyle = hasData
+    ? isLight
+      ? 'rgba(29, 78, 216, 0.13)'
+      : 'rgba(41, 98, 255, 0.16)'
+    : isLight
+      ? 'rgba(75, 85, 99, 0.12)'
+      : 'rgba(120, 123, 134, 0.18)'
+  ctx.strokeStyle = hasData
+    ? isLight
+      ? '#1D4ED8'
+      : '#2962FF'
+    : isLight
+      ? '#6B7280'
+      : '#787B86'
   ctx.lineWidth = 1
   ctx.beginPath()
   ctx.roundRect(bx, by, bw, 17, 3)
   ctx.fill()
   ctx.stroke()
-  ctx.fillStyle = hasData ? '#5B8DEF' : '#9CA3AF'
+  ctx.fillStyle = hasData
+    ? isLight
+      ? '#1D4ED8'
+      : '#5B8DEF'
+    : isLight
+      ? '#374151'
+      : '#9CA3AF'
   ctx.textBaseline = 'middle'
   ctx.fillText(label, bx + 6, by + 8.5)
   ctx.restore()
@@ -284,6 +328,7 @@ function createFundamentalIndicator(opts: {
     calcParams: [],
     precision: opts.precision,
     shouldOhlc: false,
+    shouldUpdate: shouldUpdateOnExtendRev,
     figures: [
       {
         key: 'val',
@@ -318,11 +363,12 @@ function createFundamentalIndicator(opts: {
         name: `${opts.shortName} (PIT)`,
         calcParamsText: '',
         legends,
-        features: [],
+        features: (indicator.styles as { tooltip?: { features?: never[] } } | null)?.tooltip?.features ?? [],
       }
     },
     draw: ({ ctx, bounding, indicator }) => {
       const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
+      const isFutures = isVn30FuturesTicker(symHint)
       const cached = symHint ? getFundamentalsCache(symHint) : undefined
       const hasData = indicator.result.some((r) => r.hasData === 1 && r.val !== undefined)
       const srcLabel =
@@ -334,7 +380,12 @@ function createFundamentalIndicator(opts: {
       drawFundaBadge(
         ctx,
         bounding.width,
-        hasData ? `✓ ${opts.shortName} · ${srcLabel} (PIT)` : `Chưa có BCTC Quý (${opts.shortName})`,
+        bounding.height,
+        hasData
+          ? `✓ ${opts.shortName} · ${srcLabel} (PIT)`
+          : isFutures
+            ? 'Chưa áp dụng cho Phái sinh VN30F'
+            : `Chưa có BCTC Quý (${opts.shortName})`,
         hasData,
       )
       return false
@@ -393,6 +444,7 @@ export const compareOverlayIndicator: IndicatorTemplate<Record<string, never>> =
   series: 'price',
   calcParams: [],
   shouldOhlc: false,
+  shouldUpdate: shouldUpdateOnExtendRev,
   figures: [],
   calc: (dataList: KLineData[]) => dataList.map(() => ({})),
   draw: ({ ctx, chart, bounding, xAxis, yAxis, indicator }) => {

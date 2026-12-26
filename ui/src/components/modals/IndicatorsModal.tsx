@@ -8,13 +8,17 @@ const CATEGORIES = [
   'Tất cả',
   'Price Action (Medio/Nukida)',
   'QMV Cốt lõi',
-  'Yumeko QMV Thật',
+  'Tín hiệu QMV Gốc',
   'Cơ bản DN01',
   'Xu hướng',
   'Dao động',
   'Khối lượng',
   'Biến động',
 ] as const
+
+const CATEGORY_SHORT_LABELS: Partial<Record<(typeof CATEGORIES)[number], string>> = {
+  'Price Action (Medio/Nukida)': 'PA Medio/Nukida',
+}
 
 export const IndicatorsModal: React.FC = () => {
   const open = useWorkspaceStore((s) => s.indicatorsModalOpen)
@@ -140,10 +144,10 @@ export const IndicatorsModal: React.FC = () => {
           {item.tier === 'yumeko' && (
             <span
               className="text-[11px] px-1.5 py-0 rounded font-semibold"
-              style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
-              title="Tính nhân quả từ kho 59-Cột PIT BCTC của Sumi hoặc đọc Chỉ Đọc từ Yumeko v3.0 SQLite"
+              style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
+              title="Tính nhân quả từ kho 59-Cột PIT BCTC của Sumi hoặc đọc Chỉ Đọc từ Yumeko SQLite"
             >
-              {item.category === 'Cơ bản DN01' ? '✓ Sumi 59-Cột PIT' : '✓ Yumeko QMV Thật'}
+              {item.category === 'Cơ bản DN01' ? '✓ Sumi 59-Cột PIT' : '✓ QMV Gốc (Yumeko)'}
             </span>
           )}
           {item.isOhlcvProxy && (
@@ -201,7 +205,7 @@ export const IndicatorsModal: React.FC = () => {
       >
         <div>
           <h2 id="indicators-modal-title" className="m-0 text-[15px] font-semibold">
-            Bộ Chỉ Báo Kỹ Thuật QMV ({INDICATOR_CATALOG.filter((i) => i.tier === 'signature').length} Đặc trưng v4 · {INDICATOR_CATALOG.filter((i) => i.tier === 'yumeko').length} Yumeko Thật · {INDICATOR_CATALOG.filter((i) => i.tier === 'core').length} Cốt lõi · {INDICATOR_CATALOG.filter((i) => i.tier === 'aux').length} Phụ trợ)
+            Bộ Chỉ Báo Kỹ Thuật QMV ({INDICATOR_CATALOG.filter((i) => i.tier === 'signature').length} Đặc trưng v4 · {INDICATOR_CATALOG.filter((i) => i.tier === 'yumeko').length} QMV Gốc &amp; PIT · {INDICATOR_CATALOG.filter((i) => i.tier === 'core').length} Cốt lõi · {INDICATOR_CATALOG.filter((i) => i.tier === 'aux').length} Phụ trợ)
           </h2>
           <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
             Đang áp dụng cho khung {activePane.ticker} ({activePane.interval}) — Tham số chuẩn QMV V7 & KT01
@@ -240,7 +244,7 @@ export const IndicatorsModal: React.FC = () => {
       <div
         role="tablist"
         aria-label="Nhóm chỉ báo QMV"
-        className="flex items-center gap-1 px-3 overflow-x-auto shrink-0"
+        className="flex items-center gap-0.5 px-3 overflow-x-auto no-scrollbar shrink-0"
         style={{ height: 34, borderBottom: '1px solid var(--tv-border)' }}
       >
         {CATEGORIES.map((cat) => (
@@ -249,19 +253,20 @@ export const IndicatorsModal: React.FC = () => {
             type="button"
             role="tab"
             aria-selected={category === cat}
-            className="tv-tab text-[12px]"
+            className="tv-tab px-2 text-[11px] whitespace-nowrap shrink-0"
             onClick={() => setCategory(cat)}
+            title={cat}
           >
-            {cat}
+            {CATEGORY_SHORT_LABELS[cat] ?? cat}
           </button>
         ))}
       </div>
 
-      {/* Two-Column Body: Catalog Left + Active Indicators & Parameters Right */}
-      <div className="grid grid-cols-1 md:grid-cols-[1fr_290px] flex-1 min-h-0 overflow-hidden max-h-[480px]">
+      {/* Two-Column Body: Catalog Left + Active Indicators & Parameters Right (`md:grid-rows-[minmax(0,1fr)]` prevents outer grid clipping!) */}
+      <div className="grid grid-cols-1 md:grid-cols-[1fr_290px] md:grid-rows-[minmax(0,1fr)] flex-1 min-h-0 overflow-hidden max-h-[480px]">
         {/* Catalog List */}
         <div
-          className="overflow-y-auto tv-scroll p-2 space-y-1"
+          className="min-h-0 h-full overflow-y-auto tv-scroll p-2 space-y-1"
           style={{ borderRight: '1px solid var(--tv-border)' }}
         >
           {signatureItems.length > 0 && (
@@ -311,12 +316,12 @@ export const IndicatorsModal: React.FC = () => {
         </div>
 
         {/* Active Indicators & Parameter Tuning */}
-        <div className="flex flex-col overflow-y-auto tv-scroll p-2.5 space-y-2">
+        <div className="flex flex-col min-h-0 h-full overflow-y-auto tv-scroll p-2.5 space-y-2">
           <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             Đang bật trên biểu đồ ({activePane.indicators.length})
           </div>
           <div className="text-[11px]" style={{ color: 'var(--tv-text-muted)' }}>
-            Mẹo QMV: Dùng menu Mẫu chỉ báo trên thanh công cụ để chuyển nhanh giữa 4 bộ thiết lập QMV chuẩn.
+            Mẹo QMV: Dùng menu [Mẫu v4 ▾] trên thanh công cụ để chuyển nhanh giữa 05 bộ thiết lập Sumi v4 chuẩn.
           </div>
           {activePane.indicators.length === 0 ? (
             <div className="text-[11.5px] py-4 text-center" style={{ color: 'var(--tv-text-secondary)' }}>

@@ -1,14 +1,20 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   BellPlus,
+  Check,
+  Eye,
   RotateCcw,
   Scissors,
   ShieldAlert,
+  SlidersHorizontal,
   Target,
   Trash2,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react'
+
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 export interface ChartContextMenuState {
   x: number
@@ -22,7 +28,14 @@ export interface ChartContextMenuState {
 interface ChartContextMenuProps {
   menu: ChartContextMenuState
   ticker: string
+  isReplayActive?: boolean
   hasOpenPosition?: boolean
+  canToggleVnBands?: boolean
+  showVnBands?: boolean
+  onToggleVnBands?: () => void
+  canTogglePositionPlanLines?: boolean
+  showPositionPlanLines?: boolean
+  onTogglePositionPlanLines?: () => void
   onClose: () => void
   onResetView: () => void
   onReplayCutHere: () => void
@@ -38,7 +51,14 @@ interface ChartContextMenuProps {
 export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
   menu,
   ticker,
+  isReplayActive = false,
   hasOpenPosition = false,
+  canToggleVnBands = false,
+  showVnBands = false,
+  onToggleVnBands,
+  canTogglePositionPlanLines = false,
+  showPositionPlanLines = true,
+  onTogglePositionPlanLines,
   onClose,
   onResetView,
   onReplayCutHere,
@@ -51,8 +71,34 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
   onClearAllDrawings,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const [measuredPos, setMeasuredPos] = useState<{ left: number; top: number } | null>(null)
   const hasNativeFocusGroup =
     typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype
+
+  // Measure actual rendered height (`+64px` extra items when `hasOpenPosition` or quick toggles are visible)
+  // before first paint so bottom/right edges never clip off `1280×760` viewports!
+  useIsomorphicLayoutEffect(() => {
+    const el = menuRef.current
+    if (!el || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    const winW = window.innerWidth || 1280
+    const winH = window.innerHeight || 760
+    const nextLeft = Math.max(8, Math.min(menu.x, winW - rect.width - 8))
+    const nextTop = Math.max(8, Math.min(menu.y, winH - rect.height - 8))
+    setMeasuredPos((prev) =>
+      prev && prev.left === nextLeft && prev.top === nextTop
+        ? prev
+        : { left: nextLeft, top: nextTop },
+    )
+  }, [
+    menu.x,
+    menu.y,
+    menu.hasSelectedDrawing,
+    isReplayActive,
+    hasOpenPosition,
+    canToggleVnBands,
+    canTogglePositionPlanLines,
+  ])
 
   // Focus first item on open + dismiss on outside click or Escape + fallback arrow navigation
   useEffect(() => {
@@ -98,11 +144,23 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
     }
   }, [hasNativeFocusGroup, onClose])
 
-  // Clamp coordinates cleanly inside viewport
-  const menuW = 264
-  const menuH = menu.hasSelectedDrawing ? 258 : 226
-  const left = Math.max(8, Math.min(menu.x, (typeof window !== 'undefined' ? window.innerWidth : 1280) - menuW - 8))
-  const top = Math.max(8, Math.min(menu.y, (typeof window !== 'undefined' ? window.innerHeight : 800) - menuH - 8))
+  const menuW = 268
+  const estMenuH =
+    236 +
+    (menu.hasSelectedDrawing ? 32 : 0) +
+    (isReplayActive && hasOpenPosition ? 64 : 0) +
+    (canToggleVnBands ? 30 : 0) +
+    (canTogglePositionPlanLines ? 30 : 0)
+  const fallbackLeft = Math.max(
+    8,
+    Math.min(menu.x, (typeof window !== 'undefined' ? window.innerWidth : 1280) - menuW - 8),
+  )
+  const fallbackTop = Math.max(
+    8,
+    Math.min(menu.y, (typeof window !== 'undefined' ? window.innerHeight : 760) - estMenuH - 8),
+  )
+  const left = measuredPos?.left ?? fallbackLeft
+  const top = measuredPos?.top ?? fallbackTop
 
   const itemCls =
     'w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left text-[12px] border-0 bg-transparent text-[var(--tv-text-primary)] hover:bg-[var(--tv-hover)] focus-visible:bg-[var(--tv-hover)] outline-none cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed'
@@ -114,10 +172,11 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
     <div
       ref={menuRef}
       role={menuRole}
+      data-testid="chart-context-menu"
       aria-label={`Menu ngữ cảnh biểu đồ ${ticker}`}
       onContextMenu={(e) => e.preventDefault()}
       onMouseDown={(e) => e.stopPropagation()}
-      className="fixed z-50 w-[264px] rounded-md p-1.5 shadow-2xl space-y-0.5 select-none"
+      className="fixed z-[70] w-[268px] rounded-md p-1.5 shadow-2xl space-y-0.5 select-none"
       style={{
         left,
         top,
@@ -139,7 +198,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
           <RotateCcw aria-hidden="true" className="w-3.5 h-3.5" style={{ color: 'var(--tv-text-secondary)' }} />
           <span>Đặt lại khung nhìn (Reset View)</span>
         </span>
-        <span aria-hidden="true" className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+        <span aria-hidden="true" className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
           Alt+R
         </span>
       </button>
@@ -160,6 +219,50 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
         </span>
       </button>
 
+      {(canToggleVnBands || canTogglePositionPlanLines) && (
+        <>
+          <hr className="my-1 border-0 h-px" style={{ backgroundColor: 'var(--tv-border)' }} />
+          {canToggleVnBands && onToggleVnBands && (
+            <button
+              type="button"
+              role={itemRole}
+              data-testid="ctx-menu-toggle-vn-bands"
+              className={itemCls}
+              onClick={() => {
+                onToggleVnBands()
+                onClose()
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <SlidersHorizontal aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />
+                <span>Đường Trần / TC / Sàn</span>
+              </span>
+              {showVnBands && <Check aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />}
+            </button>
+          )}
+          {canTogglePositionPlanLines && onTogglePositionPlanLines && (
+            <button
+              type="button"
+              role={itemRole}
+              data-testid="ctx-menu-toggle-position-plan-lines"
+              className={itemCls}
+              onClick={() => {
+                onTogglePositionPlanLines()
+                onClose()
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <Eye aria-hidden="true" className="w-3.5 h-3.5 text-[#2962FF]" />
+                <span>Đường Vị thế &amp; Kế hoạch (GV/SL/KH)</span>
+              </span>
+              {showPositionPlanLines && (
+                <Check aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />
+              )}
+            </button>
+          )}
+        </>
+      )}
+
       <hr className="my-1 border-0 h-px" style={{ backgroundColor: 'var(--tv-border)' }} />
 
       <button
@@ -173,7 +276,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
         }}
       >
         <span className="flex items-center gap-2 truncate">
-          <BellPlus aria-hidden="true" className="w-3.5 h-3.5 text-[#FBC02D] shrink-0" />
+          <BellPlus aria-hidden="true" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
           <span className="truncate">Cảnh báo giá tại {menu.priceLabel}</span>
         </span>
       </button>
@@ -181,6 +284,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
       <button
         type="button"
         role={itemRole}
+        data-testid="ctx-menu-buy-at-price"
         disabled={menu.price === null}
         className={itemCls}
         onClick={() => {
@@ -190,13 +294,18 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
       >
         <span className="flex items-center gap-2 truncate">
           <TrendingUp aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
-          <span className="truncate">Đặt lệnh MUA (LO) @ {menu.priceLabel}</span>
+          <span className="truncate">
+            {isReplayActive
+              ? `Đặt lệnh [Giả lập] MUA (LO) @ ${menu.priceLabel}`
+              : `🎯 Lập Kế Hoạch Mua @ ${menu.priceLabel}`}
+          </span>
         </span>
       </button>
 
       <button
         type="button"
         role={itemRole}
+        data-testid="ctx-menu-sell-at-price"
         disabled={menu.price === null}
         className={itemCls}
         onClick={() => {
@@ -206,11 +315,15 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
       >
         <span className="flex items-center gap-2 truncate">
           <TrendingDown aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
-          <span className="truncate">Đặt lệnh BÁN (LO) @ {menu.priceLabel}</span>
+          <span className="truncate">
+            {isReplayActive
+              ? `Đặt lệnh [Giả lập] BÁN (LO) @ ${menu.priceLabel}`
+              : `🎯 Lập Kế Hoạch Bán/Hạ @ ${menu.priceLabel}`}
+          </span>
         </span>
       </button>
 
-      {hasOpenPosition && onSetStopLossAtPrice && onSetTakeProfitAtPrice && (
+      {isReplayActive && hasOpenPosition && onSetStopLossAtPrice && onSetTakeProfitAtPrice && (
         <>
           <button
             type="button"
@@ -224,7 +337,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
           >
             <span className="flex items-center gap-2 truncate">
               <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
-              <span className="truncate">Đặt Cắt lỗ (SL) @ {menu.priceLabel}</span>
+              <span className="truncate">Đặt [Giả lập] Cắt lỗ (SL) @ {menu.priceLabel}</span>
             </span>
           </button>
           <button
@@ -239,7 +352,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
           >
             <span className="flex items-center gap-2 truncate">
               <Target aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
-              <span className="truncate">Đặt Chốt lời (TP) @ {menu.priceLabel}</span>
+              <span className="truncate">Đặt [Giả lập] Chốt lời (TP) @ {menu.priceLabel}</span>
             </span>
           </button>
         </>
@@ -261,7 +374,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
             <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />
             <span>Xóa hình vẽ đang chọn</span>
           </span>
-          <span aria-hidden="true" className="text-[10px] opacity-75">Del</span>
+          <span aria-hidden="true" className="text-[11px] opacity-75">Del</span>
         </button>
       )}
 

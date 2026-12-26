@@ -4,13 +4,13 @@ export interface IndicatorCatalogEntry {
   category:
     | 'QMV Cốt lõi'
     | 'Price Action (Medio/Nukida)'
-    | 'Yumeko QMV Thật'
+    | 'Tín hiệu QMV Gốc'
     | 'Cơ bản DN01'
     | 'Xu hướng'
     | 'Dao động'
     | 'Khối lượng'
     | 'Biến động'
-  /** `'signature'` = 2 chỉ báo đặc trưng Zero-Config Sumi v4; `'core'` = 19 chỉ báo chuẩn QMV/PA; `'aux'` = chỉ báo phụ trợ & cơ bản DN01; `'yumeko'` = chỉ báo dữ liệu QMV Blackbox thật từ Yumeko. */
+  /** `'signature'` = 2 chỉ báo đặc trưng Zero-Config Sumi v4; `'core'` = 19 chỉ báo chuẩn QMV/PA; `'aux'` = chỉ báo phụ trợ & cơ bản DN01; `'yumeko'` = chỉ báo dữ liệu QMV Blackbox gốc từ Yumeko. */
   tier: 'signature' | 'core' | 'aux' | 'yumeko'
   isMain: boolean
   defaultParams: number[]
@@ -55,7 +55,7 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
       'Dải Xung Lượng EM03 × VPA & HUD Hộp Số Slot',
     ],
     description:
-      'Chỉ báo cửa sổ phụ đặc trưng Sumi v4 không tham số: mây Hộp tiền TMC vs TMA20 (QMV Thật hoặc Sumi Native BB v4.1 T+2), dải xung lượng EM03 × tiết cung 2A-2 / khóa FOMO MPICP ≥ 82 và HUD Hộp số Vốn Thị trường 0/2/4/6 Slot',
+      'Chỉ báo cửa sổ phụ đặc trưng Sumi v4 không tham số: mây Hộp tiền TMC vs TMA20 (QMV Gốc hoặc Sumi Native BB v4.1 T+2), dải xung lượng EM03 × tiết cung 2A-2 / khóa FOMO MPICP ≥ 82 và HUD Hộp số Vốn Thị trường 0/2/4/6 Slot',
   },
   // ─── 11 Chỉ Báo Chuẩn QMV Cốt Lõi (Bảo toàn đầy đủ cho nghiên cứu chuyên sâu) ──────────────────
   {
@@ -416,11 +416,11 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
     description: 'Đo cường độ xu hướng ADX phân biệt nhịp có sóng mạnh hay đi ngang tích lũy',
   },
 
-  // ─── 3 Chỉ Báo QMV Blackbox Thật từ Kho Yumeko (Read-Only, Wave 2) ──────
+  // ─── 3 Chỉ Báo QMV Blackbox Gốc từ Kho Yumeko (Read-Only, Wave 2) ──────
   {
     name: 'QMV_STOCK_BB',
-    titleVi: 'QMV Stock Blackbox Thật (TMC / TMA20 / TMA50 / DSPI · Fallback BB v4.1)',
-    category: 'Yumeko QMV Thật',
+    titleVi: 'QMV Stock Blackbox Gốc (TMC / TMA20 / TMA50 / DSPI · Dự phòng BB v4.1)',
+    category: 'Tín hiệu QMV Gốc',
     tier: 'yumeko',
     isMain: false,
     defaultParams: [],
@@ -431,8 +431,8 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
   },
   {
     name: 'QMV_ACTIVE_MONEY',
-    titleVi: 'Dòng Tiền Chủ Động Cáo – Sói – Thỏ (Yumeko QMV Thật)',
-    category: 'Yumeko QMV Thật',
+    titleVi: 'Dòng Tiền Chủ Động Cáo – Sói – Thỏ (QMV Gốc)',
+    category: 'Tín hiệu QMV Gốc',
     tier: 'yumeko',
     isMain: false,
     defaultParams: [],
@@ -443,8 +443,8 @@ export const INDICATOR_CATALOG: IndicatorCatalogEntry[] = [
   },
   {
     name: 'QMV_FOREIGN_FLOW',
-    titleVi: 'Dòng Tiền Khối Ngoại Mua/Bán Ròng (Yumeko QMV Thật)',
-    category: 'Yumeko QMV Thật',
+    titleVi: 'Dòng Tiền Khối Ngoại Mua/Bán Ròng (QMV Gốc)',
+    category: 'Tín hiệu QMV Gốc',
     tier: 'yumeko',
     isMain: false,
     defaultParams: [],

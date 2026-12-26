@@ -6,8 +6,14 @@
  *  4. brokerOrderLine — Horizontal working order / open position line with right-aligned badge
  *  5. vnPriceBandLine — Vietnam Ceiling (#CE93D8) / Reference (#FBC02D) / Floor (#26C6DA) band marker
  */
-import type { OverlayFigure, OverlayTemplate } from 'klinecharts'
+import type { Chart, OverlayFigure, OverlayTemplate, YAxis } from 'klinecharts'
 import { formatDurationVietnamese } from '../periods'
+import {
+  inferHorizontalPillPriority,
+  solveVerticalPillCollisions,
+  type OverlayPillLane,
+  type VerticalPillItem,
+} from './labelCollisionSolver'
 import { formatChartPrice } from './utils'
 
 function createPositionOverlay(side: 'long' | 'short'): OverlayTemplate {
@@ -290,6 +296,7 @@ export interface BrokerOrderExtendData {
   color: string
   dashed?: boolean
   draggable?: boolean
+  priority?: number
   prefix?: string
   entryPrice?: number
   side?: 'Long' | 'Short'
@@ -340,39 +347,175 @@ export function contrastingPillTextColor(bgHex: string): '#131722' | '#FFFFFF' {
 }
 
 export const ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX = 40
-export const ADJ_CONTROLS_KEEP_OUT_RIGHT_PX = 156
+export const ADJ_CONTROLS_KEEP_OUT_RIGHT_PX = 256
 export const VN_BAND_SECONDARY_LANE_RIGHT_PX = 248
+
+const dynamicAdjKeepOutByChartId = new Map<string, number>()
+
+export function setChartAdjKeepOutRightPx(chartId: string, rightPx: number): void {
+  if (!chartId) return
+  if (!Number.isFinite(rightPx) || rightPx <= 0) {
+    dynamicAdjKeepOutByChartId.delete(chartId)
+    return
+  }
+  dynamicAdjKeepOutByChartId.set(chartId, Math.max(120, Math.round(rightPx)))
+}
+
+export function clearChartAdjKeepOutRightPx(chartId: string): void {
+  if (!chartId) return
+  dynamicAdjKeepOutByChartId.delete(chartId)
+}
+
+export function getChartAdjKeepOutRightPx(chartId?: string | null): number {
+  if (!chartId) return ADJ_CONTROLS_KEEP_OUT_RIGHT_PX
+  return dynamicAdjKeepOutByChartId.get(chartId) ?? ADJ_CONTROLS_KEEP_OUT_RIGHT_PX
+}
 
 /**
  * Separates right-edge chart pills into two non-colliding horizontal lanes and dodges
- * the bottom-right `[D/S/E] [ADJ]` floating control bar (`y >= boundingHeight - 40`):
- * - `'primary_order'` (`brokerOrderLine` — Giá vốn thật, Stop-Loss Keylevel, working SL/TP/LO):
- *   anchors at `boundingWidth - 14`, shifting left to `boundingWidth - 156` when inside bottom-right keep-out zone.
+ * the bottom-right `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` control bar (`y >= boundingHeight - 40`):
+ * - `'primary_order'` (`brokerOrderLine` & `weeklyScenarioBand` — GV, SL, KH, SL·KH, TP, CB, working SL/TP/LO):
+ *   anchors at `boundingWidth - 14`, shifting left by `keepOutRightPx` when inside bottom-right keep-out zone.
  * - `'secondary_band'` (`vnPriceBandLine` — TRẦN / TC / SÀN):
- *   anchors in the secondary lane at `boundingWidth - 248` (`>= 234px` left of `primary_order` so even long
- *   `Stop-Loss Keylevel` / `KH Tuần` pills never overlap `TRẦN / TC / SÀN`) and co-shifts left by the same
- *   keep-out offset inside `y >= boundingHeight - 40`, with pill-width-safe left clamping on narrow multi-pane slots.
+ *   anchors in the secondary lane at `boundingWidth - 248` (`>= 234px` left of `primary_order`) and co-shifts
+ *   left by the same keep-out offset inside `y >= boundingHeight - 40`, with pill-width-safe left clamping.
  */
 export function resolveRightOverlayPillAnchorX(
   lane: 'primary_order' | 'secondary_band',
   boundingWidth: number,
   y: number,
   boundingHeight: number,
+  keepOutRightPx: number = ADJ_CONTROLS_KEEP_OUT_RIGHT_PX,
 ): number {
   const safeMaxX = Math.max(8, boundingWidth - 8)
+  const effKeepOutRight =
+    Number.isFinite(keepOutRightPx) && keepOutRightPx > 14
+      ? keepOutRightPx
+      : ADJ_CONTROLS_KEEP_OUT_RIGHT_PX
   const inBottomRightAdjKeepOut =
     boundingHeight > 80 && y >= boundingHeight - ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX
   if (lane === 'secondary_band') {
-    const keepOutDelta = inBottomRightAdjKeepOut ? ADJ_CONTROLS_KEEP_OUT_RIGHT_PX - 14 : 0
+    const keepOutDelta = inBottomRightAdjKeepOut ? effKeepOutRight - 14 : 0
     const minRightAlignedX = Math.min(safeMaxX, 76)
     return Math.min(
       safeMaxX,
       Math.max(minRightAlignedX, boundingWidth - (VN_BAND_SECONDARY_LANE_RIGHT_PX + keepOutDelta)),
     )
   }
-  const rightInset = inBottomRightAdjKeepOut ? ADJ_CONTROLS_KEEP_OUT_RIGHT_PX : 14
+  const rightInset = inBottomRightAdjKeepOut ? effKeepOutRight : 14
   const minRightAlignedX = Math.min(safeMaxX, 120)
   return Math.min(safeMaxX, Math.max(minRightAlignedX, boundingWidth - rightInset))
+}
+
+function resolveCoordinatedHorizontalPillY(params: {
+  chart: Chart
+  yAxis: YAxis | null
+  paneId: string
+  overlayId: string
+  rawY: number
+  boundingWidth: number
+  boundingHeight: number
+}): number {
+  const { chart, yAxis, paneId, overlayId, rawY, boundingWidth, boundingHeight } = params
+  const minTopY = boundingWidth < 560 ? 38 : 22
+  const maxBottomY = Math.max(minTopY, boundingHeight - 14)
+  const fallbackClamped =
+    boundingHeight > 60 ? Math.max(minTopY, Math.min(maxBottomY, rawY)) : rawY
+  if (!yAxis || typeof yAxis.convertToPixel !== 'function' || typeof chart.getOverlays !== 'function') {
+    return fallbackClamped
+  }
+
+  const siblings = chart.getOverlays({ paneId })
+  if (!Array.isArray(siblings) || siblings.length <= 1) {
+    return fallbackClamped
+  }
+
+  const items: VerticalPillItem[] = []
+  for (const ov of siblings) {
+    if (!ov || ov.visible === false) continue
+    if (
+      ov.name !== 'brokerOrderLine' &&
+      ov.name !== 'vnPriceBandLine' &&
+      ov.name !== 'weeklyScenarioBand'
+    ) {
+      continue
+    }
+    if (ov.name === 'weeklyScenarioBand') {
+      const v0 = ov.points?.[0]?.value
+      const v1 = ov.points?.[1]?.value
+      if (typeof v0 !== 'number' || typeof v1 !== 'number') continue
+      const py0 = yAxis.convertToPixel(v0)
+      const py1 = yAxis.convertToPixel(v1)
+      if (!Number.isFinite(py0) || !Number.isFinite(py1)) continue
+      const topY = Math.min(py0, py1)
+      const bottomY = Math.max(py0, py1)
+      if (boundingHeight > 0 && (bottomY < 0 || topY > boundingHeight)) continue
+      const ext = ov.extendData as { label?: string; priority?: number } | null | undefined
+      items.push({
+        id: ov.id,
+        rawY: (topY + bottomY) / 2,
+        priority: inferHorizontalPillPriority(ext?.label, ext?.priority ?? 70),
+        lane: 'primary_order',
+      })
+    } else {
+      const v0 = ov.points?.[0]?.value
+      if (typeof v0 !== 'number') continue
+      const py = yAxis.convertToPixel(v0)
+      if (!Number.isFinite(py)) continue
+      if (py < -2 || (boundingHeight > 0 && py > boundingHeight + 2)) continue
+      const lane: OverlayPillLane = ov.name === 'vnPriceBandLine' ? 'secondary_band' : 'primary_order'
+      const ext = ov.extendData as { label?: string; tag?: string; priority?: number } | null | undefined
+      const priority =
+        lane === 'secondary_band'
+          ? ext?.tag === 'THAM CHIẾU'
+            ? 85
+            : 95
+          : inferHorizontalPillPriority(ext?.label, ext?.priority)
+      items.push({
+        id: ov.id,
+        rawY: py,
+        priority,
+        lane,
+      })
+    }
+  }
+
+  if (items.length <= 1) return fallbackClamped
+  const solved = solveVerticalPillCollisions(items, {
+    minGapPx: 20,
+    minTopY,
+    maxBottomY,
+  })
+  return solved.get(overlayId) ?? fallbackClamped
+}
+
+function buildDisplacedPillLeaderTick(
+  pillRightX: number,
+  labelText: string,
+  rawY: number,
+  solvedY: number,
+  color: string,
+): OverlayFigure | null {
+  if (Math.abs(solvedY - rawY) < 3) return null
+  const estPillWidth = Math.max(44, Math.round(labelText.length * 6.4 + 12))
+  const pillLeftX = Math.max(6, pillRightX - estPillWidth)
+  const tickEndX = Math.min(pillRightX, pillLeftX + 6)
+  return {
+    type: 'line',
+    ignoreEvent: true,
+    attrs: {
+      coordinates: [
+        { x: pillLeftX, y: rawY },
+        { x: pillLeftX, y: solvedY },
+        { x: tickEndX, y: solvedY },
+      ],
+    },
+    styles: {
+      style: 'solid',
+      color,
+      size: 1.15,
+    },
+  }
 }
 
 export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
@@ -381,14 +524,21 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: true,
-  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
     if (coordinates.length === 0) return []
     const y = coordinates[0].y
     if (y < -2 || (bounding.height > 0 && y > bounding.height + 2)) {
       return []
     }
-    const minTopY = bounding.width < 560 ? 52 : 34
-    const pillY = bounding.height > 100 && y < minTopY ? minTopY : y
+    const pillY = resolveCoordinatedHorizontalPillY({
+      chart,
+      yAxis,
+      paneId: overlay.paneId || 'candle_pane',
+      overlayId: overlay.id,
+      rawY: y,
+      boundingWidth: bounding.width,
+      boundingHeight: bounding.height,
+    })
     const ext = overlay.extendData
     const color = ext?.color ?? '#2962FF'
     const priceVal = overlay.points[0]?.value
@@ -420,7 +570,17 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
       }
     }
 
-    return [
+    const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
+    const pillRightX = resolveRightOverlayPillAnchorX(
+      'primary_order',
+      bounding.width,
+      pillY,
+      bounding.height,
+      keepOutPx,
+    )
+    const leaderTick = buildDisplacedPillLeaderTick(pillRightX, label, y, pillY, color)
+
+    const figures: OverlayFigure[] = [
       {
         type: 'line',
         attrs: {
@@ -436,29 +596,33 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
           dashedValue: [5, 3],
         },
       },
-      {
-        type: 'text',
-        attrs: {
-          x: resolveRightOverlayPillAnchorX('primary_order', bounding.width, pillY, bounding.height),
-          y: pillY,
-          text: label,
-          align: 'right',
-          baseline: 'middle',
-        },
-        styles: {
-          style: 'fill',
-          color: contrastingPillTextColor(color),
-          backgroundColor: color,
-          borderRadius: 3,
-          paddingLeft: 6,
-          paddingRight: 6,
-          paddingTop: 2.5,
-          paddingBottom: 2.5,
-          size: 10.5,
-          weight: '600',
-        },
-      },
     ]
+    if (leaderTick) {
+      figures.push(leaderTick)
+    }
+    figures.push({
+      type: 'text',
+      attrs: {
+        x: pillRightX,
+        y: pillY,
+        text: label,
+        align: 'right',
+        baseline: 'middle',
+      },
+      styles: {
+        style: 'fill',
+        color: contrastingPillTextColor(color),
+        backgroundColor: color,
+        borderRadius: 3,
+        paddingLeft: 6,
+        paddingRight: 6,
+        paddingTop: 2.5,
+        paddingBottom: 2.5,
+        size: 11,
+        weight: '600',
+      },
+    })
+    return figures
   },
 }
 
@@ -474,22 +638,38 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
     if (coordinates.length === 0) return []
     const y = coordinates[0].y
     if (y < -2 || (bounding.height > 0 && y > bounding.height + 2)) {
       return []
     }
-    const minTopY = bounding.width < 560 ? 52 : 34
-    const pillY = bounding.height > 100 && y < minTopY ? minTopY : y
+    const pillY = resolveCoordinatedHorizontalPillY({
+      chart,
+      yAxis,
+      paneId: overlay.paneId || 'candle_pane',
+      overlayId: overlay.id,
+      rawY: y,
+      boundingWidth: bounding.width,
+      boundingHeight: bounding.height,
+    })
     const ext = overlay.extendData
     const color = ext?.color ?? '#FBC02D'
     const tag = ext?.tag ?? 'THAM CHIẾU'
     const shortTag = tag === 'THAM CHIẾU' ? 'TC' : tag
     const val = overlay.points[0]?.value
     const text = typeof val === 'number' ? `${shortTag} ${formatChartPrice(chart, val)}` : shortTag
+    const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
+    const pillRightX = resolveRightOverlayPillAnchorX(
+      'secondary_band',
+      bounding.width,
+      pillY,
+      bounding.height,
+      keepOutPx,
+    )
+    const leaderTick = buildDisplacedPillLeaderTick(pillRightX, text, y, pillY, color)
 
-    return [
+    const figures: OverlayFigure[] = [
       {
         type: 'line',
         ignoreEvent: true,
@@ -506,35 +686,34 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
           dashedValue: [4, 4],
         },
       },
-      {
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: resolveRightOverlayPillAnchorX(
-            'secondary_band',
-            bounding.width,
-            pillY - 3,
-            bounding.height,
-          ),
-          y: pillY - 3,
-          text,
-          align: 'right',
-          baseline: 'bottom',
-        },
-        styles: {
-          style: 'fill',
-          color: contrastingPillTextColor(color),
-          backgroundColor: color,
-          borderRadius: 2,
-          paddingLeft: 5,
-          paddingRight: 5,
-          paddingTop: 1,
-          paddingBottom: 1,
-          size: 9.5,
-          weight: '600',
-        },
-      },
     ]
+    if (leaderTick) {
+      figures.push(leaderTick)
+    }
+    figures.push({
+      type: 'text',
+      ignoreEvent: true,
+      attrs: {
+        x: pillRightX,
+        y: pillY,
+        text,
+        align: 'right',
+        baseline: 'middle',
+      },
+      styles: {
+        style: 'fill',
+        color: contrastingPillTextColor(color),
+        backgroundColor: color,
+        borderRadius: 2,
+        paddingLeft: 5,
+        paddingRight: 5,
+        paddingTop: 1.5,
+        paddingBottom: 1.5,
+        size: 10.5,
+        weight: '600',
+      },
+    })
+    return figures
   },
 }
 
@@ -611,6 +790,60 @@ export interface VnSessionBreakExtendData {
   kind: 'morning' | 'afternoon' | 'atc'
 }
 
+const SESSION_BREAK_LABEL_MIN_GAP_PX = 58
+
+function shouldRenderVnSessionBreakLabel(
+  chart: Chart,
+  overlayId: string,
+  groupId: string,
+  paneId: string,
+  curX: number,
+  boundingWidth: number,
+): boolean {
+  if (curX < 4 || (boundingWidth > 0 && curX > boundingWidth - 44)) return false
+  if (typeof chart?.getOverlays !== 'function' || typeof chart?.convertToPixel !== 'function') {
+    return true
+  }
+  const siblings = chart.getOverlays({ groupId, paneId })
+  if (!Array.isArray(siblings) || siblings.length <= 1) return true
+
+  const candidates: Array<{ id: string; x: number; isMorning: boolean; ts: number }> = []
+  for (const ov of siblings) {
+    if (!ov || ov.visible === false || ov.name !== 'vnSessionBreakLine') continue
+    const ts = ov.points?.[0]?.timestamp
+    if (typeof ts !== 'number') continue
+    const conv = chart.convertToPixel([{ timestamp: ts }], { paneId })
+    const pt = Array.isArray(conv) ? conv[0] : conv
+    const sx = pt?.x
+    if (typeof sx !== 'number' || !Number.isFinite(sx)) continue
+    if (sx < 4 || (boundingWidth > 0 && sx > boundingWidth - 44)) continue
+    const kind = (ov.extendData as VnSessionBreakExtendData | undefined)?.kind ?? 'morning'
+    candidates.push({ id: ov.id, x: sx, isMorning: kind === 'morning', ts })
+  }
+
+  candidates.sort((a, b) => a.ts - b.ts || a.x - b.x)
+  const acceptedXs: number[] = []
+  const acceptedIds = new Set<string>()
+
+  // Pass 1: accept `'morning'` day boundaries spaced >= 58px apart
+  for (const c of candidates) {
+    if (!c.isMorning) continue
+    if (acceptedXs.every((ax) => Math.abs(c.x - ax) >= SESSION_BREAK_LABEL_MIN_GAP_PX)) {
+      acceptedXs.push(c.x)
+      acceptedIds.add(c.id)
+    }
+  }
+  // Pass 2: accept `'afternoon'` / `'atc'` labels only when >= 58px from every accepted label
+  for (const c of candidates) {
+    if (c.isMorning) continue
+    if (acceptedXs.every((ax) => Math.abs(c.x - ax) >= SESSION_BREAK_LABEL_MIN_GAP_PX)) {
+      acceptedXs.push(c.x)
+      acceptedIds.add(c.id)
+    }
+  }
+  return acceptedIds.has(overlayId)
+}
+
 export const vnSessionBreakLine: OverlayTemplate<VnSessionBreakExtendData> = {
   name: 'vnSessionBreakLine',
   totalStep: 2,
@@ -618,7 +851,7 @@ export const vnSessionBreakLine: OverlayTemplate<VnSessionBreakExtendData> = {
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, bounding, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const { x } = coordinates[0]
     const ext = overlay.extendData
@@ -632,7 +865,7 @@ export const vnSessionBreakLine: OverlayTemplate<VnSessionBreakExtendData> = {
     const textColor =
       kind === 'morning' ? '#6B9BFF' : kind === 'afternoon' ? '#FBC02D' : '#CE93D8'
 
-    return [
+    const figures: OverlayFigure[] = [
       {
         type: 'line',
         ignoreEvent: true,
@@ -649,13 +882,26 @@ export const vnSessionBreakLine: OverlayTemplate<VnSessionBreakExtendData> = {
           dashedValue: kind === 'morning' ? [4, 4] : [2, 4],
         },
       },
-      {
+    ]
+
+    if (
+      ext?.label &&
+      shouldRenderVnSessionBreakLabel(
+        chart,
+        overlay.id,
+        overlay.groupId || 'vn_session_breaks',
+        overlay.paneId || 'candle_pane',
+        x,
+        bounding.width,
+      )
+    ) {
+      figures.push({
         type: 'text',
         ignoreEvent: true,
         attrs: {
           x: x + 3,
           y: Math.max(20, bounding.height - 8),
-          text: ext?.label ?? '',
+          text: ext.label,
           align: 'left',
           baseline: 'bottom',
         },
@@ -668,11 +914,13 @@ export const vnSessionBreakLine: OverlayTemplate<VnSessionBreakExtendData> = {
           paddingRight: 3,
           paddingTop: 1,
           paddingBottom: 1,
-          size: 9,
+          size: 10,
           weight: '500',
         },
-      },
-    ]
+      })
+    }
+
+    return figures
   },
 }
 
@@ -1151,6 +1399,7 @@ export interface WeeklyScenarioBandExtendData {
   borderColor: string
   fillColor: string
   badgeBgColor: string
+  priority?: number
 }
 
 export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> = {
@@ -1160,7 +1409,7 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, bounding, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
     if (coordinates.length < 2) return []
     const y0 = coordinates[0].y
     const y1 = coordinates[1].y
@@ -1173,17 +1422,37 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
     }
     const bandHeight = Math.max(2, bottomY - topY)
     const rawCenterY = topY + bandHeight / 2
-    const labelY =
-      bounding.height > 24
-        ? Math.max(topY, Math.min(topY + bandHeight, Math.max(12, Math.min(bounding.height - 12, rawCenterY))))
-        : rawCenterY
+    const labelY = resolveCoordinatedHorizontalPillY({
+      chart,
+      yAxis,
+      paneId: overlay.paneId || 'candle_pane',
+      overlayId: overlay.id,
+      rawY: rawCenterY,
+      boundingWidth: bounding.width,
+      boundingHeight: bounding.height,
+    })
     const ext = overlay.extendData
     const borderColor = ext?.borderColor ?? '#089981'
     const fillColor = ext?.fillColor ?? 'rgba(8, 153, 129, 0.13)'
     const badgeBgColor = ext?.badgeBgColor ?? borderColor
     const label = ext?.label ?? 'Kế hoạch Tuần'
+    const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
+    const pillRightX = resolveRightOverlayPillAnchorX(
+      'primary_order',
+      bounding.width,
+      labelY,
+      bounding.height,
+      keepOutPx,
+    )
+    const leaderTick = buildDisplacedPillLeaderTick(
+      pillRightX,
+      label,
+      rawCenterY,
+      labelY,
+      badgeBgColor,
+    )
 
-    return [
+    const figures: OverlayFigure[] = [
       {
         type: 'rect',
         ignoreEvent: true,
@@ -1200,30 +1469,34 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
           borderSize: 1,
         },
       },
-      {
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: Math.max(8, bounding.width - 14),
-          y: labelY,
-          text: label,
-          align: 'right',
-          baseline: 'middle',
-        },
-        styles: {
-          style: 'fill',
-          color: '#FFFFFF',
-          backgroundColor: badgeBgColor,
-          borderRadius: 3,
-          paddingLeft: 6,
-          paddingRight: 6,
-          paddingTop: 2.5,
-          paddingBottom: 2.5,
-          size: 11,
-          weight: '600',
-        },
-      },
     ]
+    if (leaderTick) {
+      figures.push(leaderTick)
+    }
+    figures.push({
+      type: 'text',
+      ignoreEvent: true,
+      attrs: {
+        x: pillRightX,
+        y: labelY,
+        text: label,
+        align: 'right',
+        baseline: 'middle',
+      },
+      styles: {
+        style: 'fill',
+        color: contrastingPillTextColor(badgeBgColor),
+        backgroundColor: badgeBgColor,
+        borderRadius: 3,
+        paddingLeft: 6,
+        paddingRight: 6,
+        paddingTop: 2.5,
+        paddingBottom: 2.5,
+        size: 11,
+        weight: '600',
+      },
+    })
+    return figures
   },
 }
 

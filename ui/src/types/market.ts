@@ -198,16 +198,14 @@ export interface StoreStats {
 }
 
 export interface VnFreshnessSummary {
-  expected_session_ms: number
-  expected_session_date: string
-  total_vn_d1_series: number
-  fresh_series: number
-  stale_series: number
-  median_latest_ms: number | null
-  median_latest_date: string | null
-  newest_latest_ms: number | null
-  newest_latest_date: string | null
-  max_missing_sessions: usizeOrNum
+  expectedSessionMs: number
+  expectedSessionDate: string
+  totalVnD1Series: number
+  freshSeries: number
+  staleSeries: number
+  newestCachedDate: string | null
+  medianCachedDate: string | null
+  maxMissingSessions: usizeOrNum
 }
 
 type usizeOrNum = number
@@ -263,7 +261,7 @@ export interface SumiBackupStatsDto {
 
 export interface SumiBackupSnapshotSummaryDto {
   snapshotId: string
-  tag: 'manual' | 'pre_sync' | 'pre_restore' | string
+  tag: 'manual' | 'auto_daily' | 'pre_sync' | 'pre_restore' | string
   createdAtMs: number
   createdAtUtc?: string
   deviceId: string
@@ -462,6 +460,8 @@ export interface SavedIndicatorSpec {
   isMain: boolean
   calcParams: number[]
   visible: boolean
+  collapsed?: boolean
+  paneHeightPx?: number
   styles?: Record<string, unknown> | null
 }
 
@@ -1534,6 +1534,8 @@ export interface StockScreenerResponse {
   yumekoBaskets?: YumekoPracticalBasketsDto | null
 }
 
+export type VnBandsDisplayMode = 'auto' | 'on' | 'off'
+
 export interface ChartPaneConfig {
   slotId: string
   ticker: string
@@ -1542,6 +1544,9 @@ export interface ChartPaneConfig {
   priceScale: PriceScaleKind
   adjustment?: 'splits' | 'unadjusted'
   showVnBands: boolean
+  vnBandsMode?: VnBandsDisplayMode
+  showPositionPlanLines?: boolean
+  maximizedPaneId?: string | null
   showCountdown: boolean
   indicators: SavedIndicatorSpec[]
 }

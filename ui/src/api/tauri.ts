@@ -458,6 +458,11 @@ export async function backupListSnapshots(): Promise<SumiBackupSnapshotSummaryDt
   return invoke<SumiBackupSnapshotSummaryDto[]>('backup_list_snapshots_cmd')
 }
 
+export async function backupMaybeRunAutoDaily(): Promise<SumiBackupSnapshotSummaryDto | null> {
+  if (!isTauriRuntime()) return webFallbackApi.backupMaybeRunAutoDaily()
+  return invoke<SumiBackupSnapshotSummaryDto | null>('backup_maybe_run_auto_daily_cmd')
+}
+
 export async function backupRestoreSnapshot(
   snapshotId: string,
 ): Promise<SumiBackupRestoreReportDto> {

@@ -42,6 +42,7 @@ import type {
   SumiBackupSnapshotSummaryDto,
 } from '../types/market'
 import { intervalToDurationMs } from '../chart/periods'
+import { lastCompletedVnEodSessionYmd, vnSessionClose1445IctUtcMs } from '../utils/vnSessionClock'
 
 const WEB_DAILY_SESSION_KEY = 'copilot:daily_companion'
 const webCompanionChatStore: CompanionChatMessageDto[] = []
@@ -418,18 +419,19 @@ export const webFallbackApi = {
         total_bars: 951420,
       },
       offlineMode: false,
-      freshness: {
-        expected_session_ms: Date.now(),
-        expected_session_date: today,
-        total_vn_d1_series: 473,
-        fresh_series: 473,
-        stale_series: 0,
-        median_latest_ms: Date.now(),
-        median_latest_date: today,
-        newest_latest_ms: Date.now(),
-        newest_latest_date: today,
-        max_missing_sessions: 0,
-      },
+      freshness: (() => {
+        const expectedDate = lastCompletedVnEodSessionYmd(Date.now())
+        return {
+          expectedSessionMs: vnSessionClose1445IctUtcMs(expectedDate),
+          expectedSessionDate: expectedDate,
+          totalVnD1Series: 473,
+          freshSeries: 473,
+          staleSeries: 0,
+          newestCachedDate: expectedDate,
+          medianCachedDate: expectedDate,
+          maxMissingSessions: 0,
+        }
+      })(),
       dataDir: '~/.local/share/sumi',
       configDir: '~/.config/sumi',
       yumekoDbDetected: false,
@@ -533,6 +535,25 @@ export const webFallbackApi = {
 
   backupListSnapshots(): SumiBackupSnapshotSummaryDto[] {
     return [...webBackupSnapshotsStore]
+  },
+
+  backupMaybeRunAutoDaily(): SumiBackupSnapshotSummaryDto | null {
+    const latest = webBackupSnapshotsStore[0]
+    if (latest && Date.now() - latest.createdAtMs < 86_400_000) {
+      return null
+    }
+    const created = this.backupCreateFullSnapshot('auto_daily')
+    let autoSeen = 0
+    for (let i = 0; i < webBackupSnapshotsStore.length; i++) {
+      if (webBackupSnapshotsStore[i]?.tag === 'auto_daily') {
+        autoSeen += 1
+        if (autoSeen > 7) {
+          webBackupSnapshotsStore.splice(i, 1)
+          i -= 1
+        }
+      }
+    }
+    return created
   },
 
   backupRestoreSnapshot(snapshotId: string) {
@@ -1995,7 +2016,7 @@ export const webFallbackApi = {
       bbStatusMatchPct: 0,
       recommendedDemandAsymmetry: 1.15,
       gridScores: [],
-      note: 'Web Preview — cần kết nối Yumeko SQLite thật để hiệu chuẩn tham số.',
+      note: 'Web Preview — cần kết nối Yumeko SQLite để hiệu chuẩn tham số.',
     }
   },
 
@@ -3184,7 +3205,7 @@ export const webFallbackApi = {
       userTradesCountForSymbol: 0,
       tradeMarkers: [],
       portfolioReferenceHuman: null,
-      coachingInsight: `Chưa có lịch sử lệnh thật hoặc Paper trên ${ticker} — đang so găng mô phỏng chiến lược S4 vs Sumi Agent (S10).`,
+      coachingInsight: `Chưa có lịch sử khớp lệnh hoặc lệnh tập trên ${ticker} — đang so găng mô phỏng chiến lược S4 vs Sumi Agent (S10).`,
     }
   },
 
@@ -4252,7 +4273,7 @@ export const webFallbackApi = {
   agentCreateCompanionChatSession(title?: string | null): CompanionChatSessionSummaryDto {
     const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
     if (blind) {
-      throw new Error('Đang thi mù Blind Dojo — không mở phiên tiền thật mới để chống lộ đề.')
+      throw new Error('Đang thi mù Blind Dojo — không mở phiên trò chuyện chính mới để chống lộ đề.')
     }
     const nowMs = Date.now()
     const short8 = Math.random().toString(36).slice(2, 10)
@@ -4283,7 +4304,7 @@ export const webFallbackApi = {
   ): CompanionChatSessionSummaryDto {
     const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
     if (blind) {
-      throw new Error('Đang thi mù Blind Dojo — không đổi tên phiên tiền thật để chống lộ đề.')
+      throw new Error('Đang thi mù Blind Dojo — không đổi tên phiên trò chuyện chính để chống lộ đề.')
     }
     const sk = normalizeWebCopilotSessionKey(sessionKey)
     const cleanTitle = title.replace(/\s+/g, ' ').trim().slice(0, 56)
@@ -4407,7 +4428,7 @@ export const webFallbackApi = {
         totalTransactions20212026: 84,
         urgentAlertCount: 0,
         summaryVi:
-          'Khiên Danh Mục Thật an toàn: đang giữ 2 mã (Tiền mặt 30.0% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.',
+          'Khiên Danh Mục an toàn: đang giữ 2 mã (Tiền mặt 30.0% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.',
         dayPnlTotalVnd: 11_700_000,
         dayPnlPctNav: 0.945,
         holdings: [
@@ -4905,9 +4926,9 @@ export const webFallbackApi = {
       },
       {
         guideId: 'guide_04',
-        title: '4. Danh Mục Thật & Giải Phẫu 141 Chiến Dịch',
+        title: '4. Danh Mục & Giải Phẫu 141 Chiến Dịch',
         markdown:
-          '# Danh Mục Thật & Giải Phẫu 141 Chiến Dịch\n- Xem nhanh chip nhắc kỷ luật `[Khóa M03] / [Tránh M0x]` ngay trên `🧭 Hôm Nay → 💼 Danh Mục`, và mở bảng đầy đủ tại `📈 Phân Tích & Lọc Mã → 🛡️ Danh Mục & 141 Chiến Dịch` (bấm `[⤢]` phóng full màn hình, nhấp đúp dòng mã mở lại đồ thị).',
+          '# Danh Mục & Giải Phẫu 141 Chiến Dịch\n- Xem nhanh chip nhắc kỷ luật `[Khóa M03] / [Tránh M0x]` ngay trên `🧭 Hôm Nay → 💼 Danh Mục`, và mở bảng đầy đủ tại `📈 Phân Tích & Lọc Mã → 🛡️ Danh Mục & 141 Chiến Dịch` (bấm `[⤢]` phóng full màn hình, nhấp đúp dòng mã mở lại đồ thị).',
       },
       {
         guideId: 'guide_05',

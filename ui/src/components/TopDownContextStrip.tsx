@@ -196,11 +196,11 @@ export const TopDownContextStrip: React.FC = () => {
             }}
             title={
               isReal
-                ? 'HP01: Dữ liệu QMV Blackbox thật đọc Chỉ Đọc từ Yumeko SQLite'
-                : 'HP01: Không có dòng QMV Blackbox cho mã này — đang dùng OHLCV Proxy của Sumi'
+                ? 'HP01: Dữ liệu QMV Blackbox gốc đọc chỉ-đọc từ Yumeko'
+                : 'HP01: Không có dòng QMV Blackbox cho mã này — đang dùng BB nội bộ của Sumi'
             }
           >
-            <span className="font-semibold">{isReal ? '✓ QMV Thật' : '⚠ OHLCV Proxy'}</span>
+            <span className="font-semibold">{isReal ? '✓ QMV Gốc' : '⚡ BB Nội bộ'}</span>
             {bb?.tmc != null && <span>TMC {bb.tmc.toFixed(1)}</span>}
             {bb?.dspi != null && <span>· DSPI {bb.dspi.toFixed(1)}</span>}
             {bb?.moneyInToday && (
@@ -226,7 +226,7 @@ export const TopDownContextStrip: React.FC = () => {
           </button>
         )}
 
-        {/* DM01 Hard Guard F01: Real Holding strictly separated from Watchlist ★ */}
+        {/* DM01 Hard Guard F01: Holding strictly separated from Watchlist ★ */}
         {holding && (
           <button
             type="button"
@@ -235,18 +235,23 @@ export const TopDownContextStrip: React.FC = () => {
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: 'rgba(8, 153, 129, 0.18)',
-              color: '#089981',
+              color: 'var(--tv-up-text)',
             }}
-            title={`DM01 Nắm giữ thật (SHA-256 ${holding.sha256Verified ? 'OK' : 'WARN'}) · ${holding.quantity.toLocaleString('en-US')} cp`}
+            title={`DM01 Vị thế đang nắm giữ (SHA-256 ${holding.sha256Verified ? 'OK' : 'WARN'}) · ${holding.quantity.toLocaleString('en-US')} cp`}
           >
-            <Briefcase className="w-3 h-3" />
-            <span>
+            <Briefcase className="w-3 h-3 shrink-0" />
+            <span className="2xl:hidden">
+              Giữ {holding.weightPct.toFixed(1)}% ({holding.unrealizedPnlPct >= 0 ? '+' : ''}
+              {holding.unrealizedPnlPct.toFixed(1)}%)
+            </span>
+            <span className="hidden 2xl:inline">
               Đang nắm {holding.weightPct.toFixed(1)}% ({holding.unrealizedPnlPct >= 0 ? '+' : ''}
               {holding.unrealizedPnlPct.toFixed(1)}%)
             </span>
             {holding.sha256Verified && (
               <span className="px-1 rounded text-[11px] font-bold bg-[#089981]/20">
-                DM01 · SHA-256 ✓
+                <span className="2xl:hidden">DM01 ✓</span>
+                <span className="hidden 2xl:inline">DM01 · SHA-256 ✓</span>
               </span>
             )}
           </button>

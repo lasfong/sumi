@@ -1,19 +1,40 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Maximize2, Minimize2, Pencil, Pin } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  Maximize2,
+  Minimize2,
+  Pencil,
+  Pin,
+  X,
+} from 'lucide-react'
 import { dispose, init } from 'klinecharts'
-import type { Chart, KLineData, Overlay, OverlayEvent } from 'klinecharts'
+import type {
+  Chart,
+  Indicator,
+  IndicatorTooltipData,
+  KLineData,
+  Overlay,
+  OverlayEvent,
+} from 'klinecharts'
 import * as api from '../api/tauri'
 import type {
   ChartPaneConfig,
+  CompanionRoutineStatusDto,
   CorporateEventMarker,
   GridLayoutKind,
   IntervalKey,
+  MarketSlotGearboxSnapshotDto,
+  PriceAlertRecord,
   RealHoldingShieldItemDto,
   SavedDrawingRecord,
   SymbolPlanNoteStance,
   SymbolPlanNoteV1,
+  TopDownSymbolContextDto,
   VnBandLevels,
   WeeklyScenarioPlanV1,
 } from '../types/market'
@@ -34,16 +55,24 @@ import {
   setVnindexBenchmarkBars,
 } from './indicators/customIndicators'
 import { COMPARE_COLORS, setCompareSeriesCache } from './indicators/fundamentalIndicators'
-import { setQmvRealSeriesCache } from './indicators/qmvRealIndicators'
-import { registerAllCustomIndicators } from './indicators/registerAll'
+import { ensureQmvFallbackSlotGearbox, setQmvRealSeriesCache } from './indicators/qmvRealIndicators'
+import {
+  isCustomRegisteredIndicatorName,
+  registerAllCustomIndicators,
+} from './indicators/registerAll'
 import { buildAutonomousCampaignOverlayPlan } from './overlays/autonomousCampaignOverlayPlan'
 import { registerAllCustomOverlays } from './overlays/registerAll'
+import {
+  clearChartAdjKeepOutRightPx,
+  setChartAdjKeepOutRightPx,
+} from './overlays/tradingViewOverlays'
 import {
   FloatingDrawingToolbar,
   type DrawingLineStyleKind,
   type SelectedDrawingState,
 } from '../components/FloatingDrawingToolbar'
 import { ChartContextMenu, type ChartContextMenuState } from '../components/ChartContextMenu'
+import { formatShortcut } from '../utils/platform'
 import {
   computeVnSessionBreaks,
   formatMistakeChipVi,
@@ -53,15 +82,165 @@ import {
   isSyntheticFormulaTicker,
   isVietnamTicker,
   isVn30FuturesTicker,
+  resolveEffectiveShowVnBands,
   shouldShowDailyVnPriceBands,
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
 
-export { shouldShowDailyVnPriceBands }
+export { resolveEffectiveShowVnBands, shouldShowDailyVnPriceBands }
+
+export const BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS: ReadonlySet<string> = new Set([
+  'QMV_ACTIVE_MONEY',
+  'QMV_FOREIGN_FLOW',
+  'QMV_STOCK_BB',
+  'FIN_PE',
+  'FIN_PB',
+  'FIN_ROE',
+  'FIN_EPS_YOY',
+])
+
+export interface SubPaneBudgetEntry {
+  collapsed: boolean
+  heightPx: number
+  minHeightPx: number
+}
+
+/**
+ * Pure Proportional Sub-Pane Height Budget Solver (`Zero-0px-Candle-Crush` Law):
+ * Guarantees `candle_pane` retains `>= max(150px, 52% of availH)` by collapsing hidden/minimized
+ * sub-panes to `22px` title strips and proportionally scaling `'normal'` sub-panes whenever their
+ * requested heights exceed `availH - minCandleH`.
+ */
+export function computeSubPaneHeightBudget(params: {
+  containerHeight: number
+  isMultiPane: boolean
+  subSpecs: ReadonlyArray<{
+    id: string
+    visible: boolean
+    collapsed?: boolean
+    paneHeightPx?: number
+  }>
+}): {
+  minCandleHeightPx: number
+  estimatedCandleHeightPx: number
+  heightsBySpecId: Map<string, SubPaneBudgetEntry>
+} {
+  const { containerHeight, isMultiPane, subSpecs } = params
+  const heightsBySpecId = new Map<string, SubPaneBudgetEntry>()
+  const collapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
+  const normalSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
+  const separatorOverhead = subSpecs.length
+  const netContainerAvail =
+    Math.floor(containerHeight) - 26 - separatorOverhead - collapsedSpecs.length * 22
+  const availH = Math.max(180, netContainerAvail)
+  const minCandleHeightPx = Math.max(150, Math.floor(availH * 0.52))
+  const maxSubTotal = Math.max(36, availH - minCandleHeightPx)
+
+  for (const s of collapsedSpecs) {
+    heightsBySpecId.set(s.id, { collapsed: true, heightPx: 22, minHeightPx: 22 })
+  }
+
+  let totalNormalPx = 0
+  if (normalSpecs.length > 0) {
+    const defaultH = isMultiPane ? 52 : 84
+    const rawHeights = normalSpecs.map((s) =>
+      typeof s.paneHeightPx === 'number' && Number.isFinite(s.paneHeightPx) && s.paneHeightPx >= 34
+        ? Math.round(s.paneHeightPx)
+        : defaultH,
+    )
+    const sumRaw = rawHeights.reduce((acc, h) => acc + h, 0)
+    const perPaneFloor = Math.min(
+      36,
+      Math.max(18, Math.floor(maxSubTotal / Math.max(1, normalSpecs.length))),
+    )
+    const scale = sumRaw > maxSubTotal ? maxSubTotal / Math.max(1, sumRaw) : 1
+    const resolved = rawHeights.map((rawH) =>
+      sumRaw > maxSubTotal ? Math.max(perPaneFloor, Math.floor(rawH * scale)) : Math.max(36, rawH),
+    )
+    let curSum = resolved.reduce((acc, h) => acc + h, 0)
+    while (curSum > maxSubTotal) {
+      let maxIdx = -1
+      let maxVal = 18
+      for (let i = 0; i < resolved.length; i++) {
+        if (resolved[i]! > maxVal) {
+          maxVal = resolved[i]!
+          maxIdx = i
+        }
+      }
+      if (maxIdx < 0) break
+      resolved[maxIdx]! -= 1
+      curSum -= 1
+    }
+    totalNormalPx = curSum
+    normalSpecs.forEach((s, idx) => {
+      const resolvedH = resolved[idx]!
+      heightsBySpecId.set(s.id, {
+        collapsed: false,
+        heightPx: resolvedH,
+        minHeightPx: Math.min(34, resolvedH),
+      })
+    })
+  }
+
+  const estimatedCandleHeightPx = Math.max(0, netContainerAvail - totalNormalPx)
+
+  return {
+    minCandleHeightPx,
+    estimatedCandleHeightPx,
+    heightsBySpecId,
+  }
+}
+
+export function deriveFailClosedFallbackSlotGearbox(
+  routineStatus: CompanionRoutineStatusDto | null | undefined,
+  topDownContext: TopDownSymbolContextDto | null | undefined,
+): MarketSlotGearboxSnapshotDto {
+  const weeklyPlan = topDownContext?.activeWeeklyScenarioPlan ?? null
+  const activeBranch = weeklyPlan?.scenarios?.find(
+    (b) => b.scenario_code === weeklyPlan.active_scenario_code,
+  )
+  const branchSlots = activeBranch?.max_slots
+  let maxSlots = 0
+  if (routineStatus?.urgentOverrideActive || routineStatus?.guardChangeAlert) {
+    maxSlots = 0
+  } else {
+    const code = (routineStatus?.nineBallCeilingCode ?? '').trim()
+    let routineSlots: number | null = null
+    if (code === '3/3') routineSlots = 6
+    else if (code === '2/3') routineSlots = 4
+    else if (code === '1/3') routineSlots = 2
+    else if (code === '0/3') routineSlots = 0
+
+    const validBranchSlots =
+      typeof branchSlots === 'number' && Number.isFinite(branchSlots)
+        ? Math.max(0, Math.min(6, Math.round(branchSlots)))
+        : null
+
+    if (routineSlots !== null && validBranchSlots !== null) {
+      maxSlots = Math.min(routineSlots, validBranchSlots)
+    } else if (routineSlots !== null) {
+      maxSlots = routineSlots
+    } else if (validBranchSlots !== null) {
+      maxSlots = validBranchSlots
+    } else {
+      maxSlots = 0
+    }
+  }
+  return {
+    maxSlots,
+    slotNavPct: 12.5,
+    maxEquityExposurePct: maxSlots * 12.5,
+    vniAboveSma20: maxSlots >= 4,
+    vniAboveSma50: maxSlots >= 2,
+    vnindexRv20Pct: null,
+    pitBreadthAboveSma50Pct: null,
+    breadthIsEstimated: true,
+  }
+}
 
 export interface RealHoldingOverlaySpec {
   name: 'brokerOrderLine'
-  groupId: 'personal_companion_overlay'
+  groupId: 'personal_companion_overlay' | 'price_alerts_overlay'
   paneId: 'candle_pane'
   lock: true
   points: Array<{ value: number }>
@@ -69,6 +248,7 @@ export interface RealHoldingOverlaySpec {
     label: string
     color: string
     dashed: boolean
+    priority?: number
   }
 }
 
@@ -102,9 +282,10 @@ export function buildRealHoldingOverlaySpecs(
       lock: true,
       points: [{ value: avgCostPlot }],
       extendData: {
-        label: `💼 Giá vốn thật (${fmtPx(openHolding.avgCostVnd)})`,
+        label: `GV ${fmtPx(openHolding.avgCostVnd)}`,
         color: '#2962FF',
         dashed: false,
+        priority: 90,
       },
     })
   }
@@ -118,9 +299,10 @@ export function buildRealHoldingOverlaySpecs(
         lock: true,
         points: [{ value: slPlot }],
         extendData: {
-          label: `🛡️ Stop-Loss Keylevel (${fmtPx(openHolding.stopLossKeylevelVnd)})`,
+          label: `SL ${fmtPx(openHolding.stopLossKeylevelVnd)}`,
           color: '#F23645',
           dashed: true,
+          priority: 100,
         },
       })
     }
@@ -159,7 +341,12 @@ export function buildSymbolPlanNoteOverlaySpecs(
         ? 0.05
         : Math.min(50, Math.max(10, existingHoldingSlVnd * 0.001))
       : 50
-  const stanceShort = planNoteStanceShortVi(planNote.stance)
+  const triggerPrefix =
+    planNote.stance === 'BUY_WATCH'
+      ? 'KH Mua'
+      : planNote.stance === 'TRIM_WATCH'
+        ? 'KH Hạ'
+        : 'KH'
   const out: RealHoldingOverlaySpec[] = []
 
   if (planNote.triggerPriceVnd && planNote.triggerPriceVnd > 0) {
@@ -172,9 +359,10 @@ export function buildSymbolPlanNoteOverlaySpecs(
         lock: true,
         points: [{ value: plotVal }],
         extendData: {
-          label: `🎯 Mốc Kế Hoạch ${stanceShort} (${fmtPx(planNote.triggerPriceVnd)})`,
+          label: `${triggerPrefix} ${fmtPx(planNote.triggerPriceVnd)}`,
           color: planNote.stance === 'TRIM_WATCH' ? '#F59E0B' : '#089981',
           dashed: true,
+          priority: 70,
         },
       })
     }
@@ -190,9 +378,10 @@ export function buildSymbolPlanNoteOverlaySpecs(
         lock: true,
         points: [{ value: plotVal }],
         extendData: {
-          label: `🎯 Mục Tiêu Kế Hoạch (${fmtPx(planNote.targetPriceVnd)})`,
+          label: `TP ${fmtPx(planNote.targetPriceVnd)}`,
           color: '#10B981',
           dashed: true,
+          priority: 60,
         },
       })
     }
@@ -212,14 +401,49 @@ export function buildSymbolPlanNoteOverlaySpecs(
         lock: true,
         points: [{ value: plotVal }],
         extendData: {
-          label: `🛡️ SL Kế Hoạch (${fmtPx(planNote.stopLossVnd)})`,
+          label: `SL·KH ${fmtPx(planNote.stopLossVnd)}`,
           color: '#EF4444',
           dashed: true,
+          priority: 60,
         },
       })
     }
   }
 
+  return out
+}
+
+export function buildArmedPriceAlertOverlaySpecs(
+  alerts: ReadonlyArray<Pick<PriceAlertRecord, 'id' | 'ticker' | 'alertKind' | 'targetPrice' | 'status'>>,
+  ticker: string,
+  isLightTheme = false,
+): RealHoldingOverlaySpec[] {
+  const targetUpper = ticker.trim().toUpperCase()
+  if (!targetUpper || targetUpper.startsWith('MÃ ẨN')) return []
+  const targetBare = (targetUpper.split(':').pop() ?? targetUpper).trim()
+  const out: RealHoldingOverlaySpec[] = []
+  for (const al of alerts) {
+    if (al.status !== 'armed') continue
+    if (al.alertKind && al.alertKind !== 'price') continue
+    if (!Number.isFinite(al.targetPrice) || al.targetPrice <= 0) continue
+    const alUpper = al.ticker.trim().toUpperCase()
+    const alBare = (alUpper.split(':').pop() ?? alUpper).trim()
+    const matches = alUpper === targetUpper || (!alUpper.includes(':') && alBare === targetBare)
+    if (!matches) continue
+    out.push({
+      name: 'brokerOrderLine',
+      groupId: 'price_alerts_overlay',
+      paneId: 'candle_pane',
+      lock: true,
+      points: [{ value: al.targetPrice }],
+      extendData: {
+        label: `🔔 CB ${formatPlanPriceLabel(al.targetPrice, ticker)}`,
+        color: isLightTheme ? '#B45309' : '#F59E0B',
+        dashed: true,
+        priority: 50,
+      },
+    })
+  }
   return out
 }
 
@@ -634,13 +858,43 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const [loadedBarState, setLoadedBarState] = useState<{ key: string; count: number } | null>(null)
   const [candlePaneAnchor, setCandlePaneAnchor] = useState<{
     mainBottomPx: number
+    candleHeightPx: number
     yAxisWidthPx: number
-  }>({ mainBottomPx: 0, yAxisWidthPx: 56 })
+  }>({ mainBottomPx: 0, candleHeightPx: 0, yAxisWidthPx: 56 })
+  const [subPaneBars, setSubPaneBars] = useState<
+    Array<{
+      specId: string
+      paneId: string
+      name: string
+      topPx: number
+      heightPx: number
+      rightPx: number
+      collapsed: boolean
+      isMaximized: boolean
+      canMoveUp: boolean
+      canMoveDown: boolean
+    }>
+  >([])
+  const [containerHeightPx, setContainerHeightPx] = useState<number>(480)
+  const adjBarRef = useRef<HTMLDivElement | null>(null)
+  const paneDragSaveTimerRef = useRef<number | null>(null)
   const [dataReadyNonce, setDataReadyNonce] = useState<number>(0)
   const [selectedDrawing, setSelectedDrawing] = useState<SelectedDrawingState | null>(null)
   const [contextMenu, setContextMenu] = useState<ChartContextMenuState | null>(null)
 
   const theme = useWorkspaceStore((s) => s.theme)
+  const proZenMode = useWorkspaceStore((s) => s.proZenMode)
+  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
+  const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const alerts = useWorkspaceStore((s) => s.alerts)
+  const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
+  const yumekoContext = useWorkspaceStore((s) => s.yumekoContext)
+  const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
+  const togglePaneVnBands = useWorkspaceStore((s) => s.togglePaneVnBands)
+  const togglePanePositionPlanLines = useWorkspaceStore((s) => s.togglePanePositionPlanLines)
+  const toggleSubPaneCollapsed = useWorkspaceStore((s) => s.toggleSubPaneCollapsed)
+  const toggleChartSubPaneMaximized = useWorkspaceStore((s) => s.toggleChartSubPaneMaximized)
+  const moveSubPaneIndicator = useWorkspaceStore((s) => s.moveSubPaneIndicator)
   const offlineMode = useWorkspaceStore((s) => Boolean(s.dataStatus?.offlineMode))
   const toggleOfflineMode = useWorkspaceStore((s) => s.toggleOfflineMode)
   const timezoneMode = useWorkspaceStore((s) => s.timezoneMode)
@@ -754,22 +1008,90 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const syncCandlePaneAnchor = useCallback(() => {
     const chart = chartRef.current
     if (!chart || typeof chart.getSize !== 'function') return
+    const rootSz = chart.getSize('candle_pane', 'root')
     const mainSz = chart.getSize('candle_pane', 'main')
     const yAxisSz = chart.getSize('candle_pane', 'yAxis')
-    if (!mainSz || mainSz.height <= 0) return
-    const mainBottomPx = Math.round((mainSz.top ?? 0) + mainSz.height)
+    const candleHeightPx = Math.round(rootSz?.height ?? mainSz?.height ?? 0)
+    const mainBottomPx = Math.round((rootSz?.top ?? 0) + candleHeightPx)
     const yAxisWidthPx = Math.round(
-      mainSz.right && mainSz.right > 0
-        ? mainSz.right
-        : yAxisSz?.width && yAxisSz.width > 0
-          ? yAxisSz.width
+      yAxisSz?.width && yAxisSz.width > 0
+        ? yAxisSz.width
+        : mainSz?.right && mainSz.right > 0
+          ? mainSz.right
           : 56,
     )
     setCandlePaneAnchor((prev) =>
-      prev.mainBottomPx === mainBottomPx && prev.yAxisWidthPx === yAxisWidthPx
+      prev.mainBottomPx === mainBottomPx &&
+      prev.candleHeightPx === candleHeightPx &&
+      prev.yAxisWidthPx === yAxisWidthPx
         ? prev
-        : { mainBottomPx, yAxisWidthPx },
+        : { mainBottomPx, candleHeightPx, yAxisWidthPx },
     )
+
+    if (adjBarRef.current && chart.id) {
+      const measuredW = adjBarRef.current.offsetWidth
+      if (measuredW > 20) {
+        setChartAdjKeepOutRightPx(chart.id, measuredW + 24)
+      }
+    }
+
+    const curPane = paneRef.current
+    const activeMap = createdIndicatorIdsRef.current
+    const mountedSubs = curPane.indicators.filter(
+      (ind) => !ind.isMain && activeMap.has(ind.id),
+    )
+    const nextBars: Array<{
+      specId: string
+      paneId: string
+      name: string
+      topPx: number
+      heightPx: number
+      rightPx: number
+      collapsed: boolean
+      isMaximized: boolean
+      canMoveUp: boolean
+      canMoveDown: boolean
+    }> = []
+    mountedSubs.forEach((spec, idx) => {
+      const tracked = activeMap.get(spec.id)
+      if (!tracked) return
+      const subRoot = chart.getSize(tracked.paneId, 'root')
+      const subYAxis = chart.getSize(tracked.paneId, 'yAxis')
+      if (!subRoot || subRoot.height < 18) return
+      nextBars.push({
+        specId: spec.id,
+        paneId: tracked.paneId,
+        name: spec.name,
+        topPx: Math.round(subRoot.top ?? 0),
+        heightPx: Math.round(subRoot.height),
+        rightPx: Math.round(
+          (subYAxis?.width && subYAxis.width > 0 ? subYAxis.width : yAxisWidthPx) + 4,
+        ),
+        collapsed: Boolean(spec.collapsed) || spec.visible === false,
+        isMaximized: curPane.maximizedPaneId === tracked.paneId,
+        canMoveUp: idx > 0,
+        canMoveDown: idx < mountedSubs.length - 1,
+      })
+    })
+    setSubPaneBars((prev) => {
+      if (
+        prev.length === nextBars.length &&
+        prev.every(
+          (p, i) =>
+            p.specId === nextBars[i]?.specId &&
+            p.topPx === nextBars[i]?.topPx &&
+            p.heightPx === nextBars[i]?.heightPx &&
+            p.rightPx === nextBars[i]?.rightPx &&
+            p.collapsed === nextBars[i]?.collapsed &&
+            p.isMaximized === nextBars[i]?.isMaximized &&
+            p.canMoveUp === nextBars[i]?.canMoveUp &&
+            p.canMoveDown === nextBars[i]?.canMoveDown,
+        )
+      ) {
+        return prev
+      }
+      return nextBars
+    })
   }, [])
 
   const scheduleSafeResize = useCallback(() => {
@@ -1130,7 +1452,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               idx = list.findIndex((b) => b.timestamp === timestamp)
             }
             if (idx < 0) return 'ẨN'
-            return type === 'xAxis' ? `Bar #${idx + 1}` : `Phiên #${idx + 1}`
+            return `Phiên #${idx + 1}`
           }
           const isDailyOrCoarser = ['1D', '1W', '1M'].includes(paneRef.current.interval)
           const parts = dateTimeFormat.formatToParts(new Date(timestamp))
@@ -1221,7 +1543,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     : page.source === 'cache_hit'
                       ? 'SQLite'
                       : page.source === 'offline_cache'
-                        ? 'Offline'
+                        ? 'Ngoại tuyến'
                         : 'Live',
             )
           }
@@ -1482,6 +1804,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     })
 
+    // Persist user-dragged sub-pane splitter heights (`onPaneDrag`) without clobbering collapsed/maximized modes
+    chart.subscribeAction('onPaneDrag', () => {
+      syncCandlePaneAnchor()
+      if (paneDragSaveTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(paneDragSaveTimerRef.current)
+      }
+      if (typeof window !== 'undefined') {
+        paneDragSaveTimerRef.current = window.setTimeout(() => {
+          paneDragSaveTimerRef.current = null
+          const c = chartRef.current
+          if (!c || typeof c.getSize !== 'function') return
+          const curP = paneRef.current
+          if (curP.maximizedPaneId) return
+          for (const spec of curP.indicators) {
+            if (spec.isMain || spec.collapsed || spec.visible === false) continue
+            const tracked = createdIndicatorIdsRef.current.get(spec.id)
+            if (!tracked) continue
+            const liveSz = c.getSize(tracked.paneId, 'root')
+            if (liveSz && liveSz.height >= 34) {
+              useWorkspaceStore
+                .getState()
+                .setSubPaneCustomHeight(curP.slotId, spec.id, Math.round(liveSz.height))
+            }
+          }
+        }, 140)
+      }
+    })
+
     // Post-mount safe measurement so 2nd/3rd/4th panes never stay blank at 0x0
     scheduleSafeResize()
 
@@ -1490,6 +1840,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (!entry) return
       const { width, height } = entry.contentRect
       if (width > 10 && height > 10) {
+        setContainerHeightPx(Math.round(height))
         chartRef.current?.resize()
         syncCandlePaneAnchor()
       }
@@ -1509,6 +1860,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
     return () => {
       disposed = true
+      if (paneDragSaveTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(paneDragSaveTimerRef.current)
+        paneDragSaveTimerRef.current = null
+      }
+      if (chart.id) {
+        clearChartAdjKeepOutRightPx(chart.id)
+      }
       ro.disconnect()
       candlePaneRo?.disconnect()
       crosshairBus.unregister(initialPane.slotId)
@@ -1673,12 +2031,30 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     })
   }, [pane.priceScale])
 
-  // 5. Reconcile active indicators on this chart pane (with unique IDs for EMA 20 + EMA 50 + EMA 200!)
+  const fallbackSlotGearbox = useMemo(
+    () => deriveFailClosedFallbackSlotGearbox(companionRoutineStatus, yumekoContext),
+    [companionRoutineStatus, yumekoContext],
+  )
+
+  // 5. Reconcile active indicators & sub-pane window lifecycle on this chart pane
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
 
-    const desiredMap = new Map(pane.indicators.map((ind) => [ind.id, ind]))
+    const isBlindPane = Boolean(
+      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+
+    if (!isBlindPane && pane.ticker && isVietnamTicker(pane.ticker)) {
+      ensureQmvFallbackSlotGearbox(pane.ticker, fallbackSlotGearbox)
+    }
+
+    // Suppress external Yumeko/BCTC sub-panes during unrevealed Blind Dojo (keeping `pane.indicators` untouched in store!)
+    const mountableIndicators = pane.indicators.filter(
+      (ind) => !(isBlindPane && !ind.isMain && BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS.has(ind.name)),
+    )
+    const desiredMap = new Map(mountableIndicators.map((ind) => [ind.id, ind]))
     const activeMap = createdIndicatorIdsRef.current
 
     for (const [specId, tracked] of Array.from(activeMap.entries())) {
@@ -1699,10 +2075,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
 
-    const isBlindPane = Boolean(
-      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
-        pane.ticker.startsWith('MÃ ẨN'),
-    )
     const paneBareSym = (pane.ticker.includes(':') ? pane.ticker.split(':').pop()! : pane.ticker)
       .trim()
       .toUpperCase()
@@ -1712,7 +2084,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         yumekoAsOf < realPortfolioOverview.workspace.asOf,
     )
     const hasBrokerPosOrPendingOrder = Boolean(
-      broker &&
+      replay?.active &&
+        broker &&
         broker.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
         (Boolean(broker.openPosition) ||
           broker.orders.some((o) => o.order.status === 'Pending')),
@@ -1732,8 +2105,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const hasActivePositionOrPlan =
       hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
     const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
+    const fallbackGearboxRev = `${fallbackSlotGearbox.maxSlots}`
 
-    for (const spec of pane.indicators) {
+    for (const spec of mountableIndicators) {
       const isSumiV4SigInd =
         spec.name === 'SUMI_V4_PA_STRUCTURE' || spec.name === 'SUMI_V4_FLOW_PULSE'
       const isYumekoRealInd =
@@ -1752,7 +2126,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           features: buildIndicatorTooltipFeatures(theme, spec.visible),
         },
       }
-      const qmvRevKey = `${pane.ticker}:${yumekoSeriesVersion}:${paneQmvNonce}`
+      const qmvRevKey = `${pane.ticker}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackGearboxRev}`
+      const fundaRevKey = `${pane.ticker}:${fundamentalsVersion}`
       const sumiV4CalcRev = `${qmvRevKey}:${pane.interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
       const extendData = isSumiV4SigInd
         ? {
@@ -1762,11 +2137,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             isBlindDrill: isBlindPane,
             replayCursorMs,
             hasActivePositionOrPlan,
+            marketSlotGearbox: fallbackSlotGearbox,
             calcRev: sumiV4CalcRev,
           }
-        : isYumekoRealInd || isFinInd
-          ? { ticker: pane.ticker }
-          : undefined
+        : isYumekoRealInd
+          ? { ticker: pane.ticker, calcRev: qmvRevKey }
+          : isFinInd
+            ? { ticker: pane.ticker, calcRev: fundaRevKey }
+            : undefined
+      const builtinTooltipOverride = !isCustomRegisteredIndicatorName(spec.name)
+        ? {
+            createTooltipDataSource: ({ indicator }: { indicator: Indicator<unknown> }) =>
+              ({
+                features:
+                  (indicator.styles as { tooltip?: { features?: unknown[] } } | null)?.tooltip
+                    ?.features ?? [],
+              }) as unknown as IndicatorTooltipData,
+          }
+        : {}
       const signature = JSON.stringify({
         name: spec.name,
         calcParams: spec.calcParams,
@@ -1778,7 +2166,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         v4Ctx: isSumiV4SigInd
           ? `${sumiV4CalcRev}:${isMultiPane ? 1 : 0}:${hasActivePositionOrPlan ? 1 : 0}`
           : 0,
-        fundaVer: isFinInd ? `${pane.ticker}:${fundamentalsVersion}` : 0,
+        fundaVer: isFinInd ? fundaRevKey : 0,
       })
       const existing = activeMap.get(spec.id)
       if (!existing) {
@@ -1792,18 +2180,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             visible: spec.visible,
             extendData,
             styles: mergedStyles as Record<string, unknown>,
+            ...builtinTooltipOverride,
           },
           spec.isMain,
         )
         if (klineId) {
           activeMap.set(spec.id, { klineId, paneId: targetPaneId, signature })
-          if (!spec.isMain) {
-            chart.setPaneOptions({
-              id: targetPaneId,
-              height: isMultiPane ? 52 : 90,
-              minHeight: 34,
-            })
-          }
         }
       } else if (existing.signature !== signature) {
         chart.overrideIndicator({
@@ -1814,24 +2196,99 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           visible: spec.visible,
           extendData,
           styles: mergedStyles as Record<string, unknown>,
+          ...builtinTooltipOverride,
         })
         activeMap.set(spec.id, { ...existing, signature })
       }
     }
-    syncCandlePaneAnchor()
+
+    // Reconcile native `klinecharts@10.1.1` pane window states, deterministic ordering, and proportional height budget
+    const mountedSubSpecs = mountableIndicators.filter(
+      (ind) => !ind.isMain && activeMap.has(ind.id),
+    )
+    const liveContainerH =
+      containerRef.current?.clientHeight && containerRef.current.clientHeight > 40
+        ? containerRef.current.clientHeight
+        : containerHeightPx
+    const budget = computeSubPaneHeightBudget({
+      containerHeight: liveContainerH,
+      isMultiPane,
+      subSpecs: mountedSubSpecs,
+    })
+    const validMaxPaneId =
+      pane.maximizedPaneId === 'candle_pane'
+        ? 'candle_pane'
+        : mountedSubSpecs.some((s) => `pane_${s.id}` === pane.maximizedPaneId)
+          ? pane.maximizedPaneId!
+          : null
+
+    chart.setPaneOptions({
+      id: 'candle_pane',
+      order: 0,
+      minHeight: Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.42))),
+      state: validMaxPaneId === 'candle_pane' ? 'maximize' : 'normal',
+    })
+
+    mountedSubSpecs.forEach((spec, subIdx) => {
+      const tracked = activeMap.get(spec.id)
+      if (!tracked) return
+      const targetPaneId = tracked.paneId
+      const entry = budget.heightsBySpecId.get(spec.id)
+      const isCollapsed = Boolean(spec.collapsed) || spec.visible === false
+      const isMax = validMaxPaneId === targetPaneId
+      const order = (subIdx + 1) * 10
+
+      if (isMax) {
+        chart.setPaneOptions({
+          id: targetPaneId,
+          order,
+          minHeight: 34,
+          state: 'maximize',
+          dragEnabled: false,
+        })
+      } else if (isCollapsed) {
+        chart.setPaneOptions({
+          id: targetPaneId,
+          order,
+          minHeight: 22,
+          height: 22,
+          state: 'minimize',
+          dragEnabled: false,
+        })
+      } else {
+        const normalH = entry?.heightPx ?? (isMultiPane ? 52 : 84)
+        chart.setPaneOptions({
+          id: targetPaneId,
+          order,
+          minHeight: entry?.minHeightPx ?? Math.min(34, normalH),
+          height: normalH,
+          state: 'normal',
+          dragEnabled: true,
+        })
+      }
+    })
+
+    queueMicrotask(() => {
+      syncCandlePaneAnchor()
+    })
   }, [
     syncCandlePaneAnchor,
     pane.indicators,
+    pane.maximizedPaneId,
     pane.ticker,
     pane.interval,
     curAdj,
     isMultiPane,
+    gridLayout,
+    containerHeightPx,
     theme,
     yumekoAsOf,
     yumekoSeriesVersion,
     paneQmvNonce,
     fundamentalsVersion,
+    fallbackSlotGearbox,
     isThisPaneReplaying,
+    replay?.active,
     replay?.cutoffTimestampMs,
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
@@ -1948,6 +2405,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       .then((resp) => {
         if (cancelled || !chartRef.current) return
         setCompareSeriesCache(pane.slotId, resp)
+        const cmpRev = `${pane.ticker}:${pane.interval}:${compareVersion}:${dataReadyNonce}:${Date.now()}`
         const existing = chartRef.current.getIndicators({ id: cmpIndId, paneId: 'candle_pane' })
         if (existing.length === 0) {
           chartRef.current.createIndicator(
@@ -1955,7 +2413,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               id: cmpIndId,
               name: 'COMPARE_OVERLAY',
               paneId: 'candle_pane',
-              extendData: { slotId: pane.slotId, nonce: Date.now() },
+              extendData: { slotId: pane.slotId, ticker: pane.ticker, calcRev: cmpRev },
             },
             true,
           )
@@ -1964,7 +2422,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             id: cmpIndId,
             name: 'COMPARE_OVERLAY',
             paneId: 'candle_pane',
-            extendData: { slotId: pane.slotId, nonce: Date.now() },
+            extendData: { slotId: pane.slotId, ticker: pane.ticker, calcRev: cmpRev },
           })
         }
       })
@@ -1974,21 +2432,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [compareTickers, compareVersion, pane.ticker, pane.interval, pane.slotId, yumekoAsOf, dataReadyNonce, replayResetNonce])
 
-  // 5b. Re-measure & compact sub-pane heights whenever gridLayout changes (`1 / 2v / 2h / 3 / 4`, fixes BUG-006!)
+  // 5b. Re-sync DOM anchors on gridLayout / dataReadyNonce WITHOUT resetting user-dragged splitter heights!
   useEffect(() => {
-    const chart = chartRef.current
-    if (!chart) return
-    for (const tracked of createdIndicatorIdsRef.current.values()) {
-      if (tracked.paneId !== 'candle_pane') {
-        chart.setPaneOptions({
-          id: tracked.paneId,
-          height: isMultiPane ? 52 : 90,
-          minHeight: 34,
-        })
-      }
-    }
     scheduleSafeResize()
-  }, [isMultiPane, gridLayout, pane.indicators.length, dataReadyNonce, scheduleSafeResize])
+  }, [isMultiPane, gridLayout, dataReadyNonce, scheduleSafeResize])
 
   // 6. Load & restore persistent SQLite drawings (filtering future-anchored drawings in Blind Replay — `BUG-042`).
   // Depends on `replayResetNonce` (start/cut/rewind/stop) instead of per-step `cutoffTimestampMs` so
@@ -2120,12 +2567,20 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearDrawingsNonce])
 
-  // 10. Render Vietnam Ceiling / Reference / Floor band lines (strictly intraday..1D; suppressed on 1W & 1M!)
+  const effectiveShowVnBands = resolveEffectiveShowVnBands(
+    pane.interval,
+    pane.ticker,
+    pane.vnBandsMode,
+    pane.showVnBands,
+  )
+  const effectiveShowPositionPlanLines = pane.showPositionPlanLines ?? true
+
+  // 10. Render Vietnam Ceiling / Reference / Floor band lines (`OFF` on `1D/1W/1M` in `'auto'` mode; `ON` on intraday `1m..4h`)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     chart.removeOverlay({ groupId: 'vn_bands' })
-    if (!shouldShowDailyVnPriceBands(pane.interval, pane.showVnBands) || !vnBand) return
+    if (!effectiveShowVnBands || !vnBand) return
 
     const isLight = theme === 'light'
     const lines: Array<{ id: string; tag: 'TRẦN' | 'THAM CHIẾU' | 'SÀN'; value: number; color: string }> = [
@@ -2144,7 +2599,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         extendData: { tag: line.tag, color: line.color },
       })
     }
-  }, [pane.showVnBands, pane.interval, pane.slotId, vnBand, theme])
+  }, [effectiveShowVnBands, pane.interval, pane.slotId, vnBand, theme])
 
   // 10b. Render Vietnam Intraday Session Breaks (`09:00` Morning / `13:00` Afternoon / `14:30` ATC, includes `30m` Audit Fix #3)
   useEffect(() => {
@@ -2219,12 +2674,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [corpEvents, pane.interval, pane.slotId, dataReadyNonce, isThisPaneReplaying, replay?.cutoffTimestampMs])
 
-  // 11. Render Paper Broker open position & interactive Drag-to-Modify SL / TP / Pending LO lines (v2.2!)
+  // 11. Render Replay / Dojo `[Giả lập]` Paper Broker open position & interactive Drag-to-Modify SL / TP / Pending LO lines
+  // Strictly hidden on live charts whenever `!replay?.active`!
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     chart.removeOverlay({ groupId: 'broker_orders' })
-    if (!broker || broker.ticker !== pane.ticker) return
+    if (!replay?.active || !isThisPaneReplaying || !broker || broker.ticker !== pane.ticker) return
 
     const brokerIv = (broker.interval as IntervalKey) || pane.interval
     const isBlindBroker = isBlindDrillMoneyContext(
@@ -2253,9 +2709,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         lock: true,
         points: [{ value: pos.avg_entry_price }],
         extendData: {
-          label: `${pos.side === 'Long' ? 'LONG' : 'SHORT'} ${pos.quantity.toLocaleString('en-US')} @ ${pos.avg_entry_price.toLocaleString('en-US')} (${unrealLabel})`,
+          label: `[Giả lập] ${pos.side === 'Long' ? 'LONG' : 'SHORT'} ${pos.quantity.toLocaleString('en-US')} @ ${pos.avg_entry_price.toLocaleString('en-US')} (${unrealLabel})`,
           color: unreal >= 0 ? '#089981' : '#F23645',
           dashed: false,
+          priority: 80,
           isBlind: isBlindBroker,
         },
       })
@@ -2270,11 +2727,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           lock: false,
           points: [{ value: origSl }],
           extendData: {
-            label: `⋮⋮ SL ${origSl.toLocaleString('en-US')}`,
+            label: `⋮⋮ [Giả lập] SL ${origSl.toLocaleString('en-US')}`,
             color: '#F23645',
             dashed: true,
             draggable: true,
-            prefix: 'SL',
+            priority: 80,
+            prefix: '[Giả lập] SL',
             entryPrice: pos.avg_entry_price,
             side: pos.side,
             qty: pos.quantity,
@@ -2312,11 +2770,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           lock: false,
           points: [{ value: origTp }],
           extendData: {
-            label: `⋮⋮ TP ${origTp.toLocaleString('en-US')}`,
+            label: `⋮⋮ [Giả lập] TP ${origTp.toLocaleString('en-US')}`,
             color: '#089981',
             dashed: true,
             draggable: true,
-            prefix: 'TP',
+            priority: 80,
+            prefix: '[Giả lập] TP',
             entryPrice: pos.avg_entry_price,
             side: pos.side,
             qty: pos.quantity,
@@ -2356,7 +2815,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (price === null) continue
       const origPrice = price
       const orderId = item.order.id
-      const prefix = `${item.vnOrderType} ${item.order.side === 'Buy' ? 'MUA' : 'BÁN'} ${item.order.quantity.toLocaleString('en-US')}`
+      const prefix = `[Giả lập] ${item.vnOrderType} ${item.order.side === 'Buy' ? 'MUA' : 'BÁN'} ${item.order.quantity.toLocaleString('en-US')}`
       chart.createOverlay({
         id: `ord_${orderId}_${pane.slotId}`,
         name: 'brokerOrderLine',
@@ -2369,6 +2828,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           color: item.order.side === 'Buy' ? '#2962FF' : '#FF9800',
           dashed: true,
           draggable: true,
+          priority: 80,
           prefix,
         },
         onPressedMoveEnd: (ev) => {
@@ -2393,7 +2853,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         },
       })
     }
-  }, [broker, pane.ticker, pane.interval, pane.slotId, setBrokerSnapshot, pushToast])
+  }, [
+    broker,
+    replay?.active,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    isThisPaneReplaying,
+    pane.ticker,
+    pane.interval,
+    pane.slotId,
+    setBrokerSnapshot,
+    pushToast,
+  ])
 
   // 11b. Plot Strategy Backtest Buy (▲) & Sell (▼) Markers directly on candlesticks (fixes BUG-018!)
   useEffect(() => {
@@ -2691,16 +3162,17 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     replay?.cutoffTimestampMs,
   ])
 
-  // 13c. Sumi v3.4.0 Personal Companion Overlays (`personal_companion_overlay`):
-  // - Auto-draws `💼 Giá vốn thật` & `🛡️ Stop-Loss Keylevel` horizontal lines on held symbols!
-  // - Auto-draws `MUA THẬT / BÁN THẬT` + `M01..M10` pins when inspecting any `2021–2026` real campaign!
+  // 13c. Personal Companion Overlays (`personal_companion_overlay`):
+  // - Auto-draws concise `GV` & `SL` + `KH` / `SL·KH` / `TP` horizontal lines (when `effectiveShowPositionPlanLines` is ON)!
+  // - Auto-draws `MUA / BÁN` + `M01..M10` pins when inspecting any `2021–2026` historical campaign!
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     chart.removeOverlay({ groupId: 'personal_companion_overlay' })
 
     const isBlindUnrevealed = Boolean(
-      replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+      (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
     )
     if (isBlindUnrevealed) return
 
@@ -2714,7 +3186,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ? `${Math.round(v).toLocaleString('en-US')}đ`
         : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
 
-    // 1. Open Real Holding Lines (`Giá vốn thật` + `Stop-Loss Keylevel`) via labeled `brokerOrderLine`
+    // 1. Open Holding Lines (`GV` + `SL`) & Plan Note Lines (`KH` + `SL·KH` + `TP`) via coordinated `brokerOrderLine`
     const isHistoricalPitBeforeWorkspace = Boolean(
       yumekoAsOf &&
         realPortfolioOverview?.workspace?.asOf &&
@@ -2731,7 +3203,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           ? openHolding.currentCloseSplits / openHolding.marketPriceVnd
           : 1
       : 1
-    if (!inspectedRealCampaign && !isThisPaneReplaying && !isHistoricalPitBeforeWorkspace) {
+    if (
+      effectiveShowPositionPlanLines &&
+      !inspectedRealCampaign &&
+      !isThisPaneReplaying &&
+      !isHistoricalPitBeforeWorkspace
+    ) {
       if (openHolding) {
         for (const spec of buildRealHoldingOverlaySpecs(openHolding, isAdj)) {
           chart.createOverlay(spec)
@@ -2748,7 +3225,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
 
-    // 2. Historical `2021–2026` Real Campaign Pins (`MUA THẬT / BÁN THẬT` + `M01..M10`)
+    // 2. Historical `2021–2026` Campaign Pins (`MUA / BÁN` + `M01..M10`)
     if (
       inspectedRealCampaign &&
       inspectedRealCampaign.symbol.toUpperCase() === paneSym &&
@@ -2793,7 +3270,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           leg.mistakeCodes.length > 0
             ? ` · ⚠️ ${leg.mistakeCodes.map((m) => m.slice(0, 3)).join('+')}`
             : ''
-        const badgeText = `${isBuy ? 'MUA THẬT' : 'BÁN THẬT'} @ ${fmtPx(leg.priceVnd)}${mistakeSuffix}`
+        const badgeText = `${isBuy ? 'MUA' : 'BÁN'} @ ${fmtPx(leg.priceVnd)}${mistakeSuffix}`
         const color = isBuy
           ? leg.mistakeCodes.length > 0
             ? '#FF9800'
@@ -2820,6 +3297,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
   }, [
+    effectiveShowPositionPlanLines,
     realPortfolioOverview,
     symbolPlanNotes,
     inspectedRealCampaign,
@@ -2866,9 +3344,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     chart.removeOverlay({ groupId: 'weekly_scenario_plan_overlay' })
 
     const isBlindUnrevealed = Boolean(
-      replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+      (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
     )
-    if (isBlindUnrevealed || isThisPaneReplaying) return
+    if (!effectiveShowPositionPlanLines || isBlindUnrevealed || isThisPaneReplaying) return
     if (pane.interval !== '1D' && pane.interval !== '30m') return
     const dataList = chart.getDataList()
     if (dataList.length === 0) return
@@ -2899,6 +3378,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    effectiveShowPositionPlanLines,
     weeklyPlanOverlaySig,
     pane.ticker,
     pane.interval,
@@ -2909,6 +3389,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
     yumekoAsOf,
+  ])
+
+  // 13e. Armed Price Alerts Horizontal Lines (`price_alerts_overlay`, hidden in unrevealed Blind Dojo)
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    chart.removeOverlay({ groupId: 'price_alerts_overlay' })
+
+    const isBlindUnrevealed = Boolean(
+      (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+    if (isBlindUnrevealed) return
+    const dataList = chart.getDataList()
+    if (dataList.length === 0) return
+
+    const specs = buildArmedPriceAlertOverlaySpecs(alerts, pane.ticker, theme === 'light')
+    for (const spec of specs) {
+      chart.createOverlay(spec)
+    }
+  }, [
+    alerts,
+    pane.ticker,
+    theme,
+    dataReadyNonce,
+    replay?.active,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
   ])
 
   // 14. Export PNG snapshot
@@ -3352,6 +3860,597 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         </div>
       )}
 
+      {/* Dedicated Normal-Flow `ChartQuickStrip` Above `<canvas>` (`0.0%` DOM-over-Canvas Overlap!) */}
+      {(() => {
+        const isBlindUnrevealedNow = Boolean(
+          (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+            pane.ticker.startsWith('MÃ ẨN'),
+        )
+        const rawShort = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+        const canShowPlanNote =
+          !isBlindUnrevealedNow &&
+          !isSyntheticFormulaTicker(pane.ticker) &&
+          rawShort !== 'VNINDEX' &&
+          rawShort !== 'VN30'
+        const savedNote = canShowPlanNote
+          ? resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
+          : null
+        const fmtNoteVnd = (v: number | null) =>
+          v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
+        const openEditor = (ev: React.MouseEvent) => {
+          ev.stopPropagation()
+          if (!planNotePopoverOpen) {
+            setPlanDraftStance(savedNote?.stance ?? 'BUY_WATCH')
+            setPlanDraftTrigger(
+              savedNote?.triggerPriceVnd ? String(savedNote.triggerPriceVnd) : '',
+            )
+            setPlanDraftSl(savedNote?.stopLossVnd ? String(savedNote.stopLossVnd) : '')
+            setPlanDraftTp(savedNote?.targetPriceVnd ? String(savedNote.targetPriceVnd) : '')
+            setPlanDraftText(savedNote?.noteVi ?? '')
+          }
+          setPlanNotePopoverOpen((v) => !v)
+        }
+        const parseOptVnd = (s: string): number | null => {
+          const c = s.replace(/[,_\sđĐ]/g, '').trim()
+          if (!c) return null
+          const n = Number(c)
+          return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null
+        }
+
+        const activeRealCamp =
+          !isBlindUnrevealedNow &&
+          inspectedRealCampaign &&
+          inspectedRealCampaign.symbol.toUpperCase() === rawShort
+            ? inspectedRealCampaign
+            : null
+
+        const activeAutoCamp =
+          !isBlindUnrevealedNow &&
+          inspectedAutonomousCampaign &&
+          inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+          pane.interval === '1D'
+            ? inspectedAutonomousCampaign
+            : null
+
+        const isCandleMaximized = pane.maximizedPaneId === 'candle_pane'
+        const showZenRestoreHere =
+          proZenMode && (!isMultiPane || pane.slotId === activeSlotId)
+
+        return (
+          <div
+            data-testid="chart-quick-strip"
+            className="relative z-25 flex items-center justify-between gap-1.5 px-2 shrink-0 select-none text-[11px]"
+            style={{
+              height: 25,
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderBottom: '1px solid var(--tv-border)',
+            }}
+          >
+            {/* Left Cluster: Zen Restore + Sticky Plan Note + Compare Chips + Historical/16y Campaign Summary */}
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              {showZenRestoreHere && (
+                <button
+                  type="button"
+                  data-testid="pro-zen-restore-pill"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    toggleZenChartMode()
+                  }}
+                  className="inline-flex items-center gap-1 h-[20px] px-2 rounded text-[11px] font-semibold cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-elevated)',
+                    border: '1px solid var(--tv-accent)',
+                    color: 'var(--tv-text-primary)',
+                  }}
+                  title={`Thoát chế độ Zen Chart và khôi phục các thanh công cụ (${formatShortcut('Z', { alt: true })})`}
+                  aria-label="Thoát chế độ Zen Chart"
+                >
+                  <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
+                </button>
+              )}
+
+              {canShowPlanNote && (
+                <div
+                  ref={planPopoverWrapRef}
+                  data-testid="chart-sticky-plan-note"
+                  className="relative inline-flex items-center min-w-0 max-w-full"
+                >
+                  {savedNote ? (
+                    <div
+                      className={`inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] min-w-0 ${
+                        isMultiPane ? 'max-w-[180px]' : 'max-w-[440px]'
+                      }`}
+                      style={{
+                        backgroundColor: 'var(--tv-bg-elevated)',
+                        border:
+                          savedNote.stance === 'TRIM_WATCH'
+                            ? '1px solid rgba(245, 158, 11, 0.55)'
+                            : '1px solid rgba(8, 153, 129, 0.55)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                      title={`Kế hoạch @${rawShort} [${planNoteStanceShortVi(savedNote.stance)}]${savedNote.noteVi ? `: ${savedNote.noteVi}` : ''}`}
+                    >
+                      <span className="truncate tabular-nums">
+                        📌 <strong>{isMultiPane ? `@${rawShort}` : `Kế hoạch @${rawShort}`}</strong>{' '}
+                        [{planNoteStanceShortVi(savedNote.stance)}
+                        {!isMultiPane && fmtNoteVnd(savedNote.triggerPriceVnd)
+                          ? ` · Mốc ${fmtNoteVnd(savedNote.triggerPriceVnd)}`
+                          : ''}
+                        {!isMultiPane && fmtNoteVnd(savedNote.stopLossVnd)
+                          ? ` · SL ${fmtNoteVnd(savedNote.stopLossVnd)}`
+                          : ''}
+                        {!isMultiPane && fmtNoteVnd(savedNote.targetPriceVnd)
+                          ? ` · TP ${fmtNoteVnd(savedNote.targetPriceVnd)}`
+                          : ''}
+                        ]{savedNote.noteVi ? `: ${savedNote.noteVi}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="chart-sticky-plan-note-edit-btn"
+                        onClick={openEditor}
+                        className="inline-flex items-center gap-0.5 px-1 py-0 rounded text-[11px] font-semibold border-0 bg-transparent cursor-pointer shrink-0"
+                        style={{ color: 'var(--tv-accent-text)' }}
+                        title={`Sửa ghi chú kế hoạch @${rawShort}`}
+                        aria-label={`Sửa ghi chú kế hoạch ${rawShort}`}
+                      >
+                        <Pencil className="w-3 h-3" />
+                        {!isMultiPane && <span>Sửa</span>}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="chart-sticky-plan-note-add-btn"
+                      onClick={openEditor}
+                      className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 hover:opacity-100"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-elevated)',
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-secondary)',
+                      }}
+                      title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
+                      aria-label={`Thêm ghi chú kế hoạch cho ${rawShort}`}
+                    >
+                      <Pin className="w-3 h-3 text-[#2962FF]" />
+                      <span>{isMultiPane ? `+ KH @${rawShort}` : `+ Ghi kế hoạch @${rawShort}`}</span>
+                    </button>
+                  )}
+
+                  {planNotePopoverOpen && (
+                    <form
+                      data-testid="chart-plan-note-popover"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        const triggerPriceVnd = parseOptVnd(planDraftTrigger)
+                        const stopLossVnd = parseOptVnd(planDraftSl)
+                        const targetPriceVnd = parseOptVnd(planDraftTp)
+                        const noteVi = planDraftText.trim()
+                        if (
+                          !noteVi &&
+                          triggerPriceVnd === null &&
+                          stopLossVnd === null &&
+                          targetPriceVnd === null
+                        ) {
+                          deleteSymbolPlanNote(pane.ticker)
+                          setPlanNotePopoverOpen(false)
+                          pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
+                          return
+                        }
+                        upsertSymbolPlanNote({
+                          ticker: pane.ticker,
+                          stance: planDraftStance,
+                          triggerPriceVnd,
+                          stopLossVnd,
+                          targetPriceVnd,
+                          noteVi,
+                        })
+                        setPlanNotePopoverOpen(false)
+                        pushToast('success', `📌 Đã lưu kế hoạch @${rawShort} lên biểu đồ!`)
+                      }}
+                      className="absolute top-full left-0 mt-1 z-40 w-80 rounded-md p-2.5 shadow-2xl space-y-2 text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-elevated)',
+                        border: '1px solid var(--tv-border)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold">📌 Kế hoạch @{rawShort}</span>
+                        <select
+                          aria-label={`Trạng thái kế hoạch đồ thị ${rawShort}`}
+                          value={planDraftStance}
+                          onChange={(e) =>
+                            setPlanDraftStance(e.target.value as SymbolPlanNoteStance)
+                          }
+                          className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        >
+                          <option value="BUY_WATCH">🎯 Canh mua</option>
+                          <option value="HOLD">🛡️ Nắm giữ</option>
+                          <option value="TRIM_WATCH">✂️ Canh hạ / Chốt</option>
+                          <option value="OBSERVE">👀 Quan sát</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 tabular-nums">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Mốc giá kích hoạt trên đồ thị (VND)"
+                          value={planDraftTrigger}
+                          onChange={(e) => setPlanDraftTrigger(e.target.value)}
+                          placeholder="Kích hoạt (đ)"
+                          className="px-1.5 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Cắt lỗ kế hoạch trên đồ thị (VND)"
+                          value={planDraftSl}
+                          onChange={(e) => setPlanDraftSl(e.target.value)}
+                          placeholder="SL (đ)"
+                          className="px-1.5 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Mục tiêu TP trên đồ thị (VND)"
+                          value={planDraftTp}
+                          onChange={(e) => setPlanDraftTp(e.target.value)}
+                          placeholder="TP (đ)"
+                          className="px-1.5 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                      </div>
+                      <input
+                        type="text"
+                        aria-label="Ghi chú 1 dòng trên đồ thị"
+                        value={planDraftText}
+                        onChange={(e) => setPlanDraftText(e.target.value)}
+                        placeholder="Ghi chú chiến thuật 1 dòng..."
+                        className="w-full px-2 py-1 rounded text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-input)',
+                          color: 'var(--tv-text-primary)',
+                          border: '1px solid var(--tv-border)',
+                        }}
+                      />
+                      <div className="flex items-center justify-between gap-1.5">
+                        {savedNote ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              deleteSymbolPlanNote(pane.ticker)
+                              setPlanNotePopoverOpen(false)
+                              pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
+                            }}
+                            className="px-2 py-1 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
+                            style={{
+                              borderColor: 'var(--tv-border)',
+                              color: 'var(--tv-down-text)',
+                            }}
+                          >
+                            Xóa
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPlanNotePopoverOpen(false)}
+                            className="px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer"
+                            style={{
+                              borderColor: 'var(--tv-border)',
+                              color: 'var(--tv-text-secondary)',
+                            }}
+                          >
+                            Đóng
+                          </button>
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
+                          >
+                            Lưu
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {/* Overflow-scrollable Secondary Chips (Compare + Campaign Jump Summaries) */}
+              <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar whitespace-nowrap">
+                {(compareTickers ?? []).map((tk, idx) => (
+                  <span
+                    key={tk}
+                    className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold shrink-0"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-elevated)',
+                      border: `1px solid ${COMPARE_COLORS[idx % COMPARE_COLORS.length]}`,
+                      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
+                    }}
+                  >
+                    <span>vs {tk.includes(':') ? tk.split(':')[1] : tk}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        removeCompareTicker(tk, pane.slotId)
+                      }}
+                      className="border-0 bg-transparent p-0 cursor-pointer text-current leading-none"
+                      aria-label={`Gỡ so sánh ${tk}`}
+                      title={`Gỡ mã so sánh ${tk}`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+
+                {activeRealCamp && (
+                  <div
+                    data-testid="quick-strip-real-campaign-chip"
+                    className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] shrink-0"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-elevated)',
+                      border: '1px solid var(--tv-border)',
+                      color: 'var(--tv-text-primary)',
+                    }}
+                    title={activeRealCamp.summaryNoteVi}
+                  >
+                    <span className="font-bold">
+                      🪞 Chiến Dịch {activeRealCamp.symbol} ({activeRealCamp.entryDate} →{' '}
+                      {activeRealCamp.exitDate ?? 'Đang mở'})
+                    </span>
+                    <strong
+                      className="tabular-nums"
+                      style={{
+                        color:
+                          activeRealCamp.realizedNetPnlVnd >= 0
+                            ? 'var(--tv-up-text)'
+                            : 'var(--tv-down-text)',
+                      }}
+                    >
+                      {activeRealCamp.realizedNetPnlVnd >= 0 ? '+' : ''}
+                      {(activeRealCamp.realizedNetPnlVnd / 1_000_000).toFixed(2)}tr (
+                      {activeRealCamp.realizedReturnPct.toFixed(1)}%)
+                    </strong>
+                    {!isMultiPane &&
+                      activeRealCamp.mistakeCodes.slice(0, 2).map((mc) => (
+                        <span
+                          key={mc}
+                          title={formatMistakeChipVi(mc)}
+                          className="px-1 rounded text-[11px] font-bold bg-[#F23645]/20"
+                          style={{ color: 'var(--tv-down-text)' }}
+                        >
+                          {mc.slice(0, 3)}
+                        </span>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        openLabTool('dojo_t2')
+                        void startRealCampaignDojoReplay(
+                          activeRealCamp.canonicalTicker,
+                          activeRealCamp.entryDate,
+                        )
+                      }}
+                      className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                      title="Đánh lại chiến dịch này trong Phòng Tập Mù Dojo"
+                    >
+                      🥋 Dojo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        inspectRealCampaignOnChart(null)
+                      }}
+                      className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer"
+                      style={{ color: 'var(--tv-text-secondary)' }}
+                      aria-label="Đóng ghim chiến dịch trên biểu đồ"
+                      title="Đóng ghim chiến dịch"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+
+                {activeAutoCamp && (() => {
+                  const camp = activeAutoCamp.campaign
+                  const evs = activeAutoCamp.events
+                  const focusedIdx = Math.max(
+                    0,
+                    evs.findIndex((e) => e.seq === activeAutoCamp.focusedSeq),
+                  )
+                  const focusedEv = evs[focusedIdx] ?? evs[0]
+                  if (!focusedEv) return null
+                  return (
+                    <div
+                      data-testid="quick-strip-autonomous-campaign-chip"
+                      className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] shrink-0 tabular-nums"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-elevated)',
+                        border: '1px solid var(--tv-border)',
+                        color: 'var(--tv-text-primary)',
+                      }}
+                      title={focusedEv.rationaleVi}
+                    >
+                      <span className="font-bold text-[#2962FF]">
+                        🏛️ 16 Năm #{focusedEv.seq}
+                      </span>
+                      <span className="font-semibold">
+                        {camp.ticker} · {focusedEv.date} · {focusedEv.trancheLabel}
+                      </span>
+                      <span
+                        className="font-bold"
+                        style={{
+                          color:
+                            camp.netPnlVnd >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
+                        }}
+                      >
+                        {camp.returnPct >= 0 ? '+' : ''}
+                        {camp.returnPct.toFixed(1)}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const buyEv = evs.find((e) => e.actionKind === 'BUY_LO_1') ?? evs[0]
+                          const sigTs =
+                            buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
+                              ? buyEv.signalBarTsMs
+                              : null
+                          openLabTool('dojo_t2')
+                          void startCampaignDojoBlindDrill(camp, sigTs)
+                        }}
+                        className="px-1.5 py-0 rounded text-[11px] font-semibold border cursor-pointer"
+                        style={{
+                          backgroundColor: 'rgba(139, 92, 246, 0.16)',
+                          borderColor: 'rgba(167, 139, 250, 0.45)',
+                          color: 'var(--tv-purple-text)',
+                        }}
+                        title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay)"
+                      >
+                        🥋 Dojo
+                      </button>
+                      <button
+                        type="button"
+                        disabled={focusedIdx <= 0}
+                        onClick={() => stepAutonomousCampaignEvent(-1, pane.slotId)}
+                        className="px-1 py-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
+                        style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                        title="Bút toán trước"
+                        aria-label="Bút toán trước"
+                      >
+                        ◀
+                      </button>
+                      <span style={{ color: 'var(--tv-text-secondary)' }}>
+                        {focusedIdx + 1}/{evs.length}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={focusedIdx >= evs.length - 1}
+                        onClick={() => stepAutonomousCampaignEvent(1, pane.slotId)}
+                        className="px-1 py-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
+                        style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
+                        title="Bút toán tiếp theo"
+                        aria-label="Bút toán tiếp theo"
+                      >
+                        ▶
+                      </button>
+                      <button
+                        type="button"
+                        onClick={clearAutonomousCampaignOverlay}
+                        className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer"
+                        style={{ color: 'var(--tv-text-secondary)' }}
+                        title="Ẩn lớp phủ soi chiến dịch"
+                        aria-label="Ẩn lớp phủ soi chiến dịch"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )
+                })()}
+              </div>
+            </div>
+
+            {/* Right Cluster: Reference VN Band Summary + Data Source Badge + Main Candle Pane `[⤢ / ⤡]` Maximize */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isMultiPane &&
+                !isBlindUnrevealedNow &&
+                vnBand &&
+                isVietnamTicker(pane.ticker) &&
+                ['1m', '5m', '15m', '30m', '1h', '4h', '1D'].includes(pane.interval) && (() => {
+                  const prec = guessPrecision(pane.ticker).pricePrecision
+                  const fmtBand = (val: number) =>
+                    val.toLocaleString('en-US', {
+                      minimumFractionDigits: prec,
+                      maximumFractionDigits: prec,
+                    })
+                  return (
+                    <span
+                      className="hidden xl:inline-flex items-center gap-1.5 px-1.5 py-0 rounded tabular-nums text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--tv-bg-elevated)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      <span style={{ color: 'var(--tv-vn-ceil)' }}>Trần {fmtBand(vnBand.ceiling)}</span>
+                      <span style={{ color: 'var(--tv-vn-ref)' }}>TC {fmtBand(vnBand.reference)}</span>
+                      <span style={{ color: 'var(--tv-vn-floor)' }}>Sàn {fmtBand(vnBand.floor)}</span>
+                    </span>
+                  )
+                })()}
+              {dataSourceBadge && (
+                <span
+                  className="px-1.5 py-0 rounded text-[11px] font-medium"
+                  style={{
+                    backgroundColor:
+                      dataSourceBadge === 'REPLAY'
+                        ? 'var(--tv-accent)'
+                        : 'var(--tv-bg-elevated)',
+                    color: dataSourceBadge === 'REPLAY' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                    border: '1px solid var(--tv-border)',
+                  }}
+                >
+                  {dataSourceBadge}
+                </span>
+              )}
+              <button
+                type="button"
+                data-testid="pane-window-maximize-candle_pane"
+                aria-pressed={isCandleMaximized}
+                aria-label={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ'
+                    : 'Phóng to khung nến chính 100%'
+                }
+                title={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ (⤡)'
+                    : 'Phóng to khung nến chính 100% (⤢)'
+                }
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleChartSubPaneMaximized(pane.slotId, 'candle_pane')
+                }}
+                className="inline-flex items-center justify-center w-5 h-5 rounded border cursor-pointer p-0"
+                style={{
+                  backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
+                  borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                {isCandleMaximized ? (
+                  <Minimize2 aria-hidden="true" className="w-3 h-3" />
+                ) : (
+                  <Maximize2 aria-hidden="true" className="w-3 h-3" />
+                )}
+              </button>
+            </div>
+          </div>
+        )
+      })()}
+
       {/* Main Chart Body Container */}
       {/* unslop-anything-ignore clickable-div */}
       <div
@@ -3360,238 +4459,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         onDoubleClick={handleCanvasDoubleClick}
         onMouseLeave={() => crosshairBus.publish(pane.slotId, null)}
       >
-        {/* Floating 16-Year Autonomous Trade Inspector HUD (shown when inspecting a historical campaign on 1D) */}
-        {inspectedAutonomousCampaign &&
-          inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
-          pane.interval === '1D' && (() => {
-            const camp = inspectedAutonomousCampaign.campaign
-            const evs = inspectedAutonomousCampaign.events
-            const focusedIdx = Math.max(
-              0,
-              evs.findIndex((e) => e.seq === inspectedAutonomousCampaign.focusedSeq),
-            )
-            const focusedEv = evs[focusedIdx] ?? evs[0]
-            if (!focusedEv) return null
-            const isAdj = curAdj === 'splits'
-            const dispExec = isAdj ? focusedEv.adjExecPrice : focusedEv.rawExecPriceVnd
-            const dispSl = isAdj ? focusedEv.adjStopLoss : focusedEv.rawStopLossVnd
-            const dispTp = isAdj ? focusedEv.adjTargetPrice : focusedEv.rawTargetPriceVnd
-            return (
-              /* unslop-anything-ignore clickable-div */
-              <div
-                onClick={(e) => e.stopPropagation()}
-                onDoubleClick={(e) => e.stopPropagation()}
-                className="absolute top-2 right-20 z-20 max-w-[540px] rounded-md px-2.5 py-2 text-[11px] shadow-lg select-text"
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 94%, transparent)',
-                  border: '1px solid var(--tv-border)',
-                  backdropFilter: 'blur(6px)',
-                }}
-              >
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <div className="flex items-center flex-wrap gap-1.5 min-w-0">
-                    <span
-                      className="px-1.5 py-0.5 rounded font-bold text-[10px]"
-                      style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
-                    >
-                      SOI LỆNH 16 NĂM #{focusedEv.seq}
-                    </span>
-                    <span className="font-bold">{camp.ticker}</span>
-                    <span
-                      className="px-1 py-0 rounded text-[10px] font-semibold"
-                      style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: 'var(--tv-up-text)' }}
-                    >
-                      {camp.playbook} · {camp.pitMoneyTier}
-                    </span>
-                    <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      9 Bóng: <b>{focusedEv.nineBallCeiling}</b> ({focusedEv.leadingBall})
-                    </span>
-                    <span
-                      className="px-1 py-0 rounded text-[9.5px] font-semibold"
-                      style={{
-                        backgroundColor: isAdj ? 'rgba(41, 98, 255, 0.16)' : 'rgba(245, 158, 11, 0.18)',
-                        color: isAdj ? 'var(--tv-accent-text)' : 'var(--tv-warn-text)',
-                      }}
-                    >
-                      {isAdj ? 'ADJ Sau chia tách' : 'RAW Khớp gốc'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const buyEv = evs.find((e) => e.actionKind === 'BUY_LO_1') ?? evs[0]
-                        const sigTs =
-                          buyEv?.signalBarTsMs && buyEv.signalBarTsMs < camp.entryTimestampMs
-                            ? buyEv.signalBarTsMs
-                            : null
-                        openLabTool('dojo_t2')
-                        void startCampaignDojoBlindDrill(camp, sigTs)
-                      }}
-                      className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer active:scale-[0.97]"
-                      style={{
-                        backgroundColor: 'rgba(139, 92, 246, 0.18)',
-                        borderColor: 'rgba(167, 139, 250, 0.45)',
-                        color: 'var(--tv-purple-text)',
-                      }}
-                      title="Luyện Tập Mù Chiến Dịch Này (Dojo Replay): Mở phòng tập mù chuẩn hóa 100.00 ngay tại cây nến EOD trước BUY_LO_1"
-                    >
-                      🥋 Dojo Replay
-                    </button>
-                    <button
-                      type="button"
-                      disabled={focusedIdx <= 0}
-                      onClick={() => stepAutonomousCampaignEvent(-1, pane.slotId)}
-                      className="px-1.5 py-0.5 rounded text-[10px] border cursor-pointer disabled:opacity-40"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-toolbar)',
-                        borderColor: 'var(--tv-border)',
-                        color: 'var(--tv-text-primary)',
-                      }}
-                      title="Bút toán trước trong cùng chiến dịch"
-                    >
-                      ◀ Trước
-                    </button>
-                    <span className="text-[10px] px-0.5" style={{ color: 'var(--tv-text-secondary)' }}>
-                      {focusedIdx + 1}/{evs.length}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={focusedIdx >= evs.length - 1}
-                      onClick={() => stepAutonomousCampaignEvent(1, pane.slotId)}
-                      className="px-1.5 py-0.5 rounded text-[10px] border cursor-pointer disabled:opacity-40"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-toolbar)',
-                        borderColor: 'var(--tv-border)',
-                        color: 'var(--tv-text-primary)',
-                      }}
-                      title="Bút toán tiếp theo trong cùng chiến dịch"
-                    >
-                      Sau ▶
-                    </button>
-                    <button
-                      type="button"
-                      onClick={clearAutonomousCampaignOverlay}
-                      className="ml-0.5 px-1.5 py-0.5 rounded text-[10px] border cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-toolbar)',
-                        borderColor: 'var(--tv-border)',
-                        color: 'var(--tv-text-secondary)',
-                      }}
-                      title="Ẩn lớp phủ soi chiến dịch"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] mb-1">
-                  <span>
-                    Ngày: <b>{focusedEv.date}</b>
-                  </span>
-                  <span>
-                    Lệnh: <b>{focusedEv.trancheLabel}</b> ({focusedEv.actionKind})
-                  </span>
-                  <span>
-                    KL: <b>{Math.round(focusedEv.nominalShares).toLocaleString('en-US')}</b> CP ×{' '}
-                    <b>{Math.round(dispExec).toLocaleString('en-US')}đ</b> ={' '}
-                    <b>{(focusedEv.grossValueVnd / 1_000_000).toFixed(1)}tr</b>
-                  </span>
-                  <span style={{ color: '#F87171' }}>
-                    SL: <b>{Math.round(dispSl).toLocaleString('en-US')}đ</b>
-                  </span>
-                  <span style={{ color: '#34D399' }}>
-                    TP: <b>{Math.round(dispTp).toLocaleString('en-US')}đ</b>
-                  </span>
-                  <span
-                    style={{
-                      color: camp.netPnlVnd >= 0 ? '#10B981' : '#F23645',
-                      fontWeight: 700,
-                    }}
-                  >
-                    Chiến dịch: {camp.netPnlVnd >= 0 ? '+' : ''}
-                    {(camp.netPnlVnd / 1_000_000).toFixed(1)}tr ({camp.returnPct >= 0 ? '+' : ''}
-                    {camp.returnPct.toFixed(1)}%)
-                  </span>
-                </div>
-
-                <div
-                  className="text-[10.5px] leading-snug"
-                  style={{ color: 'var(--tv-text-secondary)' }}
-                >
-                  {focusedEv.rationaleVi}
-                </div>
-              </div>
-            )
-          })()}
-
-        {/* Sumi v3.4.0 Floating Real Historical Campaign Banner (`MUA THẬT / BÁN THẬT` + `🥋 Đánh Lại Trong Dojo`) */}
-        {inspectedRealCampaign &&
-          inspectedRealCampaign.symbol.toUpperCase() ===
-            (pane.ticker.split(':').pop() ?? pane.ticker).toUpperCase() && (
-            <div
-              className="absolute top-2 left-2 z-20 rounded-md px-3 py-2 shadow-xl max-w-xl text-[11px]"
-              style={{
-                backgroundColor: 'var(--tv-bg-elevated)',
-                border: '1px solid var(--tv-border)',
-                color: 'var(--tv-text-primary)',
-              }}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="font-bold text-[12px]">
-                    🪞 Lệnh Thật {inspectedRealCampaign.symbol} ({inspectedRealCampaign.entryDate} →{' '}
-                    {inspectedRealCampaign.exitDate ?? 'Đang mở'})
-                  </span>
-                  {inspectedRealCampaign.mistakeCodes.map((mc) => (
-                    <span
-                      key={mc}
-                      title={mc}
-                      className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-[#F23645]/20 text-[#F23645]"
-                    >
-                      {formatMistakeChipVi(mc)}
-                    </span>
-                  ))}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      openLabTool('dojo_t2')
-                      void startRealCampaignDojoReplay(
-                        inspectedRealCampaign.canonicalTicker,
-                        inspectedRealCampaign.entryDate,
-                      )
-                    }}
-                    className="px-2 py-0.5 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
-                  >
-                    🥋 Đánh Lại Trong Dojo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => inspectRealCampaignOnChart(null)}
-                    className="px-1.5 py-0.5 rounded text-[10.5px] border bg-transparent cursor-pointer"
-                    style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              </div>
-              <div className="mt-1 text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                {inspectedRealCampaign.summaryNoteVi} · Lãi/Lỗ ròng:{' '}
-                <strong
-                  style={{
-                    color: inspectedRealCampaign.realizedNetPnlVnd >= 0 ? '#089981' : '#F23645',
-                  }}
-                >
-                  {(inspectedRealCampaign.realizedNetPnlVnd / 1_000_000).toFixed(2)} triệu VND (
-                  {inspectedRealCampaign.realizedReturnPct.toFixed(1)}%)
-                </strong>
-              </div>
-            </div>
-          )}
-
         {/* Keyboard-accessible Indicator Legend Controls (visually hidden until focused, fixes `BUG-035`) */}
         {pane.indicators.length > 0 && (
           <div
@@ -3601,11 +4468,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
           >
             {pane.indicators.map((ind) => (
-              <span key={ind.id} className="inline-flex items-center gap-0.5 text-[10.5px]">
+              <span key={ind.id} className="inline-flex items-center gap-0.5 text-[11px]">
                 <span className="font-semibold px-1">{ind.name}</span>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[10px]"
+                  className="tv-btn h-5 px-1 text-[11px]"
                   aria-label={`${ind.visible ? 'Ẩn' : 'Hiện'} chỉ báo ${ind.name}`}
                   onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible }, pane.slotId)}
                 >
@@ -3613,7 +4480,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[10px]"
+                  className="tv-btn h-5 px-1 text-[11px]"
                   aria-label={`Cài đặt chỉ báo ${ind.name}`}
                   onClick={() => openIndicatorSettings(pane.slotId, ind.id)}
                 >
@@ -3621,7 +4488,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[10px]"
+                  className="tv-btn h-5 px-1 text-[11px]"
                   aria-label={`Xóa chỉ báo ${ind.name}`}
                   onClick={() => removeIndicatorFromActivePane(ind.id, pane.slotId)}
                 >
@@ -3632,350 +4499,114 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {/* Top-Left Active Multi-Symbol Comparison Pills (Wave 4) */}
-        {(compareTickers?.length ?? 0) > 0 && (
-          <div className="absolute top-1.5 left-2 z-10 flex flex-wrap items-center gap-1 text-[10px]">
-            {(compareTickers ?? []).map((tk, idx) => (
-              <span
-                key={tk}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold"
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 88%, transparent)',
-                  border: `1px solid ${COMPARE_COLORS[idx % COMPARE_COLORS.length]}`,
-                  color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
-                }}
-              >
-                <span>vs {tk.includes(':') ? tk.split(':')[1] : tk}</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    removeCompareTicker(tk, pane.slotId)
-                  }}
-                  className="border-0 bg-transparent p-0 cursor-pointer text-current leading-none"
-                  aria-label={`Gỡ so sánh ${tk}`}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Sumi v4.5.0 Sticky Chart Plan Note Pill (`0%` visible in unrevealed Blind Dojo!) */}
-        {(() => {
-          const isBlindUnrevealedNow = Boolean(
-            replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
-          )
-          const rawShort = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
-          if (
-            isBlindUnrevealedNow ||
-            pane.ticker.startsWith('MÃ ẨN') ||
-            isSyntheticFormulaTicker(pane.ticker) ||
-            rawShort === 'VNINDEX' ||
-            rawShort === 'VN30' ||
-            Boolean(inspectedRealCampaign) ||
-            Boolean(inspectedAutonomousCampaign)
-          ) {
-            return null
-          }
-          const savedNote = resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
-          const visibleMainInds = pane.indicators.filter(
-            (ind) => ind.visible !== false && (ind.isMain || ind.paneId === 'candle_pane'),
-          ).length
-          const topOffsetPx = Math.min(
-            82,
-            Math.max(32, 16 + (1 + Math.min(2, visibleMainInds)) * 18) +
-              ((compareTickers?.length ?? 0) > 0 ? 18 : 0),
-          )
-          const fmtNoteVnd = (v: number | null) =>
-            v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
-          const openEditor = (ev: React.MouseEvent) => {
-            ev.stopPropagation()
-            if (!planNotePopoverOpen) {
-              setPlanDraftStance(savedNote?.stance ?? 'BUY_WATCH')
-              setPlanDraftTrigger(
-                savedNote?.triggerPriceVnd ? String(savedNote.triggerPriceVnd) : '',
-              )
-              setPlanDraftSl(savedNote?.stopLossVnd ? String(savedNote.stopLossVnd) : '')
-              setPlanDraftTp(savedNote?.targetPriceVnd ? String(savedNote.targetPriceVnd) : '')
-              setPlanDraftText(savedNote?.noteVi ?? '')
-            }
-            setPlanNotePopoverOpen((v) => !v)
-          }
-          const parseOptVnd = (s: string): number | null => {
-            const c = s.replace(/[,_\sđĐ]/g, '').trim()
-            if (!c) return null
-            const n = Number(c)
-            return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null
-          }
-
-          return (
-            /* unslop-anything-ignore clickable-div */
-            <div
-              ref={planPopoverWrapRef}
-              data-testid="chart-sticky-plan-note"
-              onClick={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-              className="absolute left-2.5 z-20 max-w-[min(560px,calc(100%-150px))]"
-              style={{ top: topOffsetPx }}
+        {/* TradingView Sub-Pane Window Controls Overlay (`[↑] [↓] [⌄/⌃] [⤢/⤡] [✕]`) */}
+        {subPaneBars.map((sub) => (
+          /* unslop-anything-ignore clickable-div */
+          <div
+            key={sub.specId}
+            role="toolbar"
+            aria-label={`Điều khiển cửa sổ khung phụ ${sub.name}`}
+            data-testid={`subpane-window-bar-${sub.specId}`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="absolute z-15 inline-flex items-center gap-0.5 px-0.5 py-0.5 rounded select-none"
+            style={{
+              top: `${Math.max(1, sub.topPx + 2)}px`,
+              right: `${sub.rightPx}px`,
+              backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 86%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--tv-border) 80%, transparent)',
+            }}
+          >
+            <button
+              type="button"
+              data-testid={`subpane-move-up-${sub.specId}`}
+              disabled={!sub.canMoveUp}
+              aria-label={`Chuyển khung ${sub.name} lên trên`}
+              title={`Chuyển khung ${sub.name} lên trên`}
+              onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'up')}
+              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              style={{ color: 'var(--tv-text-secondary)' }}
             >
-              {savedNote ? (
-                <div
-                  className="inline-flex items-center gap-1.5 h-[24px] px-2 rounded text-[11px] shadow-md max-w-full"
-                  style={{
-                    backgroundColor: 'color-mix(in srgb, var(--tv-bg-elevated) 92%, transparent)',
-                    border:
-                      savedNote.stance === 'TRIM_WATCH'
-                        ? '1px solid rgba(245, 158, 11, 0.55)'
-                        : '1px solid rgba(8, 153, 129, 0.55)',
-                    color: 'var(--tv-text-primary)',
-                    backdropFilter: 'blur(4px)',
-                  }}
-                >
-                  <span className="truncate tabular-nums">
-                    📌 <strong>Kế hoạch @{rawShort}</strong> [{planNoteStanceShortVi(savedNote.stance)}
-                    {fmtNoteVnd(savedNote.triggerPriceVnd)
-                      ? ` · Mốc ${fmtNoteVnd(savedNote.triggerPriceVnd)}`
-                      : ''}
-                    {fmtNoteVnd(savedNote.stopLossVnd)
-                      ? ` · SL ${fmtNoteVnd(savedNote.stopLossVnd)}`
-                      : ''}
-                    {fmtNoteVnd(savedNote.targetPriceVnd)
-                      ? ` · TP ${fmtNoteVnd(savedNote.targetPriceVnd)}`
-                      : ''}
-                    ]{savedNote.noteVi ? `: ${savedNote.noteVi}` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="chart-sticky-plan-note-edit-btn"
-                    onClick={openEditor}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded text-[11px] font-semibold border-0 bg-transparent cursor-pointer shrink-0"
-                    style={{ color: 'var(--tv-accent-text)' }}
-                    title={`Sửa ghi chú kế hoạch @${rawShort}`}
-                  >
-                    <Pencil className="w-3 h-3" />
-                    <span>Sửa</span>
-                  </button>
-                </div>
-              ) : (
-                !isMultiPane && (
-                  <button
-                    type="button"
-                    data-testid="chart-sticky-plan-note-add-btn"
-                    onClick={openEditor}
-                    className="inline-flex items-center gap-1 h-[22px] px-2 rounded text-[11px] font-semibold border cursor-pointer opacity-75 hover:opacity-100 transition-opacity"
-                    style={{
-                      backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 84%, transparent)',
-                      borderColor: 'var(--tv-border)',
-                      color: 'var(--tv-text-secondary)',
-                    }}
-                    title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
-                  >
-                    <Pin className="w-3 h-3 text-[#2962FF]" />
-                    <span>+ Ghi kế hoạch @{rawShort}</span>
-                  </button>
-                )
-              )}
-
-              {planNotePopoverOpen && (
-                <form
-                  data-testid="chart-plan-note-popover"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    const triggerPriceVnd = parseOptVnd(planDraftTrigger)
-                    const stopLossVnd = parseOptVnd(planDraftSl)
-                    const targetPriceVnd = parseOptVnd(planDraftTp)
-                    const noteVi = planDraftText.trim()
-                    if (
-                      !noteVi &&
-                      triggerPriceVnd === null &&
-                      stopLossVnd === null &&
-                      targetPriceVnd === null
-                    ) {
-                      deleteSymbolPlanNote(pane.ticker)
-                      setPlanNotePopoverOpen(false)
-                      pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
-                      return
-                    }
-                    upsertSymbolPlanNote({
-                      ticker: pane.ticker,
-                      stance: planDraftStance,
-                      triggerPriceVnd,
-                      stopLossVnd,
-                      targetPriceVnd,
-                      noteVi,
-                    })
-                    setPlanNotePopoverOpen(false)
-                    pushToast('success', `📌 Đã lưu kế hoạch @${rawShort} lên biểu đồ!`)
-                  }}
-                  className="mt-1 w-80 rounded-md p-2.5 shadow-2xl space-y-2 text-[11px]"
-                  style={{
-                    backgroundColor: 'var(--tv-bg-elevated)',
-                    border: '1px solid var(--tv-border)',
-                    color: 'var(--tv-text-primary)',
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold">📌 Kế hoạch @{rawShort}</span>
-                    <select
-                      aria-label={`Trạng thái kế hoạch đồ thị ${rawShort}`}
-                      value={planDraftStance}
-                      onChange={(e) =>
-                        setPlanDraftStance(e.target.value as SymbolPlanNoteStance)
-                      }
-                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    >
-                      <option value="BUY_WATCH">🎯 Canh mua</option>
-                      <option value="HOLD">🛡️ Nắm giữ</option>
-                      <option value="TRIM_WATCH">✂️ Canh hạ / Chốt</option>
-                      <option value="OBSERVE">👀 Quan sát</option>
-                    </select>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1 tabular-nums">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      aria-label="Mốc giá kích hoạt trên đồ thị (VND)"
-                      value={planDraftTrigger}
-                      onChange={(e) => setPlanDraftTrigger(e.target.value)}
-                      placeholder="Kích hoạt (đ)"
-                      className="px-1.5 py-1 rounded text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      aria-label="Cắt lỗ kế hoạch trên đồ thị (VND)"
-                      value={planDraftSl}
-                      onChange={(e) => setPlanDraftSl(e.target.value)}
-                      placeholder="SL (đ)"
-                      className="px-1.5 py-1 rounded text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      aria-label="Mục tiêu TP trên đồ thị (VND)"
-                      value={planDraftTp}
-                      onChange={(e) => setPlanDraftTp(e.target.value)}
-                      placeholder="TP (đ)"
-                      className="px-1.5 py-1 rounded text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    />
-                  </div>
-                  <input
-                    type="text"
-                    aria-label="Ghi chú 1 dòng trên đồ thị"
-                    value={planDraftText}
-                    onChange={(e) => setPlanDraftText(e.target.value)}
-                    placeholder="Ghi chú chiến thuật 1 dòng..."
-                    className="w-full px-2 py-1 rounded text-[11px]"
-                    style={{
-                      backgroundColor: 'var(--tv-bg-input)',
-                      color: 'var(--tv-text-primary)',
-                      border: '1px solid var(--tv-border)',
-                    }}
-                  />
-                  <div className="flex items-center justify-between gap-1.5">
-                    {savedNote ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          deleteSymbolPlanNote(pane.ticker)
-                          setPlanNotePopoverOpen(false)
-                          pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
-                        }}
-                        className="px-2 py-1 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
-                        style={{
-                          borderColor: 'var(--tv-border)',
-                          color: 'var(--tv-down-text)',
-                        }}
-                      >
-                        Xóa
-                      </button>
-                    ) : (
-                      <span />
-                    )}
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setPlanNotePopoverOpen(false)}
-                        className="px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer"
-                        style={{
-                          borderColor: 'var(--tv-border)',
-                          color: 'var(--tv-text-secondary)',
-                        }}
-                      >
-                        Đóng
-                      </button>
-                      <button
-                        type="submit"
-                        className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
-                      >
-                        Lưu
-                      </button>
-                    </div>
-                  </div>
-                </form>
-              )}
-            </div>
-          )
-        })()}
-
-        {/* Top-Right Status & VN Price Band Pill (formatted to ticker precision — `BUG-039`) */}
-        <div className="pointer-events-none absolute top-1.5 right-16 z-10 flex items-center gap-1.5 text-[10px]">
-          {!isMultiPane && vnBand && shouldShowDailyVnPriceBands(pane.interval, pane.showVnBands) && (() => {
-            const prec = guessPrecision(pane.ticker).pricePrecision
-            const fmtBand = (val: number) =>
-              val.toLocaleString('en-US', { minimumFractionDigits: prec, maximumFractionDigits: prec })
-            return (
-              <div
-                className="flex items-center gap-2 px-2 py-0.5 rounded tabular-nums"
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 84%, transparent)',
-                  border: '1px solid var(--tv-border)',
-                }}
-              >
-                <span style={{ color: 'var(--tv-vn-ceil)' }}>Trần {fmtBand(vnBand.ceiling)}</span>
-                <span style={{ color: 'var(--tv-vn-ref)' }}>TC {fmtBand(vnBand.reference)}</span>
-                <span style={{ color: 'var(--tv-vn-floor)' }}>Sàn {fmtBand(vnBand.floor)}</span>
-              </div>
-            )
-          })()}
-          {dataSourceBadge && (
-            <span
-              className="px-1.5 py-0.5 rounded font-medium"
+              <ArrowUp aria-hidden="true" className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              data-testid={`subpane-move-down-${sub.specId}`}
+              disabled={!sub.canMoveDown}
+              aria-label={`Chuyển khung ${sub.name} xuống dưới`}
+              title={`Chuyển khung ${sub.name} xuống dưới`}
+              onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'down')}
+              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              style={{ color: 'var(--tv-text-secondary)' }}
+            >
+              <ArrowDown aria-hidden="true" className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              data-testid={`subpane-collapse-${sub.specId}`}
+              aria-pressed={sub.collapsed}
+              aria-label={
+                sub.collapsed
+                  ? `Mở rộng lại khung chỉ báo ${sub.name}`
+                  : `Thu gọn khung chỉ báo ${sub.name} về thanh 22px`
+              }
+              title={
+                sub.collapsed
+                  ? `Mở rộng lại khung ${sub.name} (⌃)`
+                  : `Thu gọn khung ${sub.name} về 22px trả chỗ cho nến (⌄)`
+              }
+              onClick={() => toggleSubPaneCollapsed(pane.slotId, sub.specId)}
+              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
-                backgroundColor:
-                  dataSourceBadge === 'REPLAY'
-                    ? 'var(--tv-accent)'
-                    : 'color-mix(in srgb, var(--tv-bg-panel) 85%, transparent)',
-                color: dataSourceBadge === 'REPLAY' ? '#FFFFFF' : 'var(--tv-text-secondary)',
-                border: '1px solid var(--tv-border)',
+                color: sub.collapsed ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
               }}
             >
-              {dataSourceBadge}
-            </span>
-          )}
-        </div>
+              {sub.collapsed ? (
+                <ChevronUp aria-hidden="true" className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown aria-hidden="true" className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              data-testid={`subpane-maximize-${sub.specId}`}
+              aria-pressed={sub.isMaximized}
+              aria-label={
+                sub.isMaximized
+                  ? `Khôi phục kích thước khung ${sub.name}`
+                  : `Phóng to khung ${sub.name} 100%`
+              }
+              title={
+                sub.isMaximized
+                  ? `Khôi phục kích thước khung ${sub.name} (⤡)`
+                  : `Phóng to khung ${sub.name} 100% (⤢)`
+              }
+              onClick={() => toggleChartSubPaneMaximized(pane.slotId, sub.paneId)}
+              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
+              style={{
+                color: sub.isMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+              }}
+            >
+              {sub.isMaximized ? (
+                <Minimize2 aria-hidden="true" className="w-2.5 h-2.5" />
+              ) : (
+                <Maximize2 aria-hidden="true" className="w-2.5 h-2.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              data-testid={`subpane-close-${sub.specId}`}
+              aria-label={`Đóng khung chỉ báo ${sub.name}`}
+              title={`Đóng khung chỉ báo ${sub.name} (✕)`}
+              onClick={() => removeIndicatorFromActivePane(sub.specId, pane.slotId)}
+              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] hover:text-[#F23645] cursor-pointer p-0"
+              style={{ color: 'var(--tv-text-secondary)' }}
+            >
+              <X aria-hidden="true" className="w-3 h-3" />
+            </button>
+          </div>
+        ))}
 
         {/* Ephemeral Shift+Click Quick Measure Ruler Overlay (Wave 5 — zero DB pollution!) */}
         {quickRuler && (() => {
@@ -4221,64 +4852,143 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             </div>
           )}
 
-        {/* Bottom-Right TradingView ADJ/RAW & Corporate Events Bar anchored strictly inside `candle_pane` */}
-        <div
-          data-testid="candle-pane-adj-bar"
-          className={`absolute z-10 flex items-center gap-2 text-[11px] ${
-            candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-7 right-16'
-          }`}
-          style={
-            candlePaneAnchor.mainBottomPx > 40
-              ? {
-                  top: `${Math.max(36, candlePaneAnchor.mainBottomPx - 26)}px`,
-                  right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
-                }
-              : undefined
-          }
-        >
-          {corpEvents.length > 0 && ['1D', '1W', '1M'].includes(pane.interval) && (
+        {/* Bottom-Right TradingView Quick Toggles (`[Trần/Sàn] · [Vị thế/KH]`) + ADJ/RAW & Corporate Events Bar */}
+        {(!pane.maximizedPaneId || pane.maximizedPaneId === 'candle_pane') && (
+          <div
+            ref={adjBarRef}
+            data-testid="candle-pane-adj-bar"
+            className={`absolute z-10 flex items-center gap-1.5 text-[11px] ${
+              candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-7 right-16'
+            }`}
+            style={
+              candlePaneAnchor.mainBottomPx > 40
+                ? {
+                    top: `${Math.max(36, candlePaneAnchor.mainBottomPx - 26)}px`,
+                    right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
+                  }
+                : undefined
+            }
+          >
+            {!(
+              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+              pane.ticker.startsWith('MÃ ẨN')
+            ) &&
+              isVietnamTicker(pane.ticker) &&
+              !isSyntheticFormulaTicker(pane.ticker) &&
+              ['1m', '5m', '15m', '30m', '1h', '4h', '1D'].includes(pane.interval) && (
+                <button
+                  type="button"
+                  data-testid="quick-toggle-vn-bands"
+                  aria-pressed={effectiveShowVnBands}
+                  aria-label={
+                    effectiveShowVnBands
+                      ? 'Ẩn đường biên độ Trần / TC / Sàn'
+                      : 'Hiện đường biên độ Trần / TC / Sàn'
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    togglePaneVnBands(pane.slotId)
+                  }}
+                  className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: effectiveShowVnBands
+                      ? 'rgba(126, 34, 206, 0.16)'
+                      : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                    borderColor: effectiveShowVnBands ? 'var(--tv-vn-ceil)' : 'var(--tv-border)',
+                    color: effectiveShowVnBands ? 'var(--tv-vn-ceil)' : 'var(--tv-text-secondary)',
+                  }}
+                  title={
+                    effectiveShowVnBands
+                      ? 'Đang hiện đường Trần / TC / Sàn — bấm để ẩn cho thoáng nến'
+                      : 'Bấm để bật đường biên độ Trần / TC / Sàn trên đồ thị'
+                  }
+                >
+                  Trần/Sàn
+                </button>
+              )}
+
+            {!(
+              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+              pane.ticker.startsWith('MÃ ẨN')
+            ) &&
+              !isSyntheticFormulaTicker(pane.ticker) && (
+                <button
+                  type="button"
+                  data-testid="quick-toggle-position-plan-lines"
+                  aria-pressed={effectiveShowPositionPlanLines}
+                  aria-label={
+                    effectiveShowPositionPlanLines
+                      ? 'Ẩn đường Vị thế và Kế hoạch trên đồ thị'
+                      : 'Hiện đường Vị thế và Kế hoạch trên đồ thị'
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    togglePanePositionPlanLines(pane.slotId)
+                  }}
+                  className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: effectiveShowPositionPlanLines
+                      ? 'rgba(8, 153, 129, 0.14)'
+                      : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                    borderColor: effectiveShowPositionPlanLines ? '#089981' : 'var(--tv-border)',
+                    color: effectiveShowPositionPlanLines
+                      ? 'var(--tv-up-text)'
+                      : 'var(--tv-text-secondary)',
+                  }}
+                  title={
+                    effectiveShowPositionPlanLines
+                      ? 'Đang hiện đường Giá vốn (GV), Stop-Loss (SL) & Mốc Kế hoạch (KH) — bấm để ẩn tạm'
+                      : 'Bấm để hiện lại đường Giá vốn (GV), Stop-Loss (SL) & Mốc Kế hoạch (KH)'
+                  }
+                >
+                  Vị thế/KH
+                </button>
+              )}
+
+            {corpEvents.length > 0 && ['1D', '1W', '1M'].includes(pane.interval) && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  const latest = corpEvents[corpEvents.length - 1]
+                  setActiveCorpEvent((prev) => (prev ? null : latest))
+                }}
+                className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tabular-nums"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                  borderColor: 'var(--tv-border)',
+                  color: 'var(--tv-up-text)',
+                }}
+                title="Xem sự kiện quyền / cổ tức (D), chia tách (S) và kỳ BCTC (E)"
+              >
+                D/S/E ({corpEvents.length})
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
-                const latest = corpEvents[corpEvents.length - 1]
-                setActiveCorpEvent((prev) => (prev ? null : latest))
+                togglePaneAdjustment(pane.slotId)
               }}
-              className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tabular-nums"
+              className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tracking-wide"
               style={{
-                backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
-                borderColor: 'var(--tv-border)',
-                color: '#089981',
+                backgroundColor:
+                  curAdj === 'splits'
+                    ? 'var(--tv-accent-soft)'
+                    : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                borderColor: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-border)',
+                color: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-warn-text)',
               }}
-              title="Xem sự kiện quyền / cổ tức (D), chia tách (S) và kỳ BCTC (E)"
-            >
-              D/S/E ({corpEvents.length})
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation()
-              togglePaneAdjustment(pane.slotId)
-            }}
-            className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tracking-wide"
-            style={{
-              backgroundColor:
+              title={
                 curAdj === 'splits'
-                  ? 'var(--tv-accent-soft)'
-                  : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
-              borderColor: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-border)',
-              color: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-warn-text)',
-            }}
-            title={
-              curAdj === 'splits'
-                ? 'Đang xem giá ĐÃ ĐIỀU CHỈNH cổ tức & chia tách (ADJ) — Nhấn để xem giá gốc (RAW)'
-                : 'Đang xem giá GỐC chưa điều chỉnh (RAW) — Nhấn để chuyển về giá điều chỉnh (ADJ)'
-            }
-          >
-            {curAdj === 'splits' ? 'ADJ' : 'RAW'}
-          </button>
-        </div>
+                  ? 'Đang xem giá ĐÃ ĐIỀU CHỈNH cổ tức & chia tách (ADJ) — Nhấn để xem giá gốc (RAW)'
+                  : 'Đang xem giá GỐC chưa điều chỉnh (RAW) — Nhấn để chuyển về giá điều chỉnh (ADJ)'
+              }
+            >
+              {curAdj === 'splits' ? 'ADJ' : 'RAW'}
+            </button>
+          </div>
+        )}
 
         {activeCorpEvent && (
           <div
@@ -4349,12 +5059,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         <div ref={containerRef} className="w-full h-full min-w-0 min-h-0" />
       </div>
 
-      {/* Custom Right-Click Context Menu (fixes BUG-012 + Chart Trading SL/TP v2.2!) */}
+      {/* Custom Right-Click Context Menu (`z-[70]`, routes live clicks to `TradePlannerModal` & Replay clicks to `[Giả lập]` Paper Broker!) */}
       {contextMenu && (
         <ChartContextMenu
           menu={contextMenu}
           ticker={pane.ticker}
-          hasOpenPosition={Boolean(broker?.openPosition && broker.ticker === pane.ticker)}
+          isReplayActive={Boolean(replay?.active && isThisPaneReplaying)}
+          hasOpenPosition={Boolean(
+            replay?.active && isThisPaneReplaying && broker?.openPosition && broker.ticker === pane.ticker,
+          )}
+          canToggleVnBands={
+            !(
+              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+              pane.ticker.startsWith('MÃ ẨN')
+            ) &&
+            isVietnamTicker(pane.ticker) &&
+            !isSyntheticFormulaTicker(pane.ticker) &&
+            ['1m', '5m', '15m', '30m', '1h', '4h', '1D'].includes(pane.interval)
+          }
+          showVnBands={effectiveShowVnBands}
+          onToggleVnBands={() => togglePaneVnBands(pane.slotId)}
+          canTogglePositionPlanLines={
+            !(
+              (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+              pane.ticker.startsWith('MÃ ẨN')
+            ) && !isSyntheticFormulaTicker(pane.ticker)
+          }
+          showPositionPlanLines={effectiveShowPositionPlanLines}
+          onTogglePositionPlanLines={() => togglePanePositionPlanLines(pane.slotId)}
           onClose={() => setContextMenu(null)}
           onResetView={handleResetView}
           onReplayCutHere={() => {
@@ -4376,11 +5108,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           }}
           onBuyLimitAtPrice={() => {
             if (contextMenu.price === null) return
-            void submitQuickLimitOrder(pane.ticker, pane.interval, 'BUY', contextMenu.price)
+            const snapped = snapPriceToVenueTick(pane.ticker, contextMenu.price)
+            if (replay?.active && isThisPaneReplaying) {
+              void submitQuickLimitOrder(pane.ticker, pane.interval, 'BUY', snapped)
+            } else {
+              openTradePlanner({
+                ticker: pane.ticker,
+                side: 'LONG',
+                entryPrice: snapped,
+              })
+            }
           }}
           onSellLimitAtPrice={() => {
             if (contextMenu.price === null) return
-            void submitQuickLimitOrder(pane.ticker, pane.interval, 'SELL', contextMenu.price)
+            const snapped = snapPriceToVenueTick(pane.ticker, contextMenu.price)
+            if (replay?.active && isThisPaneReplaying) {
+              void submitQuickLimitOrder(pane.ticker, pane.interval, 'SELL', snapped)
+            } else {
+              openTradePlanner({
+                ticker: pane.ticker,
+                side: 'SHORT',
+                entryPrice: snapped,
+              })
+            }
           }}
           onSetStopLossAtPrice={() => {
             if (contextMenu.price === null) return

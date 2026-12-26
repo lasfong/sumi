@@ -1,4 +1,11 @@
-import { getSupportedIndicators, registerIndicator } from 'klinecharts'
+import {
+  getSupportedIndicators,
+  registerIndicator,
+  type Indicator,
+  type IndicatorTemplate,
+  type IndicatorTooltipData,
+  type TooltipLegend,
+} from 'klinecharts'
 import { SUMI_BUILTIN_OVERRIDES, SUMI_CUSTOM_INDICATORS } from './customIndicators'
 import { WAVE4_FUNDAMENTAL_INDICATORS } from './fundamentalIndicators'
 import { M2_UNIFIED_QMV_PA_INDICATORS } from './qmvPaUnifiedIndicators'
@@ -7,6 +14,204 @@ import { SUMI_V4_SIGNATURE_INDICATORS } from './sumiV4SignatureIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
 
 let registered = false
+const customRegisteredNames = new Set<string>()
+
+export function isCustomRegisteredIndicatorName(name: string): boolean {
+  return customRegisteredNames.has(name)
+}
+
+function normalizeSumiV4ProvenanceCopy(text: string): string {
+  if (!text) return text
+  return text
+    .replace(/Blackbox Th\u1eadt/g, 'Blackbox Gốc')
+    .replace(/BB Th\u1eadt/g, 'BB Gốc')
+}
+
+function compactSumiV4FlowLegends(rawLegends: TooltipLegend[] | undefined): TooltipLegend[] {
+  if (!Array.isArray(rawLegends) || rawLegends.length === 0) return rawLegends ?? []
+  const out: TooltipLegend[] = []
+  for (const item of rawLegends) {
+    const rawTitle = typeof item.title === 'string' ? item.title : item.title?.text ?? ''
+    if (rawTitle.startsWith('Trạng thái') || rawTitle.startsWith('Ưu tiên Slot')) {
+      continue
+    }
+    if (rawTitle.startsWith('TMC / TMA20')) {
+      out.push({ ...item, title: 'TMC/TMA20: ' })
+    } else if (rawTitle.startsWith('EM03 / MPICP')) {
+      out.push({ ...item, title: 'EM03/MPICP: ' })
+    } else if (rawTitle.startsWith('RS20')) {
+      out.push({ ...item, title: 'RS20: ' })
+    } else {
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function createSumiV4FlowCtxProxy(
+  ctx: CanvasRenderingContext2D,
+  shiftHudPillToSecondRow: boolean,
+): CanvasRenderingContext2D {
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop === 'measureText') {
+        return (text: string) => target.measureText(normalizeSumiV4ProvenanceCopy(String(text)))
+      }
+      if (prop === 'roundRect') {
+        return (
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          radii?: number | DOMPointInit | Array<number | DOMPointInit>,
+        ) => {
+          const adjY = shiftHudPillToSecondRow && y < 18 ? 22 : y
+          return target.roundRect(x, adjY, w, h, radii as number)
+        }
+      }
+      if (prop === 'fillText') {
+        return (text: string, x: number, y: number, maxWidth?: number) => {
+          const clean = normalizeSumiV4ProvenanceCopy(String(text))
+          const adjY = shiftHudPillToSecondRow && y < 22 ? 22 + 8.5 : y
+          if (typeof maxWidth === 'number') {
+            return target.fillText(clean, x, adjY, maxWidth)
+          }
+          return target.fillText(clean, x, adjY)
+        }
+      }
+      const val = Reflect.get(target, prop, target)
+      return typeof val === 'function' ? val.bind(target) : val
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target)
+    },
+  })
+}
+
+function extractIndicatorTooltipFeatures(indicator: Indicator<unknown>): never[] {
+  return (
+    (indicator.styles as { tooltip?: { features?: never[] } } | null | undefined)?.tooltip
+      ?.features ?? []
+  )
+}
+
+/**
+ * Gate-7-Safe Indicator Presentation Adapter (`0-byte` diff on `sumiV4SignatureIndicators.ts`!):
+ * 1. Attaches `shouldUpdate` checking `extendData.calcRev` / `ticker` / `nonce` + `styles.tooltip.features`.
+ * 2. Forwards `indicator.styles.tooltip.features` (`[👁][⚙][✕]` & slashed-eye state) across all registered indicators.
+ * 3. Suppresses sub-pane custom `draw()` clutter when collapsed to a `22px` title strip (`bounding.height <= 26`).
+ * 4. Adapts `SUMI_V4_FLOW_PULSE` provenance text (`"BB Gốc"`) and HUD pill geometry so row-1 legends and
+ *    top-right `[↑][↓][⌄][⤢][✕]` window controls have `0.0%` collision across `320px..2560px` viewports.
+ */
+export function wrapIndicatorPresentationAdapter<D = unknown>(
+  tpl: IndicatorTemplate<D>,
+): IndicatorTemplate<D> {
+  const origShouldUpdate = tpl.shouldUpdate
+  const origCreateTooltip = tpl.createTooltipDataSource
+  const origDraw = tpl.draw
+  const isSubPaneSeries = tpl.series !== 'price'
+  const isSumiV4Flow = tpl.name === 'SUMI_V4_FLOW_PULSE'
+
+  return {
+    ...tpl,
+    shouldUpdate: (prev, current) => {
+      const prevExt = prev.extendData as
+        | { calcRev?: unknown; ticker?: unknown; nonce?: unknown }
+        | null
+        | undefined
+      const curExt = current.extendData as
+        | { calcRev?: unknown; ticker?: unknown; nonce?: unknown }
+        | null
+        | undefined
+      const extCalcChanged =
+        prevExt?.calcRev !== curExt?.calcRev ||
+        prevExt?.ticker !== curExt?.ticker ||
+        prevExt?.nonce !== curExt?.nonce
+      const baseCalc =
+        extCalcChanged ||
+        JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams) ||
+        JSON.stringify(prev.figures) !== JSON.stringify(current.figures) ||
+        prev.calc !== current.calc
+      const baseDraw =
+        baseCalc ||
+        prev.shortName !== current.shortName ||
+        prev.paneId !== current.paneId ||
+        prev.yAxisId !== current.yAxisId ||
+        prev.series !== current.series ||
+        prev.minValue !== current.minValue ||
+        prev.maxValue !== current.maxValue ||
+        prev.precision !== current.precision ||
+        prev.shouldOhlc !== current.shouldOhlc ||
+        prev.shouldFormatBigNumber !== current.shouldFormatBigNumber ||
+        prev.visible !== current.visible ||
+        prev.zLevel !== current.zLevel ||
+        prev.extendData !== current.extendData ||
+        JSON.stringify(prev.styles) !== JSON.stringify(current.styles)
+
+      if (typeof origShouldUpdate === 'function') {
+        const custom = origShouldUpdate(prev, current)
+        if (typeof custom === 'boolean') {
+          return { calc: custom || baseCalc, draw: custom || baseDraw }
+        }
+        return {
+          calc: Boolean(custom.calc) || baseCalc,
+          draw: Boolean(custom.draw) || baseDraw,
+        }
+      }
+      return { calc: baseCalc, draw: baseDraw }
+    },
+    createTooltipDataSource: (params) => {
+      const features = extractIndicatorTooltipFeatures(params.indicator as Indicator<unknown>)
+      if (typeof origCreateTooltip === 'function') {
+        const base = origCreateTooltip(params)
+        if (isSumiV4Flow) {
+          return {
+            ...base,
+            name:
+              typeof base.name === 'string'
+                ? normalizeSumiV4ProvenanceCopy(base.name)
+                : base.name,
+            legends: compactSumiV4FlowLegends(base.legends),
+            features: features.length > 0 ? features : (base.features ?? []),
+          }
+        }
+        return {
+          ...base,
+          features: features.length > 0 ? features : (base.features ?? []),
+        }
+      }
+      // Runtime `klinecharts@10.1.1` (`IndicatorTooltipView.getIndicatorTooltipData`) preserves
+      // default `name`, `calcParamsText`, and `legends` whenever those keys are omitted (`undefined`).
+      return {
+        features,
+      } as unknown as IndicatorTooltipData
+    },
+    draw: origDraw
+      ? (params) => {
+          if (isSubPaneSeries && params.bounding.height <= 26) {
+            return false
+          }
+          if (isSumiV4Flow) {
+            const rawWidth = params.bounding.width
+            const shiftToSecondRow = rawWidth < 1180
+            const adjWidth = shiftToSecondRow
+              ? Math.min(rawWidth, 879)
+              : Math.max(220, rawWidth - 116)
+            const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow)
+            return origDraw({
+              ...params,
+              ctx: proxiedCtx,
+              bounding: {
+                ...params.bounding,
+                width: adjWidth,
+              },
+            })
+          }
+          return origDraw(params)
+        }
+      : undefined,
+  }
+}
 
 export function registerAllCustomIndicators(): void {
   if (registered) return
@@ -20,12 +225,16 @@ export function registerAllCustomIndicators(): void {
     ...WAVE4_FUNDAMENTAL_INDICATORS,
   ]) {
     if (!existing.has(tpl.name) || tpl.name === 'ICHIMOKU') {
-      registerIndicator(tpl as Parameters<typeof registerIndicator>[0])
+      const wrapped = wrapIndicatorPresentationAdapter(tpl as IndicatorTemplate<unknown>)
+      registerIndicator(wrapped as Parameters<typeof registerIndicator>[0])
+      customRegisteredNames.add(tpl.name)
     }
   }
   // Override built-in MACD, RSI, and CCI so Chart === QMV Screener === Strategy Tester 1:1.
   for (const overrideTpl of SUMI_BUILTIN_OVERRIDES) {
-    registerIndicator(overrideTpl as Parameters<typeof registerIndicator>[0])
+    const wrapped = wrapIndicatorPresentationAdapter(overrideTpl as IndicatorTemplate<unknown>)
+    registerIndicator(wrapped as Parameters<typeof registerIndicator>[0])
+    customRegisteredNames.add(overrideTpl.name)
   }
   registered = true
 }

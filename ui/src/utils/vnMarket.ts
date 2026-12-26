@@ -4,6 +4,7 @@ import type {
   OhlcvBar,
   RealHoldingShieldItemDto,
   ThemeMode,
+  VnBandsDisplayMode,
   WatchlistQuoteSnapshot,
 } from '../types/market'
 
@@ -31,6 +32,27 @@ export function shouldShowDailyVnPriceBands(
   showVnBands: boolean,
 ): boolean {
   return Boolean(showVnBands && DAILY_AND_INTRADAY_VN_BAND_INTERVALS.has(interval))
+}
+
+/**
+ * Resolves timeframe-aware Vietnam fluctuation bands (`TRẦN / TC / SÀN`) visibility:
+ * - `'auto'` (default): `OFF` on `'1D' | '1W' | '1M'` (clean daily/weekly Swing candlesticks)
+ *   and `ON` on intraday `'1m'..'4h'` for VN exchange symbols (`HOSE/HNX/UPCOM`).
+ * - `'on'`: `ON` across `'1m'..'1D'` for VN exchange symbols (`OFF` on `'1W' | '1M'`).
+ * - `'off'`: `OFF` across all timeframes.
+ */
+export function resolveEffectiveShowVnBands(
+  interval: IntervalKey,
+  ticker: string,
+  vnBandsMode?: VnBandsDisplayMode,
+  legacyShowVnBands?: boolean,
+): boolean {
+  if (!isVietnamTicker(ticker) || isSyntheticFormulaTicker(ticker)) return false
+  if (!DAILY_AND_INTRADAY_VN_BAND_INTERVALS.has(interval)) return false
+  if (vnBandsMode === 'off') return false
+  if (vnBandsMode === 'on') return true
+  if (vnBandsMode === undefined && legacyShowVnBands === false) return false
+  return INTRADAY_INTERVALS.includes(interval)
 }
 
 /**

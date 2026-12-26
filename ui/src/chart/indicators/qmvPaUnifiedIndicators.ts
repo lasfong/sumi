@@ -1897,6 +1897,20 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
   series: 'normal',
   precision: 1,
   calcParams: [],
+  shouldUpdate: (prev, current) => {
+    const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown } | null | undefined
+    const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown } | null | undefined
+    const calc =
+      prevExt?.calcRev !== curExt?.calcRev ||
+      prevExt?.ticker !== curExt?.ticker ||
+      JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams)
+    const draw =
+      calc ||
+      prev.visible !== current.visible ||
+      prev.extendData !== current.extendData ||
+      JSON.stringify(prev.styles) !== JSON.stringify(current.styles)
+    return { calc, draw }
+  },
   figures: [
     { key: 'tmc', title: 'TMC: ', type: 'line', styles: () => ({ color: '#089981', size: 1.8 }) },
     { key: 'tma20', title: 'TMA20: ', type: 'line', styles: () => ({ color: '#2962FF', size: 1.35 }) },

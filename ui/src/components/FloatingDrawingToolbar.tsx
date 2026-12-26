@@ -215,14 +215,18 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
           />
         </button>
 
-        {colorMenuOpen && (
-          <div
-            className="absolute left-0 top-8 z-40 p-2 rounded-md shadow-2xl flex flex-col gap-2 w-44"
-            style={{
-              backgroundColor: 'var(--tv-bg-elevated)',
-              border: '1px solid var(--tv-border)',
-            }}
-          >
+        {colorMenuOpen && (() => {
+          const parentH = boundsRef.current?.clientHeight ?? 480
+          const flipUpward = pos.y > Math.min(140, parentH - 150)
+          return (
+            <div
+              data-testid="floating-drawing-color-popover"
+              className={`absolute left-0 ${flipUpward ? 'bottom-9' : 'top-8'} z-40 p-2 rounded-md shadow-2xl flex flex-col gap-2 w-44`}
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
             <div className="grid grid-cols-4 gap-1.5">
               {SWATCHES.map((hex) => (
                 <button
@@ -254,7 +258,8 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
               />
             </label>
           </div>
-        )}
+          )
+        })()}
       </div>
 
       <span role="separator" aria-orientation="vertical" className="tv-divider-v" />
@@ -332,7 +337,7 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
             aria-label="Sửa nội dung ghi chú"
             data-active={textEditOpen}
             onClick={() => setTextEditOpen((v) => !v)}
-            className="tv-btn h-6 px-1.5 text-[10.5px]"
+            className="tv-btn h-6 px-1.5 text-[11px]"
             title="Sửa văn bản ghi chú (Callout Text)"
           >
             <Type aria-hidden="true" className="w-3.5 h-3.5" />
@@ -402,8 +407,8 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
           tabIndex={hasNativeFocusGroup ? undefined : -1}
           aria-label="Mở Kế hoạch Lệnh (Trade Planner) từ khung R:R"
           onClick={onOpenTradePlanner}
-          className="tv-btn h-6 px-2 text-[10.5px] font-semibold bg-[#2962FF] text-white"
-          title="Tính khối lượng lô 100 & gửi thẳng vào Paper Broker từ khung R:R này"
+          className="tv-btn h-6 px-2 text-[11px] font-semibold bg-[#2962FF] text-white"
+          title="Tính khối lượng lô 100 & kiểm tra gác cổng từ khung R:R này"
         >
           <Calculator aria-hidden="true" className="w-3 h-3" />
           <span>Kế hoạch Lệnh</span>

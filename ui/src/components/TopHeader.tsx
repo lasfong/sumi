@@ -44,11 +44,13 @@ import {
   X,
 } from 'lucide-react'
 import * as api from '../api/tauri'
+import { INDICATOR_CATALOG, findIndicatorMeta } from '../chart/indicators/catalog'
 import { COMPARE_COLORS } from '../chart/indicators/fundamentalIndicators'
 import { ALL_INTERVALS, QUICK_INTERVALS } from '../chart/periods'
 import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
 import type { ChartStyleKind, GridLayoutKind, PriceScaleKind } from '../types/market'
 import { formatShortcut } from '../utils/platform'
+import { resolveEffectiveShowVnBands } from '../utils/vnMarket'
 
 const CHART_STYLE_OPTIONS: Array<{ key: ChartStyleKind; label: string }> = [
   { key: 'candle_solid', label: 'Nến Nhật (Candles)' },
@@ -204,7 +206,7 @@ export const TopHeader: React.FC = () => {
   return (
     <header
       ref={headerRef}
-      className={`relative z-30 flex items-center justify-between px-2 shrink-0 ${openMenu === null ? 'overflow-x-auto no-scrollbar' : ''}`}
+      className={`relative z-40 flex items-center justify-between px-2 shrink-0 ${openMenu === null ? 'overflow-x-auto no-scrollbar' : ''}`}
       style={{
         height: 38,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -234,7 +236,7 @@ export const TopHeader: React.FC = () => {
               backgroundColor: uiMode === 'companion' ? '#089981' : 'transparent',
               color: uiMode === 'companion' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Không gian 1 — Hôm Nay (15 phút/ngày: Kế hoạch & Hộp số Slot + Danh mục thật + Kỷ luật + Sumi AI + Biểu đồ sạch)"
+            title="Không gian 1 — Hôm Nay (15 phút/ngày: Kế hoạch & Hộp số Slot + Danh mục + Kỷ luật + Sumi AI + Biểu đồ sạch)"
           >
             🧭 Hôm Nay
           </button>
@@ -264,7 +266,7 @@ export const TopHeader: React.FC = () => {
               backgroundColor: uiMode === 'lab' ? '#7E22CE' : 'transparent',
               color: uiMode === 'lab' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
-            title="Không gian 3 — 🧪 Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Lệnh Thật vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
+            title="Không gian 3 — 🧪 Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Người vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
           >
             🧪 Luyện Tập<span className="hidden 2xl:inline"> &amp; Lab</span>
           </button>
@@ -560,13 +562,13 @@ export const TopHeader: React.FC = () => {
           aria-label="Chỉ báo kỹ thuật"
           className="tv-btn"
           onClick={() => setIndicatorsModalOpen(true)}
-          title="Chỉ báo kỹ thuật (26+ chỉ báo gốc + Ichimoku, SuperTrend, VWAP, ATR, StochRSI)"
+          title={`Chỉ báo kỹ thuật (${INDICATOR_CATALOG.length} chỉ báo QMV, Price Action Medio/Nukida & BCTC PIT 59 cột)`}
         >
           <Activity className="w-4 h-4" />
           <span className="hidden 2xl:inline">Chỉ báo</span>
           {activePane.indicators.length > 0 && (
             <span
-              className="px-1.5 py-0 rounded-full text-[10px] font-semibold"
+              className="px-1.5 py-0 rounded-full text-[11px] font-semibold"
               style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
             >
               {activePane.indicators.length}
@@ -574,89 +576,96 @@ export const TopHeader: React.FC = () => {
           )}
         </button>
 
-        {/* Indicator Templates Dropdown (v2.2) */}
+        {/* 1-Tap Sumi v4 Best-Practice Indicator Templates Dropdown (`[Mẫu v4 ▾]`) */}
         <div className="relative">
           <button
             type="button"
-            className="tv-icon-btn"
+            data-testid="topheader-indicator-templates-btn"
+            className="tv-btn px-1.5 text-[11px] font-semibold"
+            data-active={openMenu === 'templates'}
+            aria-expanded={openMenu === 'templates'}
             onClick={() => setOpenMenu(openMenu === 'templates' ? null : 'templates')}
-            title="Mẫu chỉ báo (Indicator Templates — áp dụng nhanh 1-click)"
-            aria-label="Mẫu chỉ báo"
+            title="Mẫu chỉ báo chuẩn Sumi v4 (áp dụng nhanh 1 chạm)"
+            aria-label="Mẫu chỉ báo chuẩn Sumi v4"
           >
-            <Layers className="w-3.5 h-3.5" />
+            <Layers className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+            <span className="whitespace-nowrap">Mẫu v4</span>
+            <ChevronDown className="w-3 h-3 shrink-0" style={{ color: 'var(--tv-text-secondary)' }} />
           </button>
           {openMenu === 'templates' && (
             <div
-              className="absolute left-0 top-[34px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2"
+              data-testid="topheader-indicator-templates-popover"
+              className="absolute left-0 top-[34px] w-80 max-h-[calc(100vh-48px)] overflow-y-auto tv-scroll rounded-md p-2.5 shadow-2xl z-50 space-y-2"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
               }}
             >
               <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
-                05 Mẫu Thực Chiến Chuẩn Sumi v4 & Tam Hợp (1-Click)
+                05 Mẫu Thực Chiến Chuẩn Sumi v4 (1 Chạm)
               </div>
               <div className="space-y-1 pb-1.5 border-b" style={{ borderColor: 'var(--tv-border)' }}>
                 {[
                   {
                     id: 'builtin_sumi_v4_t0',
-                    name: 'T0 · Chuẩn Sumi v4 (Zero-Config Signature: SUMI_V4_PA_STRUCTURE + SUMI_V4_FLOW_PULSE)',
-                    description: 'Lớp phủ M1/M2/M3 + Flip-Zone + VP60 và Flow Pulse dòng tiền (Zero-Config)',
+                    name: '★ T0 · Chuẩn Sumi v4',
+                    description:
+                      'Cấu trúc PA × VP60 (M2/M3) & Dòng tiền Hộp đen × Hộp số Slot (Zero-Config)',
                     indicators: [
                       { id: 't0_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
                       { id: 't0_fp', name: 'SUMI_V4_FLOW_PULSE', paneId: 'pane_sumi_v4_flow', isMain: false, calcParams: [], visible: true },
                     ],
                   },
                   {
-                    id: 'builtin_qmv_t1',
-                    name: 'T1 · QMV Core VPA & Vùng 3 Chạm',
-                    description: 'MA(20/50/200) + Vùng 3 Chạm + VPA SMA5 + BB Proxy v2',
+                    id: 'builtin_sumi_v4_t1',
+                    name: 'T1 · Nến Thuần & Khối Lượng',
+                    description:
+                      'Biểu đồ nến sạch chuẩn Price Action kèm Đường MA(20, 50, 200) & Khối lượng MA(5, 20)',
                     indicators: [
                       { id: 't1_ma', name: 'MA', paneId: 'candle_pane', isMain: true, calcParams: [20, 50, 200], visible: true },
-                      { id: 't1_zn', name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [55], visible: true },
-                      { id: 't1_gh', name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't1_vp', name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
-                      { id: 't1_bb', name: 'QMV_BLACKBOX_PROXY', paneId: 'pane_qmv_bb', isMain: false, calcParams: [], visible: true },
+                      { id: 't1_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
                     ],
                   },
                   {
-                    id: 'builtin_qmv_t2',
-                    name: 'T2 · Xu Hướng & Mây Ichimoku V7 (6-18-36)',
-                    description: 'Ichimoku(6,18,36,18) + BOLL(20,2) + VOL(5,20) + RS VNINDEX',
+                    id: 'builtin_sumi_v4_t2',
+                    name: 'T2 · Mây Ichimoku QMV V7 & RS',
+                    description:
+                      'Mây Kumo QMV V7 (6-18-36) + Sức mạnh tương đối vs VNINDEX + Khối lượng',
                     indicators: [
                       { id: 't2_ic', name: 'ICHIMOKU', paneId: 'candle_pane', isMain: true, calcParams: [6, 18, 36, 18], visible: true },
-                      { id: 't2_bl', name: 'BOLL', paneId: 'candle_pane', isMain: true, calcParams: [20, 2], visible: true },
                       { id: 't2_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
                       { id: 't2_rs', name: 'RS_VNINDEX', paneId: 'pane_rs', isMain: false, calcParams: [20], visible: true },
                     ],
                   },
                   {
-                    id: 'builtin_qmv_t3',
-                    name: 'T3 · Đáy An Toàn & Phân Kỳ 3 Đáy',
-                    description: 'BOLL(15,2) + Vùng 3 Chạm + Chế Độ/Phân Kỳ QMV + MACD',
+                    id: 'builtin_sumi_v4_t3',
+                    name: 'T3 · Hộp Đen QMV & Định Giá PIT',
+                    description:
+                      'Cấu trúc Sumi v4 PA + Hộp đen QMV Gốc + Cáo–Sói–Thỏ + Định giá P/E PIT 59 cột',
                     indicators: [
-                      { id: 't3_bl', name: 'BOLL', paneId: 'candle_pane', isMain: true, calcParams: [15, 2], visible: true },
-                      { id: 't3_zn', name: 'QMV_ZONE_3TOUCH', paneId: 'candle_pane', isMain: true, calcParams: [55], visible: true },
-                      { id: 't3_rg', name: 'QMV_REGIME_RIBBON_DIV', paneId: 'pane_qmv_reg', isMain: false, calcParams: [14], visible: true },
-                      { id: 't3_mc', name: 'MACD', paneId: 'pane_macd', isMain: false, calcParams: [12, 26, 9], visible: true },
+                      { id: 't3_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
+                      { id: 't3_bb', name: 'QMV_STOCK_BB', paneId: 'pane_qmv_bb', isMain: false, calcParams: [], visible: true },
+                      { id: 't3_am', name: 'QMV_ACTIVE_MONEY', paneId: 'pane_qmv_am', isMain: false, calcParams: [], visible: true },
+                      { id: 't3_pe', name: 'FIN_PE', paneId: 'pane_fin_pe', isMain: false, calcParams: [], visible: true },
                     ],
                   },
                   {
-                    id: 'builtin_qmv_t4',
-                    name: 'T4 · Tam Hợp PA Medio + Nukida 123BO + SMA5',
-                    description: 'Medio Keylevel + Nukida 123BO + QMV VPA SMA5 + Chu Kỳ Nút 0..8',
+                    id: 'builtin_sumi_v4_t4',
+                    name: 'T4 · Intraday & Phái Sinh VN30F1!',
+                    description:
+                      'VWAP (±1σ/±2σ) + Cấu trúc Medio Keylevel & Nukida 123BO + Khối lượng phiên',
                     indicators: [
+                      { id: 't4_vw', name: 'VWAP', paneId: 'candle_pane', isMain: true, calcParams: [1, 2], visible: true },
                       { id: 't4_md', name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
                       { id: 't4_nk', name: 'PA_NUKIDA_123BO', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't4_gh', name: 'QMV_GHOST_MERGED_CANDLE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't4_vp', name: 'QMV_MERGED_VPA', paneId: 'pane_qmv_vpa', isMain: false, calcParams: [5], visible: true },
-                      { id: 't4_cy', name: 'QMV_SMART_MONEY_CYCLE', paneId: 'pane_qmv_cyc', isMain: false, calcParams: [], visible: true },
+                      { id: 't4_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
                     ],
                   },
                 ].map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
+                    data-testid={`indicator-preset-${preset.id}`}
                     onClick={() => {
                       applyIndicatorTemplate({ ...preset, updatedAtMs: Date.now() })
                       setOpenMenu(null)
@@ -664,7 +673,7 @@ export const TopHeader: React.FC = () => {
                     className="w-full text-left px-2 py-1.5 rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer"
                   >
                     <div className="text-[11.5px] font-semibold" style={{ color: 'var(--tv-cyan-text)' }}>{preset.name}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <div className="text-[11px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
                       {preset.description}
                     </div>
                   </button>
@@ -699,38 +708,42 @@ export const TopHeader: React.FC = () => {
                   Lưu
                 </button>
               </div>
-              <div className="max-h-56 overflow-y-auto tv-scroll space-y-1">
-                {indicatorTemplates.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-[var(--tv-hover)]"
-                  >
-                    <button
-                      type="button"
-                      className="flex-1 min-w-0 text-left border-0 bg-transparent p-0 cursor-pointer"
-                      onClick={() => {
-                        applyIndicatorTemplate(tpl)
-                        setOpenMenu(null)
-                      }}
+              {indicatorTemplates.length > 0 && (
+                <div className="max-h-44 overflow-y-auto tv-scroll space-y-1">
+                  {indicatorTemplates.map((tpl) => (
+                    <div
+                      key={tpl.id}
+                      className="flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-[var(--tv-hover)]"
                     >
-                      <div className="text-[11.5px] font-semibold truncate text-[var(--tv-text-primary)]">
-                        {tpl.name}
-                      </div>
-                      <div className="text-[10px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
-                        {tpl.indicators.map((i) => i.name).join(' + ')}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Xóa mẫu ${tpl.name}`}
-                      className="border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
-                      onClick={() => void deleteIndicatorTemplate(tpl.id)}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
+                      <button
+                        type="button"
+                        className="flex-1 min-w-0 text-left border-0 bg-transparent p-0 cursor-pointer"
+                        onClick={() => {
+                          applyIndicatorTemplate(tpl)
+                          setOpenMenu(null)
+                        }}
+                      >
+                        <div className="text-[11.5px] font-semibold truncate text-[var(--tv-text-primary)]">
+                          {tpl.name}
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                          {tpl.indicators
+                            .map((i) => findIndicatorMeta(i.name)?.titleVi.split(' (')[0] ?? i.name)
+                            .join(' + ')}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Xóa mẫu ${tpl.name}`}
+                        className="border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                        onClick={() => void deleteIndicatorTemplate(tpl.id)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -816,7 +829,12 @@ export const TopHeader: React.FC = () => {
                     </span>
                     <input
                       type="checkbox"
-                      checked={activePane.showVnBands}
+                      checked={resolveEffectiveShowVnBands(
+                        activePane.interval,
+                        activePane.ticker,
+                        activePane.vnBandsMode,
+                        activePane.showVnBands,
+                      )}
                       onChange={toggleActiveVnBands}
                     />
                   </label>
@@ -845,8 +863,8 @@ export const TopHeader: React.FC = () => {
                 </label>
 
                 <div className="flex items-center justify-between gap-1 pt-0.5">
-                  <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                    <Globe className="w-3 h-3" />
+                  <span className="inline-flex items-center gap-1 text-[11px] whitespace-nowrap shrink-0" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <Globe className="w-3 h-3 shrink-0" />
                     <span>Múi giờ:</span>
                   </span>
                   <select
@@ -928,7 +946,7 @@ export const TopHeader: React.FC = () => {
           }}
           title={
             isBlindMasked
-              ? 'Chế độ Luyện Mù đang ẩn mã thật — hãy Lật mở mã thật trước khi hỏi Yumeko AI'
+              ? 'Chế độ Luyện Mù đang ẩn danh tính mã — hãy bấm Lật Mở Đề trước khi hỏi Yumeko AI'
               : 'Xuất bằng chứng KT01 và mở thẳng khung Chat AI trên Yumeko.app'
           }
         >
@@ -1088,7 +1106,7 @@ export const TopHeader: React.FC = () => {
               }}
             >
               <div className="text-[11px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
-                LƯU BỐ CỤC VÀO SQLITE
+                LƯU BỐ CỤC KHÔNG GIAN LÀM VIỆC
               </div>
               <div className="flex gap-1.5">
                 <input
@@ -1173,7 +1191,7 @@ export const TopHeader: React.FC = () => {
             const isAnySyncRunning = miniSyncingPriority || syncingEod || syncingAllOneClick
             const rawVniDate = !isBlindMasked
               ? (dataStatus?.vnindexLatestDate ??
-                dataStatus?.freshness?.newest_latest_date ??
+                dataStatus?.freshness?.newestCachedDate ??
                 null)
               : null
             const shortDdMm =
@@ -1207,7 +1225,7 @@ export const TopHeader: React.FC = () => {
                   isAnySyncRunning
                     ? 'Đang đồng bộ dữ liệu thị trường...'
                     : desyncCount > 0
-                      ? `Cảnh báo: ${desyncCount} mã trong Danh mục thật chưa đồng bộ đủ Splits + Raw — bấm mở Trung tâm Dữ liệu`
+                      ? `Cảnh báo: ${desyncCount} mã trong Danh mục chưa đồng bộ đủ Splits + Raw — bấm mở Trung tâm Dữ liệu`
                       : 'Trung tâm Dữ liệu 4 nguồn (OHLCV · BCTC 59 cột · Danh mục MBS · QMV Yumeko) & Sao lưu trên máy'
                 }
               >
@@ -1322,13 +1340,13 @@ export const TopHeader: React.FC = () => {
                       }
                       onClick={() => void syncAllDataOneClick()}
                       className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded text-[11.5px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
-                      title="1 Chạm làm mới tất cả: Kéo Kế hoạch Tuần & Danh mục thật từ Yumeko/Doraemi + Đồng bộ nến EOD toàn sàn (Splits + Raw) + BCTC mùa công bố + làm mới toàn bộ bảng"
+                      title="1 Chạm làm mới tất cả: Kéo Kế hoạch Tuần & Danh mục từ Yumeko/Doraemi + Đồng bộ nến EOD toàn sàn (Splits + Raw) + BCTC mùa công bố + làm mới toàn bộ bảng"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${syncingAllOneClick || syncingEod ? 'animate-spin' : ''}`} />
                       <span>
                         {syncingAllOneClick || syncingEod
                           ? 'Đang Làm Mới Toàn Bộ Dữ Liệu...'
-                          : '🔄 Làm Mới Toàn Bộ (1 Chạm)'}
+                          : 'Làm Mới Toàn Bộ (1 Chạm)'}
                       </span>
                     </button>
 
@@ -1349,10 +1367,10 @@ export const TopHeader: React.FC = () => {
                           borderColor: 'var(--tv-border)',
                           color: 'var(--tv-text-primary)',
                         }}
-                        title="Làm mới siêu tốc (< 3 giây) cặp Splits + Raw cho VNINDEX, VN30F1M, Danh mục thật & Watchlist đang mở"
+                        title="Làm mới siêu tốc (< 3 giây) cặp Splits + Raw cho VNINDEX, VN30F1M, Danh mục & Watchlist đang mở"
                       >
                         <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
-                        <span>{miniSyncingPriority ? 'Đang kéo <3s...' : '⚡ Nhóm ưu tiên (<3s)'}</span>
+                        <span>{miniSyncingPriority ? 'Đang kéo <3s...' : 'Nhóm ưu tiên (<3s)'}</span>
                       </button>
                       <button
                         type="button"
@@ -1425,7 +1443,7 @@ export const TopHeader: React.FC = () => {
                         <div className="flex items-center justify-between font-bold">
                           <span>1. Giá &amp; Nến Thị Trường</span>
                           <span style={{ color: 'var(--tv-up)' }}>
-                            VNINDEX: {dataStatus?.vnindexLatestDate ?? dataStatus?.freshness?.expected_session_date ?? '—'}
+                            VNINDEX: {dataStatus?.vnindexLatestDate ?? dataStatus?.freshness?.expectedSessionDate ?? '—'}
                           </span>
                         </div>
                         <div className="flex items-center justify-between" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -1437,8 +1455,8 @@ export const TopHeader: React.FC = () => {
                             )
                           </span>
                           <span>
-                            Toàn sàn: {dataStatus?.freshness?.fresh_series ?? 0}/
-                            {dataStatus?.freshness?.total_vn_d1_series ?? dataStatus?.stats.total_symbols ?? 0} mã mới
+                            Toàn sàn: {dataStatus?.freshness?.freshSeries ?? 0}/
+                            {dataStatus?.freshness?.totalVnD1Series ?? dataStatus?.stats.total_symbols ?? 0} mã mới
                           </span>
                         </div>
                         {(dataStatus?.realHoldingsTotal ?? 0) > 0 && (
@@ -1451,7 +1469,7 @@ export const TopHeader: React.FC = () => {
                                   : 'var(--tv-up-text)',
                             }}
                           >
-                            Danh mục thật: {dataStatus?.realHoldingsDualFresh ?? 0}/
+                            Danh mục: {dataStatus?.realHoldingsDualFresh ?? 0}/
                             {dataStatus?.realHoldingsTotal ?? 0} mã đồng bộ đủ Splits + Raw
                             {(dataStatus?.desyncedHoldingSymbols?.length ?? 0) > 0
                               ? ` (Lệch: ${dataStatus!.desyncedHoldingSymbols!.join(', ')})`
@@ -1472,10 +1490,10 @@ export const TopHeader: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Source 3: Real Portfolio & 2021-2026 Ledger */}
+                      {/* Source 3: Portfolio & 2021-2026 Ledger */}
                       <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
                         <div className="flex items-center justify-between font-bold">
-                          <span>3. Danh Mục &amp; Lịch Sử Lệnh Thật</span>
+                          <span>3. Danh Mục &amp; Lịch Sử Khớp Lệnh</span>
                           <span>
                             {dataStatus?.realHoldingsTotal ?? 0} mã ·{' '}
                             {(dataStatus?.realTransactionsCount ?? 0).toLocaleString('en-US')} lệnh
@@ -1690,11 +1708,13 @@ export const TopHeader: React.FC = () => {
                       ) : (
                         localBackupSnapshots.map((snap) => {
                           const tagVi =
-                            snap.tag === 'manual'
-                              ? 'Thủ công'
-                              : snap.tag === 'pre_restore'
-                                ? 'Trước khôi phục'
-                                : 'Tự động'
+                            snap.tag === 'auto_daily'
+                              ? 'Tự động (7 ngày)'
+                              : snap.tag === 'manual'
+                                ? 'Thủ công'
+                                : snap.tag === 'pre_restore'
+                                  ? 'Trước khôi phục'
+                                  : 'Trước đồng bộ'
                           const isConfirming = confirmRestoreId === snap.snapshotId
                           return (
                             <div
@@ -1792,7 +1812,9 @@ export const TopHeader: React.FC = () => {
                             backgroundColor: syncStatus.doraemiTransport.readyForCloudPush
                               ? 'rgba(8, 153, 129, 0.16)'
                               : 'rgba(251, 192, 45, 0.16)',
-                            color: syncStatus.doraemiTransport.readyForCloudPush ? 'var(--tv-up)' : '#FBC02D',
+                            color: syncStatus.doraemiTransport.readyForCloudPush
+                              ? 'var(--tv-up-text)'
+                              : 'var(--tv-warn-text)',
                           }}
                         >
                           {syncStatus.doraemiTransport.readyForCloudPush

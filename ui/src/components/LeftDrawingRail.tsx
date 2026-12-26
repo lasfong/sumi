@@ -24,6 +24,17 @@ export const LeftDrawingRail: React.FC = () => {
   const [openGroupId, setOpenGroupId] = useState<string | null>(null)
   const [popoverTop, setPopoverTop] = useState<number>(48)
   const railRef = useRef<HTMLElement | null>(null)
+  const flyoutRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const el = flyoutRef.current
+    if (!el || !openGroupId || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    const winH = window.innerHeight || 760
+    if (rect.bottom > winH - 8) {
+      setPopoverTop(Math.max(42, Math.round(winH - rect.height - 8)))
+    }
+  }, [openGroupId])
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -59,7 +70,7 @@ export const LeftDrawingRail: React.FC = () => {
         type="button"
         data-testid="left-drawing-rail-expand"
         aria-label="Mở thanh công cụ vẽ biểu đồ"
-        title="Mở lại thanh công cụ vẽ biểu đồ (37+ công cụ)"
+        title={`Mở lại thanh công cụ vẽ biểu đồ (${ALL_DRAWING_TOOLS_COUNT} công cụ)`}
         onClick={() => setLeftRailCollapsed(false)}
         className="absolute bottom-2 left-1.5 z-25 inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer select-none"
         style={{
@@ -124,7 +135,8 @@ export const LeftDrawingRail: React.FC = () => {
                 e.preventDefault()
                 const rect = e.currentTarget.getBoundingClientRect()
                 const winH = typeof window !== 'undefined' ? window.innerHeight : 800
-                setPopoverTop(Math.min(rect.top, winH - 320))
+                const estFlyoutH = Math.min(376, 40 + group.items.length * 32)
+                setPopoverTop(Math.max(42, Math.min(rect.top, winH - estFlyoutH - 8)))
                 setOpenGroupId(openGroupId === group.id ? null : group.id)
               }}
               title={`${group.labelVi} — ${activeToolLabel}${group.items.length > 1 ? ' (Chuột phải mở nhóm)' : ''}`}
@@ -140,7 +152,8 @@ export const LeftDrawingRail: React.FC = () => {
                 onClick={(e) => {
                   const rect = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect()
                   const winH = typeof window !== 'undefined' ? window.innerHeight : 800
-                  setPopoverTop(Math.min(rect.top, winH - 320))
+                  const estFlyoutH = Math.min(376, 40 + group.items.length * 32)
+                  setPopoverTop(Math.max(42, Math.min(rect.top, winH - estFlyoutH - 8)))
                   setOpenGroupId(openGroupId === group.id ? null : group.id)
                 }}
               >
@@ -244,6 +257,7 @@ export const LeftDrawingRail: React.FC = () => {
       {/* Flyout Popover for Active Group */}
       {openGroup && (
         <div
+          ref={flyoutRef}
           className="fixed left-[46px] w-[324px] rounded-md p-1.5 shadow-2xl z-50"
           style={{
             top: Math.max(42, popoverTop),
@@ -252,7 +266,7 @@ export const LeftDrawingRail: React.FC = () => {
           }}
         >
           <div
-            className="flex items-center justify-between gap-2 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider"
+            className="flex items-center justify-between gap-2 px-2 py-1 text-[11px] font-semibold uppercase tracking-wider"
             style={{ color: 'var(--tv-text-secondary)' }}
           >
             <span className="truncate">{openGroup.labelVi}</span>
