@@ -208,7 +208,7 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
     await api.replayStop()
     useWorkspaceStore.setState({ replay: null })
 
-    // 4. Direct `[Lập lệnh]` button on every row in `🛡️ Danh Mục Thật` (both Companion & Pro Dock) + auto-expand `<details>` on due reminders
+    // 4. Direct `[Lập lệnh]` button on every row in `🛡️ Danh Mục` (both Companion & Pro Dock) + auto-expand `<details>` on due reminders
     const portfolioCardHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
       companionCard: 'portfolio',
       realPortfolioOverview: baseOverview,

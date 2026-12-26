@@ -163,12 +163,12 @@ describe('Sumi v4.3.3 — Workstation Ergonomics, 2-Tier Deja-Vu, Dual-Lane Pill
     ]) {
       expect(dockHtml).toContain(shortLabel)
     }
-    expect(dockHtml).toContain('title="Danh Mục Thật &amp; Giải Phẫu 2021–2026 (141 Chiến Dịch)"')
+    expect(dockHtml).toContain('title="Danh Mục &amp; Giải Phẫu 2021–2026 (141 Chiến Dịch)"')
 
     const labHtml = renderToStaticMarkup(React.createElement(LabWorkspacePanel))
     for (const labLabel of [
       'Dojo &amp; Giả Lập T+2',
-      'So Găng Thật vs Máy',
+      'So Găng Người vs Máy',
       'Kiểm Định WFO/MC',
       'Khảo Nghiệm 16 Năm',
       'Sổ Tiền Kiểm SHA-256',

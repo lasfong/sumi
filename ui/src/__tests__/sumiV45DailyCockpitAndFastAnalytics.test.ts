@@ -100,8 +100,8 @@ function createMemoryStorage(): Storage {
 }
 
 const SAMPLE_ROUTINE_V45: CompanionRoutineStatusDto = {
-  nowIctIso: '2026-12-26T10:30:00+07:00',
-  tradingDate: '2026-12-26',
+  nowIctIso: '2026-12-25T10:30:00+07:00',
+  tradingDate: '2026-12-25',
   isVnTradingDay: true,
   isVnHoliday: false,
   phase: 'INTRADAY',
@@ -113,7 +113,7 @@ const SAMPLE_ROUTINE_V45: CompanionRoutineStatusDto = {
   nineBallCeilingCode: '2/3',
   guardChangeAlert: false,
   checklist: {
-    tradingDate: '2026-12-26',
+    tradingDate: '2026-12-25',
     isVnTradingDay: true,
     step1Macro9ballDone: true,
     step2PortfolioSlDone: true,
@@ -127,7 +127,7 @@ const SAMPLE_ROUTINE_V45: CompanionRoutineStatusDto = {
     completedStepsCount: 2,
     totalRequiredSteps: 3,
     dayCompleted: false,
-    updatedAtMs: 1_766_736_000_000,
+    updatedAtMs: 1_766_633_400_000,
   },
   prefs: {
     calmModeIntraday: true,
@@ -135,8 +135,8 @@ const SAMPLE_ROUTINE_V45: CompanionRoutineStatusDto = {
     telegramNotificationsEnabled: false,
     currentStreakDays: 4,
     bestStreakDays: 9,
-    lastCompletedTradingDate: '2026-12-25',
-    updatedAtMs: 1_766_736_000_000,
+    lastCompletedTradingDate: '2026-12-24',
+    updatedAtMs: 1_766_633_400_000,
   },
   pendingReminders: [],
   dueReminders: [],
@@ -148,7 +148,7 @@ const SAMPLE_OVERVIEW_V45: CompanionPortfolioOverviewDto = {
   shield: {
     synced: true,
     workspaceRevision: 'rev-v45',
-    asOf: '2026-12-26',
+    asOf: '2026-12-25',
     navVnd: 500_000_000,
     cashVnd: 150_000_000,
     cashRatioPct: 30,
@@ -190,7 +190,7 @@ const SAMPLE_OVERVIEW_V45: CompanionPortfolioOverviewDto = {
         shieldStance: 'DOI_SL_HOA_VON',
         shieldNoteVi: 'Đã qua +12%: Nâng SL hòa vốn +0.6% (Khóa M03).',
         actionTier: 'ACTION_PROFIT_LOCK',
-        latestCandleDate: '2026-12-26',
+        latestCandleDate: '2026-12-25',
         candleLagsVnindex: false,
       },
       {
@@ -220,7 +220,7 @@ const SAMPLE_OVERVIEW_V45: CompanionPortfolioOverviewDto = {
         shieldStance: 'CANH_BAO_SAT_SL',
         shieldNoteVi: 'Sát ngưỡng SL -6% (< 2%).',
         actionTier: 'ACTION_HOLD_OR_T2_LOCKED',
-        latestCandleDate: '2026-12-26',
+        latestCandleDate: '2026-12-25',
         candleLagsVnindex: false,
       },
     ],
@@ -275,9 +275,9 @@ const SAMPLE_CAMPAIGN_SSI_LOSS: RealTradeCampaignDto = {
 }
 
 const SAMPLE_FORENSICS_V45: PersonalForensicsFullReportDto = {
-  asOf: '2026-12-26',
+  asOf: '2026-12-25',
   fingerprint: {
-    asOf: '2026-12-26',
+    asOf: '2026-12-25',
     totalEquityCampaigns: 141,
     closedCampaignsCount: 139,
     openCampaignsCount: 2,
@@ -340,7 +340,7 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
           avgVol20: 582_031_250,
           pricePrecision: 2,
           vnBand: null,
-          timestampMs: 1_766_736_000_000,
+          timestampMs: Date.UTC(2026, 11, 25, 3, 30, 0),
         },
       },
       companionRoutineStatus: SAMPLE_ROUTINE_V45,
@@ -547,9 +547,9 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
       const overlays = buildSymbolPlanNoteOverlaySpecs(saved, 0.5, 120_720)
       expect(overlays).toHaveLength(2)
       expect(overlays[0]?.points[0]?.value).toBeCloseTo(66_000, 3)
-      expect(overlays[0]?.extendData.label).toContain('🎯 Mốc Kế Hoạch Canh mua (132,000đ)')
+      expect(overlays[0]?.extendData.label).toContain('KH Mua 132,000đ')
       expect(overlays[1]?.points[0]?.value).toBeCloseTo(77_500, 3)
-      expect(overlays[1]?.extendData.label).toContain('🎯 Mục Tiêu Kế Hoạch (155,000đ)')
+      expect(overlays[1]?.extendData.label).toContain('TP 155,000đ')
 
       const pane: ChartPaneConfig = {
         slotId: 'pane-0',
@@ -741,9 +741,11 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
       const vn30fOverlays = buildSymbolPlanNoteOverlaySpecs(vn30fSaved, 1, 1345.0)
       expect(vn30fOverlays).toHaveLength(3)
       expect(vn30fOverlays[0]?.points[0]?.value).toBeCloseTo(1345.5, 3)
-      expect(vn30fOverlays[0]?.extendData.label).toContain('1,345.5')
+      expect(vn30fOverlays[0]?.extendData.label).toContain('KH Hạ 1,345.5')
       expect(vn30fOverlays[0]?.extendData.label).not.toContain('đ')
+      expect(vn30fOverlays[1]?.extendData.label).toContain('TP 1,362.5')
       expect(vn30fOverlays[2]?.points[0]?.value).toBeCloseTo(1339.8, 3)
+      expect(vn30fOverlays[2]?.extendData.label).toContain('SL·KH 1,339.8')
 
       const vn30fPane: ChartPaneConfig = {
         slotId: 'pane-0',
@@ -788,8 +790,8 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
       })
       expect(useWorkspaceStore.getState().symbolPlanNoteTombstones['VN30F1!']).toBeUndefined()
 
-      // 4. Newer-session live quote (`2026-12-27` > `latestCandleDate = 2026-12-26`) updates `💼 Danh Mục` intraday price & `% phiên`
-      const liveTsNextDay = Date.UTC(2026, 11, 27, 3, 15, 0) // 2026-12-27 10:15 ICT
+      // 4. Newer-session live quote (`2026-12-28` > `latestCandleDate = 2026-12-25`) updates `💼 Danh Mục` intraday price & `% phiên`
+      const liveTsNextDay = Date.UTC(2026, 11, 28, 3, 15, 0) // 2026-12-28 10:15 ICT (Monday)
       const livePortfolioHtml = renderSsrWithStorePatch(React.createElement(CompanionHomePanel), {
         uiMode: 'companion',
         companionCard: 'portfolio',
@@ -828,10 +830,10 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
     const prevOverview = useWorkspaceStore.getState().realPortfolioOverview
     const prevReplay = useWorkspaceStore.getState().replay
     const prevAsOf = useWorkspaceStore.getState().yumekoAsOf
-    const sessionOpenTs = Date.UTC(2026, 11, 26, 2, 0, 0) // 2026-12-26 09:00 ICT (D1 bar open)
-    const intradayTickTs = Date.UTC(2026, 11, 26, 3, 30, 0) // 2026-12-26 10:30 ICT (live WS tick)
+    const sessionOpenTs = Date.UTC(2026, 11, 25, 2, 0, 0) // 2026-12-25 09:00 ICT (Friday D1 bar open)
+    const intradayTickTs = Date.UTC(2026, 11, 25, 3, 30, 0) // 2026-12-25 10:30 ICT (Friday live WS tick)
     try {
-      // Seed session-open bar snapshots (same day `2026-12-26` as `latestCandleDate`)
+      // Seed session-open bar snapshots (same weekday session `2026-12-25` as `latestCandleDate`)
       useWorkspaceStore.setState({
         replay: null,
         yumekoAsOf: null,
@@ -939,14 +941,14 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
       expect(fptAfterRefresh.vnBand?.ceiling).toBe(144_400)
       expect(fptAfterRefresh.description).toBe('Công ty Cổ phần FPT')
 
-      // Newer-day bar snapshot (`2026-12-27 09:00 ICT`) cleanly supersedes yesterday's live quote
+      // Newer-day bar snapshot (`2026-12-28 09:00 ICT` Monday) cleanly supersedes Friday's live quote
       const nextDaySnap = mergeWatchlistSnapshotPreservingLiveQuote(fptAfterRefresh, {
         ...fptAfterRefresh,
         isLiveQuote: undefined,
         lastPrice: 142_900,
         volume: 800_000,
         rvol20: 0.4,
-        timestampMs: Date.UTC(2026, 11, 27, 2, 0, 0),
+        timestampMs: Date.UTC(2026, 11, 28, 2, 0, 0),
       })
       expect(nextDaySnap.lastPrice).toBe(142_900)
       expect(nextDaySnap.isLiveQuote).toBeUndefined()
@@ -966,12 +968,12 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
       // FPT (+10.125 tr) + SSI (+0.35 tr) = +10.475 tr -> +10.5 tr (+2.12% on 495.15 tr prevNav)
       expect(portfolioHtml).toContain('+10.5 tr (+2.12%)')
 
-      // Historical PIT lock (`yumekoAsOf = '2026-12-25'`) blocks future `2026-12-26` live quote
+      // Historical PIT lock (`yumekoAsOf = '2026-12-24'`) blocks future `2026-12-25` live quote
       const pitLockedMetrics = resolveEffectiveHoldingLiveMetrics(
         SAMPLE_OVERVIEW_V45.shield.holdings[0]!,
         fptAfterRefresh,
         false,
-        '2026-12-25',
+        '2026-12-24',
       )
       expect(pitLockedMetrics.useLiveQuote).toBe(false)
       expect(pitLockedMetrics.effMarketPriceVnd).toBe(138_000)

@@ -77,7 +77,7 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(useWorkspaceStore.getState().helpGuideModalOpen).toBe(false)
   })
 
-  it('loads Real Portfolio Shield + 2021–2026 Forensics and jumps chart to historical campaign with MUA THẬT / BÁN THẬT pins', async () => {
+  it('loads Real Portfolio Shield + 2021–2026 Forensics and jumps chart to historical campaign with MUA / BÁN pins', async () => {
     await useWorkspaceStore.getState().refreshCompanionData()
     const st = useWorkspaceStore.getState()
     expect(st.realPortfolioOverview).not.toBeNull()
@@ -167,7 +167,7 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(rightHtml).toContain('Chẩn đoán Nhanh')
 
     const dockHtml = renderToStaticMarkup(React.createElement(BottomTradingDock))
-    expect(dockHtml).toContain('Danh Mục Thật &amp; Giải Phẫu 2021–2026')
+    expect(dockHtml).toContain('Danh Mục &amp; Giải Phẫu 2021–2026')
 
     const tabHtml = renderToStaticMarkup(React.createElement(RealPortfolioAndForensicsTab))
     expect(tabHtml).toContain('2021')
@@ -203,16 +203,18 @@ describe('Sumi v3.4.0 — Personal Trading Coach, 2021–2026 Forensics, Pre-Tra
     expect(unadjSpecs[0].name).toBe('brokerOrderLine')
     expect(unadjSpecs[0].points).toEqual([{ value: 66_600 }])
     expect(unadjSpecs[0].extendData).toEqual({
-      label: '💼 Giá vốn thật (66,600đ)',
+      label: 'GV 66,600đ',
       color: '#2962FF',
       dashed: false,
+      priority: 90,
     })
     expect(unadjSpecs[1].name).toBe('brokerOrderLine')
     expect(unadjSpecs[1].points).toEqual([{ value: 62_000 }])
     expect(unadjSpecs[1].extendData).toEqual({
-      label: '🛡️ Stop-Loss Keylevel (62,000đ)',
+      label: 'SL 62,000đ',
       color: '#F23645',
       dashed: true,
+      priority: 100,
     })
 
     const splitsSpecs = buildRealHoldingOverlaySpecs(sampleHolding, true)

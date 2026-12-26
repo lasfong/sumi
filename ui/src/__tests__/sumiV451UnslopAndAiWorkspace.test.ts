@@ -151,11 +151,11 @@ describe('Sumi Supercharts v4.5.1 — Subtractive Unslop Consolidation, 100% Ful
       helpGuideModalOpen: true,
     })
     expect(helpHtml).toContain('help-guide-goto-today-btn')
-    expect(helpHtml).toContain('🧭 Về Hôm Nay')
+    expect(helpHtml).toContain('Về Hôm Nay')
     expect(helpHtml).toContain('help-guide-goto-pro-btn')
-    expect(helpHtml).toContain('📈 Mở Phân Tích &amp; Lọc Mã')
+    expect(helpHtml).toContain('Mở Phân Tích &amp; Lọc Mã')
     expect(helpHtml).toContain('help-guide-ask-ai-mentor-btn')
-    expect(helpHtml).toContain('🤖 Nhờ Sumi AI Hướng Dẫn Từng Bước')
+    expect(helpHtml).toContain('Nhờ Sumi AI Hướng Dẫn Từng Bước')
 
     const paletteHtml = renderSsrWithStorePatch(React.createElement(CommandPaletteModal), {
       commandPaletteOpen: true,

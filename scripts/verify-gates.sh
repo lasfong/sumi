@@ -79,15 +79,17 @@ if leaked_prompts:
     print(f"FAIL: session PROMPT/HANDOFF files found in active docs/ outside docs/archive/: {leaked_prompts}", file=sys.stderr)
     sys.exit(1)
 
-# Guide-to-UI Parity & ActionChip Target Gate (v4.5.1 anti-patchwork lock)
+# Guide-to-UI Parity, Anti-Patchwork & Trader Terminology Gate (v4.6.0 lock)
 parity_files = sorted((root / "agent_pack/guides").glob("guide_0*.md")) + [
     root / "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md",
     root / "crates/sumi-agent-memory/src/companion_chat.rs",
+    root / "crates/sumi-agent-acp/src/lib.rs",
     root / "ui/src/components/modals/HelpAndGuideModal.tsx",
     root / "ui/src/components/modals/CommandPaletteModal.tsx",
     root / "ui/src/components/SumiAgentDrawer.tsx",
     root / "ui/src/components/BottomTradingDock.tsx",
     root / "ui/src/components/TopHeader.tsx",
+    root / "ui/src/components/QmvPaCopilotPanel.tsx",
 ]
 banned_case_insensitive = [
     "chế độ đồng hành",
@@ -96,10 +98,19 @@ banned_case_insensitive = [
     "kỷ luật & sai lầm",
     "mở gương sai lầm",
     "gương sai lầm 2021",
+    "danh mục thật",
+    "giá vốn thật",
+    "tiền mặt thật",
+    "sức mua thật",
+    "so găng thật vs máy",
+    "khiên danh mục thật",
+    "tại dock dưới",
 ]
 banned_exact = [
     "setBottomDockTab('strategy')",
     'setBottomDockTab("strategy")',
+    "setBottomDockTab('scorecard')",
+    'setBottomDockTab("scorecard")',
     "setCompanionCard('checklist')",
     'setCompanionCard("checklist")',
     "setCompanionCard('forensics')",
@@ -122,7 +133,7 @@ for pf in parity_files:
     lowered = prod_text.lower()
     for needle in banned_case_insensitive:
         if needle in lowered:
-            print(f"FAIL: stale pre-v4.5.1 UI phrase '{needle}' reappeared in {pf}", file=sys.stderr)
+            print(f"FAIL: stale/developer-speak UI phrase '{needle}' reappeared in {pf}", file=sys.stderr)
             sys.exit(1)
     for needle in banned_exact:
         if needle in prod_text:
