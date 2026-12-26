@@ -132,20 +132,20 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
         }}
       >
         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-          <div role="tablist" aria-label="Bảng Danh mục thật và Giải phẫu 2021–2026" className="flex items-center gap-1">
+          <div role="tablist" aria-label="Bảng Danh mục và Giải phẫu 2021–2026" className="flex items-center gap-1">
             {[
               {
                 id: 'holdings' as const,
                 label: isBlindMasked
-                  ? '💼 Danh Mục Thật (🔒 Thi mù)'
-                  : `💼 Danh Mục Thật (${shield?.holdings.length ?? 0})`,
+                  ? '💼 Danh Mục (🔒 Thi mù)'
+                  : `💼 Danh Mục (${shield?.holdings.length ?? 0})`,
               },
               { id: 'annual' as const, label: '📊 Bảng Năm 2021–2026 & M01–M10' },
               {
                 id: 'campaigns' as const,
                 label: isBlindMasked
-                  ? '🪞 Chiến Dịch Thật (🔒 Thi mù)'
-                  : `🪞 Chiến Dịch Thật (${campaigns.length})`,
+                  ? '🪞 Lịch Sử Chiến Dịch (🔒 Thi mù)'
+                  : `🪞 Lịch Sử Chiến Dịch (${campaigns.length})`,
               },
             ].map((t, idx, arr) => (
               <button
@@ -275,7 +275,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
               color: 'var(--tv-warn-text)',
             }}
           >
-            🔒 <strong>Chế độ Thi Mù Dojo ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang bật:</strong> Danh mục thật &amp; Chiến dịch lịch sử 2021–2026 tạm khóa chống lộ đề cho đến khi bạn bấm <strong>Lật mở đề</strong>!
+            🔒 <strong>Chế độ Thi Mù Dojo ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang bật:</strong> Danh mục &amp; Chiến dịch lịch sử 2021–2026 tạm khóa chống lộ đề cho đến khi bạn bấm <strong>Lật Mở Đề</strong>!
           </div>
         ) : (
           <>
@@ -286,8 +286,8 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                 <Briefcase className="w-5 h-5 mx-auto mb-1" style={{ color: 'var(--tv-accent-text)' }} />
                 <div>
                   {companionHydrating
-                    ? 'Đang nạp Danh mục thật từ kho cục bộ...'
-                    : (shield?.summaryVi ?? 'Chưa đồng bộ Danh mục thật từ Doraemi/Yumeko.')}
+                    ? 'Đang nạp Danh mục từ kho cục bộ...'
+                    : (shield?.summaryVi ?? 'Chưa đồng bộ Danh mục từ Doraemi/Yumeko.')}
                 </div>
               </div>
             ) : (
@@ -329,8 +329,8 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>% NAV</th>
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>SL Keylevel</th>
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Lãi / Lỗ</th>
-                      <th scope="col" className="h-[28px] px-2.5 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khuyến nghị Khiên Bảo Vệ</th>
-                      <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap sticky right-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}>Lệnh</th>
+                      <th scope="col" className="h-[28px] px-3 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khuyến nghị Khiên Bảo Vệ</th>
+                      <th scope="col" className="h-[28px] px-2.5 text-right whitespace-nowrap sticky right-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}>Lệnh</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -454,7 +454,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                             {eff.effUnrealizedPnlPct.toFixed(2)}% ({fmtMillion(eff.effUnrealizedPnlVnd)})
                           </td>
                           <td
-                            className="h-[36px] px-2.5 text-[11px] max-w-[300px] truncate"
+                            className="h-[36px] px-3 text-[11px] max-w-[300px] truncate"
                             style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}
                             title={h.shieldNoteVi}
                           >
@@ -577,7 +577,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                   <div className="font-bold text-[11.5px] flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" style={{ color: 'var(--tv-accent-text)' }} />
                     <span>
-                      Đối Soát 6-Gap Replay ({personalForensics.sixGapAttribution.periodLabel}): Danh Mục Thật vs. Chuẩn Kỷ Luật Hệ Thống
+                      Đối Soát 6-Gap Replay ({personalForensics.sixGapAttribution.periodLabel}): Danh Mục Thực Tế vs. Chuẩn Kỷ Luật Hệ Thống
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-[10.5px] tabular-nums">
@@ -842,7 +842,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                             <button
                               type="button"
                               onClick={() => inspectRealCampaignOnChart(c)}
-                              title="Đánh dấu MUA THẬT / BÁN THẬT của chiến dịch này trên biểu đồ"
+                              title="Đánh dấu điểm MUA / BÁN của chiến dịch này trên biểu đồ"
                               className="h-6 px-1.5 rounded text-[10.5px] font-semibold border-0 cursor-pointer inline-flex items-center gap-1"
                               style={{
                                 backgroundColor: 'color-mix(in srgb, var(--tv-up) 15%, transparent)',

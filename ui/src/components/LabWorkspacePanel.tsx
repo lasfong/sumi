@@ -45,8 +45,8 @@ export const LAB_WORKSPACE_TOOLS: readonly LabToolDescriptor[] = [
     key: 'arena',
     group: 'A',
     groupTitleVi: 'Nhóm A · Rèn Phản Xạ Cá Nhân',
-    shortLabelVi: '⚔️ So Găng Thật vs Máy',
-    fullTitleVi: '⚔️ Đối Chiếu Lệnh Thật vs Máy (So Găng)',
+    shortLabelVi: '⚔️ So Găng Người vs Máy',
+    fullTitleVi: '⚔️ Đối Chiếu Thực Chiến vs Máy (So Găng)',
     descriptionVi:
       'Đặt lệnh khớp thực tế 2021–2026 của bạn cạnh máy kỷ luật Sumi trên cùng biểu đồ để thấy rõ điểm rò rỉ hiệu suất.',
     Icon: Swords,

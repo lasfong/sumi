@@ -30,13 +30,13 @@ function fmtNum(v: number | null | undefined, digits = 2): string {
 function verdictStyle(v: Kt01GateVerdict): { bg: string; color: string } {
   switch (v) {
     case 'PASS':
-      return { bg: 'rgba(8, 153, 129, 0.2)', color: '#089981' }
+      return { bg: 'rgba(8, 153, 129, 0.2)', color: 'var(--tv-up-text)' }
     case 'WAIT_PULLBACK':
       return { bg: 'rgba(251, 192, 45, 0.2)', color: 'var(--tv-warn-text)' }
     case 'REJECT':
-      return { bg: 'rgba(242, 54, 69, 0.2)', color: '#F23645' }
+      return { bg: 'rgba(242, 54, 69, 0.2)', color: 'var(--tv-down-text)' }
     default:
-      return { bg: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }
+      return { bg: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }
   }
 }
 
@@ -114,7 +114,7 @@ export const YumekoQmvPanel: React.FC = () => {
           🔒 Đang Thi Mù Dojo — Ẩn Danh Mục Chống Lộ Đề
         </div>
         <p className="m-0">
-          Toàn bộ dữ liệu cơ bản, Blackbox và danh tính mã đang được khóa để đảm bảo phản xạ Price Action thuần khiết. Nhấn &ldquo;Lật Mở Mã Thật&rdquo; trên thanh Replay để xem kết quả.
+          Toàn bộ dữ liệu cơ bản, Blackbox và danh tính mã đang được khóa để đảm bảo phản xạ Price Action thuần khiết. Nhấn &ldquo;Lật Mở Đề&rdquo; trên thanh Replay để xem kết quả.
         </p>
       </div>
     )
@@ -199,7 +199,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <div className="flex items-center gap-1.5 min-w-0">
             <ShieldCheck
               className="w-3.5 h-3.5 shrink-0"
-              style={{ color: yumekoStatus?.available ? '#089981' : 'var(--tv-warn-text)' }}
+              style={{ color: yumekoStatus?.available ? 'var(--tv-up-text)' : 'var(--tv-warn-text)' }}
             />
             <span className="font-semibold text-[11.5px] truncate">
               Yumeko Top-Down (
@@ -224,15 +224,15 @@ export const YumekoQmvPanel: React.FC = () => {
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+        <div className="flex flex-wrap items-center gap-1 text-[11px]">
           <span
             className="px-1.5 py-0.5 rounded font-semibold"
             style={{
               backgroundColor: isReal ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.16)',
-              color: isReal ? '#089981' : 'var(--tv-warn-text)',
+              color: isReal ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
             }}
           >
-            {isReal ? '✓ QMV Blackbox Thật' : '⚠ OHLCV Proxy Fallback'}
+            {isReal ? '✓ QMV Blackbox Gốc' : '⚡ BB Nội bộ (OHLCV)'}
           </span>
           <span
             className="px-1.5 py-0.5 rounded"
@@ -243,7 +243,7 @@ export const YumekoQmvPanel: React.FC = () => {
           {yumekoContext?.dnsePitAvailable && (
             <span
               className="px-1.5 py-0.5 rounded font-medium"
-              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
             >
               DNSE PIT ✓
             </span>
@@ -251,7 +251,7 @@ export const YumekoQmvPanel: React.FC = () => {
         </div>
 
         {!yumekoStatus?.available && (
-          <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+          <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
             {yumekoStatus?.note ||
               'Chưa tìm thấy ~/.local/share/yumeko/yumeko-app.sqlite. Sumi vận hành đầy đủ ở chế độ độc lập.'}
           </div>
@@ -262,7 +262,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_STOCK_BB')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -275,7 +275,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_ACTIVE_MONEY')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -288,7 +288,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_FOREIGN_FLOW')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -306,12 +306,12 @@ export const YumekoQmvPanel: React.FC = () => {
         className="p-2 rounded space-y-1.5"
         style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
       >
-        <div className="flex items-center justify-between">
-          <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#2962FF]">
-            KT01 Confirmation Gate (Step 6)
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-accent-text)' }}>
+            CỔNG XÁC NHẬN KT01 (BƯỚC 6)
           </span>
-          <span className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-            advisory_only
+          <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            Tham khảo
           </span>
         </div>
         <div className="grid grid-cols-1 gap-1.5">
@@ -343,7 +343,7 @@ export const YumekoQmvPanel: React.FC = () => {
           >
             <div className="flex items-center justify-between gap-1">
               <span
-                className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                className="px-1.5 py-0.5 rounded text-[11px] font-bold"
                 style={verdictStyle(lastExportedReceipt.verdict.verdict)}
               >
                 {lastExportedReceipt.verdict.verdict} · {lastExportedReceipt.verdict.confidenceScore.toFixed(0)}/100
@@ -351,29 +351,29 @@ export const YumekoQmvPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleCopyMarkdown()}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
                 style={{
                   backgroundColor: 'var(--tv-hover)',
                   borderColor: 'var(--tv-border)',
                   color: 'var(--tv-text-primary)',
                 }}
-                title="Sao chép tóm tắt Markdown để dán vào agy acp"
+                title="Sao chép tóm tắt Markdown để dán vào Antigravity ACP"
               >
                 <ClipboardCopy className="w-3 h-3" />
                 <span>Copy MD</span>
               </button>
             </div>
-            <div className="text-[10.5px] font-medium">{lastExportedReceipt.verdict.verdictLabelVi}</div>
-            <div className="grid grid-cols-3 gap-1 text-[10px] text-center">
+            <div className="text-[11px] font-medium">{lastExportedReceipt.verdict.verdictLabelVi}</div>
+            <div className="grid grid-cols-3 gap-1 text-[11px] text-center">
               <div className="p-1 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)' }}>
                 <div style={{ color: 'var(--tv-text-secondary)' }}>Cắt lỗ SL</div>
-                <div className="font-semibold text-[#F23645]">
+                <div className="font-semibold" style={{ color: 'var(--tv-down-text)' }}>
                   {fmtVnd(lastExportedReceipt.verdict.executionLevels.stopLossVnd)}
                 </div>
               </div>
               <div className="p-1 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)' }}>
                 <div style={{ color: 'var(--tv-text-secondary)' }}>Mục tiêu 1</div>
-                <div className="font-semibold text-[#089981]">
+                <div className="font-semibold" style={{ color: 'var(--tv-up-text)' }}>
                   {fmtVnd(lastExportedReceipt.verdict.executionLevels.takeProfit1Vnd)}
                 </div>
               </div>
@@ -384,7 +384,7 @@ export const YumekoQmvPanel: React.FC = () => {
                 </div>
               </div>
             </div>
-            <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+            <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
               SHA-256: {lastExportedReceipt.verdict.verdictSha256.slice(0, 16)}…
             </div>
           </div>
@@ -402,10 +402,10 @@ export const YumekoQmvPanel: React.FC = () => {
                 border: '1px solid rgba(8, 153, 129, 0.4)',
               }}
             >
-              <div className="flex items-center justify-between font-semibold text-[#089981]">
+              <div className="flex items-center justify-between font-semibold" style={{ color: 'var(--tv-up-text)' }}>
                 <span className="inline-flex items-center gap-1">
                   <Briefcase className="w-3 h-3" />
-                  <span>DM01 · Nắm Giữ Thật</span>
+                  <span>DM01 · Đang Nắm Giữ</span>
                 </span>
                 <span className="text-[11px]">
                   {holding.sha256Verified ? 'DM01 · SHA-256 ✓' : 'Chưa xác thực'}
@@ -438,16 +438,16 @@ export const YumekoQmvPanel: React.FC = () => {
                 border: '1px solid var(--tv-accent)',
               }}
             >
-              <div className="flex items-center justify-between font-semibold" style={{ color: 'var(--tv-accent)' }}>
+              <div className="flex items-center justify-between font-semibold" style={{ color: 'var(--tv-accent-text)' }}>
                 <span className="inline-flex items-center gap-1">
                   <Star className="w-3 h-3" />
                   <span>DM01 · Watchlist Yumeko ★</span>
                 </span>
-                <span className="text-[9.5px]">{wl.strategyTag || 'Theo dõi'}</span>
+                <span className="text-[11px]">{wl.strategyTag || 'Theo dõi'}</span>
               </div>
-              {wl.note && <div className="text-[10.5px]">{wl.note}</div>}
+              {wl.note && <div className="text-[11px]">{wl.note}</div>}
               {(wl.targetBuyVnd || wl.invalidationLevelVnd) && (
-                <div className="flex justify-between text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                <div className="flex justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                   <span>Vùng mua: {fmtVnd(wl.targetBuyVnd)}</span>
                   <span>Hủy kịch bản: {fmtVnd(wl.invalidationLevelVnd)}</span>
                 </div>
@@ -464,14 +464,14 @@ export const YumekoQmvPanel: React.FC = () => {
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
           <div className="flex items-center justify-between">
-            <span className="text-[10.5px] font-bold uppercase tracking-wide text-[#089981]">
+            <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-up-text)' }}>
               HP01 · QMV Blackbox ({bb.contentDate})
             </span>
             {bb.inQmv60 && (
-              <span className="px-1 rounded text-[9px] font-bold bg-[#089981] text-white">QMV60</span>
+              <span className="px-1 rounded text-[11px] font-bold bg-[#047857] text-white">QMV60</span>
             )}
           </div>
-          <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px]">
+          <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
             <span style={{ color: 'var(--tv-text-secondary)' }}>TMC / TMA20 / 50:</span>
             <span className="text-right font-medium">
               {fmtNum(bb.tmc, 1)} / {fmtNum(bb.tma20, 1)} / {fmtNum(bb.tma50, 1)}
@@ -491,13 +491,13 @@ export const YumekoQmvPanel: React.FC = () => {
             {bb.stopLossVnd != null && (
               <>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>SL QMV (VND):</span>
-                <span className="text-right font-semibold text-[#F23645]">{fmtVnd(bb.stopLossVnd)}</span>
+                <span className="text-right font-semibold" style={{ color: 'var(--tv-down-text)' }}>{fmtVnd(bb.stopLossVnd)}</span>
               </>
             )}
             {(bb.targetPrice1Vnd != null || bb.targetPrice2Vnd != null) && (
               <>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>TP1 / TP2 QMV:</span>
-                <span className="text-right font-semibold text-[#089981]">
+                <span className="text-right font-semibold" style={{ color: 'var(--tv-up-text)' }}>
                   {fmtVnd(bb.targetPrice1Vnd)} / {fmtVnd(bb.targetPrice2Vnd)}
                 </span>
               </>
@@ -514,8 +514,8 @@ export const YumekoQmvPanel: React.FC = () => {
               {bb.activeFlags.map((f) => (
                 <span
                   key={f}
-                  className="px-1.5 py-0 rounded text-[9.5px] font-semibold"
-                  style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
+                  className="px-1.5 py-0 rounded text-[11px] font-semibold"
+                  style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
                 >
                   {f}
                 </span>
@@ -531,11 +531,11 @@ export const YumekoQmvPanel: React.FC = () => {
           className="p-2 rounded space-y-1"
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
-          <div className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+          <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             DN01 · Định giá CSTC ({vals.length} kỳ)
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-[10px] border-collapse">
+            <table className="w-full text-[11px] border-collapse">
               <thead>
                 <tr style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}>
                   <th className="text-left py-0.5 font-medium">Kỳ</th>
@@ -568,11 +568,11 @@ export const YumekoQmvPanel: React.FC = () => {
           className="p-2 rounded space-y-1.5"
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
-          <div className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+          <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             VM01 · Vĩ mô & Ngành dẫn dắt
           </div>
           {vm01.topSectors.slice(0, 5).map((s) => (
-            <div key={s.icb2Code} className="flex items-center justify-between text-[10.5px]">
+            <div key={s.icb2Code} className="flex items-center justify-between text-[11px]">
               <span className="truncate pr-2">{s.icb2Name}</span>
               <span
                 className="font-semibold shrink-0"
@@ -585,7 +585,7 @@ export const YumekoQmvPanel: React.FC = () => {
           {vm01.macroHighlights.length > 0 && (
             <div className="pt-1 border-t space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
               {vm01.macroHighlights.slice(0, 4).map((m) => (
-                <div key={`${m.indicatorCode}_${m.periodDate}`} className="flex items-center justify-between text-[10px]">
+                <div key={`${m.indicatorCode}_${m.periodDate}`} className="flex items-center justify-between text-[11px]">
                   <span className="truncate pr-2" style={{ color: 'var(--tv-text-secondary)' }}>
                     {m.indicatorCode} ({m.periodDate})
                   </span>
@@ -605,7 +605,7 @@ export const YumekoQmvPanel: React.FC = () => {
           className="p-2 rounded space-y-1"
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
-          <div className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+          <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             Ký ức Luận điểm Yumeko ({theses.length})
           </div>
           {theses.slice(0, 4).map((t) => (
@@ -614,11 +614,11 @@ export const YumekoQmvPanel: React.FC = () => {
               className="p-1.5 rounded space-y-0.5"
               style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
             >
-              <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold">{t.stance}</span>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>{t.asOf}</span>
               </div>
-              <div className="text-[10px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
+              <div className="text-[11px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
                 {t.thesisSummary}
               </div>
             </div>
@@ -632,13 +632,13 @@ export const YumekoQmvPanel: React.FC = () => {
           className="p-2 rounded space-y-1"
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
-          <div className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+          <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
             Lịch sử KT01 đã xuất ({exportedVerdicts.length})
           </div>
           {exportedVerdicts.slice(0, 6).map((v) => (
             <div
               key={v.verdictId}
-              className="flex items-center justify-between gap-1 text-[10px] py-0.5 border-b last:border-b-0"
+              className="flex items-center justify-between gap-1 text-[11px] py-0.5 border-b last:border-b-0"
               style={{ borderColor: 'color-mix(in srgb, var(--tv-border) 45%, transparent)' }}
             >
               <div className="min-w-0">
@@ -659,7 +659,7 @@ export const YumekoQmvPanel: React.FC = () => {
         className="p-2 rounded space-y-1.5"
         style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
       >
-        <div className="flex items-center gap-1 text-[10.5px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
+        <div className="flex items-center gap-1 text-[11px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
           <FolderCheck className="w-3.5 h-3.5" />
           <span>Kiểm chứng Research Export (SHA-256)</span>
         </div>
@@ -670,7 +670,7 @@ export const YumekoQmvPanel: React.FC = () => {
             value={exportCheckDir}
             onChange={(e) => setExportCheckDir(e.target.value)}
             placeholder="Đường dẫn thư mục manifest.json..."
-            className="flex-1 min-w-0 px-1.5 py-1 rounded text-[10.5px]"
+            className="flex-1 min-w-0 px-1.5 py-1 rounded text-[11px]"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -680,7 +680,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="submit"
             disabled={checkingDir}
-            className="px-2 py-1 rounded text-[10.5px] font-semibold border cursor-pointer shrink-0"
+            className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
             style={{
               backgroundColor: 'var(--tv-hover)',
               borderColor: 'var(--tv-border)',
@@ -691,11 +691,11 @@ export const YumekoQmvPanel: React.FC = () => {
           </button>
         </div>
         {exportCheckRes && (
-          <div className="flex items-center gap-1 text-[10px]">
+          <div className="flex items-center gap-1 text-[11px]">
             {exportCheckRes.valid ? (
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
             ) : (
-              <AlertTriangle className="w-3.5 h-3.5 text-[#FBC02D] shrink-0" />
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
             )}
             <span>
               {exportCheckRes.valid

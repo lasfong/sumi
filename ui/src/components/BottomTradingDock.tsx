@@ -16,7 +16,7 @@ const LIVE_DOCK_TABS: Array<{
   {
     id: 'real_portfolio',
     label: 'Danh Mục & 141 Chiến Dịch',
-    fullTitle: 'Danh Mục Thật & Giải Phẫu 2021–2026 (141 Chiến Dịch)',
+    fullTitle: 'Danh Mục & Giải Phẫu 2021–2026 (141 Chiến Dịch)',
     Icon: ShieldCheck,
   },
   {
@@ -86,17 +86,36 @@ export const BottomTradingDock: React.FC = () => {
     el.scrollBy({ left: deltaPx, behavior: 'smooth' })
   }
 
+  const [viewportH, setViewportH] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 780,
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => {
+      if (window.innerHeight > 0) setViewportH(window.innerHeight)
+    }
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
   const isDockMaximized = bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
+  const maxSplitDockPx = Math.max(
+    180,
+    Math.min(Math.round(viewportH * 0.44), viewportH - 360),
+  )
+  const clampedSplitDockHeight = Math.max(180, Math.min(bottomDockHeight, maxSplitDockPx))
 
   const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
     : isDockMaximized
       ? {}
-      : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
+      : { height: clampedSplitDockHeight, maxHeight: 'min(44vh, calc(100vh - 360px))' }
 
   return (
     <section
-      aria-label="Thanh Danh mục thật, Bộ lọc QMV và Bản đồ ngành RRG"
+      aria-label="Thanh Danh mục, Bộ lọc QMV và Bản đồ ngành RRG"
       className={
         isDockMaximized
           ? 'flex flex-col flex-1 min-h-0 overflow-hidden'

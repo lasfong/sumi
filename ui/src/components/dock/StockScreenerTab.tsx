@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowUp,
   Bookmark,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FilterX,
   ListPlus,
@@ -1013,6 +1015,12 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     setHasScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
   }, [])
 
+  const scrollTableHorizontally = useCallback((deltaPx: number) => {
+    const el = tableScrollRef.current
+    if (!el) return
+    el.scrollBy({ left: deltaPx, behavior: 'smooth' })
+  }, [])
+
   useEffect(() => {
     updateTableScrollShadows()
     const el = tableScrollRef.current
@@ -1136,8 +1144,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   }
 
   const tierBadgeStyle = (tier?: string) => {
-    if (tier === 'DT1') return { bg: 'rgba(41, 98, 255, 0.16)', fg: '#5B8DEF' }
-    if (tier === 'DT2') return { bg: 'rgba(8, 153, 129, 0.16)', fg: '#089981' }
+    if (tier === 'DT1') return { bg: 'rgba(41, 98, 255, 0.16)', fg: 'var(--tv-accent-text)' }
+    if (tier === 'DT2') return { bg: 'rgba(8, 153, 129, 0.16)', fg: 'var(--tv-up-text)' }
     if (tier === 'DT3') return { bg: 'rgba(255, 152, 0, 0.16)', fg: 'var(--tv-amber-text)' }
     return { bg: 'var(--tv-bg-elevated)', fg: 'var(--tv-text-secondary)' }
   }
@@ -1276,11 +1284,11 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                   type="button"
                   onClick={() => setExchangeFilter(active ? 'ALL_VN' : b.key)}
                   title={b.title}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
                   style={{
                     backgroundColor: active ? 'rgba(41, 98, 255, 0.18)' : 'var(--tv-bg-panel)',
-                    borderColor: active ? '#2962FF' : 'var(--tv-border)',
-                    color: active ? '#60A5FA' : 'var(--tv-text-secondary)',
+                    borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                    color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                   }}
                 >
                   {b.label}
@@ -1346,7 +1354,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{
             backgroundColor: defaultLiq50k ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-input)',
             border: `1px solid ${defaultLiq50k ? 'rgba(8, 153, 129, 0.45)' : 'var(--tv-border)'}`,
-            color: defaultLiq50k ? '#089981' : 'var(--tv-text-secondary)',
+            color: defaultLiq50k ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
           }}
           title="Ngưỡng thanh khoản mặc định trên QMV Screener V7: KLGD bình quân 20 phiên >= 50,000 cp"
         >
@@ -1384,7 +1392,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{
             backgroundColor: onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.15)' : 'var(--tv-bg-input)',
             border: `1px solid ${onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.45)' : 'var(--tv-border)'}`,
-            color: onlySafeAntiDelisting ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+            color: onlySafeAntiDelisting ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
           }}
           title="Cổng 'Không được chết' (5 tiêu chí QMV) + lọc rủi ro Beneish M-Score > -1.78"
         >
@@ -1402,7 +1410,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{
             backgroundColor: onlyU6QualityPass ? 'rgba(16, 185, 129, 0.16)' : 'var(--tv-bg-input)',
             border: `1px solid ${onlyU6QualityPass ? 'rgba(16, 185, 129, 0.48)' : 'var(--tv-border)'}`,
-            color: onlyU6QualityPass ? '#10B981' : 'var(--tv-text-secondary)',
+            color: onlyU6QualityPass ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
           }}
           title="Cổng U6 BCTC PIT (CAND_K): Loại lỗ TTM / ROE âm, loại pha loãng giấy IAS-33 >= 20% ROE yếu & DT2 suy thoái"
         >
@@ -1420,7 +1428,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{
             backgroundColor: onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.16)' : 'var(--tv-bg-input)',
             border: `1px solid ${onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.48)' : 'var(--tv-border)'}`,
-            color: onlyU3LeaderPass ? '#60A5FA' : 'var(--tv-text-secondary)',
+            color: onlyU3LeaderPass ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
           }}
           title="Cổng U3 (CAND_K): Sức mạnh tương đối RS20/RS60 khỏe hơn VNINDEX, không kẹp cung 120p & không mua đuổi quá xa SMA50"
         >
@@ -1439,8 +1447,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
           style={{
             backgroundColor: showNineBallRadar ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-panel)',
-            borderColor: showNineBallRadar ? '#089981' : 'var(--tv-border)',
-            color: showNineBallRadar ? '#089981' : 'var(--tv-text-secondary)',
+            borderColor: showNineBallRadar ? 'var(--tv-up)' : 'var(--tv-border)',
+            color: showNineBallRadar ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
           }}
           title="Ẩn/hiện Trạm Radar Top-Down (Nhiệt kế Tỷ trọng Vốn + Bàn cờ 9 Quả Bóng)"
         >
@@ -1455,7 +1463,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             style={{
               backgroundColor: 'rgba(242, 54, 69, 0.10)',
               borderColor: 'rgba(242, 54, 69, 0.35)',
-              color: '#F23645',
+              color: 'var(--tv-down-text)',
             }}
             title="Quy tắc QMV B5: Gỡ bộ lọc mặc định để xem toàn bộ cổ phiếu kể cả thanh khoản thấp"
           >
@@ -1520,15 +1528,51 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             type="button"
             disabled={isDojoBlindUnrevealed}
             onClick={handleExportCsv}
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
             style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
             title="Xuất bảng kết quả QMV Screener ra CSV"
           >
             <Download className="w-3 h-3 shrink-0" />
             <span>CSV</span>
           </button>
+          <div
+            role="group"
+            aria-label="Cuộn ngang bảng lọc cổ phiếu"
+            className="inline-flex items-center rounded border overflow-hidden shrink-0"
+            style={{ borderColor: 'var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
+          >
+            <button
+              type="button"
+              data-testid="screener-scroll-left-btn"
+              disabled={isDojoBlindUnrevealed || sortedRows.length === 0}
+              onClick={() => scrollTableHorizontally(-280)}
+              title="Cuộn ngang bảng sang trái (‹)"
+              aria-label="Cuộn ngang bảng sang trái"
+              className="w-6 h-5 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              style={{
+                color: hasScrollLeft ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                borderRight: '1px solid var(--tv-border)',
+              }}
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="screener-scroll-right-btn"
+              disabled={isDojoBlindUnrevealed || sortedRows.length === 0}
+              onClick={() => scrollTableHorizontally(280)}
+              title="Cuộn ngang bảng sang phải để xem thêm cột kỹ thuật & định giá (›)"
+              aria-label="Cuộn ngang bảng sang phải"
+              className="w-6 h-5 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              style={{
+                color: hasScrollRight ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+              }}
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
           {result && !isDojoBlindUnrevealed && (
-            <span className="text-[10px] tabular-nums pl-1 whitespace-nowrap" style={{ color: 'var(--tv-text-secondary)' }}>
+            <span className="text-[11px] tabular-nums pl-1 whitespace-nowrap" style={{ color: 'var(--tv-text-secondary)' }}>
               <strong>{result.matchedSymbols}</strong>/{result.scannedSymbols} · {result.elapsedMs}ms
             </span>
           )}
@@ -1740,8 +1784,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none"
                   style={{
                     backgroundColor: onlyMoneyInToday ? 'rgba(8, 153, 129, 0.16)' : 'var(--tv-bg-input)',
-                    border: `1px solid ${onlyMoneyInToday ? '#089981' : 'var(--tv-border)'}`,
-                    color: onlyMoneyInToday ? '#089981' : 'var(--tv-text-secondary)',
+                    border: `1px solid ${onlyMoneyInToday ? 'var(--tv-up)' : 'var(--tv-border)'}`,
+                    color: onlyMoneyInToday ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
                   }}
                   title="Chỉ nhận cờ TIENVAO_TODAY còn tươi trong <= 5 phiên giao dịch gần nhất từ Yumeko QMV"
                 >
@@ -1751,7 +1795,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     onChange={(e) => setOnlyMoneyInToday(e.target.checked)}
                     className="m-0"
                   />
-                  <span className="font-semibold">Tiền vào QMV Thật (≤5p)</span>
+                  <span className="font-semibold">Tiền vào QMV Gốc (≤5p)</span>
                 </label>
 
                 <label className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -1894,9 +1938,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       : 'rgba(251, 192, 45, 0.22)',
                 color:
                   (result.recommendedMaxSlots ?? 0) === 0
-                    ? '#F23645'
+                    ? 'var(--tv-down-text)'
                     : (result.recommendedMaxSlots ?? 0) >= 4
-                      ? '#089981'
+                      ? 'var(--tv-up-text)'
                       : 'var(--tv-warn-text)',
               }}
             >
@@ -1938,12 +1982,12 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               style={{
                 color:
                   result.tacticalPhase.phaseNumber === 5
-                    ? '#F23645'
+                    ? 'var(--tv-down-text)'
                     : result.tacticalPhase.phaseNumber === 4
                       ? 'var(--tv-warn-text)'
                       : result.tacticalPhase.phaseNumber === 3
-                        ? '#089981'
-                        : '#60A5FA',
+                        ? 'var(--tv-up-text)'
+                        : 'var(--tv-accent-text)',
               }}
             >
               {result.tacticalPhase.phaseLabelVi}
@@ -1995,7 +2039,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                 }`,
                 color:
                   result.marketBreadthBb.guardChangeRedAlert || result.marketBreadthBb.postDistributionBullTrap
-                    ? '#F23645'
+                    ? 'var(--tv-down-text)'
                     : 'var(--tv-warn-text)',
               }}
               title={result.nineBallRotation.alertBannerVi ?? result.marketBreadthBb.headlineVi}
@@ -2027,9 +2071,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       : 'rgba(251, 192, 45, 0.2)',
                 color:
                   result.marketBreadthBb.exposureCode === '0/3'
-                    ? '#F23645'
+                    ? 'var(--tv-down-text)'
                     : result.marketBreadthBb.exposureCode === '3/3'
-                      ? '#089981'
+                      ? 'var(--tv-up-text)'
                       : 'var(--tv-warn-text)',
               }}
             >
@@ -2051,9 +2095,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               sectorGroupFilter === cell.sectorGroup && moneyTierFilter === cell.moneyTier && !priceTierFilter
             const qColor =
               cell.quadrantState === 'LEADING'
-                ? '#089981'
+                ? 'var(--tv-up-text)'
                 : cell.quadrantState === 'IMPROVING'
-                  ? '#2962FF'
+                  ? 'var(--tv-accent-text)'
                   : cell.quadrantState === 'WEAKENING'
                     ? 'var(--tv-amber-text)'
                     : 'var(--tv-text-muted)'
@@ -2122,7 +2166,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
 
         <div className="tv-divider-v shrink-0" />
 
-        <span className="inline-flex items-center gap-0.5 font-semibold text-[#2962FF] shrink-0 whitespace-nowrap">
+        <span
+          className="inline-flex items-center gap-0.5 font-semibold shrink-0 whitespace-nowrap"
+          style={{ color: 'var(--tv-accent-text)' }}
+        >
           <Radar className="w-2.5 h-2.5" />
           <span>Phễu 2 Bước Sumi v4:</span>
         </span>
@@ -2150,13 +2197,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                   : 'var(--tv-bg-elevated)',
                 borderColor: active
                   ? preset.isWarning
-                    ? '#F23645'
-                    : '#089981'
+                    ? 'var(--tv-down)'
+                    : 'var(--tv-up)'
                   : 'var(--tv-border)',
                 color: active
                   ? preset.isWarning
-                    ? '#F23645'
-                    : '#089981'
+                    ? 'var(--tv-down-text)'
+                    : 'var(--tv-up-text)'
                   : 'var(--tv-text-primary)',
               }}
             >
@@ -2313,7 +2360,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               <span>🔒 Đang Thi Mù Dojo — Tạm Khóa Bảng Tầm Soát Chống Lộ Đề</span>
             </div>
             <p className="m-0 max-w-xl">
-              Bảng lọc {result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} đang được ẩn tạm thời trong phiên Luyện Mù ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) để không tiết lộ tên mã thật hay phân ngành. Nhấn <strong>&ldquo;Lật Mở Mã Thật&rdquo;</strong> trên thanh Dojo để mở lại toàn bộ bảng tầm soát.
+              Bảng lọc {result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} đang được ẩn tạm thời trong phiên Luyện Mù ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) để không tiết lộ tên mã gốc hay phân ngành. Nhấn <strong>&ldquo;Lật Mở Đề&rdquo;</strong> trên thanh Dojo để mở lại toàn bộ bảng tầm soát.
             </p>
           </div>
         ) : (
@@ -2350,7 +2397,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               )}
               {renderSortHeader('rsi14', 'RSI(14)', true)}
               {hasYumekoPlugin &&
-                renderSortHeader('qmvRealTmc', 'QMV TMC', true, 'Hộp đen QMV Thật từ Yumeko (TTL cờ dòng tiền ≤ 5 phiên)')}
+                renderSortHeader('qmvRealTmc', 'QMV TMC', true, 'Hộp đen QMV Gốc từ Yumeko (TTL cờ dòng tiền ≤ 5 phiên)')}
               <th scope="col">1W / 1D / 1H</th>
               {renderSortHeader('healthScore', 'Điểm SK', true)}
               <th scope="col">Tín hiệu QMV kích hoạt</th>
@@ -2403,32 +2450,33 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                             e.stopPropagation()
                             setActiveTicker(row.ticker)
                           }}
-                          className="bg-transparent border-0 p-0 font-bold text-[#2962FF] cursor-pointer text-left hover:underline"
+                          className="bg-transparent border-0 p-0 font-bold cursor-pointer text-left hover:underline"
+                          style={{ color: 'var(--tv-accent-text)' }}
                         >
                           {row.symbol}
                         </button>
-                        <span className="text-[9.5px]" style={{ color: 'var(--tv-text-muted)' }}>
+                        <span className="text-[11px]" style={{ color: 'var(--tv-text-muted)' }}>
                           {row.exchange}
                         </span>
                         {row.inQmv30 ? (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
                           >
                             QMV30
                           </span>
                         ) : row.inQmv60 ? (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-semibold"
-                            style={{ backgroundColor: 'rgba(41, 98, 255, 0.14)', color: '#5B8DEF' }}
+                            className="px-1 py-0 rounded text-[11px] font-semibold"
+                            style={{ backgroundColor: 'rgba(41, 98, 255, 0.14)', color: 'var(--tv-accent-text)' }}
                           >
                             QMV60
                           </span>
                         ) : null}
                         {hasYumekoPlugin && row.inQmvPortfolio && (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(41, 98, 255, 0.18)', color: '#60A5FA' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(41, 98, 255, 0.18)', color: 'var(--tv-accent-text)' }}
                             title="💼 Đang nắm giữ trong Danh mục hiện tại (PIT)"
                           >
                             💼
@@ -2436,7 +2484,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {hasYumekoPlugin && row.inQmvScreener && (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
                             title="⭐ Nằm trong rổ Cơ hội Screener QMV"
                           >
@@ -2445,8 +2493,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {hasYumekoPlugin && row.inQmvIdeals && (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.18)', color: '#10B981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.18)', color: 'var(--tv-up-text)' }}
                             title="💡 Nằm trong rổ Cơ hội Ideals QMV (Trading Ideas)"
                           >
                             💡
@@ -2507,7 +2555,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         </strong>
                         {row.nativeBbStatus && (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{
                               backgroundColor:
                                 row.nativeBbStatus === 'TienKhoe'
@@ -2519,12 +2567,12 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                                       : 'rgba(242, 54, 69, 0.16)',
                               color:
                                 row.nativeBbStatus === 'TienKhoe'
-                                  ? '#089981'
+                                  ? 'var(--tv-up-text)'
                                   : row.nativeBbStatus === 'TienDuyTri'
-                                    ? '#5B8DEF'
+                                    ? 'var(--tv-accent-text)'
                                     : row.nativeBbStatus === 'TienBaoHoa'
                                       ? 'var(--tv-warn-text)'
-                                      : '#F23645',
+                                      : 'var(--tv-down-text)',
                             }}
                             title={`Sumi Native BB v4.1: ${row.nativeBbStatus} · EM03 ${row.nativeBbEm03 != null ? `${row.nativeBbEm03 >= 0 ? '+' : ''}${row.nativeBbEm03.toFixed(2)}` : '—'}`}
                           >
@@ -2539,8 +2587,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm2_breakout_lvn' && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-bold"
-                            style={{ backgroundColor: 'rgba(5, 150, 105, 0.22)', color: '#10B981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(5, 150, 105, 0.20)', color: 'var(--tv-up-text)' }}
                             title={`★ M2 · Vượt Cản LVN (Tương ứng QMV Signal 4)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
                           >
                             M2
@@ -2548,8 +2596,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm3_flip_retest' && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-bold"
-                            style={{ backgroundColor: 'rgba(2, 132, 199, 0.22)', color: '#38BDF8' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(2, 132, 199, 0.20)', color: 'var(--tv-cyan-text)' }}
                             title={`★ M3 · Retest Flip-Zone Tiết Cung 2A-2 (Tương ứng QMV Signal 3)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
                           >
                             M3
@@ -2557,8 +2605,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'watch_m1_support' && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-semibold"
-                            style={{ backgroundColor: 'rgba(148, 163, 184, 0.16)', color: '#94A3B8' }}
+                            className="px-1 py-0 rounded text-[11px] font-semibold"
+                            style={{ backgroundColor: 'rgba(148, 163, 184, 0.16)', color: 'var(--tv-muted-badge-text)' }}
                             title="◇ Nền M1 · Quan sát hộp đi ngang (Tương ứng QMV Signal 1–2)"
                           >
                             M1
@@ -2566,8 +2614,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.nativeBbSupplyDryup && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: '#089981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: 'var(--tv-up-text)' }}
                             title="Tiết cung Tăng giá (dM > 0, dS < 0, EM03 > 0)"
                           >
                             2A2
@@ -2575,8 +2623,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.nativeBbStealthAccum && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-bold"
-                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: '#60A5FA' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent-text)' }}
                             title="Gom ngầm Nền hẹp (Stealth Accumulation)"
                           >
                             GOM
@@ -2584,8 +2632,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.nativeBbFomoVeto && (
                           <span
-                            className="px-1 py-0 rounded text-[8.5px] font-bold"
-                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: '#F23645' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: 'var(--tv-down-text)' }}
                             title="Khóa FOMO Nhỏ lẻ (MPICP ≥ 82)"
                           >
                             FOMO
@@ -2609,13 +2657,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         {'☆'.repeat(Math.max(0, 5 - Math.max(0, Math.min(5, row.starRating ?? 0))))}
                       </span>{' '}
                       <span
-                        className="text-[9.5px]"
+                        className="text-[11px]"
                         style={{
                           color:
                             row.starMomentum === 'Tốt hơn'
-                              ? '#089981'
+                              ? 'var(--tv-up-text)'
                               : row.starMomentum === 'Kém hơn'
-                                ? '#F23645'
+                                ? 'var(--tv-down-text)'
                                 : 'var(--tv-text-muted)',
                         }}
                       >
@@ -2681,8 +2729,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                                 role="img"
                                 aria-label="Tiền vào hôm nay"
                                 className="w-1.5 h-1.5 rounded-full"
-                                style={{ backgroundColor: '#089981' }}
-                                title="TIENVAO_TODAY (Yumeko QMV Thật · tươi <= 5 phiên)"
+                                style={{ backgroundColor: 'var(--tv-up)' }}
+                                title="TIENVAO_TODAY (Yumeko QMV Gốc · tươi <= 5 phiên)"
                               />
                             )}
                             <span
@@ -2736,7 +2784,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         </span>
                         {row.hourlyTiming && (
                           <span
-                            className="px-1 py-0 rounded text-[9.5px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{
                               backgroundColor:
                                 row.hourlyTiming === 'BULL_1H'
@@ -2746,10 +2794,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                                     : 'rgba(242, 54, 69, 0.14)',
                               color:
                                 row.hourlyTiming === 'BULL_1H'
-                                  ? '#089981'
+                                  ? 'var(--tv-up-text)'
                                   : row.hourlyTiming === 'PULLBACK_1H'
-                                    ? '#5B8DEF'
-                                    : '#F23645',
+                                    ? 'var(--tv-accent-text)'
+                                    : 'var(--tv-down-text)',
                             }}
                           >
                             {row.hourlyTiming.replace('_1H', '')}
@@ -2757,8 +2805,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.mtfAligned && (
                           <span
-                            className="px-1 py-0 rounded text-[9px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.2)', color: '#089981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.2)', color: 'var(--tv-up-text)' }}
                             title="Đồng pha Đa Khung (MTF Aligned)"
                           >
                             MTF
@@ -2830,13 +2878,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.minorityLeakagePct != null && row.minorityLeakagePct >= 30 && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{
                               backgroundColor:
                                 row.minorityLeakagePct >= 50
                                   ? 'rgba(242, 54, 69, 0.2)'
                                   : 'rgba(251, 192, 45, 0.18)',
-                              color: row.minorityLeakagePct >= 50 ? '#F23645' : 'var(--tv-warn-text)',
+                              color: row.minorityLeakagePct >= 50 ? 'var(--tv-down-text)' : 'var(--tv-warn-text)',
                             }}
                             title={`Cảnh báo rò rỉ lợi nhuận cổ đông thiểu số TTM = ${row.minorityLeakagePct.toFixed(1)}% (≥ 30%)`}
                           >
@@ -2845,13 +2893,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {(row.forensicTier === 'severe' || row.forensicTier === 'watch') && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            className="px-1 py-0 rounded text-[11px] font-bold"
                             style={{
                               backgroundColor:
                                 row.forensicTier === 'severe'
                                   ? 'rgba(242, 54, 69, 0.2)'
                                   : 'rgba(251, 192, 45, 0.18)',
-                              color: row.forensicTier === 'severe' ? '#F23645' : 'var(--tv-warn-text)',
+                              color: row.forensicTier === 'severe' ? 'var(--tv-down-text)' : 'var(--tv-warn-text)',
                             }}
                             title={`Pháp y BCTC (${row.forensicTier}): Dechow F=${row.dechowFScore != null ? row.dechowFScore.toFixed(2) : '—'} · Altman Z''=${row.altmanZDoublePrime != null ? row.altmanZDoublePrime.toFixed(2) : '—'}`}
                           >
@@ -2860,16 +2908,16 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.safetyPassed === false || row.beneishManipulatorRisk ? (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
-                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: '#F23645' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: 'var(--tv-down-text)' }}
                             title={row.safetySummary ?? 'Cảnh báo rủi ro BCTC / M-Score'}
                           >
                             RỦI RO
                           </span>
                         ) : row.safetyPassed === true ? (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
                             title={`${row.safetySummary ?? 'Đạt Không được chết'}${row.beneishMScore != null ? ` · M=${row.beneishMScore.toFixed(2)}` : ''}`}
                           >
                             SAFE
@@ -2877,16 +2925,16 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         ) : null}
                         {row.u6QualityPassed === false ? (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
-                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: '#F23645' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: 'var(--tv-down-text)' }}
                             title={row.u6VetoReasonVi ?? 'Chặn cứng Cổng U6 BCTC PIT'}
                           >
                             CHẶN U6
                           </span>
                         ) : row.pitQuarterLabel ? (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
-                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: '#089981' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: 'var(--tv-up-text)' }}
                             title={`PIT ${row.pitQuarterLabel} · ROE ${row.pitRoePct != null ? `${row.pitRoePct.toFixed(1)}%` : '—'} · EPS YoY ${row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(1)}%` : '—'} · Pha loãng IAS-33 ${row.pitDilutionPct != null ? `${row.pitDilutionPct.toFixed(1)}%` : '0%'}`}
                           >
                             U6 {row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(0)}%` : '✓'}
@@ -2894,8 +2942,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         ) : null}
                         {row.u3GatePassed && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
-                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent)' }}
+                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent-text)' }}
                             title={`Đạt Cổng U3 RS · RS20 ${row.rs20Pct != null ? `${row.rs20Pct >= 0 ? '+' : ''}${row.rs20Pct.toFixed(1)}%` : '—'} · Ext SMA50 ${row.extSma50Pct != null ? `${row.extSma50Pct >= 0 ? '+' : ''}${row.extSma50Pct.toFixed(1)}%` : '—'}`}
                           >
                             U3

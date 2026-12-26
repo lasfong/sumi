@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
+import { INDICATOR_CATALOG } from '../chart/indicators/catalog'
 import { setOsNotificationEnabled } from '../utils/alertSound'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type {
@@ -31,6 +32,10 @@ import type {
   WatchlistQuoteSnapshot,
 } from '../types/market'
 import { playAlertChime } from '../utils/alertSound'
+import {
+  lastCompletedVnEodSessionYmd,
+  latestActiveOrCompletedVnSessionYmd,
+} from '../utils/vnSessionClock'
 import {
   formatFundamentalProvenanceBadge,
   formatYmdShortDdMm,
@@ -168,7 +173,11 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
       lastFlashNonceRef.current = nonce
       const el = rowRef.current
       if (!el || typeof el.animate !== 'function') return
-      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ) {
         return
       }
       const tint = flash.dir === 'up' ? 'rgba(8, 153, 129, 0.24)' : 'rgba(242, 54, 69, 0.24)'
@@ -327,17 +336,30 @@ export const RightWidgetBar: React.FC = () => {
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
   const activeWatchlist = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0]
   const activeFunda = fundamentalsByTicker[activePane.ticker.trim().toUpperCase()]
-  const vniSessionYmd =
-    timestampMsToIctYmd(quotesMap['HOSE:VNINDEX']?.timestampMs) ??
-    dataStatus?.freshness?.newest_latest_date ??
+  const nowSessionCheckMs = Date.now()
+  const maxActiveVnSessionYmd = latestActiveOrCompletedVnSessionYmd(nowSessionCheckMs)
+  const maxCompletedEodVnSessionYmd = lastCompletedVnEodSessionYmd(nowSessionCheckMs)
+  const rawVniYmd =
+    timestampMsToIctYmd(quotesMap['HOSE:VNINDEX']?.timestampMs) ||
+    dataStatus?.freshness?.newestCachedDate ||
     null
+  const vniSessionYmd = rawVniYmd
+    ? rawVniYmd > maxActiveVnSessionYmd
+      ? maxActiveVnSessionYmd
+      : rawVniYmd
+    : null
 
   const resolveWatchlistStaleYmd = (tk: string, q?: WatchlistQuoteSnapshot): string | null => {
     if (replay?.active || !vniSessionYmd || !isVietnamTicker(tk)) return null
     const upper = tk.trim().toUpperCase()
     if (upper.includes('VNINDEX')) return null
     const qYmd = timestampMsToIctYmd(q?.timestampMs)
-    if (qYmd && qYmd < vniSessionYmd) return qYmd
+    if (!qYmd) return null
+    const referenceSessionYmd =
+      !q?.isLiveQuote && vniSessionYmd > maxCompletedEodVnSessionYmd
+        ? maxCompletedEodVnSessionYmd
+        : vniSessionYmd
+    if (qYmd < referenceSessionYmd) return qYmd
     return null
   }
 
@@ -629,7 +651,7 @@ export const RightWidgetBar: React.FC = () => {
             id="rw-tab-watchlist"
             aria-label="Theo dõi"
             aria-selected={rightTab === 'watchlist'}
-            title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục Thật)"
+            title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục)"
             className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
             onClick={() => setRightTab('watchlist')}
           >
@@ -650,7 +672,7 @@ export const RightWidgetBar: React.FC = () => {
             <span className="max-w-full truncate">Cảnh báo</span>
             {armedAlertsCount > 0 && (
               <span
-                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[10px] font-bold leading-tight"
+                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[11px] font-bold leading-tight"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
               >
                 {armedAlertsCount}
@@ -707,7 +729,7 @@ export const RightWidgetBar: React.FC = () => {
           disabled={miniSyncingPriority}
           className="tv-icon-btn w-6 h-6 shrink-0 disabled:opacity-60"
           onClick={() => void refreshWatchlistQuotes(true)}
-          title="Làm mới bảng giá & kéo nến mới nhất (Splits + Raw) cho Danh mục thật + Watchlist"
+          title="Làm mới bảng giá & kéo nến mới nhất (Splits + Raw) cho Danh mục + Watchlist"
         >
           <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
         </button>
@@ -732,7 +754,7 @@ export const RightWidgetBar: React.FC = () => {
               🔒 Đang Thi Mù Dojo — Ẩn Danh Mục Chống Lộ Đề
             </div>
             <p className="m-0 leading-relaxed">
-              Toàn bộ danh sách mã theo dõi ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang được che kín để không lộ mã thật hay bối cảnh thị trường. Nhấn <strong>&ldquo;Lật Mở Mã Thật&rdquo;</strong> trên thanh Dojo sau khi hoàn tất bài tập.
+              Toàn bộ danh sách mã theo dõi ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang được che kín để không lộ mã gốc hay bối cảnh thị trường. Nhấn <strong>&ldquo;Lật Mở Đề&rdquo;</strong> trên thanh Dojo sau khi hoàn tất bài tập.
             </p>
           </div>
         ) : (
@@ -1859,53 +1881,62 @@ export const RightWidgetBar: React.FC = () => {
                 Chưa bật chỉ báo nào trên ô hiện tại.
               </div>
             ) : (
-              activePane.indicators.map((ind) => (
-                <div
-                  key={ind.id}
-                  className="flex items-center justify-between gap-1 px-2 py-1.5 rounded"
-                  style={{
-                    backgroundColor: 'var(--tv-bg-elevated)',
-                    border: '1px solid var(--tv-border)',
-                    opacity: ind.visible ? 1 : 0.55,
-                  }}
-                >
-                  <div className="min-w-0">
-                    <div className="text-[11.5px] font-semibold truncate">
-                      {ind.name}
-                      {ind.calcParams.length > 0 ? `(${ind.calcParams.join(',')})` : ''}
+              activePane.indicators.map((ind) => {
+                const catalogItem = INDICATOR_CATALOG.find((c) => c.name === ind.name) as
+                  | { titleVi?: string; shortName?: string }
+                  | undefined
+                const displayIndTitle = catalogItem?.titleVi ?? catalogItem?.shortName ?? ind.name
+                return (
+                  <div
+                    key={ind.id}
+                    className="flex items-center justify-between gap-1 px-2 py-1.5 rounded"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-elevated)',
+                      border: '1px solid var(--tv-border)',
+                      opacity: ind.visible ? 1 : 0.55,
+                    }}
+                  >
+                    <div className="min-w-0" title={`${displayIndTitle} (${ind.name})`}>
+                      <div className="text-[11.5px] font-semibold truncate">
+                        {displayIndTitle}
+                        {ind.calcParams.length > 0 ? ` (${ind.calcParams.join(', ')})` : ''}
+                      </div>
+                      <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        {ind.isMain ? 'Chồng trên nến' : 'Khung phụ'}
+                      </div>
                     </div>
-                    <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      {ind.isMain ? 'Chồng trên nến' : 'Khung phụ'}
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={ind.visible ? `Ẩn ${displayIndTitle}` : `Hiện ${displayIndTitle}`}
+                        title={ind.visible ? `Ẩn ${displayIndTitle}` : `Hiện ${displayIndTitle}`}
+                        className="tv-icon-btn w-6 h-6"
+                        onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible })}
+                      >
+                        {ind.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Cài đặt ${displayIndTitle}`}
+                        title={`Cài đặt ${displayIndTitle}`}
+                        className="tv-icon-btn w-6 h-6"
+                        onClick={() => openIndicatorSettings(activePane.slotId, ind.id)}
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Xóa ${displayIndTitle}`}
+                        title={`Xóa ${displayIndTitle}`}
+                        className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
+                        onClick={() => removeIndicatorFromActivePane(ind.id)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      aria-label={ind.visible ? `Ẩn ${ind.name}` : `Hiện ${ind.name}`}
-                      className="tv-icon-btn w-6 h-6"
-                      onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible })}
-                    >
-                      {ind.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Cài đặt ${ind.name}`}
-                      className="tv-icon-btn w-6 h-6"
-                      onClick={() => openIndicatorSettings(activePane.slotId, ind.id)}
-                    >
-                      <Settings className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Xóa ${ind.name}`}
-                      className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
-                      onClick={() => removeIndicatorFromActivePane(ind.id)}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
+                )
+              })
             )}
           </div>
 
@@ -1989,7 +2020,8 @@ export const RightWidgetBar: React.FC = () => {
                               type="button"
                               aria-label={`Đặt cảnh báo cắt ${rec.name}`}
                               title="Đặt cảnh báo cắt đường vẽ này"
-                              className="tv-icon-btn w-6 h-6 text-[#FBC02D]"
+                              className="tv-icon-btn w-6 h-6"
+                              style={{ color: 'var(--tv-warn-text)' }}
                               onClick={() =>
                                 void createNewAlert(
                                   rec.ticker,

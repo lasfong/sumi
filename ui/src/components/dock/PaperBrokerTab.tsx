@@ -178,7 +178,14 @@ export const PaperBrokerTab: React.FC = () => {
     }
     setPrice(String(snapMarkPriceToVenueTick(broker.markPrice, broker.venue)))
     const upper = broker.ticker.toUpperCase()
-    if (upper.includes('VN30F') || upper.includes('VN301!')) {
+    const blindDrillContext = isBlindDrillMoneyContext(
+      isBlindUnrevealed,
+      broker.ticker,
+      broker.venue,
+    )
+    if (blindDrillContext) {
+      setQty('100')
+    } else if (upper.includes('VN30F') || upper.includes('VN301!')) {
       setQty('1')
     } else if (broker.boardLot === 100) {
       setQty('1000')
@@ -188,7 +195,7 @@ export const PaperBrokerTab: React.FC = () => {
       setQty('10')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [broker?.ticker, broker?.boardLot, broker?.venue, paperBrokerDraft?.nonce])
+  }, [broker?.ticker, broker?.boardLot, broker?.venue, paperBrokerDraft?.nonce, isBlindUnrevealed])
 
   useEffect(() => {
     if (!broker || broker.markPrice <= 0) return
@@ -295,6 +302,16 @@ export const PaperBrokerTab: React.FC = () => {
     Number.isFinite(numericPrice) &&
     (numericPrice > (broker?.vnBand?.ceiling ?? Infinity) || numericPrice < (broker?.vnBand?.floor ?? 0))
 
+  const fmtOrderTimestamp = (secs: number, baseIndex: number) =>
+    isBlindUnrevealed ? `Phiên #${Math.max(1, baseIndex + 1)} (🔒 Ẩn ngày)` : fmtTs(secs)
+  const fmtFifoBuyTimestamp = (buySecs: number, buyBaseIndex: number) =>
+    isBlindUnrevealed ? `Phiên #${Math.max(1, buyBaseIndex + 1)} (🔒 Ẩn ngày)` : fmtTs(buySecs)
+  const fmtFifoUnlockTimestamp = (unlockSecs: number, buyBaseIndex: number) =>
+    isBlindUnrevealed ? `Phiên #${Math.max(1, buyBaseIndex + 3)} (+2 phiên T+2)` : fmtTs(unlockSecs)
+  const displayOrderSymbol = isBlindUnrevealed
+    ? (replay?.blindDrill?.aliasCode ?? activePane.ticker)
+    : activePane.ticker
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (lotInvalid) {
@@ -323,7 +340,7 @@ export const PaperBrokerTab: React.FC = () => {
       setBrokerSnapshot(updated)
       pushToast(
         'success',
-        `Đã đặt lệnh ${side === 'BUY' ? 'MUA' : 'BÁN'} ${vnOrderType} ${numericQty.toLocaleString('en-US')} ${activePane.ticker}`,
+        `Đã đặt lệnh [Giả lập] ${side === 'BUY' ? 'MUA' : 'BÁN'} ${vnOrderType} ${numericQty.toLocaleString('en-US')} ${displayOrderSymbol}`,
       )
     } catch (err) {
       pushToast('error', String(err))
@@ -371,7 +388,7 @@ export const PaperBrokerTab: React.FC = () => {
       setBrokerSnapshot(updated)
       pushToast(
         'success',
-        `Đã đồng bộ sức mua Paper Trading theo Tiền mặt thật (${targetCash.toLocaleString('en-US')} ₫)`,
+        `Đã đồng bộ sức mua Paper Trading theo Tiền mặt danh mục (${targetCash.toLocaleString('en-US')} ₫)`,
       )
     } catch (err) {
       pushToast('error', String(err))
@@ -480,11 +497,21 @@ export const PaperBrokerTab: React.FC = () => {
         style={{ borderRight: '1px solid var(--tv-border)' }}
       >
         <div className="flex-1 min-h-0 overflow-y-auto tv-scroll space-y-1.5 pr-0.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <span className="font-bold text-[12px]">{activePane.ticker}</span>
+        <div className="flex items-center justify-between gap-1 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="font-bold text-[12px] truncate">{displayOrderSymbol}</span>
+            <span
+              data-testid="paper-broker-simulated-pill"
+              className="px-1.5 py-0 rounded text-[11px] font-bold shrink-0"
+              style={{
+                backgroundColor: 'var(--tv-accent-soft)',
+                color: 'var(--tv-accent-text)',
+              }}
+            >
+              {activePane.ticker.toUpperCase().includes('VN30F') ? '[Giả lập T+0]' : '[Giả lập T+2]'}
+            </span>
             {broker?.replayLinked && (
-              <span className="px-1.5 py-0 rounded text-[9.5px] font-bold bg-[#2962FF] text-white">
+              <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#2962FF] text-white shrink-0">
                 REPLAY
               </span>
             )}
@@ -492,7 +519,7 @@ export const PaperBrokerTab: React.FC = () => {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              className="tv-btn h-5 px-1.5 text-[10.5px] text-[#2962FF]"
+              className="tv-btn h-5 px-1.5 text-[11px] text-[#2962FF]"
               onClick={() =>
                 openTradePlanner({
                   ticker: activePane.ticker,
@@ -511,12 +538,13 @@ export const PaperBrokerTab: React.FC = () => {
             {realShield && realShield.navVnd > 0 && !broker?.replayLinked && (
               <button
                 type="button"
-                className="tv-btn h-5 px-1.5 text-[10.5px] text-[#089981]"
+                className="tv-btn h-5 px-1.5 text-[11px]"
+                style={{ color: 'var(--tv-up-text)' }}
                 onClick={() => void handleSyncRealCapital()}
-                title={`Đồng bộ Tiền mặt thật từ Doraemi (${Math.round(realShield.cashVnd).toLocaleString('en-US')} ₫ / NAV ${Math.round(realShield.navVnd).toLocaleString('en-US')} ₫)`}
+                title={`Đồng bộ Tiền mặt danh mục từ Doraemi (${Math.round(realShield.cashVnd).toLocaleString('en-US')} ₫ / NAV ${Math.round(realShield.navVnd).toLocaleString('en-US')} ₫)`}
               >
                 <Wallet className="w-3 h-3" />
-                <span>Vốn thật</span>
+                <span>Khớp vốn DM</span>
               </button>
             )}
             <button
@@ -580,14 +608,14 @@ export const PaperBrokerTab: React.FC = () => {
         {/* Quantity + LO/STOP Price side-by-side in 2 columns so submit button stays 100% visible */}
         <div className={`grid gap-1.5 ${needsExplicitPrice ? 'grid-cols-2' : 'grid-cols-1'}`}>
           <div className="space-y-0.5">
-            <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
-              <span>KL {lotStep === 100 ? '(Lô 100)' : ''}</span>
+            <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+              <span>KL {isBlindMoney ? '(100 = 10% NAV)' : lotStep === 100 ? '(Lô 100)' : ''}</span>
               <div className="flex gap-0.5">
-                {(lotStep === 100 ? [100, 500] : [1, 5]).map((step) => (
+                {(isBlindMoney ? [25, 100] : lotStep === 100 ? [100, 500] : [1, 5]).map((step) => (
                   <button
                     key={step}
                     type="button"
-                    className="px-1 rounded text-[9.5px] border-0 cursor-pointer"
+                    className="px-1 rounded text-[11px] border-0 cursor-pointer"
                     style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-text-primary)' }}
                     onClick={() => setQty(String((Number(qty) || 0) + step))}
                   >
@@ -776,7 +804,7 @@ export const PaperBrokerTab: React.FC = () => {
                 ? 'Chỉ số (Không đặt lệnh)'
                 : submitting
                   ? 'Đang gửi lệnh...'
-                  : `${side === 'BUY' ? 'Đặt Mua' : 'Đặt Bán'} ${vnOrderType} · ${Number.isFinite(numericQty) ? numericQty.toLocaleString('en-US') : 0}${isBlindMoney ? ' đv' : ''}`}
+                  : `${side === 'BUY' ? 'Đặt Mua' : 'Đặt Bán'} [Giả lập] ${vnOrderType} · ${Number.isFinite(numericQty) ? numericQty.toLocaleString('en-US') : 0}${isBlindMoney ? ' đv' : ''}`}
           </button>
         </div>
       </form>
@@ -790,7 +818,7 @@ export const PaperBrokerTab: React.FC = () => {
         >
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span>
-              <span style={{ color: 'var(--tv-text-secondary)' }}>Tài sản ròng: </span>
+              <span style={{ color: 'var(--tv-text-secondary)' }}>Vốn [Giả lập]: </span>
               <strong>{fmtMoney(broker?.metrics.equity ?? 0, isVnd)}</strong>
             </span>
             <span>
@@ -809,7 +837,7 @@ export const PaperBrokerTab: React.FC = () => {
                 {(broker?.fifoSummary.sellable_qty ?? 0).toLocaleString('en-US')}
               </strong>
               {(broker?.fifoSummary.locked_t2_qty ?? 0) > 0 && (
-                <span className="ml-1 text-[#FBC02D]">
+                <span className="ml-1" style={{ color: 'var(--tv-warn-text)' }}>
                   (Khóa: {broker!.fifoSummary.locked_t2_qty.toLocaleString('en-US')})
                 </span>
               )}
@@ -1040,7 +1068,7 @@ export const PaperBrokerTab: React.FC = () => {
                             {statusText}
                           </span>
                         </td>
-                        <td>{fmtTs(o.filled_timestamp ?? o.submitted_timestamp)}</td>
+                        <td>{fmtOrderTimestamp(o.filled_timestamp ?? o.submitted_timestamp, o.submitted_base_index)}</td>
                         <td>
                           {o.status === 'Pending' && (
                             <button
@@ -1106,11 +1134,11 @@ export const PaperBrokerTab: React.FC = () => {
                       return (
                         <tr key={lot.lot_id}>
                           <td>#{lot.lot_id}</td>
-                          <td>{fmtTs(lot.buy_timestamp)}</td>
+                          <td>{fmtFifoBuyTimestamp(lot.buy_timestamp, lot.buy_base_index)}</td>
                           <td>{lot.buy_price.toLocaleString('en-US')}</td>
                           <td>{lot.initial_qty.toLocaleString('en-US')}</td>
                           <td className="font-semibold">{lot.remaining_qty.toLocaleString('en-US')}</td>
-                          <td>{fmtTs(lot.sellable_at_timestamp)}</td>
+                          <td>{fmtFifoUnlockTimestamp(lot.sellable_at_timestamp, lot.buy_base_index)}</td>
                           <td>
                             <span
                               className="px-1.5 py-0.5 rounded text-[10px] font-bold"
@@ -1582,7 +1610,7 @@ export const PaperBrokerTab: React.FC = () => {
                                   </span>
                                 </td>
                                 <td>
-                                  @ {f.price.toLocaleString('en-US')} ({fmtTs(f.timestamp)})
+                                  @ {f.price.toLocaleString('en-US')} ({fmtOrderTimestamp(f.timestamp, f.base_index)})
                                 </td>
                                 <td style={{ color: pnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
                                   {fmtMoney(pnl, isVnd)}

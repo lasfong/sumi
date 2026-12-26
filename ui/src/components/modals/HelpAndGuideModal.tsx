@@ -256,8 +256,8 @@ export const HelpAndGuideModal: React.FC = () => {
               }}
               className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#089981] text-white border-0 cursor-pointer"
             >
-              <Compass className="w-3.5 h-3.5" />
-              <span>🧭 Về Hôm Nay</span>
+              <Compass className="w-3.5 h-3.5 shrink-0" />
+              <span>Về Hôm Nay</span>
             </button>
             <button
               type="button"
@@ -268,8 +268,8 @@ export const HelpAndGuideModal: React.FC = () => {
               }}
               className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
             >
-              <LineChart className="w-3.5 h-3.5" />
-              <span>📈 Mở Phân Tích &amp; Lọc Mã</span>
+              <LineChart className="w-3.5 h-3.5 shrink-0" />
+              <span>Mở Phân Tích &amp; Lọc Mã</span>
             </button>
             <button
               type="button"
@@ -285,8 +285,8 @@ export const HelpAndGuideModal: React.FC = () => {
                 color: 'var(--tv-accent-text)',
               }}
             >
-              <Bot className="w-3.5 h-3.5" />
-              <span>🤖 Nhờ Sumi AI Hướng Dẫn Từng Bước</span>
+              <Bot className="w-3.5 h-3.5 shrink-0" />
+              <span>Nhờ Sumi AI Hướng Dẫn Từng Bước</span>
             </button>
           </div>
         </div>

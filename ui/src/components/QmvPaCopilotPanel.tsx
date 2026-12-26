@@ -45,6 +45,38 @@ function fmtPrice(v: number | null | undefined, isBlind: boolean): string {
   return Math.round(v).toLocaleString('en-US')
 }
 
+function localizeVpaStateVi(raw: string | null | undefined): string {
+  if (!raw) return 'Trung tính'
+  const trimmed = raw.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === 'neutral') return 'Trung tính'
+  if (lower === 'bullish') return 'Tích cực'
+  if (lower === 'bearish') return 'Tiêu cực'
+  if (lower === 'climax') return 'Cao trào'
+  if (lower === 'dry_up' || lower === 'supply_dryup') return 'Tiết cung'
+  return trimmed
+    .replace(/\bneutral\b/gi, 'Trung tính')
+    .replace(/\bbullish\b/gi, 'Tích cực')
+    .replace(/\bbearish\b/gi, 'Tiêu cực')
+}
+
+function localizeCopilotSeverityVi(severity: string): string {
+  switch (severity) {
+    case 'HARD_VETO':
+      return 'Chặn mua'
+    case 'HIGH_RISK_DEJA_VU':
+      return 'Rủi ro cao'
+    case 'WARN':
+    case 'CAUTION':
+      return 'Lưu ý'
+    case 'CLEAN':
+    case 'PASS':
+      return 'An toàn'
+    default:
+      return severity
+  }
+}
+
 export const QmvPaCopilotPanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
@@ -53,8 +85,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
   const removeIndicatorFromActivePane = useWorkspaceStore((s) => s.removeIndicatorFromActivePane)
   const openTradePlanner = useWorkspaceStore((s) => s.openTradePlanner)
-  const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
-  const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
+  const openLabTool = useWorkspaceStore((s) => s.openLabTool)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
@@ -68,6 +99,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const [pretradeGuard, setPretradeGuard] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [dejaVuExpanded, setDejaVuExpanded] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [sealing, setSealing] = useState(false)
   const [unadjSyncedNonce, setUnadjSyncedNonce] = useState(0)
   const requestSeqRef = useRef(0)
@@ -90,6 +122,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
       const seq = ++requestSeqRef.current
       if (!opts?.silent || !hasDataRef.current) {
         setLoading(true)
+        setLoadError(null)
       }
       try {
         const res = await api.computeQmvPaCopilot(tk, activePane.interval, yumekoAsOf)
@@ -99,8 +132,10 @@ export const QmvPaCopilotPanel: React.FC = () => {
           lastEvalCloseRef.current = res.diagnosis.lastClose
         }
         setData(res)
+        setLoadError(null)
       } catch (err) {
         if (seq !== requestSeqRef.current) return
+        setLoadError(String(err))
         if (!opts?.silent) {
           pushToast('error', `Không thể tính QMV/PA Co-Pilot: ${String(err)}`)
         }
@@ -393,8 +428,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
         'success',
         `Đã niêm phong ${entry.ticker} (${entry.verdictKind}) vào Sổ Tiền Kiểm · SHA-256 ${entry.payloadSha256.slice(0, 10)}…`,
       )
-      setBottomDockOpen(true)
-      setBottomDockTab('scorecard')
+      openLabTool('scorecard')
     } catch (err) {
       pushToast('error', `Không thể niêm phong Sổ Tiền Kiểm: ${String(err)}`)
     } finally {
@@ -455,7 +489,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
           >
             <EyeOff className="w-3.5 h-3.5 text-[#2962FF] shrink-0 mt-0.5" />
             <span>
-              <strong>Khóa Cách Ly Luyện Mù:</strong> Chỉ tính toán nhân quả <code>≤ nến hiện tại</code> trên giá quy chuẩn <code>100.00</code>. Ẩn 100% mã thật, năm thật &amp; BCTC Yumeko.
+              <strong>Khóa Cách Ly Luyện Mù:</strong> Chỉ tính toán nhân quả <code>≤ nến hiện tại</code> trên giá quy chuẩn <code>100.00</code>. Ẩn 100% mã gốc, năm lịch sử &amp; BCTC Yumeko.
             </span>
           </div>
         )}
@@ -521,7 +555,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               title={data.blackboxWarningVi ?? 'Nguồn dữ liệu dòng tiền Hộp đen QMV / Sumi Native BB v4.1'}
             >
               {data.blackboxProvenance === 'qmv_real'
-                ? '🟢 QMV Thật (Yumeko)'
+                ? '🟢 QMV Gốc (Yumeko)'
                 : data.blackboxProvenance === 'sumi_native_bb_v41'
                   ? '⚡ Sumi Native BB v4.1 (Physical T+2)'
                   : data.blackboxProvenance === 'local_proxy_haircut50'
@@ -604,7 +638,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       }}
                     />
                     <span className="truncate">
-                      Deja-Vu {pretradeGuard.symbol} · {pretradeGuard.severity}
+                      Deja-Vu {pretradeGuard.symbol} · {localizeCopilotSeverityVi(pretradeGuard.severity)}
                       {quickTag ? ` · ${quickTag}` : ''}
                     </span>
                   </span>
@@ -614,10 +648,10 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         type="button"
                         onClick={() => void handleInspectPastLossOnChart(loss0)}
                         title="Xem vết xe đổ 2021–2026 trên biểu đồ"
-                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
                         style={{ color: 'var(--tv-accent-text)' }}
                       >
-                        🪞 Vết xe
+                        🥋 Vết xe đổ
                       </button>
                     )}
                     <button
@@ -828,13 +862,84 @@ export const QmvPaCopilotPanel: React.FC = () => {
               borderColor: 'var(--tv-border)',
               color: 'var(--tv-text-primary)',
             }}
-            title="Niêm phong phán quyết hiện tại (kể cả Hard Veto làm đối chứng) bằng chữ ký SHA-256 vào Sổ Tiền Kiểm Hàng Ngày"
+            title="Niêm phong phán quyết hiện tại (kể cả Chặn mua làm đối chứng) bằng chữ ký SHA-256 vào Sổ Tiền Kiểm Hàng Ngày"
           >
             <ShieldCheck className="w-3 h-3 text-[#089981] shrink-0" />
             <span>{sealing ? 'Đang niêm phong SHA-256...' : 'Niêm Phong Sổ Tiền Kiểm SHA-256'}</span>
           </button>
         )}
       </div>
+
+      {!isFormulaTicker && loading && !diag && (
+        <div
+          data-testid="copilot-loading-skeleton"
+          role="status"
+          aria-live="polite"
+          className="space-y-2"
+        >
+          <div
+            className="p-2.5 rounded space-y-2"
+            style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+          >
+            <div className="flex items-center gap-1.5 font-semibold text-[11px]" style={{ color: 'var(--tv-accent-text)' }}>
+              <RefreshCw className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none shrink-0" />
+              <span>Đang tính Phễu 2 Bước QMV × Medio × Nukida...</span>
+            </div>
+            <div className="space-y-1.5">
+              <div className="h-3 rounded w-4/5" style={{ backgroundColor: 'var(--tv-hover)' }} />
+              <div className="h-3 rounded w-3/5" style={{ backgroundColor: 'var(--tv-hover)' }} />
+            </div>
+          </div>
+          {[
+            'Câu 1 · Tầng 1 — Dòng tiền Hộp Đen & Ưu tiên Slot',
+            'Câu 2 · Tầng 2 — Cấu trúc Flip-Zone × VP60 × VPA',
+            'Hồ sơ Tính nết Cáo (Fox DNA) & Cổng CAND_K',
+          ].map((label) => (
+            <div
+              key={label}
+              className="p-2.5 rounded space-y-2"
+              style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+            >
+              <div className="text-[11px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
+                {label}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <div className="h-2.5 rounded" style={{ backgroundColor: 'var(--tv-hover)' }} />
+                <div className="h-2.5 rounded" style={{ backgroundColor: 'var(--tv-hover)' }} />
+                <div className="h-2.5 rounded w-3/4" style={{ backgroundColor: 'var(--tv-hover)' }} />
+                <div className="h-2.5 rounded w-2/3 justify-self-end" style={{ backgroundColor: 'var(--tv-hover)' }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {!isFormulaTicker && !loading && !diag && loadError && (
+        <div
+          data-testid="copilot-error-retry-card"
+          className="p-3 rounded space-y-2 text-[11px]"
+          style={{
+            backgroundColor: 'rgba(242, 54, 69, 0.1)',
+            border: '1px solid rgba(242, 54, 69, 0.45)',
+          }}
+        >
+          <div className="flex items-start gap-1.5 font-semibold" style={{ color: 'var(--tv-down-text)' }}>
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>Chưa tải được dữ liệu chẩn đoán Co-Pilot cho {activePane.ticker}</span>
+          </div>
+          <div className="leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
+            {loadError}
+          </div>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Thử lại ngay</span>
+          </button>
+        </div>
+      )}
 
       {diag && (
         <>
@@ -998,7 +1103,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         ? 'Breakout 2/3 ✓'
                         : diag.sumiV4TwoStep.vpaClimaxWarning
                           ? '⚠ Climax / Đỉnh'
-                          : diag.qmvVpa.vpaState}{' '}
+                          : localizeVpaStateVi(diag.qmvVpa.vpaState)}{' '}
                     · {diag.sumiV4TwoStep.vp60InLvnOrOpenAir ? 'LVN/OpenAir' : 'Trong VA'}
                   </span>
                 </div>
@@ -1138,7 +1243,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 {diag.paNukida.vpaSma5Confirmed ? '✓' : ''}
               </span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>Trạng thái VPA:</span>
-              <span className="text-right truncate">{diag.qmvVpa.vpaState}</span>
+              <span className="text-right truncate">{localizeVpaStateVi(diag.qmvVpa.vpaState)}</span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>Z50_Safe (T+ / Sóng):</span>
               <span className="text-right">
                 {diag.qmvBlackbox.z50SafeT05.toFixed(1)} / {diag.qmvBlackbox.z50SafeT20.toFixed(1)}

@@ -107,6 +107,7 @@ interface EquityCanvasProps {
   curve: AutonomousCurvePointDto[]
   scaleMode: 'vnd' | 'log'
   selectedCycle: string
+  theme: 'dark' | 'light'
   onSelectCycle: (cycle: string) => void
 }
 
@@ -114,6 +115,7 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
   curve,
   scaleMode,
   selectedCycle,
+  theme,
   onSelectCycle,
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null)
@@ -162,16 +164,17 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
     ctx.scale(dpr, dpr)
     ctx.clearRect(0, 0, size.w, size.h)
 
+    const isLight = theme === 'light'
     const compactH = size.h < 125
     const padL = 8
-    const padR = 46
-    const padT = compactH ? 12 : 18
-    const padB = compactH ? 6 : 14
+    const padR = 52
+    const padT = compactH ? 14 : 20
+    const padB = compactH ? 8 : 14
     const plotW = Math.max(20, size.w - padL - padR)
     const totalPlotH = Math.max(28, size.h - padT - padB)
-    const navH = Math.max(18, Math.floor(totalPlotH * 0.72))
+    const navH = Math.max(20, Math.floor(totalPlotH * 0.72))
     const ddTop = padT + navH + 3
-    const ddH = Math.max(8, totalPlotH - navH - 3)
+    const ddH = Math.max(10, totalPlotH - navH - 3)
 
     const n = curve.length
     const xAt = (i: number) => padL + (i / Math.max(1, n - 1)) * plotW
@@ -182,14 +185,26 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       const x2 = xAt(sp.endIdx)
       const isSel = selectedCycle === sp.cycleCode
       ctx.fillStyle = isSel
-        ? 'rgba(41, 98, 255, 0.14)'
-        : idx % 2 === 0
-          ? 'rgba(148, 163, 184, 0.03)'
-          : 'rgba(148, 163, 184, 0.07)'
+        ? isLight
+          ? 'rgba(29, 78, 216, 0.10)'
+          : 'rgba(41, 98, 255, 0.14)'
+        : isLight
+          ? idx % 2 === 0
+            ? 'rgba(100, 116, 139, 0.04)'
+            : 'rgba(100, 116, 139, 0.09)'
+          : idx % 2 === 0
+            ? 'rgba(148, 163, 184, 0.03)'
+            : 'rgba(148, 163, 184, 0.07)'
       ctx.fillRect(x1, padT, Math.max(1, x2 - x1), totalPlotH)
-      ctx.fillStyle = isSel ? '#60A5FA' : 'rgba(148, 163, 184, 0.72)'
-      ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif'
-      ctx.fillText(CYCLE_SHORT_LABELS[sp.cycleCode] ?? sp.cycleCode, x1 + 4, padT + 10)
+      ctx.fillStyle = isSel
+        ? isLight
+          ? '#1D4ED8'
+          : '#60A5FA'
+        : isLight
+          ? '#475569'
+          : '#CBD5E1'
+      ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif'
+      ctx.fillText(CYCLE_SHORT_LABELS[sp.cycleCode] ?? sp.cycleCode, x1 + 4, padT + 12)
     })
 
     // 2. Transform NAV values (`VND` linear or `Log`)
@@ -208,22 +223,23 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       if (pt.drawdownPct < minDd) minDd = pt.drawdownPct
     }
     const spanV = Math.max(1e-6, maxV - minV)
-    const yNav = (rawVnd: number) => padT + navH - ((valFn(rawVnd) - minV) / spanV) * (navH - 14)
+    const yNav = (rawVnd: number) =>
+      padT + navH - ((valFn(rawVnd) - minV) / spanV) * Math.max(8, navH - 16)
 
     // Gridlines & right axis labels
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)'
+    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.24)' : 'rgba(148, 163, 184, 0.16)'
     ctx.lineWidth = 1
     for (let g = 0; g <= 3; g++) {
-      const gy = padT + 12 + ((navH - 14) * g) / 3
+      const gy = padT + 16 + (Math.max(8, navH - 16) * g) / 3
       ctx.beginPath()
       ctx.moveTo(padL, gy)
       ctx.lineTo(padL + plotW, gy)
       ctx.stroke()
       const lv = maxV - (spanV * g) / 3
       const vndBil = scaleMode === 'log' ? Math.exp(lv) : lv
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.8)'
-      ctx.font = '500 9px ui-monospace, SFMono-Regular, monospace'
-      ctx.fillText(`${vndBil.toFixed(1)}B`, padL + plotW + 4, gy + 3)
+      ctx.fillStyle = isLight ? '#334155' : '#CBD5E1'
+      ctx.font = '500 11px ui-monospace, SFMono-Regular, monospace'
+      ctx.fillText(`${vndBil.toFixed(1)}B`, padL + plotW + 4, gy + 3.5)
     }
 
     // 3. VNINDEX benchmark curve
@@ -234,14 +250,14 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       if (i === 0) ctx.moveTo(x, y)
       else ctx.lineTo(x, y)
     }
-    ctx.strokeStyle = '#60A5FA'
-    ctx.lineWidth = 1.25
+    ctx.strokeStyle = isLight ? '#1D4ED8' : '#60A5FA'
+    ctx.lineWidth = 1.35
     ctx.stroke()
 
     // 4. Sumi NAV curve + subtle area gradient
     const grad = ctx.createLinearGradient(0, padT, 0, padT + navH)
-    grad.addColorStop(0, 'rgba(16, 185, 129, 0.26)')
-    grad.addColorStop(1, 'rgba(16, 185, 129, 0.01)')
+    grad.addColorStop(0, isLight ? 'rgba(4, 120, 87, 0.22)' : 'rgba(16, 185, 129, 0.26)')
+    grad.addColorStop(1, isLight ? 'rgba(4, 120, 87, 0.01)' : 'rgba(16, 185, 129, 0.01)')
     ctx.beginPath()
     ctx.moveTo(xAt(0), padT + navH)
     for (let i = 0; i < n; i++) {
@@ -259,8 +275,8 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       if (i === 0) ctx.moveTo(x, y)
       else ctx.lineTo(x, y)
     }
-    ctx.strokeStyle = '#10B981'
-    ctx.lineWidth = 1.85
+    ctx.strokeStyle = isLight ? '#047857' : '#10B981'
+    ctx.lineWidth = 1.9
     ctx.stroke()
 
     // 5. Underwater Drawdown % + Invested % sub-strip
@@ -273,7 +289,7 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
     }
     ctx.lineTo(xAt(n - 1), ddTop)
     ctx.closePath()
-    ctx.fillStyle = 'rgba(242, 54, 69, 0.25)'
+    ctx.fillStyle = isLight ? 'rgba(185, 28, 28, 0.20)' : 'rgba(242, 54, 69, 0.25)'
     ctx.fill()
 
     // Subtle Invested % exposure trace inside the sub-strip (`0%` bottom -> `100%` top)
@@ -285,19 +301,19 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       if (i === 0) ctx.moveTo(x, y)
       else ctx.lineTo(x, y)
     }
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.45)'
+    ctx.strokeStyle = isLight ? 'rgba(180, 83, 9, 0.55)' : 'rgba(251, 191, 36, 0.45)'
     ctx.lineWidth = 1
     ctx.stroke()
 
-    ctx.fillStyle = 'rgba(248, 113, 113, 0.85)'
-    ctx.font = '500 8.5px ui-monospace, SFMono-Regular, monospace'
-    ctx.fillText(`${minDd.toFixed(1)}%`, padL + plotW + 4, ddTop + ddH - 2)
+    ctx.fillStyle = isLight ? '#B91C1C' : '#F87171'
+    ctx.font = '500 11px ui-monospace, SFMono-Regular, monospace'
+    ctx.fillText(`${minDd.toFixed(1)}%`, padL + plotW + 4, ddTop + ddH - 1)
 
     // 6. Hover crosshair
     if (hoverIdx !== null && curve[hoverIdx]) {
       const hx = xAt(hoverIdx)
       const hy = yNav(curve[hoverIdx].sumiNavVnd)
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)'
+      ctx.strokeStyle = isLight ? 'rgba(180, 83, 9, 0.65)' : 'rgba(251, 191, 36, 0.55)'
       ctx.setLineDash([3, 3])
       ctx.beginPath()
       ctx.moveTo(hx, padT)
@@ -306,18 +322,18 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
       ctx.setLineDash([])
       ctx.beginPath()
       ctx.arc(hx, hy, 3.5, 0, Math.PI * 2)
-      ctx.fillStyle = '#FBBF24'
+      ctx.fillStyle = isLight ? '#B45309' : '#FBBF24'
       ctx.fill()
     }
 
     ctx.restore()
-  }, [curve, cycleSpans, hoverIdx, scaleMode, selectedCycle, size.h, size.w])
+  }, [curve, cycleSpans, hoverIdx, scaleMode, selectedCycle, size.h, size.w, theme])
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (curve.length < 2) return
     const rect = e.currentTarget.getBoundingClientRect()
     const padL = 8
-    const padR = 46
+    const padR = 52
     const plotW = Math.max(20, rect.width - padL - padR)
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW))
     setHoverIdx(Math.round(ratio * (curve.length - 1)))
@@ -332,25 +348,14 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
   const activePoint = hoverIdx !== null ? curve[hoverIdx] : curve[curve.length - 1]
 
   return (
-    <div
-      ref={wrapRef}
-      role="img"
-      aria-label="Biểu đồ đường cong NAV 16 năm, VNINDEX, sụt giảm và tỷ trọng cổ phiếu qua 5 chu kỳ"
-      className="relative w-full h-full min-h-[60px] select-none"
-    >
-      <canvas
-        ref={canvasRef}
-        onMouseMove={handleMouseMove}
-        onMouseLeave={() => setHoverIdx(null)}
-        onClick={handleClick}
-        className="block w-full h-full cursor-crosshair"
-      />
+    <div className="flex flex-col w-full h-full min-h-[82px] select-none">
       {activePoint && (
         <div
-          className="pointer-events-none absolute top-1 left-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-1.5 py-0.5 rounded text-[10px] tabular-nums"
+          data-testid="inspector-equity-kpi-header"
+          className="min-h-[22px] shrink-0 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 px-2 py-0.5 text-[11px] tabular-nums"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
-            border: '1px solid var(--tv-border)',
+            backgroundColor: 'var(--tv-bg-panel)',
+            borderBottom: '1px solid var(--tv-border)',
           }}
         >
           <span className="font-semibold">{activePoint.date}</span>
@@ -368,11 +373,26 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
           </span>
         </div>
       )}
+      <div
+        ref={wrapRef}
+        role="img"
+        aria-label="Biểu đồ đường cong NAV 16 năm, VNINDEX, sụt giảm và tỷ trọng cổ phiếu qua 5 chu kỳ"
+        className="relative flex-1 min-h-[60px] w-full"
+      >
+        <canvas
+          ref={canvasRef}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setHoverIdx(null)}
+          onClick={handleClick}
+          className="block w-full h-full cursor-crosshair"
+        />
+      </div>
     </div>
   )
 }
 
 export const AutonomousInspectorTab: React.FC = () => {
+  const theme = useWorkspaceStore((s) => s.theme)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const inspectedCampaign = useWorkspaceStore((s) => s.inspectedAutonomousCampaign)
   const inspectAutonomousJournalEntry = useWorkspaceStore((s) => s.inspectAutonomousJournalEntry)
@@ -828,7 +848,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               setCycleFilter('ALL')
               resetScrollPosition()
             }}
-            className="h-6 px-2 rounded text-[10.5px] font-semibold border cursor-pointer tabular-nums"
+            className="h-6 px-2 rounded text-[11px] font-semibold border cursor-pointer tabular-nums"
             style={{
               backgroundColor: cycleFilter === 'ALL' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
               borderColor: cycleFilter === 'ALL' ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -865,9 +885,11 @@ export const AutonomousInspectorTab: React.FC = () => {
             )
           })}
 
-          {bundle?.isRevalidatingLive && (
+          {(loading || runningLive || bundle?.isRevalidatingLive) && (
             <span
               data-testid="inspector-swr-revalidating-badge"
+              role="status"
+              aria-live="polite"
               className="inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] font-semibold"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 14%, transparent)',
@@ -875,13 +897,19 @@ export const AutonomousInspectorTab: React.FC = () => {
                 color: 'var(--tv-warn-text)',
               }}
               title={
-                bundle.latestStoreVnindexDate
+                bundle?.latestStoreVnindexDate
                   ? `Đang tính toán nền từ ${bundle.endDate} lên phiên EOD ${bundle.latestStoreVnindexDate}`
-                  : 'Đang tính toán nền theo nến EOD mới nhất'
+                  : 'Đang tính toán dữ liệu khảo nghiệm 16 năm theo nến EOD mới nhất'
               }
             >
               <RefreshCw className="w-3 h-3 animate-spin" />
-              <span>⚡ Đang cập nhật nền Tờ Lệnh Sáng T+1 theo nến EOD mới nhất...</span>
+              <span>
+                {runningLive
+                  ? '⚡ Đang tái chạy mô phỏng 16 năm...'
+                  : loading && !bundle?.isRevalidatingLive
+                    ? '⚡ Đang tính toán hồ sơ khảo nghiệm 16 năm...'
+                    : '⚡ Đang cập nhật nền Tờ Lệnh Sáng T+1 theo nến EOD mới nhất...'}
+              </span>
             </span>
           )}
         </div>
@@ -900,9 +928,9 @@ export const AutonomousInspectorTab: React.FC = () => {
                 setTickerQuery(e.target.value)
                 resetScrollPosition()
               }}
-              placeholder="Mã CP (FPT, BSR...)"
+              placeholder="Mã CP (FPT...)"
               aria-label="Tìm mã cổ phiếu trong nhật ký 16 năm"
-              className="h-6 w-28 pl-5 pr-1.5 rounded text-[11px] border"
+              className="h-6 w-32 pl-5 pr-1.5 rounded text-[11px] border"
               style={{
                 backgroundColor: 'var(--tv-bg-panel)',
                 borderColor: 'var(--tv-border)',
@@ -1147,13 +1175,13 @@ export const AutonomousInspectorTab: React.FC = () => {
           </button>
 
           <label
-            className="h-6 px-1.5 rounded text-[10px] font-medium border cursor-pointer flex items-center gap-1 select-none"
+            className="h-6 px-1.5 rounded text-[11px] font-medium border cursor-pointer flex items-center gap-1 select-none"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
               color: 'var(--tv-text-secondary)',
             }}
-            title="Tường minh cờ sử dụng chuỗi Hộp đen thật qmv_real từ Yumeko SQLite (tắt cờ để tái lập 100% thuần local_proxy OHLCV độc lập giữa mọi máy)"
+            title="Tường minh cờ sử dụng chuỗi Hộp đen gốc qmv_real từ Yumeko SQLite (tắt cờ để tái lập 100% thuần local_proxy OHLCV độc lập giữa mọi máy)"
           >
             <input
               type="checkbox"
@@ -1239,7 +1267,7 @@ export const AutonomousInspectorTab: React.FC = () => {
           )}
 
           {/* Curve Scale Switcher */}
-          <div className="flex items-center justify-between px-2.5 py-1 shrink-0 text-[10px]">
+          <div className="flex items-center justify-between px-2.5 py-1 shrink-0 text-[11px]">
             <span className="flex items-center gap-1" style={{ color: 'var(--tv-text-secondary)' }}>
               <BarChart3 className="w-3 h-3" />
               Đường cong NAV 16 năm &amp; Sụt giảm (bấm vùng chu kỳ để lọc)
@@ -1248,7 +1276,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setScaleMode('log')}
-                className="px-1.5 py-0.5 rounded border cursor-pointer text-[9.5px] font-semibold"
+                className="px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
                 style={{
                   backgroundColor: scaleMode === 'log' ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: scaleMode === 'log' ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -1260,7 +1288,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setScaleMode('vnd')}
-                className="px-1.5 py-0.5 rounded border cursor-pointer text-[9.5px] font-semibold"
+                className="px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
                 style={{
                   backgroundColor: scaleMode === 'vnd' ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: scaleMode === 'vnd' ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -1279,6 +1307,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                 curve={bundle.equityCurve}
                 scaleMode={scaleMode}
                 selectedCycle={cycleFilter}
+                theme={theme}
                 onSelectCycle={(c) => {
                   setCycleFilter(c)
                   resetScrollPosition()
@@ -1286,10 +1315,17 @@ export const AutonomousInspectorTab: React.FC = () => {
               />
             ) : (
               <div
-                className="w-full h-full flex items-center justify-center text-[11px]"
+                className="w-full h-full flex items-center justify-center gap-1.5 text-[11px]"
                 style={{ color: 'var(--tv-text-muted)' }}
               >
-                {loading ? 'Đang tải hồ sơ khảo nghiệm 16 năm...' : 'Chưa có dữ liệu đường cong vốn'}
+                {(loading || bundle?.isRevalidatingLive) && (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>
+                  {loading || bundle?.isRevalidatingLive
+                    ? 'Đang tải & tính toán hồ sơ khảo nghiệm 16 năm...'
+                    : 'Chưa có dữ liệu đường cong vốn'}
+                </span>
               </div>
             )}
           </div>
@@ -1479,10 +1515,10 @@ export const AutonomousInspectorTab: React.FC = () => {
                     value={capitalInputText}
                     onChange={(e) => handleCapitalInputChange(e.target.value)}
                     placeholder={`Theo NAV mẫu (${Math.round(bundle?.finalNavVnd ?? 8_245_778_217).toLocaleString('en-US')})`}
-                    className="h-6 w-44 px-2 rounded text-[11px] font-semibold border focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#10B981] focus-visible:outline-offset-1 tabular-nums"
+                    className="h-6 w-44 px-2 rounded text-[11px] font-semibold border focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--tv-up)] focus-visible:outline-offset-1 tabular-nums"
                     style={{
                       backgroundColor: 'var(--tv-bg-panel)',
-                      borderColor: userActualCapitalVnd ? '#10B981' : 'var(--tv-border)',
+                      borderColor: userActualCapitalVnd ? 'var(--tv-up)' : 'var(--tv-border)',
                       color: 'var(--tv-text-primary)',
                     }}
                   />
@@ -2141,7 +2177,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                       <th className="text-left py-1 px-1.5 w-14">9 Bóng</th>
                       <th className="text-right py-1 px-1.5 w-20">Giá gốc</th>
                       <th className="text-right py-1 px-1.5 w-20">SL gốc</th>
-                      <th className="text-right py-1 px-1.5 w-20">Lãi/Lỗ chốt</th>
+                      <th className="text-right py-1 px-1.5 w-28 whitespace-nowrap">Lãi/Lỗ chốt</th>
                       <th className="text-left py-1 px-2">Giải trình lý do vào / ra lệnh (bấm để nhảy biểu đồ)</th>
                     </tr>
                   </thead>
@@ -2202,7 +2238,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                             {fmtVndPrice(row.rawStopLossVnd)}
                           </td>
                           <td
-                            className="px-1.5 text-right font-semibold"
+                            className="px-1.5 text-right font-semibold whitespace-nowrap"
                             style={{
                               color:
                                 row.realizedPnlVnd === null

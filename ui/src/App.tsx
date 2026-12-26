@@ -11,7 +11,7 @@ import { LabWorkspacePanel } from './components/LabWorkspacePanel'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
 import { ReplayControlBar } from './components/ReplayControlBar'
 import { RightWidgetBar } from './components/RightWidgetBar'
-import { SumiAgentDrawer } from './components/SumiAgentDrawer'
+import { SumiAgentDrawer, SumiGlobalQuickAskStrip } from './components/SumiAgentDrawer'
 import { TopDownContextStrip } from './components/TopDownContextStrip'
 import { TopHeader } from './components/TopHeader'
 import { CommandPaletteModal } from './components/modals/CommandPaletteModal'
@@ -26,6 +26,7 @@ import { formatShortcut } from './utils/platform'
 import {
   isSyntheticFormulaTicker,
   resolveCanonicalPlanNoteTicker,
+  resolveEffectiveShowVnBands,
 } from './utils/vnMarket'
 
 export const App: React.FC = () => {
@@ -48,11 +49,11 @@ export const App: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const toasts = useWorkspaceStore((s) => s.toasts)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
+  const companionPreset = useWorkspaceStore((s) => s.companionPreset)
   const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const sumiAgentWidth = useWorkspaceStore((s) => s.sumiAgentWidth)
   const sumiAgentViewMode = useWorkspaceStore((s) => s.sumiAgentViewMode)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
-  const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const clampGeometryToViewport = useWorkspaceStore((s) => s.clampGeometryToViewport)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
@@ -94,12 +95,18 @@ export const App: React.FC = () => {
         if (st.sync.symbol && ev.payload?.ticker) {
           const cur = st.panes[0]?.ticker
           if (cur?.toUpperCase() !== ev.payload.ticker.toUpperCase()) {
-            const isVn =
-              ev.payload.ticker.startsWith('HOSE:') ||
-              ev.payload.ticker.startsWith('HNX:') ||
-              ev.payload.ticker.startsWith('UPCOM:')
+            const nextTicker = ev.payload.ticker
             useWorkspaceStore.setState((s) => ({
-              panes: s.panes.map((p) => ({ ...p, ticker: ev.payload.ticker, showVnBands: isVn })),
+              panes: s.panes.map((p) => ({
+                ...p,
+                ticker: nextTicker,
+                showVnBands: resolveEffectiveShowVnBands(
+                  p.interval,
+                  nextTicker,
+                  p.vnBandsMode,
+                  p.showVnBands,
+                ),
+              })),
             }))
           }
         }
@@ -218,9 +225,12 @@ export const App: React.FC = () => {
     }
   }, [activeWatchlistTickersKey, dataStatus?.offlineMode, applyLiveQuote])
 
-  // 2b. Background Watchlist Alerts, Routine Reminder Dispatcher & Post-ATC 15:10 1x/day Fill Sync (every 60s)
+  // 2b. Background Watchlist Alerts, Routine Reminder Dispatcher & Autonomous Post-ATC EOD/Backup Settle (+3.5s startup & 60s heartbeat)
   useEffect(() => {
     if (!api.isTauriRuntime()) return
+    const startupSettleTimer = window.setTimeout(() => {
+      void useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('startup')
+    }, 3_500)
     const timer = window.setInterval(() => {
       const st = useWorkspaceStore.getState()
       if (st.replay?.active) return
@@ -230,8 +240,12 @@ export const App: React.FC = () => {
       void st.refreshCompanionData(true).then(() => {
         void useWorkspaceStore.getState().maybeRunPostAtcPersonalFillSync()
       })
+      void st.maybeRunAutonomousPostAtcSettle('interval_60s')
     }, 60_000)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearTimeout(startupSettleTimer)
+      window.clearInterval(timer)
+    }
   }, [])
 
   // 1b. Clamp device-local splitter geometry on window resize & sync `--sumi-agent-open-w` CSS variable
@@ -486,22 +500,6 @@ export const App: React.FC = () => {
                     : `relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`
                 }
               >
-                {proZenMode && (
-                  <button
-                    type="button"
-                    data-testid="pro-zen-restore-pill"
-                    onClick={toggleZenChartMode}
-                    className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
-                    style={{
-                      backgroundColor: 'var(--tv-bg-elevated)',
-                      border: '1px solid var(--tv-accent)',
-                      color: 'var(--tv-text-primary)',
-                    }}
-                    title={`Thoát chế độ Zen Chart và khôi phục các thanh công cụ (${formatShortcut('Z', { alt: true })})`}
-                  >
-                    <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
-                  </button>
-                )}
                 {maximizedSlotId && gridLayout !== '1' && (
                   <button
                     type="button"
@@ -598,6 +596,14 @@ export const App: React.FC = () => {
         {/* Unified Full-Height Resizable Slide-Over Sumi AI Chat Box (`⌘J`, `Esc` / `[—]` to collapse) */}
         {!isDetachedWindow && <SumiAgentDrawer />}
       </div>
+
+      {/* Shared 40px Tier-1 Global Sumi AI Quick Ask Strip on `📈 Phân Tích`, `🧪 Luyện Tập & Lab`, and Companion Zen Chart */}
+      {!isDetachedWindow &&
+        !sumiAgentOpen &&
+        !proZenMode &&
+        !(uiMode === 'companion' && companionPreset !== 'zen_chart') && (
+          <SumiGlobalQuickAskStrip />
+        )}
 
       {/* Native <dialog> Modals */}
       <CommandPaletteModal />

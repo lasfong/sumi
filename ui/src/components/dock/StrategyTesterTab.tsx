@@ -122,7 +122,7 @@ const ARCHIVED_LEGACY_PRESETS: Array<{ key: StrategyPresetSlug; label: string }>
   { key: 'qmv_s1', label: 'Lưu trữ S1 QMV — Hỗ Trợ Cứng + Cạn Cung & Nổ Vol (KT01)' },
   {
     key: 'qmv_s2',
-    label: '⛔ Lưu trữ đối chứng S2 — Bắt Đáy Phân Kỳ (15y PIT CAGR -2.28% · Ngừng cấp vốn thật)',
+    label: '⛔ Lưu trữ đối chứng S2 — Bắt Đáy Phân Kỳ (15y PIT CAGR -2.28% · Ngừng sử dụng thực chiến)',
   },
   { key: 'qmv_s4', label: 'Lưu trữ S4 QMV — Đồng Pha Chu Kỳ Dòng Tiền T+ & Sóng (Proxy)' },
   { key: 'qmv_s5', label: 'Lưu trữ S5 QMV — Vượt Vùng Tắc Nghẽn & Đỉnh 50 Phiên' },
@@ -170,7 +170,7 @@ function EquityAndDrawdownChart({
   if (points.length < 2) {
     return (
       <div className="flex items-center justify-center h-full text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-        Nhấn "Backtest" để kiểm định nhân quả (HOSE ±7%, lô 100, T+2/T+3, phí 0.15% + thuế bán 0.10%) trên dữ liệu thật
+        Nhấn "Backtest" để kiểm định nhân quả (HOSE ±7%, lô 100, T+2/T+3, phí 0.15% + thuế bán 0.10%) trên dữ liệu lịch sử sàn VN
       </div>
     )
   }
@@ -455,6 +455,7 @@ export const StrategyTesterTab: React.FC = () => {
     if (!agentBacktestSync) return
     setPreset(agentBacktestSync.preset)
     setBtResult(agentBacktestSync.result)
+    setBtResultPreset(agentBacktestSync.preset)
     setView('overview')
   }, [agentBacktestSync])
 
@@ -521,6 +522,9 @@ export const StrategyTesterTab: React.FC = () => {
     'bt' | 'wfo' | 'mc' | 'pf' | 'sweep' | 'battle' | 'export' | 'ablation' | 'six_part' | 'deriv' | null
   >(null)
   const [btResult, setBtResult] = useState<StrategyBacktestResponse | null>(() => agentBacktestSync?.result ?? null)
+  const [btResultPreset, setBtResultPreset] = useState<StrategyPresetSlug | null>(
+    () => agentBacktestSync?.preset ?? null,
+  )
   const [wfoResult, setWfoResult] = useState<WalkForwardResponse | null>(null)
   const [mcResult, setMcResult] = useState<MonteCarloResponse | null>(null)
   const [sweepResult, setSweepResult] = useState<ParameterSweepResponseDto | null>(null)
@@ -672,8 +676,10 @@ export const StrategyTesterTab: React.FC = () => {
   const handleRunBacktest = async () => {
     setRunning('bt')
     try {
-      const res = await api.runStrategyBacktest(buildInput())
+      const input = buildInput()
+      const res = await api.runStrategyBacktest(input)
       setBtResult(res)
+      setBtResultPreset(input.preset)
       setBacktestOverlay({
         ticker: res.ticker,
         interval: res.interval,
@@ -870,7 +876,7 @@ export const StrategyTesterTab: React.FC = () => {
     <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
       {/* Row 1 (34px): Compact Strategy Selector + Run Backtest + Config & Playbook Popover + KPI Strip + HTML Export */}
       <div
-        className="h-[34px] flex items-center gap-1.5 px-2.5 shrink-0 flex-nowrap overflow-x-auto no-scrollbar"
+        className="h-[34px] flex items-center gap-1 px-2 shrink-0 flex-nowrap overflow-x-auto no-scrollbar"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
         <select
@@ -884,7 +890,7 @@ export const StrategyTesterTab: React.FC = () => {
               setTakeProfitPct('')
             }
           }}
-          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[270px] shrink-0"
+          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[185px] xl:max-w-[235px] 2xl:max-w-[270px] shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-input)',
             color: 'var(--tv-text-primary)',
@@ -919,7 +925,7 @@ export const StrategyTesterTab: React.FC = () => {
             aria-label="Chiều chiến lược"
             value={direction}
             onChange={(e) => setDirection(e.target.value as 'long' | 'short' | 'both')}
-            className="h-[24px] px-1.5 rounded text-[10.5px] shrink-0"
+            className="h-[24px] px-1 rounded text-[11px] shrink-0"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
               color: 'var(--tv-text-primary)',
@@ -936,7 +942,7 @@ export const StrategyTesterTab: React.FC = () => {
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunBacktest()}
-          className="h-[24px] flex items-center gap-1 px-2.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-2 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
         >
           <Play className="w-3 h-3 shrink-0" />
           <span>{running === 'bt' ? 'Đang chạy...' : 'Backtest'}</span>
@@ -947,7 +953,7 @@ export const StrategyTesterTab: React.FC = () => {
           type="button"
           aria-expanded={showConfigPopover}
           onClick={() => setShowConfigPopover((v) => !v)}
-          className="h-[24px] flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
           style={{
             backgroundColor: showConfigPopover ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
             borderColor: showConfigPopover ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -956,47 +962,76 @@ export const StrategyTesterTab: React.FC = () => {
           title="Mở bảng Cấu hình Tham số, Kỷ luật QMV, Pyramiding, Ngày kiểm định & Playbook WFO tối ưu"
         >
           <SlidersHorizontal className="w-3 h-3 shrink-0" />
-          <span>⚙ Cấu hình &amp; Playbook</span>
+          <span>
+            Cấu hình<span className="hidden 2xl:inline"> &amp; Playbook</span>
+          </span>
         </button>
 
         <button
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunPortfolio()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
           title="Chạy Backtest phân nhóm trên Rổ QMV30 / QMV60 / DT1-3 / Ngành"
         >
           <Briefcase className="w-3 h-3 shrink-0" />
-          <span>{running === 'pf' ? 'Nhóm...' : 'Phân nhóm QMV'}</span>
+          <span>
+            {running === 'pf' ? (
+              'Nhóm...'
+            ) : (
+              <>
+                <span className="2xl:hidden">Nhóm QMV</span>
+                <span className="hidden 2xl:inline">Phân nhóm QMV</span>
+              </>
+            )}
+          </span>
         </button>
         <button
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunWfo()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
           title="Walk-Forward 5-Fold Out-of-Sample chống Overfitting"
         >
           <BarChart3 className="w-3 h-3 shrink-0" />
-          <span>{running === 'wfo' ? 'WFO...' : 'WFO 5-Fold'}</span>
+          <span>
+            {running === 'wfo' ? (
+              'WFO...'
+            ) : (
+              <>
+                <span className="2xl:hidden">WFO</span>
+                <span className="hidden 2xl:inline">WFO 5-Fold</span>
+              </>
+            )}
+          </span>
         </button>
         <button
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunMc()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
           title="Monte Carlo 2,000 kịch bản đánh giá VaR95 / CVaR95"
         >
           <Dice5 className="w-3 h-3 shrink-0" />
-          <span>{running === 'mc' ? 'MC...' : 'Monte Carlo'}</span>
+          <span>
+            {running === 'mc' ? (
+              'MC...'
+            ) : (
+              <>
+                <span className="2xl:hidden">MC</span>
+                <span className="hidden 2xl:inline">Monte Carlo</span>
+              </>
+            )}
+          </span>
         </button>
         <button
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunSweep()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
           title="Quét lưới tham số tối ưu cho chiến lược đang chọn"
         >
@@ -1007,19 +1042,28 @@ export const StrategyTesterTab: React.FC = () => {
           type="button"
           disabled={running !== null}
           onClick={() => void handleRunBattle()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
           title="Đấu trường xếp hạng toàn bộ chiến lược QMV & Tham chiếu"
         >
           <Swords className="w-3 h-3 shrink-0" />
-          <span>{running === 'battle' ? 'Đấu...' : 'Đấu trường'}</span>
+          <span>
+            {running === 'battle' ? (
+              'Đấu...'
+            ) : (
+              <>
+                <span className="2xl:hidden">Đấu</span>
+                <span className="hidden 2xl:inline">Đấu trường</span>
+              </>
+            )}
+          </span>
         </button>
 
         {ts && (
-          <div className="flex items-center gap-2 text-[10.5px] tabular-nums shrink-0 whitespace-nowrap pl-1 ml-auto">
+          <div className="flex items-center gap-1.5 text-[11px] tabular-nums shrink-0 whitespace-nowrap pl-1 ml-auto">
             {ts.low_sample_warning && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold"
                 style={{ backgroundColor: 'rgba(251, 192, 45, 0.16)', color: 'var(--tv-warn-text)' }}
                 title="Cỡ mẫu ít (< 30 lệnh) — rủi ro nhiễu thống kê cao, nên kiểm định trên Phân nhóm QMV (Portfolio)"
               >
@@ -1031,7 +1075,17 @@ export const StrategyTesterTab: React.FC = () => {
               <button
                 type="button"
                 onClick={toggleBacktestOverlayVisible}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer shrink-0"
+                title={
+                  backtestOverlay.visible
+                    ? 'Ẩn điểm tín hiệu mua/bán trên biểu đồ nến'
+                    : 'Hiện điểm tín hiệu mua/bán trên biểu đồ nến'
+                }
+                aria-label={
+                  backtestOverlay.visible
+                    ? 'Ẩn tín hiệu nến Backtest'
+                    : 'Hiện tín hiệu nến Backtest'
+                }
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer shrink-0"
                 style={{
                   backgroundColor: backtestOverlay.visible ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: backtestOverlay.visible ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -1039,19 +1093,28 @@ export const StrategyTesterTab: React.FC = () => {
                 }}
               >
                 {backtestOverlay.visible ? <Eye className="w-2.5 h-2.5" /> : <EyeOff className="w-2.5 h-2.5" />}
-                <span>{backtestOverlay.visible ? 'Tín hiệu nến' : 'Đã ẩn'}</span>
+                <span>
+                  {backtestOverlay.visible ? (
+                    <>
+                      <span className="2xl:hidden">Nến</span>
+                      <span className="hidden 2xl:inline">Tín hiệu nến</span>
+                    </>
+                  ) : (
+                    'Đã ẩn'
+                  )}
+                </span>
               </button>
             )}
             <span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>LN: </span>
-              <strong style={{ color: ts.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+              <strong style={{ color: ts.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                 {ts.total_return_pct >= 0 ? '+' : ''}
                 {ts.total_return_pct.toFixed(1)}%
               </strong>
             </span>
             <span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>DD: </span>
-              <strong style={{ color: 'var(--tv-down)' }}>-{ts.max_drawdown_pct.toFixed(1)}%</strong>
+              <strong style={{ color: 'var(--tv-down-text)' }}>-{ts.max_drawdown_pct.toFixed(1)}%</strong>
             </span>
             <span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>SR: </span>
@@ -1063,8 +1126,8 @@ export const StrategyTesterTab: React.FC = () => {
             </span>
             {btResult?.robustness && (
               <span
-                className="px-1.5 py-0.5 rounded text-[9.5px] font-bold"
-                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+                className="px-1.5 py-0.5 rounded text-[11px] font-bold"
+                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
               >
                 {btResult.robustness}
               </span>
@@ -1076,28 +1139,62 @@ export const StrategyTesterTab: React.FC = () => {
           type="button"
           disabled={running !== null}
           onClick={() => void handleExportHtml()}
-          className={`h-[24px] flex items-center gap-1 px-1.5 rounded text-[10.5px] font-semibold border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap ${ts ? '' : 'ml-auto'}`}
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: '#089981' }}
+          className={`h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap ${ts ? '' : 'ml-auto'}`}
+          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-up-text)' }}
           title="Xuất báo cáo định lượng chuẩn HTML / In PDF (kèm biểu đồ SVG & RunManifest)"
+          aria-label="Xuất báo cáo Backtest ra HTML"
         >
           <Download className="w-3 h-3 shrink-0" />
-          <span>{running === 'export' ? 'Đang xuất...' : 'HTML'}</span>
+          <span>{running === 'export' ? 'Xuất...' : 'HTML'}</span>
         </button>
       </div>
+
+      {btResult &&
+        (((btResult as { preset?: StrategyPresetSlug }).preset ?? btResultPreset) !== null) &&
+        ((btResult as { preset?: StrategyPresetSlug }).preset ?? btResultPreset) !== preset && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="strategy-stale-preset-badge"
+          className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] font-semibold shrink-0"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 14%, transparent)',
+            borderBottom: '1px solid color-mix(in srgb, var(--tv-warn-text) 45%, var(--tv-border))',
+            color: 'var(--tv-warn-text)',
+          }}
+        >
+          <span>⚠ Đã đổi cấu hình — Bấm Backtest để cập nhật</span>
+          <button
+            type="button"
+            disabled={running !== null}
+            onClick={() => void handleRunBacktest()}
+            title="Chạy lại Backtest ngay cho chiến lược vừa chọn"
+            aria-label="Chạy lại Backtest ngay cho chiến lược vừa chọn"
+            className="px-2 py-0.5 rounded text-[11px] font-bold border cursor-pointer disabled:opacity-50 shrink-0"
+            style={{
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderColor: 'color-mix(in srgb, var(--tv-warn-text) 55%, var(--tv-border))',
+              color: 'var(--tv-warn-text)',
+            }}
+          >
+            Chạy Backtest ngay
+          </button>
+        </div>
+      )}
 
       {preset === 'qmv_s2' && (
         <div
           role="alert"
-          className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold shrink-0"
+          className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold shrink-0"
           style={{
             backgroundColor: 'rgba(242, 54, 69, 0.16)',
             borderBottom: '1px solid rgba(242, 54, 69, 0.5)',
-            color: '#F23645',
+            color: 'var(--tv-down-text)',
           }}
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>
-            ⛔ PRESET LƯU TRỮ ĐỐI CHỨNG (NGỪNG CẤP VỐN THẬT): Kiểm định PIT 15 năm (2010–2024) cho thấy S2 Bắt Đáy Phân Kỳ có CAGR -2.28% sau phí thuế. Chỉ giữ lại để đối chứng nghiên cứu lịch sử!
+            ⛔ PRESET LƯU TRỮ ĐỐI CHỨNG (NGỪNG SỬ DỤNG THỰC CHIẾN): Kiểm định PIT 15 năm (2010–2024) cho thấy S2 Bắt Đáy Phân Kỳ có CAGR -2.28% sau phí thuế. Chỉ giữ lại để đối chứng nghiên cứu lịch sử!
           </span>
         </div>
       )}
@@ -1268,7 +1365,7 @@ export const StrategyTesterTab: React.FC = () => {
                 borderColor: 'rgba(242, 54, 69, 0.5)',
                 color: '#F23645',
               }}
-              title="ĐỐI CHỨNG LƯU TRỮ (NGỪNG CẤP VỐN THẬT): 15y PIT CAGR -2.28% trên rổ không thiên lệch sống sót · Chỉ giữ đối chứng lịch sử"
+              title="ĐỐI CHỨNG LƯU TRỮ (NGỪNG SỬ DỤNG THỰC CHIẾN): 15y PIT CAGR -2.28% trên rổ không thiên lệch sống sót · Chỉ giữ đối chứng lịch sử"
             >
               ⛔ Đối chứng lưu trữ S2 (15y PIT CAGR -2.28%)
             </button>
@@ -2739,7 +2836,7 @@ export const StrategyTesterTab: React.FC = () => {
 
             {!portfolioResult ? (
               <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                Chọn Rổ QMV30, QMV60, Nhóm Dòng tiền (DT1/DT2/DT3) hoặc từng Ngành QMV để kiểm định chiến lược đa mã trên dữ liệu thật <code>sumi_market.db</code>.
+                Chọn Rổ QMV30, QMV60, Nhóm Dòng tiền (DT1/DT2/DT3) hoặc từng Ngành QMV để kiểm định chiến lược đa mã trên dữ liệu lịch sử sàn VN <code>sumi_market.db</code>.
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-2.5">

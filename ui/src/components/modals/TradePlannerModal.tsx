@@ -287,7 +287,7 @@ export function computeRealHoldingTrimPlanVi(
 
   return {
     tierKind: 'HOLD',
-    headlineVi: '🔵 Vị Thế Đang Nắm Giữ Trong Danh Mục Thật',
+    headlineVi: '🔵 Vị Thế Đang Nắm Giữ Trong Danh Mục',
     recommendedSellShares: 0,
     sellableQty,
     lockedT2Qty,
@@ -328,6 +328,7 @@ export const TradePlannerModal: React.FC = () => {
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const setBrokerSnapshot = useWorkspaceStore((s) => s.setBrokerSnapshot)
   const createNewAlert = useWorkspaceStore((s) => s.createNewAlert)
+  const upsertSymbolPlanNote = useWorkspaceStore((s) => s.upsertSymbolPlanNote)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
@@ -354,6 +355,8 @@ export const TradePlannerModal: React.FC = () => {
   const [stopLoss, setStopLoss] = useState('')
   const [targetPrice, setTargetPrice] = useState('')
   const [plan, setPlan] = useState<TradePlanResponseDto | null>(null)
+  const [computingPlan, setComputingPlan] = useState(false)
+  const [appliedTrimShares, setAppliedTrimShares] = useState<number | null>(null)
   const [dejaVuVerdict, setDejaVuVerdict] = useState<PreTradeDejaVuGuardVerdictDto | null>(null)
   const [dejaVuExpanded, setDejaVuExpanded] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -361,6 +364,7 @@ export const TradePlannerModal: React.FC = () => {
 
   useEffect(() => {
     setDejaVuExpanded(false)
+    setAppliedTrimShares(null)
   }, [open, ticker])
 
   const quoteLastPrice = quotesMap[ticker]?.lastPrice ?? null
@@ -483,7 +487,10 @@ export const TradePlannerModal: React.FC = () => {
   // Recompute plan via `sumi-core::journal::compute_trade_plan` whenever inputs change
   // (`cash >= 0` is allowed so `cash === 0` NEVER blanks out the 1-Slot Net R:R & Breakeven table!)
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setComputingPlan(false)
+      return
+    }
     const eq = Number(equity)
     const cash = Number(availableCash)
     const rPct = Number(riskPct)
@@ -496,6 +503,7 @@ export const TradePlannerModal: React.FC = () => {
       !Number.isFinite(cash) ||
       cash < 0
     ) {
+      setComputingPlan(false)
       setPlan(null)
       return
     }
@@ -525,6 +533,7 @@ export const TradePlannerModal: React.FC = () => {
           : null
 
     let cancelled = false
+    setComputingPlan(true)
     const timer = window.setTimeout(() => {
       void api
         .computeTradePlan({
@@ -547,12 +556,14 @@ export const TradePlannerModal: React.FC = () => {
           if (!cancelled) {
             setPlan(res)
             setErrorMsg(null)
+            setComputingPlan(false)
           }
         })
         .catch((err) => {
           if (!cancelled) {
             setPlan(null)
             setErrorMsg(String(err))
+            setComputingPlan(false)
           }
         })
     }, 120)
@@ -663,18 +674,28 @@ export const TradePlannerModal: React.FC = () => {
           realShield.maxSymbolAllocationPct,
         )
       : null
+  const isTrimSellTicketActive = Boolean(
+    !isBlindUnrevealed &&
+      activeRealHolding &&
+      appliedTrimShares !== null &&
+      appliedTrimShares > 0,
+  )
   const isAveragingDownLosingHolding = Boolean(
     !isBlindUnrevealed &&
+      !isTrimSellTicketActive &&
       side === 'LONG' &&
       activeRealHolding &&
       (activeRealHolding.unrealizedPnlPct < -0.5 ||
         realHoldingTrimTicket?.tierKind === 'BREACH_SL'),
   )
   const activeDejaVu: PreTradeDejaVuGuardVerdictDto | null = (() => {
+    if (isTrimSellTicketActive) {
+      return null
+    }
     if (!isAveragingDownLosingHolding || !activeRealHolding) {
       return rawDejaVu
     }
-    const avgDownWarningVi = `Vị thế thật \`${activeRealHolding.symbol}\` đang ở trạng thái ${activeRealHolding.unrealizedPnlPct.toFixed(1)}%${realHoldingTrimTicket?.tierKind === 'BREACH_SL' ? ' (đã vi phạm SL Keylevel)' : ''} — CẤM mua nhồi bình quân giá xuống (Cưa chân bàn)!`
+    const avgDownWarningVi = `Vị thế đang nắm \`${activeRealHolding.symbol}\` đang ở trạng thái ${activeRealHolding.unrealizedPnlPct.toFixed(1)}%${realHoldingTrimTicket?.tierKind === 'BREACH_SL' ? ' (đã vi phạm SL Keylevel)' : ''} — CẤM mua nhồi bình quân giá xuống (Cưa chân bàn)!`
     if (!rawDejaVu) {
       return {
         symbol: activeRealHolding.symbol,
@@ -750,16 +771,90 @@ export const TradePlannerModal: React.FC = () => {
   const numericEq = Math.max(0, Number(equity) || 0)
   const numericMaxPosPct = Math.max(0, Number(maxPosPct) || 12.5)
   const slotTargetNotional = numericEq * (numericMaxPosPct / 100)
-  const requiredCashNow = activePlan?.marginRequired ?? slotTargetNotional
-  const cashShortfallVnd = activePlan ? Math.max(0, activePlan.marginRequired - numericCash) : Math.max(0, slotTargetNotional - numericCash)
+  const awaitingMarginOrPlan = !activePlan && !errorMsg && (computingPlan || isVn30Futures)
+  const requiredCashNow = isTrimSellTicketActive
+    ? 0
+    : activePlan
+      ? activePlan.marginRequired
+      : awaitingMarginOrPlan
+        ? 0
+        : slotTargetNotional
+  const cashShortfallVnd = isTrimSellTicketActive
+    ? 0
+    : activePlan
+      ? Math.max(0, activePlan.marginRequired - numericCash)
+      : awaitingMarginOrPlan
+        ? 0
+        : Math.max(0, slotTargetNotional - numericCash)
   const cashCappedBelowTargetSlot =
-    !allowSimulatedOverCash && numericCash > 0 && numericCash + 1 < slotTargetNotional
+    !isTrimSellTicketActive &&
+    !awaitingMarginOrPlan &&
+    !isVn30Futures &&
+    !allowSimulatedOverCash &&
+    numericCash > 0 &&
+    numericCash + 1 < slotTargetNotional
   const cashCoveragePct =
     requiredCashNow > 0 ? Math.min(100, Math.max(0, (numericCash / requiredCashNow) * 100)) : 100
   const sendBlockedByCashShortfall =
-    !replay?.active && !allowSimulatedOverCash && cashShortfallVnd > 0
+    !isTrimSellTicketActive &&
+    !awaitingMarginOrPlan &&
+    Boolean(activePlan) &&
+    !replay?.active &&
+    !allowSimulatedOverCash &&
+    cashShortfallVnd > 0
   const sendBlockedByAveragingDownVeto =
-    !replay?.active && !allowSimulatedOverCash && isAveragingDownLosingHolding
+    !isTrimSellTicketActive &&
+    !replay?.active &&
+    !allowSimulatedOverCash &&
+    isAveragingDownLosingHolding
+
+  const handleApplyTrimSellTicket = (sellShares: number) => {
+    if (!activeRealHolding || sellShares <= 0) return
+    setAppliedTrimShares(sellShares)
+    const refPx =
+      activeRealHolding.marketPriceVnd > 0
+        ? snapPriceToVenueTick(ticker, activeRealHolding.marketPriceVnd)
+        : Number(entryPrice) || 0
+    if (refPx > 0) {
+      setEntryPrice(String(refPx))
+    }
+  }
+
+  const handleConfirmTrimSellTicket = () => {
+    if (!activeRealHolding || !appliedTrimShares || appliedTrimShares <= 0) return
+    const rawPx = Number(entryPrice) || activeRealHolding.marketPriceVnd || 0
+    const snappedPx = rawPx > 0 ? snapPriceToVenueTick(ticker, rawPx) : 0
+    const slPx =
+      activeRealHolding.stopLossKeylevelVnd && activeRealHolding.stopLossKeylevelVnd > 0
+        ? activeRealHolding.stopLossKeylevelVnd
+        : null
+    upsertSymbolPlanNote({
+      ticker,
+      stance: 'TRIM_WATCH',
+      triggerPriceVnd: snappedPx > 0 ? snappedPx : null,
+      stopLossVnd: slPx,
+      targetPriceVnd: null,
+      noteVi: `Bán hạ ${appliedTrimShares.toLocaleString('en-US')} CP (${realHoldingTrimTicket?.tierKind === 'BREACH_SL' ? 'Gãy SL Keylevel' : realHoldingTrimTicket?.tierKind === 'OVERWEIGHT_TRIM' ? 'Hạ tỷ trọng vượt trần 20%' : 'Khóa lãi 50%'})`,
+    })
+    if (snappedPx > 0) {
+      useWorkspaceStore.setState({
+        paperBrokerDraft: {
+          nonce: Date.now(),
+          ticker,
+          side: 'SELL',
+          quantity: appliedTrimShares,
+          price: snappedPx,
+          stopLoss: null,
+          takeProfit: null,
+        },
+      })
+    }
+    pushToast(
+      'success',
+      `✂️ Đã ghim phiếu bán hạ ${appliedTrimShares.toLocaleString('en-US')} CP ${activeRealHolding.symbol}${snappedPx > 0 ? ` @ ${snappedPx.toLocaleString('en-US')}đ` : ''} lên biểu đồ & nạp sẵn vào Sổ Tập!`,
+    )
+    closeTradePlanner()
+  }
 
   const handleSendToPaperBroker = async () => {
     if (
@@ -857,7 +952,7 @@ export const TradePlannerModal: React.FC = () => {
     <dialog
       ref={dialogRef}
       className="tv-dialog"
-      style={{ maxWidth: 'min(94vw, 640px)' }}
+      style={{ maxWidth: 'min(94vw, 640px)', maxHeight: 'min(90vh, 710px)' }}
       aria-labelledby="trade-planner-title"
       onCancel={(e) => {
         e.preventDefault()
@@ -933,7 +1028,7 @@ export const TradePlannerModal: React.FC = () => {
                 ? 'Hợp đồng tương lai VN30 · Hệ số nhân: 100,000 ₫/điểm · Bước giá 0.1 điểm · Thanh toán & Ký quỹ T+0'
                 : isBlindMoney
                   ? 'Chế độ Luyện Mù Dojo · Đơn vị trung tính (Điểm / đv) · Tính Net R:R chuẩn kỷ luật QMV'
-                  : 'Chuẩn 1 Full Slot = 12.5% NAV · Lô chẵn 100 CP · Trừ phí/thuế/trượt giá T+2.5 và đối chiếu Tiền mặt thật'}
+                  : 'Chuẩn 1 Full Slot = 12.5% NAV · Lô chẵn 100 CP · Trừ phí/thuế/trượt giá T+2.5 và đối chiếu Tiền mặt khả dụng'}
             </div>
           </div>
         </div>
@@ -1106,7 +1201,7 @@ export const TradePlannerModal: React.FC = () => {
             <span className="inline-flex items-center gap-1.5">
               <Wallet className="w-3.5 h-3.5" style={{ color: 'var(--tv-accent-text)' }} />
               <span>
-                Đã nạp Danh mục thật: <strong>NAV {fmtMoney(realShield.navVnd, true)}</strong> · Tiền mặt{' '}
+                Đã nạp Danh mục: <strong>NAV {fmtMoney(realShield.navVnd, true)}</strong> · Tiền mặt{' '}
                 <strong>{fmtMoney(realShield.cashVnd, true)}</strong> ({realShield.cashRatioPct.toFixed(1)}%) · Trần{' '}
                 <strong>{Math.round(realShield.maxSymbolAllocationPct)}%</strong>/mã
               </span>
@@ -1116,13 +1211,14 @@ export const TradePlannerModal: React.FC = () => {
               className="tv-btn h-6 px-2 text-[11px]"
               style={{ color: 'var(--tv-accent-text)' }}
               onClick={() => {
+                setAppliedTrimShares(null)
                 setEquity(String(Math.round(realShield.navVnd)))
                 setAvailableCash(String(Math.round(Math.max(realShield.cashVnd, 0))))
                 setAllowSimulatedOverCash(false)
                 setMaxPosPct('12.5')
               }}
             >
-              Áp lại vốn thật (1 Slot 12.5%)
+              Áp vốn danh mục (1 Slot 12.5%)
             </button>
           </div>
         )}
@@ -1185,6 +1281,41 @@ export const TradePlannerModal: React.FC = () => {
                   (Thu về ~{fmtMoney(realHoldingTrimTicket.estimatedProceedsVnd, true)} · Tỷ trọng sau hạ:{' '}
                   {realHoldingTrimTicket.targetWeightPctAfterTrim.toFixed(1)}% NAV)
                 </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isTrimSellTicketActive ? (
+                    <button
+                      type="button"
+                      data-testid="trade-planner-cancel-trim-btn"
+                      onClick={() => setAppliedTrimShares(null)}
+                      className="px-2 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
+                      style={{
+                        borderColor: 'var(--tv-border)',
+                        color: 'var(--tv-text-secondary)',
+                      }}
+                    >
+                      Quay về tính lệnh Mua
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-testid="trade-planner-apply-trim-btn"
+                    onClick={() =>
+                      handleApplyTrimSellTicket(realHoldingTrimTicket.recommendedSellShares)
+                    }
+                    className="px-2.5 py-0.5 rounded text-[11px] font-bold text-white border-0 cursor-pointer shrink-0"
+                    style={{
+                      backgroundColor:
+                        realHoldingTrimTicket.tierKind === 'PROFIT_LOCK'
+                          ? '#047857'
+                          : '#C81E1E',
+                    }}
+                    title={`Chuyển phiếu sang chế độ Bán hạ ${realHoldingTrimTicket.recommendedSellShares.toLocaleString('en-US')} CP khả dụng`}
+                  >
+                    {isTrimSellTicketActive
+                      ? `✓ Đang áp bán hạ ${appliedTrimShares?.toLocaleString('en-US')} CP`
+                      : `Áp khối lượng bán hạ ${realHoldingTrimTicket.recommendedSellShares.toLocaleString('en-US')} CP`}
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1196,7 +1327,10 @@ export const TradePlannerModal: React.FC = () => {
             <span style={{ color: 'var(--tv-text-secondary)' }}>Chiều vị thế</span>
             <select
               value={side}
-              onChange={(e) => setSide(e.target.value as 'LONG' | 'SHORT')}
+              onChange={(e) => {
+                setAppliedTrimShares(null)
+                setSide(e.target.value as 'LONG' | 'SHORT')
+              }}
               className="w-full px-2 py-1 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
@@ -1307,17 +1441,23 @@ export const TradePlannerModal: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
               Tiền mặt khả dụng: <strong>{fmtMoney(numericCash)}</strong> / Cần giải ngân:{' '}
-              <strong>{fmtMoney(requiredCashNow)}</strong>
+              <strong>
+                {isTrimSellTicketActive
+                  ? `0 ₫ (Bán thu về ~${fmtMoney((Number(entryPrice) || activeRealHolding?.marketPriceVnd || 0) * (appliedTrimShares ?? 0), true)})`
+                  : awaitingMarginOrPlan
+                    ? 'Đang tính ký quỹ...'
+                    : fmtMoney(requiredCashNow)}
+              </strong>
               {cashShortfallVnd > 0 && (
                 <span style={{ color: 'var(--tv-warn-text)' }}>
                   {' '}
-                  · Thiếu hụt <strong>{fmtMoney(cashShortfallVnd)}</strong> — cần hạ tỷ trọng mã cũ trước khi mua tiền thật
+                  · Thiếu hụt <strong>{fmtMoney(cashShortfallVnd)}</strong> — cần hạ tỷ trọng mã cũ trước khi giải ngân mới
                 </span>
               )}
               {cashShortfallVnd <= 0 && cashCappedBelowTargetSlot && (
                 <span style={{ color: 'var(--tv-warn-text)' }}>
                   {' '}
-                  · Đang kẹp khối lượng theo tiền mặt thật (1 Slot {maxPosPct}% = {fmtMoney(slotTargetNotional)})
+                  · Đang giới hạn khối lượng theo tiền mặt khả dụng (1 Slot {maxPosPct}% = {fmtMoney(slotTargetNotional)})
                 </span>
               )}
             </span>
@@ -1565,45 +1705,65 @@ export const TradePlannerModal: React.FC = () => {
         <button type="button" className="tv-btn px-3 py-1.5 text-[12px]" onClick={closeTradePlanner}>
           Đóng
         </button>
-        <button
-          type="button"
-          disabled={
-            !activePlan ||
-            activePlan.plannedQuantity <= 0 ||
-            activePlan.netRMultiple <= 1 ||
-            submitting ||
-            sendBlockedByCashShortfall ||
-            sendBlockedByAveragingDownVeto
-          }
-          onClick={() => void handleSendToPaperBroker()}
-          title={
-            sendBlockedByAveragingDownVeto
-              ? 'HARD_VETO [M03]: Vị thế thật đang lỗ / gãy SL — hệ thống khóa mua nhồi bình quân giá xuống!'
-              : sendBlockedByCashShortfall
-                ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
-                : undefined
-          }
-          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold text-white border-0 cursor-pointer disabled:cursor-not-allowed ${
-            sendBlockedByAveragingDownVeto
-              ? 'bg-[#B91C1C] disabled:opacity-85'
-              : sendBlockedByCashShortfall
-                ? 'bg-[#B45309] disabled:opacity-85'
-                : 'bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-50'
-          }`}
-        >
-          <Send className="w-3.5 h-3.5" />
-          <span>
-            {submitting
-              ? 'Đang gửi...'
-              : sendBlockedByAveragingDownVeto
-                ? '⛔ Khóa Mua Nhồi [M03] (Mã Đang Lỗ / Gãy SL)'
+        {isTrimSellTicketActive ? (
+          <button
+            type="button"
+            data-testid="trade-planner-confirm-trim-btn"
+            onClick={handleConfirmTrimSellTicket}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold text-white border-0 cursor-pointer bg-[#C81E1E] hover:opacity-95"
+          >
+            <Send className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Ghim &amp; Nạp Phiếu Bán Hạ {appliedTrimShares?.toLocaleString('en-US')} CP
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={
+              !activePlan ||
+              activePlan.plannedQuantity <= 0 ||
+              activePlan.netRMultiple <= 1 ||
+              submitting ||
+              sendBlockedByCashShortfall ||
+              sendBlockedByAveragingDownVeto
+            }
+            onClick={() => void handleSendToPaperBroker()}
+            title={
+              sendBlockedByAveragingDownVeto
+                ? 'HARD_VETO [M03]: Vị thế đang nắm đang lỗ / gãy SL — hệ thống khóa mua nhồi bình quân giá xuống!'
                 : sendBlockedByCashShortfall
-                  ? '⛔ Thiếu Tiền Mặt Khả Dụng'
-                  : isVn30Futures
-                    ? 'Gửi Lệnh Hợp Đồng T+0 + SL/TP'
-                    : 'Gửi Lệnh LO Chuẩn 1 Slot + SL/TP'}
-          </span>
-        </button>
+                  ? 'Thiếu tiền mặt khả dụng — bật "Mô phỏng Paper / Cơ cấu đảo mã" nếu muốn mô phỏng lệnh trên Sổ Paper'
+                  : undefined
+            }
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-[12px] font-semibold text-white border-0 cursor-pointer disabled:cursor-not-allowed ${
+              sendBlockedByAveragingDownVeto
+                ? 'bg-[#B91C1C] disabled:opacity-85'
+                : sendBlockedByCashShortfall
+                  ? 'bg-[#B45309] disabled:opacity-85'
+                  : 'bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-50'
+            }`}
+          >
+            {sendBlockedByAveragingDownVeto || sendBlockedByCashShortfall ? (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Send className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>
+              {submitting
+                ? 'Đang gửi...'
+                : awaitingMarginOrPlan
+                  ? 'Đang tính khối lượng & ký quỹ...'
+                  : sendBlockedByAveragingDownVeto
+                    ? 'Khóa Mua Nhồi [M03] (Mã Đang Lỗ / Gãy SL)'
+                    : sendBlockedByCashShortfall
+                      ? 'Thiếu Tiền Mặt Khả Dụng'
+                      : isVn30Futures
+                        ? 'Gửi Lệnh Hợp Đồng T+0 + SL/TP'
+                        : 'Gửi Lệnh LO Chuẩn 1 Slot + SL/TP'}
+            </span>
+          </button>
+        )}
       </div>
     </dialog>
   )

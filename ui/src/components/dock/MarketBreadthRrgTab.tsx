@@ -1,8 +1,29 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Grid2x2, RefreshCw, Compass } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { MarketBreadthRrgResponse, RrgQuadrant, SymbolBreadthRotation } from '../../types/market'
+
+const QUAD_LABELS_VI: Record<RrgQuadrant, string> = {
+  Leading: 'Dẫn dắt',
+  Weakening: 'Suy yếu',
+  Lagging: 'Tụt hậu',
+  Improving: 'Cải thiện',
+}
+
+const QMV_11_SECTORS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: 'BANKING', label: 'Ngân hàng' },
+  { code: 'BROKERAGE', label: 'Chứng khoán' },
+  { code: 'REAL_ESTATE', label: 'BĐS Dân cư' },
+  { code: 'CONSTRUCTION_STEEL', label: 'XD & VLXD / Thép' },
+  { code: 'RETAIL', label: 'Bán lẻ' },
+  { code: 'TECH_TELECOM', label: 'Công nghệ & Viễn thông' },
+  { code: 'INDUSTRIAL_LOGISTICS', label: 'KCN & Cảng / Logistics' },
+  { code: 'OIL_GAS_CHEM', label: 'Dầu khí & Hóa chất' },
+  { code: 'CONSUMER_FNB', label: 'Thực phẩm & Thủy sản (F&B)' },
+  { code: 'UTILITIES_DEFENSIVE', label: 'Điện / Nước / Bảo hiểm / Dược' },
+  { code: 'OTHER_CYCLICAL', label: 'Sản xuất & Chu kỳ khác' },
+]
 
 const SCOPES = [
   { id: 'PIT_DT1_DT2', label: '★ PIT DT1+DT2' },
@@ -236,21 +257,39 @@ const RrgScatterPlot: React.FC<{
   tallMode?: boolean
   onSelectSymbol: (ticker: string) => void
 }> = ({ rotations, selectedQuad, theme, tallMode = false, onSelectSymbol }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [cardSize, setCardSize] = useState<{ w: number; h: number }>(() => ({
+    w: 560,
+    h: tallMode ? 480 : 260,
+  }))
   const [hovered, setHovered] = useState<SymbolBreadthRotation | null>(null)
   const quadColors = resolveRrgQuadrantColors(theme)
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      if (rect && rect.width > 100 && rect.height > 100) {
+        setCardSize({ w: Math.round(rect.width), h: Math.round(rect.height) })
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   const visible = useMemo(() => {
     const filtered =
       selectedQuad === 'ALL' ? rotations : rotations.filter((r) => r.quadrant === selectedQuad)
-    // Show top 48 by traded value so chart stays crisp & readable
+    // Show top 60 by traded value; 1:1 CSS-pixel viewBox culls overlapping labels cleanly
     return [...filtered]
       .sort((a, b) => b.traded_value - a.traded_value)
-      .slice(0, 48)
+      .slice(0, 60)
   }, [rotations, selectedQuad])
 
-  const W = 520
-  const H = tallMode ? 480 : 220
-  const pad = 26
+  const W = Math.max(260, cardSize.w)
+  const H = Math.max(190, cardSize.h)
+  const pad = 28
 
   const { minX, maxX, minY, maxY } = useMemo(() => {
     let xLo = 96
@@ -288,39 +327,41 @@ const RrgScatterPlot: React.FC<{
     return computeRrgLabelPlacements(pts, hovered?.instrument_id ?? null, {
       minX: pad,
       maxX: W - pad,
-      minY: pad + 12,
-      maxY: H - pad - 12,
+      minY: pad + 14,
+      maxY: H - pad - 14,
     })
-  }, [visible, hovered?.instrument_id, minX, maxX, minY, maxY, H])
+  }, [visible, hovered?.instrument_id, minX, maxX, minY, maxY, W, H])
 
   return (
     <div
-      className="relative rounded overflow-hidden h-full min-h-[180px]"
+      ref={containerRef}
+      data-testid="rrg-scatter-card"
+      className="relative rounded overflow-hidden h-full min-h-[190px]"
       style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
     >
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-full">
+      <svg viewBox={`0 0 ${W} ${H}`} className="block w-full h-full">
         {/* 4 Quadrant tinted backgrounds */}
-        <rect x={cx} y={pad} width={W - pad - cx} height={cy - pad} fill="rgba(8, 153, 129, 0.08)" />
-        <rect x={cx} y={cy} width={W - pad - cx} height={H - pad - cy} fill="rgba(251, 192, 45, 0.07)" />
-        <rect x={pad} y={cy} width={cx - pad} height={H - pad - cy} fill="rgba(242, 54, 69, 0.08)" />
-        <rect x={pad} y={pad} width={cx - pad} height={cy - pad} fill="rgba(41, 98, 255, 0.08)" />
+        <rect x={cx} y={pad} width={Math.max(0, W - pad - cx)} height={Math.max(0, cy - pad)} fill="rgba(8, 153, 129, 0.08)" />
+        <rect x={cx} y={cy} width={Math.max(0, W - pad - cx)} height={Math.max(0, H - pad - cy)} fill="rgba(251, 192, 45, 0.07)" />
+        <rect x={pad} y={cy} width={Math.max(0, cx - pad)} height={Math.max(0, H - pad - cy)} fill="rgba(242, 54, 69, 0.08)" />
+        <rect x={pad} y={pad} width={Math.max(0, cx - pad)} height={Math.max(0, cy - pad)} fill="rgba(41, 98, 255, 0.08)" />
 
         {/* Crosshair at (100, 100) */}
         <line x1={cx} y1={pad} x2={cx} y2={H - pad} stroke="var(--tv-border)" strokeDasharray="3 3" />
         <line x1={pad} y1={cy} x2={W - pad} y2={cy} stroke="var(--tv-border)" strokeDasharray="3 3" />
 
-        {/* Quadrant corner labels */}
-        <text x={W - pad - 4} y={pad + 11} textAnchor="end" fontSize="9.5" fontWeight="700" fill={quadColors.Leading}>
-          LEADING (Dẫn dắt)
+        {/* Quadrant corner labels (Vietnamese, 1:1 11px CSS pixels) */}
+        <text x={W - pad - 6} y={pad + 14} textAnchor="end" fontSize="11" fontWeight="700" fill={quadColors.Leading}>
+          Dẫn dắt
         </text>
-        <text x={W - pad - 4} y={H - pad - 4} textAnchor="end" fontSize="9.5" fontWeight="700" fill={quadColors.Weakening}>
-          WEAKENING (Suy yếu)
+        <text x={W - pad - 6} y={H - pad - 6} textAnchor="end" fontSize="11" fontWeight="700" fill={quadColors.Weakening}>
+          Suy yếu
         </text>
-        <text x={pad + 4} y={H - pad - 4} textAnchor="start" fontSize="9.5" fontWeight="700" fill={quadColors.Lagging}>
-          LAGGING (Tụt hậu)
+        <text x={pad + 6} y={H - pad - 6} textAnchor="start" fontSize="11" fontWeight="700" fill={quadColors.Lagging}>
+          Tụt hậu
         </text>
-        <text x={pad + 4} y={pad + 11} textAnchor="start" fontSize="9.5" fontWeight="700" fill={quadColors.Improving}>
-          IMPROVING (Cải thiện)
+        <text x={pad + 6} y={pad + 14} textAnchor="start" fontSize="11" fontWeight="700" fill={quadColors.Improving}>
+          Cải thiện
         </text>
 
         {/* Trails & Dots */}
@@ -348,13 +389,13 @@ const RrgScatterPlot: React.FC<{
                   fill="none"
                   stroke={color}
                   strokeOpacity={isHov ? 0.95 : 0.42}
-                  strokeWidth={isHov ? 1.8 : 1.1}
+                  strokeWidth={isHov ? 1.8 : 1.15}
                 />
               )}
               <circle
                 cx={px}
                 cy={py}
-                r={isHov ? 5 : 3.4}
+                r={isHov ? 5 : 3.5}
                 fill={color}
                 stroke={theme === 'light' ? '#FFFFFF' : '#0D111A'}
                 strokeWidth="1"
@@ -364,7 +405,7 @@ const RrgScatterPlot: React.FC<{
                   x={lbl?.x ?? px + 6}
                   y={lbl?.y ?? py + 3.5}
                   textAnchor={lbl?.textAnchor ?? 'start'}
-                  fontSize={isHov ? '10' : '8.5'}
+                  fontSize={isHov ? '11.5' : '11'}
                   fontWeight={isHov ? '700' : '600'}
                   fill={isHov ? (theme === 'light' ? '#1E3A8A' : '#FFFFFF') : 'var(--tv-text-primary)'}
                 >
@@ -376,14 +417,14 @@ const RrgScatterPlot: React.FC<{
         })}
 
         {/* Axis Captions */}
-        <text x={W / 2} y={H - 6} textAnchor="middle" fontSize="9" fill="var(--tv-text-secondary)">
+        <text x={W / 2} y={H - 7} textAnchor="middle" fontSize="11" fill="var(--tv-text-secondary)">
           JdK RS-Ratio (Sức mạnh tương đối vs VNINDEX) →
         </text>
       </svg>
 
       {hovered && (
         <div
-          className="absolute top-2 left-2 px-2 py-1 rounded text-[10.5px] tabular-nums pointer-events-none shadow-lg"
+          className="absolute top-2 left-2 px-2 py-1 rounded text-[11px] tabular-nums pointer-events-none shadow-lg"
           style={{
             backgroundColor: 'var(--tv-bg-elevated)',
             border: '1px solid var(--tv-border)',
@@ -392,15 +433,17 @@ const RrgScatterPlot: React.FC<{
         >
           <div className="font-bold">
             {hovered.symbol}{' '}
-            <span style={{ color: quadColors[hovered.quadrant] }}>({hovered.quadrant})</span>
+            <span style={{ color: quadColors[hovered.quadrant] }}>
+              ({QUAD_LABELS_VI[hovered.quadrant]})
+            </span>
           </div>
           <div>
             Giá: {hovered.last_close.toLocaleString('en-US')} (
-            <span style={{ color: hovered.return_1bar_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+            <span style={{ color: hovered.return_1bar_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
               {hovered.return_1bar_pct >= 0 ? '+' : ''}
               {hovered.return_1bar_pct.toFixed(2)}%
             </span>
-            ) · Flow Buy: {hovered.buy_flow_ratio_pct.toFixed(0)}%
+            ) · Dòng tiền Mua: {hovered.buy_flow_ratio_pct.toFixed(0)}%
           </div>
           <div style={{ color: 'var(--tv-text-secondary)' }}>
             RS-Ratio: {hovered.rs_ratio.toFixed(2)} · RS-Mom: {hovered.rs_momentum.toFixed(2)} · Nhấp để mở biểu đồ
@@ -431,6 +474,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const [subMode, setSubMode] = useState<'rrg' | 'heatmap'>('rrg')
   const [heatMetric, setHeatMetric] = useState<'change' | 'flow'>('change')
   const [selectedQuad, setSelectedQuad] = useState<RrgQuadrant | 'ALL'>('ALL')
+  const [selectedSector, setSelectedSector] = useState<string>('ALL')
   const [loading, setLoading] = useState(false)
   const [data, setData] = useState<MarketBreadthRrgResponse | null>(null)
 
@@ -454,9 +498,63 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const bb = data?.marketBreadthBb
   const nb = data?.nineBallRotation
 
+  const { tickerToSectorMap, sectorFilterOptions } = useMemo(() => {
+    const map = new Map<string, string>()
+    const countByCode = new Map<string, { label: string; count: number }>()
+    for (const sec of data?.sectors ?? []) {
+      countByCode.set(sec.sectorCode, { label: sec.sectorLabel, count: sec.stockCount })
+      for (const st of sec.stocks) {
+        map.set(st.ticker.toUpperCase(), sec.sectorCode)
+        map.set(st.symbol.toUpperCase(), sec.sectorCode)
+      }
+    }
+    const opts = QMV_11_SECTORS.map((canonical) => {
+      const live = countByCode.get(canonical.code)
+      return {
+        code: canonical.code,
+        label: live?.label ?? canonical.label,
+        count: live?.count ?? 0,
+      }
+    })
+    for (const [code, meta] of countByCode.entries()) {
+      if (!opts.some((o) => o.code === code)) {
+        opts.push({ code, label: meta.label, count: meta.count })
+      }
+    }
+    return { tickerToSectorMap: map, sectorFilterOptions: opts }
+  }, [data?.sectors])
+
+  const sectorFilteredRotations = useMemo(() => {
+    const base = snap?.rotations ?? []
+    if (selectedSector === 'ALL') return base
+    return base.filter((r) => {
+      const sec =
+        tickerToSectorMap.get(r.instrument_id.toUpperCase()) ??
+        tickerToSectorMap.get(r.symbol.toUpperCase())
+      return sec === selectedSector
+    })
+  }, [snap?.rotations, selectedSector, tickerToSectorMap])
+
+  const sectorQuadCounts = useMemo<[number, number, number, number]>(() => {
+    if (selectedSector === 'ALL' && snap) return snap.quadrant_counts
+    const counts: [number, number, number, number] = [0, 0, 0, 0]
+    for (const r of sectorFilteredRotations) {
+      if (r.quadrant === 'Leading') counts[0] += 1
+      else if (r.quadrant === 'Weakening') counts[1] += 1
+      else if (r.quadrant === 'Lagging') counts[2] += 1
+      else if (r.quadrant === 'Improving') counts[3] += 1
+    }
+    return counts
+  }, [selectedSector, snap, sectorFilteredRotations])
+
+  const selectedSectorLabel = useMemo(() => {
+    if (selectedSector === 'ALL') return null
+    return sectorFilterOptions.find((s) => s.code === selectedSector)?.label ?? selectedSector
+  }, [selectedSector, sectorFilterOptions])
+
   return (
     <div className="flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Top Toolbar: Scope + View Toggle + Breadth KPI Strip */}
+      {/* Top Toolbar: Scope + View Toggle + 11-Sector Filter + Breadth KPI Strip */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 shrink-0"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
@@ -467,11 +565,11 @@ export const MarketBreadthRrgTab: React.FC = () => {
               <button
                 key={s.id}
                 type="button"
-                className="px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+                className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
                 style={{
                   backgroundColor: scope === s.id ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: scope === s.id ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: scope === s.id ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: scope === s.id ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
                 onClick={() => setScope(s.id)}
               >
@@ -483,7 +581,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
           <div className="flex items-center gap-0.5 ml-1">
             <button
               type="button"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
               style={{
                 backgroundColor: subMode === 'rrg' ? 'var(--tv-accent)' : 'transparent',
                 borderColor: subMode === 'rrg' ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -496,7 +594,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
             </button>
             <button
               type="button"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
               style={{
                 backgroundColor: subMode === 'heatmap' ? 'var(--tv-accent)' : 'transparent',
                 borderColor: subMode === 'heatmap' ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -509,12 +607,33 @@ export const MarketBreadthRrgTab: React.FC = () => {
             </button>
           </div>
 
+          <select
+            data-testid="rrg-sector-filter-select"
+            aria-label="Lọc theo 11 Ngành QMV"
+            title="Lọc cổ phiếu theo 11 Ngành QMV trên biểu đồ RRG và Bản đồ nhiệt"
+            value={selectedSector}
+            onChange={(e) => setSelectedSector(e.target.value)}
+            className="px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer"
+            style={{
+              backgroundColor: selectedSector !== 'ALL' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
+              color: selectedSector !== 'ALL' ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
+              border: `1px solid ${selectedSector !== 'ALL' ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
+            }}
+          >
+            <option value="ALL">Tất cả 11 Ngành QMV</option>
+            {sectorFilterOptions.map((sec) => (
+              <option key={sec.code} value={sec.code}>
+                {sec.label} ({sec.count})
+              </option>
+            ))}
+          </select>
+
           {subMode === 'heatmap' && (
             <select
               aria-label="Màu bản đồ nhiệt ngành"
               value={heatMetric}
               onChange={(e) => setHeatMetric(e.target.value as 'change' | 'flow')}
-              className="px-1.5 py-0.5 rounded text-[10.5px]"
+              className="px-1.5 py-0.5 rounded text-[11px]"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
@@ -617,7 +736,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
         ) : subMode === 'rrg' ? (
           <div className="grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-2.5 h-full min-h-[190px]">
             <RrgScatterPlot
-              rotations={snap.rotations}
+              rotations={sectorFilteredRotations}
               selectedQuad={selectedQuad}
               theme={theme}
               tallMode={bottomDockFullTableMode || bottomDockMaximized}
@@ -625,18 +744,22 @@ export const MarketBreadthRrgTab: React.FC = () => {
             />
 
             <div className="flex flex-col min-h-0 overflow-hidden rounded" style={{ border: '1px solid var(--tv-border)' }}>
-              {/* Quadrant filter pills */}
+              {/* Quadrant filter pills (Vietnamese) */}
               <div
                 className="flex items-center gap-1 px-2 py-1 text-[11px] shrink-0 flex-wrap"
                 style={{ backgroundColor: 'var(--tv-bg-elevated)', borderBottom: '1px solid var(--tv-border)' }}
               >
                 {(
                   [
-                    { id: 'ALL', label: `Tất cả (${snap.participating_count})`, color: 'var(--tv-text-primary)' },
-                    { id: 'Leading', label: `Leading (${snap.quadrant_counts[0]})`, color: quadColors.Leading },
-                    { id: 'Weakening', label: `Weak (${snap.quadrant_counts[1]})`, color: quadColors.Weakening },
-                    { id: 'Lagging', label: `Lagging (${snap.quadrant_counts[2]})`, color: quadColors.Lagging },
-                    { id: 'Improving', label: `Impr (${snap.quadrant_counts[3]})`, color: quadColors.Improving },
+                    {
+                      id: 'ALL',
+                      label: `Tất cả (${selectedSector === 'ALL' ? snap.participating_count : sectorFilteredRotations.length})`,
+                      color: 'var(--tv-text-primary)',
+                    },
+                    { id: 'Leading', label: `Dẫn dắt (${sectorQuadCounts[0]})`, color: quadColors.Leading },
+                    { id: 'Weakening', label: `Suy yếu (${sectorQuadCounts[1]})`, color: quadColors.Weakening },
+                    { id: 'Lagging', label: `Tụt hậu (${sectorQuadCounts[2]})`, color: quadColors.Lagging },
+                    { id: 'Improving', label: `Cải thiện (${sectorQuadCounts[3]})`, color: quadColors.Improving },
                   ] as const
                 ).map((q) => (
                   <button
@@ -653,6 +776,22 @@ export const MarketBreadthRrgTab: React.FC = () => {
                     {q.label}
                   </button>
                 ))}
+                {selectedSectorLabel && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSector('ALL')}
+                    title="Xóa lọc ngành QMV để xem toàn bộ thị trường"
+                    aria-label="Xóa lọc ngành QMV"
+                    className="ml-auto px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--tv-accent-soft)',
+                      borderColor: 'var(--tv-accent)',
+                      color: 'var(--tv-accent-text)',
+                    }}
+                  >
+                    {selectedSectorLabel} ✕
+                  </button>
+                )}
               </div>
               <div className="flex-1 overflow-auto tv-scroll">
                 <table className="tv-table tabular-nums">
@@ -667,7 +806,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {snap.rotations
+                    {sectorFilteredRotations
                       .filter((r) => selectedQuad === 'ALL' || r.quadrant === selectedQuad)
                       .slice(0, 80)
                       .map((r) => (
@@ -681,7 +820,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
                             setBottomDockFullTableMode(false)
                           }}
                         >
-                          <td className="font-bold text-[#2962FF]">
+                          <td className="font-bold" style={{ color: 'var(--tv-accent-text)' }}>
                             <button
                               type="button"
                               onClick={(e) => {
@@ -701,14 +840,14 @@ export const MarketBreadthRrgTab: React.FC = () => {
                                 color: quadColors[r.quadrant],
                               }}
                             >
-                              {r.quadrant}
+                              {QUAD_LABELS_VI[r.quadrant]}
                             </span>
                           </td>
                           <td className="text-right">{r.rs_ratio.toFixed(2)}</td>
                           <td className="text-right">{r.rs_momentum.toFixed(2)}</td>
                           <td
                             className="text-right font-semibold"
-                            style={{ color: r.return_1bar_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                            style={{ color: r.return_1bar_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {r.return_1bar_pct >= 0 ? '+' : ''}
                             {r.return_1bar_pct.toFixed(2)}%
@@ -722,61 +861,88 @@ export const MarketBreadthRrgTab: React.FC = () => {
             </div>
           </div>
         ) : (
-          /* 11-Sector QMV Interactive Treemap Heatmap */
+          /* 11-Sector QMV Interactive Treemap Heatmap (Click sector header to filter RRG) */
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-            {(data?.sectors ?? []).map((sec) => (
-              <div
-                key={sec.sectorCode}
-                className="rounded p-2 flex flex-col gap-1.5"
-                style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
-              >
-                <div className="flex items-center justify-between gap-1 text-[11px]">
-                  <div className="min-w-0">
-                    <div className="font-bold truncate">{sec.sectorLabel}</div>
-                    <div className="text-[9.5px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
-                      {sec.stockCount} mã · GTGD {fmtBillion(sec.totalTradedValue)} · Flow {sec.avgBuyFlowPct.toFixed(0)}%
-                    </div>
-                  </div>
-                  <div className="text-right tabular-nums shrink-0">
-                    <div
-                      className="font-bold text-[12px]"
-                      style={{ color: sec.weightedChangePct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
-                    >
-                      {sec.weightedChangePct >= 0 ? '+' : ''}
-                      {sec.weightedChangePct.toFixed(2)}%
-                    </div>
-                    <div className="text-[9.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      <span style={{ color: 'var(--tv-up)' }}>{sec.advancers}↑</span>{' '}
-                      <span style={{ color: 'var(--tv-down)' }}>{sec.decliners}↓</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-4 sm:grid-cols-5 gap-1">
-                  {sec.stocks.slice(0, 10).map((st) => (
+            {(data?.sectors ?? [])
+              .filter((sec) => selectedSector === 'ALL' || sec.sectorCode === selectedSector)
+              .map((sec) => {
+                const isSectorFiltered = selectedSector === sec.sectorCode
+                return (
+                  <div
+                    key={sec.sectorCode}
+                    className="rounded p-2 flex flex-col gap-1.5"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-elevated)',
+                      border: `1px solid ${isSectorFiltered ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
+                    }}
+                  >
                     <button
-                      key={st.ticker}
                       type="button"
-                      onClick={() => setActiveTicker(st.ticker)}
-                      onDoubleClick={() => {
-                        setActiveTicker(st.ticker)
-                        setBottomDockFullTableMode(false)
+                      data-testid={`heatmap-sector-header-${sec.sectorCode}`}
+                      onClick={() => {
+                        setSelectedSector(sec.sectorCode)
+                        setSubMode('rrg')
                       }}
-                      title={`${st.ticker}: ${st.lastClose.toLocaleString('en-US')} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%) · Flow Mua ${st.buyFlowRatioPct.toFixed(0)}% · RRG ${st.quadrant}`}
-                      className="rounded px-1 py-1 text-center border-0 cursor-pointer transition-opacity hover:opacity-90"
-                      style={heatTileStyle(theme, heatMetric, st.changePct, st.buyFlowRatioPct)}
+                      title={`Lọc ngành ${sec.sectorLabel} trên biểu đồ RRG 4 Góc Phần Tư`}
+                      aria-label={`Lọc ngành ${sec.sectorLabel} trên biểu đồ RRG`}
+                      className="flex items-center justify-between gap-1 text-[11px] w-full text-left bg-transparent border-0 p-1 -m-1 rounded cursor-pointer transition-colors hover:bg-[var(--tv-hover)]"
+                      style={{ color: 'var(--tv-text-primary)' }}
                     >
-                      <div className="text-[11px] font-bold leading-tight truncate">{st.symbol}</div>
-                      <div className="text-[10.5px] tabular-nums leading-tight">
-                        {heatMetric === 'flow'
-                          ? `${st.buyFlowRatioPct.toFixed(0)}%`
-                          : `${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(1)}%`}
+                      <div className="min-w-0">
+                        <div className="font-bold truncate flex items-center gap-1">
+                          <span className="truncate">{sec.sectorLabel}</span>
+                          <span
+                            className="text-[11px] font-semibold shrink-0"
+                            style={{ color: 'var(--tv-accent-text)' }}
+                          >
+                            → RRG
+                          </span>
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                          {sec.stockCount} mã · GTGD {fmtBillion(sec.totalTradedValue)} · Flow {sec.avgBuyFlowPct.toFixed(0)}%
+                        </div>
+                      </div>
+                      <div className="text-right tabular-nums shrink-0">
+                        <div
+                          className="font-bold text-[12px]"
+                          style={{ color: sec.weightedChangePct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
+                        >
+                          {sec.weightedChangePct >= 0 ? '+' : ''}
+                          {sec.weightedChangePct.toFixed(2)}%
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                          <span style={{ color: 'var(--tv-up-text)' }}>{sec.advancers}↑</span>{' '}
+                          <span style={{ color: 'var(--tv-down-text)' }}>{sec.decliners}↓</span>
+                        </div>
                       </div>
                     </button>
-                  ))}
-                </div>
-              </div>
-            ))}
+
+                    <div className="grid grid-cols-4 sm:grid-cols-5 gap-1">
+                      {sec.stocks.slice(0, 10).map((st) => (
+                        <button
+                          key={st.ticker}
+                          type="button"
+                          onClick={() => setActiveTicker(st.ticker)}
+                          onDoubleClick={() => {
+                            setActiveTicker(st.ticker)
+                            setBottomDockFullTableMode(false)
+                          }}
+                          title={`${st.ticker}: ${st.lastClose.toLocaleString('en-US')} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%) · Flow Mua ${st.buyFlowRatioPct.toFixed(0)}% · RRG ${QUAD_LABELS_VI[st.quadrant]}`}
+                          className="rounded px-1 py-1 text-center border-0 cursor-pointer transition-opacity hover:opacity-90"
+                          style={heatTileStyle(theme, heatMetric, st.changePct, st.buyFlowRatioPct)}
+                        >
+                          <div className="text-[11px] font-bold leading-tight truncate">{st.symbol}</div>
+                          <div className="text-[11px] tabular-nums leading-tight">
+                            {heatMetric === 'flow'
+                              ? `${st.buyFlowRatioPct.toFixed(0)}%`
+                              : `${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(1)}%`}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })}
           </div>
         )}
       </div>

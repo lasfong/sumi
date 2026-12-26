@@ -21,7 +21,7 @@ import { useWorkspaceStore } from '../store/workspaceStore'
 const SPEED_OPTIONS = [0.5, 1, 2, 3, 5, 10, 20]
 
 const DOJO_THEME_OPTIONS = [
-  { value: 'all_random', label: 'Đề ngẫu nhiên (all_random)' },
+  { value: 'all_random', label: 'Đề ngẫu nhiên' },
   { value: 'qmv_vpa_spring_accumulation', label: 'S1/S8: Cạn cung & Spring' },
   { value: 'qmv_bb15_trend_pullback', label: 'S3/S7: BB(15,2) & Mây V7' },
   { value: 'pa_medio_pullback_choch', label: 'S9: Medio Keylevel CHoCH' },
@@ -189,7 +189,7 @@ export const ReplayControlBar: React.FC = () => {
                       <div className="text-[11.5px] font-semibold truncate text-[var(--tv-text-primary)]">
                         {sess.name}
                       </div>
-                      <div className="text-[10px] truncate tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
                         {sess.ticker} · {sess.trackedIntervals.join(' + ')} · {dt}
                       </div>
                     </button>
@@ -225,7 +225,7 @@ export const ReplayControlBar: React.FC = () => {
         }}
       >
         <div className="flex-1 min-w-0 flex items-center gap-1.5 text-[11px] overflow-x-auto no-scrollbar whitespace-nowrap">
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide bg-[#2962FF] text-white shrink-0">
+          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-bold tracking-wide bg-[#2962FF] text-white shrink-0">
             <Scissors className="w-3 h-3 shrink-0" />
             CHỌN ĐIỂM CẮT REPLAY
           </span>
@@ -314,7 +314,7 @@ export const ReplayControlBar: React.FC = () => {
     >
       <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar whitespace-nowrap">
         <span
-          className="px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide shrink-0"
+          className="px-1.5 py-0.5 rounded text-[11px] font-bold tracking-wide shrink-0"
           style={{
             backgroundColor: isBlindDrillUnrevealed ? '#FBC02D' : '#2962FF',
             color: isBlindDrillUnrevealed ? '#111827' : '#FFFFFF',
@@ -325,12 +325,15 @@ export const ReplayControlBar: React.FC = () => {
         <span className="text-[11px] font-semibold tabular-nums shrink-0">
           {replay.ticker} ({(replay.trackedIntervals && replay.trackedIntervals.length > 0 ? replay.trackedIntervals : [replay.interval]).join('+')})
         </span>
-        <span className="text-[10.5px] tabular-nums shrink-0" style={{ color: 'var(--tv-text-secondary)' }}>
+        <span className="text-[11px] tabular-nums shrink-0" style={{ color: 'var(--tv-text-secondary)' }}>
           Nến {replay.cursorIndex + 1}/{replay.totalBars} · {cutoffLabel}
         </span>
         {isBlindDrillRevealed && replay.blindDrill?.cutDate && (
-          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#089981]/20 text-[#089981] shrink-0">
-            Mã thật: {replay.blindDrill.realTicker} ({replay.blindDrill.cutDate})
+          <span
+            className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
+            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
+          >
+            Mã gốc: {replay.blindDrill.realTicker} ({replay.blindDrill.cutDate})
           </span>
         )}
       </div>
@@ -342,10 +345,10 @@ export const ReplayControlBar: React.FC = () => {
             className="tv-btn h-6 text-[11px] font-semibold px-2 shrink-0"
             style={{ backgroundColor: '#089981', color: '#FFFFFF' }}
             onClick={() => void revealBlindDrill()}
-            title="Kết thúc phần ẩn danh: lật mở mã cổ phiếu thật, ngày lịch sử và chấm điểm Debrief"
+            title="Kết thúc phần ẩn danh: lật mở đề, hiện mã gốc, ngày lịch sử và chấm điểm Debrief"
           >
             <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Lật Mở Mã Thật</span>
+            <span>Lật Mở Đề</span>
           </button>
         ) : (
           <>

@@ -37,6 +37,7 @@ import type {
   CompanionChatSessionSummaryDto,
   CompanionRenderedChatItem,
   BottomDockTab,
+  ForwardScorecardDashboardDto,
   HumanVsAgentArenaReportDto,
   IntervalKey,
   SkillViewDto,
@@ -243,6 +244,187 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
   )
 }
 
+export interface ParsedSkillMarkdown {
+  frontmatterName: string | null
+  description: string | null
+  triggers: string[]
+  bodyMarkdown: string
+}
+
+export function parseSkillMarkdownFrontmatter(rawMd: string): ParsedSkillMarkdown {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(rawMd.trim())
+  if (!match) {
+    return { frontmatterName: null, description: null, triggers: [], bodyMarkdown: rawMd }
+  }
+  const yamlBlock = match[1] ?? ''
+  const bodyMarkdown = (match[2] ?? '').trim()
+  let frontmatterName: string | null = null
+  let description: string | null = null
+  const triggers: string[] = []
+  let inTriggersList = false
+  for (const line of yamlBlock.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const nameM = /^name:\s*(.+)$/i.exec(trimmed)
+    if (nameM) {
+      inTriggersList = false
+      frontmatterName = nameM[1]!.trim().replace(/^["']|["']$/g, '')
+      continue
+    }
+    const descM = /^description:\s*(.+)$/i.exec(trimmed)
+    if (descM) {
+      inTriggersList = false
+      description = descM[1]!.trim().replace(/^["']|["']$/g, '')
+      continue
+    }
+    const trigInline = /^triggers:\s*\[(.*)\]$/i.exec(trimmed)
+    if (trigInline) {
+      inTriggersList = false
+      for (const part of trigInline[1]!.split(',')) {
+        const clean = part.trim().replace(/^["']|["']$/g, '')
+        if (clean) triggers.push(clean)
+      }
+      continue
+    }
+    if (/^triggers:\s*$/i.test(trimmed)) {
+      inTriggersList = true
+      continue
+    }
+    if (inTriggersList) {
+      const listItem = /^-\s*(.+)$/.exec(trimmed)
+      if (listItem) {
+        const clean = listItem[1]!.trim().replace(/^["']|["']$/g, '')
+        if (clean && triggers.length < 16) triggers.push(clean)
+        continue
+      }
+      inTriggersList = false
+    }
+  }
+  return {
+    frontmatterName,
+    description,
+    triggers,
+    bodyMarkdown: bodyMarkdown || rawMd,
+  }
+}
+
+export function SumiGlobalQuickAskStrip(): React.ReactElement {
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
+  const panes = useWorkspaceStore((s) => s.panes)
+  const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replay = useWorkspaceStore((s) => s.replay)
+  const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const submitQuickAskToSumiAgent = useWorkspaceStore((s) => s.submitQuickAskToSumiAgent)
+  const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
+  const toggleSumiAgentFullscreen = useWorkspaceStore((s) => s.toggleSumiAgentFullscreen)
+
+  const [quickAskInput, setQuickAskInput] = useState<string>('')
+
+  const activePane =
+    (uiMode !== 'pro' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
+  const isBlindMasked = Boolean(
+    replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
+  )
+  const rawTicker = activePane?.ticker ?? 'HOSE:FPT'
+  const shortSym = isBlindMasked
+    ? (replay?.blindDrill?.aliasCode ?? 'MÃ ẨN')
+    : rawTicker.includes(':')
+      ? rawTicker.split(':')[1]!
+      : rawTicker
+
+  const handleQuickAskSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    const q = quickAskInput.trim()
+    if (!q) {
+      toggleSumiAgentDrawer()
+      return
+    }
+    setQuickAskInput('')
+    submitQuickAskToSumiAgent(q)
+  }
+
+  return (
+    <form
+      data-testid="global-sumi-quick-ask-strip"
+      onSubmit={handleQuickAskSubmit}
+      className="flex items-center gap-1.5 px-2.5 shrink-0"
+      style={{
+        height: 38,
+        backgroundColor: 'var(--tv-bg-elevated)',
+        borderTop: '1px solid var(--tv-border)',
+      }}
+    >
+      <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
+      <input
+        type="text"
+        data-testid="global-sumi-quick-ask-input"
+        aria-label="Hỏi nhanh Sumi AI"
+        value={quickAskInput}
+        onChange={(e) => setQuickAskInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (
+            e.key === 'Enter' &&
+            (e.nativeEvent.isComposing || (e as unknown as { keyCode?: number }).keyCode === 229)
+          ) {
+            e.preventDefault()
+          }
+        }}
+        placeholder={
+          isBlindMasked
+            ? `💬 Hỏi nhanh Sumi AI về ${shortSym} (0% lộ đề)...`
+            : `💬 Hỏi nhanh Sumi AI về @${shortSym} hoặc Danh mục...`
+        }
+        className="flex-1 min-w-0 h-[28px] px-2.5 rounded text-[11.5px]"
+        style={{
+          backgroundColor: 'var(--tv-bg-input)',
+          color: 'var(--tv-text-primary)',
+          border: '1px solid var(--tv-border)',
+        }}
+      />
+      {quickAskInput.trim().length > 0 ? (
+        <button
+          type="submit"
+          data-testid="global-sumi-quick-ask-submit"
+          aria-label="Gửi câu hỏi nhanh tới Sumi AI"
+          className="h-[28px] px-2.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
+          title="Gửi câu hỏi và mở Hộp Chat Sumi AI"
+        >
+          <Send className="w-3 h-3" />
+          <span>Gửi</span>
+        </button>
+      ) : (
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="global-sumi-quick-ask-open-btn"
+            aria-label="Mở hoặc thu gọn ngăn kéo Sumi AI"
+            onClick={toggleSumiAgentDrawer}
+            className="h-[28px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+              borderColor: 'rgba(41, 98, 255, 0.45)',
+              color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
+            }}
+            title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+          >
+            {sumiAgentOpen ? 'Thu gọn' : `Mở ${formatShortcut('J', { mod: true })}`}
+          </button>
+          <button
+            type="button"
+            data-testid="global-sumi-quick-ask-fullscreen-btn"
+            aria-label="Mở Sumi AI Toàn màn hình"
+            onClick={toggleSumiAgentFullscreen}
+            className="tv-icon-btn !w-[28px] !h-[28px] shrink-0"
+            title={`Mở không gian Chat Sumi AI Toàn màn hình 100% (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </form>
+  )
+}
+
 export const SumiAgentDrawer: React.FC<{
   embeddedInCompanion?: boolean
   labModeSection?: 'arena' | 'ai_skill_lab'
@@ -372,6 +554,9 @@ export const SumiAgentDrawer: React.FC<{
   // WFO Skill Lab state (M6 & M7)
   const [skillSnap, setSkillSnap] = useState<AgentSkillLabSnapshotDto | null>(null)
   const [viewingSkill, setViewingSkill] = useState<SkillViewDto | null>(null)
+  const viewingSkillRef = useRef<HTMLDivElement | null>(null)
+  const [scorecardHealthDash, setScorecardHealthDash] =
+    useState<ForwardScorecardDashboardDto | null>(null)
   const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-sumi-v4-tight-retest')
   const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('SUMI_V4')
   const [newSkillMd, setNewSkillMd] = useState<string>(
@@ -586,7 +771,20 @@ export const SumiAgentDrawer: React.FC<{
       .agentListSkillsAndProposals()
       .then(setSkillSnap)
       .catch(() => {})
+    if (!isBlindMasked) {
+      void api
+        .forwardScorecardGetDashboard('live_eod')
+        .then(setScorecardHealthDash)
+        .catch(() => {})
+    }
   }, [open, effectiveTab, isBlindMasked, chatHydrationNonce])
+
+  useEffect(() => {
+    if (!viewingSkill || typeof window === 'undefined') return
+    window.requestAnimationFrame(() => {
+      viewingSkillRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+  }, [viewingSkill])
 
   const [compactSlideOver, setCompactSlideOver] = useState<boolean>(() => {
     if (isEmbedded || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -1261,7 +1459,7 @@ export const SumiAgentDrawer: React.FC<{
     if (arenaReport.humanMarkers.length === 0) {
       pushToast(
         'info',
-        `Đã vẽ các lệnh mô phỏng của Sumi Agent (Lam) lên biểu đồ ${activePane.ticker} — bạn chưa có lệnh thật/Paper trên mã này.`,
+        `Đã vẽ các lệnh mô phỏng của Sumi Agent (Lam) lên biểu đồ ${activePane.ticker} — bạn chưa có lịch sử khớp lệnh hoặc lệnh tập trên mã này.`,
       )
     } else {
       pushToast('success', 'Đã vẽ đè các lệnh của Bạn (Xanh) và Sumi Agent (Lam) lên biểu đồ!')
@@ -1313,7 +1511,7 @@ export const SumiAgentDrawer: React.FC<{
     },
     {
       testId: 'sumi-ai-tactical-card-portfolio',
-      label: '💼 Thứ tự ưu tiên xử lý các mã đang cầm trong Danh mục thật',
+      label: '💼 Thứ tự ưu tiên xử lý các mã đang cầm trong Danh mục',
     },
     {
       testId: 'sumi-ai-tactical-card-guard',
@@ -1333,7 +1531,7 @@ export const SumiAgentDrawer: React.FC<{
             color: 'var(--tv-warn-text)',
           }}
         >
-          🔒 <strong>Đang thi mù Dojo</strong> — Lịch sử các phiên trò chuyện tiền thật đang được
+          🔒 <strong>Đang thi mù Dojo</strong> — Lịch sử các phiên trò chuyện chính đang được
           ẩn bảo mật 100% để chống lộ đề.
         </div>
       )
@@ -1509,13 +1707,30 @@ export const SumiAgentDrawer: React.FC<{
     })
   }
 
+  const isFloatingSlideOver = !isEmbedded && (compactSlideOver || uiMode !== 'pro')
+  const shortDisplaySym = isBlindMasked
+    ? displayTicker
+    : displayTicker.includes(':')
+      ? displayTicker.split(':')[1]!
+      : displayTicker
+  const headerTitleVi =
+    labModeSection === 'arena'
+      ? 'So Găng Bạn vs. Sumi AI'
+      : labModeSection === 'ai_skill_lab'
+        ? 'Phòng Lab Huấn Luyện Sumi AI'
+        : isBlindMasked
+          ? `Phòng Tập Mù Dojo (${displayTicker})`
+          : isFullscreen
+            ? activeSessionSummary.title
+            : 'Sumi AI'
+
   return (
     <aside
       data-testid="sumi-agent-workspace"
       data-view-mode={isFullscreen ? 'fullscreen' : 'drawer'}
       aria-label={
         labModeSection === 'arena'
-          ? 'Đối chiếu Lệnh thật vs Máy (So Găng)'
+          ? 'Đối chiếu Thực chiến vs Máy (So Găng)'
           : labModeSection === 'ai_skill_lab'
             ? 'Phòng Lab Huấn luyện AI (Tự Dojo & Skills WFO)'
             : isFullscreen
@@ -1525,11 +1740,11 @@ export const SumiAgentDrawer: React.FC<{
       className={
         isFullscreen
           ? 'absolute inset-0 z-40 flex flex-row w-full h-full overflow-hidden select-text'
-          : `relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
-              !isEmbedded && (compactSlideOver || uiMode !== 'pro')
+          : `${
+              isFloatingSlideOver
                 ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
-                : ''
-            }`
+                : 'relative'
+            } flex flex-col h-full shrink-0 overflow-hidden select-text`
       }
       style={
         isFullscreen
@@ -1698,7 +1913,7 @@ export const SumiAgentDrawer: React.FC<{
                 color: 'var(--tv-accent-text)',
               }}
             >
-              🧭 Mở 4 Thẻ Hướng Dẫn Tương Tác
+              🧭 Mở 7 Thẻ Hướng Dẫn &amp; Thực Hành
             </button>
             <button
               type="button"
@@ -1728,7 +1943,7 @@ export const SumiAgentDrawer: React.FC<{
             borderBottom: '1px solid var(--tv-border)',
           }}
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
             {isFullscreen && (
               <button
                 type="button"
@@ -1743,24 +1958,16 @@ export const SumiAgentDrawer: React.FC<{
             )}
             <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
             <span
-              className="text-[11.5px] font-bold truncate max-w-[220px]"
+              className={`text-[11.5px] font-bold ${
+                isFullscreen || isBlindMasked ? 'truncate max-w-[220px]' : 'shrink-0 whitespace-nowrap'
+              }`}
               title={
-                labModeSection === 'arena'
-                  ? 'So Găng Bạn vs. Sumi AI'
-                  : labModeSection === 'ai_skill_lab'
-                    ? 'Phòng Lab Huấn Luyện Sumi AI'
-                    : isFullscreen
-                      ? activeSessionSummary.title
-                      : `Sumi AI ${SUMI_WORKSTATION_VERSION}`
+                !isBlindMasked && !isFullscreen && !labModeSection
+                  ? `Sumi AI ${SUMI_WORKSTATION_VERSION}`
+                  : headerTitleVi
               }
             >
-              {labModeSection === 'arena'
-                ? 'So Găng Bạn vs. Sumi AI'
-                : labModeSection === 'ai_skill_lab'
-                  ? 'Phòng Lab Huấn Luyện Sumi AI'
-                  : isFullscreen
-                    ? activeSessionSummary.title
-                    : `Sumi AI ${SUMI_WORKSTATION_VERSION}`}
+              {headerTitleVi}
             </span>
 
             {/* Quick Session History Popover & `+ Mới` right on Side-Drawer Topbar */}
@@ -1783,7 +1990,11 @@ export const SumiAgentDrawer: React.FC<{
                       }}
                     >
                       <History className="w-3 h-3 shrink-0" />
-                      <span>Lịch sử ({Math.max(1, companionSessions.length)})</span>
+                      <span>
+                        {!isEmbedded && width < 350
+                          ? `(${Math.max(1, companionSessions.length)})`
+                          : `Lịch sử (${Math.max(1, companionSessions.length)})`}
+                      </span>
                       <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
                     </button>
 
@@ -1833,9 +2044,10 @@ export const SumiAgentDrawer: React.FC<{
                 <button
                   type="button"
                   data-testid="sumi-ai-topbar-new-btn"
+                  aria-label="Tạo cuộc trò chuyện mới"
                   disabled={chatBusy}
                   onClick={() => void handleCreateNewSession()}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 disabled:opacity-50"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
                   style={{
                     backgroundColor: 'rgba(41, 98, 255, 0.14)',
                     borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -1844,19 +2056,20 @@ export const SumiAgentDrawer: React.FC<{
                   title="Tạo cuộc trò chuyện mới (giữ nguyên toàn bộ phiên cũ)"
                 >
                   <Plus className="w-3 h-3 shrink-0" />
-                  <span>Mới</span>
+                  {(isFullscreen || isEmbedded || width >= 350) && <span>Mới</span>}
                 </button>
               </>
             )}
 
             <span
-              className="px-1.5 py-0 rounded text-[11px] font-semibold truncate shrink-0"
+              className="px-1.5 py-0 rounded text-[11px] font-semibold min-w-0 truncate"
               style={{
                 backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
                 color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
               }}
+              title={isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker} · ${activePane.interval}`}
             >
-              {isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker}·${activePane.interval}`}
+              {isBlindMasked ? `🔒 ${displayTicker}` : `@${shortDisplaySym}·${activePane.interval}`}
             </span>
           </div>
 
@@ -1868,7 +2081,7 @@ export const SumiAgentDrawer: React.FC<{
                 data-testid="sumi-ai-onboarding-btn"
                 aria-pressed={showOnboardingPanel}
                 aria-label="Hướng dẫn sử dụng Sumi"
-                title="Mở / Ẩn bảng Hướng dẫn tương tác sử dụng Sumi v4.5.1 (4 thẻ thực hành 1 chạm)"
+                title="Mở / Ẩn bảng Hướng dẫn tương tác sử dụng Sumi (7 Thẻ Hướng Dẫn & Thực Hành 1 chạm)"
                 onClick={() => {
                   if (showOnboardingPanel) {
                     setSumiAgentOnboardingOpen(false)
@@ -1880,14 +2093,18 @@ export const SumiAgentDrawer: React.FC<{
                     setSumiAgentOnboardingOpen(true)
                   }
                 }}
-                className="inline-flex items-center gap-1 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
+                className={
+                  isFullscreen
+                    ? 'inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent shrink-0 whitespace-nowrap'
+                    : 'tv-icon-btn !w-[24px] !h-[24px] border shrink-0'
+                }
                 style={{
                   borderColor: showOnboardingPanel ? '#089981' : 'var(--tv-border)',
                   color: showOnboardingPanel ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
                 }}
               >
-                <BookOpen className="w-3 h-3 shrink-0" />
-                <span className="hidden sm:inline">Hướng dẫn</span>
+                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                {isFullscreen && <span>Hướng dẫn</span>}
               </button>
             )}
 
@@ -1924,7 +2141,7 @@ export const SumiAgentDrawer: React.FC<{
               {runtimePopoverOpen && (
                 <div
                   data-testid="sumi-agent-runtime-popover"
-                  className="absolute right-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
+                  className="absolute right-0 top-[28px] w-80 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-elevated)',
                     border: '1px solid var(--tv-border)',
@@ -1996,7 +2213,7 @@ export const SumiAgentDrawer: React.FC<{
                     </label>
                   </div>
                   <label className="flex items-center justify-between gap-2 pt-1 border-t cursor-pointer select-none" style={{ borderColor: 'var(--tv-border)' }}>
-                    <span>Ưu tiên kết nối Live `agy acp`</span>
+                    <span>Ưu tiên kết nối Live Antigravity ACP</span>
                     <input
                       type="checkbox"
                       checked={isLiveAcpActive}
@@ -2065,12 +2282,12 @@ export const SumiAgentDrawer: React.FC<{
               [
                 {
                   key: 'skills' as const,
-                  label: '🧬 Cổng Phong Thần Skills WFO & SHA-256 Ledger',
+                  label: 'Cổng Phong Thần Skills WFO & SHA-256 Ledger',
                   icon: BookOpen,
                 },
                 {
                   key: 'dojo' as const,
-                  label: '🧠 Tự Luyện Tập Mù Nhân Quả (Tự Dojo)',
+                  label: 'Tự Luyện Tập Mù Nhân Quả (Tự Dojo)',
                   icon: Brain,
                 },
               ] as const
@@ -2247,7 +2464,7 @@ export const SumiAgentDrawer: React.FC<{
                       {`🔒 Phòng Tập Mù Dojo (${displayTicker} · 0% Lộ Đề)`}
                     </div>
                     <p style={{ color: 'var(--tv-text-secondary)' }}>
-                      Lịch sử trò chuyện cá nhân đang được <strong>tách biệt hoàn toàn</strong> để chống lộ mã thật. Hãy phân tích cấu trúc{' '}
+                      Lịch sử trò chuyện cá nhân đang được <strong>tách biệt hoàn toàn</strong> để chống lộ mã gốc. Hãy phân tích cấu trúc{' '}
                       <strong>Medio Keylevel</strong>, <strong>123BO Nukida</strong> và chọn <strong>Playbook</strong> thuần đồ thị!
                     </p>
                   </div>
@@ -2564,7 +2781,7 @@ export const SumiAgentDrawer: React.FC<{
                 checked={arenaUseJournal}
                 onChange={(e) => setArenaUseJournal(e.target.checked)}
               />
-              <span>Dùng Nhật ký Lệnh thật/Paper của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
+              <span>Dùng Sổ khớp lệnh &amp; lệnh tập của tôi (tách riêng lỗi "Vào sai quy tắc")</span>
             </label>
             <div className="text-[11px] pl-4 leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
               {arenaUseJournal
@@ -2578,7 +2795,7 @@ export const SumiAgentDrawer: React.FC<{
                   checked={arenaUseRealHistory}
                   onChange={(e) => setArenaUseRealHistory(e.target.checked)}
                 />
-                <span>Ưu tiên đối chiếu trực tiếp Lịch sử Lệnh thật 2021–2026</span>
+                <span>Ưu tiên đối chiếu trực tiếp Lịch sử khớp lệnh 2021–2026</span>
               </label>
             )}
             {!arenaUseJournal && (
@@ -2691,6 +2908,96 @@ export const SumiAgentDrawer: React.FC<{
       {/* TAB 4: DUAL-GATE WFO SKILL LAB & SHA-256 LEDGER (M6 & M7) */}
       {effectiveTab === 'skills' && (
         <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[11px]">
+          {/* Strategy Health & Kill-Line (2.0x OOS MaxDD) Telemetry Strip */}
+          {!isBlindMasked && (
+            <div
+              data-testid="skill-lab-kill-line-strip"
+              className="p-2.5 rounded space-y-1.5 tabular-nums"
+              style={{
+                backgroundColor: 'var(--tv-bg-chart)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-bold text-[11.5px]">
+                  🩺 Sức Khỏe Chiến Lược &amp; Kill-Line (2.0× OOS MaxDD)
+                </span>
+                <button
+                  type="button"
+                  data-testid="skill-lab-open-scorecard-btn"
+                  onClick={() => openLabTool('scorecard')}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: 'var(--tv-accent-soft)',
+                    borderColor: 'var(--tv-accent)',
+                    color: 'var(--tv-accent-text)',
+                  }}
+                >
+                  Mở Sổ Tiền Kiểm →
+                </button>
+              </div>
+              {scorecardHealthDash ? (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span>
+                      Thử lửa Live EOD:{' '}
+                      <strong style={{ color: 'var(--tv-text-primary)' }}>
+                        {scorecardHealthDash.distinctSealedDays}/{scorecardHealthDash.burnInTargetSessions ?? 60} phiên
+                      </strong>{' '}
+                      ({scorecardHealthDash.totalSealedEntries} bản ghi SHA-256)
+                    </span>
+                    <span>
+                      Toàn vẹn:{' '}
+                      <strong
+                        style={{
+                          color: scorecardHealthDash.sha256AllVerified
+                            ? 'var(--tv-up-text)'
+                            : 'var(--tv-down-text)',
+                        }}
+                      >
+                        {scorecardHealthDash.sha256AllVerified ? '100% Hợp lệ' : 'Cảnh báo SHA-256'}
+                      </strong>
+                    </span>
+                  </div>
+                  {(scorecardHealthDash.strategyHealth ?? []).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {(scorecardHealthDash.strategyHealth ?? []).map((row) => {
+                        const isAlert = row.healthStatus === 'KILL_LINE_ALERT'
+                        const isWatch =
+                          row.healthStatus === 'WATCH' || row.healthStatus === 'FREQ_DRIFT'
+                        const toneColor = isAlert
+                          ? 'var(--tv-down-text)'
+                          : isWatch
+                            ? 'var(--tv-warn-text)'
+                            : 'var(--tv-up-text)'
+                        return (
+                          <span
+                            key={row.strategyId}
+                            className="px-2 py-0.5 rounded border text-[11px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--tv-bg-panel)',
+                              borderColor: isAlert ? 'rgba(242, 54, 69, 0.45)' : 'var(--tv-border)',
+                            }}
+                            title={row.advisoryNoteVi}
+                          >
+                            <strong style={{ color: toneColor }}>
+                              {isAlert ? 'KILL-LINE' : isWatch ? 'THEO DÕI' : 'KHỎE'}
+                            </strong>{' '}
+                            · {row.strategyLabelVi}: DD <strong>-{row.liveDdPct.toFixed(1)}%</strong> / Kill -{row.killLineDdPct.toFixed(1)}%
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  Đang đồng bộ trạng thái thử lửa 60 phiên &amp; khoảng cách tới Kill-Line từ Sổ Tiền Kiểm SHA-256...
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Propose WFO-Gated Skill */}
           <div
             className="p-2.5 rounded space-y-1.5"
@@ -2819,6 +3126,80 @@ export const SumiAgentDrawer: React.FC<{
               </div>
             </div>
           ))}
+
+          {/* Viewing Skill Detail Card — Mounted Immediately ABOVE Kho Kỹ Năng Hiện Hành so it is 100% Above-Fold! */}
+          {viewingSkill && (() => {
+            const rawMd =
+              isBlindMasked && viewingSkill.tier === 'learned'
+                ? redactBlindLessonMarkdown(viewingSkill.markdown)
+                : viewingSkill.markdown
+            const parsed = parseSkillMarkdownFrontmatter(rawMd)
+            return (
+              <div
+                ref={viewingSkillRef}
+                data-testid="skill-lab-viewing-skill-card"
+                className="p-2.5 rounded space-y-2"
+                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-accent)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    <span className="font-bold text-[12px]" style={{ color: 'var(--tv-accent-text)' }}>
+                      {parsed.frontmatterName ?? viewingSkill.name}
+                    </span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--tv-accent-soft)',
+                        color: 'var(--tv-accent-text)',
+                      }}
+                    >
+                      {viewingSkill.tier}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Đóng chi tiết kỹ năng"
+                    onClick={() => setViewingSkill(null)}
+                    className="px-2 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
+                    style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                  >
+                    Đóng ✕
+                  </button>
+                </div>
+                {parsed.description && (
+                  <div className="text-[11px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
+                    {parsed.description}
+                  </div>
+                )}
+                {parsed.triggers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[11px] font-semibold" style={{ color: 'var(--tv-text-secondary)' }}>
+                      Từ khóa kích hoạt:
+                    </span>
+                    {parsed.triggers.map((trig) => (
+                      <span
+                        key={trig}
+                        className="px-1.5 py-0.5 rounded text-[11px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-panel)',
+                          border: '1px solid var(--tv-border)',
+                          color: 'var(--tv-cyan-text)',
+                        }}
+                      >
+                        {trig}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div
+                  className="max-h-60 overflow-y-auto tv-scroll pr-1 pt-1.5 border-t"
+                  style={{ borderColor: 'var(--tv-border)' }}
+                >
+                  <FormattedAgentMarkdown text={parsed.bodyMarkdown} />
+                </div>
+              </div>
+            )
+          })()}
 
           {/* Active Canonical & Learned Skills List */}
           <div className="space-y-1">
@@ -3029,34 +3410,6 @@ export const SumiAgentDrawer: React.FC<{
                   </div>
                 </div>
               ))}
-            </div>
-          )}
-
-          {viewingSkill && (
-            <div
-              className="p-2.5 rounded space-y-1.5"
-              style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-accent)' }}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-[#2962FF]">{viewingSkill.name}</span>
-                <button
-                  type="button"
-                  onClick={() => setViewingSkill(null)}
-                  className="text-[11px] bg-transparent border-0 cursor-pointer"
-                  style={{ color: 'var(--tv-text-secondary)' }}
-                >
-                  Đóng
-                </button>
-              </div>
-              <div className="max-h-52 overflow-y-auto tv-scroll pr-1">
-                <FormattedAgentMarkdown
-                  text={
-                    isBlindMasked && viewingSkill.tier === 'learned'
-                      ? redactBlindLessonMarkdown(viewingSkill.markdown)
-                      : viewingSkill.markdown
-                  }
-                />
-              </div>
             </div>
           )}
 

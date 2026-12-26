@@ -89,7 +89,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-mode-companion',
         category: 'Không Gian v4.4',
         title: 'Chuyển sang Không Gian 🧭 Hôm Nay (Bàn điều hành 15 phút/ngày)',
-        subtitle: 'Kế hoạch Tuần & Hộp số Slot + Danh mục thật + Kỷ luật + Sumi AI + 1 Biểu đồ sạch',
+        subtitle: 'Kế hoạch Tuần & Hộp số Slot + Danh mục + Kỷ luật + Sumi AI + 1 Biểu đồ sạch',
         keywords: 'companion hom nay dong hanh hang ngay ke hoach che do toi gian',
         run: () => {
           close()
@@ -122,7 +122,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-sync-all-one-click',
         category: 'Dữ Liệu v4.4',
         title: '🔄 Làm Mới Toàn Bộ Dữ Liệu (1 Chạm)',
-        subtitle: 'Kéo Kế hoạch Tuần & Danh mục thật + Đồng bộ EOD toàn sàn (Splits + Raw) + BCTC mùa công bố',
+        subtitle: 'Kéo Kế hoạch Tuần & Danh mục + Đồng bộ EOD toàn sàn (Splits + Raw) + BCTC mùa công bố',
         keywords: 'sync all lam moi toan bo du lieu eod bctc ke hoach tuan',
         run: () => {
           close()
@@ -143,10 +143,10 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-sync-real-portfolio',
-        category: 'Danh Mục Thật',
-        title: 'Đồng Bộ Danh Mục Thật & Lịch Sử Khớp Lệnh 2021–2026 (Read-Only)',
+        category: 'Danh Mục',
+        title: 'Đồng Bộ Danh Mục & Lịch Sử Khớp Lệnh 2021–2026 (Chỉ đọc)',
         subtitle: 'Kéo danh mục Engine A + giao dịch 6 năm từ Doraemi/Yumeko (0 quyền ghi)',
-        keywords: 'sync portfolio danh muc that doraemi yumeko 2021',
+        keywords: 'sync portfolio danh muc that danh muc doraemi yumeko 2021',
         run: () => {
           close()
           void syncRealPortfolioNow(false)
@@ -166,10 +166,10 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'cmd-dock-real-portfolio',
-        category: 'Danh Mục Thật',
+        category: 'Danh Mục',
         title: 'Mở 🛡️ Danh Mục & 141 Chiến Dịch (Giải Phẫu 10 Bệnh M01–M10 Dual-Plane)',
         subtitle: 'Xem bảng tiến bộ từng năm 2021..2026, lọc chiến dịch lịch sử & đánh lại lệnh sai trong Dojo',
-        keywords: 'real portfolio dock giai phau bang nam 141 chien dich forensics hoc phi m01 m02 fomo bagholding',
+        keywords: 'real portfolio dock danh muc that giai phau bang nam 141 chien dich forensics hoc phi m01 m02 fomo bagholding',
         run: () => {
           close()
           setUiMode('pro')
@@ -192,9 +192,9 @@ export const CommandPaletteModal: React.FC = () => {
       {
         id: 'cmd-lab-arena',
         category: 'Luyện Tập & Lab',
-        title: 'Mở ⚔️ Đối Chiếu Lệnh Thật vs Máy (So Găng 2021–2026)',
+        title: 'Mở ⚔️ So Găng Người vs Máy (Đối Chiếu 2021–2026)',
         subtitle: 'Đặt lệnh thực tế của bạn cạnh máy kỷ luật Sumi trên cùng biểu đồ',
-        keywords: 'arena so gang doi chieu lenh that vs may sumi agent',
+        keywords: 'arena so gang nguoi vs may doi chieu lenh that vs may sumi agent',
         run: () => {
           close()
           openLabTool('arena')
@@ -303,8 +303,8 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-breadth',
         category: 'Thị trường',
         title: 'Mở Độ rộng Thị trường & Bản Đồ Ngành (Breadth / RRG)',
-        subtitle: 'A/D Line, McClellan, % > MA50/200 & Biểu đồ RRG 19 ngành',
-        keywords: 'breadth rrg ban do nganh do rong thi truong heatmap',
+        subtitle: 'A/D Line, McClellan, % > MA50/200 & Bản đồ 11 Ngành QMV / RRG',
+        keywords: 'breadth rrg ban do 11 nganh qmv do rong thi truong heatmap',
         run: () => {
           close()
           setUiMode('pro')
@@ -337,7 +337,7 @@ export const CommandPaletteModal: React.FC = () => {
       {
         id: 'cmd-watchlist-panel',
         category: 'Biểu đồ',
-        title: 'Mở Danh Sách Mã Theo Dõi (Watchlist — Tách Biệt Danh Mục Thật)',
+        title: 'Mở Danh Sách Mã Theo Dõi (Watchlist — Tách Biệt Danh Mục)',
         subtitle: 'Xem bảng báo giá trực tiếp, cờ màu và các nhóm danh mục theo dõi QMV',
         keywords: 'watchlist theo doi danh sach ma bao gia',
         run: () => {
@@ -386,7 +386,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-yumeko-panel',
         category: 'Yumeko KT01',
         title: 'Mở bảng Ngữ cảnh Top-Down Yumeko (VM01 → DM01)',
-        subtitle: 'Xem Blackbox QMV thật, BCTC 8 quý, Vị thế DM01',
+        subtitle: 'Xem Blackbox QMV gốc, BCTC 8 quý, Vị thế DM01',
         keywords: 'yumeko topdown vm01 hp01 dn01 dm01',
         run: () => {
           close()

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Clock,
@@ -45,70 +45,100 @@ export const ForwardScorecardTab: React.FC = () => {
   const [verdictFilter, setVerdictFilter] = useState<'ALL' | 'ACTIONABLE_LONG' | 'WAIT_LIMIT' | 'HARD_VETO'>('ALL')
   const [dashboard, setDashboard] = useState<ForwardScorecardDashboardDto | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
+  const skipNextModeEffectRef = useRef(false)
 
   const loadDashboard = useCallback(
     async (mode: 'live_eod' | 'replay_60d_audit') => {
+      const seq = ++loadSeqRef.current
       setBusyAction('load')
       try {
         const res = await api.forwardScorecardGetDashboard(mode)
+        if (seq !== loadSeqRef.current) return
         setDashboard(res)
       } catch (err) {
+        if (seq !== loadSeqRef.current) return
         pushToast('error', `Không tải được Sổ Tiền Kiểm SHA-256: ${String(err)}`)
       } finally {
-        setBusyAction(null)
+        if (seq === loadSeqRef.current) {
+          setBusyAction((cur) => (cur === 'load' ? null : cur))
+        }
       }
     },
     [pushToast],
   )
 
   useEffect(() => {
+    if (skipNextModeEffectRef.current) {
+      skipNextModeEffectRef.current = false
+      return
+    }
     void loadDashboard(sealMode)
   }, [sealMode, loadDashboard])
 
   const handleSealDailyBatch = async () => {
+    const seq = ++loadSeqRef.current
     setBusyAction('seal_batch')
     try {
       const receipt = await api.forwardScorecardSealBatch({ sealMode: 'live_eod' })
-      setSealMode('live_eod')
       const fresh = await api.forwardScorecardGetDashboard('live_eod')
+      if (seq !== loadSeqRef.current) return
+      if (sealMode !== 'live_eod') {
+        skipNextModeEffectRef.current = true
+        setSealMode('live_eod')
+      }
       setDashboard(fresh)
       pushToast(
         'success',
         `Đã đóng dấu SHA-256 ngày ${receipt.asOfDate} (9-Ball ${receipt.nineBallCeiling} · PIT ${receipt.pitUniverseScanned ?? 80} mã): ${receipt.sealedActionable} Mua (${receipt.candKArmedSealed ?? 0} lệnh T+1) · ${receipt.sealedWaitLimit} Chờ Limit · ${receipt.sealedHardVeto} Hard Veto`,
       )
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       pushToast('error', `Đóng dấu lô EOD thất bại: ${String(err)}`)
     } finally {
-      setBusyAction(null)
+      if (seq === loadSeqRef.current) {
+        setBusyAction(null)
+      }
     }
   }
 
   const handleSealSingleActive = async () => {
+    const seq = ++loadSeqRef.current
     setBusyAction('seal_single')
     try {
       const entry = await api.forwardScorecardSealSingle({
         ticker: activeTicker,
         sourceActor: 'dock_manual',
       })
-      setSealMode('live_eod')
       const fresh = await api.forwardScorecardGetDashboard('live_eod')
+      if (seq !== loadSeqRef.current) return
+      if (sealMode !== 'live_eod') {
+        skipNextModeEffectRef.current = true
+        setSealMode('live_eod')
+      }
       setDashboard(fresh)
       pushToast(
         'success',
         `Đã niêm phong ${entry.ticker} (${entry.verdictKind}) · SHA-256 ${entry.payloadSha256.slice(0, 10)}…`,
       )
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       pushToast('error', `Không thể niêm phong mã ${activeTicker}: ${String(err)}`)
     } finally {
-      setBusyAction(null)
+      if (seq === loadSeqRef.current) {
+        setBusyAction(null)
+      }
     }
   }
 
   const handleSettleNow = async () => {
+    const seq = ++loadSeqRef.current
+    const targetMode = sealMode
     setBusyAction('settle')
     try {
-      const count = await api.forwardScorecardSettleNow(sealMode)
-      const fresh = await api.forwardScorecardGetDashboard(sealMode)
+      const count = await api.forwardScorecardSettleNow(targetMode)
+      const fresh = await api.forwardScorecardGetDashboard(targetMode)
+      if (seq !== loadSeqRef.current) return
       setDashboard(fresh)
       pushToast(
         'info',
@@ -117,26 +147,37 @@ export const ForwardScorecardTab: React.FC = () => {
           : 'Tất cả bản ghi hiện tại đã cập nhật tới phiên mới nhất trong sumi_market.db',
       )
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       pushToast('error', `Lỗi đối soát kết quả T+n: ${String(err)}`)
     } finally {
-      setBusyAction(null)
+      if (seq === loadSeqRef.current) {
+        setBusyAction(null)
+      }
     }
   }
 
   const handleRun60dAudit = async () => {
+    const seq = ++loadSeqRef.current
     setBusyAction('audit60')
     try {
-      setSealMode('replay_60d_audit')
       const res = await api.forwardScorecardRun60dAudit()
+      if (seq !== loadSeqRef.current) return
+      if (sealMode !== 'replay_60d_audit') {
+        skipNextModeEffectRef.current = true
+        setSealMode('replay_60d_audit')
+      }
       setDashboard(res)
       pushToast(
         'success',
         `Hoàn tất đối soát lùi 60 phiên (${res.totalSealedEntries} bản ghi niêm phong · ${res.settledT20TradesCount} lệnh T+20 hoàn tất)`,
       )
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       pushToast('error', `Lỗi chạy đối soát lùi 60 phiên: ${String(err)}`)
     } finally {
-      setBusyAction(null)
+      if (seq === loadSeqRef.current) {
+        setBusyAction(null)
+      }
     }
   }
 
@@ -537,7 +578,7 @@ export const ForwardScorecardTab: React.FC = () => {
               </div>
 
               <span style={{ color: 'var(--tv-text-muted)' }}>
-                Nguồn BB Thật Yumeko: <strong>{dashboard.qmvRealProvenancePct.toFixed(0)}%</strong> · Toàn vẹn SHA-256:{' '}
+                Nguồn BB Gốc Yumeko: <strong>{dashboard.qmvRealProvenancePct.toFixed(0)}%</strong> · Toàn vẹn SHA-256:{' '}
                 <strong style={{ color: dashboard.sha256AllVerified ? '#089981' : '#F23645' }}>
                   {dashboard.sha256AllVerified ? '100% Hợp lệ' : `CẢNH BÁO SỬA ĐỔI (${dashboard.tamperedEntriesCount})`}
                 </strong>
@@ -622,7 +663,7 @@ export const ForwardScorecardTab: React.FC = () => {
                         style={{ color: 'var(--tv-text-secondary)' }}
                       >
                         {sealMode === 'live_eod'
-                          ? 'Chưa có bản ghi Live EOD nào. Nhấn "Đóng Dấu Lô EOD Hôm Nay" để bắt đầu tích lũy 60 phiên tiền kiểm, hoặc nhấn "Chạy Thử Lửa 60 Phiên" để xem ngay đối soát lịch sử.'
+                          ? 'Chưa có bản ghi Live EOD nào. Nhấn "Đóng Dấu PIT & Lệnh T+1 Hôm Nay" để bắt đầu tích lũy 60 phiên tiền kiểm, hoặc nhấn "Chạy Thử Lửa 60 Phiên" để xem ngay đối soát lịch sử.'
                           : 'Nhấn nút "Chạy Thử Lửa 60 Phiên" ở góc phải để kiểm toán nhân quả 60 phiên gần nhất trên sumi_market.db.'}
                       </td>
                     </tr>
@@ -764,7 +805,7 @@ export const ForwardScorecardTab: React.FC = () => {
                         >
                           <span>
                             {row.blackboxProvenance === 'qmv_real'
-                              ? '🟢 QMV Thật'
+                              ? '🟢 QMV Gốc'
                               : row.blackboxProvenance === 'local_proxy_haircut50'
                                 ? '🟠 Proxy -50%'
                                 : '🔵 Proxy Chuẩn'}

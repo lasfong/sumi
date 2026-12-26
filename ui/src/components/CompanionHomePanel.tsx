@@ -202,14 +202,36 @@ export function isWeeklyPlanCurrentForReferenceDate(
 
 type OpportunitiesSubTab = 'attention' | 'watchlist' | 'qmv'
 
+interface AttentionSignalBadge {
+  labelVi: string
+  color: string
+  priority: number
+}
+
 interface AttentionSignalItem {
   key: string
   ticker: string
   symbol: string
-  kindBadgeVi: string
-  kindColor: string
+  badges: AttentionSignalBadge[]
   detailVi: string
   stopLossVnd?: number
+}
+
+function localizePretradeSeverityVi(severity: string): string {
+  switch (severity) {
+    case 'HARD_VETO':
+      return 'Chặn mua'
+    case 'HIGH_RISK_DEJA_VU':
+      return 'Rủi ro cao'
+    case 'WARN':
+    case 'CAUTION':
+      return 'Lưu ý'
+    case 'CLEAN':
+    case 'PASS':
+      return 'An toàn'
+    default:
+      return severity
+  }
 }
 
 function parseOptionalVndInput(raw: string): number | null {
@@ -673,55 +695,71 @@ export const CompanionHomePanel: React.FC = () => {
     }
   }, [shield, quotesMap, replay?.active, yumekoAsOf])
 
-  // Real-time `🔔 Cần Chú Ý` signals (triggered/near alerts + holdings < 2% from SL + plan notes within ±1.5% of trigger)
+  // Real-time `🔔 Cần Chú Ý` signals (consolidated 1 card per symbol so e.g. VCB alert + VCB SL breach never duplicate!)
   const attentionItems = useMemo<AttentionSignalItem[]>(() => {
     if (isBlindMasked) return []
-    const items: AttentionSignalItem[] = []
-    const seenKeys = new Set<string>()
+    const bySymbol = new Map<
+      string,
+      {
+        ticker: string
+        symbol: string
+        badges: AttentionSignalBadge[]
+        details: string[]
+        stopLossVnd?: number
+        minPriority: number
+      }
+    >()
+    const seenSignalKeys = new Set<string>()
     const replayActive = Boolean(replay?.active)
 
-    // 1. Triggered or near-target Price Alerts
-    for (const al of alerts) {
-      const tk = al.ticker.trim().toUpperCase()
-      const sym = tk.includes(':') ? tk.split(':')[1] : tk
-      const qAlert = !replayActive ? quotesMap[tk] : undefined
-      const qAlertYmd = qAlert ? timestampMsToIctYmd(qAlert.timestampMs) : null
-      const livePx =
-        qAlert && (!yumekoAsOf || (qAlertYmd !== null && qAlertYmd <= yumekoAsOf))
-          ? (qAlert.lastPrice ?? null)
-          : null
-      if (al.status === 'triggered') {
-        const key = `alert_trig_${al.id}`
-        seenKeys.add(key)
-        items.push({
-          key,
-          ticker: tk,
-          symbol: sym,
-          kindBadgeVi: '🔔 Đã khớp cảnh báo',
-          kindColor: 'var(--tv-warn-text)',
-          detailVi: `${al.message || `Chạm mốc ${fmtPriceVnd(al.targetPrice)}`}`,
+    const pushSymbolSignal = (params: {
+      signalKey: string
+      ticker: string
+      symbol: string
+      badgeVi: string
+      color: string
+      priority: number
+      detailVi: string
+      stopLossVnd?: number
+    }) => {
+      if (seenSignalKeys.has(params.signalKey)) return
+      seenSignalKeys.add(params.signalKey)
+      const symKey = params.symbol.trim().toUpperCase()
+      const existing = bySymbol.get(symKey)
+      if (!existing) {
+        bySymbol.set(symKey, {
+          ticker: params.ticker,
+          symbol: symKey,
+          badges: [{ labelVi: params.badgeVi, color: params.color, priority: params.priority }],
+          details: [params.detailVi],
+          stopLossVnd: params.stopLossVnd,
+          minPriority: params.priority,
         })
-      } else if (
-        al.status === 'armed' &&
-        al.targetPrice > 0 &&
-        livePx &&
-        livePx > 0 &&
-        Math.abs(livePx - al.targetPrice) / al.targetPrice <= 0.015
-      ) {
-        const key = `alert_near_${al.id}`
-        seenKeys.add(key)
-        items.push({
-          key,
-          ticker: tk,
-          symbol: sym,
-          kindBadgeVi: '⚡ Sát mốc cảnh báo',
-          kindColor: 'var(--tv-accent-text)',
-          detailVi: `Giá ${fmtPriceVnd(livePx)} cách mốc cảnh báo ${fmtPriceVnd(al.targetPrice)} ${(((livePx - al.targetPrice) / al.targetPrice) * 100).toFixed(1)}%`,
+        return
+      }
+      if (params.ticker.includes(':') && !existing.ticker.includes(':')) {
+        existing.ticker = params.ticker
+      }
+      if (!existing.badges.some((b) => b.labelVi === params.badgeVi)) {
+        existing.badges.push({
+          labelVi: params.badgeVi,
+          color: params.color,
+          priority: params.priority,
         })
+        existing.badges.sort((a, b) => a.priority - b.priority)
+      }
+      if (!existing.details.includes(params.detailVi)) {
+        existing.details.push(params.detailVi)
+      }
+      if (params.stopLossVnd && (!existing.stopLossVnd || params.priority <= 2)) {
+        existing.stopLossVnd = params.stopLossVnd
+      }
+      if (params.priority < existing.minPriority) {
+        existing.minPriority = params.priority
       }
     }
 
-    // 2. Holdings breaching or `< 2.0%` from Stop-Loss Keylevel (evaluates live effective price, SL distance & -6% hard SL)
+    // 1. Holdings breaching or `< 2.0%` from Stop-Loss Keylevel (highest urgency priority 1..2)
     for (const h of shield?.holdings ?? []) {
       const eff = resolveEffectiveHoldingLiveMetrics(
         h,
@@ -745,9 +783,6 @@ export const CompanionHomePanel: React.FC = () => {
       const isNearSl =
         !isBreach && typeof eff.effDistToSlPct === 'number' && eff.effDistToSlPct < 2.0
       if (!isBreach && !isNearSl) continue
-      const key = `hold_sl_${h.symbol}`
-      if (seenKeys.has(key)) continue
-      seenKeys.add(key)
       const useMechSlRef =
         breachedMechSl6 &&
         !(typeof eff.effDistToSlPct === 'number' && eff.effDistToSlPct < 0)
@@ -762,12 +797,13 @@ export const CompanionHomePanel: React.FC = () => {
         useMechSlRef && mechSl6Vnd > 0
           ? ((eff.effMarketPriceVnd - mechSl6Vnd) / mechSl6Vnd) * 100
           : eff.effDistToSlPct
-      items.push({
-        key,
+      pushSymbolSignal({
+        signalKey: `hold_sl_${h.symbol}`,
         ticker: h.canonicalTicker,
         symbol: h.symbol,
-        kindBadgeVi: isBreach ? '🔴 Gãy SL Keylevel' : '🟠 Sát SL (< 2%)',
-        kindColor: isBreach ? 'var(--tv-down-text)' : 'var(--tv-warn-text)',
+        badgeVi: isBreach ? '🔴 Gãy SL Keylevel' : '🟠 Sát SL (< 2%)',
+        color: isBreach ? 'var(--tv-down-text)' : 'var(--tv-warn-text)',
+        priority: isBreach ? 1 : 2,
         detailVi: `Thị giá ${fmtPriceVnd(eff.effMarketPriceVnd)} vs SL ${fmtPriceVnd(effectiveSlRefVnd)}${
           typeof effectiveSlDistPct === 'number'
             ? ` (${effectiveSlDistPct >= 0 ? '+' : ''}${effectiveSlDistPct.toFixed(1)}%)`
@@ -775,6 +811,45 @@ export const CompanionHomePanel: React.FC = () => {
         }`,
         stopLossVnd: effectiveSlRefVnd,
       })
+    }
+
+    // 2. Triggered or near-target Price Alerts (priority 3..4)
+    for (const al of alerts) {
+      const tk = al.ticker.trim().toUpperCase()
+      const sym = tk.includes(':') ? tk.split(':')[1]! : tk
+      const qAlert = !replayActive ? quotesMap[tk] : undefined
+      const qAlertYmd = qAlert ? timestampMsToIctYmd(qAlert.timestampMs) : null
+      const livePx =
+        qAlert && (!yumekoAsOf || (qAlertYmd !== null && qAlertYmd <= yumekoAsOf))
+          ? (qAlert.lastPrice ?? null)
+          : null
+      if (al.status === 'triggered') {
+        pushSymbolSignal({
+          signalKey: `alert_trig_${al.id}`,
+          ticker: tk,
+          symbol: sym,
+          badgeVi: '🔔 Đã khớp cảnh báo',
+          color: 'var(--tv-warn-text)',
+          priority: 3,
+          detailVi: `${al.message || `Chạm mốc ${fmtPriceVnd(al.targetPrice)}`}`,
+        })
+      } else if (
+        al.status === 'armed' &&
+        al.targetPrice > 0 &&
+        livePx &&
+        livePx > 0 &&
+        Math.abs(livePx - al.targetPrice) / al.targetPrice <= 0.015
+      ) {
+        pushSymbolSignal({
+          signalKey: `alert_near_${al.id}`,
+          ticker: tk,
+          symbol: sym,
+          badgeVi: '⚡ Sát mốc cảnh báo',
+          color: 'var(--tv-accent-text)',
+          priority: 4,
+          detailVi: `Giá ${fmtPriceVnd(livePx)} cách mốc cảnh báo ${fmtPriceVnd(al.targetPrice)} ${(((livePx - al.targetPrice) / al.targetPrice) * 100).toFixed(1)}%`,
+        })
+      }
     }
 
     // 3. Planned symbols (`SymbolPlanNoteV1`) within `±1.5%` of `triggerPriceVnd` (or `targetPriceVnd`)
@@ -785,7 +860,7 @@ export const CompanionHomePanel: React.FC = () => {
         quotesMap,
       })
       if (!canonTk) continue
-      const sym = canonTk.includes(':') ? canonTk.split(':')[1] : canonTk
+      const sym = canonTk.includes(':') ? canonTk.split(':')[1]! : canonTk
       const heldItem = shield?.holdings.find((h) => h.symbol.toUpperCase() === sym)
       const heldPx = heldItem
         ? resolveEffectiveHoldingLiveMetrics(
@@ -807,16 +882,14 @@ export const CompanionHomePanel: React.FC = () => {
         if (!anchorPx || anchorPx <= 0) return
         const distRatio = Math.abs(curPx - anchorPx) / anchorPx
         if (distRatio <= 0.015) {
-          const key = `plan_${sym}_${labelVi}`
-          if (seenKeys.has(key)) return
-          seenKeys.add(key)
           const diffPct = ((curPx - anchorPx) / anchorPx) * 100
-          items.push({
-            key,
+          pushSymbolSignal({
+            signalKey: `plan_${sym}_${labelVi}`,
             ticker: canonTk,
             symbol: sym,
-            kindBadgeVi: `🎯 Sát ${labelVi}`,
-            kindColor: 'var(--tv-up-text)',
+            badgeVi: `🎯 Sát ${labelVi}`,
+            color: 'var(--tv-up-text)',
+            priority: 5,
             detailVi: `Giá ${formatPlanPriceLabel(curPx, canonTk)} cách ${labelVi} ${formatPlanPriceLabel(anchorPx, canonTk)} (${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(1)}%)${
               note.noteVi ? ` · ${note.noteVi}` : ''
             }`,
@@ -828,7 +901,16 @@ export const CompanionHomePanel: React.FC = () => {
       checkAnchor(note.targetPriceVnd, 'mục tiêu TP')
     }
 
-    return items
+    return Array.from(bySymbol.values())
+      .sort((a, b) => a.minPriority - b.minPriority)
+      .map((entry) => ({
+        key: `attn_${entry.symbol}`,
+        ticker: entry.ticker,
+        symbol: entry.symbol,
+        badges: entry.badges,
+        detailVi: entry.details.join(' · '),
+        stopLossVnd: entry.stopLossVnd,
+      }))
   }, [
     isBlindMasked,
     alerts,
@@ -1517,7 +1599,7 @@ export const CompanionHomePanel: React.FC = () => {
                     >
                       {companionWeeklyPlan && !isWeeklyPlanCurrent
                         ? `Kịch bản gần nhất từ Yumeko là ${companionWeeklyPlan.week_id} (${companionWeeklyPlan.as_of}) — tuần này chưa có bản niêm phong mới, Sumi tổng hợp trực tiếp việc cần làm hôm nay:`
-                        : 'Tuần này chưa có Kịch bản Tuần niêm phong từ Yumeko — Sumi tổng hợp trực tiếp từ Hộp số Thị trường & Danh mục thật:'}
+                        : 'Tuần này chưa có Kịch bản Tuần niêm phong từ Yumeko — Sumi tổng hợp trực tiếp từ Hộp số Thị trường & Danh mục:'}
                     </div>
                     <ul className="list-disc pl-4 space-y-0.5 text-[11px] m-0">
                       <li>
@@ -1525,7 +1607,7 @@ export const CompanionHomePanel: React.FC = () => {
                         Slot = 12.5% NAV · Trần 20% NAV/mã).
                       </li>
                       <li>
-                        <strong>Ưu tiên Danh mục thật:</strong>{' '}
+                        <strong>Ưu tiên Danh mục:</strong>{' '}
                         {shield?.synced ? (
                           <span className="tabular-nums">
                             🔴 Gãy SL: <strong>{holdingTierCounts[1]}</strong> · 🟠 Quá trần 20%:{' '}
@@ -1584,51 +1666,75 @@ export const CompanionHomePanel: React.FC = () => {
                     </div>
 
                     <div className="grid grid-cols-3 gap-1.5 tabular-nums">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        aria-label="Mốc giá kích hoạt kế hoạch (VND)"
-                        data-testid="plan-note-trigger-input"
-                        value={noteTriggerPx}
-                        onChange={(e) => setNoteTriggerPx(e.target.value)}
-                        placeholder="Mốc kích hoạt (đ)"
-                        className="px-2 py-1 rounded text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          color: 'var(--tv-text-primary)',
-                          border: '1px solid var(--tv-border)',
-                        }}
-                      />
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        aria-label="Mốc cắt lỗ kế hoạch (VND)"
-                        data-testid="plan-note-sl-input"
-                        value={noteSlPx}
-                        onChange={(e) => setNoteSlPx(e.target.value)}
-                        placeholder="Cắt lỗ SL (đ)"
-                        className="px-2 py-1 rounded text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          color: 'var(--tv-text-primary)',
-                          border: '1px solid var(--tv-border)',
-                        }}
-                      />
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        aria-label="Mốc mục tiêu chốt lời (VND)"
-                        data-testid="plan-note-tp-input"
-                        value={noteTpPx}
-                        onChange={(e) => setNoteTpPx(e.target.value)}
-                        placeholder="Mục tiêu TP (đ)"
-                        className="px-2 py-1 rounded text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--tv-bg-input)',
-                          color: 'var(--tv-text-primary)',
-                          border: '1px solid var(--tv-border)',
-                        }}
-                      />
+                      <label className="block space-y-0.5">
+                        <span
+                          className="block text-[11px] font-semibold leading-tight"
+                          style={{ color: 'var(--tv-accent-text)' }}
+                        >
+                          Kích hoạt
+                        </span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Mốc giá kích hoạt kế hoạch (VND)"
+                          data-testid="plan-note-trigger-input"
+                          value={noteTriggerPx}
+                          onChange={(e) => setNoteTriggerPx(e.target.value)}
+                          placeholder="Mốc kích hoạt (đ)"
+                          className="w-full px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                      </label>
+                      <label className="block space-y-0.5">
+                        <span
+                          className="block text-[11px] font-semibold leading-tight"
+                          style={{ color: 'var(--tv-down-text)' }}
+                        >
+                          Cắt lỗ SL
+                        </span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Mốc cắt lỗ kế hoạch (VND)"
+                          data-testid="plan-note-sl-input"
+                          value={noteSlPx}
+                          onChange={(e) => setNoteSlPx(e.target.value)}
+                          placeholder="Cắt lỗ SL (đ)"
+                          className="w-full px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                      </label>
+                      <label className="block space-y-0.5">
+                        <span
+                          className="block text-[11px] font-semibold leading-tight"
+                          style={{ color: 'var(--tv-up-text)' }}
+                        >
+                          Chốt lời TP
+                        </span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label="Mốc mục tiêu chốt lời (VND)"
+                          data-testid="plan-note-tp-input"
+                          value={noteTpPx}
+                          onChange={(e) => setNoteTpPx(e.target.value)}
+                          placeholder="Mục tiêu TP (đ)"
+                          className="w-full px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                      </label>
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -1724,7 +1830,7 @@ export const CompanionHomePanel: React.FC = () => {
                   className="w-full py-1.5 px-3 rounded text-[11.5px] font-bold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer flex items-center justify-center gap-1.5"
                 >
                   <Target className="w-3.5 h-3.5 shrink-0" />
-                  <span>🎯 Lập Kế Hoạch Lệnh &amp; Kiểm Tra Gác Cổng (@{mainPaneShortSym})</span>
+                  <span>Lập Kế Hoạch Lệnh &amp; Kiểm Tra Gác Cổng (@{mainPaneShortSym})</span>
                 </button>
 
                 <details
@@ -1769,7 +1875,7 @@ export const CompanionHomePanel: React.FC = () => {
                           checked={Boolean(chk?.step2PortfolioSlDone)}
                           onChange={() => void handleToggleChecklistStep('step2')}
                         />
-                        <span>2. Đã rà mốc Stop-Loss Keylevel các mã trong Danh mục thật</span>
+                        <span>2. Đã rà mốc Stop-Loss Keylevel các mã trong Danh mục</span>
                       </label>
                       <label className="flex items-center gap-2 cursor-pointer">
                         <input
@@ -1960,8 +2066,8 @@ export const CompanionHomePanel: React.FC = () => {
                 <strong>
                   Chế độ Thi Mù Dojo ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang bật:
                 </strong>{' '}
-                Danh mục thật tạm ẩn để chống lộ mã &amp; mốc giá cho đến khi bạn bấm{' '}
-                <strong>Lật mở đề</strong>!
+                Danh mục tạm ẩn để chống lộ mã &amp; mốc giá cho đến khi bạn bấm{' '}
+                <strong>Lật Mở Đề</strong>!
               </div>
             ) : (
               <div className="space-y-2">
@@ -1978,7 +2084,7 @@ export const CompanionHomePanel: React.FC = () => {
                         className="w-3.5 h-3.5"
                         style={{ color: 'var(--tv-up-text)' }}
                       />
-                      <span>Khiên Danh Mục Thật (Read-Only · 4 Tầng QMV)</span>
+                      <span>Khiên Danh Mục (Chỉ đọc · 4 Tầng QMV)</span>
                     </div>
                     <div className="flex items-center gap-1">
                       {!replay?.active &&
@@ -2079,9 +2185,9 @@ export const CompanionHomePanel: React.FC = () => {
                     style={{ backgroundColor: 'var(--tv-bg-panel)' }}
                   >
                     {companionHydrating
-                      ? 'Đang nạp Danh mục thật từ kho cục bộ...'
+                      ? 'Đang nạp Danh mục từ kho cục bộ...'
                       : (shield?.summaryVi ??
-                        'Bấm Đồng bộ để tải Danh mục thật & toàn bộ lịch sử khớp lệnh 2021–2026 từ Doraemi/Yumeko.')}
+                        'Bấm Đồng bộ để tải Danh mục & toàn bộ lịch sử khớp lệnh 2021–2026 từ Doraemi/Yumeko.')}
                   </div>
                 ) : shield.holdings.length === 0 ? (
                   <div
@@ -2384,7 +2490,7 @@ export const CompanionHomePanel: React.FC = () => {
                   Chế độ Thi Mù Dojo ({replay?.blindDrill?.aliasCode ?? 'MÃ ẨN'}) đang bật:
                 </strong>{' '}
                 Cảnh báo giá, Watchlist cá nhân &amp; danh sách Cơ hội QMV tạm ẩn 100% để chống lộ
-                mã thật cho đến khi bạn bấm <strong>Lật mở đề</strong>!
+                mã gốc cho đến khi bạn bấm <strong>Lật Mở Đề</strong>!
               </div>
             ) : (
               <div className="space-y-2">
@@ -2470,12 +2576,15 @@ export const CompanionHomePanel: React.FC = () => {
                           >
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-bold text-[12px]">{item.symbol}</span>
-                              <span
-                                className="text-[11px] font-bold"
-                                style={{ color: item.kindColor }}
-                              >
-                                {item.kindBadgeVi}
-                              </span>
+                              {item.badges.map((b) => (
+                                <span
+                                  key={b.labelVi}
+                                  className="text-[11px] font-bold"
+                                  style={{ color: b.color }}
+                                >
+                                  {b.labelVi}
+                                </span>
+                              ))}
                             </div>
                             <div
                               className="text-[11px] leading-snug"
@@ -2840,7 +2949,7 @@ export const CompanionHomePanel: React.FC = () => {
               >
                 <div className="h-[28px] px-2 flex items-center justify-between gap-1.5 whitespace-nowrap">
                   <span className="min-w-0 flex-1 font-bold truncate">
-                    ⚠️ Deja-Vu {pretradeGuard.symbol} · {pretradeGuard.severity}
+                    ⚠️ Deja-Vu {pretradeGuard.symbol} · {localizePretradeSeverityVi(pretradeGuard.severity)}
                     {quickLossTag ? ` · ${quickLossTag}` : ''}
                   </span>
                   <div className="flex items-center gap-1 shrink-0">
@@ -2849,10 +2958,10 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         onClick={() => void handleInspectCompanionPastLoss(loss0)}
                         title="Xem vết xe đổ 2021–2026 trên biểu đồ"
-                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0"
+                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
                         style={{ color: 'var(--tv-accent-text)' }}
                       >
-                        🪞 Vết xe
+                        🪞 Vết xe đổ
                       </button>
                     )}
                     <button
@@ -3070,7 +3179,7 @@ export const CompanionHomePanel: React.FC = () => {
               type="button"
               data-testid="companion-zen-restore-pill"
               onClick={toggleZenChartMode}
-              className="absolute top-2 left-2.5 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer"
+              className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer whitespace-nowrap"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid #089981',
