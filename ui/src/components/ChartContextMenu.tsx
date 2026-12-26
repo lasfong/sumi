@@ -265,63 +265,71 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
 
       <hr className="my-1 border-0 h-px" style={{ backgroundColor: 'var(--tv-border)' }} />
 
-      <button
-        type="button"
-        role={itemRole}
-        disabled={menu.price === null}
-        className={itemCls}
-        onClick={() => {
-          onCreateAlertAtPrice()
-          onClose()
-        }}
-      >
-        <span className="flex items-center gap-2 truncate">
-          <BellPlus aria-hidden="true" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
-          <span className="truncate">Cảnh báo giá tại {menu.priceLabel}</span>
-        </span>
-      </button>
+      {menu.price !== null ? (
+        <>
+          <button
+            type="button"
+            role={itemRole}
+            className={itemCls}
+            onClick={() => {
+              onCreateAlertAtPrice()
+              onClose()
+            }}
+          >
+            <span className="flex items-center gap-2 truncate">
+              <BellPlus aria-hidden="true" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
+              <span className="truncate">Cảnh báo giá tại {menu.priceLabel}</span>
+            </span>
+          </button>
 
-      <button
-        type="button"
-        role={itemRole}
-        data-testid="ctx-menu-buy-at-price"
-        disabled={menu.price === null}
-        className={itemCls}
-        onClick={() => {
-          onBuyLimitAtPrice()
-          onClose()
-        }}
-      >
-        <span className="flex items-center gap-2 truncate">
-          <TrendingUp aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
-          <span className="truncate">
-            {isReplayActive
-              ? `Đặt lệnh [Giả lập] MUA (LO) @ ${menu.priceLabel}`
-              : `🎯 Lập Kế Hoạch Mua @ ${menu.priceLabel}`}
-          </span>
-        </span>
-      </button>
+          <button
+            type="button"
+            role={itemRole}
+            data-testid="ctx-menu-buy-at-price"
+            className={itemCls}
+            onClick={() => {
+              onBuyLimitAtPrice()
+              onClose()
+            }}
+          >
+            <span className="flex items-center gap-2 truncate">
+              <TrendingUp aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+              <span className="truncate">
+                {isReplayActive
+                  ? `Đặt lệnh [Giả lập] MUA (LO) @ ${menu.priceLabel}`
+                  : `Lập Kế Hoạch Mua @ ${menu.priceLabel}`}
+              </span>
+            </span>
+          </button>
 
-      <button
-        type="button"
-        role={itemRole}
-        data-testid="ctx-menu-sell-at-price"
-        disabled={menu.price === null}
-        className={itemCls}
-        onClick={() => {
-          onSellLimitAtPrice()
-          onClose()
-        }}
-      >
-        <span className="flex items-center gap-2 truncate">
-          <TrendingDown aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
-          <span className="truncate">
-            {isReplayActive
-              ? `Đặt lệnh [Giả lập] BÁN (LO) @ ${menu.priceLabel}`
-              : `🎯 Lập Kế Hoạch Bán/Hạ @ ${menu.priceLabel}`}
-          </span>
-        </span>
-      </button>
+          <button
+            type="button"
+            role={itemRole}
+            data-testid="ctx-menu-sell-at-price"
+            className={itemCls}
+            onClick={() => {
+              onSellLimitAtPrice()
+              onClose()
+            }}
+          >
+            <span className="flex items-center gap-2 truncate">
+              <TrendingDown aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
+              <span className="truncate">
+                {isReplayActive
+                  ? `Đặt lệnh [Giả lập] BÁN (LO) @ ${menu.priceLabel}`
+                  : `Lập Kế Hoạch Bán/Hạ @ ${menu.priceLabel}`}
+              </span>
+            </span>
+          </button>
+        </>
+      ) : (
+        <div
+          className="px-3 py-1.5 text-[11px] leading-snug"
+          style={{ color: 'var(--tv-text-muted)' }}
+        >
+          Nhấp chuột phải trên vùng đồ thị nến để đặt Cảnh báo hoặc Kế hoạch lệnh theo mức giá.
+        </div>
+      )}
 
       {isReplayActive && hasOpenPosition && onSetStopLossAtPrice && onSetTakeProfitAtPrice && (
         <>

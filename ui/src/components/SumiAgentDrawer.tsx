@@ -1896,7 +1896,6 @@ export const SumiAgentDrawer: React.FC<{
             }}
           >
             <div className="font-bold flex items-center gap-1" style={{ color: 'var(--tv-text-primary)' }}>
-              <BookOpen className="w-3.5 h-3.5 text-[#089981]" />
               <span>📖 Cẩm Nang &amp; Hướng Dẫn Sumi</span>
             </div>
             <button
@@ -2061,16 +2060,18 @@ export const SumiAgentDrawer: React.FC<{
               </>
             )}
 
-            <span
-              className="px-1.5 py-0 rounded text-[11px] font-semibold min-w-0 truncate"
-              style={{
-                backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
-                color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
-              }}
-              title={isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker} · ${activePane.interval}`}
-            >
-              {isBlindMasked ? `🔒 ${displayTicker}` : `@${shortDisplaySym}·${activePane.interval}`}
-            </span>
+            {(isBlindMasked || isFullscreen || isEmbedded || width >= 440) && (
+              <span
+                className="px-1.5 py-0 rounded text-[11px] font-semibold min-w-0 truncate"
+                style={{
+                  backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
+                  color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
+                }}
+                title={isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker} · ${activePane.interval}`}
+              >
+                {isBlindMasked ? `🔒 ${displayTicker}` : `@${shortDisplaySym}·${activePane.interval}`}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
@@ -2368,8 +2369,7 @@ export const SumiAgentDrawer: React.FC<{
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="font-bold text-[12px] flex items-center gap-1.5" style={{ color: 'var(--tv-text-primary)' }}>
-                        <BookOpen className="w-3.5 h-3.5 text-[#089981]" />
-                        <span>📖 Hướng dẫn tôi sử dụng Sumi ({SUMI_WORKSTATION_VERSION})</span>
+                        <span>📖 Hướng dẫn tôi sử dụng Sumi</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button

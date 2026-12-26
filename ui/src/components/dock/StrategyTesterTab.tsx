@@ -93,8 +93,7 @@ function MonteCarloFanChart({ envelopes, initialCash }: { envelopes: QuantileEnv
 const SUMI_V4_PRIMARY_PRESETS: Array<{ key: StrategyPresetSlug; label: string }> = [
   {
     key: 'sumi_v4_pa_vp_vpa',
-    label:
-      '★ Sumi v4 Chủ Lực (1D) — PA Flip-Zone ≤2 Chạm × Volume Profile 60d × VPA Tiết Cung (Native BB v4.1)',
+    label: '★ Sumi v4 Chủ Lực (1D · PA × VP60 × VPA)',
   },
   {
     key: 'qmv_s8',
@@ -890,7 +889,11 @@ export const StrategyTesterTab: React.FC = () => {
               setTakeProfitPct('')
             }
           }}
-          className="h-[24px] px-1.5 rounded text-[11px] font-semibold max-w-[185px] xl:max-w-[235px] 2xl:max-w-[270px] shrink-0"
+          className={`h-[24px] px-1.5 rounded text-[11px] font-semibold shrink-0 ${
+            btResult
+              ? 'max-w-[215px] xl:max-w-[260px] 2xl:max-w-[295px]'
+              : 'max-w-[265px] xl:max-w-[320px] 2xl:max-w-[360px]'
+          }`}
           style={{
             backgroundColor: 'var(--tv-bg-input)',
             color: 'var(--tv-text-primary)',

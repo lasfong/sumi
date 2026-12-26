@@ -51,6 +51,7 @@ function compactSumiV4FlowLegends(rawLegends: TooltipLegend[] | undefined): Tool
 function createSumiV4FlowCtxProxy(
   ctx: CanvasRenderingContext2D,
   shiftHudPillToSecondRow: boolean,
+  shiftRightPx: number,
 ): CanvasRenderingContext2D {
   return new Proxy(ctx, {
     get(target, prop) {
@@ -65,18 +66,22 @@ function createSumiV4FlowCtxProxy(
           h: number,
           radii?: number | DOMPointInit | Array<number | DOMPointInit>,
         ) => {
-          const adjY = shiftHudPillToSecondRow && y < 18 ? 22 : y
-          return target.roundRect(x, adjY, w, h, radii as number)
+          const isHudPill = shiftHudPillToSecondRow && y < 18
+          const adjX = isHudPill ? x + shiftRightPx : x
+          const adjY = isHudPill ? 22 : y
+          return target.roundRect(adjX, adjY, w, h, radii as number)
         }
       }
       if (prop === 'fillText') {
         return (text: string, x: number, y: number, maxWidth?: number) => {
           const clean = normalizeSumiV4ProvenanceCopy(String(text))
-          const adjY = shiftHudPillToSecondRow && y < 22 ? 22 + 8.5 : y
+          const isHudText = shiftHudPillToSecondRow && y < 22
+          const adjX = isHudText ? x + shiftRightPx : x
+          const adjY = isHudText ? 22 + 8.5 : y
           if (typeof maxWidth === 'number') {
-            return target.fillText(clean, x, adjY, maxWidth)
+            return target.fillText(clean, adjX, adjY, maxWidth)
           }
-          return target.fillText(clean, x, adjY)
+          return target.fillText(clean, adjX, adjY)
         }
       }
       const val = Reflect.get(target, prop, target)
@@ -197,7 +202,8 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
             const adjWidth = shiftToSecondRow
               ? Math.min(rawWidth, 879)
               : Math.max(220, rawWidth - 116)
-            const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow)
+            const shiftRightPx = shiftToSecondRow ? Math.max(0, rawWidth - adjWidth) : 0
+            const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow, shiftRightPx)
             return origDraw({
               ...params,
               ctx: proxiedCtx,

@@ -3743,10 +3743,27 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const rect = el.getBoundingClientRect()
     const localX = e.clientX - rect.left
     const localY = e.clientY - rect.top
+    const hasBars = chart.getDataList().length > 0
+    const candleMainSize = chart.getSize('candle_pane', 'main')
+    const candleTopPx = candleMainSize?.top ?? 0
+    const candleBottomPx =
+      candleMainSize && candleMainSize.height > 0
+        ? candleMainSize.top + candleMainSize.height
+        : candlePaneAnchor.candleHeightPx > 0
+          ? candlePaneAnchor.candleHeightPx
+          : rect.height
+    const isInsideCandlePane = localY >= candleTopPx && localY <= candleBottomPx
     const converted = chart.convertFromPixel([{ x: localX, y: localY }], { paneId: 'candle_pane' })
     const pt = Array.isArray(converted) ? converted[0] : converted
-    const price = typeof pt?.value === 'number' && Number.isFinite(pt.value) ? pt.value : null
-    const timestamp = resolveTimestampAtX(localX)
+    const rawValue = typeof pt?.value === 'number' && Number.isFinite(pt.value) ? pt.value : null
+    const price =
+      hasBars &&
+      isInsideCandlePane &&
+      rawValue !== null &&
+      (isSyntheticFormulaTicker(pane.ticker) || rawValue > 0)
+        ? rawValue
+        : null
+    const timestamp = hasBars ? resolveTimestampAtX(localX) : null
     const prec = chart.getSymbol()?.pricePrecision ?? 0
     const priceLabel =
       price !== null
