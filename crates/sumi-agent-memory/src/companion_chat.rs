@@ -1617,27 +1617,27 @@ impl SumiAgentMemoryStore {
                     }
                 }
 
-                let mut md = String::from(
-                    "### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.5.1` (`10 – 15 Phút/Ngày`)\n\n",
-                );
+                let mut md =
+                    String::from("### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.6` (`10 – 15 Phút/Ngày`)\n\n");
                 if let (Some(step_n), Some(excerpt)) = (requested_step, recent_step_excerpt) {
                     md.push_str(&format!(
                         "- **Nhắc lại Bước {step_n} (từ mạch hội thoại gần nhất):** {excerpt}\n"
                     ));
                 } else if requested_step == Some(2) {
                     md.push_str(
-                        "- **Bước 2 (`08:40` Sáng — Rà Khiên Bảo Vệ Danh Mục, 1p30s):** Mở thẻ `💼 Danh Mục` ở không gian `🧭 Hôm Nay` kiểm tra 2 cột `Trong phiên` vs `Tổng vị thế`, đường cắt lỗ `Stop-Loss Keylevel` (vạch đỏ đứt nét trên biểu đồ) và mốc chốt lãi một nửa (`>= +24%`).\n",
+                        "- **Bước 2 (`08:40` Sáng — Rà Khiên Bảo Vệ Danh Mục, 1p30s):** Mở thẻ `💼 Danh Mục` ở không gian `🧭 Hôm Nay` kiểm tra 2 cột `Trong phiên` vs `Tổng vị thế`, đường cắt lỗ `Stop-Loss Keylevel` (`SL`, vạch đỏ đứt nét trên biểu đồ) và mốc chốt lãi một nửa (`>= +24%`).\n",
                     );
                 }
                 if hits.is_empty() {
                     md.push_str(
                         "- **Buổi sáng (`08:40` — 3 phút tại `🧭 Hôm Nay`):** Nhìn `Market Pulse Strip` & Hộp số `0/2/4/6 Slot` -> Đọc `📋 Kế Hoạch` & ghim `📌 Kế hoạch mã` lên biểu đồ -> Rà `💼 Danh Mục` & `🔭 Theo Dõi & Cơ Hội` (`🔔 Cần Chú Ý`).\n\
-                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm; bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi đặt lệnh thật.\n\
-                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Bấm `🗄️ Dữ Liệu → 🔄 Làm Mới Toàn Bộ (1 Chạm)` -> Lọc mã tại `📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV` (bấm `[⤢]` phóng full bảng) -> Tập 1 ván `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`.\n",
+                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm; bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi đặt lệnh.\n\
+                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Hệ thống tự chốt nến EOD nền (hoặc bấm `🗄️ Dữ Liệu → Làm Mới Toàn Bộ`) -> Lọc mã tại `📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV` (bấm `[⤢]` phóng full bảng) -> Tập 1 ván `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`.\n",
                     );
                 } else {
                     for h in &hits {
-                        md.push_str(&format!("- **{}:** {}\n", h.heading, h.snippet));
+                        let clean_snip = clean_fts_snippet_for_markdown(&h.snippet);
+                        md.push_str(&format!("- **{}:** {}\n", h.heading, clean_snip));
                     }
                 }
                 md.push_str(
@@ -1680,7 +1680,7 @@ impl SumiAgentMemoryStore {
             CompanionIntentKind::RealPortfolioShield => {
                 let shield = self.evaluate_personal_holding_shield(market_store, &as_of)?;
                 let mut md = format!(
-                    "### 💼 Khiên Bảo Vệ Danh Mục Thật (`as_of = {}`)\n\n",
+                    "### 💼 Khiên Bảo Vệ Danh Mục (`as_of = {}`)\n\n",
                     shield.as_of
                 );
                 if !shield.synced {
@@ -1690,7 +1690,7 @@ impl SumiAgentMemoryStore {
                     ));
                 } else {
                     md.push_str(&format!(
-                        "- **Tổng tài sản `NAV`:** `{:.1} triệu VND` · **Tiền mặt thật:** `{:.1} triệu VND` (`{:.1}% NAV` — chuẩn đệm tối thiểu `{:.0}%`).\n- **Tóm tắt:** {}\n\n",
+                        "- **Tổng tài sản `NAV`:** `{:.1} triệu VND` · **Tiền mặt:** `{:.1} triệu VND` (`{:.1}% NAV` — chuẩn đệm tối thiểu `{:.0}%`).\n- **Tóm tắt:** {}\n\n",
                         shield.nav_vnd / 1_000_000.0,
                         shield.cash_vnd / 1_000_000.0,
                         shield.cash_ratio_pct,
@@ -1715,7 +1715,7 @@ impl SumiAgentMemoryStore {
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_focus_pf".to_owned(),
-                    label: "💼 Xem Thẻ Danh Mục Thật".to_owned(),
+                    label: "💼 Xem Thẻ Danh Mục".to_owned(),
                     action_kind: "focus_companion_card".to_owned(),
                     target: Some("portfolio".to_owned()),
                 }];
@@ -1967,8 +1967,8 @@ impl SumiAgentMemoryStore {
 
                 let mut md = format!(
                     "### 🛡️ Còi Gác Cổng Ký Ức Cho Mã `{}` (`{}`)\n\n{}\n\n\
-                     - **Sức mua thật tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **1 Full Slot (`12.5% NAV`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
-                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Flip-Zone` / `Keylevel` ngay từ lệnh vào `M2/M3` (cấm bắt đáy `S2` bằng tiền thật); nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
+                     - **Sức mua tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **1 Full Slot (`12.5% NAV`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
+                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Flip-Zone` / `Keylevel` ngay từ lệnh vào `M2/M3` (cấm bắt đáy `S2` trong thực chiến); nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
                     guard.symbol,
                     guard.severity,
                     guard.banner_markdown_vi,
@@ -2015,6 +2015,96 @@ impl SumiAgentMemoryStore {
             }
         }
     }
+}
+
+/// Strips internal FTS5 highlight sentinels (`\u{0001}` / `\u{0002}`) while preserving genuine
+/// Markdown UI brackets (`[⤢]`, `[Khóa M03]`, `[Mẫu v4 ▾]`, `[Trần/Sàn]`) and balancing any
+/// inline code `` ` `` or bold `**` spans truncated at the FTS5 `28`-token snippet boundary.
+#[must_use]
+pub fn clean_fts_snippet_for_markdown(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len() + 4);
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\u{0001}' || ch == '\u{0002}' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !s.is_empty() {
+                s.push(' ');
+                prev_space = true;
+            }
+        } else {
+            s.push(ch);
+            prev_space = false;
+        }
+    }
+    if s.ends_with(' ') {
+        s.pop();
+    }
+
+    let backtick_count = s.bytes().filter(|&b| b == b'`').count();
+    if backtick_count % 2 == 1 {
+        let first_bt = s.find('`').unwrap_or(0);
+        let last_bt = s.rfind('`').unwrap_or(0);
+        let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
+        let ends_ellipsis = s.ends_with('…') || s.ends_with("...");
+        if starts_ellipsis && (!ends_ellipsis || first_bt < s.len().saturating_sub(last_bt)) {
+            if let Some(after_lead) = s.strip_prefix("… ") {
+                s = format!("… `{after_lead}");
+            } else if let Some(after_lead) = s.strip_prefix("... ") {
+                s = format!("... `{after_lead}");
+            } else {
+                s.insert(0, '`');
+            }
+        } else if let Some(before_tail) = s.strip_suffix(" …") {
+            s = format!("{before_tail}` …");
+        } else if let Some(before_tail) = s.strip_suffix(" ...") {
+            s = format!("{before_tail}` ...");
+        } else {
+            s.push('`');
+        }
+    }
+
+    let mut bold_positions: Vec<usize> = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            bold_positions.push(i);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if bold_positions.len() % 2 == 1 {
+        let first_b = bold_positions[0];
+        let last_b = *bold_positions.last().unwrap();
+        let starts_ellipsis = s.starts_with('…') || s.starts_with("...");
+        let ends_ellipsis = s.ends_with('…') || s.ends_with("...");
+        if starts_ellipsis && (!ends_ellipsis || first_b < s.len().saturating_sub(last_b)) {
+            if let Some(after_lead) = s.strip_prefix("… ") {
+                s = format!("… **{after_lead}");
+            } else if let Some(after_lead) = s.strip_prefix("... ") {
+                s = format!("... **{after_lead}");
+            } else {
+                s.insert_str(0, "**");
+            }
+        } else if let Some(before_tail) = s.strip_suffix(" …") {
+            s = format!("{before_tail}** …");
+        } else if let Some(before_tail) = s.strip_suffix(" ...") {
+            s = format!("{before_tail}** ...");
+        } else {
+            s.push_str("**");
+        }
+    }
+
+    s
 }
 
 #[cfg(test)]
@@ -3309,5 +3399,52 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn v46_clean_fts_snippet_strips_highlight_sentinels_preserves_ui_brackets_and_balances_markdown()
+     {
+        // 1. Strips `\u{0001}` / `\u{0002}` sentinels while keeping `[⤢]`, `[Khóa M03]`, `[Mẫu v4 ▾]` intact
+        let raw = "\u{0001}Danh\u{0002} \u{0001}mục\u{0002} hiển thị nhãn `[Khóa M03]` và nút phóng to **`[⤢]`** / `[Mẫu v4 ▾]`";
+        let cleaned = clean_fts_snippet_for_markdown(raw);
+        assert_eq!(
+            cleaned,
+            "Danh mục hiển thị nhãn `[Khóa M03]` và nút phóng to **`[⤢]`** / `[Mẫu v4 ▾]`"
+        );
+        assert!(!cleaned.contains('\u{0001}') && !cleaned.contains('\u{0002}'));
+        assert!(!cleaned.contains("[Danh]") && !cleaned.contains("[mục]"));
+
+        // 2. Balances trailing truncated backtick and bold marker before `" …"`
+        let tail_trunc = "Bấm **`🎯 Lập Lệnh` và mở `[Mẫu v4 …";
+        let tail_fixed = clean_fts_snippet_for_markdown(tail_trunc);
+        assert_eq!(tail_fixed.bytes().filter(|&b| b == b'`').count() % 2, 0);
+        assert_eq!(tail_fixed, "Bấm **`🎯 Lập Lệnh` và mở `[Mẫu v4`** …");
+
+        // 3. Balances leading truncated backtick and bold marker after `"… "`
+        let head_trunc = "… 15 Phút/Ngày`)** giúp tiết kiệm thời gian";
+        let head_fixed = clean_fts_snippet_for_markdown(head_trunc);
+        assert_eq!(head_fixed.bytes().filter(|&b| b == b'`').count() % 2, 0);
+        assert_eq!(head_fixed, "… **`15 Phút/Ngày`)** giúp tiết kiệm thời gian");
+
+        // 4. End-to-end `search_knowledge` onboarding query never leaks `[Danh] [mục]` or `[15] [phút]`
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let hits = store
+            .search_knowledge("Danh mục 15 phút mỗi ngày", Some("guide"), 5)
+            .unwrap();
+        assert!(!hits.is_empty());
+        for h in &hits {
+            assert!(
+                !h.snippet.contains("[Danh]"),
+                "leaked token bracket: {}",
+                h.snippet
+            );
+            assert!(
+                !h.snippet.contains("[15]"),
+                "leaked token bracket: {}",
+                h.snippet
+            );
+            assert_eq!(h.snippet.bytes().filter(|&b| b == b'`').count() % 2, 0);
+        }
     }
 }

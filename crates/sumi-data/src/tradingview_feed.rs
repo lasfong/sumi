@@ -1247,11 +1247,24 @@ impl QuoteStreamHandler {
             }
         };
 
+        let is_vn_sym = sumi_core::journal::is_vn_exchange_symbol(&ticker)
+            || sumi_core::journal::is_vn_exchange_symbol(&exchange);
         let explicit_lp_ts_ms = qd
             .value
             .timestamp
             .filter(|t| t.is_finite() && *t > 0.0)
-            .map(|secs| (secs as i64).saturating_mul(1_000));
+            .map(|secs| {
+                let raw_ms = (secs as i64).saturating_mul(1_000);
+                if is_vn_sym {
+                    sumi_core::journal::clamp_vn_quote_timestamp_ms(
+                        &ticker,
+                        raw_ms,
+                        fallback_now_ms,
+                    )
+                } else {
+                    raw_ms
+                }
+            });
         let incoming_price = qd.value.price.filter(|x| x.is_finite() && *x > 0.0);
 
         let mut map = self
@@ -1326,13 +1339,28 @@ impl QuoteStreamHandler {
             || entry.ask.is_some()
             || entry.volume.is_some();
 
-        // Preserve authentic exchange `lp_time` across weekend / pre-open metadata & orderbook
-        // delta frames that omit `lp_time`, falling back to `fallback_now_ms` only when a genuinely
-        // new trade price arrives without `lp_time` or no exchange timestamp has been recorded yet.
+        let clamped_fallback_ms = if is_vn_sym {
+            sumi_core::journal::clamp_vn_quote_timestamp_ms(
+                &ticker,
+                fallback_now_ms,
+                fallback_now_ms,
+            )
+        } else {
+            fallback_now_ms
+        };
+
+        // Preserve authentic exchange `lp_time` across weekend / holiday / pre-open / post-close
+        // metadata & reconnect frames that omit `lp_time`, and clamp VN fallback timestamps to the
+        // latest valid trading session (`14:45 ICT`) so `HOSE:VNINDEX` never stamps Saturday/Sunday.
         if let Some(lp_ts) = explicit_lp_ts_ms {
             entry.timestamp_ms = lp_ts;
+        } else if is_vn_sym
+            && !sumi_core::journal::is_vn_live_matching_window(fallback_now_ms)
+            && entry.timestamp_ms > 0
+        {
+            // Preserve existing valid `entry.timestamp_ms` outside `09:00..=15:05 ICT` matching hours.
         } else if price_changed || (has_market_fields && entry.timestamp_ms <= 0) {
-            entry.timestamp_ms = fallback_now_ms;
+            entry.timestamp_ms = clamped_fallback_ms;
         }
 
         has_market_fields.then(|| entry.clone())
@@ -1618,8 +1646,10 @@ mod tests {
             merged_state: Mutex::new(HashMap::new()),
         };
 
-        let friday_1445_secs = 1_766_648_700_i64; // 2026-12-25 07:45:00 UTC (14:45 ICT)
-        let monday_preopen_ms = 1_766_887_500_000_i64; // 2026-12-28 02:05:00 UTC (09:05 ICT)
+        let friday_1445_secs =
+            sumi_core::data::days_from_civil(2026, 12, 25) * 86_400 + 7 * 3_600 + 45 * 60; // 2026-12-25 07:45:00 UTC (14:45 ICT)
+        let monday_preopen_ms =
+            (sumi_core::data::days_from_civil(2026, 12, 28) * 86_400 + 2 * 3_600 + 5 * 60) * 1_000; // 2026-12-28 02:05:00 UTC (09:05 ICT)
 
         // 1. Header-only metadata `qsd` frame must NOT emit a `last_price: None` quote stamped with Monday wall-clock.
         let header_frame = serde_json::json!({
@@ -1675,7 +1705,9 @@ mod tests {
         assert_eq!(q2.ask, Some(139_000.0));
 
         // 4. Genuine new intraday trade price (`lp = 139_200`) omitting `lp_time` advances to fallback clock.
-        let monday_ato_ms = 1_766_888_105_000_i64; // 09:15:05 ICT
+        let monday_ato_ms =
+            (sumi_core::data::days_from_civil(2026, 12, 28) * 86_400 + 2 * 3_600 + 15 * 60 + 5)
+                * 1_000; // 2026-12-28 02:15:05 UTC (09:15:05 ICT)
         let price_only_delta = serde_json::json!({
             "n": "HOSE:FPT",
             "s": "ok",
@@ -1688,5 +1720,68 @@ mod tests {
             .expect("new trade delta emits LiveQuote");
         assert_eq!(q3.timestamp_ms, monday_ato_ms);
         assert_eq!(q3.last_price, Some(139_200.0));
+    }
+
+    #[test]
+    fn v46_vnindex_weekend_qsd_without_lp_time_clamps_to_friday_1445_ict_on_initial_and_reconnect()
+    {
+        let (tx, _rx) = mpsc::channel::<LiveQuote>(16);
+        let handler = QuoteStreamHandler {
+            tx,
+            merged_state: Mutex::new(HashMap::new()),
+        };
+
+        // Saturday 2026-12-26T10:30:00+07:00 = 2026-12-26T03:30:00Z
+        let sat_1030_ms =
+            (sumi_core::data::days_from_civil(2026, 12, 26) * 86_400 + 3 * 3_600 + 30 * 60) * 1_000;
+        // Friday 2026-12-25T14:45:00+07:00 = 2026-12-25T07:45:00Z
+        let fri_1445_ms =
+            (sumi_core::data::days_from_civil(2026, 12, 25) * 86_400 + 7 * 3_600 + 45 * 60) * 1_000;
+
+        // 1. Initial `HOSE:VNINDEX` `qsd` frame on Saturday with `lp` and NO `lp_time`:
+        let initial_vni_qsd = serde_json::json!({
+            "n": "HOSE:VNINDEX",
+            "s": "ok",
+            "v": {
+                "lp": 1_275.42,
+                "ch": 8.15,
+                "chp": 0.64,
+                "prev_close_price": 1_267.27,
+                "volume": 685_000_000.0
+            }
+        });
+        let q1 = handler
+            .merge_quote_payload_with_fallback_clock(&initial_vni_qsd, sat_1030_ms)
+            .expect("VNINDEX weekend snapshot emits LiveQuote");
+        assert_eq!(
+            q1.timestamp_ms, fri_1445_ms,
+            "Saturday VNINDEX qsd without lp_time MUST clamp to Friday 14:45 ICT, never Saturday!"
+        );
+        assert_eq!(crate::paths::format_ymd_utc(q1.timestamp_ms), "2026-12-25");
+
+        // 2. Reconnect / settlement-adjustment frame 15 minutes later on Saturday (even if `lp` slightly
+        //    differs or a brand-new QuoteStreamHandler instance reconnects) MUST still preserve Friday!
+        let sat_1045_ms = sat_1030_ms + 15 * 60_000;
+        let reconnect_delta = serde_json::json!({
+            "n": "HOSE:VNINDEX",
+            "s": "ok",
+            "v": {
+                "lp": 1_275.45
+            }
+        });
+        let q2 = handler
+            .merge_quote_payload_with_fallback_clock(&reconnect_delta, sat_1045_ms)
+            .expect("VNINDEX weekend delta emits LiveQuote");
+        assert_eq!(q2.timestamp_ms, fri_1445_ms);
+
+        let (tx2, _rx2) = mpsc::channel::<LiveQuote>(16);
+        let fresh_reconnect_handler = QuoteStreamHandler {
+            tx: tx2,
+            merged_state: Mutex::new(HashMap::new()),
+        };
+        let q3 = fresh_reconnect_handler
+            .merge_quote_payload_with_fallback_clock(&initial_vni_qsd, sat_1045_ms)
+            .expect("fresh reconnect VNINDEX snapshot emits LiveQuote");
+        assert_eq!(q3.timestamp_ms, fri_1445_ms);
     }
 }

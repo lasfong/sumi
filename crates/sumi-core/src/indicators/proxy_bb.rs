@@ -1132,10 +1132,10 @@ impl QmvProxyReliabilityTier {
     pub const fn warning_vi(self) -> Option<&'static str> {
         match self {
             Self::DistortedUpcomVwap => Some(
-                "Cảnh báo Proxy UPCOM (Giảm tín nhiệm 50%): Sàn UPCOM tính giá tham chiếu theo bình quân gia quyền (VWAP) làm nhiễu dòng tiền OHLCV — bắt buộc đối chiếu Hộp Đen QMV Thật từ Yumeko!",
+                "Cảnh báo Proxy UPCOM (Giảm tín nhiệm 50%): Sàn UPCOM tính giá tham chiếu theo bình quân gia quyền (VWAP) làm nhiễu dòng tiền OHLCV — bắt buộc đối chiếu Hộp Đen QMV Gốc từ Yumeko!",
             ),
             Self::DistortedAtcPillar => Some(
-                "Cảnh báo Proxy Trụ/Ngân hàng (Giảm tín nhiệm 50%): Nhóm trụ điều tiết chỉ số hay bị đè giá ATC phút 14:45 làm trễ sao Proxy — cần bật Yumeko để đọc QMV Thật!",
+                "Cảnh báo Proxy Trụ/Ngân hàng (Giảm tín nhiệm 50%): Nhóm trụ điều tiết chỉ số hay bị đè giá ATC phút 14:45 làm trễ sao Proxy — cần bật Yumeko để đọc QMV Gốc!",
             ),
             Self::HighCalibrated | Self::StandardCalibrated => None,
         }

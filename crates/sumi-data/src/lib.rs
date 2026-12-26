@@ -47,9 +47,10 @@ pub use expression::{
 pub use logging::{RECOMMENDED_LOG_DIRECTIVES, build_safe_filter_spec, init_tracing};
 pub use paths::{
     SqliteMigrationReceipt, count_missing_vn_sessions, format_ymd_utc,
-    latest_expected_vn_trading_session_ms, legacy_sumi_app_data_dirs, open_url_in_system_browser,
-    sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic, sumi_config_dir, sumi_data_dir,
-    user_home_dir, write_private_file_0600, yumeko_config_dir, yumeko_data_dir,
+    last_completed_vn_eod_trading_session_ms, latest_expected_vn_trading_session_ms,
+    legacy_sumi_app_data_dirs, open_url_in_system_browser, sha256_bytes_hex, sha256_file_hex,
+    sqlite_backup_atomic, sumi_config_dir, sumi_data_dir, user_home_dir, write_private_file_0600,
+    yumeko_config_dir, yumeko_data_dir,
 };
 pub use personal_gateway::{
     AdvisorProfileSyncDto, FullPersonalGatewayBundle, PERSONAL_IPC_ERROR_PREFIX,

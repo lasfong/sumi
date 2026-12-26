@@ -1361,7 +1361,7 @@ pub(crate) fn guard_save_replay_session_allowed(rt: &ReplayRuntime) -> DesktopRe
         .is_some_and(|b| b.enabled && !b.revealed)
     {
         return Err(DesktopError::Validation(
-            "Không thể lưu phiên khi đang ở chế độ Luyện Mù chưa lật mở mã — hãy bấm 'Lật Mở Mã Thật' trước khi lưu."
+            "Không thể lưu phiên khi đang ở chế độ Luyện Mù chưa lật mở mã — hãy bấm 'Lật Mở Đề' trước khi lưu."
                 .to_owned(),
         ));
     }

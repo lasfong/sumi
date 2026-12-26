@@ -1137,7 +1137,9 @@ impl SumiAgentMemoryStore {
             self.compute_nine_ball_at_ymd(market_store, &seal_ymd);
         let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
         if !is_deriv && sym.exchange != "INDEX" {
-            let pit_populated = market_store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+            let pit_populated = market_store
+                .has_pit_quarterly_fundamentals_at_least(50)
+                .unwrap_or(false);
             let pit_obs: Vec<PitFundamentalObs> = market_store
                 .query_pit_quarterly_fundamentals_at(&sym.symbol, sym_last.timestamp)
                 .unwrap_or_default()
@@ -2052,7 +2054,7 @@ impl SumiAgentMemoryStore {
                 title_vi: "Cổng 1 · Độ Trễ Bằng 0 (Zero Stale-Bar) & Toàn Vẹn SHA-256".to_owned(),
                 passed: gate1_ok,
                 metric_label: format!(
-                    "Nến trễ: {} · Khớp VNI {:.0}% · QMV Thật {:.0}% · Giả mạo: {}",
+                    "Nến trễ: {} · Khớp VNI {:.0}% · QMV Gốc {:.0}% · Giả mạo: {}",
                     stale_bars_count, stale_free_pct, qmv_real_pct, tampered
                 ),
                 target_label: "0 nến trễ (100% khớp ngày VNINDEX) & 0 bản ghi lệch SHA-256"
@@ -2129,7 +2131,7 @@ impl SumiAgentMemoryStore {
         } else if gate1_ok && gate2_ok && gate3_ok && gate4_ok && gate5_ok {
             (
                 "READY_LIVE_CAPITAL",
-                "✅ ĐẠT ĐỦ 5/5 CỔNG ĐỊNH LƯỢNG (60 PHIÊN THỬ LỬA) — Đủ tiêu chuẩn nâng quy mô vốn thật theo kỷ luật 9 Quả Bóng",
+                "✅ ĐẠT ĐỦ 5/5 CỔNG ĐỊNH LƯỢNG (60 PHIÊN THỬ LỬA) — Đủ tiêu chuẩn nâng quy mô vốn thực chiến theo kỷ luật 9 Quả Bóng",
             )
         } else {
             (

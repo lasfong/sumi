@@ -30,7 +30,7 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
   **`Hộp 7 (Node7Redistrib)`** (hồi ngang sau khi gãy `Node 6`).
 - **CỔNG CHẶN CỨNG (`HARD STRUCTURAL VETO`):**
   - Cơ sở `T+2` ở **`Node 6/7/8`** HOẶC **`paMedio.trend == "downtrend"`** HOẶC **`0/3 CashZero`**:
-    - **KHÓA CỨNG NÚT MUA MỚI** (`⛔ Hard Veto` — đã khai tử ngoại lệ bắt đáy `S2` cho tiền thật)!
+    - **KHÓA CỨNG NÚT MUA MỚI** (`⛔ Hard Veto` — đã khai tử ngoại lệ bắt đáy `S2` trong thực chiến)!
     - Trả về **`STAND_ASIDE_OR_REDUCE`** (`DEFENSE_S8`).
     - Tài sản `T+0` (`VN30F1M`)
     -> chuyển trục canh **`SHORT S11`**.
@@ -49,7 +49,7 @@ triggers: ["khám 6 bước", "6 bước", "chẩn đoán", "không được ch�
   `roomToOppR >= 2.0R`, sạch `wickSweepPenalty`.
 
 ### Bước 6 — Chốt Điểm Mua `Sumi v4` (`M2 / M3`), `1 Full Slot 12.5% NAV` & `R:R >= 1.2`
-- `M1` Quan sát nền; tiền thật chỉ tại **`M2` Vượt Cản LVN** hoặc **`M3` Retest Flip-Zone Tiết Cung** (`12.5% NAV`, lô `100`); chặn `causalRr <= 1.0` & kèm phản biện Cáo.
+- `M1` Quan sát nền; giải ngân thực chiến chỉ tại **`M2` Vượt Cản LVN** hoặc **`M3` Retest Flip-Zone Tiết Cung** (`12.5% NAV`, lô `100`); chặn `causalRr <= 1.0` & kèm phản biện Cáo.
 
 ## 3. Chuỗi Gọi Công Cụ MCP Chuẩn
 1. `sumi_market_topdown_radar()` -> Trần vốn `0/3..3/3`.

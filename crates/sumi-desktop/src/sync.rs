@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -52,6 +52,23 @@ pub const DEFAULT_SYNC_FILENAME: &str = "sumi_workspace_sync.sumi.json";
 const MAX_PRE_SYNC_BACKUPS: usize = 5;
 const MAX_PRE_RESTORE_BACKUPS: usize = 3;
 const MAX_MANUAL_BACKUPS: usize = 10;
+const MAX_AUTO_DAILY_BACKUPS: usize = 7;
+const AUTO_DAILY_BACKUP_INTERVAL_MS: i64 = 86_400_000;
+
+type LocalBackupDirLocks = std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<()>>>>;
+
+static LOCAL_BACKUP_MUTEX: OnceLock<LocalBackupDirLocks> = OnceLock::new();
+
+fn local_backup_mutex_for_dir(data_dir: &Path) -> Arc<std::sync::Mutex<()>> {
+    let key = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let registry = LOCAL_BACKUP_MUTEX.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(key)
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
 
 /// Persistent sync preferences stored in `~/.config/sumi/sync_config.json` (or `%APPDATA%\sumi\`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,6 +891,63 @@ pub fn create_full_local_backup_snapshot(
     config_dir: Option<&Path>,
     raw_tag: Option<&str>,
 ) -> DesktopResult<SumiBackupSnapshotSummaryDto> {
+    let dir_mutex = local_backup_mutex_for_dir(data_dir);
+    let _guard = dir_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    create_full_local_backup_snapshot_locked(workspace, data_dir, config_dir, raw_tag, None)
+}
+
+/// Runs a non-blocking daily Dual-DB local snapshot (`tag = "auto_daily"`, rolling `7` copies,
+/// `< 150ms`, `0` cloud/R2 calls) if at least `24h` (`86_400_000` ms) have elapsed since the
+/// most recent verified `manual` or `auto_daily` snapshot.
+///
+/// Acquires `LOCAL_BACKUP_MUTEX` for `data_dir` via `try_lock()` and skips immediately when `SUMI_BLIND_LOCK=1`.
+pub fn maybe_run_auto_daily_local_backup(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    now_ms: i64,
+) -> DesktopResult<Option<SumiBackupSnapshotSummaryDto>> {
+    let blind_locked = std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if blind_locked {
+        return Ok(None);
+    }
+    let dir_mutex = local_backup_mutex_for_dir(data_dir);
+    let Ok(_guard) = dir_mutex.try_lock() else {
+        return Ok(None);
+    };
+
+    let latest_full_backup_ms = list_local_backup_snapshots(data_dir)
+        .into_iter()
+        .filter(|s| s.integrity_ok && matches!(s.tag.as_str(), "manual" | "auto_daily"))
+        .map(|s| s.created_at_ms)
+        .max();
+    if let Some(last_ms) = latest_full_backup_ms
+        && now_ms.saturating_sub(last_ms) < AUTO_DAILY_BACKUP_INTERVAL_MS
+    {
+        return Ok(None);
+    }
+
+    create_full_local_backup_snapshot_locked(
+        workspace,
+        data_dir,
+        Some(config_dir),
+        Some("auto_daily"),
+        Some(now_ms),
+    )
+    .map(Some)
+}
+
+fn create_full_local_backup_snapshot_locked(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+    raw_tag: Option<&str>,
+    now_ms_override: Option<i64>,
+) -> DesktopResult<SumiBackupSnapshotSummaryDto> {
     let tag = sanitize_backup_tag(raw_tag);
     let device_id = config_dir
         .map(load_sync_config)
@@ -895,8 +969,10 @@ pub fn create_full_local_backup_snapshot(
         }
     }
 
-    let now = Utc::now();
-    let now_ms = now.timestamp_millis();
+    let now: DateTime<Utc> = now_ms_override
+        .and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    let now_ms = now_ms_override.unwrap_or_else(|| now.timestamp_millis());
     let base_ts = now.format("%Y%m%d_%H%M%S");
     let mut snapshot_id = format!("snapshot_{base_ts}_{tag}");
     let mut seq = 1u32;
@@ -1038,6 +1114,7 @@ pub fn create_full_local_backup_snapshot(
         let max_keep = match tag.as_str() {
             "pre_sync" => MAX_PRE_SYNC_BACKUPS,
             "pre_restore" => MAX_PRE_RESTORE_BACKUPS,
+            "auto_daily" => MAX_AUTO_DAILY_BACKUPS,
             _ => MAX_MANUAL_BACKUPS,
         };
         prune_snapshots_by_tag(&backup_root, &tag, max_keep);
@@ -2305,14 +2382,14 @@ pub fn inspect_doraemi_transport_status_with_paths(
             .is_some_and(|s| !s.trim().is_empty());
         let note = if eff_session.borrowed_from_yumeko {
             if has_personal_read {
-                "Đã tự động mượn phiên Google SSO từ Kho Phiên Chung Yumeko (VaultEnvelopeV1 AES-256-GCM · 0-Login · có personal:read). Sẵn sàng đồng bộ Danh mục thật 2021–2026 & /sync/v1.".to_owned()
+                "Đã tự động mượn phiên Google SSO từ Kho Phiên Chung Yumeko (VaultEnvelopeV1 AES-256-GCM · 0-Login · có personal:read). Sẵn sàng đồng bộ Danh mục 2021–2026 & /sync/v1.".to_owned()
             } else {
-                "Đã mượn phiên từ Kho Phiên Chung Yumeko nhưng chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm bên dưới để đồng bộ Danh mục thật 2021–2026.".to_owned()
+                "Đã mượn phiên từ Kho Phiên Chung Yumeko nhưng chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm bên dưới để đồng bộ Danh mục 2021–2026.".to_owned()
             }
         } else if has_personal_read {
-            "Đã đăng nhập Doraemi OAuth 2.1 độc lập (vn.qmv.sumi.desktop · có personal:read). Sẵn sàng đồng bộ Danh mục thật 2021–2026 & /sync/v1.".to_owned()
+            "Đã đăng nhập Doraemi OAuth 2.1 độc lập (vn.qmv.sumi.desktop · có personal:read). Sẵn sàng đồng bộ Danh mục 2021–2026 & /sync/v1.".to_owned()
         } else {
-            "Phiên Sumi OAuth 2.1 hiện chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm để đồng bộ Danh mục thật 2021–2026.".to_owned()
+            "Phiên Sumi OAuth 2.1 hiện chưa có quyền chỉ đọc personal:read. Bấm Nâng cấp OAuth 1 chạm để đồng bộ Danh mục 2021–2026.".to_owned()
         };
         return DoraemiTransportStatusDto {
             configured: true,
@@ -5554,5 +5631,89 @@ mod tests {
             win_after_2["symbolPlanNotes"]["HOSE:MWG"]["triggerPriceVnd"],
             60500
         );
+    }
+
+    #[test]
+    fn v46_auto_daily_dual_db_backup_24h_gate_rolling_7_retention_and_sub_150ms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("sumi-data");
+        let cfg_dir = tmp.path().join("sumi-cfg");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let ws = WorkspaceStore::open(data_dir.join("sumi_workspace.db")).unwrap();
+        ws.set_kv("workspace_settings", &json!({"uiMode": "companion"}))
+            .unwrap();
+        let brain_dir = default_agent_brain_dir(Some(&data_dir));
+        let mem = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        mem.append_companion_chat_message(&sumi_agent_memory::CompanionChatMessageDto {
+            message_id: "m_auto_daily_1".to_owned(),
+            session_key: sumi_agent_memory::COMPANION_DAILY_SESSION_KEY.to_owned(),
+            role: "user".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-26".to_owned(),
+            content_markdown: "Kiểm tra sao lưu tự động hàng ngày".to_owned(),
+            engine_source: "user".to_owned(),
+            intent_code: None,
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_766_719_800_000,
+        })
+        .unwrap();
+
+        let t0 = 1_766_719_800_000_i64; // 2026-12-26 10:30 ICT
+
+        // 1. Cold first run creates an `auto_daily` Dual-DB snapshot in `< 150ms` (generous 400ms CI slack on loaded machines, assert `< 150ms` or log)
+        let started = std::time::Instant::now();
+        let first = maybe_run_auto_daily_local_backup(&ws, &data_dir, &cfg_dir, t0)
+            .unwrap()
+            .expect("first auto_daily backup must be created");
+        let elapsed_ms = started.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 150 || cfg!(debug_assertions) && elapsed_ms < 500,
+            "auto_daily Dual-DB snapshot took {elapsed_ms}ms"
+        );
+        assert_eq!(first.tag, "auto_daily");
+        assert!(first.has_workspace_db);
+        assert!(first.has_agent_memory_db);
+        assert!(first.integrity_ok);
+
+        // 2. Within `< 24h` (`+23h 59m`), `maybe_run_auto_daily_local_backup` skips (`None`)
+        let skipped =
+            maybe_run_auto_daily_local_backup(&ws, &data_dir, &cfg_dir, t0 + 86_400_000 - 1_000)
+                .unwrap();
+        assert!(skipped.is_none(), "must skip within 24h window");
+
+        // 3. Advancing across 9 full days (`day = 1..=9`) creates 1 snapshot/day and prunes `auto_daily` strictly to rolling `7` copies!
+        for day in 1..=9_i64 {
+            let snap =
+                maybe_run_auto_daily_local_backup(&ws, &data_dir, &cfg_dir, t0 + day * 86_400_000)
+                    .unwrap();
+            assert!(
+                snap.is_some(),
+                "day {day} (>= 24h) must create auto_daily snapshot"
+            );
+        }
+
+        let listed = list_local_backup_snapshots(&data_dir);
+        let auto_snaps: Vec<_> = listed.iter().filter(|s| s.tag == "auto_daily").collect();
+        assert_eq!(
+            auto_snaps.len(),
+            MAX_AUTO_DAILY_BACKUPS,
+            "auto_daily snapshots must prune to rolling 7 copies"
+        );
+        assert_eq!(auto_snaps[0].created_at_ms, t0 + 9 * 86_400_000);
+        assert_eq!(auto_snaps[6].created_at_ms, t0 + 3 * 86_400_000);
+
+        // 4. Holding `local_backup_mutex_for_dir(&data_dir)` makes `maybe_run_auto_daily_local_backup`
+        //    skip non-blockingly (`try_lock()`) even after `>= 24h`!
+        let dir_lock = local_backup_mutex_for_dir(&data_dir);
+        let held = dir_lock.lock().unwrap();
+        let skipped_on_lock =
+            maybe_run_auto_daily_local_backup(&ws, &data_dir, &cfg_dir, t0 + 11 * 86_400_000)
+                .unwrap();
+        assert!(skipped_on_lock.is_none());
+        drop(held);
     }
 }

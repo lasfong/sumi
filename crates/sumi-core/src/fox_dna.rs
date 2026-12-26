@@ -1535,7 +1535,7 @@ pub fn recompute_diagnosis_after_blackbox_override(
             ));
         } else {
             warnings.push(format!(
-                "CỔNG CHẶN CỨNG (Hard Structural Veto): Đang ở {:?} / Medio {:?} — ngừng cấp vốn thật cho bắt đáy S2, CẤM MUA MỚI!",
+                "CỔNG CHẶN CỨNG (Hard Structural Veto): Đang ở {:?} / Medio {:?} — ngừng giải ngân thực chiến cho bắt đáy S2, CẤM MUA MỚI!",
                 qmv_cycle.node, pa_medio.trend
             ));
         }

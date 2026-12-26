@@ -753,8 +753,8 @@ pub async fn agent_chat_turn_cmd(
         }
 
         let blind_guard_header = if blind_masked {
-            "🔒 CHẾ ĐỘ LUYỆN TẬP MÙ (SUMI_BLIND_LOCK=1 — 0% LỘ MÃ THẬT):\n\
-             - TUYỆT ĐỐI KHÔNG đoán tên mã thật hay tra dữ liệu ngoài JSON ẩn danh bên dưới.\n\
+            "🔒 CHẾ ĐỘ LUYỆN TẬP MÙ (SUMI_BLIND_LOCK=1 — 0% LỘ MÃ GỐC):\n\
+             - TUYỆT ĐỐI KHÔNG đoán tên mã gốc hay tra dữ liệu ngoài JSON ẩn danh bên dưới.\n\
              - Thảo luận theo phương pháp Socratic (gợi mở tư duy Cấu trúc Medio, VPA, R:R) với mã ẩn danh được cấp.\n\n"
         } else {
             ""
@@ -1135,7 +1135,8 @@ pub async fn agent_clear_companion_chat_cmd(
 ) -> DesktopResult<usize> {
     if is_blind_dojo_locked(&state).await {
         return Err(DesktopError::Validation(
-            "Đang thi mù Blind Dojo — lịch sử phiên tiền thật đang được khóa bảo mật.".to_owned(),
+            "Đang thi mù Blind Dojo — lịch sử phiên trò chuyện chính đang được khóa bảo mật."
+                .to_owned(),
         ));
     }
     let resolved_sk = match session_key
@@ -1193,7 +1194,7 @@ pub async fn agent_create_companion_chat_session_cmd(
 ) -> DesktopResult<CompanionChatSessionSummaryDto> {
     if is_blind_dojo_locked(&state).await {
         return Err(DesktopError::Validation(
-            "Đang thi mù Blind Dojo — không tạo phiên hội thoại tiền thật mới khi chưa lật đề."
+            "Đang thi mù Blind Dojo — không tạo phiên hội thoại chính mới khi chưa lật đề."
                 .to_owned(),
         ));
     }
@@ -1217,7 +1218,7 @@ pub async fn agent_rename_companion_chat_session_cmd(
 ) -> DesktopResult<CompanionChatSessionSummaryDto> {
     if is_blind_dojo_locked(&state).await {
         return Err(DesktopError::Validation(
-            "Đang thi mù Blind Dojo — không đổi tên phiên hội thoại tiền thật khi chưa lật đề."
+            "Đang thi mù Blind Dojo — không đổi tên phiên hội thoại chính khi chưa lật đề."
                 .to_owned(),
         ));
     }

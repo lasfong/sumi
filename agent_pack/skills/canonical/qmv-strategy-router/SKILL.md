@@ -76,6 +76,6 @@ triggers: ["chọn chiến lược", "playbook", "router", "SUMI_V4", "sumi_v4_p
 ## Lớp Phủ `Sumi v4.3.1`
 
 - `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
-- Điểm mua: `M1` Quan sát nền (↔ Signal 1–2) · `M2` Vượt Cản LVN (↔ Signal 4) · `M3` Retest Flip-Zone Tiết Cung (↔ Signal 3); tiền thật chỉ tại `M2/M3` = `1 Full Slot 12.5% NAV`.
+- Điểm mua: `M1` Quan sát nền (↔ Signal 1–2) · `M2` Vượt Cản LVN (↔ Signal 4) · `M3` Retest Flip-Zone Tiết Cung (↔ Signal 3); giải ngân chỉ tại `M2/M3` = `1 Full Slot 12.5% NAV`.
 - Bản đồ Chiến thuật 5 Pha: `0/2/4/6 Slot × 12.5% NAV`; Phase 4 (`U7`) khi `RS20 < 0%` -> khóa mua mới.
 - Kiểm định: `Plateau >= 65%` + `sumi-lab 7-Gate Sealed Holdout` trước khi tin một playbook.

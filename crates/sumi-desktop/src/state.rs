@@ -186,6 +186,8 @@ pub struct AppState {
     pub analog_bank: std::sync::RwLock<Option<CachedAnalogMemoryBank>>,
     /// Serializes cold-start `AnalogMemoryBank` builds so concurrent chart panes share one build.
     pub analog_build_lock: Mutex<()>,
+    /// Single-flight lock coordinating full `sync_universe_eod` vs `refresh_priority_symbols_eod_cmd`.
+    pub eod_sync_lock: tokio::sync::Mutex<()>,
     /// Monotonic invalidation counter bumped whenever CafeF archives are imported.
     pub analog_cache_epoch: AtomicU64,
     /// Warm in-RAM cache for Yumeko auxiliary maps & pre-evaluated VN screener snapshots (`BUG-V32-010`).
@@ -423,6 +425,7 @@ impl AppState {
             replay_broker: Mutex::new(PaperBrokerRuntime::default()),
             analog_bank: std::sync::RwLock::new(None),
             analog_build_lock: Mutex::new(()),
+            eod_sync_lock: tokio::sync::Mutex::new(()),
             analog_cache_epoch: AtomicU64::new(1),
             screener_cache: Arc::new(std::sync::RwLock::new(
                 crate::commands::scanner::ScreenerRuntimeCache::default(),

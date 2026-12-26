@@ -1,7 +1,7 @@
 ---
 name: sumi-personal-habit-and-mistake-coach
-description: Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử 2021–2026 (Sumi v4.3.1): Danh mục thật Read-Only, True Causal MFE, 10 nhãn M01..M10 & Pre-Trade Deja-Vu Guard (< 3ms).
-triggers: ["danh mục thật", "tài khoản thật", "lịch sử lệnh", "sai lầm", "tật xấu", "học phí", "2021", "M01", "M02", "M03", "M04", "M05", "deja-vu", "tàu lượn", "nhắc tôi", "đặt lịch", "checklist", "streak", "thói quen"]
+description: Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử 2021–2026 (Sumi v4.3.1): Danh mục Read-Only, True Causal MFE, 10 nhãn M01..M10 & Pre-Trade Deja-Vu Guard (< 3ms).
+triggers: ["danh mục thật", "danh mục", "tài khoản thật", "lịch sử lệnh", "sai lầm", "tật xấu", "học phí", "2021", "M01", "M02", "M03", "M04", "M05", "deja-vu", "tàu lượn", "nhắc tôi", "đặt lịch", "checklist", "streak", "thói quen"]
 ---
 
 # Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử `2021–2026` (`Sumi v4.3.1`)
@@ -9,11 +9,11 @@ triggers: ["danh mục thật", "tài khoản thật", "lịch sử lệnh", "sa
 ## 1. Sứ Mệnh: Giải Phẫu Nhân Quả & Gác Cổng Trước Lệnh (`< 3ms`)
 
 1. **Không tốn 1 phút viết tay nhật ký:**
-   Đọc danh mục thật (`Engine A WAC`), tách 3 lớp PnL
+   Đọc danh mục (`Engine A WAC`), tách 3 lớp PnL
    (`Đã chốt · Đang cầm · Cổ tức`) và khớp lệnh `2021 → nay`
    qua cổng Read-Only (`personal:read`, `0` quyền ghi),
    miễn chấm lỗi lô tồn đầu kỳ và quyền mua PHT.
-2. **Huấn luyện bằng tiền thật (`True Causal Running-WAC MFE`):**
+2. **Huấn luyện trên lịch sử khớp lệnh (`True Causal Running-WAC MFE`):**
    Trích đúng số chiến dịch phạm quy, đỉnh lãi nổi bỏ lỡ
    (`peakUnrealizedPnlVnd`), tiền sử lỗ đích danh
    (`matchedSymbolPastLosses`) và học phí (`VND`) theo `PIT <= as_of`.
@@ -33,7 +33,7 @@ M09_OVERSIZED_SINGLE_BET    : Vượt 1 Slot chuẩn 12.5% hoặc trần cứng 
 M10_OVERTRADING_CHURN       : Từ lần khớp thứ 11+/tháng hoặc trả thù < 48h (kể cả cùng mã)
 ```
 
-## 3. Khiên Danh Mục Thật (`RealPortfolioShield`)
+## 3. Khiên Danh Mục (`RealPortfolioShield`)
 
 - **`SL -6.0%` & `Keylevel`:** Hàng khả dụng chạm `-6.0%` hoặc gãy `Keylevel`
   -> `VI_PHAM_SL_CAT_1_2` (cắt `1/2`; kẹt `T+2.5` xét `Short VN30F1M`).
@@ -79,4 +79,4 @@ M10_OVERTRADING_CHURN       : Từ lần khớp thứ 11+/tháng hoặc trả th
 - `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (`41` chỉ báo;
   mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
 - Plugin 3 Rổ QMV: `💼` Danh mục · `⭐` Theo dõi · `💡` Ý tưởng.
-- Mỗi mã chuẩn `1 Full Slot = 12.5%` tại `M2/M3`; cấm `S2` bằng tiền thật.
+- Mỗi mã chuẩn `1 Full Slot = 12.5%` tại `M2/M3`; cấm `S2` trong thực chiến.

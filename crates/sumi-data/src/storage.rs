@@ -817,6 +817,180 @@ impl SqliteMarketStore {
         Ok(out)
     }
 
+    /// Batch-loads recent daily (`1D`) [`crate::pit_valuation::SourcedDailyBar`]s for `adjustment`
+    /// across `HOSE`, `HNX`, and `UPCOM` over a single read-only SQLite connection (`0` mutex contention).
+    pub fn load_vn_d1_recent_sourced_bars_batch_for_adjustment(
+        &self,
+        min_timestamp_ms: i64,
+        cutoff_ms: Option<i64>,
+        adjustment: Adjustment,
+    ) -> Result<std::collections::HashMap<String, Vec<crate::pit_valuation::SourcedDailyBar>>> {
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+
+        let max_ts = cutoff_ms.unwrap_or(i64::MAX);
+        if max_ts < min_timestamp_ms {
+            return Ok(std::collections::HashMap::new());
+        }
+        let adj_str = adjustment.as_str();
+
+        let has_d1_series_meta: bool = conn
+            .query_row(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM series_meta
+                    WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                      AND interval = '1D'
+                      AND adjustment = ?1
+                      AND bar_count > 0
+                )
+                "#,
+                params![adj_str],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap_or(false);
+
+        let mut out: std::collections::HashMap<String, Vec<crate::pit_valuation::SourcedDailyBar>> =
+            std::collections::HashMap::with_capacity(1_600);
+        let mut cur_ex = String::new();
+        let mut cur_sym = String::new();
+        let mut cur_bars: Vec<crate::pit_valuation::SourcedDailyBar> = Vec::new();
+
+        let flush_current = |ex: &str,
+                             sym: &str,
+                             bars: &mut Vec<crate::pit_valuation::SourcedDailyBar>,
+                             map: &mut std::collections::HashMap<
+            String,
+            Vec<crate::pit_valuation::SourcedDailyBar>,
+        >| {
+            if ex.is_empty() || sym.is_empty() || bars.is_empty() {
+                bars.clear();
+                return;
+            }
+            if bars
+                .windows(2)
+                .any(|w| w[0].timestamp_ms > w[1].timestamp_ms)
+            {
+                bars.sort_by_key(|b| b.timestamp_ms);
+            }
+            let key = format!("{}:{}", ex.to_ascii_uppercase(), sym.to_ascii_uppercase());
+            let taken = std::mem::take(bars);
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(taken);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let existing = o.get_mut();
+                    existing.extend(taken);
+                    if existing
+                        .windows(2)
+                        .any(|w| w[0].timestamp_ms > w[1].timestamp_ms)
+                    {
+                        existing.sort_by_key(|b| b.timestamp_ms);
+                    }
+                }
+            }
+        };
+
+        if has_d1_series_meta {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT sm.exchange, sm.symbol, b.timestamp_ms, b.close, b.volume, b.source
+                FROM series_meta sm
+                CROSS JOIN bars b
+                  ON b.exchange = sm.exchange
+                 AND b.symbol = sm.symbol
+                 AND b.interval = '1D'
+                 AND b.adjustment = ?3
+                WHERE sm.exchange IN ('HOSE', 'HNX', 'UPCOM')
+                  AND sm.interval = '1D'
+                  AND sm.adjustment = ?3
+                  AND sm.bar_count > 0
+                  AND sm.latest_ms >= ?1
+                  AND sm.earliest_ms <= ?2
+                  AND b.timestamp_ms >= ?1
+                  AND b.timestamp_ms <= ?2
+                "#,
+            )?;
+            let mut rows = stmt.query(params![min_timestamp_ms, max_ts, adj_str])?;
+            while let Some(row) = rows.next()? {
+                let ex = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|e| DataError::Storage(e.to_string()))?;
+                let sym = row
+                    .get_ref(1)?
+                    .as_str()
+                    .map_err(|e| DataError::Storage(e.to_string()))?;
+                if ex != cur_ex || sym != cur_sym {
+                    flush_current(&cur_ex, &cur_sym, &mut cur_bars, &mut out);
+                    cur_ex.clear();
+                    cur_ex.push_str(ex);
+                    cur_sym.clear();
+                    cur_sym.push_str(sym);
+                    cur_bars.reserve(240);
+                }
+                cur_bars.push(crate::pit_valuation::SourcedDailyBar {
+                    timestamp_ms: row.get(2)?,
+                    close: row.get(3)?,
+                    volume: row.get(4)?,
+                    source: row.get(5)?,
+                });
+            }
+            flush_current(&cur_ex, &cur_sym, &mut cur_bars, &mut out);
+        } else {
+            let mut stmt = conn.prepare_cached(
+                r#"
+                SELECT exchange, symbol, timestamp_ms, close, volume, source
+                FROM bars
+                WHERE exchange IN ('HOSE', 'HNX', 'UPCOM')
+                  AND interval = '1D'
+                  AND adjustment = ?3
+                  AND timestamp_ms >= ?1
+                  AND (?2 IS NULL OR timestamp_ms <= ?2)
+                ORDER BY exchange, symbol, timestamp_ms ASC
+                "#,
+            )?;
+            let mut rows = stmt.query(params![min_timestamp_ms, cutoff_ms, adj_str])?;
+            while let Some(row) = rows.next()? {
+                let ex = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|e| DataError::Storage(e.to_string()))?;
+                let sym = row
+                    .get_ref(1)?
+                    .as_str()
+                    .map_err(|e| DataError::Storage(e.to_string()))?;
+                if ex != cur_ex || sym != cur_sym {
+                    flush_current(&cur_ex, &cur_sym, &mut cur_bars, &mut out);
+                    cur_ex.clear();
+                    cur_ex.push_str(ex);
+                    cur_sym.clear();
+                    cur_sym.push_str(sym);
+                    cur_bars.reserve(240);
+                }
+                cur_bars.push(crate::pit_valuation::SourcedDailyBar {
+                    timestamp_ms: row.get(2)?,
+                    close: row.get(3)?,
+                    volume: row.get(4)?,
+                    source: row.get(5)?,
+                });
+            }
+            flush_current(&cur_ex, &cur_sym, &mut cur_bars, &mut out);
+        }
+
+        Ok(out)
+    }
+
     /// Flushes committed WAL frames (`< wal_autocheckpoint` tail) into the main SQLite file
     /// non-blockingly (`PRAGMA wal_checkpoint(PASSIVE)`), so cross-process read-only / immutable
     /// readers see newly synced rows immediately even when `Sumi.app` holds an idle connection.
@@ -2740,15 +2914,38 @@ impl SqliteMarketStore {
         mode: BarQueryMode,
         limit: usize,
     ) -> Result<CacheBarsResult> {
-        let limit = limit.max(1);
-        let probe_limit = (limit.saturating_add(1)) as i64;
-        let iv = key.interval.as_str();
-        let adj = key.adjustment.as_str();
-
         let conn = self
             .conn
             .lock()
             .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        Self::query_bars_with_conn(&conn, key, mode, limit)
+    }
+
+    /// Read-only variant of [`Self::query_bars`] that opens an independent `SQLITE_OPEN_READ_ONLY`
+    /// connection when backed by an on-disk database so analytical Co-Pilot queries never block
+    /// behind background EOD / pre-warm writes.
+    pub fn query_bars_readonly(
+        &self,
+        key: &SeriesKey,
+        mode: BarQueryMode,
+        limit: usize,
+    ) -> Result<CacheBarsResult> {
+        if let Some(ro_conn) = self.open_read_conn()? {
+            return Self::query_bars_with_conn(&ro_conn, key, mode, limit);
+        }
+        self.query_bars(key, mode, limit)
+    }
+
+    fn query_bars_with_conn(
+        conn: &Connection,
+        key: &SeriesKey,
+        mode: BarQueryMode,
+        limit: usize,
+    ) -> Result<CacheBarsResult> {
+        let limit = limit.max(1);
+        let probe_limit = (limit.saturating_add(1)) as i64;
+        let iv = key.interval.as_str();
+        let adj = key.adjustment.as_str();
 
         match mode {
             BarQueryMode::Init => {
@@ -3749,6 +3946,41 @@ impl SqliteMarketStore {
         Ok(deduped)
     }
 
+    /// Fast `< 0.1ms` bounded existence probe (`SELECT COUNT(*) FROM (SELECT 1 FROM symbol_pit_quarterly_fundamentals LIMIT ?1)`)
+    /// over a read-only SQLite connection so callers checking `>= 50` PIT BCTC rows never scan `76,000+` rows!
+    pub fn has_pit_quarterly_fundamentals_at_least(&self, min_rows: usize) -> Result<bool> {
+        if min_rows == 0 {
+            return Ok(true);
+        }
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(false);
+        }
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM symbol_pit_quarterly_fundamentals LIMIT ?1)",
+            params![min_rows as i64],
+            |r| r.get(0),
+        )?;
+        Ok((n.max(0) as usize) >= min_rows)
+    }
+
     /// Returns total rows stored in `symbol_pit_quarterly_fundamentals` (`0` if table does not exist yet).
     pub fn count_pit_quarterly_fundamentals(&self) -> Result<usize> {
         let conn = self
@@ -4128,16 +4360,23 @@ impl SqliteMarketStore {
         symbol: &str,
         as_of_ts_ms: i64,
     ) -> Result<Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
         let sym = symbol
             .trim()
             .rsplit_once(':')
             .map_or(symbol.trim(), |(_, s)| s.trim())
             .to_ascii_uppercase();
-        let mut map = Self::load_full_pit_rows_from_conn(&conn, Some((&sym, as_of_ts_ms)))?;
+        let mut map = Self::load_full_pit_rows_from_conn(conn, Some((&sym, as_of_ts_ms)))?;
         Ok(map.remove(&sym).unwrap_or_default())
     }
 
@@ -5386,10 +5625,11 @@ impl SqliteMarketStore {
     }
 
     /// Computes EOD freshness across all cached Vietnam `1D` (`splits`) series relative to the
-    /// expected latest Vietnam trading session (`Eliminates the Stale EOD Trap`).
+    /// last fully settled EOD Vietnam trading session (`15:10 ICT` post-ATC cutoff) so intraday
+    /// trading (`09:00..15:09 ICT`) never falsely marks yesterday's closed `1D` series as stale.
     pub fn vn_freshness_summary(&self, now_utc_ms: i64) -> Result<VnFreshnessSummary> {
-        let (expected_date, expected_ms) =
-            crate::paths::latest_expected_vn_trading_session_ms(now_utc_ms);
+        let (_, expected_date, expected_ms) =
+            sumi_core::journal::last_completed_vn_eod_session_days(now_utc_ms);
         let conn = self
             .conn
             .lock()
@@ -7368,5 +7608,48 @@ mod tests {
         assert!((fpt_bars[2].close - 134_000.0).abs() < 1e-6);
         assert_eq!(batch.get("HNX:SHS").unwrap().len(), 3);
         assert_eq!(batch.get("UPCOM:ACV").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn v46_vn_freshness_summary_uses_1510_ict_post_atc_cutoff_intraday_vs_post_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteMarketStore::open(tmp.path().join("freshness_v46.db")).unwrap();
+        let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
+        let fri_2026_12_25_ms = sumi_core::data::days_from_civil(2026, 12, 25) * 86_400_000;
+        store
+            .upsert_bars(
+                &SeriesKey::new(&fpt, Interval::D1, Adjustment::Splits),
+                &[OhlcvBar::new(
+                    fri_2026_12_25_ms,
+                    136_000.0,
+                    138_500.0,
+                    135_800.0,
+                    138_000.0,
+                    2_100_000.0,
+                )],
+                "tradingview",
+                Some(false),
+            )
+            .unwrap();
+        assert!(!store.has_pit_quarterly_fundamentals_at_least(1).unwrap());
+
+        // Monday 2026-12-28 10:30 ICT (03:30 UTC): intraday trading in progress (< 15:10 ICT) ->
+        // Friday 2026-12-25 `1D` bar MUST remain 100% fresh (`0` stale)!
+        let mon_1030_ict_ms = sumi_core::data::days_from_civil(2026, 12, 28) * 86_400_000
+            + (3 * 3_600_000 + 30 * 60_000);
+        let intraday_fresh = store.vn_freshness_summary(mon_1030_ict_ms).unwrap();
+        assert_eq!(intraday_fresh.expected_session_date, "2026-12-25");
+        assert_eq!(intraday_fresh.fresh_series, 1);
+        assert_eq!(intraday_fresh.stale_series, 0);
+
+        // Monday 2026-12-28 15:15 ICT (08:15 UTC): post-ATC close (>= 15:10 ICT) ->
+        // expected completed EOD rolls to 2026-12-28, marking 2026-12-25 series as 1 session stale!
+        let mon_1515_ict_ms = sumi_core::data::days_from_civil(2026, 12, 28) * 86_400_000
+            + (8 * 3_600_000 + 15 * 60_000);
+        let post_atc_fresh = store.vn_freshness_summary(mon_1515_ict_ms).unwrap();
+        assert_eq!(post_atc_fresh.expected_session_date, "2026-12-28");
+        assert_eq!(post_atc_fresh.fresh_series, 0);
+        assert_eq!(post_atc_fresh.stale_series, 1);
+        assert_eq!(post_atc_fresh.max_missing_sessions, 1);
     }
 }

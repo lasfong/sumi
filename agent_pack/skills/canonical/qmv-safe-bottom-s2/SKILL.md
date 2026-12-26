@@ -6,7 +6,7 @@ triggers: ["S2", "bắt đáy", "phân kỳ 3 đáy", "MACD 3 đáy", "weekly EM
 
 # Chiến Lược S2: Bắt Đáy An Toàn Đa Khung (`qmv-safe-bottom-s2`)
 
-> **DEPRECATED FOR LIVE CAPITAL (`Sumi v4.3.1`):** `S2` chỉ còn để nghiên cứu/Dojo. Tiền thật vào `1 Full Slot 12.5% NAV` tại `M2/M3` của `SUMI_V4`; cấm bắt đáy `S2` bằng tiền thật.
+> **DEPRECATED FOR LIVE CAPITAL (`Sumi v4.3.1`):** `S2` chỉ còn để nghiên cứu/Dojo. Giải ngân thực chiến vào `1 Full Slot 12.5% NAV` tại `M2/M3` của `SUMI_V4`; cấm bắt đáy `S2` trong thực chiến.
 
 ## 1. Khi Nào Được Phép Dùng `S2` (Và Khi Nào Cấm Tuyệt Đối)?
 - `S2` là **NGOẠI LỆ DUY NHẤT** thăm dò `1/3` vị thế cơ sở cuối nhịp giảm sâu (`Node 8`).
@@ -48,7 +48,7 @@ triggers: ["S2", "bắt đáy", "phân kỳ 3 đáy", "MACD 3 đáy", "weekly EM
 
 ## 5. Chuỗi Kiểm Chứng MCP
 1. `sumi_symbol_6step_diagnosis(symbol=...)`
-  -> `actionStance` (nhãn đáy S2 chỉ để tham chiếu, không mở vốn thật).
+  -> `actionStance` (nhãn đáy S2 chỉ để tham chiếu, không giải ngân thực chiến).
 2. `sumi_backtest_run(symbol=..., playbook="S2")`.
 3. `sumi_propose_trade_plan_overlay(symbol=..., strategy_id="S2")`.
 

@@ -1,6 +1,6 @@
-# Cẩm Nang 4: Cách Đọc `💼 Danh Mục`, Bậc Khóa Lãi `+12% / +24%` & Giải Phẫu `141 Chiến Dịch` (`Sumi v4.5.1`)
+# Cẩm Nang 4: Cách Đọc `💼 Danh Mục`, Bậc Khóa Lãi `+12% / +24%` & Giải Phẫu `141 Chiến Dịch` (`Sumi v4.6`)
 
-Điểm mạnh cốt lõi của `Sumi v4.5.1` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc chỉ-đọc (`100% Read-Only`) lịch sử khớp lệnh thật từ `2021 → nay`, miễn trừ chấm lỗi điểm vào cho lô tồn đầu kỳ & quyền mua PHT, rồi đối chiếu nhân quả từng lệnh trên 2 mặt phẳng giá (`Raw VND` & `Splits`).
+Điểm mạnh cốt lõi của `Sumi v4.6` là **bạn không cần viết nhật ký thủ công**: hệ thống tự động đọc chỉ-đọc (`100% Read-Only`) lịch sử khớp lệnh từ `2021 → nay`, miễn trừ chấm lỗi điểm vào cho lô tồn đầu kỳ & quyền mua PHT, rồi đối chiếu nhân quả từng lệnh trên 2 mặt phẳng giá (`Raw VND` & `Splits`).
 
 ## 1. Xem Nhanh Hàng Ngày Tại `🧭 Hôm Nay → 💼 Danh Mục`
 - **Biến động 2 chiều & Chuẩn 2 cấp `12.5% / 20.0% NAV`:** Mỗi mã đang cầm hiển thị song song **`Trong phiên`** (`Thị giá · ±% phiên · RVol`, an toàn trước ngày GDKHQ chia cổ tức/tách cổ phiếu) và **`Tổng vị thế`** (`±% vốn · ±triệu · Cách SL`), chấm trên `NAV` thực (`1 Full Slot = 12.5%`, trần cứng đơn lẻ `20.0%`).

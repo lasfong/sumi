@@ -538,6 +538,43 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         .load_vn_unadjusted_close_map(cutoff_ms)
         .unwrap_or_default();
 
+    let wm_latest_ms = cache_key
+        .1
+        .split(':')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            st.d1_candles_watermark_as_of(cutoff_ms)
+                .ok()
+                .and_then(|wm| wm.split(':').next()?.parse::<i64>().ok())
+                .filter(|&v| v > 0)
+        });
+    let anchor_ms = match (cutoff_ms, wm_latest_ms) {
+        (Some(c), Some(w)) => c.min(w),
+        (Some(c), None) => c,
+        (None, Some(w)) => w,
+        (None, None) => 0,
+    };
+    let min_batch_ts_ms = if anchor_ms > 0 {
+        anchor_ms.saturating_sub(560 * 86_400_000)
+    } else {
+        0
+    };
+    let mut d1_splits_batch = st
+        .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms)
+        .unwrap_or_default();
+    let mut d1_unadj_batch = if use_historical_pit {
+        st.load_vn_d1_recent_bars_batch_for_adjustment(
+            min_batch_ts_ms,
+            cutoff_ms,
+            Adjustment::Unadjusted,
+        )
+        .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+
     struct QuickSym {
         symbol: String,
         group: QmvSectorGroup,
@@ -561,14 +598,33 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         let Ok(key) = SymbolKey::parse(&s.ticker) else {
             continue;
         };
-        let Ok(page) = st.query_bars(
-            &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-            query_mode,
-            240,
-        ) else {
-            continue;
+        let tk_key = key.ticker();
+        let bars = match d1_splits_batch.remove(&tk_key) {
+            Some(b) if b.len() >= 240 || min_batch_ts_ms == 0 => b,
+            Some(b)
+                if st
+                    .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+            {
+                b
+            }
+            _ => match st.query_bars_readonly(
+                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                query_mode,
+                240,
+            ) {
+                Ok(p) => p.bars,
+                Err(_) => continue,
+            },
         };
-        if page.bars.len() < 25 {
+        let bar_slice = if bars.len() > 240 {
+            &bars[bars.len() - 240..]
+        } else {
+            bars.as_slice()
+        };
+        if bar_slice.len() < 25 {
             continue;
         }
         let sym_up = s.symbol.to_ascii_uppercase();
@@ -577,24 +633,31 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         let grp = prof
             .map(|p| sector_group_for_qmv(p.sector))
             .unwrap_or(fallback_grp);
-        let candles: Vec<Candle> = page
-            .bars
+        let candles: Vec<Candle> = bar_slice
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
         let mut raw_candles: Vec<Candle> = if use_historical_pit {
-            st.query_bars(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
-                query_mode,
-                120,
-            )
-            .map(|p| {
-                p.bars
-                    .iter()
-                    .map(|b| b.to_core_candle(Interval::D1))
-                    .collect()
-            })
-            .unwrap_or_default()
+            let ubars = match d1_unadj_batch.remove(&tk_key) {
+                Some(b) if b.len() >= 120 || min_batch_ts_ms == 0 => b,
+                _ => st
+                    .query_bars_readonly(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                        query_mode,
+                        120,
+                    )
+                    .map(|p| p.bars)
+                    .unwrap_or_default(),
+            };
+            let uslice = if ubars.len() > 120 {
+                &ubars[ubars.len() - 120..]
+            } else {
+                ubars.as_slice()
+            };
+            uslice
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1043,9 +1106,10 @@ pub fn build_advisor_context_and_diagnosis(
         let cutoff_ms = as_of
             .and_then(vn_as_of_end_of_day_ms)
             .unwrap_or_else(|| candles.last().unwrap().timestamp.saturating_mul(1_000));
-        let pit_universe_populated = store
-            .as_ref()
-            .is_some_and(|st| st.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50);
+        let pit_universe_populated = store.as_ref().is_some_and(|st| {
+            st.has_pit_quarterly_fundamentals_at_least(50)
+                .unwrap_or(false)
+        });
         let pit_obs: Vec<PitFundamentalObs> = store
             .as_ref()
             .and_then(|st| {
@@ -2213,7 +2277,7 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         .filter(|p| !p.portfolio_closed_trades.is_empty())
         .map(|p| {
             build_arena_side_from_closed_trades(
-                "Tham chiếu Toàn danh mục thật (0 lệnh trên mã này)".to_owned(),
+                "Tham chiếu Toàn danh mục (0 lệnh trên mã này)".to_owned(),
                 "PORTFOLIO",
                 &p.portfolio_closed_trades,
                 &p.portfolio_quarantined_ids,
@@ -2254,7 +2318,7 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         );
         let insight = if src_mode == "paper_broker_symbol_duel" {
             format!(
-                "Mã {} chưa có giao dịch thật đã đóng trong real_broker_transactions — Đấu trường đang so sánh trực tiếp trên {} lệnh Paper Broker của đúng mã {} (MaxDD {:.2}%).",
+                "Mã {} chưa có lịch sử khớp lệnh đã đóng trong real_broker_transactions — Đấu trường đang so sánh trực tiếp trên {} lệnh Paper Broker của đúng mã {} (MaxDD {:.2}%).",
                 sym.ticker(),
                 user_cnt,
                 sym.ticker(),
@@ -2280,7 +2344,7 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         )
     } else if let Some(ref pref) = portfolio_reference_human {
         let insight = format!(
-            "Mã {} chưa từng có giao dịch thật đã đóng hay lệnh Paper Broker (user_trades_count_for_symbol = 0, trade_markers = []). Không lấy lệnh của mã khác gắn lên đồ thị {}; số liệu bên trái là thống kê tham chiếu toàn danh mục thật ({} lệnh hợp lệ, {} lệnh cách ly, MaxDD {:.2}%, học phí rò rỉ {:.0} VND).",
+            "Mã {} chưa từng có lịch sử khớp lệnh đã đóng hay lệnh Paper Broker (user_trades_count_for_symbol = 0, trade_markers = []). Không lấy lệnh của mã khác gắn lên đồ thị {}; số liệu bên trái là thống kê tham chiếu toàn danh mục ({} lệnh hợp lệ, {} lệnh cách ly, MaxDD {:.2}%, học phí rò rỉ {:.0} VND).",
             sym.ticker(),
             sym.ticker(),
             pref.trade_count,
@@ -2342,7 +2406,7 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
             discipline_leak_vnd: 0.0,
         };
         let insight = format!(
-            "Chưa có lịch sử lệnh thật hoặc Paper trên {} — đang so găng mô phỏng chiến lược {} vs Sumi Agent ({}).",
+            "Chưa có lịch sử khớp lệnh hoặc Paper trên {} — đang so găng mô phỏng chiến lược {} vs Sumi Agent ({}).",
             sym.ticker(),
             playbook_short_code(user_preset),
             playbook_short_code(agent_preset)
@@ -2361,7 +2425,7 @@ pub fn run_human_vs_agent_arena_with_portfolio_ref(
         (
             "portfolio_reference".to_owned(),
             format!(
-                "📊 {} chưa có lệnh thật/Paper (0 lệnh trên mã này). Tham chiếu toàn danh mục thật: {:+.2}% (MaxDD {:.2}%) | Sumi Agent trên {}: {:+.2}% (MaxDD {:.1}%).",
+                "📊 {} chưa có lịch sử khớp lệnh/Paper (0 lệnh trên mã này). Tham chiếu toàn danh mục: {:+.2}% (MaxDD {:.2}%) | Sumi Agent trên {}: {:+.2}% (MaxDD {:.1}%).",
                 sym.ticker(),
                 human_side.total_return_pct,
                 human_side.max_drawdown_pct,
@@ -3901,7 +3965,7 @@ pub fn dispatch_agent_mcp_tool(
                     .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
                 if blind_lock_active {
                     return Err(
-                        "BLIND_DRILL_LOCK: `sumi_knowledge_search(module='session')` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã thật từ lịch sử chat/luận điểm."
+                        "BLIND_DRILL_LOCK: `sumi_knowledge_search(module='session')` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã gốc từ lịch sử chat/luận điểm."
                             .to_owned(),
                     );
                 }
@@ -4166,7 +4230,7 @@ pub fn dispatch_agent_mcp_tool(
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             {
                 return Err(
-                    "BLIND_DRILL_LOCK: sumi_pit_bctc_and_armed_orders bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã thật & ngày tháng."
+                    "BLIND_DRILL_LOCK: sumi_pit_bctc_and_armed_orders bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã gốc & ngày tháng."
                         .to_owned(),
                 );
             }
@@ -4229,8 +4293,9 @@ pub fn dispatch_agent_mcp_tool(
 
             // 1. Evaluate requested symbol's causal PIT BCTC (`IAS-33 / VAS-30`, Circular 96/2020 `+45d/+60d/+90d`) & U6 Gate
             let target_sym = parse_symbol_key_flexible(sym_arg)?;
-            let pit_universe_populated =
-                store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+            let pit_universe_populated = store
+                .has_pit_quarterly_fundamentals_at_least(50)
+                .unwrap_or(false);
             let pit_rows = store
                 .query_pit_quarterly_fundamentals_at(&target_sym.symbol, effective_cut_ms)
                 .unwrap_or_default();
@@ -4655,7 +4720,7 @@ pub fn dispatch_agent_mcp_tool(
                     "synced": false,
                     "asOf": as_of,
                     "holdings": [],
-                    "summaryVi": "Chưa có dữ liệu Danh mục thật cục bộ (0-byte Read-Only). Chạy `sumi sync-portfolio` hoặc bấm Đồng bộ trong giao diện Đồng Hành."
+                    "summaryVi": "Chưa có dữ liệu Danh mục cục bộ (0-byte Read-Only). Chạy `sumi sync-portfolio` hoặc bấm Đồng bộ trong giao diện Hôm Nay."
                 }));
             };
 

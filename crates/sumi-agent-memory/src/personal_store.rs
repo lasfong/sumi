@@ -847,7 +847,7 @@ impl SumiAgentMemoryStore {
         Ok(out)
     }
 
-    /// Evaluates the real-time `Khiên Bảo Vệ Danh Mục Thật` (`RealPortfolioShieldReportDto`)
+    /// Evaluates the real-time `Khiên Bảo Vệ Danh Mục` (`RealPortfolioShieldReportDto`)
     /// projecting each open holding's `Engine A` average cost onto `Medio Keylevel` & `SMA20/SMA50`
     /// via the Unified Read-Only Portfolio Resolver (`0` `personal:write`, Guardrail #6 & Spec §6.2).
     pub fn evaluate_personal_holding_shield(
@@ -1114,7 +1114,7 @@ impl SumiAgentMemoryStore {
                     0.0
                 };
                 let summary_vi = format!(
-                    "Khiên Danh Mục Thật (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
+                    "Khiên Danh Mục (Read-Only Yumeko <= {y_eff_as_of}): đang giữ {} mã.",
                     shield_items.len()
                 );
                 return Ok(RealPortfolioShieldReportDto {
@@ -1152,7 +1152,7 @@ impl SumiAgentMemoryStore {
                 total_transactions_2021_2026: total_tx,
                 holdings: Vec::new(),
                 urgent_alert_count: 0,
-                summary_vi: "Chưa đồng bộ Danh mục thật từ Doraemi/Yumeko. Bấm `Đồng bộ Danh mục thật` để kết nối Read-Only lịch sử 2021–2026.".to_owned(),
+                summary_vi: "Chưa đồng bộ Danh mục từ Doraemi/Yumeko. Bấm `Đồng bộ Danh mục` để kết nối Read-Only lịch sử 2021–2026.".to_owned(),
                 day_pnl_total_vnd: 0.0,
                 day_pnl_pct_nav: 0.0,
             });
@@ -1303,13 +1303,13 @@ impl SumiAgentMemoryStore {
 
         let summary_vi = if shield_items.is_empty() {
             format!(
-                "Danh mục thật đang cầm 100% tiền mặt ({:.1} triệu VND) · Tổng cộng {} giao dịch lịch sử 2021–2026 đã đồng bộ.",
+                "Danh mục đang cầm 100% tiền mặt ({:.1} triệu VND) · Tổng cộng {} giao dịch lịch sử 2021–2026 đã đồng bộ.",
                 eff_cash_out / 1_000_000.0,
                 total_tx
             )
         } else if urgent_alert_count == 0 {
             format!(
-                "Khiên Danh Mục Thật an toàn: đang giữ {} mã (Tiền mặt {:.1}% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.",
+                "Khiên Danh Mục an toàn: đang giữ {} mã (Tiền mặt {:.1}% NAV) · Tất cả đều nằm trên mốc bảo vệ cấu trúc.",
                 shield_items.len(),
                 cash_ratio_pct
             )
@@ -2007,10 +2007,13 @@ pub fn evaluate_pretrade_guard_with_optional_store(
     if let Some(eq) = custom_equity_override {
         policy.reference_nav_vnd = eq;
     }
-    if let Some(mp) = overrides
+    // Single-order slot sizes (`< 15%`, e.g. `12.5%` = `1 Full Slot`) MUST NOT overwrite the
+    // `20.0%` per-symbol hard concentration cap (`max_symbol_allocation_pct`); only explicit
+    // per-symbol cap overrides (`15.0%..=100.0%`) replace `policy.max_symbol_allocation_pct`.
+    let custom_max_sym_override = overrides
         .max_position_pct
-        .filter(|v| v.is_finite() && (1.0..=100.0).contains(v))
-    {
+        .filter(|v| v.is_finite() && (15.0..=100.0).contains(v));
+    if let Some(mp) = custom_max_sym_override {
         policy.max_symbol_allocation_pct = mp;
     }
 
@@ -2715,7 +2718,7 @@ pub fn evaluate_pretrade_guard_with_optional_store(
         recent_winner_sold_within_3d,
         recent_same_symbol_closed_within_2d,
         recent_cross_symbol_heavy_loss_within_2d,
-        has_custom_max_position_override: overrides.max_position_pct.is_some(),
+        has_custom_max_position_override: custom_max_sym_override.is_some(),
     };
 
     let mut verdict = evaluate_pretrade_deja_vu_guard(&cand, &policy, fp_opt);
@@ -2930,8 +2933,35 @@ fn resolve_vnindex_latest_candle_ymd_as_of(
     market_store: Option<&SqliteMarketStore>,
     as_of: &str,
 ) -> Option<String> {
+    resolve_vnindex_latest_candle_ymd_as_of_at_clock(
+        market_store,
+        as_of,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+fn resolve_vnindex_latest_candle_ymd_as_of_at_clock(
+    market_store: Option<&SqliteMarketStore>,
+    as_of: &str,
+    now_utc_ms: i64,
+) -> Option<String> {
     let st = market_store?;
     let cutoff_days = parse_iso_ymd_days(as_of).map_or(i64::MAX, |(_, _, _, d)| d);
+    let now_ict_days = now_utc_ms
+        .saturating_add(7 * 3_600_000)
+        .div_euclid(86_400_000);
+    let (ny, nm, nd) = sumi_core::data::civil_from_days(now_ict_days);
+    let today_ict_ymd = format!("{ny:04}-{nm:02}-{nd:02}");
+    let (_, completed_eod_ymd, completed_eod_ms) =
+        sumi_core::journal::last_completed_vn_eod_session_days(now_utc_ms);
+    let completed_eod_days = completed_eod_ms.div_euclid(86_400_000);
+    // Clamp live intraday VNINDEX comparisons (`<= today_ict_ymd`) to `<= last_completed_vn_eod_session_days`
+    // (`15:10 ICT`) so an in-progress morning/afternoon VNINDEX bar never false-flags holdings at yesterday's EOD.
+    let eff_cutoff_days = if as_of <= today_ict_ymd.as_str() {
+        cutoff_days.min(completed_eod_days)
+    } else {
+        cutoff_days
+    };
     for cand_vni in ["HOSE:VNINDEX", "INDEX:VNINDEX"] {
         if let Ok(vni_sk) = SymbolKey::parse(cand_vni)
             && let Ok(page) = st.query_bars(
@@ -2939,13 +2969,22 @@ fn resolve_vnindex_latest_candle_ymd_as_of(
                 BarQueryMode::Init,
                 30,
             )
-            && let Some(last_b) = page
-                .bars
-                .iter()
-                .rev()
-                .find(|b| candle_ict_civil_days(b.timestamp.div_euclid(1_000)) <= cutoff_days)
         {
-            return Some(candle_ymd_string(last_b.timestamp.div_euclid(1_000)));
+            if let Some(last_b) =
+                page.bars.iter().rev().find(|b| {
+                    candle_ict_civil_days(b.timestamp.div_euclid(1_000)) <= eff_cutoff_days
+                })
+            {
+                return Some(candle_ymd_string(last_b.timestamp.div_euclid(1_000)));
+            }
+            if as_of <= today_ict_ymd.as_str()
+                && page
+                    .bars
+                    .iter()
+                    .any(|b| candle_ict_civil_days(b.timestamp.div_euclid(1_000)) <= cutoff_days)
+            {
+                return Some(completed_eod_ymd);
+            }
         }
     }
     None
@@ -3338,7 +3377,7 @@ fn build_holding_shield_item_with_vni(
         (
             "CHOT_50_KHOA_LAI".to_owned(),
             format!(
-                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +24%) -> Chốt 50% thu tiền thật bỏ túi, {core_tail}.{sma50_warn}"
+                "Đệm lãi đạt +{unrl_pnl_pct:.1}% (>= +24%) -> Chốt 50% khóa lãi bỏ túi, {core_tail}.{sma50_warn}"
             ),
         )
     } else if unrl_pnl_pct >= 12.0 {
@@ -6817,5 +6856,140 @@ mod tests {
         assert!((mbb.day_pnl_vnd.unwrap() - 3_000_000.0).abs() < 1e-2);
         assert!(mbb.sma50_vnd.unwrap() < 26_000.0);
         assert_ne!(mbb.action_tier, "ACTION_BREACH_SL");
+    }
+
+    #[test]
+    fn v46_pretrade_guard_preserves_20pct_symbol_cap_when_12_5pct_slot_passed_and_clamps_intraday_vni()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let mkt = SqliteMarketStore::open(tmp.path().join("mkt_v46.db")).unwrap();
+
+        // 1. Passing single-order slot `max_position_pct: Some(12.5)` MUST preserve `max_symbol_allocation_pct == 20.0`!
+        let mut ws = sample_workspace("rev_v46_cap");
+        ws.as_of = "2026-12-25".to_owned();
+        ws.nav_vnd = 800_000_000.0;
+        ws.cash_vnd = 200_000_000.0;
+        ws.advisor_profile.max_symbol_allocation_pct = 20.0;
+        ws.holdings = vec![RealHoldingItemDto {
+            symbol: "FPT".to_owned(),
+            canonical_ticker: "HOSE:FPT".to_owned(),
+            instrument_kind: RealInstrumentKind::Equity,
+            state: "open".to_owned(),
+            quantity: 1_000.0,
+            sellable_qty: Some(1_000.0),
+            locked_t2_qty: Some(0.0),
+            avg_cost_vnd: 95_000.0,
+            cost_basis_vnd: 95_000_000.0,
+            market_price_vnd: 100_000.0,
+            market_value_vnd: 100_000_000.0, // 12.5% of 800M NAV
+            unrealized_pnl_vnd: Some(5_000_000.0),
+            unrealized_pnl_pct: Some(5.26),
+            realized_pnl_vnd: None,
+            nav_weight_pct: Some(12.5),
+        }];
+        mem.persist_personal_gateway_bundle(&FullPersonalGatewayBundle {
+            workspace: ws,
+            transactions: Vec::new(),
+            dividends: Vec::new(),
+            dividends_fetched_ok: true,
+            full_resync_performed: true,
+            pages_fetched: 1,
+            backfilled_symbols: Vec::new(),
+        })
+        .unwrap();
+
+        // Adding 500 shares @ 100k (+50M -> 150M / 800M = 18.75% <= 20% hard cap, > 12.5% single slot):
+        let v_within_20 = mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(100_000.0),
+                Some(94_500.0),
+                Some(115_000.0),
+                Some(500.0),
+                "2/3",
+                false,
+                "2026-12-25",
+                false,
+                &PreTradeGuardOverridesDto {
+                    account_equity_vnd: None,
+                    max_position_pct: Some(12.5),
+                    price_plane: Some("raw".to_owned()),
+                },
+            )
+            .unwrap();
+        assert!(
+            (v_within_20.max_symbol_allocation_pct - 20.0).abs() < 1e-6,
+            "max_symbol_allocation_pct must remain 20.0% (never overwritten by 12.5% slot!), got {}",
+            v_within_20.max_symbol_allocation_pct
+        );
+        assert_ne!(
+            v_within_20.severity, "HARD_VETO",
+            "18.75% projected weight <= 20% cap must NOT trigger HARD_VETO!"
+        );
+
+        // Adding 800 shares @ 100k (+80M -> 180M / 800M = 22.5% > 20% hard cap) MUST trigger HARD_VETO!
+        let v_over_20 = mem
+            .evaluate_pretrade_guard_for_symbol_with_overrides(
+                Some(&mkt),
+                None,
+                "HOSE:FPT",
+                "BUY",
+                Some(100_000.0),
+                Some(94_500.0),
+                Some(115_000.0),
+                Some(800.0),
+                "2/3",
+                false,
+                "2026-12-25",
+                false,
+                &PreTradeGuardOverridesDto {
+                    account_equity_vnd: None,
+                    max_position_pct: Some(12.5),
+                    price_plane: Some("raw".to_owned()),
+                },
+            )
+            .unwrap();
+        assert_eq!(v_over_20.severity, "HARD_VETO");
+
+        // 2. Intraday `10:30 ICT` vs post-ATC `15:15 ICT` VNINDEX clamping for `candle_lags_vnindex`:
+        let vni_sk = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        let fri_ms = sumi_core::data::days_from_civil(2026, 12, 25) * 86_400_000;
+        let mon_ms = sumi_core::data::days_from_civil(2026, 12, 28) * 86_400_000;
+        mkt.upsert_bars(
+            &SeriesKey::new(&vni_sk, Interval::D1, Adjustment::Splits),
+            &[
+                OhlcvBar::new(fri_ms, 1265.0, 1276.0, 1263.0, 1275.0, 650_000_000.0),
+                OhlcvBar::new(mon_ms, 1275.0, 1280.0, 1274.0, 1278.0, 210_000_000.0),
+            ],
+            "tradingview_live",
+            Some(false),
+        )
+        .unwrap();
+        let mon_1030_ict_ms = mon_ms + 3 * 3_600_000 + 30 * 60_000;
+        let mon_1515_ict_ms = mon_ms + 8 * 3_600_000 + 15 * 60_000;
+        assert_eq!(
+            resolve_vnindex_latest_candle_ymd_as_of_at_clock(
+                Some(&mkt),
+                "2026-12-28",
+                mon_1030_ict_ms
+            )
+            .as_deref(),
+            Some("2026-12-25"),
+            "Before 15:10 ICT, live Monday VNINDEX bar must clamp to Friday's completed EOD!"
+        );
+        assert_eq!(
+            resolve_vnindex_latest_candle_ymd_as_of_at_clock(
+                Some(&mkt),
+                "2026-12-28",
+                mon_1515_ict_ms
+            )
+            .as_deref(),
+            Some("2026-12-28"),
+            "After 15:10 ICT, Monday VNINDEX bar becomes the completed EOD benchmark!"
+        );
     }
 }

@@ -1902,6 +1902,13 @@ async fn build_data_status(state: &AppState) -> DesktopResult<DataStatusResponse
                 .flatten()
         });
         let vni_latest_ms = vni_meta.as_ref().map(|m| m.latest_ms).unwrap_or(0);
+        let (_, _, last_completed_vn_eod_session_ms) =
+            sumi_core::journal::last_completed_vn_eod_session_days(now_ms);
+        let vni_eod_cmp_ms = if vni_latest_ms > 0 {
+            vni_latest_ms.min(last_completed_vn_eod_session_ms)
+        } else {
+            0
+        };
         let vnindex_latest_date = (vni_latest_ms > 0)
             .then(|| sumi_data::format_ymd_utc(vni_latest_ms))
             .or_else(|| freshness.newest_cached_date.clone());
@@ -1937,14 +1944,19 @@ async fn build_data_status(state: &AppState) -> DesktopResult<DataStatusResponse
                     .ok()
                     .flatten()
                     .map_or(0, |m| m.latest_ms);
-                let dual_ok =
-                    s_ms > 0 && s_ms == u_ms && (vni_latest_ms <= 0 || s_ms >= vni_latest_ms);
+                let legs_match_eod = s_ms == u_ms
+                    || (s_ms > last_completed_vn_eod_session_ms
+                        && u_ms == last_completed_vn_eod_session_ms);
+                let dual_ok = s_ms > 0
+                    && u_ms > 0
+                    && legs_match_eod
+                    && (vni_eod_cmp_ms <= 0 || s_ms >= vni_eod_cmp_ms);
                 if dual_ok {
                     real_holdings_dual_fresh += 1;
                 } else {
                     desynced_holding_symbols.push(sym_key.symbol);
                 }
-            } else if s_ms > 0 && (vni_latest_ms <= 0 || s_ms >= vni_latest_ms) {
+            } else if s_ms > 0 && (vni_eod_cmp_ms <= 0 || s_ms >= vni_eod_cmp_ms) {
                 real_holdings_dual_fresh += 1;
             } else {
                 desynced_holding_symbols.push(sym_key.symbol);
@@ -2093,6 +2105,7 @@ pub async fn sync_universe_eod(
             "Không thể đồng bộ nến EOD khi đang bật chế độ Offline.".to_owned(),
         ));
     }
+    let _eod_guard = state.eod_sync_lock.lock().await;
 
     let scope_upper = scope.trim().to_ascii_uppercase();
     let cap = max_symbols.unwrap_or(1_500).clamp(1, 2_500);
@@ -2258,7 +2271,7 @@ fn resolve_unified_real_holding_keys_for_status(
 }
 
 /// Hard cap (`<= 45` symbols) for Priority Mini-Sync (`HOSE:VNINDEX`, `HNX:VN30F1!`,
-/// `Danh Mục Thật`, explicit pane/watchlist tickers, and persisted `Active Watchlist`).
+/// `Danh Mục`, explicit pane/watchlist tickers, and persisted `Active Watchlist`).
 pub const MAX_PRIORITY_MINI_SYNC_SYMBOLS: usize = 45;
 
 fn collect_priority_mini_sync_keys(
@@ -2399,6 +2412,19 @@ pub async fn refresh_priority_symbols_eod_cmd(
             updated_tickers: Vec::new(),
         });
     }
+    let Ok(_eod_guard) = state.eod_sync_lock.try_lock() else {
+        return Ok(PriorityMiniSyncReportDto {
+            checked_symbols: 0,
+            updated_splits_symbols: 0,
+            updated_unadjusted_symbols: 0,
+            updated_bars: 0,
+            vnindex_latest_date: None,
+            healed_post_dividend_bars: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            skipped_fresh: true,
+            updated_tickers: Vec::new(),
+        });
+    };
 
     let store_norm = state.market_store.clone();
     let ws_norm = state.workspace.clone();

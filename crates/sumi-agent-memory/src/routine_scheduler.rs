@@ -521,7 +521,7 @@ impl SumiAgentMemoryStore {
             )
         } else if urgent_holding_sl_count > 0 {
             Some(format!(
-                "Có {urgent_holding_sl_count} cổ phiếu thật trong danh mục chạm/vi phạm vùng Stop-Loss Keylevel!"
+                "Có {urgent_holding_sl_count} mã đang nắm giữ trong danh mục chạm/vi phạm vùng Stop-Loss Keylevel!"
             ))
         } else {
             None
@@ -581,7 +581,7 @@ impl SumiAgentMemoryStore {
                 }
             }
             VietnamRoutinePhase::SundayWeeklyReview => format!(
-                "Tổng kết tối Chủ Nhật: Tỷ lệ kỷ luật 7 phiên gần nhất đạt {:.0}% · Hãy rà lại Danh mục thật và chọn 3–5 mã canh nền tuần mới.",
+                "Tổng kết tối Chủ Nhật: Tỷ lệ kỷ luật 7 phiên gần nhất đạt {:.0}% · Hãy rà lại Danh mục và chọn 3–5 mã canh nền tuần mới.",
                 weekly_compliance_pct.unwrap_or(100.0)
             ),
             VietnamRoutinePhase::HolidayOrOffHours => {

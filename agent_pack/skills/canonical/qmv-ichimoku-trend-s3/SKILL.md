@@ -81,5 +81,5 @@ qmv_wave_trailing_2_3: true (khóa 2/3 sóng ở +24%)
 
 ## Lớp Phủ `Sumi v4.3.1`
 - `Sumi v4.3.1` = `SUMI_V4_PA_STRUCTURE` + `SUMI_V4_FLOW_PULSE` (41 chỉ báo; mẫu 1 chạm `T0 · Chuẩn Sumi v4`).
-- `S3` chỉ là tham chiếu (trễ sóng đi ngang `2025–2026`); mua thật theo `M2/M3`.
+- `S3` chỉ là tham chiếu (trễ sóng đi ngang `2025–2026`); giải ngân theo `M2/M3`.
 - Kiểm định: `Plateau >= 65%` + `sumi-lab 7-Gate Sealed Holdout` trước khi tin một playbook.

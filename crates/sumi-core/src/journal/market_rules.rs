@@ -1074,6 +1074,160 @@ pub fn vn_trading_days_between(start_ict_days: i64, end_ict_days: i64) -> i32 {
     count
 }
 
+const VN_ICT_OFFSET_MS: i64 = 7 * 3_600_000;
+const VN_DAY_MS: i64 = 86_400_000;
+const VN_ACTIVE_OPEN_MINUTES_ICT: i64 = 9 * 60; // 09:00 ICT
+const VN_COMPLETED_EOD_MINUTES_ICT: i64 = 15 * 60 + 10; // 15:10 ICT post-ATC close
+
+#[inline]
+fn resolve_vn_session_days_with_ict_cutoff(
+    now_utc_ms: i64,
+    cutoff_minutes_ict: i64,
+) -> (i32, String, i64) {
+    let min_day = MIN_SUPPORTED_EPOCH_SECS.div_euclid(86_400);
+    let max_day = MAX_SUPPORTED_EPOCH_SECS.div_euclid(86_400);
+    let ict_ms = now_utc_ms.saturating_add(VN_ICT_OFFSET_MS);
+    let mut ict_days = ict_ms.div_euclid(VN_DAY_MS).clamp(min_day, max_day);
+    let ict_minutes = ict_ms.rem_euclid(VN_DAY_MS) / 60_000;
+    if ict_minutes < cutoff_minutes_ict {
+        ict_days = ict_days.saturating_sub(1).max(min_day);
+    }
+    while !is_vn_exchange_trading_day_days(ict_days) && ict_days > min_day {
+        ict_days -= 1;
+    }
+    let (y, m, d) = civil_from_days(ict_days);
+    let ymd_int = y
+        .saturating_mul(10_000)
+        .saturating_add((m as i32) * 100)
+        .saturating_add(d as i32);
+    let ymd_str = format!("{y:04}-{m:02}-{d:02}");
+    let day_start_utc_ms = ict_days.saturating_mul(VN_DAY_MS);
+    (ymd_int, ymd_str, day_start_utc_ms)
+}
+
+/// Active or latest completed Vietnam exchange session (`(YYYYMMDD, "YYYY-MM-DD", 00:00 UTC ms)`),
+/// rolling forward at `09:00 ICT` on open trading days and walking back across weekends and all
+/// `VIETNAM_HOLIDAYS_V1` (`171` entries `2016..=2030` + statutory holiday fallback).
+#[must_use]
+pub fn latest_active_or_completed_vn_session_days(now_utc_ms: i64) -> (i32, String, i64) {
+    resolve_vn_session_days_with_ict_cutoff(now_utc_ms, VN_ACTIVE_OPEN_MINUTES_ICT)
+}
+
+/// Latest fully settled EOD Vietnam exchange session (`(YYYYMMDD, "YYYY-MM-DD", 00:00 UTC ms)`),
+/// rolling forward at `15:10 ICT` (post-ATC settlement) on open trading days and walking back
+/// across weekends and all `VIETNAM_HOLIDAYS_V1`.
+#[must_use]
+pub fn last_completed_vn_eod_session_days(now_utc_ms: i64) -> (i32, String, i64) {
+    resolve_vn_session_days_with_ict_cutoff(now_utc_ms, VN_COMPLETED_EOD_MINUTES_ICT)
+}
+
+/// Returns `true` iff `now_utc_ms` in Vietnam civil time (`UTC+7`) falls on a valid Vietnam
+/// exchange trading day (`is_vn_exchange_trading_day_days`) and within `09:00..=15:05 ICT`.
+#[inline]
+#[must_use]
+pub fn is_vn_live_matching_window(now_utc_ms: i64) -> bool {
+    let ict_ms = now_utc_ms.saturating_add(VN_ICT_OFFSET_MS);
+    let ict_days = ict_ms.div_euclid(VN_DAY_MS);
+    if !is_vn_exchange_trading_day_days(ict_days) {
+        return false;
+    }
+    let ict_minutes = ict_ms.rem_euclid(VN_DAY_MS) / 60_000;
+    (9 * 60..=15 * 60 + 5).contains(&ict_minutes)
+}
+
+/// Returns `true` if `ticker_or_exchange` identifies a Vietnam stock exchange venue or instrument
+/// (`HOSE`, `HSX`, `HNX`, `UPCOM`, `VNINDEX`, `VN30`, `HNXINDEX`, `UPCOMINDEX`, `VN30F*`, or a VN equity).
+#[must_use]
+pub fn is_vn_exchange_symbol(ticker_or_exchange: &str) -> bool {
+    let up = ticker_or_exchange.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    if matches!(up.as_str(), "HOSE" | "HSX" | "HNX" | "UPCOM") {
+        return true;
+    }
+    if let Some((ex_raw, sym_raw)) = up.split_once(':') {
+        let ex = ex_raw.trim();
+        let sym = sym_raw.trim();
+        if matches!(ex, "HOSE" | "HSX" | "HNX" | "UPCOM") {
+            return true;
+        }
+        if matches!(
+            ex,
+            "BINANCE"
+                | "OKX"
+                | "BYBIT"
+                | "COINBASE"
+                | "KRAKEN"
+                | "CRYPTO"
+                | "NASDAQ"
+                | "NYSE"
+                | "AMEX"
+                | "FX"
+                | "FOREX"
+                | "OANDA"
+        ) {
+            return false;
+        }
+        return sym.starts_with("VN30F")
+            || sym.starts_with("VN301")
+            || matches!(
+                sym,
+                "VNINDEX"
+                    | "VN-INDEX"
+                    | "VN30"
+                    | "VN30-INDEX"
+                    | "VN30INDEX"
+                    | "VN100"
+                    | "VNXALL"
+                    | "HNXINDEX"
+                    | "HNX-INDEX"
+                    | "UPCOMINDEX"
+                    | "UPCOM-INDEX"
+            );
+    }
+    matches!(
+        ExchangeVenue::infer_from_symbol_and_preset(&up, DataSourcePreset::CustomFile),
+        ExchangeVenue::Hose
+            | ExchangeVenue::Hnx
+            | ExchangeVenue::Upcom
+            | ExchangeVenue::Vn30Futures
+            | ExchangeVenue::VnIndexBenchmark
+    )
+}
+
+/// Clamps a Vietnam quote timestamp (`ms`) so WebSocket snapshots or reconnect frames arriving
+/// without `lp_time` (or carrying a non-trading/future ICT day) on weekends, `VIETNAM_HOLIDAYS_V1`
+/// holidays, or `< 09:00 ICT` pre-open anchor cleanly to `14:45:00 ICT` (`07:45:00 UTC`) of
+/// `latest_active_or_completed_vn_session_days(now_utc_ms)`.
+#[must_use]
+pub fn clamp_vn_quote_timestamp_ms(
+    ticker_or_exchange: &str,
+    candidate_ts_ms: i64,
+    now_utc_ms: i64,
+) -> i64 {
+    if !is_vn_exchange_symbol(ticker_or_exchange) {
+        return if candidate_ts_ms > 0 {
+            candidate_ts_ms
+        } else {
+            now_utc_ms
+        };
+    }
+    let (_, _, active_day_start_utc_ms) = latest_active_or_completed_vn_session_days(now_utc_ms);
+    let active_session_day = active_day_start_utc_ms.div_euclid(VN_DAY_MS);
+    let clamped_1445_ict_ms = active_day_start_utc_ms.saturating_add(7 * 3_600_000 + 45 * 60_000);
+    if candidate_ts_ms <= 0 {
+        return clamped_1445_ict_ms;
+    }
+    let cand_day = candidate_ts_ms
+        .saturating_add(VN_ICT_OFFSET_MS)
+        .div_euclid(VN_DAY_MS);
+    if cand_day > active_session_day || !is_vn_exchange_trading_day_days(cand_day) {
+        return clamped_1445_ict_ms;
+    }
+    candidate_ts_ms
+}
+
 /// Advances `entry_timestamp` (`UTC` seconds) by `business_days` (`Mon..Fri` UTC), skipping weekends.
 #[must_use]
 pub fn compute_settlement_timestamp(entry_timestamp: i64, business_days: u8) -> i64 {

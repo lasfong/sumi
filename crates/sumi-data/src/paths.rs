@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -409,32 +409,19 @@ pub fn open_url_in_system_browser(url: &str) -> std::io::Result<()> {
 /// weekends and statutory `VIETNAM_HOLIDAYS_V1` in `sumi-core`.
 #[must_use]
 pub fn latest_expected_vn_trading_session_ms(now_utc_ms: i64) -> (String, i64) {
-    const ICT_OFFSET_SECS: i64 = 7 * 3_600;
-    let ict_secs = (now_utc_ms / 1_000).saturating_add(ICT_OFFSET_SECS);
-    let dt = Utc
-        .timestamp_opt(ict_secs, 0)
-        .single()
-        .unwrap_or_else(Utc::now);
-    let mut date = dt.date_naive();
-    // Before 09:00 ICT on a trading day, the latest closed EOD bar is the previous trading session.
-    if dt.hour() < 9 {
-        date = date.pred_opt().unwrap_or(date);
-    }
+    let (_, ymd, day_start_utc_ms) =
+        sumi_core::journal::latest_active_or_completed_vn_session_days(now_utc_ms);
+    (ymd, day_start_utc_ms)
+}
 
-    for _ in 0..16 {
-        let epoch_days = sumi_core::data::days_from_civil(date.year(), date.month(), date.day());
-        if sumi_core::journal::is_vn_exchange_trading_day_days(epoch_days) {
-            let day_start_utc_ms = epoch_days.saturating_mul(86_400_000);
-            return (date.format("%Y-%m-%d").to_string(), day_start_utc_ms);
-        }
-        date = date.pred_opt().unwrap_or(date);
-    }
-
-    let fallback_days = sumi_core::data::days_from_civil(date.year(), date.month(), date.day());
-    (
-        date.format("%Y-%m-%d").to_string(),
-        fallback_days.saturating_mul(86_400_000),
-    )
+/// Returns the most recent fully settled EOD (`>= 15:10 ICT` post-ATC close) Vietnam exchange
+/// trading date (`YYYY-MM-DD`) and its canonical `00:00:00 UTC` millisecond timestamp, so intraday
+/// trading (`09:00..15:09 ICT`) never falsely marks yesterday's closed `1D` candles as stale.
+#[must_use]
+pub fn last_completed_vn_eod_trading_session_ms(now_utc_ms: i64) -> (String, i64) {
+    let (_, ymd, day_start_utc_ms) =
+        sumi_core::journal::last_completed_vn_eod_session_days(now_utc_ms);
+    (ymd, day_start_utc_ms)
 }
 
 /// Counts Vietnam trading sessions strictly between `cached_latest_ms` and `expected_latest_ms`.
@@ -540,5 +527,19 @@ mod tests {
             .timestamp_millis();
         assert_eq!(count_missing_vn_sessions(nov_06_ms, ts_ms), 10);
         assert_eq!(count_missing_vn_sessions(ts_ms, ts_ms), 0);
+
+        // Monday 2026-12-28 10:30 ICT (03:30 UTC): active session is 2026-12-28, completed EOD is 2026-12-25!
+        let mon_1030_ms = Utc
+            .with_ymd_and_hms(2026, 12, 28, 3, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            latest_expected_vn_trading_session_ms(mon_1030_ms).0,
+            "2026-12-28"
+        );
+        assert_eq!(
+            last_completed_vn_eod_trading_session_ms(mon_1030_ms).0,
+            "2026-12-25"
+        );
     }
 }

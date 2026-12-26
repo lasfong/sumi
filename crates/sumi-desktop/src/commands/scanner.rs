@@ -641,6 +641,13 @@ fn normalize_vn_cache_scope(ex_upper: &str) -> Option<&'static str> {
     }
 }
 
+/// Process-wide single-flight lock coalescing cold `CachedUniverseSnapshot` construction between
+/// startup `prewarm_screener_cache_readonly` (`+1.5s`) and concurrent `run_stock_screener` clicks.
+fn screener_single_flight_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn compute_screener_data_signature(
     store: &SqliteMarketStore,
     bridge: &YumekoReadOnlyBridge,
@@ -857,6 +864,215 @@ struct UniverseSymbolSeriesItem {
     eff_sg: QmvSectorGroup,
     eff_sector: QmvSector,
     eff_mt: QmvMoneyTier,
+}
+
+/// Batch-loads up to `2,500` Vietnam equity series (`Splits` + `Unadjusted` + `SourcedDailyBar` provenance)
+/// over read-only SQLite batch queries (`load_vn_d1_recent_bars_batch_for_adjustment`), replacing `6,000+`
+/// per-symbol SQLite mutex round-trips with 3 single-connection B-tree range passes.
+fn load_vn_universe_series_items_batch(
+    store: &SqliteMarketStore,
+    candidates: Vec<(SymbolKey, String)>,
+    aux: Option<&CachedScreenerAuxMaps>,
+    replay_cutoff_ms: Option<i64>,
+    data_sig: &ScreenerDataSignature,
+) -> Vec<UniverseSymbolSeriesItem> {
+    let bar_qmode = match replay_cutoff_ms {
+        Some(cut) => BarQueryMode::Forward {
+            before_ms: cut.saturating_add(1),
+        },
+        None => BarQueryMode::Init,
+    };
+    let wm_latest_ms = data_sig
+        .d1_candles_watermark
+        .split(':')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let anchor_ms = match (replay_cutoff_ms, (wm_latest_ms > 0).then_some(wm_latest_ms)) {
+        (Some(c), Some(w)) => c.min(w),
+        (Some(c), None) => c,
+        (None, Some(w)) => w,
+        (None, None) => 0,
+    };
+    // `560` calendar days (`~380` VN trading sessions) covers `260` daily bars with generous holiday margin.
+    let min_batch_ts_ms = if anchor_ms > 0 {
+        anchor_ms.saturating_sub(560 * 86_400_000)
+    } else {
+        0
+    };
+
+    let any_vn_candidate = candidates
+        .iter()
+        .any(|(k, _)| matches!(k.exchange.as_str(), "HOSE" | "HNX" | "UPCOM"));
+    let (mut splits_batch, mut unadj_batch, mut splits_sourced_batch) = if any_vn_candidate {
+        let sb = store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                replay_cutoff_ms,
+                Adjustment::Splits,
+            )
+            .unwrap_or_default();
+        let ub = store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                replay_cutoff_ms,
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default();
+        let ssb = store
+            .load_vn_d1_recent_sourced_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                replay_cutoff_ms,
+                Adjustment::Splits,
+            )
+            .unwrap_or_default();
+        (sb, ub, ssb)
+    } else {
+        (HashMap::new(), HashMap::new(), HashMap::new())
+    };
+
+    let mut universe_series = Vec::with_capacity(candidates.len().min(2_500));
+    for (sym_key, description) in candidates.into_iter().take(2_500) {
+        let tk_key = sym_key.ticker();
+        let is_vn_ex = matches!(sym_key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
+        let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
+
+        let raw_splits_bars = if is_vn_ex {
+            match splits_batch.remove(&tk_key) {
+                Some(b) if b.len() >= 260 || min_batch_ts_ms == 0 => b,
+                Some(b)
+                    if store
+                        .series_meta(&series)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+                {
+                    b
+                }
+                _ => match store.query_bars_readonly(&series, bar_qmode, 260) {
+                    Ok(p) => p.bars,
+                    Err(_) => continue,
+                },
+            }
+        } else {
+            match store.query_bars_readonly(&series, bar_qmode, 260) {
+                Ok(p) => p.bars,
+                Err(_) => continue,
+            }
+        };
+
+        let mut candles: Vec<Candle> = raw_splits_bars
+            .iter()
+            .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+        if candles.len() > 260 {
+            candles.drain(..candles.len() - 260);
+        }
+        if candles.len() < 55 {
+            continue;
+        }
+
+        let sym_up = sym_key.symbol.to_ascii_uppercase();
+        let prof_opt = lookup_qmv_profile(&sym_up);
+        let div_opt = aux.and_then(|a| a.yumeko_div_map.get(&sym_up));
+        let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
+            &sym_up,
+            prof_opt,
+            aux.and_then(|a| a.symbol_taxonomy_map.get(&sym_up)),
+            div_opt,
+        );
+        let mut eff_mt = prof_opt
+            .map(|p| p.money_tier)
+            .or_else(|| div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code)))
+            .unwrap_or(QmvMoneyTier::Dt3);
+        let raw_px_chk = aux
+            .and_then(|a| a.raw_unadj_map.get(&sym_up).copied())
+            .or_else(|| candles.last().map(|c| c.close))
+            .unwrap_or(0.0);
+        if raw_px_chk > 0.0
+            && raw_px_chk < 10_000.0
+            && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+        {
+            eff_mt = QmvMoneyTier::Dt3;
+        }
+
+        let unadj_series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
+        let raw_unadj_bars = if is_vn_ex {
+            match unadj_batch.remove(&tk_key) {
+                Some(b) if b.len() >= 260 || min_batch_ts_ms == 0 => b,
+                Some(b) if !b.is_empty() && raw_splits_bars.len() <= b.len() + 5 => b,
+                Some(b)
+                    if store
+                        .series_meta(&unadj_series)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.bar_count == 0 || m.earliest_ms >= min_batch_ts_ms) =>
+                {
+                    b
+                }
+                _ => store
+                    .query_bars_readonly(&unadj_series, bar_qmode, 260)
+                    .map(|p| p.bars)
+                    .unwrap_or_default(),
+            }
+        } else {
+            store
+                .query_bars_readonly(&unadj_series, bar_qmode, 260)
+                .map(|p| p.bars)
+                .unwrap_or_default()
+        };
+
+        let mut unadj_candles: Vec<Candle> = Vec::with_capacity(raw_unadj_bars.len().min(260));
+        let mut unadj_sourced: Vec<SourcedDailyBar> =
+            Vec::with_capacity(raw_unadj_bars.len().min(260));
+        let unadj_start = raw_unadj_bars.len().saturating_sub(260);
+        for b in &raw_unadj_bars[unadj_start..] {
+            if replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut) {
+                unadj_candles.push(b.to_core_candle(Interval::D1));
+                unadj_sourced.push(SourcedDailyBar {
+                    timestamp_ms: b.timestamp,
+                    close: b.close,
+                    volume: b.volume,
+                    source: String::new(),
+                });
+            }
+        }
+
+        let splits_sourced = if is_vn_ex {
+            match splits_sourced_batch.remove(&tk_key) {
+                Some(mut sb) if sb.len() >= candles.len().min(260) || min_batch_ts_ms == 0 => {
+                    if let Some(cut) = replay_cutoff_ms {
+                        sb.retain(|x| x.timestamp_ms <= cut);
+                    }
+                    if sb.len() > 260 {
+                        sb.drain(..sb.len() - 260);
+                    }
+                    sb
+                }
+                _ => store
+                    .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
+                    .unwrap_or_default(),
+            }
+        } else {
+            store
+                .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
+                .unwrap_or_default()
+        };
+
+        universe_series.push(UniverseSymbolSeriesItem {
+            sym_key,
+            description,
+            candles,
+            unadj_candles,
+            splits_sourced,
+            unadj_sourced,
+            eff_sg,
+            eff_sector,
+            eff_mt,
+        });
+    }
+    universe_series
 }
 
 fn build_universe_snapshot(
@@ -1772,7 +1988,49 @@ pub async fn run_stock_screener(
         None
     };
 
+    let _cold_single_flight_guard =
+        if prechecked_warm_snap.is_none() && cacheable_vn_scope.is_some() {
+            Some(screener_single_flight_lock().lock().await)
+        } else {
+            None
+        };
+
     // Gather candidate symbols only when NOT hitting a warm cached VN snapshot!
+    // Re-check cache after acquiring single-flight lock so concurrent callers coalesce with pre-warm!
+    let prechecked_warm_snap = if prechecked_warm_snap.is_none()
+        && let Some(scope_name) = cacheable_vn_scope
+        && !force_hydrate
+        && !want_refresh_stale
+    {
+        let st_chk = store.clone();
+        let cache_chk = Arc::clone(&screener_cache_arc);
+        let scope_owned = scope_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let as_of_ymd_opt = replay_cutoff_ms.map(sumi_data::format_ymd_utc);
+            let scope_key = format!(
+                "{scope_owned}::{}",
+                as_of_ymd_opt.as_deref().unwrap_or("__LATEST__")
+            );
+            let bridge = YumekoReadOnlyBridge::discover_default();
+            let data_sig = compute_screener_data_signature(&st_chk, &bridge, replay_cutoff_ms);
+            cache_chk
+                .read()
+                .ok()
+                .and_then(|g| g.universes.get(&scope_key).cloned())
+                .filter(|u| {
+                    u.data_sig == data_sig
+                        && u.analog_epoch == analog_epoch
+                        && u.replay_cutoff_ms == replay_cutoff_ms
+                        && u.created_at.elapsed() < SCREENER_CACHE_TTL
+                })
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        prechecked_warm_snap
+    };
+
     let store_candidates = store.clone();
     let ex_upper_clone = ex_upper.clone();
     let q_for_sql = if cacheable_vn_scope.is_some() {
@@ -1999,93 +2257,15 @@ pub async fn run_stock_screener(
                     replay_cutoff_ms,
                     &data_sig,
                 );
-                let bar_qmode = match replay_cutoff_ms {
-                    Some(cut) => BarQueryMode::Forward {
-                        before_ms: cut.saturating_add(1),
-                    },
-                    None => BarQueryMode::Init,
-                };
-                let mut universe_series = Vec::with_capacity(candidates.len());
-                // Load FULL VN universe (`<= 2500`) BEFORE `max_symbols` so `QMV30`/`QMV60`/`9-Ball`
-                // never suffer alphabetical truncation (`BUG-V32-020`)!
-                for (sym_key, description) in candidates.into_iter().take(2500) {
-                    let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-                    let Ok(res) = store_stage1.query_bars(&series, bar_qmode, 260) else {
-                        continue;
-                    };
-                    let mut candles: Vec<Candle> = res
-                        .bars
-                        .iter()
-                        .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                        .map(|b| b.to_core_candle(Interval::D1))
-                        .collect();
-                    if candles.len() > 260 {
-                        candles.drain(..candles.len() - 260);
-                    }
-                    if candles.len() < 55 {
-                        continue;
-                    }
-                    let sym_up = sym_key.symbol.to_ascii_uppercase();
-                    let prof_opt = lookup_qmv_profile(&sym_up);
-                    let div_opt = aux.yumeko_div_map.get(&sym_up);
-                    let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
-                        &sym_up,
-                        prof_opt,
-                        aux.symbol_taxonomy_map.get(&sym_up),
-                        div_opt,
-                    );
-                    let mut eff_mt = prof_opt
-                        .map(|p| p.money_tier)
-                        .or_else(|| {
-                            div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code))
-                        })
-                        .unwrap_or(QmvMoneyTier::Dt3);
-                    let raw_px_chk = aux
-                        .raw_unadj_map
-                        .get(&sym_up)
-                        .copied()
-                        .or_else(|| candles.last().map(|c| c.close))
-                        .unwrap_or(0.0);
-                    if raw_px_chk > 0.0
-                        && raw_px_chk < 10_000.0
-                        && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-                    {
-                        eff_mt = QmvMoneyTier::Dt3;
-                    }
-                    let unadj_series =
-                        SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
-                    let mut unadj_candles: Vec<Candle> = store_stage1
-                        .query_bars(&unadj_series, bar_qmode, 260)
-                        .ok()
-                        .map(|p| {
-                            p.bars
-                                .iter()
-                                .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                                .map(|b| b.to_core_candle(Interval::D1))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if unadj_candles.len() > 260 {
-                        unadj_candles.drain(..unadj_candles.len() - 260);
-                    }
-                    let splits_sourced = store_stage1
-                        .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
-                        .unwrap_or_default();
-                    let unadj_sourced = store_stage1
-                        .query_sourced_daily_valuation_bars(&unadj_series, replay_cutoff_ms, 260)
-                        .unwrap_or_default();
-                    universe_series.push(UniverseSymbolSeriesItem {
-                        sym_key,
-                        description,
-                        candles,
-                        unadj_candles,
-                        splits_sourced,
-                        unadj_sourced,
-                        eff_sg,
-                        eff_sector,
-                        eff_mt,
-                    });
-                }
+                // Load FULL VN universe (`<= 2500`) via batch read-only SQLite queries BEFORE `max_symbols`
+                // so `QMV30`/`QMV60`/`9-Ball` never suffer alphabetical truncation (`BUG-V32-020`)!
+                let universe_series = load_vn_universe_series_items_batch(
+                    &store_stage1,
+                    candidates,
+                    Some(&aux),
+                    replay_cutoff_ms,
+                    &data_sig,
+                );
 
                 let built = Arc::new(build_universe_snapshot(
                     universe_series,
@@ -2140,91 +2320,13 @@ pub async fn run_stock_screener(
                     });
                 }
             } else {
-                let bar_qmode = match replay_cutoff_ms {
-                    Some(cut) => BarQueryMode::Forward {
-                        before_ms: cut.saturating_add(1),
-                    },
-                    None => BarQueryMode::Init,
-                };
-                for (sym_key, description) in candidates.into_iter().take(2500) {
-                    let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-                    let Ok(res) = store_stage1.query_bars(&series, bar_qmode, 260) else {
-                        continue;
-                    };
-                    let mut candles: Vec<Candle> = res
-                        .bars
-                        .iter()
-                        .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                        .map(|b| b.to_core_candle(Interval::D1))
-                        .collect();
-                    if candles.len() > 260 {
-                        candles.drain(..candles.len() - 260);
-                    }
-                    if candles.len() < 55 {
-                        continue;
-                    }
-                    let sym_up = sym_key.symbol.to_ascii_uppercase();
-                    let prof_opt = lookup_qmv_profile(&sym_up);
-                    let div_opt = aux_opt.as_ref().and_then(|a| a.yumeko_div_map.get(&sym_up));
-                    let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
-                        &sym_up,
-                        prof_opt,
-                        aux_opt
-                            .as_ref()
-                            .and_then(|a| a.symbol_taxonomy_map.get(&sym_up)),
-                        div_opt,
-                    );
-                    let mut eff_mt = prof_opt
-                        .map(|p| p.money_tier)
-                        .or_else(|| {
-                            div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code))
-                        })
-                        .unwrap_or(QmvMoneyTier::Dt3);
-                    let raw_px_chk = aux_opt
-                        .as_ref()
-                        .and_then(|a| a.raw_unadj_map.get(&sym_up).copied())
-                        .or_else(|| candles.last().map(|c| c.close))
-                        .unwrap_or(0.0);
-                    if raw_px_chk > 0.0
-                        && raw_px_chk < 10_000.0
-                        && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-                    {
-                        eff_mt = QmvMoneyTier::Dt3;
-                    }
-                    let unadj_series =
-                        SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
-                    let mut unadj_candles: Vec<Candle> = store_stage1
-                        .query_bars(&unadj_series, bar_qmode, 260)
-                        .ok()
-                        .map(|p| {
-                            p.bars
-                                .iter()
-                                .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                                .map(|b| b.to_core_candle(Interval::D1))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if unadj_candles.len() > 260 {
-                        unadj_candles.drain(..unadj_candles.len() - 260);
-                    }
-                    let splits_sourced = store_stage1
-                        .query_sourced_daily_valuation_bars(&series, replay_cutoff_ms, 260)
-                        .unwrap_or_default();
-                    let unadj_sourced = store_stage1
-                        .query_sourced_daily_valuation_bars(&unadj_series, replay_cutoff_ms, 260)
-                        .unwrap_or_default();
-                    universe_series.push(UniverseSymbolSeriesItem {
-                        sym_key,
-                        description,
-                        candles,
-                        unadj_candles,
-                        splits_sourced,
-                        unadj_sourced,
-                        eff_sg,
-                        eff_sector,
-                        eff_mt,
-                    });
-                }
+                universe_series = load_vn_universe_series_items_batch(
+                    &store_stage1,
+                    candidates,
+                    aux_opt.as_deref(),
+                    replay_cutoff_ms,
+                    &data_sig,
+                );
             }
             Arc::new(build_universe_snapshot(
                 universe_series,
@@ -2828,6 +2930,7 @@ pub async fn prewarm_screener_cache_readonly(app_handle: tauri::AppHandle) {
         .analog_cache_epoch
         .load(std::sync::atomic::Ordering::Relaxed);
 
+    let _single_flight_guard = screener_single_flight_lock().lock().await;
     let _ = tokio::task::spawn_blocking(move || {
         let has_seeded_universe = store
             .stats()
@@ -2852,95 +2955,24 @@ pub async fn prewarm_screener_cache_readonly(app_handle: tauri::AppHandle) {
         let Ok(hits) = store.search_local_symbols("", None, 5_000) else {
             return;
         };
+        let candidates: Vec<(SymbolKey, String)> = hits
+            .into_iter()
+            .filter(|h| {
+                !(h.market_type == "index"
+                    || h.market_type == "futures"
+                    || h.symbol.ends_with("F1!")
+                    || h.symbol.starts_with("VN30F")
+                    || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                    || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
+                    || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&h.symbol))
+            })
+            .filter_map(|h| SymbolKey::parse(&h.ticker).ok().map(|k| (k, h.description)))
+            .collect();
+
         let aux =
             load_or_build_aux_maps(&screener_cache_arc, &store, &bridge, None, None, &data_sig);
-        let mut universe_series = Vec::with_capacity(hits.len());
-        for h in hits.into_iter().take(2_500) {
-            if h.market_type == "index"
-                || h.market_type == "futures"
-                || h.symbol.ends_with("F1!")
-                || h.symbol.starts_with("VN30F")
-                || !matches!(h.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
-                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&h.symbol)
-                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&h.symbol)
-            {
-                continue;
-            }
-            let Ok(sym_key) = SymbolKey::parse(&h.ticker) else {
-                continue;
-            };
-            let series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits);
-            let Ok(res) = store.query_bars(&series, BarQueryMode::Init, 260) else {
-                continue;
-            };
-            let mut candles: Vec<Candle> = res
-                .bars
-                .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
-                .collect();
-            if candles.len() > 260 {
-                candles.drain(..candles.len() - 260);
-            }
-            if candles.len() < 55 {
-                continue;
-            }
-            let sym_up = sym_key.symbol.to_ascii_uppercase();
-            let prof_opt = lookup_qmv_profile(&sym_up);
-            let div_opt = aux.yumeko_div_map.get(&sym_up);
-            let (eff_sg, eff_sector) = resolve_screener_symbol_taxonomy(
-                &sym_up,
-                prof_opt,
-                aux.symbol_taxonomy_map.get(&sym_up),
-                div_opt,
-            );
-            let mut eff_mt = prof_opt
-                .map(|p| p.money_tier)
-                .or_else(|| div_opt.and_then(|d| QmvMoneyTier::parse_str(&d.money_tier_code)))
-                .unwrap_or(QmvMoneyTier::Dt3);
-            let raw_px_chk = aux
-                .raw_unadj_map
-                .get(&sym_up)
-                .copied()
-                .or_else(|| candles.last().map(|c| c.close))
-                .unwrap_or(0.0);
-            if raw_px_chk > 0.0
-                && raw_px_chk < 10_000.0
-                && matches!(eff_mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-            {
-                eff_mt = QmvMoneyTier::Dt3;
-            }
-            let unadj_series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
-            let mut unadj_candles: Vec<Candle> = store
-                .query_bars(&unadj_series, BarQueryMode::Init, 260)
-                .ok()
-                .map(|p| {
-                    p.bars
-                        .iter()
-                        .map(|b| b.to_core_candle(Interval::D1))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if unadj_candles.len() > 260 {
-                unadj_candles.drain(..unadj_candles.len() - 260);
-            }
-            let splits_sourced = store
-                .query_sourced_daily_valuation_bars(&series, None, 260)
-                .unwrap_or_default();
-            let unadj_sourced = store
-                .query_sourced_daily_valuation_bars(&unadj_series, None, 260)
-                .unwrap_or_default();
-            universe_series.push(UniverseSymbolSeriesItem {
-                sym_key,
-                description: h.description,
-                candles,
-                unadj_candles,
-                splits_sourced,
-                unadj_sourced,
-                eff_sg,
-                eff_sector,
-                eff_mt,
-            });
-        }
+        let universe_series =
+            load_vn_universe_series_items_batch(&store, candidates, Some(&aux), None, &data_sig);
         let built = Arc::new(build_universe_snapshot(
             universe_series,
             Some(&aux),

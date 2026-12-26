@@ -136,10 +136,10 @@ impl PersonalMistakeCode {
                 "Cắt cơ học tại SL -6.0% sau T+2.5, thoát Time-Stop T+5 nếu chưa chạm +4% mà đỏ dưới giá vốn, và khóa BE +0.6% ngay khi lãi >= +12%."
             }
             Self::M05DispositionEarlyExit => {
-                "Tại +12% dời chặn lên Hòa vốn BE +0.6%; chạm +24% chốt cứng 50% thu tiền thật, giữ 50% Core trượt bám SMA50 ăn trọn đại sóng."
+                "Tại +12% dời chặn lên Hòa vốn BE +0.6%; chạm +24% chốt cứng 50% khóa lãi bỏ túi, giữ 50% Core trượt bám SMA50 ăn trọn đại sóng."
             }
             Self::M06PrematureFallingKnife => {
-                "Chỉ giải ngân ở Nút 0..3 trên SMA50 khi có CHoCH / M2-M3 xác nhận (cấm S2 tiền thật và cấm nhân bản lệnh thắng ăn may ở Nút 7)."
+                "Chỉ giải ngân ở Nút 0..3 trên SMA50 khi có CHoCH / M2-M3 xác nhận (cấm bắt đáy S2 thực chiến và cấm nhân bản lệnh thắng ăn may ở Nút 7)."
             }
             Self::M07BulltrapT25Breakout => {
                 "Tránh mua cây nổ Vol sát ngay kháng cự lớn hoặc có râu trên dài > 1/3 thân nến; ưu tiên mua Lần chạm thứ 2 tại nền Tiết cung 2A-2."
@@ -3292,6 +3292,35 @@ pub fn is_non_equity_index_or_derivative(symbol: &str, canonical_ticker: &str) -
         )
 }
 
+/// Pure leaf predicate detecting Vietnam `VN30F` / `VN100F` / `GB*F` `T+0` derivatives contracts
+/// (`HNX:VN30F1!`, `VN30F1M`, `VN301!`, `*F1!`, `*F2!`), which remain eligible for two-way `S11`
+/// and `HP6` portfolio hedging when cash equities are locked under a `0-Slot` Phase-5 freeze.
+#[must_use]
+pub fn is_vn30_futures_symbol(symbol: &str, canonical_ticker: &str) -> bool {
+    let raw_canon = canonical_ticker.trim().to_ascii_uppercase();
+    let raw_sym = symbol.trim().to_ascii_uppercase();
+    let bare_from_canon = match raw_canon.split_once(':') {
+        Some((_, s)) => s.trim(),
+        None => raw_canon.as_str(),
+    };
+    let bare_from_sym = match raw_sym.split_once(':') {
+        Some((_, s)) => s.trim(),
+        None => raw_sym.as_str(),
+    };
+    let bare = if !bare_from_sym.is_empty() {
+        bare_from_sym
+    } else {
+        bare_from_canon
+    };
+    bare.starts_with("VN30F")
+        || bare.starts_with("VN301")
+        || bare.starts_with("VN100F")
+        || bare.starts_with("GB05F")
+        || bare.starts_with("GB10F")
+        || bare.ends_with("F1!")
+        || bare.ends_with("F2!")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DejaVuWarningItemDto {
@@ -3435,15 +3464,32 @@ pub fn evaluate_pretrade_deja_vu_guard(
         policy.reference_nav_vnd.max(1.0)
     };
     let max_pos_pct = policy.max_symbol_allocation_pct.clamp(5.0, 100.0);
+    let is_vn30_futures = is_vn30_futures_symbol(&cand.symbol, &cand.canonical_ticker);
     let cur_weight_pct = (cand.existing_symbol_value_vnd / nav) * 100.0;
-    let order_val_vnd = cand
-        .intended_quantity
-        .filter(|&q| q > 0.0)
-        .map_or(nav * (max_pos_pct / 300.0), |q| {
-            q * cand.intended_entry_price_vnd.max(0.0)
-        });
+    let order_val_vnd = cand.intended_quantity.filter(|&q| q > 0.0).map_or_else(
+        || {
+            if is_vn30_futures {
+                0.0
+            } else {
+                nav * (max_pos_pct / 300.0)
+            }
+        },
+        |q| {
+            let px = cand.intended_entry_price_vnd.max(0.0);
+            if is_vn30_futures && px > 0.0 && px < 10_000.0 {
+                // VSD VN30F initial margin (`100,000 VND/pt × 17%`)
+                q * px * 100_000.0 * 0.17
+            } else {
+                q * px
+            }
+        },
+    );
     let proj_weight_pct = ((cand.existing_symbol_value_vnd + order_val_vnd) / nav) * 100.0;
-    let eff_slot_max = if cand.guard_change_alert || cand.slot_gearbox_max == Some(0) {
+    let eff_slot_max = if is_vn30_futures {
+        max_holdings_for_ceiling(&cand.nine_ball_ceiling_code)
+            .max(cand.open_holdings_count)
+            .max(6)
+    } else if cand.guard_change_alert || cand.slot_gearbox_max == Some(0) {
         0
     } else if let Some(gs) = cand.slot_gearbox_max {
         usize::from(gs)
@@ -3488,9 +3534,12 @@ pub fn evaluate_pretrade_deja_vu_guard(
         !cand.side.eq_ignore_ascii_case("SELL") && !cand.side.eq_ignore_ascii_case("SHORT");
 
     if is_buy {
-        // 1. Macro `0 Slot` Gearbox / `VNINDEX < SMA50` / `0/3` / Guard Change (`M01`)
+        // 1. Macro `0 Slot` Gearbox / `VNINDEX < SMA50` / `0/3` / Guard Change (`M01` — cash equities only;
+        //    `VN30F` `T+0` futures remain eligible for two-way `S11` / `HP6` hedging in Phase 5!)
         let gearbox_locked = cand.slot_gearbox_max == Some(0) || cand.vnindex_below_sma50;
-        if gearbox_locked || cand.nine_ball_ceiling_code == "0/3" || cand.guard_change_alert {
+        if !is_vn30_futures
+            && (gearbox_locked || cand.nine_ball_ceiling_code == "0/3" || cand.guard_change_alert)
+        {
             hard_veto = true;
             let b = lookup_hist(PersonalMistakeCode::M01CounterRegimeBuy);
             let regime_reason = if cand.slot_gearbox_max == Some(0) {
@@ -3624,7 +3673,7 @@ pub fn evaluate_pretrade_deja_vu_guard(
                 recent_example_symbol: b.and_then(|x| x.most_recent_symbol.clone()),
                 recent_example_date: b.and_then(|x| x.most_recent_date.clone()),
                 warning_message_vi: format!(
-                    "Vị thế thật `{}` của bạn đang lỗ `{:.1}%` — Cấm nhồi bình quân giá xuống (Cưa chân bàn)!{cut_clause} {}",
+                    "Vị thế đang nắm `{}` của bạn đang lỗ `{:.1}%` — Cấm nhồi bình quân giá xuống (Cưa chân bàn)!{cut_clause} {}",
                     cand.symbol,
                     cand.existing_symbol_unrealized_pct.unwrap_or(0.0),
                     fmt_hist_clause(PersonalMistakeCode::M03AveragingDownLoser)
@@ -3708,7 +3757,8 @@ pub fn evaluate_pretrade_deja_vu_guard(
         let exceeds_hard_cap = proj_weight_pct > max_pos_pct + 0.1;
         let exceeds_standard_slot =
             !cand.has_custom_max_position_override && proj_weight_pct > 12.55 && !exceeds_hard_cap;
-        let exceeds_slot_count = cand.existing_symbol_value_vnd <= 0.0
+        let exceeds_slot_count = !is_vn30_futures
+            && cand.existing_symbol_value_vnd <= 0.0
             && cand.open_holdings_count >= nine_ball_max
             && nine_ball_max > 0;
         if exceeds_hard_cap || exceeds_standard_slot || exceeds_slot_count {
@@ -3718,7 +3768,7 @@ pub fn evaluate_pretrade_deja_vu_guard(
             let b = lookup_hist(PersonalMistakeCode::M09OversizedSingleBet);
             let slot_clause = if exceeds_slot_count {
                 format!(
-                    " Ngoài ra danh mục thật đang cầm **{} mã** (chạm trần tối đa {} Slot).",
+                    " Ngoài ra danh mục đang cầm **{} mã** (chạm trần tối đa {} Slot).",
                     cand.open_holdings_count, nine_ball_max
                 )
             } else {
@@ -5443,5 +5493,79 @@ mod tests {
         assert!((m.cash_dividends_vnd - 4_800_000.0).abs() < 1e-3);
         assert!((m.open_unrealized_pnl_vnd - (-26_400_000.0)).abs() < 1e-3);
         assert!((m.open_unrealized_return_pct - (-20.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn v46_vn30f_t0_exempt_from_phase5_cash_equity_zero_slot_m01_veto() {
+        let phase5_vn30f = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "VN30F1!".to_owned(),
+                canonical_ticker: "HNX:VN30F1!".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 1_676.0,
+                intended_stop_loss_vnd: Some(1_664.0),
+                intended_target_price_vnd: Some(1_700.0),
+                intended_quantity: Some(2.0),
+                current_nav_vnd: 757_850_000.0,
+                current_cash_vnd: 74_203_067.0,
+                open_holdings_count: 7,
+                nine_ball_ceiling_code: "0/3".to_owned(),
+                slot_gearbox_max: Some(0),
+                vnindex_below_sma50: true,
+                guard_change_alert: true,
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert_ne!(
+            phase5_vn30f.severity, "HARD_VETO",
+            "VN30F1! T+0 must NOT be blocked by cash-equity 0-Slot M01 HARD_VETO in Phase 5!"
+        );
+        assert!(
+            !phase5_vn30f
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M01" || w.short_code == "M09"),
+            "VN30F1! 2 HĐ (~7.5% NAV margin) must not emit M01 or Giữ 7/0 mã M09: {:?}",
+            phase5_vn30f.triggered_warnings
+        );
+        assert!(
+            phase5_vn30f.nine_ball_max_holdings >= 7,
+            "VN30F1! must never report nine_ball_max_holdings == 0 (`Giữ 7/0 mã`), got {}",
+            phase5_vn30f.nine_ball_max_holdings
+        );
+        assert!(
+            (phase5_vn30f.projected_symbol_weight_pct - 7.52).abs() < 0.15,
+            "VN30F1! 2 HĐ at 1,676 pts (17% VSD margin) should project ~7.52% of 757.85M NAV, got {}",
+            phase5_vn30f.projected_symbol_weight_pct
+        );
+
+        // Cash equity under the same Phase 5 `0-Slot` regime MUST still emit `[M01]` `HARD_VETO`!
+        let phase5_equity = evaluate_pretrade_deja_vu_guard(
+            &PreTradeCandidateInput {
+                symbol: "SSI".to_owned(),
+                canonical_ticker: "HOSE:SSI".to_owned(),
+                side: "BUY".to_owned(),
+                intended_entry_price_vnd: 26_000.0,
+                intended_quantity: Some(2_000.0),
+                current_nav_vnd: 757_850_000.0,
+                open_holdings_count: 7,
+                nine_ball_ceiling_code: "0/3".to_owned(),
+                slot_gearbox_max: Some(0),
+                vnindex_below_sma50: true,
+                ..PreTradeCandidateInput::default()
+            },
+            &ForensicAdvisorPolicy::default(),
+            None,
+        );
+        assert_eq!(phase5_equity.severity, "HARD_VETO");
+        assert_eq!(phase5_equity.nine_ball_max_holdings, 0);
+        assert!(
+            phase5_equity
+                .triggered_warnings
+                .iter()
+                .any(|w| w.short_code == "M01")
+        );
     }
 }

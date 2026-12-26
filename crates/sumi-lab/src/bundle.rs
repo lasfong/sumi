@@ -479,7 +479,7 @@ fn render_summary_markdown(
     let tl = &rep.best_discovery.trade_level;
     let _ = writeln!(
         md,
-        "### Song Hành Thước Đo Cấp Kèo `(A)` vs. Danh Mục Vốn Thật `1 Tỷ VND / 8 Slot` `(B)`\n"
+        "### Song Hành Thước Đo Cấp Kèo `(A)` vs. Danh Mục Mô Phỏng Cấp Vốn `1 Tỷ VND / 8 Slot` `(B)`\n"
     );
     let _ = writeln!(
         md,
@@ -495,7 +495,7 @@ fn render_summary_markdown(
     );
     let _ = writeln!(
         md,
-        "- **(B) Danh Mục Vốn Thật `1 Tỷ VND` (`<= 8 Slot × 125M`, `0` Đòn bẩy):** Khớp `{}` lệnh (từ chối đầy slot: `{}` lệnh) | CAGR = `{:+.2}%/năm` | Return = `{:+.2}%` | MaxDD = `{:.2}%` | Sharpe = `{:.2}` | Slot sử dụng TB/Max = `{:.2} / {}`\n",
+        "- **(B) Danh Mục Mô Phỏng Cấp Vốn `1 Tỷ VND` (`<= 8 Slot × 125M`, `0` Đòn bẩy):** Khớp `{}` lệnh (từ chối đầy slot: `{}` lệnh) | CAGR = `{:+.2}%/năm` | Return = `{:+.2}%` | MaxDD = `{:.2}%` | Sharpe = `{:.2}` | Slot sử dụng TB/Max = `{:.2} / {}`\n",
         rep.best_discovery.num_trades,
         rep.best_discovery.slot_rejected_trades,
         rep.best_discovery.cagr_pct,

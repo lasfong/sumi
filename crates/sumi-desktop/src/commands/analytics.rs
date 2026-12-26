@@ -240,6 +240,13 @@ fn rrg_response_cache() -> &'static std::sync::Mutex<RrgResponseCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Single-flight mutex coalescing cold `CachedRrgUniverseBase` builds between background
+/// `prewarm_rrg_cache_readonly` (`+2.2s`) and concurrent `get_market_breadth_and_rrg` UI tab opens.
+fn rrg_cold_build_single_flight_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 static LAST_SEEN_RRG_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -372,222 +379,243 @@ fn compute_market_breadth_rrg_inner(
     let base_arc = if let Some(hit) = cached_base_opt {
         hit
     } else {
-        let bar_query_mode =
-            cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
-                before_ms: cut.saturating_add(1),
-            });
-        let wm_latest_ms = d1_wm
-            .split(':')
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        let anchor_ms = match (cutoff_ms_opt, (wm_latest_ms > 0).then_some(wm_latest_ms)) {
-            (Some(c), Some(w)) => c.min(w),
-            (Some(c), None) => c,
-            (None, Some(w)) => w,
-            (None, None) => 0,
-        };
-        // `560` calendar days (`~380` VN trading sessions) covers `320` benchmark bars and `220` equity bars.
-        let min_batch_ts_ms = if anchor_ms > 0 {
-            anchor_ms.saturating_sub(560 * 86_400_000)
+        let _single_flight = rrg_cold_build_single_flight_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sync_rrg_caches_to_current_epoch();
+        if can_cache
+            && let Ok(guard) = rrg_response_cache().lock()
+            && let Some(hit) = guard.get(&resp_key)
+        {
+            let mut resp = hit.clone();
+            resp.as_of_date = as_of_clone;
+            resp.replay_locked = replay_locked;
+            resp.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok(resp);
+        }
+        if can_cache
+            && let Ok(guard) = rrg_universe_base_cache().lock()
+            && let Some(hit) = guard.get(&base_key).cloned()
+        {
+            hit
         } else {
-            0
-        };
-        let mut d1_splits_batch =
-            store.load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)?;
-
-        let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
-        let bench_bars = match d1_splits_batch.remove("HOSE:VNINDEX") {
-            Some(b) if b.len() >= 320 || min_batch_ts_ms == 0 => b,
-            Some(b)
-                if store
-                    .series_meta(&SeriesKey::new(
-                        &bench_sym,
-                        Interval::D1,
-                        Adjustment::Splits,
-                    ))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
-            {
-                b
-            }
-            _ => store
-                .query_bars(
-                    &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
-                    bar_query_mode,
-                    320,
-                )
-                .map(|p| p.bars)
-                .unwrap_or_default(),
-        };
-        let bench_slice = if bench_bars.len() > 320 {
-            &bench_bars[bench_bars.len() - 320..]
-        } else {
-            bench_bars.as_slice()
-        };
-        let bench_candles: Vec<Candle> = bench_slice
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
-
-        // Load full 3-exchange VN universe (`ex_filter = None`) once over the single-connection
-        // batch map so `ALL_VN`, `HOSE`, `HNX`, `UPCOM`, `PIT_DT1_DT2`, and `QMV30/60` all share
-        // a single `CachedRrgUniverseBase` (`6–8s -> < 150ms` cold, `< 15ms` warm).
-        let symbols = store.search_local_symbols("", None, 2_500)?;
-        let unadj_map = store
-            .load_vn_unadjusted_close_map(cutoff_ms_opt)
-            .unwrap_or_default();
-
-        let mut owned_all = Vec::with_capacity(symbols.len().min(1_800));
-        for s in symbols {
-            if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
-                || s.market_type == "index"
-                || s.symbol.ends_with("F1!")
-                || s.symbol.starts_with("VN30F")
-                || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
-                || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
-            {
-                continue;
-            }
-            let Ok(key) = SymbolKey::parse(&s.ticker) else {
-                continue;
+            let bar_query_mode =
+                cutoff_ms_opt.map_or(BarQueryMode::Init, |cut| BarQueryMode::Forward {
+                    before_ms: cut.saturating_add(1),
+                });
+            let wm_latest_ms = d1_wm
+                .split(':')
+                .next()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let anchor_ms = match (cutoff_ms_opt, (wm_latest_ms > 0).then_some(wm_latest_ms)) {
+                (Some(c), Some(w)) => c.min(w),
+                (Some(c), None) => c,
+                (None, Some(w)) => w,
+                (None, None) => 0,
             };
-            let tk_key = key.ticker();
-            let raw_bars = match d1_splits_batch.remove(&tk_key) {
-                Some(b) if b.len() >= 220 || min_batch_ts_ms == 0 => b,
+            // `560` calendar days (`~380` VN trading sessions) covers `320` benchmark bars and `220` equity bars.
+            let min_batch_ts_ms = if anchor_ms > 0 {
+                anchor_ms.saturating_sub(560 * 86_400_000)
+            } else {
+                0
+            };
+            let mut d1_splits_batch =
+                store.load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)?;
+
+            let bench_sym = SymbolKey::new("HOSE", "VNINDEX")?;
+            let bench_bars = match d1_splits_batch.remove("HOSE:VNINDEX") {
+                Some(b) if b.len() >= 320 || min_batch_ts_ms == 0 => b,
                 Some(b)
                     if store
-                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
+                        .series_meta(&SeriesKey::new(
+                            &bench_sym,
+                            Interval::D1,
+                            Adjustment::Splits,
+                        ))
                         .ok()
                         .flatten()
                         .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
                 {
                     b
                 }
-                _ => match store.query_bars(
-                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                    bar_query_mode,
-                    220,
-                ) {
-                    Ok(p) => p.bars,
-                    Err(_) => continue,
-                },
+                _ => store
+                    .query_bars_readonly(
+                        &SeriesKey::new(&bench_sym, Interval::D1, Adjustment::Splits),
+                        bar_query_mode,
+                        320,
+                    )
+                    .map(|p| p.bars)
+                    .unwrap_or_default(),
             };
-            let bar_slice = if raw_bars.len() > 220 {
-                &raw_bars[raw_bars.len() - 220..]
+            let bench_slice = if bench_bars.len() > 320 {
+                &bench_bars[bench_bars.len() - 320..]
             } else {
-                raw_bars.as_slice()
+                bench_bars.as_slice()
             };
-            if bar_slice.len() < 30 {
-                continue;
-            }
-            let sym_up = s.symbol.to_ascii_uppercase();
-            let prof = lookup_qmv_profile(&sym_up);
-            let (sg, _) = tier_cache.resolve_symbol_sector(Some(store), &sym_up, None);
-            let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
-            let raw_px = unadj_map
-                .get(&s.ticker)
-                .or_else(|| unadj_map.get(&sym_up))
-                .copied();
-            if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-                && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-            {
-                mt = QmvMoneyTier::Dt3;
-            }
-            let candles: Vec<Candle> = bar_slice
+            let bench_candles: Vec<Candle> = bench_slice
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            owned_all.push(RrgOwnedFeed {
-                ticker: s.ticker,
-                symbol: s.symbol,
-                exchange: s.exchange,
-                sector_group: sg,
-                money_tier: mt,
-                raw_px,
-                candles,
-            });
-        }
 
-        if owned_all.len() >= 100 {
-            let raw_anchors: Vec<Vec<Candle>> = owned_all
-                .iter()
-                .map(|f| match (f.raw_px, f.candles.last()) {
-                    (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
-                        open: rpx,
-                        high: rpx,
-                        low: rpx,
-                        close: rpx,
-                        ..last_c.clone()
-                    }],
-                    _ => Vec::new(),
-                })
-                .collect();
-            let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
-                .iter()
-                .zip(raw_anchors.iter())
-                .map(|(f, ra)| PitUniverseFeedInput {
-                    symbol: &f.symbol,
-                    adjusted_candles: &f.candles,
-                    raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
-                })
-                .collect();
-            let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(store, d1_eod_cutoff_secs);
-            let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
-                Some(resolve_live_pit_dt1_dt2_tiers(
-                    &pit_inputs,
-                    d1_eod_cutoff_secs,
-                ))
-            } else {
-                None
-            };
-            let dyn_tiers_ref = dyn_tiers_cached
-                .as_deref()
-                .or(dyn_tiers_owned.as_ref())
-                .unwrap();
-            for f in &mut owned_all {
-                if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
-                    f.money_tier = t;
-                }
-                if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
-                    && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            // Load full 3-exchange VN universe (`ex_filter = None`) once over the single-connection
+            // batch map so `ALL_VN`, `HOSE`, `HNX`, `UPCOM`, `PIT_DT1_DT2`, and `QMV30/60` all share
+            // a single `CachedRrgUniverseBase` (`6–8s -> < 150ms` cold, `< 15ms` warm).
+            let symbols = store.search_local_symbols("", None, 2_500)?;
+            let unadj_map = store
+                .load_vn_unadjusted_close_map(cutoff_ms_opt)
+                .unwrap_or_default();
+
+            let mut owned_all = Vec::with_capacity(symbols.len().min(1_800));
+            for s in symbols {
+                if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
+                    || s.market_type == "index"
+                    || s.symbol.ends_with("F1!")
+                    || s.symbol.starts_with("VN30F")
+                    || sumi_data::cafef_importer::is_vn_covered_warrant_ticker(&s.symbol)
+                    || sumi_data::cafef_importer::is_vn_etf_or_fund_ticker(&s.symbol)
                 {
-                    f.money_tier = QmvMoneyTier::Dt3;
+                    continue;
+                }
+                let Ok(key) = SymbolKey::parse(&s.ticker) else {
+                    continue;
+                };
+                let tk_key = key.ticker();
+                let raw_bars = match d1_splits_batch.remove(&tk_key) {
+                    Some(b) if b.len() >= 220 || min_batch_ts_ms == 0 => b,
+                    Some(b)
+                        if store
+                            .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
+                    {
+                        b
+                    }
+                    _ => match store.query_bars_readonly(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                        bar_query_mode,
+                        220,
+                    ) {
+                        Ok(p) => p.bars,
+                        Err(_) => continue,
+                    },
+                };
+                let bar_slice = if raw_bars.len() > 220 {
+                    &raw_bars[raw_bars.len() - 220..]
+                } else {
+                    raw_bars.as_slice()
+                };
+                if bar_slice.len() < 30 {
+                    continue;
+                }
+                let sym_up = s.symbol.to_ascii_uppercase();
+                let prof = lookup_qmv_profile(&sym_up);
+                let (sg, _) = tier_cache.resolve_symbol_sector(Some(store), &sym_up, None);
+                let mut mt = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
+                let raw_px = unadj_map
+                    .get(&s.ticker)
+                    .or_else(|| unadj_map.get(&sym_up))
+                    .copied();
+                if raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                    && matches!(mt, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                {
+                    mt = QmvMoneyTier::Dt3;
+                }
+                let candles: Vec<Candle> = bar_slice
+                    .iter()
+                    .map(|b| b.to_core_candle(Interval::D1))
+                    .collect();
+                owned_all.push(RrgOwnedFeed {
+                    ticker: s.ticker,
+                    symbol: s.symbol,
+                    exchange: s.exchange,
+                    sector_group: sg,
+                    money_tier: mt,
+                    raw_px,
+                    candles,
+                });
+            }
+
+            if owned_all.len() >= 100 {
+                let raw_anchors: Vec<Vec<Candle>> = owned_all
+                    .iter()
+                    .map(|f| match (f.raw_px, f.candles.last()) {
+                        (Some(rpx), Some(last_c)) if rpx > 0.0 => vec![Candle {
+                            open: rpx,
+                            high: rpx,
+                            low: rpx,
+                            close: rpx,
+                            ..last_c.clone()
+                        }],
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                let pit_inputs: Vec<PitUniverseFeedInput<'_>> = owned_all
+                    .iter()
+                    .zip(raw_anchors.iter())
+                    .map(|(f, ra)| PitUniverseFeedInput {
+                        symbol: &f.symbol,
+                        adjusted_candles: &f.candles,
+                        raw_unadjusted_candles: (!ra.is_empty()).then_some(ra.as_slice()),
+                    })
+                    .collect();
+                let dyn_tiers_cached = tier_cache.resolve_live_tiers_at(store, d1_eod_cutoff_secs);
+                let dyn_tiers_owned = if dyn_tiers_cached.is_none() {
+                    Some(resolve_live_pit_dt1_dt2_tiers(
+                        &pit_inputs,
+                        d1_eod_cutoff_secs,
+                    ))
+                } else {
+                    None
+                };
+                let dyn_tiers_ref = dyn_tiers_cached
+                    .as_deref()
+                    .or(dyn_tiers_owned.as_ref())
+                    .unwrap();
+                for f in &mut owned_all {
+                    if let Some(&(t, _)) = dyn_tiers_ref.get(&f.symbol.to_ascii_uppercase()) {
+                        f.money_tier = t;
+                    }
+                    if f.raw_px.is_some_and(|p| p > 0.0 && p < 10_000.0)
+                        && matches!(f.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                    {
+                        f.money_tier = QmvMoneyTier::Dt3;
+                    }
                 }
             }
-        }
 
-        let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
-            .iter()
-            .map(|f| QmvUniverseSymbolFeed {
-                symbol: &f.symbol,
-                sector_group: f.sector_group,
-                money_tier: f.money_tier,
-                candles: &f.candles,
-                raw_unadjusted_close: f.raw_px,
-            })
-            .collect();
-        let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
-            &radar_feeds,
-            (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
-            d1_eod_cutoff_secs,
-        );
-        drop(radar_feeds);
+            let radar_feeds: Vec<QmvUniverseSymbolFeed<'_>> = owned_all
+                .iter()
+                .map(|f| QmvUniverseSymbolFeed {
+                    symbol: &f.symbol,
+                    sector_group: f.sector_group,
+                    money_tier: f.money_tier,
+                    candles: &f.candles,
+                    raw_unadjusted_close: f.raw_px,
+                })
+                .collect();
+            let (market_breadth_bb, nine_ball_rotation) = compute_qmv_topdown_radar_with_vnindex(
+                &radar_feeds,
+                (!bench_candles.is_empty()).then_some(bench_candles.as_slice()),
+                d1_eod_cutoff_secs,
+            );
+            drop(radar_feeds);
 
-        let arc = std::sync::Arc::new(CachedRrgUniverseBase {
-            bench_candles,
-            owned_all,
-            market_breadth_bb,
-            nine_ball_rotation,
-        });
-        if can_cache && let Ok(mut guard) = rrg_universe_base_cache().lock() {
-            if guard.len() >= 8 {
-                guard.clear();
+            let arc = std::sync::Arc::new(CachedRrgUniverseBase {
+                bench_candles,
+                owned_all,
+                market_breadth_bb,
+                nine_ball_rotation,
+            });
+            if can_cache && let Ok(mut guard) = rrg_universe_base_cache().lock() {
+                if guard.len() >= 8 {
+                    guard.clear();
+                }
+                guard.insert(base_key, std::sync::Arc::clone(&arc));
             }
-            guard.insert(base_key, std::sync::Arc::clone(&arc));
+            arc
         }
-        arc
     };
 
     let owned: Vec<&RrgOwnedFeed> = base_arc
@@ -2006,7 +2034,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 {
                     cs.minority_leakage_pct = local_leakage;
                 }
-                let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+                let pit_populated = store
+                    .has_pit_quarterly_fundamentals_at_least(50)
+                    .unwrap_or(false);
                 let ((nb_code, _, _, vni_up, bbs20, idx_breadth_div), tp_opt) =
                     sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
                         Some(&store),
@@ -2141,50 +2171,55 @@ pub async fn compute_qmv_pa_copilot_cmd(
             },
             None => BarQueryMode::Init,
         };
+        let std_blind_locked = std::env::var("SUMI_BLIND_LOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let pit_as_of = as_of_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+        let bridge_opt =
+            (!std_blind_locked).then(sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default);
+
         let mut bars = store
-            .query_bars(&SeriesKey::new(&sym, iv, Adjustment::Splits), mode, 1_000)
+            .query_bars_readonly(&SeriesKey::new(&sym, iv, Adjustment::Splits), mode, 1_000)
             .map(|p| p.bars)
             .unwrap_or_default();
 
         // BUG-V32-009: Align `1D` bar source 1:1 with `market::get_bars` (including verified `dnse_real`
         // fresh/PIT bars from `YumekoReadOnlyBridge`) so Canvas TS and Rust Co-Pilot always evaluate
         // the exact same 1,000-bar sequence (zero 1-bar discrepancy on `HOSE:VCB`, etc.)!
-        if iv == Interval::D1 {
-            let pit_as_of = as_of_date
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
-            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
-            if let Ok(Some(dnse)) = bridge.load_dnse_ohlcv_series(&norm_ticker, pit_as_of)
-                && !dnse.sumi_bars.is_empty()
+        if iv == Interval::D1
+            && let Some(ref bridge) = bridge_opt
+            && let Ok(Some(dnse)) = bridge.load_dnse_ohlcv_series(&norm_ticker, pit_as_of)
+            && !dnse.sumi_bars.is_empty()
+        {
+            if pit_as_of.is_some() {
+                let first_dnse_ts = dnse.sumi_bars.first().unwrap().timestamp;
+                let mut stitched: Vec<OhlcvBar> = bars
+                    .into_iter()
+                    .filter(|b| b.timestamp < first_dnse_ts)
+                    .collect();
+                stitched.extend(dnse.sumi_bars);
+                if let Some(cut) = cutoff_ms {
+                    stitched.retain(|b| b.timestamp <= cut);
+                }
+                let start = stitched.len().saturating_sub(1_000);
+                bars = stitched[start..].to_vec();
+            } else if let Some(last_dnse) = dnse.sumi_bars.last()
+                && bars
+                    .last()
+                    .is_none_or(|b| last_dnse.timestamp > b.timestamp)
             {
-                if pit_as_of.is_some() {
-                    let first_dnse_ts = dnse.sumi_bars.first().unwrap().timestamp;
-                    let mut stitched: Vec<OhlcvBar> = bars
+                let last_local = bars.last().map_or(i64::MIN, |b| b.timestamp);
+                bars.extend(
+                    dnse.sumi_bars
                         .into_iter()
-                        .filter(|b| b.timestamp < first_dnse_ts)
-                        .collect();
-                    stitched.extend(dnse.sumi_bars);
-                    if let Some(cut) = cutoff_ms {
-                        stitched.retain(|b| b.timestamp <= cut);
-                    }
-                    let start = stitched.len().saturating_sub(1_000);
-                    bars = stitched[start..].to_vec();
-                } else if let Some(last_dnse) = dnse.sumi_bars.last()
-                    && bars
-                        .last()
-                        .is_none_or(|b| last_dnse.timestamp > b.timestamp)
-                {
-                    let last_local = bars.last().map_or(i64::MIN, |b| b.timestamp);
-                    bars.extend(
-                        dnse.sumi_bars
-                            .into_iter()
-                            .filter(|b| b.timestamp > last_local),
-                    );
-                    let start = bars.len().saturating_sub(1_000);
-                    if start > 0 {
-                        bars.drain(..start);
-                    }
+                        .filter(|b| b.timestamp > last_local),
+                );
+                let start = bars.len().saturating_sub(1_000);
+                if start > 0 {
+                    bars.drain(..start);
                 }
             }
         }
@@ -2194,14 +2229,14 @@ pub async fn compute_qmv_pa_copilot_cmd(
             .ok()
             .and_then(|vk| {
                 store
-                    .query_bars(&SeriesKey::new(&vk, iv, Adjustment::Splits), mode, 1_000)
+                    .query_bars_readonly(&SeriesKey::new(&vk, iv, Adjustment::Splits), mode, 1_000)
                     .ok()
                     .map(|p| p.bars.iter().map(|b| b.to_core_candle(iv)).collect())
             })
             .filter(|v: &Vec<Candle>| v.len() >= 25);
 
         let unadj_candles: Vec<Candle> = store
-            .query_bars(
+            .query_bars_readonly(
                 &SeriesKey::new(&sym, Interval::D1, Adjustment::Unadjusted),
                 mode,
                 1_000,
@@ -2230,9 +2265,6 @@ pub async fn compute_qmv_pa_copilot_cmd(
             "UPCOM" => 0.15,
             _ => 0.0,
         };
-        let std_blind_locked = std::env::var("SUMI_BLIND_LOCK")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
         let cut_sec_opt = cutoff_ms.map(|ms| ms.div_euclid(1_000));
         let (known_tier, known_sector) = if is_deriv_t0 || std_blind_locked {
             (None, None)
@@ -2293,12 +2325,8 @@ pub async fn compute_qmv_pa_copilot_cmd(
         if std_blind_locked {
             blackbox_provenance = "blind_normalized".to_owned();
         } else if !is_deriv_t0 {
-            let pit_as_of = as_of_date
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
-            let bridge = sumi_yumeko_bridge::YumekoReadOnlyBridge::discover_default();
-            if bridge.is_available()
+            if let Some(ref bridge) = bridge_opt
+                && bridge.is_available()
                 && let Ok(td) = bridge.load_topdown_context(&sym.symbol, pit_as_of)
                 && let (Some(real_bb), Some(diag)) = (td.hp01_blackbox, diagnosis.as_mut())
             {
@@ -2328,14 +2356,12 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 && !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol)
                 && let Some(diag) = diagnosis.as_mut()
             {
-                if !sumi_yumeko_bridge::is_index_or_futures_symbol(&sym.symbol) {
-                    corporate_safety = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
-                        &store,
-                        &sym.symbol,
-                        pit_as_of,
-                    )
-                    .ok();
-                }
+                corporate_safety = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
+                    &store,
+                    &sym.symbol,
+                    pit_as_of,
+                )
+                .ok();
                 let eff_cut_ms = cutoff_ms
                     .or_else(|| bars.last().map(|b| b.timestamp))
                     .unwrap_or(i64::MAX / 4);
@@ -2371,7 +2397,11 @@ pub async fn compute_qmv_pa_copilot_cmd(
                     candles.clone()
                 } else {
                     store
-                        .query_bars(&SeriesKey::new(&sym, Interval::D1, Adjustment::Splits), mode, 420)
+                        .query_bars_readonly(
+                            &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                            mode,
+                            420,
+                        )
                         .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
                         .unwrap_or_default()
                 };
@@ -2382,7 +2412,7 @@ pub async fn compute_qmv_pa_copilot_cmd(
                         .ok()
                         .and_then(|vk| {
                             store
-                                .query_bars(
+                                .query_bars_readonly(
                                     &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
                                     mode,
                                     420,
@@ -2392,7 +2422,9 @@ pub async fn compute_qmv_pa_copilot_cmd(
                         .map(|p| p.bars.iter().map(|b| b.to_core_candle(Interval::D1)).collect())
                         .filter(|v: &Vec<Candle>| v.len() >= 25)
                 };
-                let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+                let pit_populated = store
+                    .has_pit_quarterly_fundamentals_at_least(50)
+                    .unwrap_or(false);
                 let ((nb_code, _, _, vni_up, bbs20, idx_breadth_div), tp_opt) =
                     sumi_cli::agent_tools::evaluate_live_nine_ball_and_tactical_phase(
                         Some(&store),

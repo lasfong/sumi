@@ -161,7 +161,7 @@ pub fn handle_jsonrpc_line(
                             "content": [{
                                 "type": "text",
                                 "text": format!(
-                                    "BLIND_DRILL_LOCK: Công cụ `{name}` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã thật (Anti-Spoiler). Chỉ sử dụng gói JSON ẩn danh `MÃ ẨN` đã cung cấp!"
+                                    "BLIND_DRILL_LOCK: Công cụ `{name}` bị khóa khi SUMI_BLIND_LOCK=1 để chống lộ danh tính mã gốc (Anti-Spoiler). Chỉ sử dụng gói JSON ẩn danh `MÃ ẨN` đã cung cấp!"
                                 )
                             }],
                             "isError": true
@@ -217,7 +217,7 @@ pub fn mcp_tool_definitions() -> Value {
         // ====================================================================
         {
             "name": "sumi_kt01_analyze_symbol",
-            "description": "Đánh giá cổng xác nhận kỹ thuật KT01 (1W/1D/1H + QMV Blackbox thật vs OHLCV Proxy + mức SL/TP1/TP2 chuẩn hóa VND & kVND, advisory_only = true).",
+            "description": "Đánh giá cổng xác nhận kỹ thuật KT01 (1W/1D/1H + QMV Blackbox gốc vs OHLCV Proxy + mức SL/TP1/TP2 chuẩn hóa VND & kVND, advisory_only = true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -229,7 +229,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_mtf_screen",
-            "description": "Quét đa khung thời gian (1W + 1D) trên bộ 123 tín hiệu kỹ thuật QMV kết hợp Hộp đen QMV thật (`qmv_real`) & định giá DN01 (`P/E`, `ROE`) theo mốc `as_of`.",
+            "description": "Quét đa khung thời gian (1W + 1D) trên bộ 123 tín hiệu kỹ thuật QMV kết hợp Hộp đen QMV gốc (`qmv_real`) & định giá DN01 (`P/E`, `ROE`) theo mốc `as_of`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,8 +238,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "min_health_score": { "type": "number" },
                     "as_of": { "type": "string", "description": "Ngày chốt Point-in-Time tùy chọn (YYYY-MM-DD)" },
                     "weekly_regime": { "type": "string", "description": "uptrend | downtrend" },
-                    "only_money_in": { "type": "boolean", "default": false, "description": "Chỉ lọc mã có Dòng tiền Vào hôm nay trên Hộp đen QMV thật" },
-                    "min_tmc": { "type": "number", "description": "Ngưỡng tối thiểu TMC từ Hộp đen QMV thật" },
+                    "only_money_in": { "type": "boolean", "default": false, "description": "Chỉ lọc mã có Dòng tiền Vào hôm nay trên Hộp đen QMV gốc" },
+                    "min_tmc": { "type": "number", "description": "Ngưỡng tối thiểu TMC từ Hộp đen QMV gốc" },
                     "max_pe": { "type": "number", "description": "Trần P/E tối đa (DN01 / cache)" },
                     "min_roe": { "type": "number", "description": "Sàn ROE % tối thiểu (DN01 / cache)" },
                     "limit": { "type": "integer", "default": 25 }
@@ -398,7 +398,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_compare_with_user",
-            "description": "Đấu trường Đối chiếu Bạn vs. Sumi Agent dưới cùng vốn/phí/thuế/T+2 (tự động ưu tiên lịch sử khớp lệnh thật 2021–2026 khi có sẵn), tách riêng lỗi Vào sai quy tắc chuẩn Nukida (<6KB).",
+            "description": "Đấu trường Đối chiếu Bạn vs. Sumi Agent dưới cùng vốn/phí/thuế/T+2 (tự động ưu tiên lịch sử khớp lệnh 2021–2026 khi có sẵn), tách riêng lỗi Vào sai quy tắc chuẩn Nukida (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -484,13 +484,13 @@ pub fn mcp_tool_definitions() -> Value {
                     "symbol": { "type": "string", "description": "Mã kiểm tra BCTC PIT (VD: HOSE:FPT)" },
                     "as_of": { "type": "string", "description": "Ngày neo nhân quả YYYY-MM-DD (tùy chọn)" },
                     "max_orders": { "type": "integer", "default": 6 },
-                    "use_yumeko_qmv_real": { "type": "boolean", "description": "Bật/tắt nạp chuỗi Hộp đen thật qmv_real từ Yumeko (tùy chọn, mặc định theo cấu hình)" }
+                    "use_yumeko_qmv_real": { "type": "boolean", "description": "Bật/tắt nạp chuỗi Hộp đen gốc qmv_real từ Yumeko (tùy chọn, mặc định theo cấu hình)" }
                 }
             }
         },
         {
             "name": "sumi_user_real_portfolio",
-            "description": "Đọc Khiên Bảo Vệ Danh Mục Thật Read-Only (NAV, tiền mặt thật, giá vốn Engine A, tỷ trọng % NAV, khoảng cách Stop-Loss Keylevel & bảng hiệu suất 2021..2026) — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "description": "Đọc Khiên Bảo Vệ Danh Mục Read-Only (NAV, tiền mặt, giá vốn Engine A, tỷ trọng % NAV, khoảng cách Stop-Loss Keylevel & bảng hiệu suất 2021..2026) — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -500,7 +500,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_user_trade_history_forensics",
-            "description": "Giải phẫu tự động lịch sử khớp lệnh thật 2021–2026 bằng Ánh xạ 2 Mặt Phẳng Giá (Dual-Plane), bóc tách 10 nhãn tật xấu M01..M10 (PIT <= as_of) & tổng học phí rò rỉ kỷ luật VND — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "description": "Giải phẫu tự động lịch sử khớp lệnh 2021–2026 bằng Ánh xạ 2 Mặt Phẳng Giá (Dual-Plane), bóc tách 10 nhãn tật xấu M01..M10 (PIT <= as_of) & tổng học phí rò rỉ kỷ luật VND — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -514,7 +514,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "sumi_pretrade_mistake_guard",
-            "description": "Còi Gác Cổng Ký Ức (< 10ms): đối chiếu mã định mua + tỷ trọng danh mục thật (trần 20% NAV) với lịch sử lỗi 2021–2026 để cảnh báo vết xe đổ bằng số liệu tiền thật — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
+            "description": "Còi Gác Cổng Ký Ức (< 10ms): đối chiếu mã định mua + tỷ trọng danh mục (trần 20% NAV) với lịch sử lỗi 2021–2026 để cảnh báo vết xe đổ bằng số liệu thực tế — khóa kín khi SUMI_BLIND_LOCK=1 (<6KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

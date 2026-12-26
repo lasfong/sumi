@@ -185,7 +185,7 @@ pub fn classify_market_tactical_phase_from_inputs(
                 "{reason_tag} → Khóa mở mua mới Cơ sở 0-Slot (100% phòng thủ), ưu tiên thoát chủ động & đánh S11 VN30F1! SHORT (T+0)."
             ),
             vec![
-                "Khóa cứng mở mua mới cổ phiếu cơ sở (0-Slot), tuyệt đối không bắt đáy S2 bằng tiền thật.".to_owned(),
+                "Khóa cứng mở mua mới cổ phiếu cơ sở (0-Slot), tuyệt đối không bắt đáy S2 trong thực chiến.".to_owned(),
                 "Ưu tiên hạ tỷ trọng / siết SL Ratchet danh mục đang nắm và chuyển sang canh S11 VN30F1! SHORT (T+0).".to_owned(),
             ],
         )
@@ -247,7 +247,7 @@ pub fn classify_market_tactical_phase_from_inputs(
             vec![
                 "Mặc định bật khóa chiến thuật loại bỏ mã tụt lại sau chỉ số (RS20 < 0%).".to_owned(),
                 "Ưu tiên điểm mua M3 Flip-Zone Retest thay vì đuổi M2 trên các mã có tỷ lệ xịt Breakout T+3 ≥ 55%.".to_owned(),
-                "Tuân thủ Time-Stop ≥ T+5 nếu hàng về không chạy và kiểm tra huy hiệu 🟢 QMV Thật (Yumeko) trên trụ Ngân hàng.".to_owned(),
+                "Tuân thủ Time-Stop ≥ T+5 nếu hàng về không chạy và kiểm tra huy hiệu 🟢 QMV Gốc (Yumeko) trên trụ Ngân hàng.".to_owned(),
             ],
         )
     } else if gearbox.max_slots >= 6 {

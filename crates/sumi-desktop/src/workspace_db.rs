@@ -12,6 +12,7 @@ use crate::error::{DesktopError, DesktopResult};
 
 const WORKSPACE_SCHEMA_VERSION: i32 = 7;
 const QMV_WORKSTATION_MIGRATION_KEY: &str = "qmv_workstation_v1_migrated";
+const QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY: &str = "qmv_workstation_v46_templates_migrated";
 
 fn qmv_prefixed_ticker(symbol: &str) -> String {
     match symbol {
@@ -60,6 +61,10 @@ pub struct SavedIndicatorSpec {
     pub calc_params: Vec<f64>,
     pub visible: bool,
     pub styles: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_height_px: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,8 +245,8 @@ impl WorkspaceStore {
             db_path: path_buf,
         };
         store.seed_default_watchlists()?;
-        store.seed_default_indicator_templates()?;
         store.migrate_qmv_workstation_v1()?;
+        store.migrate_qmv_workstation_v46_templates()?;
         Ok(store)
     }
 
@@ -253,8 +258,8 @@ impl WorkspaceStore {
             db_path: PathBuf::from(":memory:"),
         };
         store.seed_default_watchlists()?;
-        store.seed_default_indicator_templates()?;
         store.migrate_qmv_workstation_v1()?;
+        store.migrate_qmv_workstation_v46_templates()?;
         Ok(store)
     }
 
@@ -1776,9 +1781,22 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    // ─── Indicator Templates (QMV Workstation v2.2) ──────────────────────────
+    // ─── Indicator Templates (User-Saved Custom Templates; V4.6 Built-In Presets Live in `[Mẫu v4 ▾]`) ──
 
-    fn default_qmv_indicator_templates(now_ms: i64) -> Vec<IndicatorTemplateRecord> {
+    fn legacy_v22_seeded_indicator_templates() -> Vec<IndicatorTemplateRecord> {
+        let spec = |id: &str, name: &str, pane_id: &str, is_main: bool, calc_params: Vec<f64>| {
+            SavedIndicatorSpec {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                pane_id: pane_id.to_owned(),
+                is_main,
+                calc_params,
+                visible: true,
+                styles: None,
+                collapsed: None,
+                pane_height_px: None,
+            }
+        };
         vec![
             IndicatorTemplateRecord {
                 id: "tpl_qmv_core_kt01".to_owned(),
@@ -1787,44 +1805,12 @@ impl WorkspaceStore {
                     "MA (20, 50, 100, 200) + Bollinger (20, 2) + Khối lượng (MA5, MA20) + RSI (14)"
                         .to_owned(),
                 indicators: vec![
-                    SavedIndicatorSpec {
-                        id: "tpl_ma_kt01".to_owned(),
-                        name: "MA".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![20.0, 50.0, 100.0, 200.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_boll_kt01".to_owned(),
-                        name: "BOLL".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![20.0, 2.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_vol_kt01".to_owned(),
-                        name: "VOL".to_owned(),
-                        pane_id: "pane_vol".to_owned(),
-                        is_main: false,
-                        calc_params: vec![5.0, 20.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_rsi_kt01".to_owned(),
-                        name: "RSI".to_owned(),
-                        pane_id: "pane_rsi".to_owned(),
-                        is_main: false,
-                        calc_params: vec![14.0],
-                        visible: true,
-                        styles: None,
-                    },
+                    spec("tpl_ma_kt01", "MA", "candle_pane", true, vec![20.0, 50.0, 100.0, 200.0]),
+                    spec("tpl_boll_kt01", "BOLL", "candle_pane", true, vec![20.0, 2.0]),
+                    spec("tpl_vol_kt01", "VOL", "pane_vol", false, vec![5.0, 20.0]),
+                    spec("tpl_rsi_kt01", "RSI", "pane_rsi", false, vec![14.0]),
                 ],
-                updated_at_ms: now_ms + 4,
+                updated_at_ms: 0,
             },
             IndicatorTemplateRecord {
                 id: "tpl_qmv_ichimoku_v7".to_owned(),
@@ -1833,53 +1819,13 @@ impl WorkspaceStore {
                     "Mây Ichimoku chuẩn QMV V7 (6, 18, 36, 18) + MA (50, 200) + VOL (5, 20) + CCI (14) + MACD (12, 26, 9)"
                         .to_owned(),
                 indicators: vec![
-                    SavedIndicatorSpec {
-                        id: "tpl_ichi_v7".to_owned(),
-                        name: "ICHIMOKU".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![6.0, 18.0, 36.0, 18.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_ma_v7".to_owned(),
-                        name: "MA".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![50.0, 200.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_vol_v7".to_owned(),
-                        name: "VOL".to_owned(),
-                        pane_id: "pane_vol".to_owned(),
-                        is_main: false,
-                        calc_params: vec![5.0, 20.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_cci_v7".to_owned(),
-                        name: "CCI".to_owned(),
-                        pane_id: "pane_cci".to_owned(),
-                        is_main: false,
-                        calc_params: vec![14.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_macd_v7".to_owned(),
-                        name: "MACD".to_owned(),
-                        pane_id: "pane_macd".to_owned(),
-                        is_main: false,
-                        calc_params: vec![12.0, 26.0, 9.0],
-                        visible: true,
-                        styles: None,
-                    },
+                    spec("tpl_ichi_v7", "ICHIMOKU", "candle_pane", true, vec![6.0, 18.0, 36.0, 18.0]),
+                    spec("tpl_ma_v7", "MA", "candle_pane", true, vec![50.0, 200.0]),
+                    spec("tpl_vol_v7", "VOL", "pane_vol", false, vec![5.0, 20.0]),
+                    spec("tpl_cci_v7", "CCI", "pane_cci", false, vec![14.0]),
+                    spec("tpl_macd_v7", "MACD", "pane_macd", false, vec![12.0, 26.0, 9.0]),
                 ],
-                updated_at_ms: now_ms + 3,
+                updated_at_ms: 0,
             },
             IndicatorTemplateRecord {
                 id: "tpl_qmv_flow_cycle".to_owned(),
@@ -1888,44 +1834,12 @@ impl WorkspaceStore {
                     "MA (20, 50) + VOL (5, 20) + Chu kỳ Dòng tiền QMV Proxy (3, 5, 10, 20) + Sức mạnh RS vs VNINDEX"
                         .to_owned(),
                 indicators: vec![
-                    SavedIndicatorSpec {
-                        id: "tpl_ma_flow".to_owned(),
-                        name: "MA".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![20.0, 50.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_vol_flow".to_owned(),
-                        name: "VOL".to_owned(),
-                        pane_id: "pane_vol".to_owned(),
-                        is_main: false,
-                        calc_params: vec![5.0, 20.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_qmv_flow".to_owned(),
-                        name: "QMV_FLOW".to_owned(),
-                        pane_id: "pane_qmv_flow".to_owned(),
-                        is_main: false,
-                        calc_params: vec![3.0, 5.0, 10.0, 20.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_rs_vnindex".to_owned(),
-                        name: "RS_VNINDEX".to_owned(),
-                        pane_id: "pane_rs".to_owned(),
-                        is_main: false,
-                        calc_params: vec![20.0],
-                        visible: true,
-                        styles: None,
-                    },
+                    spec("tpl_ma_flow", "MA", "candle_pane", true, vec![20.0, 50.0]),
+                    spec("tpl_vol_flow", "VOL", "pane_vol", false, vec![5.0, 20.0]),
+                    spec("tpl_qmv_flow", "QMV_FLOW", "pane_qmv_flow", false, vec![3.0, 5.0, 10.0, 20.0]),
+                    spec("tpl_rs_vnindex", "RS_VNINDEX", "pane_rs", false, vec![20.0]),
                 ],
-                updated_at_ms: now_ms + 2,
+                updated_at_ms: 0,
             },
             IndicatorTemplateRecord {
                 id: "tpl_qmv_safe_bottom".to_owned(),
@@ -1934,101 +1848,46 @@ impl WorkspaceStore {
                     "Bollinger (20, 2) + MA (20, 50, 200) + VOL (5, 20) + RSI (14) + MACD (12, 26, 9) tìm phân kỳ đáy"
                         .to_owned(),
                 indicators: vec![
-                    SavedIndicatorSpec {
-                        id: "tpl_boll_bot".to_owned(),
-                        name: "BOLL".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![20.0, 2.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_ma_bot".to_owned(),
-                        name: "MA".to_owned(),
-                        pane_id: "candle_pane".to_owned(),
-                        is_main: true,
-                        calc_params: vec![20.0, 50.0, 200.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_vol_bot".to_owned(),
-                        name: "VOL".to_owned(),
-                        pane_id: "pane_vol".to_owned(),
-                        is_main: false,
-                        calc_params: vec![5.0, 20.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_rsi_bot".to_owned(),
-                        name: "RSI".to_owned(),
-                        pane_id: "pane_rsi".to_owned(),
-                        is_main: false,
-                        calc_params: vec![14.0],
-                        visible: true,
-                        styles: None,
-                    },
-                    SavedIndicatorSpec {
-                        id: "tpl_macd_bot".to_owned(),
-                        name: "MACD".to_owned(),
-                        pane_id: "pane_macd".to_owned(),
-                        is_main: false,
-                        calc_params: vec![12.0, 26.0, 9.0],
-                        visible: true,
-                        styles: None,
-                    },
+                    spec("tpl_boll_bot", "BOLL", "candle_pane", true, vec![20.0, 2.0]),
+                    spec("tpl_ma_bot", "MA", "candle_pane", true, vec![20.0, 50.0, 200.0]),
+                    spec("tpl_vol_bot", "VOL", "pane_vol", false, vec![5.0, 20.0]),
+                    spec("tpl_rsi_bot", "RSI", "pane_rsi", false, vec![14.0]),
+                    spec("tpl_macd_bot", "MACD", "pane_macd", false, vec![12.0, 26.0, 9.0]),
                 ],
-                updated_at_ms: now_ms + 1,
+                updated_at_ms: 0,
             },
         ]
     }
 
-    fn seed_default_indicator_templates(&self) -> DesktopResult<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM indicator_templates", [], |r| r.get(0))?;
-        if count > 0 {
-            return Ok(());
-        }
-        drop(conn);
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        for tpl in Self::default_qmv_indicator_templates(now_ms) {
-            let conn = self.conn.lock().map_err(|_| {
-                DesktopError::Internal("workspace sqlite mutex poisoned".to_owned())
-            })?;
-            let json_str = serde_json::to_string(&tpl.indicators)?;
-            conn.execute(
-                r#"
-                INSERT INTO indicator_templates (id, name, description, indicators_json, updated_at_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    description = excluded.description,
-                    indicators_json = excluded.indicators_json,
-                    updated_at_ms = excluded.updated_at_ms
-                "#,
-                params![tpl.id, tpl.name, tpl.description, json_str, tpl.updated_at_ms],
-            )?;
-            drop(conn);
-        }
-        Ok(())
+    fn is_unmodified_legacy_v22_template(existing: &IndicatorTemplateRecord) -> bool {
+        Self::legacy_v22_seeded_indicator_templates()
+            .iter()
+            .any(|legacy| {
+                legacy.id == existing.id
+                    && legacy.name == existing.name
+                    && legacy.indicators.len() == existing.indicators.len()
+                    && legacy
+                        .indicators
+                        .iter()
+                        .zip(existing.indicators.iter())
+                        .all(|(a, b)| {
+                            a.id == b.id
+                                && a.name == b.name
+                                && a.pane_id == b.pane_id
+                                && a.is_main == b.is_main
+                                && a.calc_params == b.calc_params
+                        })
+            })
     }
 
     /// One-time non-destructive upgrade for existing desktop workspaces so legacy non-QMV
-    /// default watchlists (`wl_crypto`, `wl_global`, `wl_vn30`) and templates (`tpl_vn30f_scalp`, etc.)
-    /// are upgraded to the canonical QMV workstation defaults while preserving user custom records.
+    /// default watchlists (`wl_crypto`, `wl_global`, `wl_vn30`) and pre-QMV templates
+    /// (`tpl_vn30f_scalp`, etc.) are cleaned up while preserving user custom records.
     fn migrate_qmv_workstation_v1(&self) -> DesktopResult<()> {
         if self.get_kv(QMV_WORKSTATION_MIGRATION_KEY)?.is_some() {
             return Ok(());
         }
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
         {
             let mut conn = self.conn.lock().map_err(|_| {
                 DesktopError::Internal("workspace sqlite mutex poisoned".to_owned())
@@ -2065,25 +1924,60 @@ impl WorkspaceStore {
                 "DELETE FROM indicator_templates WHERE id IN ('tpl_vn_price_action', 'tpl_ichimoku_pro', 'tpl_vn30f_scalp')",
                 [],
             )?;
-            for tpl in Self::default_qmv_indicator_templates(now_ms) {
-                let json_str = serde_json::to_string(&tpl.indicators)?;
-                tx.execute(
-                    r#"
-                    INSERT INTO indicator_templates (id, name, description, indicators_json, updated_at_ms)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
-                    ON CONFLICT(id) DO UPDATE SET
-                        name = excluded.name,
-                        description = excluded.description,
-                        indicators_json = excluded.indicators_json,
-                        updated_at_ms = excluded.updated_at_ms
-                    "#,
-                    params![tpl.id, tpl.name, tpl.description, json_str, tpl.updated_at_ms],
-                )?;
-            }
             tx.commit()?;
         }
 
         self.set_kv(QMV_WORKSTATION_MIGRATION_KEY, &serde_json::json!(true))?;
+        Ok(())
+    }
+
+    /// One-time idempotent `Sumi v4.6` migration removing unmodified legacy v2.2 seeded templates
+    /// (`tpl_qmv_core_kt01`, `tpl_qmv_ichimoku_v7`, `tpl_qmv_flow_cycle`, `tpl_qmv_safe_bottom`)
+    /// so deprecated `S2` bottom-fishing presets never masquerade under `"Mẫu cá nhân đã lưu"`,
+    /// while preserving any user-created or user-customized template untouched.
+    fn migrate_qmv_workstation_v46_templates(&self) -> DesktopResult<()> {
+        if self
+            .get_kv(QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY)?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let current_templates = self.list_indicator_templates()?;
+        let to_remove: Vec<(String, i64)> = current_templates
+            .into_iter()
+            .filter(Self::is_unmodified_legacy_v22_template)
+            .map(|t| (t.id, t.updated_at_ms))
+            .collect();
+
+        if !to_remove.is_empty() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut conn = self.conn.lock().map_err(|_| {
+                DesktopError::Internal("workspace sqlite mutex poisoned".to_owned())
+            })?;
+            let tx = conn.transaction()?;
+            for (tpl_id, prev_ts) in to_remove {
+                tx.execute(
+                    "DELETE FROM indicator_templates WHERE id = ?1",
+                    params![tpl_id],
+                )?;
+                let tomb_ts = now_ms.max(prev_ts.saturating_add(1));
+                let _ = tx.execute(
+                    r#"
+                    INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                    VALUES ('indicator_template', ?1, ?2)
+                    ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                    "#,
+                    params![tpl_id, tomb_ts],
+                );
+            }
+            tx.commit()?;
+        }
+
+        self.set_kv(
+            QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY,
+            &serde_json::json!(true),
+        )?;
         Ok(())
     }
 
@@ -2868,6 +2762,8 @@ mod tests {
                     calc_params: vec![9.0, 26.0, 52.0],
                     visible: true,
                     styles: None,
+                    collapsed: None,
+                    pane_height_px: None,
                 }],
             )
             .unwrap();
@@ -2897,10 +2793,16 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_alerts().unwrap().len(), 1);
 
-        // Indicator templates seeded + CRUD
-        let tpls = store.list_indicator_templates().unwrap();
-        assert_eq!(tpls.len(), 4);
-        assert!(tpls.iter().any(|t| t.id == "tpl_qmv_ichimoku_v7"));
+        // Indicator templates: V4.6 clean boot does NOT seed legacy v2.2 `tpl_qmv_safe_bottom` S2 templates,
+        // and running `qmv_workstation_v46_templates_migrated` idempotently purges unmodified legacy v2.2
+        // templates while preserving user-saved custom templates!
+        assert!(store.list_indicator_templates().unwrap().is_empty());
+        assert_eq!(
+            store
+                .get_kv(QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY)
+                .unwrap(),
+            Some(json!(true))
+        );
         store
             .save_indicator_template(&IndicatorTemplateRecord {
                 id: "tpl_custom".to_owned(),
@@ -2910,9 +2812,25 @@ mod tests {
                 updated_at_ms: 0,
             })
             .unwrap();
+        // Simulate upgrading an existing pre-v4.6 workspace DB containing the 4 unmodified legacy templates + 1 custom template:
+        for legacy in WorkspaceStore::legacy_v22_seeded_indicator_templates() {
+            store.save_indicator_template(&legacy).unwrap();
+        }
         assert_eq!(store.list_indicator_templates().unwrap().len(), 5);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM kv_store WHERE key = ?1",
+                params![QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY],
+            )
+            .unwrap();
+        }
+        store.migrate_qmv_workstation_v46_templates().unwrap();
+        let post_mig = store.list_indicator_templates().unwrap();
+        assert_eq!(post_mig.len(), 1);
+        assert_eq!(post_mig[0].id, "tpl_custom");
         store.delete_indicator_template("tpl_custom").unwrap();
-        assert_eq!(store.list_indicator_templates().unwrap().len(), 4);
+        assert!(store.list_indicator_templates().unwrap().is_empty());
 
         // Saved Replay Sessions roundtrip
         store

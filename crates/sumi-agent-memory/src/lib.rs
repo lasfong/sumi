@@ -55,7 +55,7 @@ pub const EMBEDDED_GUIDE_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "guide_04",
-        "4. Danh Mục Thật & Giải Phẫu 141 Chiến Dịch",
+        "4. Danh Mục & Giải Phẫu 141 Chiến Dịch",
         include_str!("../../../agent_pack/guides/guide_04_real_portfolio_and_mistake_mirror.md"),
     ),
     (
@@ -237,7 +237,7 @@ fn write_if_changed(path: &Path, bytes: &str) -> std::io::Result<()> {
 }
 
 const FTS5_CORPUS_STAMP_FILE: &str = ".fts5_corpus_stamp";
-const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v451_1";
+const FTS5_CORPUS_STAMP_SCHEMA_TAG: &str = "sumi_brain_schema_v46_1";
 
 fn embedded_pack_sha256() -> &'static str {
     static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1251,7 +1251,7 @@ impl SumiAgentMemoryStore {
         if let Some(mod_tag) = module_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn.prepare(
                 "SELECT f.chunk_id, c.doc_path, c.module_tag, c.heading,
-                        snippet(knowledge_chunks_fts, 3, '[', ']', ' … ', 28),
+                        snippet(knowledge_chunks_fts, 3, char(1), char(2), ' … ', 28),
                         bm25(knowledge_chunks_fts, 0.0, 0.8, 2.5, 1.0)
                  FROM knowledge_chunks_fts f
                  JOIN knowledge_chunks c ON c.chunk_id = f.chunk_id
@@ -1260,12 +1260,13 @@ impl SumiAgentMemoryStore {
                  LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![fts_expr, mod_tag, sql_limit], |r| {
+                let raw_snip: String = r.get(4)?;
                 Ok(KnowledgeSearchHit {
                     chunk_id: r.get(0)?,
                     doc_path: r.get(1)?,
                     module_tag: r.get(2)?,
                     heading: r.get(3)?,
-                    snippet: r.get(4)?,
+                    snippet: crate::companion_chat::clean_fts_snippet_for_markdown(&raw_snip),
                     bm25_score: -r.get::<_, f64>(5)?,
                 })
             })?;
@@ -1275,7 +1276,7 @@ impl SumiAgentMemoryStore {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT f.chunk_id, c.doc_path, c.module_tag, c.heading,
-                        snippet(knowledge_chunks_fts, 3, '[', ']', ' … ', 28),
+                        snippet(knowledge_chunks_fts, 3, char(1), char(2), ' … ', 28),
                         bm25(knowledge_chunks_fts, 0.0, 0.8, 2.5, 1.0)
                  FROM knowledge_chunks_fts f
                  JOIN knowledge_chunks c ON c.chunk_id = f.chunk_id
@@ -1284,12 +1285,13 @@ impl SumiAgentMemoryStore {
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![fts_expr, sql_limit], |r| {
+                let raw_snip: String = r.get(4)?;
                 Ok(KnowledgeSearchHit {
                     chunk_id: r.get(0)?,
                     doc_path: r.get(1)?,
                     module_tag: r.get(2)?,
                     heading: r.get(3)?,
-                    snippet: r.get(4)?,
+                    snippet: crate::companion_chat::clean_fts_snippet_for_markdown(&raw_snip),
                     bm25_score: -r.get::<_, f64>(5)?,
                 })
             })?;
@@ -1490,7 +1492,7 @@ impl SumiAgentMemoryStore {
 
         let mut q_stmt = mem_fts.prepare(
             "SELECT chunk_id, doc_path, lineage_key, heading,
-                    snippet(pit_session_fts, 5, '[', ']', ' … ', 24),
+                    snippet(pit_session_fts, 5, char(1), char(2), ' … ', 24),
                     bm25(pit_session_fts, 0.0, 0.0, 0.0, 0.0, 2.2, 1.0)
              FROM pit_session_fts
              WHERE pit_session_fts MATCH ?1
@@ -1515,12 +1517,13 @@ impl SumiAgentMemoryStore {
             if !seen_lineages.insert(lineage) {
                 continue;
             }
+            let cleaned_snip = crate::companion_chat::clean_fts_snippet_for_markdown(&snippet);
             hits.push(KnowledgeSearchHit {
                 chunk_id,
                 doc_path,
                 module_tag: "session".to_owned(),
                 heading,
-                snippet: truncate_chars(&snippet.replace('\n', " "), 260),
+                snippet: truncate_chars(&cleaned_snip, 260),
                 bm25_score: -raw_bm25,
             });
             if hits.len() >= capped_limit {

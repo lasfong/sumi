@@ -2563,7 +2563,7 @@ pub fn synthesize_offline_advisor_reply(
     };
 
     let safety_line = if ctx.blind_drill_unrevealed {
-        "- **Chế độ Luyện Mù (`Anti-Spoiler`):** Đã khóa ẩn danh tính mã thật & BCTC cơ bản; đánh giá 100% thuần cấu trúc nhân quả `<= cutoff`.".to_owned()
+        "- **Chế độ Luyện Mù (`Anti-Spoiler`):** Đã khóa ẩn danh tính mã gốc & BCTC cơ bản; đánh giá 100% thuần cấu trúc nhân quả `<= cutoff`.".to_owned()
     } else if ctx.is_derivatives_t0 {
         format!(
             "- **Vi cấu trúc Sàn:** Phái sinh / `T+0` 2 chiều (`Long/Short`), định cỡ `1% NAV / 1R`, Optimal Fixed R lịch sử `{:.1}R`.",
@@ -2774,7 +2774,7 @@ pub fn synthesize_offline_advisor_reply(
         chip_id: "chip_run_backtest".to_owned(),
         kind: "run_playbook_backtest".to_owned(),
         label_vi: format!(
-            "🧪 Kiểm Định Backtest {} Tại Dock Dưới",
+            "🔬 Kiểm Định Backtest {} Trong Phòng Lab (WFO/MC)",
             ctx.recommended_playbook
         ),
         ticker: ctx.display_symbol.clone(),

@@ -12,9 +12,9 @@ use crate::sync::{
     default_export_bundle_path, doraemi_cloud_pull_workspace,
     doraemi_cloud_push_workspace_and_verdicts, get_sync_status, inspect_doraemi_transport_status,
     list_local_backup_snapshots, load_sync_config, login_doraemi_oauth_standalone,
-    logout_sumi_standalone_doraemi, merge_bundle_into_store, read_bundle_verified,
-    restore_local_backup_snapshot, reveal_local_backup_folder, save_sync_config,
-    sync_bidirectional_folder, write_bundle_atomic,
+    logout_sumi_standalone_doraemi, maybe_run_auto_daily_local_backup, merge_bundle_into_store,
+    read_bundle_verified, restore_local_backup_snapshot, reveal_local_backup_folder,
+    save_sync_config, sync_bidirectional_folder, write_bundle_atomic,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +225,34 @@ pub async fn backup_create_full_snapshot_cmd(
     let config_dir = state.config_dir.clone();
     tokio::task::spawn_blocking(move || {
         create_full_local_backup_snapshot(&ws, &data_dir, Some(&config_dir), tag.as_deref())
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn backup_maybe_run_auto_daily_cmd(
+    state: State<'_, AppState>,
+) -> DesktopResult<Option<SumiBackupSnapshotSummaryDto>> {
+    let blind_active = {
+        let rg = state.replay.lock().await;
+        rg.as_ref().is_some_and(|rt| {
+            rt.controller.is_active()
+                && rt
+                    .blind_drill
+                    .as_ref()
+                    .is_some_and(|b| b.enabled && !b.revealed)
+        })
+    };
+    if blind_active {
+        return Ok(None);
+    }
+    let ws = state.workspace.clone();
+    let data_dir = state.data_dir.clone();
+    let config_dir = state.config_dir.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    tokio::task::spawn_blocking(move || {
+        maybe_run_auto_daily_local_backup(&ws, &data_dir, &config_dir, now_ms)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?

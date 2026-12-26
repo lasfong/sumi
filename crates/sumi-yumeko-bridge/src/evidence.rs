@@ -790,7 +790,7 @@ pub fn render_kt01_markdown(v: &KT01GateVerdictV1) -> String {
         "- **Nguồn dòng tiền:** `{}` · **Danh mục DM01:** {}\n",
         v.flow_provenance,
         if v.dm01_is_real_holding {
-            "Đang nắm giữ thật (Real Holding)"
+            "Đang nắm giữ trong Danh mục"
         } else if v.dm01_is_yumeko_watchlist {
             "Trong Watchlist Yumeko (★ — Chưa nắm giữ)"
         } else {

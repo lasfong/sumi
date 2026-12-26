@@ -497,7 +497,7 @@ async fn resolve_replay_aware_as_of_and_blind_guard(
 ) -> DesktopResult<Option<String>> {
     if raw_ticker.trim().starts_with("MÃ ẨN") {
         return Err(DesktopError::Validation(
-            "Chế độ Luyện Mù đang ẩn danh tính mã — hãy lật mở mã thật trước khi xuất KT01 hoặc hỏi Yumeko AI."
+            "Chế độ Luyện Mù đang ẩn danh tính mã — hãy bấm Lật Mở Đề trước khi xuất KT01 hoặc hỏi Yumeko AI."
                 .to_owned(),
         ));
     }
@@ -511,7 +511,7 @@ async fn resolve_replay_aware_as_of_and_blind_guard(
             .is_some_and(|b| b.enabled && !b.revealed)
         {
             return Err(DesktopError::Validation(
-                "Chế độ Luyện Mù đang ẩn danh tính mã — hãy lật mở mã thật trước khi xuất KT01 hoặc hỏi Yumeko AI."
+                "Chế độ Luyện Mù đang ẩn danh tính mã — hãy bấm Lật Mở Đề trước khi xuất KT01 hoặc hỏi Yumeko AI."
                     .to_owned(),
             ));
         }
@@ -709,7 +709,9 @@ pub async fn yumeko_export_kt01_verdict(
             .ok()
             .and_then(|r| r.bars.last().map(|b| b.close));
 
-        let pit_populated = store.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50;
+        let pit_populated = store
+            .has_pit_quarterly_fundamentals_at_least(50)
+            .unwrap_or(false);
         let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
             sumi_cli::agent_tools::evaluate_live_nine_ball_snapshot_v2(
                 Some(&store),

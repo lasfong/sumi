@@ -325,9 +325,10 @@ pub fn analyze_kt01_headless(
         })
         .and_then(|r| r.bars.last().map(|b| b.close));
 
-    let pit_populated = store
-        .as_ref()
-        .is_some_and(|s| s.count_pit_quarterly_fundamentals().unwrap_or(0) >= 50);
+    let pit_populated = store.as_ref().is_some_and(|s| {
+        s.has_pit_quarterly_fundamentals_at_least(50)
+            .unwrap_or(false)
+    });
     let (nb_code, _, _, vni_up, bbs20, idx_breadth_div) =
         crate::agent_tools::evaluate_live_nine_ball_snapshot_v2(
             store.as_ref(),

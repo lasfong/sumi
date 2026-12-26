@@ -877,3 +877,181 @@ fn v432_plan_warning_description_for_venue_omits_t2_on_vn30_futures() {
     assert!(hose_tp.contains("(T+2)"));
     assert!(hose_sl.contains("T+2"));
 }
+
+#[test]
+fn v46_dual_cutoff_vn_session_clock_and_quote_timestamp_clamp() {
+    use super::{
+        clamp_vn_quote_timestamp_ms, is_vn_live_matching_window,
+        last_completed_vn_eod_session_days, latest_active_or_completed_vn_session_days,
+    };
+
+    let ict_ms = |y: i32, m: u32, d: u32, hh: i64, mm: i64| -> i64 {
+        days_from_civil(y, m, d) * 86_400_000 + (hh * 3_600_000 + mm * 60_000) - 7 * 3_600_000
+    };
+    let day_00utc_ms = |y: i32, m: u32, d: u32| -> i64 { days_from_civil(y, m, d) * 86_400_000 };
+
+    // 1. Weekday Monday 2026-12-28 across `< 09:00`, `09:05`, `14:50`, `15:15 ICT`
+    let mon_0830 = ict_ms(2026, 12, 28, 8, 30);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(mon_0830),
+        (
+            20261225,
+            "2026-12-25".to_owned(),
+            day_00utc_ms(2026, 12, 25)
+        )
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(mon_0830),
+        (
+            20261225,
+            "2026-12-25".to_owned(),
+            day_00utc_ms(2026, 12, 25)
+        )
+    );
+    assert!(!is_vn_live_matching_window(mon_0830));
+
+    let mon_0905 = ict_ms(2026, 12, 28, 9, 5);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(mon_0905),
+        (
+            20261228,
+            "2026-12-28".to_owned(),
+            day_00utc_ms(2026, 12, 28)
+        )
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(mon_0905),
+        (
+            20261225,
+            "2026-12-25".to_owned(),
+            day_00utc_ms(2026, 12, 25)
+        )
+    );
+    assert!(is_vn_live_matching_window(mon_0905));
+
+    let mon_1450 = ict_ms(2026, 12, 28, 14, 50);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(mon_1450),
+        (
+            20261228,
+            "2026-12-28".to_owned(),
+            day_00utc_ms(2026, 12, 28)
+        )
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(mon_1450),
+        (
+            20261225,
+            "2026-12-25".to_owned(),
+            day_00utc_ms(2026, 12, 25)
+        )
+    );
+    assert!(is_vn_live_matching_window(mon_1450));
+
+    let mon_1515 = ict_ms(2026, 12, 28, 15, 15);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(mon_1515),
+        (
+            20261228,
+            "2026-12-28".to_owned(),
+            day_00utc_ms(2026, 12, 28)
+        )
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(mon_1515),
+        (
+            20261228,
+            "2026-12-28".to_owned(),
+            day_00utc_ms(2026, 12, 28)
+        )
+    );
+    assert!(!is_vn_live_matching_window(mon_1515));
+
+    // 2. Saturday 2026-12-26 & Sunday 2026-12-27 -> both clocks lock to Friday 2026-12-25
+    let sat_1030 = ict_ms(2026, 12, 26, 10, 30);
+    let sun_1600 = ict_ms(2026, 12, 27, 16, 0);
+    for weekend_now in [sat_1030, sun_1600] {
+        assert_eq!(
+            latest_active_or_completed_vn_session_days(weekend_now),
+            (
+                20261225,
+                "2026-12-25".to_owned(),
+                day_00utc_ms(2026, 12, 25)
+            )
+        );
+        assert_eq!(
+            last_completed_vn_eod_session_days(weekend_now),
+            (
+                20261225,
+                "2026-12-25".to_owned(),
+                day_00utc_ms(2026, 12, 25)
+            )
+        );
+        assert!(!is_vn_live_matching_window(weekend_now));
+    }
+
+    // 3. Multi-day Tết Bính Ngọ (`2026-02-16..2026-02-20`) + flanking weekends -> Friday 2026-02-13
+    let tet_wed = ict_ms(2026, 2, 18, 11, 0);
+    let post_tet_mon_preopen = ict_ms(2026, 2, 23, 8, 45);
+    for tet_now in [tet_wed, post_tet_mon_preopen] {
+        assert_eq!(
+            latest_active_or_completed_vn_session_days(tet_now),
+            (20260213, "2026-02-13".to_owned(), day_00utc_ms(2026, 2, 13))
+        );
+        assert_eq!(
+            last_completed_vn_eod_session_days(tet_now),
+            (20260213, "2026-02-13".to_owned(), day_00utc_ms(2026, 2, 13))
+        );
+        assert!(!is_vn_live_matching_window(tet_now));
+    }
+
+    // 4. Multi-day National Day `02/09` (`2026-08-31..2026-09-02`) -> Friday 2026-08-28,
+    //    then Thursday 2026-09-03 10:00 ICT separates active (`09-03`) vs completed EOD (`08-28`)!
+    let sep2_1400 = ict_ms(2026, 9, 2, 14, 0);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(sep2_1400).1,
+        "2026-08-28"
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(sep2_1400).1,
+        "2026-08-28"
+    );
+    assert!(!is_vn_live_matching_window(sep2_1400));
+
+    let sep3_1000 = ict_ms(2026, 9, 3, 10, 0);
+    assert_eq!(
+        latest_active_or_completed_vn_session_days(sep3_1000).1,
+        "2026-09-03"
+    );
+    assert_eq!(
+        last_completed_vn_eod_session_days(sep3_1000).1,
+        "2026-08-28"
+    );
+    assert!(is_vn_live_matching_window(sep3_1000));
+
+    // 5. Quote timestamp clamping across VN indices, futures, equities, and non-VN 24/7 symbols
+    let fri_1445_ms = ict_ms(2026, 12, 25, 14, 45);
+    assert_eq!(
+        clamp_vn_quote_timestamp_ms("HOSE:VNINDEX", sat_1030, sat_1030),
+        fri_1445_ms
+    );
+    assert_eq!(
+        clamp_vn_quote_timestamp_ms("VNINDEX", 0, sat_1030),
+        fri_1445_ms
+    );
+    assert_eq!(
+        clamp_vn_quote_timestamp_ms("HNX:VN30F1!", mon_0830, mon_0830),
+        fri_1445_ms
+    );
+    // Authentic earlier trading day (`2026-12-24 14:30 ICT`) is preserved untouched on Saturday!
+    let thu_1430_ms = ict_ms(2026, 12, 24, 14, 30);
+    assert_eq!(
+        clamp_vn_quote_timestamp_ms("UPCOM:ACV", thu_1430_ms, sat_1030),
+        thu_1430_ms
+    );
+    // Non-VN crypto 24/7 symbol keeps real Saturday wall-clock untouched
+    assert_eq!(
+        clamp_vn_quote_timestamp_ms("BINANCE:BTCUSDT", sat_1030, sat_1030),
+        sat_1030
+    );
+}

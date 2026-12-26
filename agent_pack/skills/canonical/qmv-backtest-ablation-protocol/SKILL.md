@@ -9,7 +9,7 @@ triggers: ["backtest", "WFO", "walk-forward", "ablation", "overfitting", "MFE", 
 ## 1. Năm Nguyên Tắc Bất Khả Xâm Phạm Của `sumi-core`
 1. **Zero Lookahead:** Tín hiệu `Close[t]` chỉ khớp tại **`Open[t+1]`**;
    mọi chỉ báo rolling chỉ đọc dữ liệu `<= t`.
-2. **Vi Cấu Trúc Sàn VN Thật:**
+2. **Vi Cấu Trúc Khớp Lệnh Sàn VN:**
    - Phí `15 bps`/chiều, thuế bán `10 bps`,
     trượt giá `10 bps`, lô `100` cổ.
    - Thanh toán PIT: trước `29/08/2022` khóa **`T+3`**,

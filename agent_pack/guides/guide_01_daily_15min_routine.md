@@ -1,6 +1,6 @@
-# Cẩm Nang 1: Quy Trình 15 Phút Mỗi Ngày Cùng Sumi v4.5.1 (`Sáng – Trong Phiên – Chiều – Cuối Tuần`)
+# Cẩm Nang 1: Quy Trình 15 Phút Mỗi Ngày Cùng Sumi v4.6 (`Sáng – Trong Phiên – Chiều – Cuối Tuần`)
 
-Bạn không cần ngồi dán mắt vào bảng điện suốt 5 tiếng mỗi ngày hay bị lạc giữa hàng chục bảng nghiên cứu. Trong hệ sinh thái đôi của bạn, **`Yumeko`** lo thẩm định doanh nghiệp & hoạch định kịch bản Tuần/Tháng, còn **`Sumi v4.5.1`** là **Bàn Điều Hành Tiền Thật & Người Gác Cổng Kỷ Luật** chỉ tốn **10 – 15 phút mỗi ngày**.
+Bạn không cần ngồi dán mắt vào bảng điện suốt 5 tiếng mỗi ngày hay bị lạc giữa hàng chục bảng nghiên cứu. Trong hệ sinh thái đôi của bạn, **`Yumeko`** lo thẩm định doanh nghiệp & hoạch định kịch bản Tuần/Tháng, còn **`Sumi v4.6`** là **Bàn Điều Hành Thực Chiến & Người Gác Cổng Kỷ Luật** chỉ tốn **10 – 15 phút mỗi ngày**.
 
 ## 1. Buổi Sáng `08:40` (Trước Phiên ATO — `3 phút`)
 Mở `Sumi.app` tại không gian mặc định **`🧭 Hôm Nay`** (đã tự động làm tươi nền `< 3 giây` các mã ưu tiên):
@@ -14,12 +14,12 @@ Mở `Sumi.app` tại không gian mặc định **`🧭 Hôm Nay`** (đã tự �
    - Xem nhanh **`🔔 Cần Chú Ý`** (cảnh báo giá nổ, mã cầm sát SL `< 2%`, mã ghim kế hoạch tiến vào vùng `±1.5%` mốc kích hoạt), rồi mở mục thu gọn *Checklist 3 bước & Hẹn giờ* cuối thẻ `📋 Kế Hoạch` để tích cam kết đầu ngày.
 
 ## 2. Trong Giờ Giao Dịch `09:00 – 14:45` (`Chế Độ Tĩnh Tâm — 0 phút`)
-- Tập trung làm công việc chính; chỉ mở Sumi khi có tín hiệu ở `🔔 Cần Chú Ý` hoặc trước khi định đặt lệnh thật -> Bấm **`🎯 Lập Lệnh`** trên thanh tiêu đề để tính chuẩn **1 Slot (`12.5% NAV`, lô chẵn 100 CP)** và để **`Pre-Trade Deja-Vu Guard` (`< 10ms`)** chặn ngay nếu lệnh dẫm lại lỗi cũ `M01..M10`.
+- Tập trung làm công việc chính; chỉ mở Sumi khi có tín hiệu ở `🔔 Cần Chú Ý` hoặc trước khi định đặt lệnh -> Bấm **`🎯 Lập Lệnh`** trên thanh tiêu đề để tính chuẩn **1 Slot (`12.5% NAV`, trần `20% NAV/mã`, lô chẵn 100 CP)** và để **`Pre-Trade Deja-Vu Guard` (`< 10ms`)** chặn ngay nếu lệnh dẫm lại lỗi cũ `M01..M10`.
 
 ## 3. Sau Giờ Đóng Cửa `15:10` (Sau Phiên ATC — `5 đến 7 phút`)
-1. **Bấm `🗄️ Dữ Liệu → 🔄 Làm Mới Toàn Bộ (1 Chạm)` (`< 40 giây`):** Đồng bộ Kịch bản Tuần, Danh mục thật, nến EOD toàn sàn (`Splits + Raw`) và BCTC 59 cột mùa công bố.
+1. **Chốt nến EOD tự động trong ứng dụng (hoặc bấm `🗄️ Dữ Liệu → Làm Mới Toàn Bộ (1 Chạm)` `< 40 giây`):** Sau `15:10 ICT`, Sumi tự động chốt nến EOD toàn sàn (`Splits + Raw`), đồng bộ Kịch bản Tuần, Danh mục và BCTC 59 cột mùa công bố (không gây cảnh báo trễ nến giả vào cuối tuần hay ngày lễ).
 2. **Tầm soát ứng viên ngày mai (`2 phút`):** Xem nhanh **`🧭 Hôm Nay → 🔭 Theo Dõi & Cơ Hội → 🎯 Cơ Hội QMV`**, hoặc sang **`📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV`** (bấm nút phóng to **`[⤢]`** góc phải bảng để soi full `100%` màn hình với bộ lọc mặc định `★ Mặc định QMV`).
 3. **Phản tư `5 giây` & Luyện `1` ván mù (`5 phút`):** Tích phản tư `A/B/C` nếu hôm nay có lệnh khớp mới, sau đó sang **`🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`** luyện 1 tình huống mù để giữ `Chuỗi Ngày Kỷ Luật 🔥`.
 
 ## 4. Tối Chủ Nhật `20:00` (Tổng Kết Tuần & Sao Lưu — `10 phút`)
-- Bấm **`🗄️ Dữ Liệu → Sao Lưu & Đồng Bộ Máy → 💾 Sao Lưu Toàn Bộ Ngay`** để chụp bản sao lưu kép `WAL-safe` (gồm cả `sumi_workspace.db`, ký ức & đa phiên chat `Sumi AI`, ghi chú kế hoạch mã và kỹ năng), rồi mở **`Sumi AI` Toàn màn hình (`⌘⇧J` / `Alt+C`)** để rà lại kế hoạch tuần mới.
+- Bên cạnh chế độ tự sao lưu kép hàng ngày (`auto_daily`, giữ xoay vòng `7` bản `< 150ms`), bấm **`🗄️ Dữ Liệu → Sao Lưu & Đồng Bộ Máy → 💾 Sao Lưu Toàn Bộ Ngay`** để chụp bản sao lưu kép `WAL-safe` thủ công (gồm `sumi_workspace.db`, ký ức & đa phiên chat `Sumi AI`, ghi chú kế hoạch mã và kỹ năng), rồi mở **`Sumi AI` Toàn màn hình (`⌘⇧J` / `Alt+C`)** để rà lại kế hoạch tuần mới.

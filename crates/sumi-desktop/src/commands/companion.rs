@@ -141,7 +141,7 @@ pub async fn companion_sync_real_portfolio_cmd(
 ) -> DesktopResult<PersonalPortfolioSyncSummaryDto> {
     if state.is_offline() {
         return Err(DesktopError::Validation(
-            "Sumi đang ở chế độ Ngoại tuyến (Offline). Vui lòng bật kết nối mạng để đồng bộ danh mục thật từ Doraemi."
+            "Sumi đang ở chế độ Ngoại tuyến (Offline). Vui lòng bật kết nối mạng để đồng bộ danh mục từ Doraemi."
                 .to_owned(),
         ));
     }

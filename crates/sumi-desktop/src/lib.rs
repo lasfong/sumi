@@ -56,6 +56,7 @@ pub fn run() {
             let blind_worker_reaper = app_state.agent_blind_acp_worker.clone();
             let app_handle_for_prewarm = app.handle().clone();
             let app_handle_for_rrg_prewarm = app.handle().clone();
+            let app_handle_for_auto_backup = app.handle().clone();
             app.manage(app_state);
 
             tauri::async_runtime::spawn(async move {
@@ -66,6 +67,40 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
                 commands::analytics::prewarm_rrg_cache_readonly(app_handle_for_rrg_prewarm).await;
+            });
+
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(4_000)).await;
+                let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3_600));
+                loop {
+                    hourly.tick().await;
+                    let Some(st) = app_handle_for_auto_backup.try_state::<AppState>() else {
+                        break;
+                    };
+                    let replay_blind_active = {
+                        let rg = st.replay.lock().await;
+                        rg.as_ref().is_some_and(|rt| {
+                            rt.controller.is_active()
+                                && rt
+                                    .blind_drill
+                                    .as_ref()
+                                    .is_some_and(|b| b.enabled && !b.revealed)
+                        })
+                    };
+                    if replay_blind_active {
+                        continue;
+                    }
+                    let ws = st.workspace.clone();
+                    let data_dir = st.data_dir.clone();
+                    let cfg_dir = st.config_dir.clone();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = sync::maybe_run_auto_daily_local_backup(
+                            &ws, &data_dir, &cfg_dir, now_ms,
+                        );
+                    })
+                    .await;
+                }
             });
 
             tauri::async_runtime::spawn(async move {
@@ -113,6 +148,7 @@ pub fn run() {
             commands::sync::sync_doraemi_login_oauth,
             commands::sync::sync_doraemi_logout,
             commands::sync::backup_create_full_snapshot_cmd,
+            commands::sync::backup_maybe_run_auto_daily_cmd,
             commands::sync::backup_list_snapshots_cmd,
             commands::sync::backup_restore_snapshot_cmd,
             commands::sync::backup_reveal_folder_cmd,
@@ -355,6 +391,8 @@ mod tests {
                         calc_params: vec![9.0, 26.0, 52.0],
                         visible: true,
                         styles: None,
+                        collapsed: None,
+                        pane_height_px: None,
                     },
                     SavedIndicatorSpec {
                         id: "i2".to_owned(),
@@ -364,6 +402,8 @@ mod tests {
                         calc_params: vec![14.0, 14.0, 3.0, 3.0],
                         visible: true,
                         styles: None,
+                        collapsed: Some(true),
+                        pane_height_px: Some(72.0),
                     },
                 ],
             )
