@@ -623,21 +623,24 @@ describe('Sumi Supercharts v4.5.0 — Daily Trader Cockpit, Chart Plan Notes, Un
     }
   })
 
-  it('supports 1-click `[⤢ Ẩn đồ thị · Full bảng]`, smart Screener QMV default + localStorage memory, and `PIT_DT1_DT2` RRG default', () => {
+  it('supports consolidated 1-click `[⤢]` Dock Maximize (`100%` height, zero patchwork buttons), smart Screener QMV default + localStorage memory, and `PIT_DT1_DT2` RRG default', () => {
     const dockNormalHtml = renderSsrWithStorePatch(React.createElement(BottomTradingDock), {
       uiMode: 'pro',
       bottomDockOpen: true,
+      bottomDockMaximized: false,
       bottomDockFullTableMode: false,
     })
-    expect(dockNormalHtml).toContain('dock-toggle-hide-chart-btn')
-    expect(dockNormalHtml).toContain('Ẩn đồ thị · Full bảng')
+    expect(dockNormalHtml).toContain('dock-maximize-toggle-btn')
+    expect(dockNormalHtml).not.toContain('dock-toggle-hide-chart-btn')
+    expect(dockNormalHtml).toContain('Phóng to toàn khung bảng phân tích')
 
     const dockFullHtml = renderSsrWithStorePatch(React.createElement(BottomTradingDock), {
       uiMode: 'pro',
       bottomDockOpen: true,
+      bottomDockMaximized: true,
       bottomDockFullTableMode: true,
     })
-    expect(dockFullHtml).toContain('Hiện lại Đồ thị')
+    expect(dockFullHtml).toContain('Thu về khung chia đôi cùng đồ thị')
 
     const prevFull = useWorkspaceStore.getState().bottomDockFullTableMode
     try {

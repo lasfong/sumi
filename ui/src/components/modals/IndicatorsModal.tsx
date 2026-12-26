@@ -340,6 +340,7 @@ export const IndicatorsModal: React.FC = () => {
                 >
                   <div className="flex items-center justify-between gap-1">
                     <div className="min-w-0 flex items-center gap-1.5">
+                      {/* unslop-anything-ignore status-dot */}
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: lineColor }}

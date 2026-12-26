@@ -6,13 +6,13 @@ import {
   ClipboardList,
   Compass,
   LogIn,
+  Maximize2,
   Pin,
   Plus,
   Radar,
   RefreshCw,
   Send,
   ShieldCheck,
-  Sparkles,
   Star,
   Swords,
   Target,
@@ -273,6 +273,7 @@ export const CompanionHomePanel: React.FC = () => {
   const deleteSymbolPlanNote = useWorkspaceStore((s) => s.deleteSymbolPlanNote)
   const submitQuickAskToSumiAgent = useWorkspaceStore((s) => s.submitQuickAskToSumiAgent)
   const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
+  const toggleSumiAgentFullscreen = useWorkspaceStore((s) => s.toggleSumiAgentFullscreen)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const [reminderInput, setReminderInput] = useState<string>('')
@@ -2406,7 +2407,7 @@ export const CompanionHomePanel: React.FC = () => {
                       {
                         key: 'qmv' as OpportunitiesSubTab,
                         testId: 'opportunities-subtab-qmv',
-                        icon: Sparkles,
+                        icon: Target,
                         label: `🎯 Cơ Hội QMV${qmvCandidates.length > 0 ? ` (${qmvCandidates.length})` : ''}`,
                       },
                     ] as const
@@ -2967,20 +2968,32 @@ export const CompanionHomePanel: React.FC = () => {
               <span>Gửi</span>
             </button>
           ) : (
-            <button
-              type="button"
-              data-testid="companion-quick-ask-open-chat"
-              onClick={toggleSumiAgentDrawer}
-              className="h-[28px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
-              style={{
-                backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
-                borderColor: 'rgba(41, 98, 255, 0.45)',
-                color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
-              }}
-              title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
-            >
-              {sumiAgentOpen ? 'Thu gọn' : `Chat ${formatShortcut('J', { mod: true })}`}
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="companion-quick-ask-open-chat"
+                onClick={toggleSumiAgentDrawer}
+                className="h-[28px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+                style={{
+                  backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+                  borderColor: 'rgba(41, 98, 255, 0.45)',
+                  color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
+                }}
+                title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+              >
+                {sumiAgentOpen ? 'Thu gọn' : `Chat ${formatShortcut('J', { mod: true })}`}
+              </button>
+              <button
+                type="button"
+                data-testid="companion-quick-ask-fullscreen-btn"
+                aria-label="Mở Sumi AI Toàn màn hình"
+                onClick={toggleSumiAgentFullscreen}
+                className="tv-icon-btn w-[28px] h-[28px] shrink-0"
+                title={`Mở không gian Chat Sumi AI Toàn màn hình 100% (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
         </form>
       </div>
@@ -3063,9 +3076,9 @@ export const CompanionHomePanel: React.FC = () => {
                 border: '1px solid #089981',
                 color: 'var(--tv-text-primary)',
               }}
-              title={`Mở lại khung Đồng Hành Hàng Ngày (${formatShortcut('Z', { alt: true })})`}
+              title={`Thoát Zen Chart và mở lại cột Hôm Nay (${formatShortcut('Z', { alt: true })})`}
             >
-              <span>🧭 Mở khung Đồng Hành ({formatShortcut('Z', { alt: true })})</span>
+              <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
             </button>
           )}
           <KLineViewport

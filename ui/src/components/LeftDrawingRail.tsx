@@ -176,7 +176,12 @@ export const LeftDrawingRail: React.FC = () => {
       >
         <Magnet className="w-4 h-4" />
         {magnetMode === 'strong_magnet' && (
-          <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[#2962FF]" />
+          <span
+            aria-hidden="true"
+            className="absolute -top-0.5 right-0.5 text-[11px] font-extrabold leading-none text-[#2962FF]"
+          >
+            +
+          </span>
         )}
       </button>
 

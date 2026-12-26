@@ -20,6 +20,7 @@ export type BottomDockTab =
   | 'autonomous'
 
 export type UiMode = 'companion' | 'pro' | 'lab'
+export type SumiAgentViewMode = 'drawer' | 'fullscreen'
 export type LabToolKey =
   | 'dojo_t2'
   | 'arena'
@@ -2942,6 +2943,7 @@ export interface AgentChatTurnInputDto {
   model?: string | null
   thoughtLevel?: string | null
   preferLiveAcp?: boolean
+  sessionKey?: string | null
 }
 
 export interface AgentChatTurnResponseDto {
@@ -3590,6 +3592,18 @@ export interface CompanionChatMessageDto {
   agentActionChips?: AgentActionChipDto[]
   referencedSkills: string[]
   createdAtMs: number
+}
+
+export interface CompanionChatSessionSummaryDto {
+  sessionKey: string
+  title: string
+  lastSymbolContext: string | null
+  lastTradingDate: string | null
+  previewSnippet: string
+  messageCount: number
+  pinned: boolean
+  createdAtMs: number
+  updatedAtMs: number
 }
 
 export interface CompanionRenderedChatItem {

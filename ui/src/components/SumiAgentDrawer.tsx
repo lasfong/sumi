@@ -1,30 +1,40 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen,
   Bot,
   Brain,
+  Check,
   CheckCircle2,
-  Lightbulb,
+  ChevronDown,
+  History,
   Maximize2,
   Minimize2,
   Minus,
+  PanelLeft,
+  Pencil,
   Pin,
+  Plus,
   RotateCcw,
+  Search,
   Send,
   Settings,
   ShieldAlert,
+  Trash2,
+  X,
   XCircle,
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
 import { DEFAULT_SUMI_AGENT_WIDTH, useWorkspaceStore } from '../store/workspaceStore'
 import { SUMI_WORKSTATION_VERSION, formatShortcut } from '../utils/platform'
+import { matchesViQuery } from '../utils/vnMarket'
 import type {
   AgentActionChipDto,
   AgentChatTurnResponseDto,
   AgentSkillLabSnapshotDto,
   AutonomousDojoSparringReportDto,
   CompanionActionChipDto,
+  CompanionChatSessionSummaryDto,
   CompanionRenderedChatItem,
   BottomDockTab,
   HumanVsAgentArenaReportDto,
@@ -120,7 +130,10 @@ function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[
   return nodes
 }
 
-export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => {
+export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boolean }> = ({
+  text,
+  fullscreen = false,
+}) => {
   const lines = text.split(/\r?\n/)
   const elements: React.ReactNode[] = []
   let bulletBuffer: string[] = []
@@ -130,7 +143,7 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
     elements.push(
       <ul key={`ul_${idx}`} className="list-disc pl-4 my-1 space-y-0.5">
         {bulletBuffer.map((b, bi) => (
-          <li key={`li_${idx}_${bi}`} className="leading-snug">
+          <li key={`li_${idx}_${bi}`} className={fullscreen ? 'leading-relaxed' : 'leading-snug'}>
             {renderInlineMarkdown(b, `li_${idx}_${bi}`)}
           </li>
         ))}
@@ -153,7 +166,11 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
     if (trimmed.startsWith('#### ')) {
       flushBullets(i)
       elements.push(
-        <h5 key={`h4_${i}`} className="font-bold text-[11px] mt-1.5 mb-0.5" style={{ color: 'var(--tv-cyan-text)' }}>
+        <h5
+          key={`h4_${i}`}
+          className={`font-bold ${fullscreen ? 'text-[13px]' : 'text-[11px]'} mt-1.5 mb-0.5`}
+          style={{ color: 'var(--tv-cyan-text)' }}
+        >
           {renderInlineMarkdown(trimmed.slice(5), `h4_${i}`)}
         </h5>,
       )
@@ -162,7 +179,10 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
     if (trimmed.startsWith('### ')) {
       flushBullets(i)
       elements.push(
-        <h4 key={`h3_${i}`} className="font-extrabold text-[11.5px] mt-1 mb-0.5">
+        <h4
+          key={`h3_${i}`}
+          className={`font-extrabold ${fullscreen ? 'text-[14px]' : 'text-[11.5px]'} mt-1.5 mb-0.5`}
+        >
           {renderInlineMarkdown(trimmed.slice(4), `h3_${i}`)}
         </h4>,
       )
@@ -172,7 +192,10 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
       flushBullets(i)
       const content = trimmed.replace(/^#{1,2}\s+/, '')
       elements.push(
-        <h3 key={`h2_${i}`} className="font-extrabold text-[12px] mt-1 mb-0.5">
+        <h3
+          key={`h2_${i}`}
+          className={`font-extrabold ${fullscreen ? 'text-[15px]' : 'text-[12px]'} mt-1.5 mb-0.5`}
+        >
           {renderInlineMarkdown(content, `h2_${i}`)}
         </h3>,
       )
@@ -183,7 +206,7 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
       elements.push(
         <blockquote
           key={`bq_${i}`}
-          className="pl-2.5 py-1 my-1 rounded-r text-[11px] leading-snug"
+          className={`pl-3 py-1.5 my-1.5 rounded-r ${fullscreen ? 'text-[12.5px] leading-relaxed' : 'text-[11px] leading-snug'}`}
           style={{
             borderLeft: '2.5px solid var(--tv-warn-text)',
             backgroundColor: 'rgba(251, 192, 45, 0.08)',
@@ -200,14 +223,24 @@ export const FormattedAgentMarkdown: React.FC<{ text: string }> = ({ text }) => 
     }
     flushBullets(i)
     elements.push(
-      <p key={`p_${i}`} className="m-0 leading-snug">
+      <p key={`p_${i}`} className={`m-0 ${fullscreen ? 'leading-relaxed' : 'leading-snug'}`}>
         {renderInlineMarkdown(trimmed, `p_${i}`)}
       </p>,
     )
   })
   flushBullets(lines.length)
 
-  return <div className="space-y-1 text-[11px] leading-relaxed">{elements}</div>
+  return (
+    <div
+      className={
+        fullscreen
+          ? 'space-y-1.5 text-[13px] leading-relaxed'
+          : 'space-y-1 text-[11px] leading-relaxed'
+      }
+    >
+      {elements}
+    </div>
+  )
 }
 
 export const SumiAgentDrawer: React.FC<{
@@ -218,6 +251,10 @@ export const SumiAgentDrawer: React.FC<{
   const drawerOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const open = isEmbedded || drawerOpen
   const width = useWorkspaceStore((s) => s.sumiAgentWidth)
+  const sumiAgentViewMode = useWorkspaceStore((s) => s.sumiAgentViewMode)
+  const sumiAgentOnboardingOpen = useWorkspaceStore((s) => s.sumiAgentOnboardingOpen)
+  const activeSessionKey = useWorkspaceStore((s) => s.activeCompanionSessionKey)
+  const companionSessions = useWorkspaceStore((s) => s.companionSessions)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
@@ -230,9 +267,11 @@ export const SumiAgentDrawer: React.FC<{
 
   const setSumiAgentOpen = useWorkspaceStore((s) => s.setSumiAgentOpen)
   const setSumiAgentWidth = useWorkspaceStore((s) => s.setSumiAgentWidth)
-  const toggleSumiAgentWideReader = useWorkspaceStore((s) => s.toggleSumiAgentWideReader)
-  const sumiAgentPreWideWidth = useWorkspaceStore((s) => s.sumiAgentPreWideWidth)
-  const companionPreset = useWorkspaceStore((s) => s.companionPreset)
+  const setSumiAgentViewMode = useWorkspaceStore((s) => s.setSumiAgentViewMode)
+  const toggleSumiAgentFullscreen = useWorkspaceStore((s) => s.toggleSumiAgentFullscreen)
+  const setSumiAgentOnboardingOpen = useWorkspaceStore((s) => s.setSumiAgentOnboardingOpen)
+  const setActiveCompanionSessionKey = useWorkspaceStore((s) => s.setActiveCompanionSessionKey)
+  const setCompanionSessions = useWorkspaceStore((s) => s.setCompanionSessions)
   const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
   const openLabTool = useWorkspaceStore((s) => s.openLabTool)
@@ -283,6 +322,7 @@ export const SumiAgentDrawer: React.FC<{
   const [promptInput, setPromptInput] = useState<string>('')
   const [chatBusy, setChatBusy] = useState<boolean>(false)
   const [activeTurnBlind, setActiveTurnBlind] = useState<boolean | null>(null)
+  const [activeTurnSessionKey, setActiveTurnSessionKey] = useState<string | null>(null)
   const [liveStreamText, setLiveStreamText] = useState<string>('')
   const [liveStreamThought, setLiveStreamThought] = useState<string>('')
   const [liveStreamTools, setLiveStreamTools] = useState<string[]>([])
@@ -292,13 +332,23 @@ export const SumiAgentDrawer: React.FC<{
   const sendPromptRef = useRef<((customText?: string) => Promise<void>) | null>(null)
   const [blindMessages, setBlindMessages] = useState<CompanionRenderedChatItem[]>([])
   const messages = isBlindMasked ? blindMessages : companionMessages
+  const onboardingPanelRef = useRef<HTMLDivElement | null>(null)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const runtimePopoverWrapRef = useRef<HTMLDivElement | null>(null)
   const [runtimePopoverOpen, setRuntimePopoverOpen] = useState<boolean>(false)
   const runtimePopoverOpenRef = useRef<boolean>(false)
   runtimePopoverOpenRef.current = runtimePopoverOpen
-  const [showQuickPrompts, setShowQuickPrompts] = useState<boolean>(false)
+  const historyPopoverWrapRef = useRef<HTMLDivElement | null>(null)
+  const [historyPopoverOpen, setHistoryPopoverOpen] = useState<boolean>(false)
+  const historyPopoverOpenRef = useRef<boolean>(false)
+  historyPopoverOpenRef.current = historyPopoverOpen
+  const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('')
+  const [renamingSessionKey, setRenamingSessionKey] = useState<string | null>(null)
+  const [renameDraftTitle, setRenameDraftTitle] = useState<string>('')
+  const [confirmDeleteSessionKey, setConfirmDeleteSessionKey] = useState<string | null>(null)
+  const [emptySessionDismissedKey, setEmptySessionDismissedKey] = useState<string | null>(null)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false)
   const [draggingDrawerEdge, setDraggingDrawerEdge] = useState<boolean>(false)
   const drawerDragRef = useRef<{ startX: number; startWidth: number }>({
     startX: 0,
@@ -333,20 +383,51 @@ export const SumiAgentDrawer: React.FC<{
 
   const blindAliasKey = isBlindMasked ? (replay?.blindDrill?.aliasCode ?? 'BLIND') : null
 
+  const refreshSessionsList = useCallback(() => {
+    if (isBlindMasked) {
+      setCompanionSessions([])
+      return
+    }
+    void api
+      .agentListCompanionChatSessions(60)
+      .then((list) => {
+        if (Array.isArray(list)) {
+          setCompanionSessions(list)
+        }
+      })
+      .catch(() => {})
+  }, [isBlindMasked, setCompanionSessions])
+
   useEffect(() => {
     if (blindAliasKey) {
       setBlindMessages([])
+      setHistoryPopoverOpen(false)
+      setConfirmDeleteSessionKey(null)
+      setRenamingSessionKey(null)
     }
   }, [blindAliasKey])
 
   useEffect(() => {
     if (!open || isBlindMasked) return
+    refreshSessionsList()
+  }, [open, isBlindMasked, chatHydrationNonce, refreshSessionsList])
+
+  useEffect(() => {
+    if (!open || isBlindMasked) return
     let cancelled = false
     const reqEpoch = companionChatHydrationEpoch
+    const reqSessionKey = activeSessionKey
     void api
-      .agentListCompanionChat(120)
+      .agentListCompanionChat(120, reqSessionKey)
       .then((rows) => {
-        if (cancelled || !rows || reqEpoch !== companionChatHydrationEpoch) return
+        if (
+          cancelled ||
+          !rows ||
+          reqEpoch !== companionChatHydrationEpoch ||
+          useWorkspaceStore.getState().activeCompanionSessionKey !== reqSessionKey
+        ) {
+          return
+        }
         setCompanionMessages((prev) => {
           if (rows.length === 0) {
             return prev.filter((m) => m.id.startsWith('pending_'))
@@ -389,7 +470,7 @@ export const SumiAgentDrawer: React.FC<{
     return () => {
       cancelled = true
     }
-  }, [open, isBlindMasked, uiMode, chatHydrationNonce, setCompanionMessages])
+  }, [open, isBlindMasked, activeSessionKey, uiMode, chatHydrationNonce, setCompanionMessages])
 
   useEffect(() => {
     if (!open) return
@@ -425,6 +506,13 @@ export const SumiAgentDrawer: React.FC<{
         if (activeTurnBlindRef.current !== isBlindMasked) return
         if (isBlindMasked && !ev.sessionKey.startsWith('blind:')) return
         if (!isBlindMasked && ev.sessionKey.startsWith('blind:')) return
+        if (
+          !isBlindMasked &&
+          activeTurnSessionKeyRef.current &&
+          ev.sessionKey !== activeTurnSessionKeyRef.current
+        ) {
+          return
+        }
         if (ev.kind === 'message_chunk' && ev.text) {
           setLiveStreamText((prev) => prev + ev.text)
         } else if (ev.kind === 'thought' && ev.text) {
@@ -454,7 +542,7 @@ export const SumiAgentDrawer: React.FC<{
     if (!open) return
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape' || ev.defaultPrevented) return
-      if (runtimePopoverOpenRef.current) return
+      if (runtimePopoverOpenRef.current || historyPopoverOpenRef.current) return
       if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return
       const st = useWorkspaceStore.getState()
       if (
@@ -546,6 +634,77 @@ export const SumiAgentDrawer: React.FC<{
   }, [runtimePopoverOpen])
 
   useEffect(() => {
+    if (!historyPopoverOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        historyPopoverWrapRef.current &&
+        !historyPopoverWrapRef.current.contains(e.target as Node)
+      ) {
+        setHistoryPopoverOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setHistoryPopoverOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [historyPopoverOpen])
+
+  const displaySessions = useMemo<CompanionChatSessionSummaryDto[]>(() => {
+    if (isBlindMasked) return []
+    const base = [...companionSessions]
+    if (!base.some((s) => s.sessionKey === activeSessionKey)) {
+      base.unshift({
+        sessionKey: activeSessionKey,
+        title:
+          activeSessionKey === 'copilot:daily_companion'
+            ? 'Phiên đồng hành chính'
+            : 'Cuộc trò chuyện mới',
+        lastSymbolContext: null,
+        lastTradingDate: null,
+        previewSnippet: '',
+        messageCount: companionMessages.length,
+        pinned: false,
+        createdAtMs: 0,
+        updatedAtMs: 0,
+      })
+    }
+    const q = sessionSearchQuery.trim()
+    if (!q) return base
+    return base.filter((s) =>
+      matchesViQuery(q, s.title, s.previewSnippet, s.lastSymbolContext ?? ''),
+    )
+  }, [isBlindMasked, companionSessions, activeSessionKey, companionMessages.length, sessionSearchQuery])
+
+  const activeSessionSummary = useMemo(
+    () =>
+      companionSessions.find((s) => s.sessionKey === activeSessionKey) ?? {
+        sessionKey: activeSessionKey,
+        title:
+          activeSessionKey === 'copilot:daily_companion'
+            ? 'Phiên đồng hành chính'
+            : 'Cuộc trò chuyện mới',
+        lastSymbolContext: null,
+        lastTradingDate: null,
+        previewSnippet: '',
+        messageCount: companionMessages.length,
+        pinned: false,
+        createdAtMs: 0,
+        updatedAtMs: 0,
+      },
+    [companionSessions, activeSessionKey, companionMessages.length],
+  )
+
+  useEffect(() => {
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
@@ -569,15 +728,106 @@ export const SumiAgentDrawer: React.FC<{
     })
   }, [open, isEmbedded, pendingAgentQuickPrompt, consumePendingAgentQuickPrompt])
 
+  useEffect(() => {
+    if (!open || !sumiAgentOnboardingOpen) return
+    setEmptySessionDismissedKey(null)
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        onboardingPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      })
+    }
+  }, [open, sumiAgentOnboardingOpen])
+
   if (!open) return null
+
+  const selectSession = (targetSessionKey: string) => {
+    if (isBlindMasked || chatBusy) return
+    setHistoryPopoverOpen(false)
+    setConfirmDeleteSessionKey(null)
+    setRenamingSessionKey(null)
+    setEmptySessionDismissedKey(null)
+    if (targetSessionKey === activeSessionKey) {
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+      return
+    }
+    bumpCompanionChatHydrationEpoch()
+    setCompanionMessages([])
+    setActiveCompanionSessionKey(targetSessionKey)
+  }
+
+  const handleCreateNewSession = async () => {
+    if (isBlindMasked || chatBusy) return
+    try {
+      bumpCompanionChatHydrationEpoch()
+      const created = await api.agentCreateCompanionChatSession(null)
+      setCompanionMessages([])
+      setEmptySessionDismissedKey(null)
+      setActiveCompanionSessionKey(created.sessionKey)
+      setCompanionSessions([
+        created,
+        ...companionSessions.filter((s) => s.sessionKey !== created.sessionKey),
+      ])
+      setHistoryPopoverOpen(false)
+      setConfirmDeleteSessionKey(null)
+      setRenamingSessionKey(null)
+      setSumiAgentOnboardingOpen(true)
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+    } catch (err) {
+      pushToast('error', `Không thể tạo phiên mới: ${String(err)}`)
+    }
+  }
+
+  const handleCommitRenameSession = async (sessionKey: string) => {
+    const clean = renameDraftTitle.trim()
+    if (!clean) {
+      setRenamingSessionKey(null)
+      return
+    }
+    try {
+      const updated = await api.agentRenameCompanionChatSession(sessionKey, clean)
+      setCompanionSessions(
+        companionSessions.some((s) => s.sessionKey === sessionKey)
+          ? companionSessions.map((s) => (s.sessionKey === sessionKey ? updated : s))
+          : [updated, ...companionSessions],
+      )
+      setRenamingSessionKey(null)
+    } catch (err) {
+      pushToast('error', `Không thể đổi tên phiên: ${String(err)}`)
+    }
+  }
+
+  const handleDeleteSession = async (sessionKey: string) => {
+    if (isBlindMasked || chatBusy) return
+    try {
+      bumpCompanionChatHydrationEpoch()
+      await api.agentClearCompanionChat(sessionKey)
+      const freshList = await api
+        .agentListCompanionChatSessions(60)
+        .catch(() => companionSessions.filter((s) => s.sessionKey !== sessionKey))
+      setCompanionSessions(freshList)
+      setConfirmDeleteSessionKey(null)
+      if (sessionKey === activeSessionKey) {
+        const nextKey = freshList[0]?.sessionKey ?? 'copilot:daily_companion'
+        setCompanionMessages([])
+        setActiveCompanionSessionKey(nextKey)
+      }
+    } catch (err) {
+      pushToast('error', `Không thể xóa phiên: ${String(err)}`)
+    }
+  }
 
   const sendPrompt = async (customText?: string) => {
     const q = (customText ?? promptInput).trim()
     if (!q || chatBusy) return
     if (!customText) setPromptInput('')
-    setShowQuickPrompts(false)
+    setSumiAgentOnboardingOpen(false)
 
     const sendInBlind = isBlindMasked
+    const turnSessionKey = sendInBlind ? null : activeSessionKey
     const appendMsg = sendInBlind ? setBlindMessages : setCompanionMessages
     const tempUserId = `pending_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
     const userMsg: CompanionRenderedChatItem = {
@@ -591,8 +841,9 @@ export const SumiAgentDrawer: React.FC<{
     setLiveStreamThought('')
     setLiveStreamTools([])
     activeTurnBlindRef.current = sendInBlind
-    activeTurnSessionKeyRef.current = sendInBlind ? null : 'copilot:daily_companion'
+    activeTurnSessionKeyRef.current = turnSessionKey
     setActiveTurnBlind(sendInBlind)
+    setActiveTurnSessionKey(turnSessionKey)
     chatBusyRef.current = true
     setChatBusy(true)
 
@@ -605,6 +856,7 @@ export const SumiAgentDrawer: React.FC<{
         model: selectedModel,
         thoughtLevel,
         preferLiveAcp,
+        sessionKey: turnSessionKey,
       })
       const resolvedSymbolCtx = sendInBlind
         ? null
@@ -625,16 +877,21 @@ export const SumiAgentDrawer: React.FC<{
           acpErrorNote: res.acpErrorNote,
         },
       }
-      appendMsg((prev) => {
-        const updated = prev
-          .filter((m) => m.id !== finalAssistantId && (m.id === tempUserId || m.id !== finalUserId))
-          .map((m) =>
-            m.id === tempUserId
-              ? { ...m, id: finalUserId, symbolContext: resolvedSymbolCtx }
-              : m,
-          )
-        return [...updated, assistantItem]
-      })
+      if (sendInBlind || useWorkspaceStore.getState().activeCompanionSessionKey === turnSessionKey) {
+        appendMsg((prev) => {
+          const updated = prev
+            .filter((m) => m.id !== finalAssistantId && (m.id === tempUserId || m.id !== finalUserId))
+            .map((m) =>
+              m.id === tempUserId
+                ? { ...m, id: finalUserId, symbolContext: resolvedSymbolCtx }
+                : m,
+            )
+          return [...updated, assistantItem]
+        })
+      }
+      if (!sendInBlind) {
+        refreshSessionsList()
+      }
       if (res.intentCode === 'routine_and_reminder') {
         void refreshCompanionData(false)
       }
@@ -645,6 +902,7 @@ export const SumiAgentDrawer: React.FC<{
       activeTurnBlindRef.current = null
       activeTurnSessionKeyRef.current = null
       setActiveTurnBlind(null)
+      setActiveTurnSessionKey(null)
       setChatBusy(false)
       setLiveStreamText('')
       setLiveStreamThought('')
@@ -839,6 +1097,9 @@ export const SumiAgentDrawer: React.FC<{
           )
         }
         bumpDrawingsVersion()
+        if (!isEmbedded && sumiAgentViewMode === 'fullscreen') {
+          setSumiAgentViewMode('drawer')
+        }
         pushToast(
           'success',
           isDefensiveVeto
@@ -911,7 +1172,7 @@ export const SumiAgentDrawer: React.FC<{
           trades: bt.trades,
         })
         setAgentBacktestSync(preset, bt)
-        setBottomDockTab('strategy')
+        openLabTool('wfo')
         pushToast(
           'success',
           `Backtest ${chip.playbookId} (${bt.ticker}): Lãi ${bt.tearsheet.total_return_pct.toFixed(1)}% · Win ${bt.tearsheet.win_rate_pct.toFixed(1)}%`,
@@ -1016,37 +1277,276 @@ export const SumiAgentDrawer: React.FC<{
 
   const isLiveAcpActive =
     preferLiveAcp && status?.agyProbe.status === 'available' && !isOfflineNow
-  const isWideActive = embeddedInCompanion
-    ? companionPreset === 'focus_ai'
-    : sumiAgentPreWideWidth !== null
+  const isFullscreen = !isEmbedded && sumiAgentViewMode === 'fullscreen'
+  const showOnboardingPanel =
+    !isBlindMasked &&
+    (sumiAgentOnboardingOpen ||
+      (messages.length === 0 && emptySessionDismissedKey !== activeSessionKey))
   const maxDrawerW =
     typeof window !== 'undefined' && window.innerWidth > 0
       ? Math.max(300, Math.min(760, Math.round(window.innerWidth * 0.6)))
       : 760
 
+  const onboardingGuideCards = [
+    {
+      testId: 'sumi-ai-guide-card-routine',
+      label: '🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay',
+    },
+    {
+      testId: 'sumi-ai-guide-card-screener',
+      label: '📈 Cách lọc cổ phiếu chuẩn QMV, đọc RRG & phóng full bảng Phân Tích',
+    },
+    {
+      testId: 'sumi-ai-guide-card-plan',
+      label: '📌 Cách ghim Kế hoạch lên Biểu đồ & dùng Lập Lệnh kiểm tra lỗi cũ',
+    },
+    {
+      testId: 'sumi-ai-guide-card-dojo',
+      label: '🧪 Cách luyện tập mù Dojo, xem lại 141 Chiến dịch & Sao lưu dữ liệu',
+    },
+  ] as const
+
+  const tacticalCards = [
+    {
+      testId: 'sumi-ai-tactical-card-plan',
+      label: '📋 Kế hoạch hành động hôm nay của tôi là gì? (Trần Hộp số vốn)',
+    },
+    {
+      testId: 'sumi-ai-tactical-card-portfolio',
+      label: '💼 Thứ tự ưu tiên xử lý các mã đang cầm trong Danh mục thật',
+    },
+    {
+      testId: 'sumi-ai-tactical-card-guard',
+      label: `🔍 Kiểm tra mã ${displayTicker} xem có phạm lỗi lịch sử M01..M10 nếu mua/giữ không`,
+    },
+  ] as const
+
+  const renderSessionListEntries = () => {
+    if (isBlindMasked) {
+      return (
+        <div
+          data-testid="sumi-ai-blind-session-guard"
+          className="p-2.5 rounded text-[11px] leading-relaxed"
+          style={{
+            backgroundColor: 'rgba(251, 192, 45, 0.12)',
+            border: '1px solid rgba(180, 83, 9, 0.45)',
+            color: 'var(--tv-warn-text)',
+          }}
+        >
+          🔒 <strong>Đang thi mù Dojo</strong> — Lịch sử các phiên trò chuyện tiền thật đang được
+          ẩn bảo mật 100% để chống lộ đề.
+        </div>
+      )
+    }
+    if (displaySessions.length === 0) {
+      return (
+        <div className="text-[11px] py-3 text-center" style={{ color: 'var(--tv-text-secondary)' }}>
+          Không tìm thấy phiên hội thoại khớp từ khóa.
+        </div>
+      )
+    }
+    return displaySessions.map((sess) => {
+      const isActive = sess.sessionKey === activeSessionKey
+      const isRenaming = renamingSessionKey === sess.sessionKey
+      const isConfirmingDelete = confirmDeleteSessionKey === sess.sessionKey
+      const shortSym = sess.lastSymbolContext
+        ? sess.lastSymbolContext.includes(':')
+          ? sess.lastSymbolContext.split(':')[1]
+          : sess.lastSymbolContext
+        : null
+      return (
+        <div
+          key={sess.sessionKey}
+          data-testid={`sumi-ai-session-item-${sess.sessionKey}`}
+          className="rounded p-1.5 space-y-1"
+          style={{
+            backgroundColor: isActive ? 'var(--tv-accent-soft)' : 'transparent',
+            border: `1px solid ${isActive ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
+          }}
+        >
+          {isRenaming ? (
+            <form
+              className="flex items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleCommitRenameSession(sess.sessionKey)
+              }}
+            >
+              <input
+                type="text"
+                data-testid={`sumi-ai-rename-input-${sess.sessionKey}`}
+                aria-label="Tên phiên hội thoại"
+                autoFocus
+                value={renameDraftTitle}
+                onChange={(e) => setRenameDraftTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setRenamingSessionKey(null)
+                  }
+                }}
+                className="flex-1 min-w-0 px-1.5 py-0.5 rounded text-[11px]"
+                style={{
+                  backgroundColor: 'var(--tv-bg-input)',
+                  color: 'var(--tv-text-primary)',
+                  border: '1px solid var(--tv-accent)',
+                }}
+              />
+              <button
+                type="submit"
+                aria-label="Lưu tên phiên"
+                className="tv-icon-btn !w-[24px] !h-[24px]"
+                title="Lưu tên mới"
+              >
+                <Check className="w-3 h-3" style={{ color: 'var(--tv-up-text)' }} />
+              </button>
+              <button
+                type="button"
+                aria-label="Hủy đổi tên"
+                onClick={() => setRenamingSessionKey(null)}
+                className="tv-icon-btn !w-[24px] !h-[24px]"
+                title="Hủy"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </form>
+          ) : (
+            <div className="flex items-start justify-between gap-1">
+              <button
+                type="button"
+                disabled={chatBusy}
+                onClick={() => selectSession(sess.sessionKey)}
+                title={sess.previewSnippet ? `${sess.title}\n${sess.previewSnippet}` : sess.title}
+                className="flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer disabled:opacity-60 space-y-0.5"
+                style={{ color: 'var(--tv-text-primary)' }}
+              >
+                <div className="text-[11.5px] font-semibold leading-snug truncate">
+                  {sess.title}
+                </div>
+                <div
+                  className="flex items-center gap-1 text-[11px] flex-wrap"
+                  style={{ color: 'var(--tv-text-secondary)' }}
+                >
+                  {shortSym && (
+                    <span
+                      className="px-1 rounded font-semibold"
+                      style={{
+                        backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                        color: 'var(--tv-accent-text)',
+                      }}
+                    >
+                      @{shortSym}
+                    </span>
+                  )}
+                  <span>{sess.messageCount} tin</span>
+                  {sess.lastTradingDate && <span>· {sess.lastTradingDate}</span>}
+                </div>
+              </button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid={`sumi-ai-rename-btn-${sess.sessionKey}`}
+                  aria-label={`Đổi tên phiên ${sess.title}`}
+                  title="Đổi tên phiên"
+                  disabled={chatBusy}
+                  onClick={() => {
+                    setConfirmDeleteSessionKey(null)
+                    setRenamingSessionKey(sess.sessionKey)
+                    setRenameDraftTitle(sess.title)
+                  }}
+                  className="tv-icon-btn !w-[24px] !h-[24px] disabled:opacity-50"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  data-testid={`sumi-ai-delete-btn-${sess.sessionKey}`}
+                  aria-label={`Xóa phiên ${sess.title}`}
+                  title="Xóa phiên này (có xác nhận an toàn)"
+                  disabled={chatBusy}
+                  onClick={() => {
+                    setRenamingSessionKey(null)
+                    setConfirmDeleteSessionKey(isConfirmingDelete ? null : sess.sessionKey)
+                  }}
+                  className="tv-icon-btn !w-[24px] !h-[24px] disabled:opacity-50"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isConfirmingDelete && (
+            <div
+              data-testid={`sumi-ai-confirm-delete-${sess.sessionKey}`}
+              className="flex items-center justify-between gap-1 pt-1 border-t text-[11px]"
+              style={{ borderColor: 'var(--tv-border)' }}
+            >
+              <span style={{ color: 'var(--tv-down-text)' }}>Xóa phiên này?</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid={`sumi-ai-confirm-delete-yes-${sess.sessionKey}`}
+                  onClick={() => void handleDeleteSession(sess.sessionKey)}
+                  className="px-1.5 py-0.5 rounded font-semibold bg-[#F23645] text-white border-0 cursor-pointer"
+                >
+                  Xóa
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSessionKey(null)}
+                  className="px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
+                  style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                >
+                  Hủy
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )
+    })
+  }
+
   return (
     <aside
+      data-testid="sumi-agent-workspace"
+      data-view-mode={isFullscreen ? 'fullscreen' : 'drawer'}
       aria-label={
         labModeSection === 'arena'
           ? 'Đối chiếu Lệnh thật vs Máy (So Găng)'
           : labModeSection === 'ai_skill_lab'
             ? 'Phòng Lab Huấn luyện AI (Tự Dojo & Skills WFO)'
-            : 'Trợ lý Hội thoại Sumi AI'
+            : isFullscreen
+              ? 'Không gian Trợ lý Hội thoại Sumi AI Toàn màn hình'
+              : 'Trợ lý Hội thoại Sumi AI'
       }
-      className={`relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
-        !isEmbedded && (compactSlideOver || uiMode !== 'pro')
-          ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
-          : ''
-      }`}
-      style={{
-        width: isEmbedded ? '100%' : `${width}px`,
-        maxWidth: !isEmbedded ? 'min(760px, 60vw)' : undefined,
-        backgroundColor: 'var(--tv-bg-panel)',
-        borderLeft: isEmbedded ? 'none' : '1px solid var(--tv-border)',
-      }}
+      className={
+        isFullscreen
+          ? 'absolute inset-0 z-40 flex flex-row w-full h-full overflow-hidden select-text'
+          : `relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
+              !isEmbedded && (compactSlideOver || uiMode !== 'pro')
+                ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
+                : ''
+            }`
+      }
+      style={
+        isFullscreen
+          ? {
+              width: '100%',
+              backgroundColor: 'var(--tv-bg-chart)',
+            }
+          : {
+              width: isEmbedded ? '100%' : `${width}px`,
+              maxWidth: !isEmbedded ? 'min(760px, 60vw)' : undefined,
+              backgroundColor: 'var(--tv-bg-panel)',
+              borderLeft: isEmbedded ? 'none' : '1px solid var(--tv-border)',
+            }
+      }
     >
-      {/* Left Resize Edge for Pro Mode (`300px .. min(760px, 60vw)`) */}
-      {!isEmbedded && (
+      {/* Left Resize Edge ONLY in Side Drawer Mode (`300px .. min(760px, 60vw)`) */}
+      {!isEmbedded && !isFullscreen && (
         <div
           data-testid="sumi-agent-resize-handle"
           role="separator"
@@ -1105,459 +1605,802 @@ export const SumiAgentDrawer: React.FC<{
         />
       )}
 
-      {/* Compact Top Bar (`32px`) */}
-      <div
-        data-testid="sumi-agent-topbar"
-        className="relative flex items-center justify-between gap-1 px-2.5 shrink-0"
-        style={{ height: 32, borderBottom: '1px solid var(--tv-border)' }}
-      >
-        <div className="flex items-center gap-1 min-w-0">
-          <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
-          <span className="text-[11.5px] font-bold truncate">
-            {labModeSection === 'arena'
-              ? 'So Găng Bạn vs. Sumi AI'
-              : labModeSection === 'ai_skill_lab'
-                ? 'Phòng Lab Huấn Luyện Sumi AI'
-                : `Sumi AI ${SUMI_WORKSTATION_VERSION}`}
-          </span>
-          <span
-            className="px-1.5 py-0 rounded text-[11px] font-semibold truncate"
-            style={{
-              backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
-              color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
-            }}
-          >
-            {isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker}·${activePane.interval}`}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          {/* Anchored Model / Thought / ACP Settings Popover */}
-          <div ref={runtimePopoverWrapRef} className="relative">
+      {/* 248px Left Session History & Onboarding Guide Sidebar (Full-Screen 100% Mode) */}
+      {isFullscreen && !sidebarCollapsed && (
+        <div
+          data-testid="sumi-ai-session-sidebar"
+          className="flex flex-col h-full shrink-0 overflow-hidden"
+          style={{
+            width: 248,
+            backgroundColor: 'var(--tv-bg-panel)',
+            borderRight: '1px solid var(--tv-border)',
+          }}
+        >
+          <div className="p-2.5 space-y-2 shrink-0" style={{ borderBottom: '1px solid var(--tv-border)' }}>
             <button
               type="button"
-              data-testid="sumi-agent-runtime-popover-btn"
-              aria-expanded={runtimePopoverOpen}
-              aria-label="Cấu hình Mô hình AI & Động cơ ACP"
+              data-testid="sumi-ai-new-session-btn"
+              disabled={isBlindMasked || chatBusy}
+              onClick={() => void handleCreateNewSession()}
+              className="w-full py-1.5 px-2.5 rounded text-[11.5px] font-bold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               title={
-                isLiveAcpActive
-                  ? isBlindMasked
-                    ? 'Đang chạy Blind Antigravity ACP (0% lộ mã) — Bấm chọn Model / Suy nghĩ'
-                    : `Đang chạy Live Antigravity ACP (${selectedModel}) — Bấm cấu hình`
-                  : 'Đang chạy Động cơ Định lượng Rust (<5ms Offline) — Bấm cấu hình Model / agy ACP'
+                isBlindMasked
+                  ? 'Đang thi mù Blind Dojo — hãy Lật mở đề trước khi tạo phiên mới'
+                  : 'Tạo cuộc trò chuyện mới mà vẫn giữ nguyên toàn bộ các phiên cũ'
               }
-              onClick={() => setRuntimePopoverOpen((v) => !v)}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
-              style={{
-                backgroundColor: isLiveAcpActive
-                  ? 'rgba(8, 153, 129, 0.16)'
-                  : 'rgba(251, 192, 45, 0.14)',
-                borderColor: isLiveAcpActive
-                  ? 'rgba(8, 153, 129, 0.45)'
-                  : 'color-mix(in srgb, var(--tv-warn-text) 45%, transparent)',
-                color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
-              }}
             >
-              <span>{isLiveAcpActive ? (isBlindMasked ? '🔒 Blind' : '🟢 ACP') : '🟡 Rust'}</span>
-              <Settings className="w-3 h-3 shrink-0" />
+              <Plus className="w-3.5 h-3.5" />
+              <span>Cuộc trò chuyện mới</span>
             </button>
 
-            {runtimePopoverOpen && (
-              <div
-                data-testid="sumi-agent-runtime-popover"
-                className="absolute right-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
-                style={{
-                  backgroundColor: 'var(--tv-bg-elevated)',
-                  border: '1px solid var(--tv-border)',
-                  color: 'var(--tv-text-primary)',
-                }}
-              >
-                <div className="flex items-center justify-between font-bold text-[11px]">
-                  <span>Động Cơ &amp; Mô Hình Sumi Agent</span>
-                  <span
-                    className="px-1.5 py-0.5 rounded text-[10.5px]"
-                    style={{
-                      backgroundColor: isLiveAcpActive
-                        ? 'rgba(8, 153, 129, 0.16)'
-                        : 'rgba(251, 192, 45, 0.16)',
-                      color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
-                    }}
+            {!isBlindMasked && (
+              <div className="relative flex items-center">
+                <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 opacity-60 pointer-events-none" />
+                <input
+                  type="text"
+                  data-testid="sumi-ai-session-search"
+                  aria-label="Tìm kiếm phiên hội thoại cũ"
+                  value={sessionSearchQuery}
+                  onChange={(e) => setSessionSearchQuery(e.target.value)}
+                  placeholder="Tìm phiên hội thoại cũ..."
+                  className="w-full pl-7 pr-6 py-1 rounded text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-input)',
+                    color: 'var(--tv-text-primary)',
+                    border: '1px solid var(--tv-border)',
+                  }}
+                />
+                {sessionSearchQuery && (
+                  <button
+                    type="button"
+                    aria-label="Xóa từ khóa tìm phiên"
+                    onClick={() => setSessionSearchQuery('')}
+                    className="absolute right-0.5 top-1/2 -translate-y-1/2 w-[24px] h-[24px] flex items-center justify-center bg-transparent border-0 cursor-pointer"
+                    style={{ color: 'var(--tv-text-secondary)' }}
                   >
-                    {isLiveAcpActive
-                      ? isBlindMasked
-                        ? '🟢 Blind ACP'
-                        : '🟢 Live ACP'
-                      : '🟡 Offline Rust <5ms'}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <label className="space-y-0.5">
-                    <span className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      Mô hình AI
-                    </span>
-                    <select
-                      aria-label="Chọn mô hình AI"
-                      value={selectedModel}
-                      onChange={(e) => setSelectedModel(e.target.value)}
-                      className="w-full px-1.5 py-1 rounded text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    >
-                      {(status?.catalog.models ?? [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]).map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-0.5">
-                    <span className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      Mức suy nghĩ
-                    </span>
-                    <select
-                      aria-label="Mức suy nghĩ"
-                      value={thoughtLevel}
-                      onChange={(e) => setThoughtLevel(e.target.value)}
-                      className="w-full px-1.5 py-1 rounded text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--tv-bg-input)',
-                        color: 'var(--tv-text-primary)',
-                        border: '1px solid var(--tv-border)',
-                      }}
-                    >
-                      {(status?.catalog.thoughtLevels ?? [{ value: 'high', name: 'High' }]).map((t) => (
-                        <option key={t.value} value={t.value}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-                <label className="flex items-center justify-between gap-2 pt-1 border-t cursor-pointer select-none" style={{ borderColor: 'var(--tv-border)' }}>
-                  <span>Ưu tiên kết nối Live `agy acp`</span>
-                  <input
-                    type="checkbox"
-                    checked={isLiveAcpActive}
-                    disabled={status?.agyProbe.status !== 'available' || isOfflineNow}
-                    onChange={(e) => {
-                      userToggledAcpRef.current = true
-                      setPreferLiveAcp(e.target.checked)
-                    }}
-                  />
-                </label>
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {effectiveTab === 'copilot' && messages.length > 0 && (
-            <button
-              type="button"
-              data-testid="sumi-agent-prompts-toggle"
-              aria-pressed={showQuickPrompts}
-              aria-label="Gợi ý câu hỏi nhanh"
-              title="Hiện / Ẩn gợi ý câu hỏi nhanh"
-              onClick={() => setShowQuickPrompts((v) => !v)}
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
-              style={{
-                borderColor: showQuickPrompts ? 'var(--tv-accent)' : 'var(--tv-border)',
-                color: showQuickPrompts ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-              }}
-            >
-              <Lightbulb className="w-3 h-3" />
-              <span className="hidden sm:inline">Gợi ý</span>
-            </button>
-          )}
+          <div className="px-2.5 pt-2 pb-1 text-[11px] font-bold uppercase tracking-wide shrink-0" style={{ color: 'var(--tv-text-secondary)' }}>
+            🕘 Lịch sử Session {!isBlindMasked ? `(${displaySessions.length})` : ''}
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto tv-scroll px-2.5 pb-2 space-y-1.5">
+            {renderSessionListEntries()}
+          </div>
 
-          {!labModeSection && (
+          {/* Pinned Bottom Guide & Onboarding Shortcuts */}
+          <div
+            className="p-2.5 space-y-1.5 shrink-0 text-[11px]"
+            style={{
+              backgroundColor: 'var(--tv-bg-elevated)',
+              borderTop: '1px solid var(--tv-border)',
+            }}
+          >
+            <div className="font-bold flex items-center gap-1" style={{ color: 'var(--tv-text-primary)' }}>
+              <BookOpen className="w-3.5 h-3.5 text-[#089981]" />
+              <span>📖 Cẩm Nang &amp; Hướng Dẫn Sumi</span>
+            </div>
             <button
               type="button"
-              data-testid="sumi-agent-wide-toggle"
-              aria-pressed={isWideActive}
-              aria-label={isWideActive ? 'Thu gọn khung đọc AI' : 'Đọc rộng khung AI'}
-              title={`${isWideActive ? 'Khôi phục bề rộng khung AI' : 'Mở rộng khung đọc AI'} (${formatShortcut('C', { alt: true })})`}
-              onClick={() =>
-                embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentWideReader()
-              }
-              className="tv-icon-btn w-6 h-6"
-              data-active={isWideActive}
-            >
-              {isWideActive ? (
-                <Minimize2 className="w-3 h-3" />
-              ) : (
-                <Maximize2 className="w-3 h-3" />
-              )}
-            </button>
-          )}
-
-          {!labModeSection && companionMessages.length > 0 && !isBlindMasked && (
-            <button
-              type="button"
+              disabled={chatBusy || isBlindMasked}
               onClick={() => {
-                bumpCompanionChatHydrationEpoch()
-                void api.agentClearCompanionChat().then(() => setCompanionMessages([]))
+                setSumiAgentOnboardingOpen(true)
+                setEmptySessionDismissedKey(null)
               }}
-              className="text-[11px] px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
-              style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
-              title="Làm mới lịch sử trò chuyện"
+              className="w-full text-left px-2 py-1 rounded border cursor-pointer text-[11px] font-semibold disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--tv-bg-panel)',
+                borderColor: 'var(--tv-border)',
+                color: 'var(--tv-accent-text)',
+              }}
             >
-              Xóa
+              🧭 Mở 4 Thẻ Hướng Dẫn Tương Tác
             </button>
-          )}
-          {!isEmbedded && (
             <button
               type="button"
-              data-testid="sumi-agent-collapse-btn"
-              aria-label="Thu gọn hộp chat Sumi AI"
-              onClick={() => setSumiAgentOpen(false)}
-              className="tv-icon-btn w-6 h-6"
-              title={`Thu gọn hộp chat Sumi AI (Esc / ${formatShortcut('J', { mod: true })})`}
+              onClick={() => setHelpGuideModalOpen(true, 'guide_01')}
+              className="w-full text-left px-2 py-1 rounded border cursor-pointer text-[11px] font-semibold"
+              style={{
+                backgroundColor: 'var(--tv-bg-panel)',
+                borderColor: 'var(--tv-border)',
+                color: 'var(--tv-text-primary)',
+              }}
             >
-              <Minus className="w-3.5 h-3.5" />
+              📚 Đọc Sách Cẩm Nang 5 Tập (F1)
             </button>
-          )}
-        </div>
-      </div>
-
-      {/* Sub-Tabs ONLY inside Lab Workspace (`ai_skill_lab`) — 0% R&D Tab Clutter in `🧭 Hôm Nay` & `📈 Phân Tích`! */}
-      {labModeSection === 'ai_skill_lab' && (
-        <div
-          role="tablist"
-          aria-label="Phân khu Phòng Lab Huấn Luyện AI"
-          data-testid="lab-ai-skill-subtabs"
-          className="grid grid-cols-2 gap-1 px-2.5 items-center text-[11px] font-semibold shrink-0"
-          style={{ height: 30, borderBottom: '1px solid var(--tv-border)' }}
-        >
-          {(
-            [
-              {
-                key: 'skills' as const,
-                label: '🧬 Cổng Phong Thần Skills WFO & SHA-256 Ledger',
-                icon: BookOpen,
-              },
-              {
-                key: 'dojo' as const,
-                label: '🧠 Tự Luyện Tập Mù Nhân Quả (Tự Dojo)',
-                icon: Brain,
-              },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon
-            const active = effectiveTab === item.key
-            return (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setTab(item.key)}
-                className="flex items-center justify-center gap-1 h-[24px] px-2 rounded border cursor-pointer whitespace-nowrap"
-                style={{
-                  backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
-                  borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-                }}
-              >
-                <Icon className="w-3 h-3 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            )
-          })}
+          </div>
         </div>
       )}
 
-      {/* PURE CONVERSATIONAL SUMI AI (`🧭 Hôm Nay` & `📈 Phân Tích ⌘J`) */}
-      {effectiveTab === 'copilot' && (
-        <div className="flex flex-col flex-1 min-h-0">
-          {/* Smart Single-Row Quick Prompt Pills (`28px` when empty or toggled, `0px` while chatting!) */}
-          {(messages.length === 0 || showQuickPrompts) && (
-            <div
-              data-testid="sumi-agent-quick-prompts"
-              className="flex items-center gap-1 px-2 overflow-x-auto no-scrollbar whitespace-nowrap shrink-0"
-              style={{ height: 28, borderBottom: '1px solid var(--tv-border)' }}
-            >
-              {(isBlindMasked
-                ? [
-                    'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
-                    'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
-                    'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
-                  ]
-                : [
-                    'Kế hoạch hành động hôm nay của tôi là gì?',
-                    'Thứ tự ưu tiên xử lý các mã trong Danh mục thật',
-                    `Kiểm tra mã ${displayTicker} xem có phạm lỗi cũ nếu mua/giữ không?`,
-                    `Giải thích trạng thái Dòng tiền & Cấu trúc VP60 của ${displayTicker}`,
-                  ]
-              ).map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  disabled={chatBusy}
-                  onClick={() => void sendPrompt(q)}
-                  className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
-                  style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Message Stream */}
-          <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 text-[11.5px]">
-            {messages.length === 0 ? (
-              <div
-                className="p-3 rounded text-[11px] leading-relaxed"
-                style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+      {/* Main Conversational Column */}
+      <div className="flex flex-col flex-1 min-w-0 h-full overflow-hidden">
+        {/* Compact Top Bar (`36px` in Full-Screen, `32px` in Drawer) */}
+        <div
+          data-testid="sumi-agent-topbar"
+          className="relative flex items-center justify-between gap-1 px-2.5 shrink-0"
+          style={{
+            height: isFullscreen ? 38 : 32,
+            backgroundColor: 'var(--tv-bg-panel)',
+            borderBottom: '1px solid var(--tv-border)',
+          }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            {isFullscreen && (
+              <button
+                type="button"
+                aria-label={sidebarCollapsed ? 'Hiện cột lịch sử phiên' : 'Ẩn cột lịch sử phiên'}
+                title={sidebarCollapsed ? 'Hiện cột trái Lịch sử Session' : 'Thu gọn cột trái Lịch sử Session'}
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                className="tv-icon-btn !w-[24px] !h-[24px] shrink-0"
+                data-active={!sidebarCollapsed}
               >
-                <div className="font-semibold mb-1 text-[#2962FF]">
-                  {isBlindMasked
-                    ? `🔒 Phòng Tập Mù Dojo (${displayTicker} · 0% Lộ Đề)`
-                    : `Người Bạn Đồng Hành & HLV Kỷ Luật (${status?.canonicalSkillCount ?? 14} Canonical Skills · Lưu chat bền vững)`}
-                </div>
-                <p style={{ color: 'var(--tv-text-secondary)' }}>
-                  {isBlindMasked ? (
-                    <>
-                      Lịch sử trò chuyện cá nhân đang được <strong>tách biệt hoàn toàn</strong> để chống lộ mã thật. Hãy phân tích cấu trúc{' '}
-                      <strong>Medio Keylevel</strong>, <strong>123BO Nukida</strong> và chọn <strong>Playbook</strong> thuần đồ thị!
-                    </>
-                  ) : (
-                    <>
-                      Hỏi bất kỳ điều gì bằng tiếng Việt tự nhiên: kiểm tra <strong>Danh mục thật</strong>, soi{' '}
-                      <strong>Gương sai lầm 2021–2026</strong>, gác cổng trước khi mua mã mới, hoặc đặt lịch nhắc việc theo sàn VN!
-                    </>
-                  )}
-                </p>
-              </div>
-            ) : (
-              messages.map((m) => (
-                <div
-                  key={m.id}
-                  className="p-2.5 rounded space-y-2"
-                  style={{
-                    backgroundColor: m.role === 'user' ? 'rgba(41, 98, 255, 0.12)' : 'var(--tv-bg-chart)',
-                    border: '1px solid var(--tv-border)',
-                  }}
-                >
-                  <div className="flex items-center justify-between text-[11px] opacity-85">
-                    <span className="font-semibold">{m.role === 'user' ? '🧑 Chủ nhân' : '🤖 Sumi Agent'}</span>
-                    {m.meta && (
-                      <span
-                        className="px-1.5 py-0.5 rounded font-semibold"
-                        style={{
-                          backgroundColor:
-                            m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
-                              ? 'rgba(8, 153, 129, 0.16)'
-                              : 'rgba(251, 192, 45, 0.16)',
-                          color:
-                            m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
-                              ? '#089981'
-                              : 'var(--tv-warn-text)',
-                        }}
-                      >
-                        {m.meta.runtimeMode === 'agy_acp_blind'
-                          ? `🟢 Blind Antigravity ACP · ${m.meta.modelUsed}`
-                          : m.meta.runtimeMode === 'agy_acp'
-                            ? `🟢 Live Antigravity ACP · ${m.meta.modelUsed}`
-                            : '🟡 Offline Rust Engine (<5ms)'}
-                      </span>
-                    )}
-                  </div>
-                  {m.meta?.acpErrorNote && (
-                    <div
-                      className="px-2 py-1.5 rounded text-[11px] leading-snug"
+                <PanelLeft className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
+            <span
+              className="text-[11.5px] font-bold truncate max-w-[220px]"
+              title={
+                labModeSection === 'arena'
+                  ? 'So Găng Bạn vs. Sumi AI'
+                  : labModeSection === 'ai_skill_lab'
+                    ? 'Phòng Lab Huấn Luyện Sumi AI'
+                    : isFullscreen
+                      ? activeSessionSummary.title
+                      : `Sumi AI ${SUMI_WORKSTATION_VERSION}`
+              }
+            >
+              {labModeSection === 'arena'
+                ? 'So Găng Bạn vs. Sumi AI'
+                : labModeSection === 'ai_skill_lab'
+                  ? 'Phòng Lab Huấn Luyện Sumi AI'
+                  : isFullscreen
+                    ? activeSessionSummary.title
+                    : `Sumi AI ${SUMI_WORKSTATION_VERSION}`}
+            </span>
+
+            {/* Quick Session History Popover & `+ Mới` right on Side-Drawer Topbar */}
+            {!labModeSection && !isBlindMasked && (
+              <>
+                {!isFullscreen && (
+                  <div ref={historyPopoverWrapRef} className="relative shrink-0">
+                    <button
+                      type="button"
+                      data-testid="sumi-ai-history-popover-btn"
+                      aria-expanded={historyPopoverOpen}
+                      aria-label="Lịch sử phiên hội thoại"
+                      title="Xem lại & chuyển nhanh giữa các phiên hội thoại cũ"
+                      onClick={() => setHistoryPopoverOpen((v) => !v)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
                       style={{
-                        backgroundColor: 'rgba(251, 192, 45, 0.14)',
-                        border: '1px solid rgba(180, 83, 9, 0.45)',
-                        color: 'var(--tv-warn-text)',
+                        backgroundColor: historyPopoverOpen ? 'var(--tv-accent-soft)' : 'transparent',
+                        borderColor: historyPopoverOpen ? 'var(--tv-accent)' : 'var(--tv-border)',
+                        color: historyPopoverOpen ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                       }}
                     >
-                      ⚠️ {m.meta.acpErrorNote}
-                    </div>
-                  )}
-                  <FormattedAgentMarkdown text={m.text} />
-                  {m.meta?.companionChips && m.meta.companionChips.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {m.meta.companionChips.map((cchip) => (
-                        <button
-                          key={cchip.chipId}
-                          type="button"
-                          onClick={() => handleCompanionChip(cchip)}
-                          className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/15 text-[#089981] hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
-                        >
-                          {cchip.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {m.meta && m.meta.actionChips.length > 0 && (
-                    <div className="flex flex-col gap-1 pt-1">
-                      {m.meta.actionChips.map((chip) => (
-                        <button
-                          key={chip.chipId}
-                          type="button"
-                          onClick={() => void handleActionChip(chip, m.symbolContext)}
-                          className="w-full text-left px-2.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 text-[#2962FF] hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
-                        >
-                          {chip.labelVi}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-            {chatBusy && activeTurnBlind === isBlindMasked && (
-              <div
-                className="p-2.5 rounded-lg space-y-1.5 mr-3"
-                style={{
-                  backgroundColor: 'var(--tv-bg-chart)',
-                  border: '1px solid var(--tv-border)',
-                }}
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] opacity-75">
-                  <span>🤖 Sumi Agent đang phân tích trực tiếp...</span>
-                  <span className="opacity-70">Nhấn Esc để dừng</span>
-                </div>
-                {liveStreamTools.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {liveStreamTools.map((t) => (
-                      <span
-                        key={t}
-                        className="px-1.5 py-0.5 rounded text-[11px] font-mono"
+                      <History className="w-3 h-3 shrink-0" />
+                      <span>Lịch sử ({Math.max(1, companionSessions.length)})</span>
+                      <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
+                    </button>
+
+                    {historyPopoverOpen && (
+                      <div
+                        data-testid="sumi-ai-history-popover"
+                        className="absolute left-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
                         style={{
-                          backgroundColor: 'rgba(41, 98, 255, 0.14)',
-                          color: '#6b9bff',
+                          backgroundColor: 'var(--tv-bg-elevated)',
+                          border: '1px solid var(--tv-border)',
+                          color: 'var(--tv-text-primary)',
                         }}
                       >
-                        ⚙ {t}
-                      </span>
-                    ))}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-bold">🕘 Lịch Sử Phiên Hội Thoại</span>
+                          <button
+                            type="button"
+                            disabled={chatBusy}
+                            onClick={() => void handleCreateNewSession()}
+                            className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Phiên mới</span>
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          aria-label="Tìm phiên hội thoại cũ"
+                          value={sessionSearchQuery}
+                          onChange={(e) => setSessionSearchQuery(e.target.value)}
+                          placeholder="Tìm không dấu phiên cũ..."
+                          className="w-full px-2 py-1 rounded text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--tv-bg-input)',
+                            color: 'var(--tv-text-primary)',
+                            border: '1px solid var(--tv-border)',
+                          }}
+                        />
+                        <div className="max-h-60 overflow-y-auto tv-scroll space-y-1.5">
+                          {renderSessionListEntries()}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
-                {liveStreamThought && !liveStreamText && (
-                  <div className="text-[11px] italic opacity-70 truncate">
-                    💭 {liveStreamThought.trim()}
-                  </div>
-                )}
-                {liveStreamText && <FormattedAgentMarkdown text={liveStreamText} />}
-              </div>
+
+                <button
+                  type="button"
+                  data-testid="sumi-ai-topbar-new-btn"
+                  disabled={chatBusy}
+                  onClick={() => void handleCreateNewSession()}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                    borderColor: 'rgba(41, 98, 255, 0.45)',
+                    color: 'var(--tv-accent-text)',
+                  }}
+                  title="Tạo cuộc trò chuyện mới (giữ nguyên toàn bộ phiên cũ)"
+                >
+                  <Plus className="w-3 h-3 shrink-0" />
+                  <span>Mới</span>
+                </button>
+              </>
             )}
-            <div ref={messagesEndRef} />
+
+            <span
+              className="px-1.5 py-0 rounded text-[11px] font-semibold truncate shrink-0"
+              style={{
+                backgroundColor: isBlindMasked ? 'rgba(251, 192, 45, 0.18)' : 'rgba(41, 98, 255, 0.15)',
+                color: isBlindMasked ? 'var(--tv-warn-text)' : 'var(--tv-accent-text)',
+              }}
+            >
+              {isBlindMasked ? `🔒 ${displayTicker}` : `@${displayTicker}·${activePane.interval}`}
+            </span>
           </div>
 
-          {/* Multi-Line Auto-Growing Input Box (`1–4` lines, Vietnamese Telex/VNI IME-safe) */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void sendPrompt()
-            }}
-            className="flex items-end gap-1.5 p-2 shrink-0"
-            style={{ borderTop: '1px solid var(--tv-border)' }}
+          <div className="flex items-center gap-1 shrink-0">
+            {/* Interactive Sumi Onboarding & Guide Toggle (`[📖 Hướng dẫn]`) */}
+            {effectiveTab === 'copilot' && !isBlindMasked && (
+              <button
+                type="button"
+                data-testid="sumi-ai-onboarding-btn"
+                aria-pressed={showOnboardingPanel}
+                aria-label="Hướng dẫn sử dụng Sumi"
+                title="Mở / Ẩn bảng Hướng dẫn tương tác sử dụng Sumi v4.5.1 (4 thẻ thực hành 1 chạm)"
+                onClick={() => {
+                  if (showOnboardingPanel) {
+                    setSumiAgentOnboardingOpen(false)
+                    if (messages.length === 0) {
+                      setEmptySessionDismissedKey(activeSessionKey)
+                    }
+                  } else {
+                    setEmptySessionDismissedKey(null)
+                    setSumiAgentOnboardingOpen(true)
+                  }
+                }}
+                className="inline-flex items-center gap-1 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
+                style={{
+                  borderColor: showOnboardingPanel ? '#089981' : 'var(--tv-border)',
+                  color: showOnboardingPanel ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                <BookOpen className="w-3 h-3 shrink-0" />
+                <span className="hidden sm:inline">Hướng dẫn</span>
+              </button>
+            )}
+
+            {/* Anchored Model / Thought / ACP Settings Popover */}
+            <div ref={runtimePopoverWrapRef} className="relative">
+              <button
+                type="button"
+                data-testid="sumi-agent-runtime-popover-btn"
+                aria-expanded={runtimePopoverOpen}
+                aria-label="Cấu hình Mô hình AI & Động cơ ACP"
+                title={
+                  isLiveAcpActive
+                    ? isBlindMasked
+                      ? 'Đang chạy Blind Antigravity ACP (0% lộ mã) — Bấm chọn Model / Suy nghĩ'
+                      : `Đang chạy Live Antigravity ACP (${selectedModel}) — Bấm cấu hình`
+                    : 'Đang chạy Động cơ Định lượng Rust (<5ms Offline) — Bấm cấu hình Model / agy ACP'
+                }
+                onClick={() => setRuntimePopoverOpen((v) => !v)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                style={{
+                  backgroundColor: isLiveAcpActive
+                    ? 'rgba(8, 153, 129, 0.16)'
+                    : 'rgba(251, 192, 45, 0.14)',
+                  borderColor: isLiveAcpActive
+                    ? 'rgba(8, 153, 129, 0.45)'
+                    : 'color-mix(in srgb, var(--tv-warn-text) 45%, transparent)',
+                  color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
+                }}
+              >
+                <span>{isLiveAcpActive ? (isBlindMasked ? '🔒 Blind' : '🟢 ACP') : '🟡 Rust'}</span>
+                <Settings className="w-3 h-3 shrink-0" />
+              </button>
+
+              {runtimePopoverOpen && (
+                <div
+                  data-testid="sumi-agent-runtime-popover"
+                  className="absolute right-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-elevated)',
+                    border: '1px solid var(--tv-border)',
+                    color: 'var(--tv-text-primary)',
+                  }}
+                >
+                  <div className="flex items-center justify-between font-bold text-[11px]">
+                    <span>Động Cơ &amp; Mô Hình Sumi Agent</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[11px]"
+                      style={{
+                        backgroundColor: isLiveAcpActive
+                          ? 'rgba(8, 153, 129, 0.16)'
+                          : 'rgba(251, 192, 45, 0.16)',
+                        color: isLiveAcpActive ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
+                      }}
+                    >
+                      {isLiveAcpActive
+                        ? isBlindMasked
+                          ? '🟢 Blind ACP'
+                          : '🟢 Live ACP'
+                        : '🟡 Offline Rust <5ms'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="space-y-0.5">
+                      <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        Mô hình AI
+                      </span>
+                      <select
+                        aria-label="Chọn mô hình AI"
+                        value={selectedModel}
+                        onChange={(e) => setSelectedModel(e.target.value)}
+                        className="w-full px-1.5 py-1 rounded text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-input)',
+                          color: 'var(--tv-text-primary)',
+                          border: '1px solid var(--tv-border)',
+                        }}
+                      >
+                        {(status?.catalog.models ?? [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]).map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                        Mức suy nghĩ
+                      </span>
+                      <select
+                        aria-label="Mức suy nghĩ"
+                        value={thoughtLevel}
+                        onChange={(e) => setThoughtLevel(e.target.value)}
+                        className="w-full px-1.5 py-1 rounded text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--tv-bg-input)',
+                          color: 'var(--tv-text-primary)',
+                          border: '1px solid var(--tv-border)',
+                        }}
+                      >
+                        {(status?.catalog.thoughtLevels ?? [{ value: 'high', name: 'High' }]).map((t) => (
+                          <option key={t.value} value={t.value}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="flex items-center justify-between gap-2 pt-1 border-t cursor-pointer select-none" style={{ borderColor: 'var(--tv-border)' }}>
+                    <span>Ưu tiên kết nối Live `agy acp`</span>
+                    <input
+                      type="checkbox"
+                      checked={isLiveAcpActive}
+                      disabled={status?.agyProbe.status !== 'available' || isOfflineNow}
+                      onChange={(e) => {
+                        userToggledAcpRef.current = true
+                        setPreferLiveAcp(e.target.checked)
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* 100% Full-Screen AI Workspace Toggle (`⌘⇧J / Alt+C`) */}
+            {!labModeSection && (
+              <button
+                type="button"
+                data-testid="sumi-agent-fullscreen-toggle"
+                aria-pressed={isFullscreen}
+                aria-label={isFullscreen ? 'Thu về ngăn kéo cạnh' : 'Mở Toàn màn hình Sumi AI (100%)'}
+                title={
+                  isFullscreen
+                    ? `Thu về Ngăn kéo cạnh (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`
+                    : `Mở Không gian Chat Sumi AI Toàn màn hình 100% kèm cột Lịch sử Session (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`
+                }
+                onClick={() =>
+                  embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentFullscreen()
+                }
+                className="tv-icon-btn !w-[24px] !h-[24px]"
+                data-active={isFullscreen}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+
+            {!isEmbedded && (
+              <button
+                type="button"
+                data-testid="sumi-agent-collapse-btn"
+                aria-label="Thu gọn hộp chat Sumi AI"
+                onClick={() => setSumiAgentOpen(false)}
+                className="tv-icon-btn !w-[24px] !h-[24px]"
+                title={`Thu gọn hộp chat Sumi AI (Esc / ${formatShortcut('J', { mod: true })})`}
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Sub-Tabs ONLY inside Lab Workspace (`ai_skill_lab`) — 0% R&D Tab Clutter in `🧭 Hôm Nay` & `📈 Phân Tích`! */}
+        {labModeSection === 'ai_skill_lab' && (
+          <div
+            role="tablist"
+            aria-label="Phân khu Phòng Lab Huấn Luyện AI"
+            data-testid="lab-ai-skill-subtabs"
+            className="grid grid-cols-2 gap-1 px-2.5 items-center text-[11px] font-semibold shrink-0"
+            style={{ height: 30, borderBottom: '1px solid var(--tv-border)' }}
           >
-            <textarea
+            {(
+              [
+                {
+                  key: 'skills' as const,
+                  label: '🧬 Cổng Phong Thần Skills WFO & SHA-256 Ledger',
+                  icon: BookOpen,
+                },
+                {
+                  key: 'dojo' as const,
+                  label: '🧠 Tự Luyện Tập Mù Nhân Quả (Tự Dojo)',
+                  icon: Brain,
+                },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon
+              const active = effectiveTab === item.key
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setTab(item.key)}
+                  className="flex items-center justify-center gap-1 h-[24px] px-2 rounded border cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
+                    borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                    color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                  }}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {/* PURE CONVERSATIONAL SUMI AI (`🧭 Hôm Nay` · `📈 Phân Tích ⌘J` · `Toàn màn hình 100% ⌘⇧J`) */}
+        {effectiveTab === 'copilot' && (
+          <div className="flex flex-col flex-1 min-h-0">
+            {/* Blind Dojo Quick Prompt Pills */}
+            {isBlindMasked && messages.length === 0 && (
+              <div
+                data-testid="sumi-agent-quick-prompts"
+                className="flex items-center gap-1 px-2 overflow-x-auto no-scrollbar whitespace-nowrap shrink-0"
+                style={{ height: 28, borderBottom: '1px solid var(--tv-border)' }}
+              >
+                {[
+                  'Khám 6 bước Tam Hợp & chọn Playbook tối ưu',
+                  'Đo Keylevel Medio, 123BO Nukida & phương án 3 lô 1/3',
+                  'Đóng vai Cáo phản biện bẫy Bull-trap hiện tại',
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    disabled={chatBusy}
+                    onClick={() => void sendPrompt(q)}
+                    className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+                    style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Message Stream & Interactive Onboarding Panel (`max-w-3xl` / `768px` centered in Full-Screen) */}
+            <div
+              className={`flex-1 overflow-y-auto tv-scroll ${
+                isFullscreen ? 'px-6 py-5 text-[13px]' : 'p-2.5 text-[11.5px]'
+              }`}
+            >
+              <div
+                className={isFullscreen ? 'w-full max-w-3xl mx-auto space-y-3.5' : 'space-y-2.5'}
+                style={isFullscreen ? { maxWidth: 768 } : undefined}
+              >
+                {/* Interactive `📖 Hướng dẫn tôi sử dụng Sumi` Panel */}
+                {showOnboardingPanel && (
+                  <div
+                    ref={onboardingPanelRef}
+                    data-testid="sumi-ai-onboarding-panel"
+                    className="p-3 rounded-md space-y-2.5"
+                    style={{
+                      backgroundColor: isFullscreen ? 'var(--tv-bg-panel)' : 'var(--tv-bg-chart)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="font-bold text-[12px] flex items-center gap-1.5" style={{ color: 'var(--tv-text-primary)' }}>
+                        <BookOpen className="w-3.5 h-3.5 text-[#089981]" />
+                        <span>📖 Hướng dẫn tôi sử dụng Sumi ({SUMI_WORKSTATION_VERSION})</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="sumi-ai-open-f1-btn"
+                          onClick={() => setHelpGuideModalOpen(true, 'guide_01')}
+                          className="min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
+                          style={{
+                            borderColor: 'var(--tv-border)',
+                            color: 'var(--tv-up-text)',
+                          }}
+                        >
+                          📚 Sách Cẩm Nang 5 Tập (F1)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSumiAgentOnboardingOpen(false)
+                            if (messages.length === 0) {
+                              setEmptySessionDismissedKey(activeSessionKey)
+                            }
+                          }}
+                          className="min-h-[24px] px-1.5 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent"
+                          style={{
+                            borderColor: 'var(--tv-border)',
+                            color: 'var(--tv-text-secondary)',
+                          }}
+                        >
+                          Ẩn
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                        Nhóm 1 · Bắt đầu &amp; Làm chủ Sumi (1 chạm)
+                      </div>
+                      <div className={isFullscreen ? 'grid grid-cols-1 md:grid-cols-2 gap-1.5' : 'grid grid-cols-1 gap-1.5'}>
+                        {onboardingGuideCards.map((card) => (
+                          <button
+                            key={card.testId}
+                            type="button"
+                            data-testid={card.testId}
+                            disabled={chatBusy}
+                            onClick={() => void sendPrompt(card.label)}
+                            className="text-left px-2.5 py-2 rounded text-[11.5px] font-medium border cursor-pointer transition-colors hover:border-[#089981] disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--tv-bg-elevated)',
+                              borderColor: 'var(--tv-border)',
+                              color: 'var(--tv-text-primary)',
+                            }}
+                          >
+                            {card.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--tv-border)' }}>
+                      <div className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                        Nhóm 2 · Tác chiến tài khoản hôm nay
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {tacticalCards.map((card) => (
+                          <button
+                            key={card.testId}
+                            type="button"
+                            data-testid={card.testId}
+                            disabled={chatBusy}
+                            onClick={() => void sendPrompt(card.label)}
+                            className="text-left px-2.5 py-1.5 rounded text-[11.5px] font-medium border cursor-pointer transition-colors hover:border-[#2962FF] disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--tv-bg-elevated)',
+                              borderColor: 'var(--tv-border)',
+                              color: 'var(--tv-text-primary)',
+                            }}
+                          >
+                            {card.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {messages.length === 0 && isBlindMasked ? (
+                  <div
+                    className="p-3 rounded text-[11px] leading-relaxed"
+                    style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
+                  >
+                    <div className="font-semibold mb-1 text-[#2962FF]">
+                      {`🔒 Phòng Tập Mù Dojo (${displayTicker} · 0% Lộ Đề)`}
+                    </div>
+                    <p style={{ color: 'var(--tv-text-secondary)' }}>
+                      Lịch sử trò chuyện cá nhân đang được <strong>tách biệt hoàn toàn</strong> để chống lộ mã thật. Hãy phân tích cấu trúc{' '}
+                      <strong>Medio Keylevel</strong>, <strong>123BO Nukida</strong> và chọn <strong>Playbook</strong> thuần đồ thị!
+                    </p>
+                  </div>
+                ) : (
+                  messages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`${isFullscreen ? 'p-3.5 rounded-md' : 'p-2.5 rounded'} space-y-2`}
+                      style={{
+                        backgroundColor:
+                          m.role === 'user'
+                            ? 'rgba(41, 98, 255, 0.12)'
+                            : isFullscreen
+                              ? 'var(--tv-bg-panel)'
+                              : 'var(--tv-bg-chart)',
+                        border: '1px solid var(--tv-border)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between text-[11px] opacity-85">
+                        <span className="font-semibold">{m.role === 'user' ? '🧑 Chủ nhân' : '🤖 Sumi Agent'}</span>
+                        {m.meta && (
+                          <span
+                            className="px-1.5 py-0.5 rounded font-semibold"
+                            style={{
+                              backgroundColor:
+                                m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
+                                  ? 'rgba(8, 153, 129, 0.16)'
+                                  : 'rgba(251, 192, 45, 0.16)',
+                              color:
+                                m.meta.runtimeMode === 'agy_acp' || m.meta.runtimeMode === 'agy_acp_blind'
+                                  ? 'var(--tv-up-text)'
+                                  : 'var(--tv-warn-text)',
+                            }}
+                          >
+                            {m.meta.runtimeMode === 'agy_acp_blind'
+                              ? `🟢 Blind Antigravity ACP · ${m.meta.modelUsed}`
+                              : m.meta.runtimeMode === 'agy_acp'
+                                ? `🟢 Live Antigravity ACP · ${m.meta.modelUsed}`
+                                : '🟡 Offline Rust Engine (<5ms)'}
+                          </span>
+                        )}
+                      </div>
+                      {m.meta?.acpErrorNote && (
+                        <div
+                          className="px-2 py-1.5 rounded text-[11px] leading-snug"
+                          style={{
+                            backgroundColor: 'rgba(251, 192, 45, 0.14)',
+                            border: '1px solid rgba(180, 83, 9, 0.45)',
+                            color: 'var(--tv-warn-text)',
+                          }}
+                        >
+                          ⚠️ {m.meta.acpErrorNote}
+                        </div>
+                      )}
+                      <FormattedAgentMarkdown text={m.text} fullscreen={isFullscreen} />
+                      {m.meta?.companionChips && m.meta.companionChips.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {m.meta.companionChips.map((cchip) => (
+                            <button
+                              key={cchip.chipId}
+                              type="button"
+                              onClick={() => handleCompanionChip(cchip)}
+                              className="min-h-[24px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/15 hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
+                              style={{ color: 'var(--tv-up-text)' }}
+                            >
+                              {cchip.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {m.meta && m.meta.actionChips.length > 0 && (
+                        <div className="flex flex-col gap-1 pt-1">
+                          {m.meta.actionChips.map((chip) => (
+                            <button
+                              key={chip.chipId}
+                              type="button"
+                              onClick={() => void handleActionChip(chip, m.symbolContext)}
+                              className="w-full text-left min-h-[24px] px-2.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
+                              style={{ color: 'var(--tv-accent-text)' }}
+                            >
+                              {chip.labelVi}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+                {chatBusy &&
+                  activeTurnBlind === isBlindMasked &&
+                  (isBlindMasked || activeTurnSessionKey === activeSessionKey) && (
+                  <div
+                    className="p-2.5 rounded-lg space-y-1.5 mr-3"
+                    style={{
+                      backgroundColor: isFullscreen ? 'var(--tv-bg-panel)' : 'var(--tv-bg-chart)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] opacity-75">
+                      <span>🤖 Sumi Agent đang phân tích trực tiếp...</span>
+                      <span className="opacity-70">Nhấn Esc để dừng</span>
+                    </div>
+                    {liveStreamTools.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {liveStreamTools.map((t) => (
+                          <span
+                            key={t}
+                            className="px-1.5 py-0.5 rounded text-[11px] font-mono"
+                            style={{
+                              backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                              color: 'var(--tv-accent-text)',
+                            }}
+                          >
+                            ⚙ {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {liveStreamThought && !liveStreamText && (
+                      <div className="text-[11px] italic opacity-70 truncate">
+                        💭 {liveStreamThought.trim()}
+                      </div>
+                    )}
+                    {liveStreamText && (
+                      <FormattedAgentMarkdown text={liveStreamText} fullscreen={isFullscreen} />
+                    )}
+                  </div>
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+            </div>
+
+            {/* Multi-Line Auto-Growing Input Box (`1–4` lines, Vietnamese Telex/VNI IME-safe) */}
+            <div
+              className={isFullscreen ? 'px-6 py-3 shrink-0' : 'p-2 shrink-0'}
+              style={{
+                backgroundColor: isFullscreen ? 'var(--tv-bg-panel)' : undefined,
+                borderTop: '1px solid var(--tv-border)',
+              }}
+            >
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void sendPrompt()
+                }}
+                className={
+                  isFullscreen
+                    ? 'w-full max-w-3xl mx-auto flex items-end gap-2'
+                    : 'flex items-end gap-1.5'
+                }
+                style={isFullscreen ? { maxWidth: 768 } : undefined}
+              >
+                <textarea
               ref={textareaRef}
               rows={1}
               data-testid="sumi-agent-prompt-textarea"
@@ -1576,9 +2419,9 @@ export const SumiAgentDrawer: React.FC<{
                 }
               }}
               placeholder={`Hỏi về ${displayTicker} (Enter gửi · Shift+Enter xuống dòng)...`}
-              className="flex-1 px-2.5 py-1.5 rounded text-[11.5px] leading-snug resize-none max-h-24 overflow-y-auto tv-scroll"
+              className={`flex-1 px-2.5 py-1.5 rounded ${isFullscreen ? 'text-[13px]' : 'text-[11.5px]'} leading-snug resize-none max-h-28 overflow-y-auto tv-scroll`}
               style={{
-                minHeight: 30,
+                minHeight: isFullscreen ? 36 : 30,
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
                 border: '1px solid var(--tv-border)',
@@ -1590,7 +2433,7 @@ export const SumiAgentDrawer: React.FC<{
                 aria-label="Dừng lượt trả lời hiện tại (Esc)"
                 title="Dừng lượt trả lời (Esc)"
                 onClick={cancelActiveTurn}
-                className="px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold shrink-0"
+                className="min-h-[28px] px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold shrink-0"
               >
                 Dừng
               </button>
@@ -1599,14 +2442,15 @@ export const SumiAgentDrawer: React.FC<{
                 type="submit"
                 disabled={!promptInput.trim()}
                 title="Gửi câu hỏi (Enter)"
-                className="px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0"
+                className="min-w-[28px] min-h-[28px] px-2.5 py-1.5 rounded bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
               </button>
             )}
-          </form>
-        </div>
-      )}
+              </form>
+            </div>
+          </div>
+        )}
 
       {/* TAB 2: AUTONOMOUS DOJO SPARRING (M7) */}
       {effectiveTab === 'dojo' && (
@@ -2287,6 +3131,7 @@ export const SumiAgentDrawer: React.FC<{
           </div>
         </div>
       )}
+      </div>
     </aside>
   )
 }

@@ -36,12 +36,81 @@ import type {
   QmvRealChartSeriesDto,
   TopDownSymbolContextDto,
   YumekoBridgeStatus,
+  CompanionActionChipDto,
   CompanionChatMessageDto,
+  CompanionChatSessionSummaryDto,
   SumiBackupSnapshotSummaryDto,
 } from '../types/market'
 import { intervalToDurationMs } from '../chart/periods'
 
+const WEB_DAILY_SESSION_KEY = 'copilot:daily_companion'
 const webCompanionChatStore: CompanionChatMessageDto[] = []
+const webCompanionSessionMeta = new Map<
+  string,
+  { title: string; pinned: boolean; createdAtMs: number; updatedAtMs: number }
+>()
+
+function normalizeWebCopilotSessionKey(raw?: string | null): string {
+  const s = (raw ?? '').trim()
+  if (!s || s.toLowerCase().startsWith('blind:') || !s.startsWith('copilot:')) {
+    return WEB_DAILY_SESSION_KEY
+  }
+  return s
+}
+
+function summarizeWebCompanionSessions(limit = 60): CompanionChatSessionSummaryDto[] {
+  const keys = new Set<string>()
+  for (const k of webCompanionSessionMeta.keys()) {
+    if (k.startsWith('copilot:')) keys.add(k)
+  }
+  for (const m of webCompanionChatStore) {
+    if (m.sessionKey.startsWith('copilot:')) keys.add(m.sessionKey)
+  }
+  const out: CompanionChatSessionSummaryDto[] = []
+  for (const sk of keys) {
+    const meta = webCompanionSessionMeta.get(sk)
+    const msgs = webCompanionChatStore.filter((m) => m.sessionKey === sk)
+    const firstUser = msgs.find((m) => m.role === 'user')
+    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null
+    const lastSym =
+      [...msgs]
+        .reverse()
+        .map((m) => m.symbolContext)
+        .find((s) => Boolean(s && !s.startsWith('MÃ ẨN'))) ?? null
+    const createdAtMs =
+      meta?.createdAtMs ?? (msgs.length > 0 ? msgs[0]!.createdAtMs : Date.now())
+    const updatedAtMs = Math.max(
+      meta?.updatedAtMs ?? 0,
+      lastMsg ? lastMsg.createdAtMs : createdAtMs,
+    )
+    const autoTitle = firstUser
+      ? firstUser.contentMarkdown.replace(/\s+/g, ' ').trim().slice(0, 56)
+      : sk === WEB_DAILY_SESSION_KEY
+        ? 'Phiên đồng hành chính'
+        : 'Cuộc trò chuyện mới'
+    const title =
+      meta?.title &&
+      !(meta.title === 'Cuộc trò chuyện mới' && firstUser?.contentMarkdown.trim())
+        ? meta.title
+        : autoTitle
+    out.push({
+      sessionKey: sk,
+      title,
+      lastSymbolContext: lastSym,
+      lastTradingDate: lastMsg?.tradingDate ?? null,
+      previewSnippet: lastMsg
+        ? lastMsg.contentMarkdown.replace(/\s+/g, ' ').trim().slice(0, 90)
+        : '',
+      messageCount: msgs.length,
+      pinned: meta?.pinned ?? false,
+      createdAtMs,
+      updatedAtMs,
+    })
+  }
+  out.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAtMs - a.updatedAtMs)
+  return out.slice(0, Math.max(1, limit))
+}
+
 const webBackupSnapshotsStore: SumiBackupSnapshotSummaryDto[] = []
 let webBackupSnapshotSeq = 0
 
@@ -2886,8 +2955,12 @@ export const webFallbackApi = {
     interval: string
     asOfDate?: string | null
     model?: string | null
+    sessionKey?: string | null
   }) {
     const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    const resolvedSessionKey = blind
+      ? `blind:${webReplay?.ticker ?? 'MA_AN'}`
+      : normalizeWebCopilotSessionKey(input.sessionKey)
     let effectiveTicker = input.ticker
     if (!blind) {
       const explicitMatch = /\b(HOSE|HNX|UPCOM):([A-Z0-9]{3,10})\b/i.exec(input.prompt)
@@ -2904,50 +2977,83 @@ export const webFallbackApi = {
         }
       }
     }
+    const isOnboardingPrompt =
+      !blind &&
+      /hướng dẫn|cách dùng|bắt đầu|cẩm nang|quy trình 15 phút|phóng full bảng|ghim kế hoạch|luyện tập mù dojo/i.test(
+        input.prompt,
+      )
     const displayTicker = blind ? (webReplay?.ticker ?? 'MÃ ẨN #01') : effectiveTicker
     const curatedEntry = CURATED_SYMBOLS.find((s) => s.ticker === effectiveTicker)
     const basePx = blind ? 100 : (curatedEntry?.basePrice ?? 122_000)
     const sl = Math.round(basePx * 0.955 * 100) / 100
     const tp1 = Math.round((basePx + 2.0 * (basePx - sl)) * 100) / 100
-    const actionChips = [
-      {
-        chipId: 'chip_draw_setup',
-        kind: 'draw_setup_on_chart',
-        labelVi: '📐 Vẽ Keylevel + 123BO + R:R (S10) Lên Chart',
-        ticker: displayTicker,
-        interval: input.interval,
-        playbookId: 'S10',
-        side: 'LONG',
-        medioKeylevel: sl,
-        nukidaTouchLine: basePx,
-        entryPrice: basePx,
-        stopLoss: sl,
-        targetTp1: tp1,
-        targetTp2: Math.round((basePx + 3.2 * (basePx - sl)) * 100) / 100,
-      },
-      {
-        chipId: 'chip_open_planner',
-        kind: 'open_trade_planner',
-        labelVi: '🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100',
-        ticker: displayTicker,
-        interval: input.interval,
-        playbookId: 'S10',
-        side: 'LONG',
-        medioKeylevel: sl,
-        nukidaTouchLine: basePx,
-        entryPrice: basePx,
-        stopLoss: sl,
-        targetTp1: tp1,
-        targetTp2: null,
-      },
-    ]
-    const replyMarkdown =
-      `### 📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)\n` +
-      `**Đối tượng:** \`${displayTicker}\` · Khung \`${input.interval}\` *(advisory_only = true)*\n\n` +
-      `- **Cấu trúc Medio:** \`Uptrend\` · Keylevel quan trọng: **\`${sl}\`** · Hợp lưu Kim cương.\n` +
-      `- **Mẫu hình Nukida 123BO:** Điểm 3 nén cạn Vol SMA5 · Room-to-Left \`2.4R\`.\n` +
-      `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
-      `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`
+    const companionChips: CompanionActionChipDto[] = isOnboardingPrompt
+      ? [
+          {
+            chipId: 'chip_guide_f1',
+            label: '📖 Mở Cẩm Nang 5 Tập (F1)',
+            actionKind: 'open_guide_f1',
+            target: 'guide_01',
+          },
+          {
+            chipId: 'chip_plan_today',
+            label: '📋 Mở Thẻ Kế Hoạch Hôm Nay',
+            actionKind: 'focus_companion_card',
+            target: 'plan',
+          },
+          {
+            chipId: 'chip_open_screener',
+            label: '🔍 Mở Bộ Lọc Cơ Hội QMV',
+            actionKind: 'open_dock_tab',
+            target: 'screener',
+          },
+        ]
+      : []
+    const actionChips = isOnboardingPrompt
+      ? []
+      : [
+          {
+            chipId: 'chip_draw_setup',
+            kind: 'draw_setup_on_chart',
+            labelVi: '📐 Vẽ Keylevel + 123BO + R:R (S10) Lên Chart',
+            ticker: displayTicker,
+            interval: input.interval,
+            playbookId: 'S10',
+            side: 'LONG',
+            medioKeylevel: sl,
+            nukidaTouchLine: basePx,
+            entryPrice: basePx,
+            stopLoss: sl,
+            targetTp1: tp1,
+            targetTp2: Math.round((basePx + 3.2 * (basePx - sl)) * 100) / 100,
+          },
+          {
+            chipId: 'chip_open_planner',
+            kind: 'open_trade_planner',
+            labelVi: '🧮 Mở Phiếu Chia 3 Lô 1/3 Chuẩn Lô 100',
+            ticker: displayTicker,
+            interval: input.interval,
+            playbookId: 'S10',
+            side: 'LONG',
+            medioKeylevel: sl,
+            nukidaTouchLine: basePx,
+            entryPrice: basePx,
+            stopLoss: sl,
+            targetTp1: tp1,
+            targetTp2: null,
+          },
+        ]
+    const replyMarkdown = isOnboardingPrompt
+      ? `### 🧭 Hướng Dẫn Sử Dụng Sumi \`v4.5.1\` (\`15 Phút/Ngày\`)\n\n` +
+        `- **Không gian \`🧭 Hôm Nay\`:** Nhìn \`Market Pulse Strip\` (\`VNINDEX · RVol\` + Hộp số \`0/2/4/6 Slot\`), viết & ghim \`📌 Kế hoạch mã\` ở thẻ **\`📋 Kế Hoạch\`**, rà 2 cột *Trong phiên / Tổng vị thế* ở **\`💼 Danh Mục\`**, và lướt **\`🔭 Theo Dõi & Cơ Hội\`** (\`🔔 Cần Chú Ý · ⭐ Watchlist · 🎯 Cơ Hội QMV\`).\n` +
+        `- **Không gian \`📈 Phân Tích & Lọc Mã\`:** Bấm **1 nút phóng to chuẩn \`[⤢]\`** trên thanh Dock để mở \`100%\` chiều cao cho \`🛡️ Danh Mục & 141 Chiến Dịch\`, \`🔍 Bộ Lọc QMV\` hoặc \`🧭 Bản Đồ Ngành RRG\` (nhấp đúp dòng mã mở lại đồ thị).\n` +
+        `- **Không gian \`🧪 Luyện Tập & Lab\` & \`🤖 Sumi AI Toàn Màn Hình\`:** Rèn phản xạ \`🥋 Dojo & Giả Lập T+2\`, và bấm \`[⤢]\` (\`⌘⇧J\` / \`Alt+C\`) mở **Sumi AI Toàn màn hình 100%** kèm cột trái \`🕘 Lịch sử Session\`!`
+      : `### 📈 KỊCH BẢN LONG CÓ ĐIỀU KIỆN (ĐỒNG THUẬN TAM HỢP)\n` +
+        `**Đối tượng:** \`${displayTicker}\` · Khung \`${input.interval}\` *(advisory_only = true)*\n\n` +
+        `- **Cấu trúc Medio:** \`Uptrend\` · Keylevel quan trọng: **\`${sl}\`** · Hợp lưu Kim cương.\n` +
+        `- **Mẫu hình Nukida 123BO:** Điểm 3 nén cạn Vol SMA5 · Room-to-Left \`2.4R\`.\n` +
+        `- **Kế hoạch đi vốn:** Chia **3 lô \`1/3 – 1/3 – 1/3\`** chuẩn khóa \`T+2\`, kiểm cổng \`R:R = 2.0R > 1.0\`.\n\n` +
+        `> **🦊 Phản biện Cáo:** Nếu đóng nến thủng \`${sl}\` Vol cao (\`Kill Nến Xanh\`), kích hoạt Cắt 1/2 lô khả dụng ngay!`
 
     const nowMs = Date.now()
     const nonce = Math.random().toString(36).slice(2, 8)
@@ -2955,16 +3061,17 @@ export const webFallbackApi = {
     const assistantMessageId = blind ? null : `msg_a_${nowMs + 1}_${nonce}`
     if (!blind && userMessageId && assistantMessageId) {
       const tradingDate = input.asOfDate?.trim() || '2026-12-06'
+      const intentCode = isOnboardingPrompt ? 'onboarding_and_guide' : 'pretrade_symbol_check'
       webCompanionChatStore.push(
         {
           messageId: userMessageId,
-          sessionKey: 'copilot:daily_companion',
+          sessionKey: resolvedSessionKey,
           role: 'user',
           symbolContext: effectiveTicker,
           tradingDate,
           contentMarkdown: input.prompt,
           engineSource: 'user',
-          intentCode: 'pretrade_symbol_check',
+          intentCode,
           actionChips: [],
           agentActionChips: [],
           referencedSkills: [],
@@ -2972,19 +3079,32 @@ export const webFallbackApi = {
         },
         {
           messageId: assistantMessageId,
-          sessionKey: 'copilot:daily_companion',
+          sessionKey: resolvedSessionKey,
           role: 'assistant',
           symbolContext: effectiveTicker,
           tradingDate,
           contentMarkdown: replyMarkdown,
           engineSource: 'deterministic_offline',
-          intentCode: 'pretrade_symbol_check',
-          actionChips: [],
+          intentCode,
+          actionChips: companionChips,
           agentActionChips: actionChips,
-          referencedSkills: ['unified-qmv-pa-synthesis'],
+          referencedSkills: [
+            isOnboardingPrompt ? 'sumi-app-onboarding-mentor' : 'unified-qmv-pa-synthesis',
+          ],
           createdAtMs: nowMs + 1,
         },
       )
+      const prevMeta = webCompanionSessionMeta.get(resolvedSessionKey)
+      const autoTitle = input.prompt.replace(/\s+/g, ' ').trim().slice(0, 56) || 'Phiên đồng hành chính'
+      webCompanionSessionMeta.set(resolvedSessionKey, {
+        title:
+          prevMeta?.title && prevMeta.title !== 'Cuộc trò chuyện mới'
+            ? prevMeta.title
+            : autoTitle,
+        pinned: prevMeta?.pinned ?? false,
+        createdAtMs: prevMeta?.createdAtMs ?? nowMs,
+        updatedAtMs: nowMs + 1,
+      })
     }
 
     return {
@@ -2999,6 +3119,9 @@ export const webFallbackApi = {
       userMessageId,
       assistantMessageId,
       actionChips,
+      companionChips,
+      sessionKey: resolvedSessionKey,
+      intentCode: isOnboardingPrompt ? 'onboarding_and_guide' : 'pretrade_symbol_check',
     }
   },
 
@@ -4101,14 +4224,94 @@ export const webFallbackApi = {
 
   // ─── Sumi v3.4.0 Personal Trading Coach & Companion Web Fallback ─────────────
 
-  agentListCompanionChat() {
-    return [...webCompanionChatStore]
+  agentListCompanionChat(sessionKey?: string | null, limit = 120) {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    if (blind) return []
+    const sk = normalizeWebCopilotSessionKey(sessionKey)
+    return webCompanionChatStore.filter((m) => m.sessionKey === sk).slice(-Math.max(1, limit))
   },
 
-  agentClearCompanionChat() {
-    const cnt = webCompanionChatStore.length
+  agentClearCompanionChat(sessionKey?: string | null) {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    if (blind) return 0
+    const sk = normalizeWebCopilotSessionKey(sessionKey)
+    const kept = webCompanionChatStore.filter((m) => m.sessionKey !== sk)
+    const removed = webCompanionChatStore.length - kept.length
     webCompanionChatStore.length = 0
-    return cnt
+    webCompanionChatStore.push(...kept)
+    webCompanionSessionMeta.delete(sk)
+    return removed
+  },
+
+  agentListCompanionChatSessions(limit = 60): CompanionChatSessionSummaryDto[] {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    if (blind) return []
+    return summarizeWebCompanionSessions(limit)
+  },
+
+  agentCreateCompanionChatSession(title?: string | null): CompanionChatSessionSummaryDto {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    if (blind) {
+      throw new Error('Đang thi mù Blind Dojo — không mở phiên tiền thật mới để chống lộ đề.')
+    }
+    const nowMs = Date.now()
+    const short8 = Math.random().toString(36).slice(2, 10)
+    const sessionKey = `copilot:thread_${nowMs}_${short8}`
+    const cleanTitle = (title ?? '').trim().slice(0, 56) || 'Cuộc trò chuyện mới'
+    webCompanionSessionMeta.set(sessionKey, {
+      title: cleanTitle,
+      pinned: false,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    })
+    return {
+      sessionKey,
+      title: cleanTitle,
+      lastSymbolContext: null,
+      lastTradingDate: null,
+      previewSnippet: '',
+      messageCount: 0,
+      pinned: false,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    }
+  },
+
+  agentRenameCompanionChatSession(
+    sessionKey: string,
+    title: string,
+  ): CompanionChatSessionSummaryDto {
+    const blind = Boolean(webReplay && webReplay.ticker.startsWith('MÃ ẨN'))
+    if (blind) {
+      throw new Error('Đang thi mù Blind Dojo — không đổi tên phiên tiền thật để chống lộ đề.')
+    }
+    const sk = normalizeWebCopilotSessionKey(sessionKey)
+    const cleanTitle = title.replace(/\s+/g, ' ').trim().slice(0, 56)
+    if (!cleanTitle) {
+      throw new Error('Tiêu đề phiên hội thoại không được để trống.')
+    }
+    const nowMs = Date.now()
+    const prev = webCompanionSessionMeta.get(sk)
+    webCompanionSessionMeta.set(sk, {
+      title: cleanTitle,
+      pinned: prev?.pinned ?? false,
+      createdAtMs: prev?.createdAtMs ?? nowMs,
+      updatedAtMs: nowMs,
+    })
+    const found = summarizeWebCompanionSessions(200).find((s) => s.sessionKey === sk)
+    return (
+      found ?? {
+        sessionKey: sk,
+        title: cleanTitle,
+        lastSymbolContext: null,
+        lastTradingDate: null,
+        previewSnippet: '',
+        messageCount: 0,
+        pinned: false,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      }
+    )
   },
 
   companionSyncRealPortfolio() {
@@ -4686,31 +4889,31 @@ export const webFallbackApi = {
         guideId: 'guide_01',
         title: '1. Quy Trình 15 Phút Mỗi Ngày',
         markdown:
-          '# Quy Trình 15 Phút Mỗi Ngày\n- **08:40 Sáng:** Xem 9 Quả Bóng, kiểm tra Khiên Danh Mục Thật và cam kết tránh Top 1 tật xấu.\n- **09:00–14:45:** Chế độ Tĩnh tâm chống nhiễu.\n- **15:10 Chiều:** Phản tư 5 giây & 1 ván Dojo.',
+          '# Quy Trình 15 Phút Mỗi Ngày (`🧭 Hôm Nay`)\n- **08:40 Sáng:** Nhìn `Market Pulse Strip` (`VNINDEX · RVol` + Hộp số `0/2/4/6 Slot`), xem `📋 Kế Hoạch` & ghim `📌 Kế hoạch mã` lên biểu đồ, rà `💼 Danh Mục` (Trong phiên vs Tổng vị thế) & `🔭 Theo Dõi & Cơ Hội` (`🔔 Cần Chú Ý`).\n- **09:00–14:45:** Chế độ Tĩnh tâm, bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi mua.\n- **15:10 Chiều:** `🗄️ Dữ Liệu → 🔄 Làm Mới Toàn Bộ (1 Chạm)`, lọc `🎯 Cơ Hội QMV` & tập 1 ván `🥋 Dojo`.',
       },
       {
         guideId: 'guide_02',
-        title: '2. Bản Đồ Đồng Hành vs. Chuyên Sâu',
+        title: '2. Bản Đồ 3 Không Gian & Sumi AI',
         markdown:
-          '# Bản Đồ Giao Diện 2 Chế Độ\n- **🧭 Đồng Hành Hàng Ngày:** 2 cột tối giản (Sumi Agent + 1 Biểu đồ sạch).\n- **📈 Supercharts Chuyên Sâu:** Đầy đủ 39 chỉ báo, 43 công cụ vẽ, Screener & Backtest.',
+          '# Bản Đồ 3 Không Gian Làm Việc & `Sumi AI` 3 Nấc\n- **`🧭 Hôm Nay`:** `Market Pulse Strip` + `📋 Kế Hoạch` · `💼 Danh Mục` · `🔭 Theo Dõi & Cơ Hội` + Thanh hỏi nhanh `40px`.\n- **`📈 Phân Tích & Lọc Mã`:** Đa biểu đồ `1–4` ô, `41` chỉ báo, `BottomTradingDock` có 1 nút phóng to chuẩn `[⤢]` mở `100%` chiều cao cho `🛡️ Danh Mục & 141 Chiến Dịch`, `🔍 Bộ Lọc QMV`, `🧭 Bản Đồ Ngành RRG`.\n- **`🧪 Luyện Tập & Lab` & `🤖 Sumi AI`:** 6 công cụ Lab + Khung `Sumi AI` Toàn màn hình `100%` (`⌘⇧J` / `Alt+C`) có cột trái `🕘 Lịch sử Session`.',
       },
       {
         guideId: 'guide_03',
         title: '3. Từ Điển Bình Dân Hóa Thuật Ngữ',
         markdown:
-          '# Từ Điển Bình Dân\n- **9 Quả Bóng:** Đèn giao thông vĩ mô (0/3..3/3).\n- **Keylevel Medio:** Đáy cấu trúc bảo vệ xu hướng tăng.\n- **123BO:** Điểm bóp cò cạn cung SL ngắn.',
+          '# Từ Điển Bình Dân\n- **9 Quả Bóng & Hộp Số 0/2/4/6 Slot:** Trần vốn cổ phiếu tối đa (`1 Slot = 12.5% NAV`).\n- **`📌 Mốc Kế Hoạch trên Biểu đồ`:** Vạch kích hoạt / SL / TP ghim trực tiếp lên đồ thị.\n- **Keylevel Medio & 123BO:** Đáy cấu trúc bảo vệ xu hướng tăng & điểm bóp cò tiết cung.',
       },
       {
         guideId: 'guide_04',
-        title: '4. Danh Mục Thật & Gương Sai Lầm 2021–2026',
+        title: '4. Danh Mục Thật & Giải Phẫu 141 Chiến Dịch',
         markdown:
-          '# Gương Sai Lầm 2021–2026\n- Tự động bóc tách 10 căn bệnh M01..M10 bằng Ánh xạ 2 Mặt Phẳng Giá (Dual-Plane) mà không tốn 1 phút viết tay nhật ký.',
+          '# Danh Mục Thật & Giải Phẫu 141 Chiến Dịch\n- Xem nhanh chip nhắc kỷ luật `[Khóa M03] / [Tránh M0x]` ngay trên `🧭 Hôm Nay → 💼 Danh Mục`, và mở bảng đầy đủ tại `📈 Phân Tích & Lọc Mã → 🛡️ Danh Mục & 141 Chiến Dịch` (bấm `[⤢]` phóng full màn hình, nhấp đúp dòng mã mở lại đồ thị).',
       },
       {
         guideId: 'guide_05',
         title: '5. Phòng Tập Dojo & Chuỗi Kỷ Luật 🔥',
         markdown:
-          '# Phòng Tập Mù Dojo & Streak\n- Bấm `🥋 Đánh Lại Trong Dojo` trên chính chiến dịch sai lầm cũ của bạn để luyện phản xạ cắt lỗ & giữ Chuỗi Ngày Kỷ Luật.',
+          '# Phòng Tập Mù Dojo & Streak\n- Mở `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2` hoặc bấm `🥋 Dojo` trên từng dòng chiến dịch sai lầm ở bảng `141 Chiến Dịch` để luyện phản xạ cắt lỗ không thiên kiến & giữ `Chuỗi Ngày Kỷ Luật 🔥`.',
       },
     ]
   },

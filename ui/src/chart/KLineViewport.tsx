@@ -3298,10 +3298,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           }}
         >
           <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
-            <span
-              className="w-1.5 h-1.5 rounded-full shrink-0"
-              style={{ backgroundColor: isActive ? 'var(--tv-accent)' : 'var(--tv-text-muted)' }}
-            />
             <span className="font-semibold truncate">{shortSymbol}</span>
             {exchangeCode && (
               <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>

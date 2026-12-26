@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, Grid2x2, RefreshCw, Compass } from 'lucide-react'
+import { Grid2x2, RefreshCw, Compass } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { MarketBreadthRrgResponse, RrgQuadrant, SymbolBreadthRotation } from '../../types/market'
@@ -607,7 +607,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
       <div className="flex-1 min-h-0 overflow-auto tv-scroll p-2.5">
         {loading && !data ? (
           <div className="flex items-center justify-center h-full gap-2 text-[12px]" style={{ color: 'var(--tv-text-secondary)' }}>
-            <Activity className="w-4 h-4 animate-pulse motion-reduce:animate-none" />
+            <RefreshCw className="w-4 h-4 animate-spin motion-reduce:animate-none" />
             <span>Đang tổng hợp độ rộng thị trường & RRG nhân quả so với HOSE:VNINDEX...</span>
           </div>
         ) : !snap ? (

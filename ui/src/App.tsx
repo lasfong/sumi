@@ -50,6 +50,7 @@ export const App: React.FC = () => {
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const sumiAgentWidth = useWorkspaceStore((s) => s.sumiAgentWidth)
+  const sumiAgentViewMode = useWorkspaceStore((s) => s.sumiAgentViewMode)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const clampGeometryToViewport = useWorkspaceStore((s) => s.clampGeometryToViewport)
@@ -263,10 +264,23 @@ export const App: React.FC = () => {
         return
       }
 
+      // Sumi v4.5.1: Global `⌘⇧J` / `Ctrl+Shift+J` opens/toggles 100% Full-Screen Multi-Session Sumi AI Workspace!
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.shiftKey &&
+        (e.code === 'KeyJ' || e.key.toLowerCase() === 'j')
+      ) {
+        e.preventDefault()
+        useWorkspaceStore.getState().toggleSumiAgentFullscreen()
+        return
+      }
+
       // Milestone M6: Global `⌘J` / `Ctrl+J` toggles Sumi Agent Co-Pilot Drawer anywhere!
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.altKey &&
+        !e.shiftKey &&
         (e.code === 'KeyJ' || e.key.toLowerCase() === 'j')
       ) {
         e.preventDefault()
@@ -467,7 +481,7 @@ export const App: React.FC = () => {
               {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
               <div
                 className={
-                  !proZenMode && bottomDockOpen && bottomDockFullTableMode
+                  !proZenMode && bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
                     ? 'hidden'
                     : `relative grid ${effectiveGridClass} flex-1 min-w-0 min-h-0 overflow-hidden`
                 }
@@ -594,16 +608,19 @@ export const App: React.FC = () => {
       <TradePlannerModal />
       <SessionDebriefModal />
 
-      {/* Non-intrusive Toast Stack (bottom-right, auto-shifting left of SumiAgentDrawer ⌘J so TopHeader popovers stay 100% uncovered) */}
+      {/* Non-intrusive Toast Stack (bottom-right, GPU-composited translateX left of SumiAgentDrawer in drawer mode) */}
       {toasts.length > 0 && (
         <div
           role="region"
           aria-label="Thông báo hệ thống"
           aria-live="polite"
           data-testid="workstation-toast-stack"
-          className="fixed bottom-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-[right] duration-150"
+          className="fixed bottom-4 right-4 z-50 flex flex-col gap-1.5 max-w-sm pointer-events-none transition-transform duration-150 motion-reduce:transition-none"
           style={{
-            right: sumiAgentOpen ? 'calc(var(--sumi-agent-open-w, 380px) + 16px)' : '16px',
+            transform:
+              sumiAgentOpen && sumiAgentViewMode !== 'fullscreen'
+                ? 'translateX(calc(-1 * var(--sumi-agent-open-w, 380px)))'
+                : 'translateX(0)',
           }}
         >
           {toasts.map((t) => (

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { BookOpen, Compass, HelpCircle, Search, X } from 'lucide-react'
+import { BookOpen, Bot, Compass, HelpCircle, LineChart, Search, X } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { CompanionGuideChapterDto } from '../../types/market'
@@ -13,6 +13,7 @@ export const HelpAndGuideModal: React.FC = () => {
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
   const setCompanionCard = useWorkspaceStore((s) => s.setCompanionCard)
+  const openSumiAgentOnboarding = useWorkspaceStore((s) => s.openSumiAgentOnboarding)
 
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const backdropPointerDownOutsideRef = useRef<boolean>(false)
@@ -235,38 +236,57 @@ export const HelpAndGuideModal: React.FC = () => {
 
         {/* Footer Quick Actions */}
         <div
-          className="flex items-center justify-between px-4 py-2.5 text-[11px] shrink-0"
+          className="flex items-center justify-between gap-2 px-4 py-2.5 text-[11px] shrink-0 flex-wrap"
           style={{
             backgroundColor: 'var(--tv-bg-panel)',
             borderTop: '1px solid var(--tv-border)',
           }}
         >
           <span style={{ color: 'var(--tv-text-secondary)' }}>
-            Mẹo: Bạn cũng có thể gõ hỏi trực tiếp bằng tiếng Việt tự nhiên ngay trong khung chat Sumi Agent!
+            Mẹo: Mở Sumi AI Toàn màn hình (⌘⇧J / Alt+C) để hỏi đáp từng bước và giữ trọn lịch sử các phiên cũ!
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
+              data-testid="help-guide-goto-today-btn"
               onClick={() => {
                 setUiMode('companion')
-                setCompanionCard('checklist')
+                setCompanionCard('plan')
                 setHelpGuideModalOpen(false)
               }}
-              className="flex items-center gap-1 px-3 py-1 rounded font-semibold bg-[#089981] text-white border-0 cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#089981] text-white border-0 cursor-pointer"
             >
               <Compass className="w-3.5 h-3.5" />
-              <span>Về Chế Độ Đồng Hành 15p/Ngày</span>
+              <span>🧭 Về Hôm Nay</span>
             </button>
             <button
               type="button"
+              data-testid="help-guide-goto-pro-btn"
               onClick={() => {
                 setUiMode('pro')
                 setHelpGuideModalOpen(false)
               }}
-              className="flex items-center gap-1 px-3 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
             >
-              <Compass className="w-3.5 h-3.5" />
-              <span>Mở Supercharts Chuyên Sâu</span>
+              <LineChart className="w-3.5 h-3.5" />
+              <span>📈 Mở Phân Tích &amp; Lọc Mã</span>
+            </button>
+            <button
+              type="button"
+              data-testid="help-guide-ask-ai-mentor-btn"
+              onClick={() => {
+                setHelpGuideModalOpen(false)
+                openSumiAgentOnboarding()
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold border cursor-pointer"
+              style={{
+                backgroundColor: 'rgba(41, 98, 255, 0.14)',
+                borderColor: 'rgba(41, 98, 255, 0.45)',
+                color: 'var(--tv-accent-text)',
+              }}
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span>🤖 Nhờ Sumi AI Hướng Dẫn Từng Bước</span>
             </button>
           </div>
         </div>

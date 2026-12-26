@@ -912,8 +912,10 @@ export const TradePlannerModal: React.FC = () => {
         <div className="flex items-center gap-2">
           <Calculator className="w-4 h-4" style={{ color: 'var(--tv-accent-text)' }} />
           <div>
-            <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold flex items-center gap-2 flex-wrap">
-              <span>Kế Hoạch Đi Vốn &amp; Quản Trị Rủi Ro — {ticker}</span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold">
+                Kế Hoạch Đi Vốn &amp; Quản Trị Rủi Ro — {ticker}
+              </h2>
               {isVn30Futures && (
                 <span
                   className="px-1.5 py-0.5 rounded text-[11px] font-bold"
@@ -925,7 +927,7 @@ export const TradePlannerModal: React.FC = () => {
                   Phái sinh VN30F · T+0
                 </span>
               )}
-            </h2>
+            </div>
             <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               {isVn30Futures
                 ? 'Hợp đồng tương lai VN30 · Hệ số nhân: 100,000 ₫/điểm · Bước giá 0.1 điểm · Thanh toán & Ký quỹ T+0'
@@ -1333,9 +1335,9 @@ export const TradePlannerModal: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-panel)' }}
           >
             <div
-              className="h-full rounded transition-all duration-150"
+              className="h-full w-full rounded origin-left transition-[transform,background-color] duration-150 motion-reduce:transition-none"
               style={{
-                width: `${Math.max(3, cashCoveragePct)}%`,
+                transform: `scaleX(${Math.min(1, Math.max(0.03, cashCoveragePct / 100))})`,
                 backgroundColor:
                   cashShortfallVnd > 0
                     ? '#F23645'

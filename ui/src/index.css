@@ -88,6 +88,10 @@
   scrollbar-color: var(--tv-scrollbar-thumb) var(--tv-scrollbar-track);
 }
 
+svg.lucide {
+  stroke-width: 1.75;
+}
+
 :root:has(> head > meta[name="color-scheme"][content="dark"]),
 :root[data-theme="dark"] {
   color-scheme: dark;

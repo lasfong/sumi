@@ -50,7 +50,6 @@ export const BottomTradingDock: React.FC = () => {
 
   const setBottomDockOpen = useWorkspaceStore((s) => s.setBottomDockOpen)
   const setBottomDockMaximized = useWorkspaceStore((s) => s.setBottomDockMaximized)
-  const toggleBottomDockFullTableMode = useWorkspaceStore((s) => s.toggleBottomDockFullTableMode)
   const setBottomDockTab = useWorkspaceStore((s) => s.setBottomDockTab)
 
   const dockTabs = useMemo(
@@ -87,21 +86,19 @@ export const BottomTradingDock: React.FC = () => {
     el.scrollBy({ left: deltaPx, behavior: 'smooth' })
   }
 
-  const isFullTable = bottomDockOpen && bottomDockFullTableMode
+  const isDockMaximized = bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
 
   const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
-    : isFullTable
+    : isDockMaximized
       ? {}
-      : bottomDockMaximized
-        ? { height: 'min(62vh, calc(100vh - 300px))' }
-        : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
+      : { height: bottomDockHeight, maxHeight: 'calc(100vh - 300px)' }
 
   return (
     <section
-      aria-label="Thanh giao dịch, Backtest và Bộ lọc cổ phiếu"
+      aria-label="Thanh Danh mục thật, Bộ lọc QMV và Bản đồ ngành RRG"
       className={
-        isFullTable
+        isDockMaximized
           ? 'flex flex-col flex-1 min-h-0 overflow-hidden'
           : 'flex flex-col shrink-0 overflow-hidden'
       }
@@ -197,7 +194,7 @@ export const BottomTradingDock: React.FC = () => {
           <button
             type="button"
             aria-label="Cuộn thanh công cụ sang phải"
-            title="Xem tiếp Sổ Tiền Kiểm & Đài Khảo Nghiệm 16 Năm"
+            title="Cuộn sang các tab bên phải"
             onClick={() => scrollTabsBy(220)}
             className="tv-icon-btn w-5 h-6 shrink-0"
           >
@@ -206,44 +203,44 @@ export const BottomTradingDock: React.FC = () => {
         )}
 
         <div className="flex items-center gap-1 shrink-0">
-          {bottomDockOpen && (
-            <button
-              type="button"
-              data-testid="dock-toggle-hide-chart-btn"
-              aria-pressed={bottomDockFullTableMode}
-              onClick={toggleBottomDockFullTableMode}
-              className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer whitespace-nowrap"
-              style={{
-                backgroundColor: bottomDockFullTableMode
-                  ? '#2962FF'
-                  : 'rgba(41, 98, 255, 0.12)',
-                borderColor: 'rgba(41, 98, 255, 0.45)',
-                color: bottomDockFullTableMode ? '#FFFFFF' : 'var(--tv-accent-text)',
-              }}
-              title={
-                bottomDockFullTableMode
-                  ? 'Hiện lại Đồ thị phía trên'
-                  : 'Ẩn tạm Đồ thị để mở rộng Full bảng 100% chiều cao cho Bộ lọc / RRG / 141 Chiến dịch (nhấp đúp dòng hoặc bấm 📍 Chart tự mở lại đồ thị)'
-              }
-            >
-              {bottomDockFullTableMode ? '📈 Hiện lại Đồ thị' : '⤢ Ẩn đồ thị · Full bảng'}
-            </button>
-          )}
-          {bottomDockOpen && !bottomDockFullTableMode && (
-            <button
-              type="button"
-              aria-label={bottomDockMaximized ? 'Thu về kích thước thường' : 'Phóng to bảng dưới'}
-              className="tv-icon-btn w-6 h-6"
-              onClick={() => setBottomDockMaximized(!bottomDockMaximized)}
-              title={bottomDockMaximized ? 'Thu về kích thước thường' : 'Phóng to bảng dưới'}
-            >
-              {bottomDockMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-            </button>
-          )}
           <button
             type="button"
+            data-testid="dock-maximize-toggle-btn"
+            aria-pressed={isDockMaximized}
+            aria-label={
+              isDockMaximized
+                ? 'Thu về khung chia đôi cùng đồ thị'
+                : 'Phóng to toàn khung bảng phân tích (ẩn tạm đồ thị)'
+            }
+            data-active={isDockMaximized}
+            className="tv-icon-btn !w-[24px] !h-[24px]"
+            style={
+              isDockMaximized
+                ? {
+                    backgroundColor: 'var(--tv-accent-soft)',
+                    color: 'var(--tv-accent-text)',
+                    border: '1px solid var(--tv-accent)',
+                  }
+                : undefined
+            }
+            onClick={() => setBottomDockMaximized(!isDockMaximized)}
+            title={
+              isDockMaximized
+                ? 'Thu về khung chia đôi cùng đồ thị (nhấp đúp dòng mã hoặc bấm 📍 Chart cũng tự hiện lại đồ thị)'
+                : 'Phóng to bảng phân tích 100% chiều cao (ẩn tạm đồ thị phía trên)'
+            }
+          >
+            {isDockMaximized ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="dock-collapse-toggle-btn"
             aria-label={bottomDockOpen ? 'Thu gọn bảng dưới' : 'Mở rộng bảng dưới'}
-            className="tv-icon-btn w-6 h-6"
+            className="tv-icon-btn !w-[24px] !h-[24px]"
             onClick={() => setBottomDockOpen(!bottomDockOpen)}
             title={bottomDockOpen ? 'Thu gọn bảng dưới' : 'Mở rộng bảng dưới'}
           >

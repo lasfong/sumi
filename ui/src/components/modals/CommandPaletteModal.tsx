@@ -133,7 +133,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'cmd-help-guide-f1',
         category: 'Cẩm Nang',
         title: 'Mở Cẩm Nang Hướng Dẫn Sử Dụng Sumi 5 Tập (Tiếng Việt Đời Thường)',
-        subtitle: 'Quy trình 15p/ngày, Từ điển bình dân, Danh mục thật & Gương sai lầm 2021–2026',
+        subtitle: 'Quy trình 15p/ngày, Bản đồ 3 Không gian, Từ điển bình dân & Giải phẫu 141 Chiến dịch',
         shortcut: 'F1',
         keywords: 'f1 help guide cam nang huong dan tu dien bat dau',
         run: () => {
@@ -165,24 +165,11 @@ export const CommandPaletteModal: React.FC = () => {
         },
       },
       {
-        id: 'cmd-mistake-mirror',
-        category: 'Danh Mục Thật',
-        title: 'Mở 🪞 Gương Sai Lầm 2021–2026 (10 Bệnh M01–M10 Dual-Plane)',
-        subtitle: 'Xem Top tật xấu làm rò rỉ tiền & đánh lại lệnh sai trong Phòng Tập Dojo',
-        keywords: 'forensics guong sai lam hoc phi m01 m02 fomo bagholding',
-        run: () => {
-          close()
-          setUiMode('pro')
-          setBottomDockOpen(true)
-          setBottomDockTab('real_portfolio')
-        },
-      },
-      {
         id: 'cmd-dock-real-portfolio',
         category: 'Danh Mục Thật',
-        title: 'Mở Bảng Danh Mục Thật & Giải Phẫu 2021–2026 (Chuyên Sâu)',
-        subtitle: 'Xem bảng tiến bộ từng năm 2021..2026 & lọc toàn bộ chiến dịch lịch sử',
-        keywords: 'real portfolio dock giai phau bang nam',
+        title: 'Mở 🛡️ Danh Mục & 141 Chiến Dịch (Giải Phẫu 10 Bệnh M01–M10 Dual-Plane)',
+        subtitle: 'Xem bảng tiến bộ từng năm 2021..2026, lọc chiến dịch lịch sử & đánh lại lệnh sai trong Dojo',
+        keywords: 'real portfolio dock giai phau bang nam 141 chien dich forensics hoc phi m01 m02 fomo bagholding',
         run: () => {
           close()
           setUiMode('pro')
@@ -410,10 +397,10 @@ export const CommandPaletteModal: React.FC = () => {
       {
         id: 'cmd-focus-ai-reader',
         category: 'Bố cục',
-        title: 'Bật / Tắt Chế Độ 💬 Đọc Rộng Khung Chat Sumi Agent',
-        subtitle: 'Mở rộng khung đọc AI thoáng đãng trên cả Trang Đồng Hành & Chuyên Sâu',
+        title: 'Bật / Tắt Không Gian 🤖 Sumi AI Toàn Màn Hình 100% (Đa Phiên)',
+        subtitle: 'Mở khung trò chuyện Sumi AI phủ kín 100% màn hình kèm cột trái Lịch sử Session & Cẩm nang',
         shortcut: 'Alt+C',
-        keywords: 'focus ai doc rong chat sumi agent alt+c',
+        keywords: 'focus ai toan man hinh doc rong chat sumi agent lich su session alt+c cmd+shift+j',
         run: () => {
           close()
           toggleCompanionFocusAi()

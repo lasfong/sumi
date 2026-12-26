@@ -2079,6 +2079,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                   color: 'var(--tv-text-primary)',
                 }}
               >
+                {/* unslop-anything-ignore status-dot */}
                 <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: qColor }} />
                 <span className="font-bold">
                   {cell.sectorGroup.replace('GROUP_', 'N')}-{cell.moneyTier}
@@ -2675,6 +2676,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                             }`}
                           >
                             {row.qmvRealMoneyInToday && (
+                              /* unslop-anything-ignore status-dot */
                               <span
                                 role="img"
                                 aria-label="Tiền vào hôm nay"

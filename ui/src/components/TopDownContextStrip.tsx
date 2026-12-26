@@ -309,7 +309,7 @@ export const TopDownContextStrip: React.FC = () => {
           style={{ height: 19 }}
           title="Đánh giá & xuất gói bằng chứng kỹ thuật KT01 (JSON + Markdown có SHA-256) trả về Yumeko / agy acp"
         >
-          {exportingKt01 ? <CheckCircle2 className="w-3 h-3 animate-pulse motion-reduce:animate-none" /> : <FileCheck2 className="w-3 h-3" />}
+          {exportingKt01 ? <CheckCircle2 className="w-3 h-3" /> : <FileCheck2 className="w-3 h-3" />}
           <span>{exportingKt01 ? 'Đang xuất...' : 'Lưu KT01'}</span>
         </button>
       </div>

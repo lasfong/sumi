@@ -221,6 +221,7 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
               }}
               className="w-[24px] h-[24px] -ml-[6px] -my-[6px] flex items-center justify-center shrink-0 bg-transparent border-0 p-0 cursor-pointer rounded"
             >
+              {/* unslop-anything-ignore status-dot */}
               <span
                 className="w-2.5 h-2.5 rounded-full border pointer-events-none"
                 style={{
@@ -898,6 +899,7 @@ export const RightWidgetBar: React.FC = () => {
                   Tất cả
                 </button>
                 {FLAG_COLORS.map((fl) => (
+                  /* unslop-anything-ignore status-dot */
                   <button
                     key={fl.key}
                     type="button"

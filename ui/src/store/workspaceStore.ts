@@ -11,6 +11,7 @@ import type {
   ChartStyleKind,
   CompanionFocusCard,
   CompanionFocusCardInput,
+  CompanionChatSessionSummaryDto,
   CompanionPortfolioOverviewDto,
   CompanionRenderedChatItem,
   CompanionRoutineStatusDto,
@@ -37,6 +38,7 @@ import type {
   SavedScreenRecord,
   StrategyBacktestResponse,
   StrategyPresetSlug,
+  SumiAgentViewMode,
   SumiBackupSnapshotSummaryDto,
   SymbolFundamentalsResponse,
   SymbolPlanNoteStance,
@@ -675,6 +677,10 @@ export interface WorkspaceState {
   debriefModalOpen: boolean
   sumiAgentOpen: boolean
   sumiAgentWidth: number
+  sumiAgentViewMode: SumiAgentViewMode
+  sumiAgentOnboardingOpen: boolean
+  activeCompanionSessionKey: string
+  companionSessions: CompanionChatSessionSummaryDto[]
 
   // Watchlists, live quotes, alerts, layouts, data status
   watchlists: WatchlistGroup[]
@@ -823,6 +829,7 @@ export interface WorkspaceState {
   setRightTab: (tab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko') => void
   setBottomDockOpen: (open: boolean) => void
   setBottomDockMaximized: (max: boolean) => void
+  toggleBottomDockMaximized: () => void
   setBottomDockFullTableMode: (full: boolean) => void
   toggleBottomDockFullTableMode: () => void
   setBottomDockHeight: (height: number) => void
@@ -830,7 +837,13 @@ export interface WorkspaceState {
   setSumiAgentOpen: (open: boolean) => void
   toggleSumiAgentDrawer: () => void
   setSumiAgentWidth: (width: number) => void
-  submitQuickAskToSumiAgent: (prompt?: string) => void
+  setSumiAgentViewMode: (mode: SumiAgentViewMode) => void
+  toggleSumiAgentFullscreen: () => void
+  setSumiAgentOnboardingOpen: (open: boolean) => void
+  openSumiAgentOnboarding: () => void
+  setActiveCompanionSessionKey: (sessionKey: string) => void
+  setCompanionSessions: (sessions: CompanionChatSessionSummaryDto[]) => void
+  submitQuickAskToSumiAgent: (prompt?: string, openFullscreen?: boolean) => void
   consumePendingAgentQuickPrompt: () => { prompt: string; nonce: number } | null
   upsertSymbolPlanNote: (
     input: Omit<SymbolPlanNoteV1, 'updatedAtMs'> & { updatedAtMs?: number },
@@ -1188,6 +1201,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   debriefModalOpen: false,
   sumiAgentOpen: false,
   sumiAgentWidth: initialDeviceGeom.sumiAgentWidth,
+  sumiAgentViewMode: 'drawer',
+  sumiAgentOnboardingOpen: false,
+  activeCompanionSessionKey: 'copilot:daily_companion',
+  companionSessions: [],
 
   watchlists: [],
   activeWatchlistId: 'wl_qmv30',
@@ -1497,7 +1514,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const curActive = get().activeSlotId
     const visibleIds = get().panes.slice(0, visibleCount).map((p) => p.slotId)
     const nextActive = visibleIds.includes(curActive) ? curActive : (visibleIds[0] ?? 'pane-0')
-    set({ gridLayout, activeSlotId: nextActive, bottomDockFullTableMode: false })
+    set({
+      gridLayout,
+      activeSlotId: nextActive,
+      bottomDockMaximized: false,
+      bottomDockFullTableMode: false,
+    })
     schedulePersistSettings(get())
   },
 
@@ -1754,8 +1776,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   toggleMaximizeSlot: (slotId) => {
     const state = get()
     if (state.gridLayout === '1') {
-      if (state.maximizedSlotId !== null || state.bottomDockFullTableMode) {
-        set({ maximizedSlotId: null, bottomDockFullTableMode: false })
+      if (state.maximizedSlotId !== null || state.bottomDockFullTableMode || state.bottomDockMaximized) {
+        set({ maximizedSlotId: null, bottomDockMaximized: false, bottomDockFullTableMode: false })
       }
       return
     }
@@ -1763,6 +1785,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       maximizedSlotId: s.maximizedSlotId === target ? null : target,
       activeSlotId: target,
+      bottomDockMaximized: false,
       bottomDockFullTableMode: false,
     }))
   },
@@ -2131,6 +2154,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       proZenMode: false,
       proZenRestoreSnapshot: null,
       sumiAgentOpen: isCompactViewport() ? false : s.sumiAgentOpen,
+      sumiAgentViewMode: 'drawer',
       restoreRightPanelAfterAgent: false,
     })),
 
@@ -2242,6 +2266,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   applyDeepLink: (payload) => {
     if (!payload?.ticker) return
+    if (get().sumiAgentViewMode === 'fullscreen') {
+      set({ sumiAgentViewMode: 'drawer' })
+    }
     const curSlot = get().activeSlotId
     const prevPane = get().panes.find((p) => p.slotId === curSlot)
     const tickerUnchanged = prevPane?.ticker.toUpperCase() === payload.ticker.trim().toUpperCase()
@@ -2326,7 +2353,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setBottomDockMaximized: (bottomDockMaximized) => {
     set({
       bottomDockMaximized,
-      bottomDockFullTableMode: false,
+      bottomDockFullTableMode: bottomDockMaximized,
+      bottomDockOpen: true,
+      proZenMode: false,
+      proZenRestoreSnapshot: null,
+    })
+  },
+  toggleBottomDockMaximized: () => {
+    const s = get()
+    const next = !(s.bottomDockOpen && (s.bottomDockMaximized || s.bottomDockFullTableMode))
+    set({
+      bottomDockMaximized: next,
+      bottomDockFullTableMode: next,
       bottomDockOpen: true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
@@ -2335,18 +2373,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setBottomDockFullTableMode: (bottomDockFullTableMode) => {
     set({
       bottomDockFullTableMode,
+      bottomDockMaximized: bottomDockFullTableMode,
       bottomDockOpen: true,
-      bottomDockMaximized: false,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
   },
   toggleBottomDockFullTableMode: () => {
-    const next = !get().bottomDockFullTableMode
+    const s = get()
+    const next = !(s.bottomDockOpen && (s.bottomDockMaximized || s.bottomDockFullTableMode))
     set({
       bottomDockFullTableMode: next,
+      bottomDockMaximized: next,
       bottomDockOpen: true,
-      bottomDockMaximized: false,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
@@ -2386,6 +2425,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       userPickedDockTab: true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
+      sumiAgentViewMode: 'drawer',
     })
     schedulePersistSettings(get())
   },
@@ -3373,6 +3413,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const snap = await api.replayStartRandomBlindDrill('1D', null, theme ?? null)
       set((s) => ({
         preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
+        sumiAgentViewMode: 'drawer',
         panes: s.panes.map((p) =>
           p.slotId === slot
             ? { ...p, ticker: snap.ticker, interval: '1D', showVnBands: false }
@@ -3422,6 +3463,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((s) => ({
         inspectedAutonomousCampaign: null,
         bottomDockMaximized: false,
+        bottomDockFullTableMode: false,
+        sumiAgentViewMode: 'drawer',
         preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
         panes: s.panes.map((p) =>
           p.slotId === slot
@@ -3889,6 +3932,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
       return {
         sumiAgentOpen: false,
+        sumiAgentViewMode: 'drawer',
         rightPanelOpen: s.restoreRightPanelAfterAgent ? true : s.rightPanelOpen,
         restoreRightPanelAfterAgent: false,
       }
@@ -3901,10 +3945,40 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
       return {
         sumiAgentOpen: false,
+        sumiAgentViewMode: 'drawer',
         rightPanelOpen: s.restoreRightPanelAfterAgent ? true : s.rightPanelOpen,
         restoreRightPanelAfterAgent: false,
       }
     }),
+  setSumiAgentViewMode: (sumiAgentViewMode) =>
+    set({
+      sumiAgentViewMode,
+      sumiAgentOpen: true,
+    }),
+  toggleSumiAgentFullscreen: () =>
+    set((s) => {
+      if (!s.sumiAgentOpen) {
+        return { sumiAgentOpen: true, sumiAgentViewMode: 'fullscreen' }
+      }
+      return {
+        sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : 'fullscreen',
+      }
+    }),
+  setSumiAgentOnboardingOpen: (sumiAgentOnboardingOpen) => set({ sumiAgentOnboardingOpen }),
+  openSumiAgentOnboarding: () =>
+    set({
+      sumiAgentOpen: true,
+      sumiAgentOnboardingOpen: true,
+    }),
+  setActiveCompanionSessionKey: (sessionKey) => {
+    const clean = sessionKey.trim()
+    const nextKey =
+      clean.startsWith('copilot:') && !clean.toLowerCase().startsWith('blind:')
+        ? clean
+        : 'copilot:daily_companion'
+    set({ activeCompanionSessionKey: nextKey })
+  },
+  setCompanionSessions: (companionSessions) => set({ companionSessions }),
   setSumiAgentWidth: (width) => {
     const { w } = currentViewportSize()
     const clamped = clampSumiAgentDrawerWidth(width, w)
@@ -3962,12 +4036,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       uiMode: mode,
       activeSlotId: mode === 'companion' || mode === 'lab' ? 'pane-0' : s.activeSlotId,
+      sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
     }))
     schedulePersistSettings(get())
   },
 
   setActiveLabTool: (activeLabTool) => {
-    set({ activeLabTool })
+    set((s) => ({
+      activeLabTool,
+      sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
+    }))
     schedulePersistSettings(get())
   },
 
@@ -3979,14 +4057,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeSlotId: 'pane-0',
       proZenMode: false,
       proZenRestoreSnapshot: null,
+      sumiAgentViewMode: 'drawer',
     })
     schedulePersistSettings(get())
   },
 
-  submitQuickAskToSumiAgent: (prompt) => {
+  submitQuickAskToSumiAgent: (prompt, openFullscreen) => {
     const clean = (prompt ?? '').trim()
     set((s) => ({
       sumiAgentOpen: true,
+      sumiAgentViewMode: openFullscreen ? 'fullscreen' : s.sumiAgentViewMode,
       pendingAgentQuickPrompt: clean
         ? { prompt: clean, nonce: (s.pendingAgentQuickPrompt?.nonce ?? 0) + 1 }
         : s.pendingAgentQuickPrompt,
@@ -4085,10 +4165,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setCompanionCard: (card) =>
-    set({
+    set((s) => ({
       companionCard: normalizeCompanionFocusCard(card),
       companionCardExpanded: true,
-    }),
+      sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
+    })),
 
   setCompanionCardExpanded: (companionCardExpanded) =>
     set({
@@ -4178,19 +4259,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return
     }
     if (preset === 'focus_ai') {
-      const snap =
-        s.companionPreset === 'balanced'
-          ? {
-              leftWidth: s.companionLeftWidth,
-              topCardHeight: s.companionTopCardHeight,
-              cardExpanded: s.companionCardExpanded,
-            }
-          : s.companionPrePresetSnapshot
+      const wideTarget = clampSumiAgentDrawerWidth(Math.round(w * 0.52), w)
       set({
-        companionPreset: 'focus_ai',
-        companionPrePresetSnapshot: snap,
-        companionCardExpanded: false,
-        companionLeftWidth: clampCompanionLeftWidth(Math.round(w * 0.54), w),
+        sumiAgentOpen: true,
+        sumiAgentViewMode: 'fullscreen',
+        sumiAgentPreWideWidth: s.sumiAgentPreWideWidth ?? s.sumiAgentWidth,
+        sumiAgentWidth: wideTarget,
       })
       return
     }
@@ -4206,26 +4280,50 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({
       companionPreset: 'zen_chart',
       companionPrePresetSnapshot: snap,
+      sumiAgentOpen: false,
+      sumiAgentViewMode: 'drawer',
     })
   },
 
   toggleCompanionFocusAi: () => {
+    const { w } = currentViewportSize()
     const s = get()
+    const wideTarget = clampSumiAgentDrawerWidth(Math.round(w * 0.52), w)
     if (!s.sumiAgentOpen) {
-      s.setSumiAgentOpen(true)
-      if (s.sumiAgentPreWideWidth === null) {
-        s.toggleSumiAgentWideReader()
-      }
+      set({
+        sumiAgentOpen: true,
+        sumiAgentViewMode: 'fullscreen',
+        sumiAgentPreWideWidth: s.sumiAgentWidth,
+        sumiAgentWidth: wideTarget,
+      })
       return
     }
-    if (s.uiMode === 'pro') {
-      s.toggleSumiAgentWideReader()
+    if (s.sumiAgentViewMode !== 'fullscreen') {
+      set({ sumiAgentViewMode: 'fullscreen' })
       return
     }
-    if (s.sumiAgentPreWideWidth !== null) {
-      s.toggleSumiAgentWideReader()
+    if (s.sumiAgentPreWideWidth !== null && s.uiMode !== 'pro') {
+      const restored = clampSumiAgentDrawerWidth(
+        s.sumiAgentPreWideWidth ?? DEFAULT_SUMI_AGENT_WIDTH,
+        w,
+      )
+      set({
+        sumiAgentOpen: false,
+        sumiAgentViewMode: 'drawer',
+        sumiAgentWidth: restored,
+        sumiAgentPreWideWidth: null,
+      })
+      return
     }
-    s.setSumiAgentOpen(false)
+    const restored =
+      s.sumiAgentPreWideWidth !== null
+        ? clampSumiAgentDrawerWidth(s.sumiAgentPreWideWidth, w)
+        : s.sumiAgentWidth
+    set({
+      sumiAgentViewMode: 'drawer',
+      sumiAgentWidth: restored,
+      sumiAgentPreWideWidth: null,
+    })
   },
 
   toggleZenChartMode: () => {
@@ -4257,6 +4355,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         bottomDockOpen: false,
         rightPanelOpen: false,
         sumiAgentOpen: false,
+        sumiAgentViewMode: 'drawer',
       })
     }
   },
@@ -4515,7 +4614,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const isVn = tk.startsWith('HOSE:') || tk.startsWith('HNX:') || tk.startsWith('UPCOM:')
     set((s) => ({
       yumekoAsOf: null,
+      bottomDockMaximized: false,
       bottomDockFullTableMode: false,
+      sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
       inspectedAutonomousCampaign: null,
       inspectedRealCampaign: campaign,
       panes: s.panes.map((p) =>
@@ -4556,6 +4657,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         inspectedAutonomousCampaign: null,
         inspectedRealCampaign: null,
         bottomDockMaximized: false,
+        bottomDockFullTableMode: false,
+        sumiAgentViewMode: 'drawer',
         preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
         panes: s.panes.map((p) =>
           p.slotId === slot

@@ -23,6 +23,7 @@ import {
   LogIn,
   LogOut,
   Maximize2,
+  Minimize2,
   Moon,
   PanelBottom,
   PanelRight,
@@ -90,8 +91,6 @@ export const TopHeader: React.FC = () => {
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const setUiMode = useWorkspaceStore((s) => s.setUiMode)
   const companionPreset = useWorkspaceStore((s) => s.companionPreset)
-  const setCompanionPreset = useWorkspaceStore((s) => s.setCompanionPreset)
-  const toggleCompanionFocusAi = useWorkspaceStore((s) => s.toggleCompanionFocusAi)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
   const setHelpGuideModalOpen = useWorkspaceStore((s) => s.setHelpGuideModalOpen)
@@ -400,6 +399,7 @@ export const TopHeader: React.FC = () => {
                       style={{ backgroundColor: 'var(--tv-bg-panel)' }}
                     >
                       <span className="flex items-center gap-1.5 font-semibold text-[11px]">
+                        {/* unslop-anything-ignore status-dot */}
                         <span
                           className="w-2.5 h-2.5 rounded-full shrink-0"
                           style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
@@ -940,83 +940,29 @@ export const TopHeader: React.FC = () => {
 
         <div className="tv-divider-v" />
 
-        {/* Companion Quick Layout Presets (Trang 1) OR Multi-Chart Layout + Saved Layouts (Trang 2 Pro) */}
+        {/* Companion Zen Chart Toggle (Trang 1 `🧭 Hôm Nay`) OR Multi-Chart Layout + Saved Layouts (Trang 2 `📈 Phân Tích`) */}
         {uiMode === 'companion' ? (
           <>
-            <div
-              role="group"
-              aria-label="Chế độ không gian Đồng Hành"
-              data-testid="companion-layout-presets"
-              className="inline-flex items-center rounded p-0.5 gap-0.5 shrink-0"
-              style={{
-                backgroundColor: 'var(--tv-bg-chart)',
-                border: '1px solid var(--tv-border)',
-              }}
+            <button
+              type="button"
+              data-testid="companion-zen-toggle-btn"
+              className="tv-icon-btn"
+              data-active={companionPreset === 'zen_chart'}
+              aria-pressed={companionPreset === 'zen_chart'}
+              aria-label={
+                companionPreset === 'zen_chart'
+                  ? 'Thoát chế độ Zen Chart'
+                  : 'Chế độ Zen Chart toàn màn hình biểu đồ'
+              }
+              onClick={toggleZenChartMode}
+              title={`Chế độ Zen Chart toàn màn hình biểu đồ (${formatShortcut('Z', { alt: true })})`}
             >
-              {(
-                [
-                  {
-                    key: 'balanced' as const,
-                    testId: 'companion-preset-balanced',
-                    shortLabel: '◫',
-                    label: '◫ Cân bằng',
-                    title: 'Bố cục Cân bằng: Cột Tác Chiến Hàng Ngày 100% chiều cao + Biểu đồ (~62%)',
-                  },
-                  {
-                    key: 'focus_ai' as const,
-                    testId: 'companion-preset-focus-ai',
-                    shortLabel: '💬 AI',
-                    label: '💬 Hộp Chat AI',
-                    title: `Mở Hộp Chat Box Sumi AI trượt rộng (${formatShortcut('J', { mod: true })} / ${formatShortcut('C', { alt: true })}, Esc thu gọn)`,
-                  },
-                  {
-                    key: 'zen_chart' as const,
-                    testId: 'companion-preset-zen-chart',
-                    shortLabel: '📈 Zen',
-                    label: '📈 Zen Chart',
-                    title: `Toàn màn hình biểu đồ 100% (${formatShortcut('Z', { alt: true })}) — Bấm lại để khôi phục`,
-                  },
-                ] as const
-              ).map((preset) => {
-                const active =
-                  preset.key === 'focus_ai'
-                    ? sumiAgentOpen
-                    : preset.key === 'balanced'
-                      ? companionPreset === 'balanced' && !sumiAgentOpen
-                      : companionPreset === preset.key
-                return (
-                  <button
-                    key={preset.key}
-                    type="button"
-                    data-testid={preset.testId}
-                    aria-pressed={active}
-                    title={preset.title}
-                    onClick={() => {
-                      if (preset.key === 'focus_ai') {
-                        toggleCompanionFocusAi()
-                        return
-                      }
-                      if (sumiAgentOpen && preset.key === 'balanced') {
-                        useWorkspaceStore.getState().setSumiAgentOpen(false)
-                      }
-                      setCompanionPreset(
-                        companionPreset === preset.key && preset.key !== 'balanced'
-                          ? 'balanced'
-                          : preset.key,
-                      )
-                    }}
-                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer whitespace-nowrap"
-                    style={{
-                      backgroundColor: active ? 'var(--tv-accent-soft)' : 'transparent',
-                      color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-                    }}
-                  >
-                    <span className="2xl:hidden">{preset.shortLabel}</span>
-                    <span className="hidden 2xl:inline">{preset.label}</span>
-                  </button>
-                )
-              })}
-            </div>
+              {companionPreset === 'zen_chart' ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
             <div className="tv-divider-v" />
           </>
         ) : uiMode === 'pro' ? (
@@ -2208,7 +2154,7 @@ export const TopHeader: React.FC = () => {
               className="tv-icon-btn"
               data-active={bottomDockOpen}
               onClick={() => setBottomDockOpen(!bottomDockOpen)}
-              title="Ẩn/Hiện Thanh giao dịch dưới (Danh mục thật / Paper Broker / Backtest / Screener)"
+              title="Ẩn/Hiện Thanh phân tích dưới (Danh mục & 141 Chiến dịch / Bộ lọc QMV / Bản đồ RRG)"
             >
               <PanelBottom className="w-4 h-4" />
             </button>
@@ -2235,7 +2181,7 @@ export const TopHeader: React.FC = () => {
             borderColor: 'rgba(41, 98, 255, 0.45)',
             color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
           }}
-          title={`Mở/Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+          title={`Mở/Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Toàn màn hình ${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
         >
           <Bot className="w-3.5 h-3.5" />
           <span className="hidden 2xl:inline">Sumi&nbsp;</span>

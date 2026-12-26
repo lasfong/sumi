@@ -19,6 +19,7 @@ import type {
   CafeFImportSummary,
   ChecklistState,
   CompanionChatMessageDto,
+  CompanionChatSessionSummaryDto,
   CompanionGuideChapterDto,
   CompanionPortfolioOverviewDto,
   CompanionReminderItemDto,
@@ -1621,14 +1622,53 @@ export async function autonomousInspectorRunLive(
 
 // ─── Sumi v3.4.0: Personal Trading Coach & Daily Companion ───────────────────
 
-export async function agentListCompanionChat(limit = 120): Promise<CompanionChatMessageDto[]> {
-  if (!isTauriRuntime()) return webFallbackApi.agentListCompanionChat()
-  return invoke<CompanionChatMessageDto[]>('agent_list_companion_chat_cmd', { limit })
+export async function agentListCompanionChat(
+  limit = 120,
+  sessionKey?: string | null,
+): Promise<CompanionChatMessageDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.agentListCompanionChat(sessionKey ?? null, limit)
+  return invoke<CompanionChatMessageDto[]>('agent_list_companion_chat_cmd', {
+    sessionKey: sessionKey ?? null,
+    limit,
+  })
 }
 
-export async function agentClearCompanionChat(): Promise<number> {
-  if (!isTauriRuntime()) return webFallbackApi.agentClearCompanionChat()
-  return invoke<number>('agent_clear_companion_chat_cmd')
+export async function agentClearCompanionChat(sessionKey?: string | null): Promise<number> {
+  if (!isTauriRuntime()) return webFallbackApi.agentClearCompanionChat(sessionKey ?? null)
+  return invoke<number>('agent_clear_companion_chat_cmd', {
+    sessionKey: sessionKey ?? null,
+  })
+}
+
+export async function agentListCompanionChatSessions(
+  limit = 60,
+): Promise<CompanionChatSessionSummaryDto[]> {
+  if (!isTauriRuntime()) return webFallbackApi.agentListCompanionChatSessions(limit)
+  return invoke<CompanionChatSessionSummaryDto[]>('agent_list_companion_chat_sessions_cmd', {
+    limit,
+  })
+}
+
+export async function agentCreateCompanionChatSession(
+  title?: string | null,
+): Promise<CompanionChatSessionSummaryDto> {
+  if (!isTauriRuntime()) return webFallbackApi.agentCreateCompanionChatSession(title ?? null)
+  return invoke<CompanionChatSessionSummaryDto>('agent_create_companion_chat_session_cmd', {
+    title: title ?? null,
+  })
+}
+
+export async function agentRenameCompanionChatSession(
+  sessionKey: string,
+  title: string,
+): Promise<CompanionChatSessionSummaryDto> {
+  if (!isTauriRuntime()) {
+    return webFallbackApi.agentRenameCompanionChatSession(sessionKey, title)
+  }
+  return invoke<CompanionChatSessionSummaryDto>('agent_rename_companion_chat_session_cmd', {
+    sessionKey,
+    title,
+  })
 }
 
 export async function companionSyncRealPortfolio(params?: {
