@@ -47,7 +47,11 @@ import * as api from '../api/tauri'
 import { INDICATOR_CATALOG, findIndicatorMeta } from '../chart/indicators/catalog'
 import { COMPARE_COLORS } from '../chart/indicators/fundamentalIndicators'
 import { ALL_INTERVALS, QUICK_INTERVALS } from '../chart/periods'
-import { useWorkspaceStore, type TimezoneMode } from '../store/workspaceStore'
+import {
+  BUILTIN_SUMI_V4_INDICATOR_TEMPLATES,
+  useWorkspaceStore,
+  type TimezoneMode,
+} from '../store/workspaceStore'
 import type { ChartStyleKind, GridLayoutKind, PriceScaleKind } from '../types/market'
 import { formatShortcut } from '../utils/platform'
 import { resolveEffectiveShowVnBands } from '../utils/vnMarket'
@@ -605,63 +609,7 @@ export const TopHeader: React.FC = () => {
                 05 Mẫu Thực Chiến Chuẩn Sumi v4 (1 Chạm)
               </div>
               <div className="space-y-1 pb-1.5 border-b" style={{ borderColor: 'var(--tv-border)' }}>
-                {[
-                  {
-                    id: 'builtin_sumi_v4_t0',
-                    name: '★ T0 · Chuẩn Sumi v4',
-                    description:
-                      'Cấu trúc PA × VP60 (M2/M3) & Dòng tiền Hộp đen × Hộp số Slot (Zero-Config)',
-                    indicators: [
-                      { id: 't0_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't0_fp', name: 'SUMI_V4_FLOW_PULSE', paneId: 'pane_sumi_v4_flow', isMain: false, calcParams: [], visible: true },
-                    ],
-                  },
-                  {
-                    id: 'builtin_sumi_v4_t1',
-                    name: 'T1 · Nến Thuần & Khối Lượng',
-                    description:
-                      'Biểu đồ nến sạch chuẩn Price Action kèm Đường MA(20, 50, 200) & Khối lượng MA(5, 20)',
-                    indicators: [
-                      { id: 't1_ma', name: 'MA', paneId: 'candle_pane', isMain: true, calcParams: [20, 50, 200], visible: true },
-                      { id: 't1_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
-                    ],
-                  },
-                  {
-                    id: 'builtin_sumi_v4_t2',
-                    name: 'T2 · Mây Ichimoku QMV V7 & RS',
-                    description:
-                      'Mây Kumo QMV V7 (6-18-36) + Sức mạnh tương đối vs VNINDEX + Khối lượng',
-                    indicators: [
-                      { id: 't2_ic', name: 'ICHIMOKU', paneId: 'candle_pane', isMain: true, calcParams: [6, 18, 36, 18], visible: true },
-                      { id: 't2_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
-                      { id: 't2_rs', name: 'RS_VNINDEX', paneId: 'pane_rs', isMain: false, calcParams: [20], visible: true },
-                    ],
-                  },
-                  {
-                    id: 'builtin_sumi_v4_t3',
-                    name: 'T3 · Hộp Đen QMV & Định Giá PIT',
-                    description:
-                      'Cấu trúc Sumi v4 PA + Hộp đen QMV Gốc + Cáo–Sói–Thỏ + Định giá P/E PIT 59 cột',
-                    indicators: [
-                      { id: 't3_pa', name: 'SUMI_V4_PA_STRUCTURE', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't3_bb', name: 'QMV_STOCK_BB', paneId: 'pane_qmv_bb', isMain: false, calcParams: [], visible: true },
-                      { id: 't3_am', name: 'QMV_ACTIVE_MONEY', paneId: 'pane_qmv_am', isMain: false, calcParams: [], visible: true },
-                      { id: 't3_pe', name: 'FIN_PE', paneId: 'pane_fin_pe', isMain: false, calcParams: [], visible: true },
-                    ],
-                  },
-                  {
-                    id: 'builtin_sumi_v4_t4',
-                    name: 'T4 · Intraday & Phái Sinh VN30F1!',
-                    description:
-                      'VWAP (±1σ/±2σ) + Cấu trúc Medio Keylevel & Nukida 123BO + Khối lượng phiên',
-                    indicators: [
-                      { id: 't4_vw', name: 'VWAP', paneId: 'candle_pane', isMain: true, calcParams: [1, 2], visible: true },
-                      { id: 't4_md', name: 'PA_MEDIO_KEYLEVEL', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't4_nk', name: 'PA_NUKIDA_123BO', paneId: 'candle_pane', isMain: true, calcParams: [], visible: true },
-                      { id: 't4_vl', name: 'VOL', paneId: 'pane_vol', isMain: false, calcParams: [5, 20], visible: true },
-                    ],
-                  },
-                ].map((preset) => (
+                {BUILTIN_SUMI_V4_INDICATOR_TEMPLATES.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
@@ -1454,7 +1402,10 @@ export const TopHeader: React.FC = () => {
                               : `${(dataStatus?.stats.total_symbols ?? 0).toLocaleString('en-US')} mã`}
                             )
                           </span>
-                          <span>
+                          <span
+                            data-testid="datahub-vn-universe-freshness-span"
+                            title="Tổng chuỗi nến 1D trong kho PIT (gồm cả phiên UPCOM không khớp lệnh & mã lịch sử hủy niêm yết U1 phục vụ kiểm định chống thiên kiến sống sót); các mã đang giao dịch & Danh mục khớp theo phiên VNINDEX."
+                          >
                             Toàn sàn: {dataStatus?.freshness?.freshSeries ?? 0}/
                             {dataStatus?.freshness?.totalVnD1Series ?? dataStatus?.stats.total_symbols ?? 0} mã mới
                           </span>

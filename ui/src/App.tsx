@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import * as api from './api/tauri'
 import { KLineViewport } from './chart/KLineViewport'
@@ -7,20 +7,12 @@ import { drawingSyncBus, type DrawingSyncEvent } from './chart/drawingSyncBus'
 import type { DeepLinkPayload, ReplaySnapshotResponse } from './types/market'
 import { BottomTradingDock } from './components/BottomTradingDock'
 import { CompanionHomePanel } from './components/CompanionHomePanel'
-import { LabWorkspacePanel } from './components/LabWorkspacePanel'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
 import { ReplayControlBar } from './components/ReplayControlBar'
 import { RightWidgetBar } from './components/RightWidgetBar'
 import { SumiAgentDrawer, SumiGlobalQuickAskStrip } from './components/SumiAgentDrawer'
 import { TopDownContextStrip } from './components/TopDownContextStrip'
 import { TopHeader } from './components/TopHeader'
-import { CommandPaletteModal } from './components/modals/CommandPaletteModal'
-import { HelpAndGuideModal } from './components/modals/HelpAndGuideModal'
-import { IndicatorSettingsModal } from './components/modals/IndicatorSettingsModal'
-import { IndicatorsModal } from './components/modals/IndicatorsModal'
-import { SessionDebriefModal } from './components/modals/SessionDebriefModal'
-import { SymbolSearchModal } from './components/modals/SymbolSearchModal'
-import { TradePlannerModal } from './components/modals/TradePlannerModal'
 import { useWorkspaceStore } from './store/workspaceStore'
 import { formatShortcut } from './utils/platform'
 import {
@@ -28,6 +20,37 @@ import {
   resolveCanonicalPlanNoteTicker,
   resolveEffectiveShowVnBands,
 } from './utils/vnMarket'
+
+const LazyLabWorkspacePanel = React.lazy(() =>
+  import('./components/LabWorkspacePanel').then((m) => ({ default: m.LabWorkspacePanel })),
+)
+const LazyCommandPaletteModal = React.lazy(() =>
+  import('./components/modals/CommandPaletteModal').then((m) => ({
+    default: m.CommandPaletteModal,
+  })),
+)
+const LazyHelpAndGuideModal = React.lazy(() =>
+  import('./components/modals/HelpAndGuideModal').then((m) => ({ default: m.HelpAndGuideModal })),
+)
+const LazyIndicatorSettingsModal = React.lazy(() =>
+  import('./components/modals/IndicatorSettingsModal').then((m) => ({
+    default: m.IndicatorSettingsModal,
+  })),
+)
+const LazyIndicatorsModal = React.lazy(() =>
+  import('./components/modals/IndicatorsModal').then((m) => ({ default: m.IndicatorsModal })),
+)
+const LazySessionDebriefModal = React.lazy(() =>
+  import('./components/modals/SessionDebriefModal').then((m) => ({
+    default: m.SessionDebriefModal,
+  })),
+)
+const LazySymbolSearchModal = React.lazy(() =>
+  import('./components/modals/SymbolSearchModal').then((m) => ({ default: m.SymbolSearchModal })),
+)
+const LazyTradePlannerModal = React.lazy(() =>
+  import('./components/modals/TradePlannerModal').then((m) => ({ default: m.TradePlannerModal })),
+)
 
 export const App: React.FC = () => {
   const bootstrap = useWorkspaceStore((s) => s.bootstrap)
@@ -55,6 +78,13 @@ export const App: React.FC = () => {
   const sumiAgentViewMode = useWorkspaceStore((s) => s.sumiAgentViewMode)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const clampGeometryToViewport = useWorkspaceStore((s) => s.clampGeometryToViewport)
+  const commandPaletteOpen = useWorkspaceStore((s) => s.commandPaletteOpen)
+  const helpGuideModalOpen = useWorkspaceStore((s) => s.helpGuideModalOpen)
+  const symbolSearchOpen = useWorkspaceStore((s) => s.symbolSearchOpen)
+  const indicatorsModalOpen = useWorkspaceStore((s) => s.indicatorsModalOpen)
+  const hasEditingIndicator = useWorkspaceStore((s) => Boolean(s.editingIndicator))
+  const tradePlannerOpen = useWorkspaceStore((s) => s.tradePlannerOpen)
+  const debriefModalOpen = useWorkspaceStore((s) => s.debriefModalOpen)
 
   const setActiveSlotId = useWorkspaceStore((s) => s.setActiveSlotId)
   const toggleMaximizeSlot = useWorkspaceStore((s) => s.toggleMaximizeSlot)
@@ -478,7 +508,9 @@ export const App: React.FC = () => {
         {uiMode === 'companion' && !isDetachedWindow ? (
           <CompanionHomePanel />
         ) : uiMode === 'lab' && !isDetachedWindow ? (
-          <LabWorkspacePanel />
+          <Suspense fallback={null}>
+            <LazyLabWorkspacePanel />
+          </Suspense>
         ) : (
           <div className="flex flex-1 min-h-0 overflow-hidden relative">
             {/* 42px Left Drawing Rail (37+ tools, collapsible) */}
@@ -605,14 +637,16 @@ export const App: React.FC = () => {
           <SumiGlobalQuickAskStrip />
         )}
 
-      {/* Native <dialog> Modals */}
-      <CommandPaletteModal />
-      <HelpAndGuideModal />
-      <SymbolSearchModal />
-      <IndicatorsModal />
-      <IndicatorSettingsModal />
-      <TradePlannerModal />
-      <SessionDebriefModal />
+      {/* Native <dialog> Modals (lazy-loaded on demand) */}
+      <Suspense fallback={null}>
+        {commandPaletteOpen && <LazyCommandPaletteModal />}
+        {helpGuideModalOpen && <LazyHelpAndGuideModal />}
+        {symbolSearchOpen && <LazySymbolSearchModal />}
+        {indicatorsModalOpen && <LazyIndicatorsModal />}
+        {hasEditingIndicator && <LazyIndicatorSettingsModal />}
+        {tradePlannerOpen && <LazyTradePlannerModal />}
+        {debriefModalOpen && <LazySessionDebriefModal />}
+      </Suspense>
 
       {/* Non-intrusive Toast Stack (bottom-right, GPU-composited translateX left of SumiAgentDrawer in drawer mode) */}
       {toasts.length > 0 && (

@@ -1,0 +1,386 @@
+import type {
+  CompanionRoutineStatusDto,
+  IntervalKey,
+  MarketSlotGearboxSnapshotDto,
+  SavedIndicatorSpec,
+  ThemeMode,
+  TopDownSymbolContextDto,
+} from '../types/market'
+
+export const BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS: ReadonlySet<string> = new Set([
+  'QMV_ACTIVE_MONEY',
+  'QMV_FOREIGN_FLOW',
+  'QMV_STOCK_BB',
+  'FIN_PE',
+  'FIN_PB',
+  'FIN_ROE',
+  'FIN_EPS_YOY',
+])
+
+export interface SubPaneBudgetEntry {
+  collapsed: boolean
+  autoCollapsed?: boolean
+  heightPx: number
+  minHeightPx: number
+}
+
+export interface SubPaneHeightBudgetInput {
+  containerHeight: number
+  isMultiPane: boolean
+  preferredOpenSpecId?: string | null
+  subSpecs: ReadonlyArray<{
+    id: string
+    visible: boolean
+    collapsed?: boolean
+    paneHeightPx?: number
+  }>
+}
+
+export interface SubPaneHeightBudgetResult {
+  minCandleHeightPx: number
+  estimatedCandleHeightPx: number
+  openSlotsCount: number
+  heightsBySpecId: Map<string, SubPaneBudgetEntry>
+}
+
+/**
+ * Pure Proportional Sub-Pane Height Budget Solver (`Zero-0px-Candle-Crush` & `Zero-Zombie-Subpane` Law):
+ * 1. Guarantees `candle_pane` retains `>= 150px` (`>= 180px` in `isMultiPane` cells when space permits).
+ * 2. Guarantees every open (`collapsed: false`) sub-pane is `>= 52px` tall (`50px` in `isMultiPane`) —
+ *    never rendering `18..38px` half-sliced sub-panes with clipped titles or Y-axis badges!
+ * 3. Auto-collapses excess lower-priority sub-panes cleanly to `22px` minimized title strips (`autoCollapsed: true`),
+ *    prioritizing `preferredOpenSpecId` (user-focused `[⌃]` sub-pane) followed by top-to-bottom order.
+ */
+export function computeSubPaneHeightBudget(
+  params: SubPaneHeightBudgetInput,
+): SubPaneHeightBudgetResult {
+  const { containerHeight, isMultiPane, preferredOpenSpecId = null, subSpecs } = params
+  const heightsBySpecId = new Map<string, SubPaneBudgetEntry>()
+  const explicitCollapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
+  const candidateOpenSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
+  const separatorOverhead = subSpecs.length
+  const minOpenPanePx = isMultiPane ? 50 : 52
+
+  for (const s of explicitCollapsedSpecs) {
+    heightsBySpecId.set(s.id, {
+      collapsed: true,
+      autoCollapsed: false,
+      heightPx: 22,
+      minHeightPx: 22,
+    })
+  }
+
+  const rawNetAvailAfterExplicit =
+    Math.floor(containerHeight) - 26 - separatorOverhead - explicitCollapsedSpecs.length * 22
+  const baseAvailForRatio = Math.max(180, rawNetAvailAfterExplicit)
+  const targetMinCandle = isMultiPane
+    ? Math.max(180, Math.floor(baseAvailForRatio * 0.58))
+    : Math.max(150, Math.floor(baseAvailForRatio * 0.52))
+  // Ensure `minCandleHeightPx` never forces negative budget when all sub-panes collapse to `22px`
+  const maxPossibleCandleWhenAll22 = Math.max(
+    150,
+    rawNetAvailAfterExplicit - candidateOpenSpecs.length * 22,
+  )
+  const minCandleHeightPx = isMultiPane
+    ? Math.min(targetMinCandle, maxPossibleCandleWhenAll22)
+    : targetMinCandle
+
+  const totalSubBudget = Math.max(0, baseAvailForRatio - minCandleHeightPx)
+
+  // Determine maximum count `openK` (`0..candidateOpenSpecs.length`) that fits at `>= minOpenPanePx` each
+  // while the remaining `(candidateOpenSpecs.length - openK)` auto-collapse to `22px` strips!
+  let openK = candidateOpenSpecs.length
+  while (openK > 0) {
+    const autoCollapsedCount = candidateOpenSpecs.length - openK
+    const minRequired = openK * minOpenPanePx + autoCollapsedCount * 22
+    if (minRequired <= totalSubBudget) {
+      break
+    }
+    openK -= 1
+  }
+
+  // Select which `openK` candidate specs remain open (`preferredOpenSpecId` promoted first, then top-down)
+  const chosenOpenIds = new Set<string>()
+  if (openK > 0) {
+    if (preferredOpenSpecId && candidateOpenSpecs.some((s) => s.id === preferredOpenSpecId)) {
+      chosenOpenIds.add(preferredOpenSpecId)
+    }
+    for (const s of candidateOpenSpecs) {
+      if (chosenOpenIds.size >= openK) break
+      chosenOpenIds.add(s.id)
+    }
+  }
+
+  const activeOpenSpecs: typeof candidateOpenSpecs = []
+  let autoCollapsedTotalPx = 0
+  for (const s of candidateOpenSpecs) {
+    if (chosenOpenIds.has(s.id)) {
+      activeOpenSpecs.push(s)
+    } else {
+      heightsBySpecId.set(s.id, {
+        collapsed: true,
+        autoCollapsed: true,
+        heightPx: 22,
+        minHeightPx: 22,
+      })
+      autoCollapsedTotalPx += 22
+    }
+  }
+
+  let totalNormalPx = 0
+  if (activeOpenSpecs.length > 0) {
+    const openSubBudget = Math.max(
+      activeOpenSpecs.length * minOpenPanePx,
+      totalSubBudget - autoCollapsedTotalPx,
+    )
+    const defaultH = isMultiPane ? 56 : 84
+    const rawHeights = activeOpenSpecs.map((s) =>
+      typeof s.paneHeightPx === 'number' &&
+      Number.isFinite(s.paneHeightPx) &&
+      s.paneHeightPx >= minOpenPanePx
+        ? Math.round(s.paneHeightPx)
+        : defaultH,
+    )
+    const sumRaw = rawHeights.reduce((acc, h) => acc + h, 0)
+    const scale = sumRaw > openSubBudget ? openSubBudget / Math.max(1, sumRaw) : 1
+    const resolved = rawHeights.map((rawH) =>
+      sumRaw > openSubBudget
+        ? Math.max(minOpenPanePx, Math.floor(rawH * scale))
+        : Math.max(minOpenPanePx, rawH),
+    )
+    let curSum = resolved.reduce((acc, h) => acc + h, 0)
+    while (curSum > openSubBudget) {
+      let maxIdx = -1
+      let maxVal = minOpenPanePx
+      for (let i = 0; i < resolved.length; i++) {
+        if (resolved[i]! > maxVal) {
+          maxVal = resolved[i]!
+          maxIdx = i
+        }
+      }
+      if (maxIdx < 0) break
+      resolved[maxIdx]! -= 1
+      curSum -= 1
+    }
+    totalNormalPx = curSum
+    activeOpenSpecs.forEach((s, idx) => {
+      const resolvedH = resolved[idx]!
+      heightsBySpecId.set(s.id, {
+        collapsed: false,
+        autoCollapsed: false,
+        heightPx: resolvedH,
+        minHeightPx: Math.min(minOpenPanePx, resolvedH),
+      })
+    })
+  }
+
+  const estimatedCandleHeightPx = Math.max(
+    0,
+    rawNetAvailAfterExplicit - autoCollapsedTotalPx - totalNormalPx,
+  )
+
+  return {
+    minCandleHeightPx,
+    estimatedCandleHeightPx,
+    openSlotsCount: activeOpenSpecs.length,
+    heightsBySpecId,
+  }
+}
+
+export function deriveFailClosedFallbackSlotGearbox(
+  routineStatus: CompanionRoutineStatusDto | null | undefined,
+  topDownContext: TopDownSymbolContextDto | null | undefined,
+): MarketSlotGearboxSnapshotDto {
+  const weeklyPlan = topDownContext?.activeWeeklyScenarioPlan ?? null
+  const activeBranch = weeklyPlan?.scenarios?.find(
+    (b) => b.scenario_code === weeklyPlan.active_scenario_code,
+  )
+  const branchSlots = activeBranch?.max_slots
+  let maxSlots = 0
+  if (routineStatus?.urgentOverrideActive || routineStatus?.guardChangeAlert) {
+    maxSlots = 0
+  } else {
+    const code = (routineStatus?.nineBallCeilingCode ?? '').trim()
+    let routineSlots: number | null = null
+    if (code === '3/3') routineSlots = 6
+    else if (code === '2/3') routineSlots = 4
+    else if (code === '1/3') routineSlots = 2
+    else if (code === '0/3') routineSlots = 0
+
+    const validBranchSlots =
+      typeof branchSlots === 'number' && Number.isFinite(branchSlots)
+        ? Math.max(0, Math.min(6, Math.round(branchSlots)))
+        : null
+
+    if (routineSlots !== null && validBranchSlots !== null) {
+      maxSlots = Math.min(routineSlots, validBranchSlots)
+    } else if (routineSlots !== null) {
+      maxSlots = routineSlots
+    } else if (validBranchSlots !== null) {
+      maxSlots = validBranchSlots
+    } else {
+      maxSlots = 0
+    }
+  }
+  return {
+    maxSlots,
+    slotNavPct: 12.5,
+    maxEquityExposurePct: maxSlots * 12.5,
+    vniAboveSma20: maxSlots >= 4,
+    vniAboveSma50: maxSlots >= 2,
+    vnindexRv20Pct: null,
+    pitBreadthAboveSma50Pct: null,
+    breadthIsEstimated: true,
+  }
+}
+
+/**
+ * Suppresses external Yumeko/BCTC sub-panes during unrevealed Blind Dojo, and in compact multi-chart
+ * mini-cells (`4-Grid` `< 320px` height) caps mounted sub-panes to top 2 so `candle_pane >= 185px`
+ * while preserving `pane.indicators` untouched in `workspaceStore`.
+ */
+export function filterMountablePaneIndicators(params: {
+  indicators: ReadonlyArray<SavedIndicatorSpec>
+  isBlindPane: boolean
+  isMultiPane: boolean
+  containerHeight: number
+  maximizedPaneId?: string | null
+  focusedSubPaneSpecId?: string | null
+}): SavedIndicatorSpec[] {
+  const {
+    indicators,
+    isBlindPane,
+    isMultiPane,
+    containerHeight,
+    maximizedPaneId,
+    focusedSubPaneSpecId,
+  } = params
+  const blindFiltered = indicators.filter(
+    (ind) => !(isBlindPane && !ind.isMain && BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS.has(ind.name)),
+  )
+  const maxCompactGridSubPanes =
+    isMultiPane && containerHeight > 0 && containerHeight < 320 ? 2 : Number.MAX_SAFE_INTEGER
+  let keptSubCount = 0
+  return blindFiltered.filter((ind) => {
+    if (ind.isMain) return true
+    if (maximizedPaneId === `pane_${ind.id}` || focusedSubPaneSpecId === ind.id) {
+      keptSubCount += 1
+      return true
+    }
+    if (keptSubCount >= maxCompactGridSubPanes) return false
+    keptSubCount += 1
+    return true
+  })
+}
+
+export function resolveValidMaximizedPaneId(
+  maximizedPaneId: string | null | undefined,
+  subSpecs: ReadonlyArray<Pick<SavedIndicatorSpec, 'id'>>,
+): string | null {
+  if (maximizedPaneId === 'candle_pane') return 'candle_pane'
+  if (maximizedPaneId && subSpecs.some((s) => `pane_${s.id}` === maximizedPaneId)) {
+    return maximizedPaneId
+  }
+  return null
+}
+
+export function isSumiV4SignatureIndicatorName(name: string): boolean {
+  return name === 'SUMI_V4_PA_STRUCTURE' || name === 'SUMI_V4_FLOW_PULSE'
+}
+
+export function isYumekoRealIndicatorName(name: string): boolean {
+  return (
+    name === 'QMV_STOCK_BB' ||
+    name === 'QMV_BLACKBOX_PROXY' ||
+    name === 'QMV_ACTIVE_MONEY' ||
+    name === 'QMV_FOREIGN_FLOW'
+  )
+}
+
+export function isFundamentalIndicatorName(name: string): boolean {
+  return (
+    name === 'FIN_PE' ||
+    name === 'FIN_PB' ||
+    name === 'FIN_ROE' ||
+    name === 'FIN_EPS_YOY'
+  )
+}
+
+export function buildPaneIndicatorExtendDataAndSignature(params: {
+  spec: SavedIndicatorSpec
+  ticker: string
+  interval: IntervalKey
+  curAdj: string
+  theme: ThemeMode
+  isMultiPane: boolean
+  isBlindPane: boolean
+  replayCursorMs: number | null
+  hasActivePositionOrPlan: boolean
+  fallbackSlotGearbox: MarketSlotGearboxSnapshotDto
+  yumekoSeriesVersion: number
+  paneQmvNonce: number
+  fundamentalsVersion: number
+  effectiveKlineVisible: boolean
+}): {
+  extendData: Record<string, unknown> | undefined
+  signature: string
+} {
+  const {
+    spec,
+    ticker,
+    interval,
+    curAdj,
+    theme,
+    isMultiPane,
+    isBlindPane,
+    replayCursorMs,
+    hasActivePositionOrPlan,
+    fallbackSlotGearbox,
+    yumekoSeriesVersion,
+    paneQmvNonce,
+    fundamentalsVersion,
+    effectiveKlineVisible,
+  } = params
+
+  const isSumiV4SigInd = isSumiV4SignatureIndicatorName(spec.name)
+  const isYumekoRealInd = isYumekoRealIndicatorName(spec.name)
+  const isFinInd = isFundamentalIndicatorName(spec.name)
+
+  const qmvRevKey = `${ticker}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackSlotGearbox.maxSlots}`
+  const fundaRevKey = `${ticker}:${fundamentalsVersion}`
+  const sumiV4CalcRev = `${qmvRevKey}:${interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
+
+  const extendData: Record<string, unknown> | undefined = isSumiV4SigInd
+    ? {
+        ticker,
+        interval,
+        isMultiPane,
+        isBlindDrill: isBlindPane,
+        replayCursorMs,
+        hasActivePositionOrPlan,
+        marketSlotGearbox: fallbackSlotGearbox,
+        calcRev: sumiV4CalcRev,
+      }
+    : isYumekoRealInd
+      ? { ticker, calcRev: qmvRevKey }
+      : isFinInd
+        ? { ticker, calcRev: fundaRevKey }
+        : undefined
+
+  const signature = JSON.stringify({
+    name: spec.name,
+    calcParams: spec.calcParams,
+    visible: spec.visible,
+    effectiveVisible: effectiveKlineVisible,
+    isMain: spec.isMain,
+    styles: spec.styles ?? null,
+    theme,
+    qmvVer: isYumekoRealInd || isSumiV4SigInd ? qmvRevKey : 0,
+    v4Ctx: isSumiV4SigInd
+      ? `${sumiV4CalcRev}:${isMultiPane ? 1 : 0}:${hasActivePositionOrPlan ? 1 : 0}`
+      : 0,
+    fundaVer: isFinInd ? fundaRevKey : 0,
+  })
+
+  return { extendData, signature }
+}

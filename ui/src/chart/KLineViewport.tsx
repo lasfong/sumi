@@ -18,30 +18,22 @@ import type {
   Indicator,
   IndicatorTooltipData,
   KLineData,
-  Overlay,
   OverlayEvent,
 } from 'klinecharts'
 import * as api from '../api/tauri'
 import type {
   ChartPaneConfig,
-  CompanionRoutineStatusDto,
   CorporateEventMarker,
   GridLayoutKind,
   IntervalKey,
-  MarketSlotGearboxSnapshotDto,
-  PriceAlertRecord,
-  RealHoldingShieldItemDto,
   SavedDrawingRecord,
   SymbolPlanNoteStance,
-  SymbolPlanNoteV1,
-  TopDownSymbolContextDto,
   VnBandLevels,
   WeeklyScenarioPlanV1,
 } from '../types/market'
 import {
   resolveSymbolPlanNote,
   useWorkspaceStore,
-  type TimezoneMode,
 } from '../store/workspaceStore'
 import { crosshairBus, timeRangeBus } from './crosshairBus'
 import { emitLiveBarPulse } from './liveBarPulseBus'
@@ -69,7 +61,6 @@ import {
 } from './overlays/tradingViewOverlays'
 import {
   FloatingDrawingToolbar,
-  type DrawingLineStyleKind,
   type SelectedDrawingState,
 } from '../components/FloatingDrawingToolbar'
 import { ChartContextMenu, type ChartContextMenuState } from '../components/ChartContextMenu'
@@ -82,615 +73,86 @@ import {
   isDrawingVisibleOnInterval,
   isSyntheticFormulaTicker,
   isVietnamTicker,
-  isVn30FuturesTicker,
   resolveEffectiveShowVnBands,
   shouldShowDailyVnPriceBands,
   snapPriceToVenueTick,
 } from '../utils/vnMarket'
+import {
+  BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
+  buildPaneIndicatorExtendDataAndSignature,
+  computeSubPaneHeightBudget,
+  deriveFailClosedFallbackSlotGearbox,
+  filterMountablePaneIndicators,
+  resolveValidMaximizedPaneId,
+  type SubPaneBudgetEntry,
+  type SubPaneHeightBudgetInput,
+  type SubPaneHeightBudgetResult,
+} from './subPaneWindowBudget'
+import {
+  MULTI_PANE_INTERVALS,
+  buildArmedPriceAlertOverlaySpecs,
+  buildAutonomousEventPinOverlaySpecs,
+  buildBacktestSignalMarkerOverlaySpecs,
+  buildDrawingStylesPatch,
+  buildInspectedRealCampaignPinOverlaySpecs,
+  buildRealHoldingOverlaySpecs,
+  buildSymbolPlanNoteOverlaySpecs,
+  buildWeeklyScenarioPlanOverlaySpecs,
+  extractSelectedState,
+  formatScissorDate,
+  guessPrecision,
+  hexToRgba,
+  overlayToRecord,
+  planNoteStanceShortVi,
+  recordToOverlayCreate,
+  resolveDataSourceBadgeLabel,
+  resolveEffectiveTimezone,
+  snapNearestBarByTimestamp,
+  type AutonomousEventPinOverlaySpec,
+  type BacktestTradeMarkerOverlaySpec,
+  type RealHoldingOverlaySpec,
+  type UndoEntry,
+  type WeeklyScenarioOverlaySpec,
+} from './klineDrawingPersistence'
 
-export { resolveEffectiveShowVnBands, shouldShowDailyVnPriceBands }
-
-export const BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS: ReadonlySet<string> = new Set([
-  'QMV_ACTIVE_MONEY',
-  'QMV_FOREIGN_FLOW',
-  'QMV_STOCK_BB',
-  'FIN_PE',
-  'FIN_PB',
-  'FIN_ROE',
-  'FIN_EPS_YOY',
-])
-
-export interface SubPaneBudgetEntry {
-  collapsed: boolean
-  autoCollapsed?: boolean
-  heightPx: number
-  minHeightPx: number
+export {
+  BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
+  MULTI_PANE_INTERVALS,
+  buildArmedPriceAlertOverlaySpecs,
+  buildAutonomousEventPinOverlaySpecs,
+  buildBacktestSignalMarkerOverlaySpecs,
+  buildDrawingStylesPatch,
+  buildInspectedRealCampaignPinOverlaySpecs,
+  buildPaneIndicatorExtendDataAndSignature,
+  buildRealHoldingOverlaySpecs,
+  buildSymbolPlanNoteOverlaySpecs,
+  buildWeeklyScenarioPlanOverlaySpecs,
+  computeSubPaneHeightBudget,
+  deriveFailClosedFallbackSlotGearbox,
+  extractSelectedState,
+  filterMountablePaneIndicators,
+  formatScissorDate,
+  guessPrecision,
+  hexToRgba,
+  overlayToRecord,
+  planNoteStanceShortVi,
+  recordToOverlayCreate,
+  resolveDataSourceBadgeLabel,
+  resolveEffectiveShowVnBands,
+  resolveEffectiveTimezone,
+  resolveValidMaximizedPaneId,
+  shouldShowDailyVnPriceBands,
+  snapNearestBarByTimestamp,
 }
-
-/**
- * Pure Proportional Sub-Pane Height Budget Solver (`Zero-0px-Candle-Crush` & `Zero-Zombie-Subpane` Law):
- * 1. Guarantees `candle_pane` retains `>= 150px` (`>= 180px` in `isMultiPane` cells when space permits).
- * 2. Guarantees every open (`collapsed: false`) sub-pane is `>= 52px` tall (`50px` in `isMultiPane`) —
- *    never rendering `18..38px` half-sliced sub-panes with clipped titles or Y-axis badges!
- * 3. Auto-collapses excess lower-priority sub-panes cleanly to `22px` minimized title strips (`autoCollapsed: true`),
- *    prioritizing `preferredOpenSpecId` (user-focused `[⌃]` sub-pane) followed by top-to-bottom order.
- */
-export function computeSubPaneHeightBudget(params: {
-  containerHeight: number
-  isMultiPane: boolean
-  preferredOpenSpecId?: string | null
-  subSpecs: ReadonlyArray<{
-    id: string
-    visible: boolean
-    collapsed?: boolean
-    paneHeightPx?: number
-  }>
-}): {
-  minCandleHeightPx: number
-  estimatedCandleHeightPx: number
-  openSlotsCount: number
-  heightsBySpecId: Map<string, SubPaneBudgetEntry>
-} {
-  const { containerHeight, isMultiPane, preferredOpenSpecId = null, subSpecs } = params
-  const heightsBySpecId = new Map<string, SubPaneBudgetEntry>()
-  const explicitCollapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
-  const candidateOpenSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
-  const separatorOverhead = subSpecs.length
-  const minOpenPanePx = isMultiPane ? 50 : 52
-
-  for (const s of explicitCollapsedSpecs) {
-    heightsBySpecId.set(s.id, {
-      collapsed: true,
-      autoCollapsed: false,
-      heightPx: 22,
-      minHeightPx: 22,
-    })
-  }
-
-  const rawNetAvailAfterExplicit =
-    Math.floor(containerHeight) - 26 - separatorOverhead - explicitCollapsedSpecs.length * 22
-  const baseAvailForRatio = Math.max(180, rawNetAvailAfterExplicit)
-  const targetMinCandle = isMultiPane
-    ? Math.max(180, Math.floor(baseAvailForRatio * 0.58))
-    : Math.max(150, Math.floor(baseAvailForRatio * 0.52))
-  // Ensure `minCandleHeightPx` never forces negative budget when all sub-panes collapse to `22px`
-  const maxPossibleCandleWhenAll22 = Math.max(
-    150,
-    rawNetAvailAfterExplicit - candidateOpenSpecs.length * 22,
-  )
-  const minCandleHeightPx = isMultiPane
-    ? Math.min(targetMinCandle, maxPossibleCandleWhenAll22)
-    : targetMinCandle
-
-  const totalSubBudget = Math.max(0, baseAvailForRatio - minCandleHeightPx)
-
-  // Determine maximum count `openK` (`0..candidateOpenSpecs.length`) that fits at `>= minOpenPanePx` each
-  // while the remaining `(candidateOpenSpecs.length - openK)` auto-collapse to `22px` strips!
-  let openK = candidateOpenSpecs.length
-  while (openK > 0) {
-    const autoCollapsedCount = candidateOpenSpecs.length - openK
-    const minRequired = openK * minOpenPanePx + autoCollapsedCount * 22
-    if (minRequired <= totalSubBudget) {
-      break
-    }
-    openK -= 1
-  }
-
-  // Select which `openK` candidate specs remain open (`preferredOpenSpecId` promoted first, then top-down)
-  const chosenOpenIds = new Set<string>()
-  if (openK > 0) {
-    if (
-      preferredOpenSpecId &&
-      candidateOpenSpecs.some((s) => s.id === preferredOpenSpecId)
-    ) {
-      chosenOpenIds.add(preferredOpenSpecId)
-    }
-    for (const s of candidateOpenSpecs) {
-      if (chosenOpenIds.size >= openK) break
-      chosenOpenIds.add(s.id)
-    }
-  }
-
-  const activeOpenSpecs: typeof candidateOpenSpecs = []
-  let autoCollapsedTotalPx = 0
-  for (const s of candidateOpenSpecs) {
-    if (chosenOpenIds.has(s.id)) {
-      activeOpenSpecs.push(s)
-    } else {
-      heightsBySpecId.set(s.id, {
-        collapsed: true,
-        autoCollapsed: true,
-        heightPx: 22,
-        minHeightPx: 22,
-      })
-      autoCollapsedTotalPx += 22
-    }
-  }
-
-  let totalNormalPx = 0
-  if (activeOpenSpecs.length > 0) {
-    const openSubBudget = Math.max(
-      activeOpenSpecs.length * minOpenPanePx,
-      totalSubBudget - autoCollapsedTotalPx,
-    )
-    const defaultH = isMultiPane ? 56 : 84
-    const rawHeights = activeOpenSpecs.map((s) =>
-      typeof s.paneHeightPx === 'number' &&
-      Number.isFinite(s.paneHeightPx) &&
-      s.paneHeightPx >= minOpenPanePx
-        ? Math.round(s.paneHeightPx)
-        : defaultH,
-    )
-    const sumRaw = rawHeights.reduce((acc, h) => acc + h, 0)
-    const scale = sumRaw > openSubBudget ? openSubBudget / Math.max(1, sumRaw) : 1
-    const resolved = rawHeights.map((rawH) =>
-      sumRaw > openSubBudget
-        ? Math.max(minOpenPanePx, Math.floor(rawH * scale))
-        : Math.max(minOpenPanePx, rawH),
-    )
-    let curSum = resolved.reduce((acc, h) => acc + h, 0)
-    while (curSum > openSubBudget) {
-      let maxIdx = -1
-      let maxVal = minOpenPanePx
-      for (let i = 0; i < resolved.length; i++) {
-        if (resolved[i]! > maxVal) {
-          maxVal = resolved[i]!
-          maxIdx = i
-        }
-      }
-      if (maxIdx < 0) break
-      resolved[maxIdx]! -= 1
-      curSum -= 1
-    }
-    totalNormalPx = curSum
-    activeOpenSpecs.forEach((s, idx) => {
-      const resolvedH = resolved[idx]!
-      heightsBySpecId.set(s.id, {
-        collapsed: false,
-        autoCollapsed: false,
-        heightPx: resolvedH,
-        minHeightPx: Math.min(minOpenPanePx, resolvedH),
-      })
-    })
-  }
-
-  const estimatedCandleHeightPx = Math.max(
-    0,
-    rawNetAvailAfterExplicit - autoCollapsedTotalPx - totalNormalPx,
-  )
-
-  return {
-    minCandleHeightPx,
-    estimatedCandleHeightPx,
-    openSlotsCount: activeOpenSpecs.length,
-    heightsBySpecId,
-  }
-}
-
-export function deriveFailClosedFallbackSlotGearbox(
-  routineStatus: CompanionRoutineStatusDto | null | undefined,
-  topDownContext: TopDownSymbolContextDto | null | undefined,
-): MarketSlotGearboxSnapshotDto {
-  const weeklyPlan = topDownContext?.activeWeeklyScenarioPlan ?? null
-  const activeBranch = weeklyPlan?.scenarios?.find(
-    (b) => b.scenario_code === weeklyPlan.active_scenario_code,
-  )
-  const branchSlots = activeBranch?.max_slots
-  let maxSlots = 0
-  if (routineStatus?.urgentOverrideActive || routineStatus?.guardChangeAlert) {
-    maxSlots = 0
-  } else {
-    const code = (routineStatus?.nineBallCeilingCode ?? '').trim()
-    let routineSlots: number | null = null
-    if (code === '3/3') routineSlots = 6
-    else if (code === '2/3') routineSlots = 4
-    else if (code === '1/3') routineSlots = 2
-    else if (code === '0/3') routineSlots = 0
-
-    const validBranchSlots =
-      typeof branchSlots === 'number' && Number.isFinite(branchSlots)
-        ? Math.max(0, Math.min(6, Math.round(branchSlots)))
-        : null
-
-    if (routineSlots !== null && validBranchSlots !== null) {
-      maxSlots = Math.min(routineSlots, validBranchSlots)
-    } else if (routineSlots !== null) {
-      maxSlots = routineSlots
-    } else if (validBranchSlots !== null) {
-      maxSlots = validBranchSlots
-    } else {
-      maxSlots = 0
-    }
-  }
-  return {
-    maxSlots,
-    slotNavPct: 12.5,
-    maxEquityExposurePct: maxSlots * 12.5,
-    vniAboveSma20: maxSlots >= 4,
-    vniAboveSma50: maxSlots >= 2,
-    vnindexRv20Pct: null,
-    pitBreadthAboveSma50Pct: null,
-    breadthIsEstimated: true,
-  }
-}
-
-export interface RealHoldingOverlaySpec {
-  name: 'brokerOrderLine'
-  groupId: 'personal_companion_overlay' | 'price_alerts_overlay'
-  paneId: 'candle_pane'
-  lock: true
-  points: Array<{ value: number }>
-  extendData: {
-    label: string
-    color: string
-    dashed: boolean
-    priority?: number
-  }
-}
-
-export function buildRealHoldingOverlaySpecs(
-  openHolding: Pick<
-    RealHoldingShieldItemDto,
-    'avgCostVnd' | 'marketPriceVnd' | 'currentCloseSplits' | 'stopLossKeylevelVnd' | 'splitFactorK'
-  >,
-  isAdj: boolean,
-): RealHoldingOverlaySpec[] {
-  const fmtPx = (v: number) =>
-    v >= 1000
-      ? `${Math.round(v).toLocaleString('en-US')}đ`
-      : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
-
-  const kLatest = isAdj
-    ? openHolding.splitFactorK && openHolding.splitFactorK > 0
-      ? openHolding.splitFactorK
-      : openHolding.currentCloseSplits && openHolding.marketPriceVnd > 0
-        ? openHolding.currentCloseSplits / openHolding.marketPriceVnd
-        : 1
-    : 1
-
-  const out: RealHoldingOverlaySpec[] = []
-  const avgCostPlot = openHolding.avgCostVnd * kLatest
-  if (Number.isFinite(avgCostPlot) && avgCostPlot > 0) {
-    out.push({
-      name: 'brokerOrderLine',
-      groupId: 'personal_companion_overlay',
-      paneId: 'candle_pane',
-      lock: true,
-      points: [{ value: avgCostPlot }],
-      extendData: {
-        label: `GV ${fmtPx(openHolding.avgCostVnd)}`,
-        color: '#2962FF',
-        dashed: false,
-        priority: 90,
-      },
-    })
-  }
-  if (openHolding.stopLossKeylevelVnd && openHolding.stopLossKeylevelVnd > 0) {
-    const slPlot = openHolding.stopLossKeylevelVnd * kLatest
-    if (Number.isFinite(slPlot) && slPlot > 0) {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'personal_companion_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: slPlot }],
-        extendData: {
-          label: `SL ${fmtPx(openHolding.stopLossKeylevelVnd)}`,
-          color: '#F23645',
-          dashed: true,
-          priority: 100,
-        },
-      })
-    }
-  }
-  return out
-}
-
-function planNoteStanceShortVi(stance: SymbolPlanNoteStance): string {
-  switch (stance) {
-    case 'BUY_WATCH':
-      return 'Canh mua'
-    case 'TRIM_WATCH':
-      return 'Canh hạ'
-    case 'HOLD':
-      return 'Nắm giữ'
-    case 'OBSERVE':
-    default:
-      return 'Quan sát'
-  }
-}
-
-export function buildSymbolPlanNoteOverlaySpecs(
-  planNote: SymbolPlanNoteV1 | null | undefined,
-  kLatest = 1,
-  existingHoldingSlVnd?: number | null,
-): RealHoldingOverlaySpec[] {
-  if (!planNote) return []
-  const effK = Number.isFinite(kLatest) && kLatest > 0 ? kLatest : 1
-  const fmtPx = (v: number) => formatPlanPriceLabel(v, planNote.ticker)
-  const isDerivOrForeign =
-    isVn30FuturesTicker(planNote.ticker) ||
-    (planNote.ticker.includes(':') && !isVietnamTicker(planNote.ticker))
-  const slDupEpsilon =
-    existingHoldingSlVnd && existingHoldingSlVnd > 0
-      ? isDerivOrForeign
-        ? 0.05
-        : Math.min(50, Math.max(10, existingHoldingSlVnd * 0.001))
-      : 50
-  const triggerPrefix =
-    planNote.stance === 'BUY_WATCH'
-      ? 'KH Mua'
-      : planNote.stance === 'TRIM_WATCH'
-        ? 'KH Hạ'
-        : 'KH'
-  const out: RealHoldingOverlaySpec[] = []
-
-  if (planNote.triggerPriceVnd && planNote.triggerPriceVnd > 0) {
-    const plotVal = planNote.triggerPriceVnd * effK
-    if (Number.isFinite(plotVal) && plotVal > 0) {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'personal_companion_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: plotVal }],
-        extendData: {
-          label: `${triggerPrefix} ${fmtPx(planNote.triggerPriceVnd)}`,
-          color: planNote.stance === 'TRIM_WATCH' ? '#F59E0B' : '#089981',
-          dashed: true,
-          priority: 70,
-        },
-      })
-    }
-  }
-
-  if (planNote.targetPriceVnd && planNote.targetPriceVnd > 0) {
-    const plotVal = planNote.targetPriceVnd * effK
-    if (Number.isFinite(plotVal) && plotVal > 0) {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'personal_companion_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: plotVal }],
-        extendData: {
-          label: `TP ${fmtPx(planNote.targetPriceVnd)}`,
-          color: '#10B981',
-          dashed: true,
-          priority: 60,
-        },
-      })
-    }
-  }
-
-  if (
-    planNote.stopLossVnd &&
-    planNote.stopLossVnd > 0 &&
-    (!existingHoldingSlVnd || Math.abs(planNote.stopLossVnd - existingHoldingSlVnd) >= slDupEpsilon)
-  ) {
-    const plotVal = planNote.stopLossVnd * effK
-    if (Number.isFinite(plotVal) && plotVal > 0) {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'personal_companion_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: plotVal }],
-        extendData: {
-          label: `SL·KH ${fmtPx(planNote.stopLossVnd)}`,
-          color: '#EF4444',
-          dashed: true,
-          priority: 60,
-        },
-      })
-    }
-  }
-
-  return out
-}
-
-export function buildArmedPriceAlertOverlaySpecs(
-  alerts: ReadonlyArray<Pick<PriceAlertRecord, 'id' | 'ticker' | 'alertKind' | 'targetPrice' | 'status'>>,
-  ticker: string,
-  isLightTheme = false,
-): RealHoldingOverlaySpec[] {
-  const targetUpper = ticker.trim().toUpperCase()
-  if (!targetUpper || targetUpper.startsWith('MÃ ẨN')) return []
-  const targetBare = (targetUpper.split(':').pop() ?? targetUpper).trim()
-  const out: RealHoldingOverlaySpec[] = []
-  for (const al of alerts) {
-    if (al.status !== 'armed') continue
-    if (al.alertKind && al.alertKind !== 'price') continue
-    if (!Number.isFinite(al.targetPrice) || al.targetPrice <= 0) continue
-    const alUpper = al.ticker.trim().toUpperCase()
-    const alBare = (alUpper.split(':').pop() ?? alUpper).trim()
-    const matches = alUpper === targetUpper || (!alUpper.includes(':') && alBare === targetBare)
-    if (!matches) continue
-    out.push({
-      name: 'brokerOrderLine',
-      groupId: 'price_alerts_overlay',
-      paneId: 'candle_pane',
-      lock: true,
-      points: [{ value: al.targetPrice }],
-      extendData: {
-        label: `🔔 CB ${formatPlanPriceLabel(al.targetPrice, ticker)}`,
-        color: isLightTheme ? '#B45309' : '#F59E0B',
-        dashed: true,
-        priority: 50,
-      },
-    })
-  }
-  return out
-}
-
-export type WeeklyScenarioOverlaySpec =
-  | {
-      name: 'weeklyScenarioBand'
-      groupId: 'weekly_scenario_plan_overlay'
-      paneId: 'candle_pane'
-      lock: true
-      points: Array<{ value: number }>
-      extendData: {
-        label: string
-        borderColor: string
-        fillColor: string
-        badgeBgColor: string
-      }
-    }
-  | {
-      name: 'brokerOrderLine'
-      groupId: 'weekly_scenario_plan_overlay'
-      paneId: 'candle_pane'
-      lock: true
-      points: Array<{ value: number }>
-      extendData: {
-        label: string
-        color: string
-        dashed: boolean
-      }
-    }
-
-/**
- * Pure builder for `WeeklyScenarioPlanV1` price zones on `1D` & `30m` charts (`200`-bar EOD store & intraday):
- * - Uses value-only horizontal coordinates (`x: 0..bounding.width`) so overlays work identically on `200`-bar EOD
- *   and `30m` series without depending on bar timestamps or flickering on `liveBarPulseBus.ts` pulses.
- * - Strictly enforces `plan.as_of <= yumekoAsOf` Point-in-Time gate.
- */
-export function buildWeeklyScenarioPlanOverlaySpecs(params: {
-  plan: WeeklyScenarioPlanV1 | null | undefined
-  ticker: string
-  interval: IntervalKey | string
-  isAdj: boolean
-  splitFactorK?: number | null
-  yumekoAsOf?: string | null
-}): WeeklyScenarioOverlaySpec[] {
-  const { plan, ticker, interval, isAdj, splitFactorK, yumekoAsOf } = params
-  if (!plan) return []
-  if (interval !== '1D' && interval !== '30m') return []
-  if (yumekoAsOf && plan.as_of > yumekoAsOf) return []
-
-  const activeBranch =
-    plan.scenarios.find((s) => s.scenario_code === plan.active_scenario_code) ?? plan.scenarios[0]
-  if (!activeBranch) return []
-
-  const symBare = (ticker.split(':').pop() ?? ticker).trim().toUpperCase()
-  if (!symBare) return []
-  const focus = activeBranch.focus_symbols.find((f) => f.symbol.toUpperCase() === symBare)
-  if (!focus) return []
-
-  const k = isAdj && splitFactorK && Number.isFinite(splitFactorK) && splitFactorK > 0 ? splitFactorK : 1
-  const fmtPx = (v: number) => `${Math.round(v).toLocaleString('en-US')}đ`
-  const out: WeeklyScenarioOverlaySpec[] = []
-
-  // 1. 2nd-Touch Buy Zone (`second_touch_buy_low_vnd .. second_touch_buy_high_vnd`, 1/3 tranche)
-  if (
-    focus.second_touch_buy_low_vnd &&
-    focus.second_touch_buy_high_vnd &&
-    focus.second_touch_buy_low_vnd > 0 &&
-    focus.second_touch_buy_high_vnd >= focus.second_touch_buy_low_vnd
-  ) {
-    const loPlot = focus.second_touch_buy_low_vnd * k
-    const hiPlot = focus.second_touch_buy_high_vnd * k
-    if (Math.abs(hiPlot - loPlot) > 1e-3) {
-      out.push({
-        name: 'weeklyScenarioBand',
-        groupId: 'weekly_scenario_plan_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: loPlot }, { value: hiPlot }],
-        extendData: {
-          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}–${fmtPx(focus.second_touch_buy_high_vnd)}`,
-          borderColor: '#089981',
-          fillColor: 'rgba(8, 153, 129, 0.13)',
-          badgeBgColor: '#089981',
-        },
-      })
-    } else {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'weekly_scenario_plan_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: loPlot }],
-        extendData: {
-          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}`,
-          color: '#089981',
-          dashed: false,
-        },
-      })
-    }
-  }
-
-  // 2. Weekly Plan Stop-Loss (`stop_loss_vnd`)
-  if (focus.stop_loss_vnd && focus.stop_loss_vnd > 0) {
-    out.push({
-      name: 'brokerOrderLine',
-      groupId: 'weekly_scenario_plan_overlay',
-      paneId: 'candle_pane',
-      lock: true,
-      points: [{ value: focus.stop_loss_vnd * k }],
-      extendData: {
-        label: `🛡️ KH ${plan.week_id} · SL Kịch bản (${fmtPx(focus.stop_loss_vnd)})`,
-        color: '#F23645',
-        dashed: true,
-      },
-    })
-  }
-
-  // 3. -1/3 Haircut Profit Target (`haircut_tp_minus_one_third_vnd` vs `raw_consensus_tp_vnd`)
-  if (focus.haircut_tp_minus_one_third_vnd && focus.haircut_tp_minus_one_third_vnd > 0) {
-    const tpHaircut = focus.haircut_tp_minus_one_third_vnd
-    if (focus.raw_consensus_tp_vnd && focus.raw_consensus_tp_vnd > tpHaircut * 1.005) {
-      out.push({
-        name: 'weeklyScenarioBand',
-        groupId: 'weekly_scenario_plan_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: tpHaircut * k }, { value: focus.raw_consensus_tp_vnd * k }],
-        extendData: {
-          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)} (gốc ${fmtPx(focus.raw_consensus_tp_vnd)})`,
-          borderColor: '#2962FF',
-          fillColor: 'rgba(41, 98, 255, 0.11)',
-          badgeBgColor: '#2962FF',
-        },
-      })
-    } else {
-      out.push({
-        name: 'brokerOrderLine',
-        groupId: 'weekly_scenario_plan_overlay',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ value: tpHaircut * k }],
-        extendData: {
-          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)}`,
-          color: '#2962FF',
-          dashed: false,
-        },
-      })
-    }
-  }
-
-  // 4. Rebalancing T+0 Resistance (`rebalance_t0_sell_resist_vnd` when active in Sideway Box)
-  if (
-    focus.role_tag === 'rebalance_t0' &&
-    focus.rebalance_t0_sell_resist_vnd &&
-    focus.rebalance_t0_sell_resist_vnd > 0
-  ) {
-    out.push({
-      name: 'brokerOrderLine',
-      groupId: 'weekly_scenario_plan_overlay',
-      paneId: 'candle_pane',
-      lock: true,
-      points: [{ value: focus.rebalance_t0_sell_resist_vnd * k }],
-      extendData: {
-        label: `🔄 KH ${plan.week_id} · Bán trả T+0 (${fmtPx(focus.rebalance_t0_sell_resist_vnd)})`,
-        color: '#FF9800',
-        dashed: true,
-      },
-    })
-  }
-
-  return out
+export type {
+  AutonomousEventPinOverlaySpec,
+  BacktestTradeMarkerOverlaySpec,
+  RealHoldingOverlaySpec,
+  SubPaneBudgetEntry,
+  SubPaneHeightBudgetInput,
+  SubPaneHeightBudgetResult,
+  UndoEntry,
+  WeeklyScenarioOverlaySpec,
 }
 
 interface KLineViewportProps {
@@ -699,177 +161,6 @@ interface KLineViewportProps {
   isMultiPane: boolean
   gridLayout: GridLayoutKind
   onActivate: () => void
-}
-
-type UndoEntry =
-  | { kind: 'created'; record: SavedDrawingRecord }
-  | { kind: 'deleted'; record: SavedDrawingRecord }
-  | { kind: 'modified'; before: SavedDrawingRecord; after: SavedDrawingRecord }
-
-function resolveEffectiveTimezone(
-  mode: TimezoneMode,
-  ticker: string,
-  symbolTimezone?: string | null,
-): string {
-  if (mode === 'Asia/Ho_Chi_Minh' || mode === 'Etc/UTC') return mode
-  const isVn = ticker.startsWith('HOSE:') || ticker.startsWith('HNX:') || ticker.startsWith('UPCOM:')
-  if (symbolTimezone && symbolTimezone.includes('/')) {
-    return symbolTimezone
-  }
-  return isVn ? 'Asia/Ho_Chi_Minh' : 'Etc/UTC'
-}
-
-const MULTI_PANE_INTERVALS: IntervalKey[] = ['15m', '1h', '4h', '1D', '1W']
-
-function guessPrecision(ticker: string): { pricePrecision: number; volumePrecision: number } {
-  const upper = ticker.toUpperCase()
-  const cachedQuote = useWorkspaceStore.getState().quotesMap[upper]
-  if (cachedQuote && Number.isFinite(cachedQuote.pricePrecision)) {
-    const isCrypto = upper.startsWith('BINANCE:') || upper.startsWith('OKX:') || upper.startsWith('BYBIT:')
-    return { pricePrecision: cachedQuote.pricePrecision, volumePrecision: isCrypto ? 4 : 0 }
-  }
-  if (upper.startsWith('HOSE:VNINDEX') || upper.startsWith('HOSE:VN30') || upper.startsWith('HNX:HNX')) {
-    return { pricePrecision: 2, volumePrecision: 0 }
-  }
-  if (upper.includes('VN30F')) {
-    return { pricePrecision: 1, volumePrecision: 0 }
-  }
-  if (upper.startsWith('HOSE:') || upper.startsWith('HNX:') || upper.startsWith('UPCOM:') || upper.endsWith('USDVND')) {
-    return { pricePrecision: 0, volumePrecision: 0 }
-  }
-  if (/(EURUSD|GBPUSD|AUDUSD|NZDUSD|USDCAD|USDCHF)/.test(upper)) {
-    return { pricePrecision: 5, volumePrecision: 0 }
-  }
-  if (/(XRP|ADA|DOGE|TRX|SEI|ARB)/.test(upper)) {
-    return { pricePrecision: 4, volumePrecision: 4 }
-  }
-  if (upper.startsWith('BINANCE:') || upper.startsWith('OKX:') || upper.startsWith('BYBIT:')) {
-    return { pricePrecision: 2, volumePrecision: 4 }
-  }
-  return { pricePrecision: 2, volumePrecision: 0 }
-}
-
-function overlayToRecord(ov: Overlay, ticker: string): SavedDrawingRecord {
-  return {
-    id: ov.id,
-    ticker,
-    name: ov.name,
-    paneId: ov.paneId || 'candle_pane',
-    groupId: 'user_drawings',
-    points: ov.points.map((p) => ({
-      timestamp: p.timestamp,
-      dataIndex: p.dataIndex,
-      value: p.value,
-    })),
-    styles: (ov.styles as Record<string, unknown> | null) ?? null,
-    extendData: ov.extendData ?? null,
-    lock: ov.lock,
-    visible: ov.visible,
-    mode: ov.mode,
-    updatedAtMs: Date.now(),
-  }
-}
-
-function extractSelectedState(ov: Overlay): SelectedDrawingState {
-  const styles = (ov.styles ?? {}) as {
-    line?: { color?: string; size?: number; style?: string; dashedValue?: number[] }
-    rect?: { borderColor?: string; borderSize?: number; borderStyle?: string; borderDashedValue?: number[] }
-    polygon?: { borderColor?: string; borderSize?: number }
-    circle?: { borderColor?: string; borderSize?: number }
-  }
-  const color =
-    styles.line?.color ??
-    styles.rect?.borderColor ??
-    styles.polygon?.borderColor ??
-    styles.circle?.borderColor ??
-    '#2962FF'
-  const size = styles.line?.size ?? styles.rect?.borderSize ?? 2
-  const rawStyle = styles.line?.style ?? styles.rect?.borderStyle ?? 'solid'
-  const dash = styles.line?.dashedValue ?? styles.rect?.borderDashedValue ?? []
-  let lineStyle: DrawingLineStyleKind = 'solid'
-  if (rawStyle === 'dashed') {
-    lineStyle = dash[0] !== undefined && dash[0] <= 2 ? 'dotted' : 'dashed'
-  }
-  const rawText =
-    typeof ov.extendData === 'string'
-      ? ov.extendData
-      : ov.extendData && typeof ov.extendData === 'object' && typeof (ov.extendData as Record<string, unknown>).text === 'string'
-        ? String((ov.extendData as Record<string, unknown>).text)
-        : undefined
-  return {
-    id: ov.id,
-    name: ov.name,
-    color,
-    size,
-    lineStyle,
-    lock: ov.lock,
-    text: rawText,
-  }
-}
-
-function buildDrawingStylesPatch(
-  color: string,
-  size: number,
-  lineStyle: DrawingLineStyleKind,
-): Record<string, unknown> {
-  const klineStyle = lineStyle === 'solid' ? 'solid' : 'dashed'
-  const dashedValue = lineStyle === 'dotted' ? [2, 3] : [6, 4]
-  // Soft translucent fill matching the chosen stroke color
-  const fillColor = hexToRgba(color, 0.16)
-  return {
-    line: { style: klineStyle, color, size, dashedValue },
-    rect: {
-      style: 'stroke_fill',
-      color: fillColor,
-      borderColor: color,
-      borderSize: size,
-      borderStyle: klineStyle,
-      borderDashedValue: dashedValue,
-    },
-    polygon: {
-      style: 'stroke_fill',
-      color: fillColor,
-      borderColor: color,
-      borderSize: size,
-      borderStyle: klineStyle,
-      borderDashedValue: dashedValue,
-    },
-    circle: {
-      style: 'stroke_fill',
-      color: fillColor,
-      borderColor: color,
-      borderSize: size,
-      borderStyle: klineStyle,
-      borderDashedValue: dashedValue,
-    },
-    arc: { style: klineStyle, color, size, dashedValue },
-    text: { backgroundColor: color, borderColor: color, color: '#FFFFFF' },
-    point: { color, activeColor: color },
-  }
-}
-
-function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '')
-  if (clean.length !== 6) return `rgba(41, 98, 255, ${alpha})`
-  const r = parseInt(clean.slice(0, 2), 16)
-  const g = parseInt(clean.slice(2, 4), 16)
-  const b = parseInt(clean.slice(4, 6), 16)
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return `rgba(41, 98, 255, ${alpha})`
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`
-}
-
-function formatScissorDate(ts: number, interval: IntervalKey): string {
-  const d = new Date(ts)
-  if (['1D', '1W', '1M'].includes(interval)) {
-    return d.toLocaleDateString('vi-VN', { year: 'numeric', month: '2-digit', day: '2-digit' })
-  }
-  return d.toLocaleString('vi-VN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
 }
 
 export const KLineViewport: React.FC<KLineViewportProps> = ({
@@ -1342,17 +633,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     (rec: SavedDrawingRecord) => {
       const chart = chartRef.current
       if (!chart) return
+      const ws = useWorkspaceStore.getState()
       chart.createOverlay({
-        id: rec.id,
-        name: rec.name,
-        groupId: 'user_drawings',
-        paneId: rec.paneId || 'candle_pane',
-        points: rec.points,
-        styles: rec.styles ?? undefined,
-        extendData: rec.extendData ?? undefined,
-        lock: rec.lock || useWorkspaceStore.getState().drawingsLocked,
-        visible: useWorkspaceStore.getState().drawingsHidden ? false : rec.visible,
-        mode: (rec.mode as 'normal' | 'weak_magnet' | 'strong_magnet') || useWorkspaceStore.getState().magnetMode,
+        ...recordToOverlayCreate(rec, {
+          drawingsLocked: ws.drawingsLocked,
+          drawingsHidden: ws.drawingsHidden,
+          fallbackMagnetMode: ws.magnetMode,
+        }),
         ...attachDrawingCallbacks(false),
       })
     },
@@ -1520,9 +807,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     registerAllCustomIndicators()
 
     const initialPane = paneRef.current
-    const initialTheme = useWorkspaceStore.getState().theme
-    const initialTzMode = useWorkspaceStore.getState().timezoneMode
-    const prec = guessPrecision(initialPane.ticker)
+    const initialStore = useWorkspaceStore.getState()
+    const initialTheme = initialStore.theme
+    const initialTzMode = initialStore.timezoneMode
+    const prec = guessPrecision(
+      initialPane.ticker,
+      initialStore.quotesMap[initialPane.ticker.toUpperCase()]?.pricePrecision,
+    )
 
     const chart = init(el, {
       timezone: resolveEffectiveTimezone(initialTzMode, initialPane.ticker),
@@ -1641,19 +932,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           // (`forward`) NEVER overwrites today's Ceiling/Reference/Floor band (`BUG-005`)!
           if (queryMode === 'init') {
             setVnBand(page.vnBand)
-            setDataSourceBadge(
-              page.replayActive
-                ? 'REPLAY'
-                : page.source === 'yumeko_dnse_pit'
-                  ? `PIT · DNSE`
-                  : page.source === 'cache_hit_dnse_fresh'
-                    ? 'SQLite+DNSE'
-                    : page.source === 'cache_hit'
-                      ? 'SQLite'
-                      : page.source === 'offline_cache'
-                        ? 'Ngoại tuyến'
-                        : 'Live',
-            )
+            setDataSourceBadge(resolveDataSourceBadgeLabel(page.source, page.replayActive))
           }
 
           let bars: KLineData[] = page.bars
@@ -2036,8 +1315,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       setSelectedDrawing(null)
       undoStackRef.current = []
       redoStackRef.current = []
-      const prec = guessPrecision(pane.ticker)
-      chart.setTimezone(resolveEffectiveTimezone(useWorkspaceStore.getState().timezoneMode, pane.ticker))
+      const stNow = useWorkspaceStore.getState()
+      const prec = guessPrecision(
+        pane.ticker,
+        stNow.quotesMap[pane.ticker.toUpperCase()]?.pricePrecision,
+      )
+      chart.setTimezone(resolveEffectiveTimezone(stNow.timezoneMode, pane.ticker))
       chart.setSymbol({
         ticker: pane.ticker,
         pricePrecision: prec.pricePrecision,
@@ -2163,27 +1446,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ? containerRef.current.clientHeight
         : containerHeightPx
 
-    // Suppress external Yumeko/BCTC sub-panes during unrevealed Blind Dojo, and in compact multi-chart
-    // mini-cells (`4-Grid` `< 320px` height) cap mounted sub-panes to top 2 so `candle_pane >= 185px`
-    // while preserving `pane.indicators` 100% untouched in `workspaceStore`!
-    const blindFilteredIndicators = pane.indicators.filter(
-      (ind) => !(isBlindPane && !ind.isMain && BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS.has(ind.name)),
-    )
-    const maxCompactGridSubPanes =
-      isMultiPane && liveContainerH > 0 && liveContainerH < 320 ? 2 : Number.MAX_SAFE_INTEGER
-    let keptSubCount = 0
-    const mountableIndicators = blindFilteredIndicators.filter((ind) => {
-      if (ind.isMain) return true
-      if (
-        pane.maximizedPaneId === `pane_${ind.id}` ||
-        focusedSubPaneSpecId === ind.id
-      ) {
-        keptSubCount += 1
-        return true
-      }
-      if (keptSubCount >= maxCompactGridSubPanes) return false
-      keptSubCount += 1
-      return true
+    const mountableIndicators = filterMountablePaneIndicators({
+      indicators: pane.indicators,
+      isBlindPane,
+      isMultiPane,
+      containerHeight: liveContainerH,
+      maximizedPaneId: pane.maximizedPaneId,
+      focusedSubPaneSpecId,
     })
     const desiredMap = new Map(mountableIndicators.map((ind) => [ind.id, ind]))
     const activeMap = createdIndicatorIdsRef.current
@@ -2236,7 +1505,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const hasActivePositionOrPlan =
       hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
     const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
-    const fallbackGearboxRev = `${fallbackSlotGearbox.maxSlots}`
 
     // Compute proportional height & auto-collapse budget BEFORE creating/overriding indicators so
     // `22px` collapsed sub-panes (`collapsed: true`) suppress built-in curves/bars & legends cleanly!
@@ -2248,51 +1516,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       subSpecs: desiredSubSpecs,
     })
     openSubPaneSlotsRef.current = budget.openSlotsCount
-    const validMaxPaneId =
-      pane.maximizedPaneId === 'candle_pane'
-        ? 'candle_pane'
-        : desiredSubSpecs.some((s) => `pane_${s.id}` === pane.maximizedPaneId)
-          ? pane.maximizedPaneId!
-          : null
+    const validMaxPaneId = resolveValidMaximizedPaneId(pane.maximizedPaneId, desiredSubSpecs)
 
     for (const spec of mountableIndicators) {
-      const isSumiV4SigInd =
-        spec.name === 'SUMI_V4_PA_STRUCTURE' || spec.name === 'SUMI_V4_FLOW_PULSE'
-      const isYumekoRealInd =
-        spec.name === 'QMV_STOCK_BB' ||
-        spec.name === 'QMV_BLACKBOX_PROXY' ||
-        spec.name === 'QMV_ACTIVE_MONEY' ||
-        spec.name === 'QMV_FOREIGN_FLOW'
-      const isFinInd =
-        spec.name === 'FIN_PE' ||
-        spec.name === 'FIN_PB' ||
-        spec.name === 'FIN_ROE' ||
-        spec.name === 'FIN_EPS_YOY'
       const mergedStyles = {
         ...(spec.styles ?? {}),
         tooltip: {
           features: buildIndicatorTooltipFeatures(theme, spec.visible),
         },
       }
-      const qmvRevKey = `${pane.ticker}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackGearboxRev}`
-      const fundaRevKey = `${pane.ticker}:${fundamentalsVersion}`
-      const sumiV4CalcRev = `${qmvRevKey}:${pane.interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
-      const extendData = isSumiV4SigInd
-        ? {
-            ticker: pane.ticker,
-            interval: pane.interval,
-            isMultiPane,
-            isBlindDrill: isBlindPane,
-            replayCursorMs,
-            hasActivePositionOrPlan,
-            marketSlotGearbox: fallbackSlotGearbox,
-            calcRev: sumiV4CalcRev,
-          }
-        : isYumekoRealInd
-          ? { ticker: pane.ticker, calcRev: qmvRevKey }
-          : isFinInd
-            ? { ticker: pane.ticker, calcRev: fundaRevKey }
-            : undefined
       const builtinTooltipOverride = !isCustomRegisteredIndicatorName(spec.name)
         ? {
             createTooltipDataSource: ({
@@ -2326,19 +1558,21 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         validMaxPaneId !== `pane_${spec.id}` &&
         (Boolean(budgetEntry?.collapsed) || Boolean(spec.collapsed) || spec.visible === false)
       const effectiveKlineVisible = spec.visible !== false && !isSubCollapsedForRender
-      const signature = JSON.stringify({
-        name: spec.name,
-        calcParams: spec.calcParams,
-        visible: spec.visible,
-        effectiveVisible: effectiveKlineVisible,
-        isMain: spec.isMain,
-        styles: spec.styles ?? null,
+      const { extendData, signature } = buildPaneIndicatorExtendDataAndSignature({
+        spec,
+        ticker: pane.ticker,
+        interval: pane.interval,
+        curAdj,
         theme,
-        qmvVer: isYumekoRealInd || isSumiV4SigInd ? qmvRevKey : 0,
-        v4Ctx: isSumiV4SigInd
-          ? `${sumiV4CalcRev}:${isMultiPane ? 1 : 0}:${hasActivePositionOrPlan ? 1 : 0}`
-          : 0,
-        fundaVer: isFinInd ? fundaRevKey : 0,
+        isMultiPane,
+        isBlindPane,
+        replayCursorMs,
+        hasActivePositionOrPlan,
+        fallbackSlotGearbox,
+        yumekoSeriesVersion,
+        paneQmvNonce,
+        fundamentalsVersion,
+        effectiveKlineVisible,
       })
       const existing = activeMap.get(spec.id)
       if (!existing) {
@@ -3063,59 +2297,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       return
     }
 
-    const dataList = chart.getDataList()
-    const barByTs = new Map<number, KLineData>()
-    for (const bar of dataList) {
-      barByTs.set(bar.timestamp, bar)
-    }
-
-    // Limit visual density smoothly to at most 80 trades (160 markers) so canvas stays 120 FPS
-    // AND causally hide future backtest markers during Bar Replay (`BUG-042`)!
     const cutoffTs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
-    const rawTrades = backtestOverlay.trades.slice(-80)
-    const trades =
-      cutoffTs !== null ? rawTrades.filter((tr) => tr.entryTimestampMs <= cutoffTs) : rawTrades
-    for (const tr of trades) {
-      const isShort = tr.side === 'SHORT'
-      const entryBar = barByTs.get(tr.entryTimestampMs)
-      const exitBar = barByTs.get(tr.exitTimestampMs)
-      const entryValue = isShort
-        ? (entryBar?.high ?? tr.entryPrice)
-        : (entryBar?.low ?? tr.entryPrice)
-      const exitValue = isShort
-        ? (exitBar?.low ?? tr.exitPrice)
-        : (exitBar?.high ?? tr.exitPrice)
-
-      chart.createOverlay({
-        id: `bt_in_${tr.tradeId}_${pane.slotId}`,
-        name: 'backtestTradeMarker',
-        groupId: 'backtest_signals',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ timestamp: tr.entryTimestampMs, value: entryValue }],
-        extendData: {
-          kind: isShort ? 'sell' : 'buy',
-          label: isShort ? `SHORT #${tr.tradeId}` : `MUA #${tr.tradeId}`,
-          color: isShort ? '#F23645' : '#089981',
-        },
-      })
-
-      if (cutoffTs === null || tr.exitTimestampMs <= cutoffTs) {
-        const sign = tr.returnPct >= 0 ? '+' : ''
-        chart.createOverlay({
-          id: `bt_out_${tr.tradeId}_${pane.slotId}`,
-          name: 'backtestTradeMarker',
-          groupId: 'backtest_signals',
-          paneId: 'candle_pane',
-          lock: true,
-          points: [{ timestamp: tr.exitTimestampMs, value: exitValue }],
-          extendData: {
-            kind: isShort ? 'buy' : 'sell',
-            label: `${tr.exitReason} ${sign}${tr.returnPct.toFixed(1)}%`,
-            color: tr.netPnl >= 0 ? '#2962FF' : '#F23645',
-          },
-        })
-      }
+    for (const markerSpec of buildBacktestSignalMarkerOverlaySpecs({
+      backtestOverlay,
+      slotId: pane.slotId,
+      dataList: chart.getDataList(),
+      cutoffTs,
+    })) {
+      chart.createOverlay(markerSpec)
     }
   }, [backtestOverlay, pane.ticker, pane.interval, pane.slotId, dataReadyNonce, isThisPaneReplaying, replay?.cutoffTimestampMs])
 
@@ -3220,29 +2409,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const dataList = chart.getDataList()
     if (dataList.length === 0) return
 
-    const snapBar = (tsMs: number): KLineData => {
-      let lo = 0
-      let hi = dataList.length - 1
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1
-        if (dataList[mid].timestamp < tsMs) {
-          lo = mid + 1
-        } else {
-          hi = mid
-        }
-      }
-      const candA = dataList[lo]
-      const candB = lo > 0 ? dataList[lo - 1] : candA
-      return Math.abs(candB.timestamp - tsMs) <= Math.abs(candA.timestamp - tsMs) ? candB : candA
-    }
-
     const isAdj = curAdj === 'splits'
     const camp = inspectedAutonomousCampaign.campaign
     const events = inspectedAutonomousCampaign.events
-    const fmtPx = (v: number) =>
-      v >= 1000
-        ? `${Math.round(v).toLocaleString('en-US')}đ`
-        : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
 
     const overlayPlan = buildAutonomousCampaignOverlayPlan({
       camp,
@@ -3274,65 +2443,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       })
     }
 
-    const barStackCount = new Map<string, number>()
-    for (const ev of events) {
-      if (isThisPaneReplaying && replay?.cutoffTimestampMs && ev.timestampMs > replay.cutoffTimestampMs) {
-        continue
-      }
-      const b = snapBar(ev.timestampMs)
-      const isBuySide =
-        ev.actionKind === 'BUY_LO_1' || ev.actionKind === 'ADD_LO_2' || ev.actionKind === 'ADD_LO_3'
-      const stackKey = `${b.timestamp}_${isBuySide ? 'B' : 'S'}`
-      const stackIdx = barStackCount.get(stackKey) ?? 0
-      barStackCount.set(stackKey, stackIdx + 1)
-
-      let color = '#089981'
-      let shortAction = ev.trancheLabel || ev.actionKind
-      if (ev.actionKind === 'BUY_LO_1') {
-        color = '#089981'
-        shortAction = 'MUA Lô 1/3'
-      } else if (ev.actionKind === 'ADD_LO_2') {
-        color = '#00BFA5'
-        shortAction = 'BỒI Lô 2/3'
-      } else if (ev.actionKind === 'ADD_LO_3') {
-        color = '#00BFA5'
-        shortAction = 'BỒI Lô 3/3'
-      } else if (ev.actionKind === 'PARTIAL_TP_50') {
-        color = '#2962FF'
-        shortAction = ev.trancheLabel || 'CHỐT SÓNG'
-      } else if (ev.actionKind === 'FLOOR_LOCK_BLOCKED') {
-        color = '#AB47BC'
-        shortAction = 'TẮC SÀN MẤT THANH KHOẢN'
-      } else if (ev.actionKind === 'RESCUE_CUT_SETTLED') {
-        color = '#FF9800'
-        shortAction = 'HẠ TỶ TRỌNG CỨU HỘ'
-      } else if (ev.actionKind === 'EXIT_ALL') {
-        color = (ev.realizedPnlVnd ?? camp.netPnlVnd) >= 0 ? '#10B981' : '#F23645'
-        const retSuffix =
-          ev.realizedReturnPct !== null
-            ? ` (${ev.realizedReturnPct >= 0 ? '+' : ''}${ev.realizedReturnPct.toFixed(1)}%)`
-            : ''
-        shortAction = `THOÁT HẾT${retSuffix}`
-      }
-
-      const execPx = isAdj ? ev.adjExecPrice : ev.rawExecPriceVnd
-      const anchorVal = isBuySide ? Math.min(b.low, execPx > 0 ? execPx : b.low) : Math.max(b.high, execPx > 0 ? execPx : b.high)
-
-      chart.createOverlay({
-        name: 'autonomousEventPin',
-        groupId: 'autonomous_inspector',
-        paneId: 'candle_pane',
-        lock: true,
-        points: [{ timestamp: b.timestamp, value: anchorVal }],
-        extendData: {
-          actionKind: ev.actionKind,
-          badgeText: `${shortAction} @ ${fmtPx(execPx)}`,
-          color,
-          placeBelow: isBuySide,
-          isFocused: ev.seq === inspectedAutonomousCampaign.focusedSeq,
-          stackOffsetIndex: stackIdx,
-        },
-      })
+    for (const pinSpec of buildAutonomousEventPinOverlaySpecs({
+      camp,
+      events,
+      dataList,
+      isAdj,
+      focusedSeq: inspectedAutonomousCampaign.focusedSeq,
+      cutoffTs: isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null,
+    })) {
+      chart.createOverlay(pinSpec)
     }
   }, [
     inspectedAutonomousCampaign,
@@ -3364,10 +2483,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
     const isAdj = curAdj === 'splits'
     const paneSym = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
-    const fmtPx = (v: number) =>
-      v >= 1000
-        ? `${Math.round(v).toLocaleString('en-US')}đ`
-        : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
 
     // 1. Open Holding Lines (`GV` + `SL`) & Plan Note Lines (`KH` + `SL·KH` + `TP`) via coordinated `brokerOrderLine`
     const isHistoricalPitBeforeWorkspace = Boolean(
@@ -3414,69 +2529,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       inspectedRealCampaign.symbol.toUpperCase() === paneSym &&
       pane.interval === '1D'
     ) {
-      const snapBar = (tsMs: number): KLineData => {
-        let lo = 0
-        let hi = dataList.length - 1
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1
-          if (dataList[mid].timestamp < tsMs) lo = mid + 1
-          else hi = mid
-        }
-        const candA = dataList[lo]
-        const candB = lo > 0 ? dataList[lo - 1] : candA
-        return Math.abs(candB.timestamp - tsMs) <= Math.abs(candA.timestamp - tsMs) ? candB : candA
-      }
-
-      const stackMap = new Map<string, number>()
-      for (const leg of inspectedRealCampaign.legs) {
-        if (
-          isThisPaneReplaying &&
-          replay?.cutoffTimestampMs &&
-          leg.timestampMs > replay.cutoffTimestampMs
-        ) {
-          continue
-        }
-        if (yumekoAsOf && leg.tradeDate > yumekoAsOf) {
-          continue
-        }
-        const b = snapBar(leg.timestampMs)
-        const isBuy = leg.orderSide === 'BUY' || leg.orderSide === 'TRANSFER_IN'
-        const sKey = `${b.timestamp}_${isBuy ? 'B' : 'S'}`
-        const sIdx = stackMap.get(sKey) ?? 0
-        stackMap.set(sKey, sIdx + 1)
-
-        const plotPx = isAdj ? leg.priceSplits : leg.priceVnd
-        const anchorVal = isBuy
-          ? Math.min(b.low, plotPx > 0 ? plotPx : b.low)
-          : Math.max(b.high, plotPx > 0 ? plotPx : b.high)
-        const mistakeSuffix =
-          leg.mistakeCodes.length > 0
-            ? ` · ⚠️ ${leg.mistakeCodes.map((m) => m.slice(0, 3)).join('+')}`
-            : ''
-        const badgeText = `${isBuy ? 'MUA' : 'BÁN'} @ ${fmtPx(leg.priceVnd)}${mistakeSuffix}`
-        const color = isBuy
-          ? leg.mistakeCodes.length > 0
-            ? '#FF9800'
-            : '#089981'
-          : inspectedRealCampaign.realizedNetPnlVnd >= 0
-            ? '#2962FF'
-            : '#F23645'
-
-        chart.createOverlay({
-          name: 'autonomousEventPin',
-          groupId: 'personal_companion_overlay',
-          paneId: 'candle_pane',
-          lock: true,
-          points: [{ timestamp: b.timestamp, value: anchorVal }],
-          extendData: {
-            actionKind: isBuy ? 'BUY_LO_1' : 'EXIT_ALL',
-            badgeText,
-            color,
-            placeBelow: isBuy,
-            isFocused: true,
-            stackOffsetIndex: sIdx,
-          },
-        })
+      for (const pinSpec of buildInspectedRealCampaignPinOverlaySpecs({
+        campaign: inspectedRealCampaign,
+        dataList,
+        isAdj,
+        cutoffTs: isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null,
+        yumekoAsOf,
+      })) {
+        chart.createOverlay(pinSpec)
       }
     }
   }, [

@@ -934,4 +934,199 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     })
     expect(lab304Budget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(156)
   })
+
+  it('Group G — Deep-Module leaf exports/re-exports & 100% Autonomous Post-ATC Forward Scorecard SHA-256 Seal/Settle lifecycle', async () => {
+    expect(typeof window).toBe('undefined')
+
+    // 1. Direct leaf imports match re-exports from `KLineViewport` and `workspaceStore` 1:1
+    const subBudgetMod = await import('../chart/subPaneWindowBudget')
+    const drawingPersistMod = await import('../chart/klineDrawingPersistence')
+    const klineMod = await import('../chart/KLineViewport')
+    const tplCatalogMod = await import('../store/indicatorTemplatesCatalog')
+    const geomPersistMod = await import('../store/layoutGeometryPersistence')
+    const chatHelpersMod = await import('../store/companionChatHelpers')
+    const wsStoreMod = await import('../store/workspaceStore')
+    const apiMod = await import('../api/tauri')
+
+    expect(subBudgetMod.computeSubPaneHeightBudget).toBe(klineMod.computeSubPaneHeightBudget)
+    expect(subBudgetMod.BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS).toBe(
+      klineMod.BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
+    )
+    expect(drawingPersistMod.overlayToRecord).toBe(klineMod.overlayToRecord)
+    expect(drawingPersistMod.recordToOverlayCreate).toBe(klineMod.recordToOverlayCreate)
+    expect(drawingPersistMod.buildArmedPriceAlertOverlaySpecs).toBe(
+      klineMod.buildArmedPriceAlertOverlaySpecs,
+    )
+
+    expect(tplCatalogMod.BUILTIN_SUMI_V4_INDICATOR_TEMPLATES).toBe(
+      wsStoreMod.BUILTIN_SUMI_V4_INDICATOR_TEMPLATES,
+    )
+    expect(tplCatalogMod.BUILTIN_SUMI_V4_INDICATOR_TEMPLATES).toHaveLength(5)
+    expect(tplCatalogMod.INDICATOR_COLOR_PALETTE).toBe(wsStoreMod.INDICATOR_COLOR_PALETTE)
+    expect(geomPersistMod.AUTO_EOD_SETTLE_STORAGE_KEY).toBe('sumi_last_auto_eod_settle_ymd_v46')
+    expect(geomPersistMod.AUTO_SCORECARD_SEAL_STORAGE_KEY).toBe(
+      'sumi_last_auto_scorecard_ymd_v46',
+    )
+    expect(geomPersistMod.parseIctMinutesSinceMidnight).toBe(
+      wsStoreMod.parseIctMinutesSinceMidnight,
+    )
+    expect(geomPersistMod.reconcileQuotesMapWithVnSessionClock).toBe(
+      wsStoreMod.reconcileQuotesMapWithVnSessionClock,
+    )
+    expect(geomPersistMod.readPersistedAutoSettleYmd(geomPersistMod.AUTO_EOD_SETTLE_STORAGE_KEY)).toBeNull()
+    expect(() =>
+      geomPersistMod.writePersistedAutoSettleYmd(
+        geomPersistMod.AUTO_SCORECARD_SEAL_STORAGE_KEY,
+        '2026-12-25',
+      ),
+    ).not.toThrow()
+    expect(chatHelpersMod.normalizeCompanionSessionKey).toBe(
+      wsStoreMod.normalizeCompanionSessionKey,
+    )
+    expect(chatHelpersMod.normalizeCompanionSessionKey('blind:secret')).toBe(
+      'copilot:daily_companion',
+    )
+
+    // Verify `overlayToRecord <-> recordToOverlayCreate` lossless round-trip serialization
+    const serializedRec = drawingPersistMod.overlayToRecord(
+      {
+        id: 'drw_fpt_trend_1',
+        name: 'segment',
+        paneId: 'candle_pane',
+        groupId: 'user_drawings',
+        points: [
+          { timestamp: 1_766_500_000_000, dataIndex: 180, value: 132_000 },
+          { timestamp: 1_766_600_000_000, dataIndex: 195, value: 138_500 },
+        ],
+        styles: { line: { color: '#089981', size: 2, style: 'solid' } },
+        extendData: 'Trendline FPT',
+        lock: false,
+        visible: true,
+        mode: 'weak_magnet',
+      } as never,
+      'HOSE:FPT',
+      1_766_650_000_000,
+    )
+    expect(serializedRec.ticker).toBe('HOSE:FPT')
+    expect(serializedRec.updatedAtMs).toBe(1_766_650_000_000)
+    const overlayCreate = drawingPersistMod.recordToOverlayCreate(serializedRec, {
+      drawingsLocked: true,
+      drawingsHidden: false,
+      fallbackMagnetMode: 'strong_magnet',
+    })
+    expect(overlayCreate.id).toBe('drw_fpt_trend_1')
+    expect(overlayCreate.lock).toBe(true)
+    expect(overlayCreate.visible).toBe(true)
+    expect(overlayCreate.mode).toBe('weak_magnet')
+    expect(overlayCreate.points).toHaveLength(2)
+
+    // 2. Autonomous Post-ATC `forwardScorecardSealBatch({ sealMode: 'live_eod' })` lifecycle
+    const prevSnapshot = {
+      dataStatus: useWorkspaceStore.getState().dataStatus,
+      replay: useWorkspaceStore.getState().replay,
+      syncingEod: useWorkspaceStore.getState().syncingEod,
+      lastAutonomousEodSettleDate: useWorkspaceStore.getState().lastAutonomousEodSettleDate,
+      lastAutonomousScorecardSealDate: useWorkspaceStore.getState().lastAutonomousScorecardSealDate,
+      lastAutoDailyBackupCheckAtMs: useWorkspaceStore.getState().lastAutoDailyBackupCheckAtMs,
+    }
+
+    const sealSpy = vi.spyOn(apiMod, 'forwardScorecardSealBatch').mockResolvedValue({
+      tradingDate: '2026-12-25',
+      sealedCount: 5,
+      settledOutcomesCount: 3,
+      batchSha256: 'a'.repeat(64),
+      entries: [],
+    } as never)
+    const autoBackupSpy = vi.spyOn(apiMod, 'backupMaybeRunAutoDaily').mockResolvedValue(null)
+    const syncEodSpy = vi.spyOn(apiMod, 'syncUniverseEod')
+
+    vi.useFakeTimers()
+    try {
+      // Saturday `2026-12-26T10:00:00+07:00` -> `targetCompletedYmd === '2026-12-25'`
+      const satMs = Date.parse('2026-12-26T10:00:00+07:00')
+      vi.setSystemTime(new Date(satMs))
+
+      const settledFridayStatus = {
+        stats: {
+          db_path: '/tmp/sumi_market.db',
+          total_symbols: 1639,
+          total_series: 1639,
+          total_bars: 520_000,
+        },
+        offlineMode: false,
+        vnindexLatestDate: '2026-12-25',
+        freshness: {
+          expectedSessionMs: Date.parse('2026-12-25T07:45:00Z'),
+          expectedSessionDate: '2026-12-25',
+          totalVnD1Series: 1639,
+          freshSeries: 1639,
+          staleSeries: 0,
+          newestCachedDate: '2026-12-25',
+          medianCachedDate: '2026-12-25',
+          maxMissingSessions: 0,
+        },
+      }
+
+      // (a) Blocked when `offlineMode: true`
+      useWorkspaceStore.setState({
+        dataStatus: { ...settledFridayStatus, offlineMode: true },
+        replay: null,
+        syncingEod: false,
+        lastAutonomousEodSettleDate: null,
+        lastAutonomousScorecardSealDate: null,
+        lastAutoDailyBackupCheckAtMs: satMs,
+      })
+      await useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('interval_60s')
+      expect(sealSpy).toHaveBeenCalledTimes(0)
+
+      // (b) Blocked when `replay.active: true`
+      useWorkspaceStore.setState({
+        dataStatus: settledFridayStatus,
+        replay: {
+          active: true,
+          status: 'Paused',
+          ticker: 'HOSE:FPT',
+          interval: '1D',
+          cursorIndex: 40,
+          totalBars: 200,
+          cutoffTimestampMs: 1_760_000_000_000,
+          speedMultiplier: 1,
+          visibleBars: [],
+          steppedBar: null,
+          broker: null,
+        },
+        lastAutonomousEodSettleDate: null,
+        lastAutonomousScorecardSealDate: null,
+      })
+      await useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('interval_60s')
+      expect(sealSpy).toHaveBeenCalledTimes(0)
+
+      // (c) Live online post-ATC with `vnindexLatestDate >= targetCompletedYmd` (`2026-12-25`):
+      //     triggers `forwardScorecardSealBatch({ sealMode: 'live_eod' })` EXACTLY ONCE and does NOT duplicate on next heartbeat!
+      useWorkspaceStore.setState({
+        dataStatus: settledFridayStatus,
+        replay: null,
+        syncingEod: false,
+        lastAutonomousEodSettleDate: null,
+        lastAutonomousScorecardSealDate: null,
+      })
+      await useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('startup')
+      expect(sealSpy).toHaveBeenCalledTimes(1)
+      expect(sealSpy).toHaveBeenLastCalledWith({ sealMode: 'live_eod' })
+      expect(useWorkspaceStore.getState().lastAutonomousEodSettleDate).toBe('2026-12-25')
+      expect(useWorkspaceStore.getState().lastAutonomousScorecardSealDate).toBe('2026-12-25')
+      expect(syncEodSpy).not.toHaveBeenCalled()
+
+      // Second heartbeat on the same completed `2026-12-25` session -> 0 duplicate seal or EOD calls!
+      await useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('interval_60s')
+      expect(sealSpy).toHaveBeenCalledTimes(1)
+      expect(syncEodSpy).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      sealSpy.mockRestore()
+      autoBackupSpy.mockRestore()
+      syncEodSpy.mockRestore()
+      useWorkspaceStore.setState(prevSnapshot)
+    }
+  })
 })
