@@ -172,6 +172,7 @@ export const ReplayControlBar: React.FC = () => {
                   year: 'numeric',
                   hour: '2-digit',
                   minute: '2-digit',
+                  timeZone: 'Asia/Ho_Chi_Minh',
                 })
                 return (
                   <div
@@ -296,6 +297,7 @@ export const ReplayControlBar: React.FC = () => {
           year: 'numeric',
           month: '2-digit',
           day: '2-digit',
+          timeZone: 'Asia/Ho_Chi_Minh',
         })
       : '—'
 

@@ -89,6 +89,44 @@ export function clearAfcForecastCache(): void {
   afcInFlight.clear()
 }
 
+export function seedAfcForecastCache(
+  ticker: string,
+  interval: string,
+  asOfTimestampMs: number,
+  horizon: number,
+  topK: number,
+  useMarketContext: boolean,
+  resp: AnalogConeResponseDto,
+): void {
+  const key = `${ticker.toUpperCase()}|${interval}|${asOfTimestampMs}|${horizon}|${topK}|${useMarketContext ? 1 : 0}`
+  afcForecastCache.set(key, resp)
+}
+
+export function resolveAfcForecastDisplayMetrics(
+  fc: Partial<NonNullable<AnalogConeResponseDto['forecast']>> & {
+    probGainGt3pct?: number
+    probTailDrop6pct?: number
+  },
+): {
+  p50Pct: number
+  winPct: number
+  gainGt3Pct: number
+  tailPct: number
+  skewRatio: number
+} {
+  const rawGain3 =
+    fc.probGainGt3Pct ?? (fc as unknown as { probGainGt3pct?: number }).probGainGt3pct ?? 0
+  const rawWin = Number.isFinite(fc.winRatePct) ? fc.winRatePct! : rawGain3
+  const rawTail =
+    fc.probTailDrop6Pct ?? (fc as unknown as { probTailDrop6pct?: number }).probTailDrop6pct ?? 0
+  const winPct = Number.isFinite(rawWin) ? Math.round(rawWin) : 0
+  const tailPct = Number.isFinite(rawTail) ? Math.round(rawTail) : 0
+  const gainGt3Pct = Number.isFinite(rawGain3) ? Math.round(rawGain3) : 0
+  const p50Pct = Number.isFinite(fc.expectedReturnP50Pct) ? fc.expectedReturnP50Pct! : 0
+  const skewRatio = Number.isFinite(fc.skewRatio) ? fc.skewRatio! : 1
+  return { p50Pct, winPct, gainGt3Pct, tailPct, skewRatio }
+}
+
 function normalizeAfcParams(calcParams: ReadonlyArray<unknown>): {
   horizon: number
   topK: number
@@ -330,22 +368,6 @@ function computeWilderRsiArray(dataList: KLineData[], period: number): Array<num
     out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
   }
   return out
-}
-
-/** Robust median bar spacing detector immune to overnight/weekend gaps on 1h/4h equity charts (`BUG-020`). */
-function detectIntradaySeries(dataList: KLineData[]): boolean {
-  const n = dataList.length
-  if (n < 2) return false
-  const diffs: number[] = []
-  const start = Math.max(1, n - 40)
-  for (let i = start; i < n; i++) {
-    const dt = dataList[i].timestamp - dataList[i - 1].timestamp
-    if (dt > 0) diffs.push(dt)
-  }
-  if (diffs.length === 0) return false
-  diffs.sort((a, b) => a - b)
-  const q1 = diffs[Math.floor(diffs.length * 0.25)]
-  return q1 < 43_200_000
 }
 
 /**
@@ -1001,39 +1023,124 @@ export const qmvCciIndicator: IndicatorTemplate<CciPoint, number> = {
   },
 }
 
+function isLightDocumentTheme(): boolean {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'light'
+}
+
+function detectVwapAnchorBarSpacingMs(dataList: KLineData[]): number {
+  const n = dataList.length
+  if (n < 2) return 0
+  const diffs: number[] = []
+  const start = Math.max(1, n - 5)
+  for (let i = start; i < n; i++) {
+    const dt = Math.abs(dataList[i]!.timestamp - dataList[i - 1]!.timestamp)
+    if (dt > 0) diffs.push(dt)
+  }
+  if (diffs.length === 0) return 0
+  diffs.sort((a, b) => a - b)
+  return diffs[Math.floor((diffs.length - 1) / 2)]!
+}
+
+function resolveVwapIctAnchorKey(timestampRaw: number, dtMs: number): string {
+  const tsMs = Math.abs(timestampRaw) > 100_000_000_000 ? timestampRaw : timestampRaw * 1000
+  const ict = new Date(tsMs + 7 * 3_600_000)
+  const yyyy = ict.getUTCFullYear()
+  if (dtMs >= 4 * 86_400_000) {
+    return String(yyyy)
+  }
+  const mm = String(ict.getUTCMonth() + 1).padStart(2, '0')
+  if (dtMs >= 16 * 3_600_000 || dtMs <= 0) {
+    return `${yyyy}-${mm}`
+  }
+  const dd = String(ict.getUTCDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
+
 export const vwapIndicator: IndicatorTemplate<VwapPoint, number> = {
   name: 'VWAP',
   shortName: 'VWAP',
   series: 'price',
   calcParams: [1, 2],
   figures: [
-    { key: 'vwap', title: 'VWAP: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 0, '#FBC02D', 1.8) },
-    { key: 'upper1', title: '+1σ: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 1, 'rgba(251, 192, 45, 0.55)', 1, 'dashed') },
-    { key: 'lower1', title: '-1σ: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 2, 'rgba(251, 192, 45, 0.55)', 1, 'dashed') },
-    { key: 'upper2', title: '+2σ: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 3, 'rgba(251, 192, 45, 0.35)', 1, 'dashed') },
-    { key: 'lower2', title: '-2σ: ', type: 'line', styles: ({ indicator }) => userLineStyle(indicator, 4, 'rgba(251, 192, 45, 0.35)', 1, 'dashed') },
+    {
+      key: 'vwap',
+      title: 'VWAP: ',
+      type: 'line',
+      styles: ({ indicator }) =>
+        userLineStyle(indicator, 0, isLightDocumentTheme() ? '#B45309' : '#FBC02D', 1.8),
+    },
+    {
+      key: 'upper1',
+      title: '+1σ: ',
+      type: 'line',
+      styles: ({ indicator }) =>
+        userLineStyle(
+          indicator,
+          1,
+          isLightDocumentTheme() ? 'rgba(180, 83, 9, 0.78)' : 'rgba(251, 192, 45, 0.55)',
+          1,
+          'dashed',
+        ),
+    },
+    {
+      key: 'lower1',
+      title: '-1σ: ',
+      type: 'line',
+      styles: ({ indicator }) =>
+        userLineStyle(
+          indicator,
+          2,
+          isLightDocumentTheme() ? 'rgba(180, 83, 9, 0.78)' : 'rgba(251, 192, 45, 0.55)',
+          1,
+          'dashed',
+        ),
+    },
+    {
+      key: 'upper2',
+      title: '+2σ: ',
+      type: 'line',
+      styles: ({ indicator }) =>
+        userLineStyle(
+          indicator,
+          3,
+          isLightDocumentTheme() ? 'rgba(146, 64, 14, 0.62)' : 'rgba(251, 192, 45, 0.35)',
+          1,
+          'dashed',
+        ),
+    },
+    {
+      key: 'lower2',
+      title: '-2σ: ',
+      type: 'line',
+      styles: ({ indicator }) =>
+        userLineStyle(
+          indicator,
+          4,
+          isLightDocumentTheme() ? 'rgba(146, 64, 14, 0.62)' : 'rgba(251, 192, 45, 0.35)',
+          1,
+          'dashed',
+        ),
+    },
   ],
   calc: (dataList, indicator) => {
     const [band1 = 1, band2 = 2] = indicator.calcParams
     const n = dataList.length
     const result: VwapPoint[] = Array.from({ length: n }, () => ({}))
-    const isIntraday = detectIntradaySeries(dataList)
+    const dtMs = detectVwapAnchorBarSpacingMs(dataList)
 
     let cumW = 0
     let mean = 0
     let m2 = 0
-    let lastDayKey = -1
+    let lastAnchorKey = ''
 
     for (let i = 0; i < n; i++) {
       const bar = dataList[i]
-      if (isIntraday) {
-        const dayKey = ictDayKey(bar.timestamp)
-        if (dayKey !== lastDayKey) {
-          cumW = 0
-          mean = 0
-          m2 = 0
-          lastDayKey = dayKey
-        }
+      const anchorKey = resolveVwapIctAnchorKey(bar.timestamp, dtMs)
+      if (anchorKey !== lastAnchorKey) {
+        cumW = 0
+        mean = 0
+        m2 = 0
+        lastAnchorKey = anchorKey
       }
       const tp = (bar.high + bar.low + bar.close) / 3
       const vol = Number.isFinite(bar.volume) && (bar.volume ?? 0) > 0 ? bar.volume! : 1
@@ -1229,13 +1336,14 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
     }
 
     const fc = resp.forecast
-    const isBull = fc.expectedReturnP50Pct >= 0
+    const { p50Pct, winPct, tailPct, skewRatio } = resolveAfcForecastDisplayMetrics(fc)
+    const isBull = p50Pct >= 0
     const mainColor = isBull ? '#089981' : '#F23645'
     const legends: TooltipLegend[] = [
       {
         title: { text: `T+${fc.steps.length} P50: `, color: '#94A3B8' },
         value: {
-          text: `${formatSignedPct(fc.expectedReturnP50Pct, 2)} (Win ${Math.round(fc.winRatePct)}% · TailRisk ${Math.round(fc.probTailDrop6Pct)}% · R:R ${fc.skewRatio.toFixed(1)}x)`,
+          text: `${formatSignedPct(p50Pct, 2)} (Win ${winPct}% · TailRisk ${tailPct}% · R:R ${skewRatio.toFixed(1)}x)`,
           color: mainColor,
         },
       },
@@ -1247,10 +1355,11 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
       const histRet = horizon <= 5 ? (a.realizedT5RetPct ?? a.realizedT10RetPct) : (a.realizedT10RetPct ?? a.realizedT5RetPct)
       const retLabel = histRet !== null && Number.isFinite(histRet) ? formatSignedPct(histRet, 1) : '—'
       const retColor = histRet !== null && histRet < 0 ? '#F23645' : '#089981'
+      const simPct = Number.isFinite(a.similarityPct) ? Math.round(a.similarityPct) : 0
       const prefix = i === 0 ? 'Khớp: ' : '· '
       legends.push({
         title: {
-          text: `${prefix}${a.symbol} ${formatIsoToViDate(a.entryDate)} (${Math.round(a.similarityPct)}%, `,
+          text: `${prefix}${a.symbol} ${formatIsoToViDate(a.entryDate)} (${simPct}%, `,
           color: '#787B86',
         },
         value: {
@@ -1335,7 +1444,8 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
       })),
     ]
 
-    const isBull = fc.expectedReturnP50Pct >= 0
+    const { p50Pct, winPct, tailPct } = resolveAfcForecastDisplayMetrics(fc)
+    const isBull = p50Pct >= 0
     const baseRgb = isBull ? '8, 153, 129' : '242, 54, 69'
     const dynamicP50Color = isBull ? '#089981' : '#F23645'
     const p50LineStyle = userLineStyle(indicator, 0, dynamicP50Color, 1.85)
@@ -1406,7 +1516,7 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
     ctx.fill()
 
     // 4. Compact right-edge summary badge (`P50 % | Win % | TailRisk %`)
-    const summaryText = `T+${fc.steps.length}: P50 ${formatSignedPct(fc.expectedReturnP50Pct, 1)} | Win ${Math.round(fc.winRatePct)}% | TailRisk ${Math.round(fc.probTailDrop6Pct)}%`
+    const summaryText = `T+${fc.steps.length}: P50 ${formatSignedPct(p50Pct, 1)} | Win ${winPct}% | TailRisk ${tailPct}%`
     ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
     const padX = 6
     const tw = ctx.measureText(summaryText).width

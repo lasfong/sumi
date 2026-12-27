@@ -329,7 +329,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>% NAV</th>
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>SL Keylevel</th>
                       <th scope="col" className="h-[28px] px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Lãi / Lỗ</th>
-                      <th scope="col" className="h-[28px] px-3 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khuyến nghị Khiên Bảo Vệ</th>
+                      <th scope="col" className="h-[28px] px-2 pr-3 max-w-[210px] truncate whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }} title="Khuyến nghị Khiên Bảo Vệ">Khuyến nghị Khiên Bảo Vệ</th>
                       <th scope="col" className="h-[28px] px-2.5 text-right whitespace-nowrap sticky right-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}>Lệnh</th>
                     </tr>
                   </thead>
@@ -454,7 +454,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                             {eff.effUnrealizedPnlPct.toFixed(2)}% ({fmtMillion(eff.effUnrealizedPnlVnd)})
                           </td>
                           <td
-                            className="h-[36px] px-3 text-[11px] max-w-[300px] truncate"
+                            className="h-[36px] px-2 pr-3 text-[11px] max-w-[210px] xl:max-w-[300px] truncate"
                             style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}
                             title={h.shieldNoteVi}
                           >

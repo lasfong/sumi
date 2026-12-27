@@ -445,6 +445,7 @@ export interface WorkspaceState {
   setRightPanelWidth: (width: number) => void
   setRightTab: (tab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko') => void
   setBottomDockOpen: (open: boolean) => void
+  toggleBottomDock: () => void
   setBottomDockMaximized: (max: boolean) => void
   toggleBottomDockMaximized: () => void
   setBottomDockFullTableMode: (full: boolean) => void
@@ -1894,51 +1895,102 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     )
   },
   setBottomDockOpen: (bottomDockOpen) => {
-    set((s) => ({
-      bottomDockOpen,
-      bottomDockMaximized: bottomDockOpen ? s.bottomDockMaximized : false,
-      bottomDockFullTableMode: bottomDockOpen ? s.bottomDockFullTableMode : false,
-      proZenMode: bottomDockOpen ? false : s.proZenMode,
-      proZenRestoreSnapshot: bottomDockOpen ? null : s.proZenRestoreSnapshot,
-    }))
+    set((s) => {
+      const forceFullTable =
+        bottomDockOpen &&
+        s.uiMode === 'pro' &&
+        (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+        !s.maximizedSlotId &&
+        typeof window !== 'undefined' &&
+        window.innerHeight > 0 &&
+        window.innerHeight < 900
+      return {
+        bottomDockOpen,
+        bottomDockMaximized: bottomDockOpen ? forceFullTable || s.bottomDockMaximized : false,
+        bottomDockFullTableMode: bottomDockOpen
+          ? forceFullTable || s.bottomDockFullTableMode
+          : false,
+        proZenMode: bottomDockOpen ? false : s.proZenMode,
+        proZenRestoreSnapshot: bottomDockOpen ? null : s.proZenRestoreSnapshot,
+      }
+    })
     schedulePersistSettings(get())
   },
+  toggleBottomDock: () => {
+    get().setBottomDockOpen(!get().bottomDockOpen)
+  },
   setBottomDockMaximized: (bottomDockMaximized) => {
-    set({
-      bottomDockMaximized,
-      bottomDockFullTableMode: bottomDockMaximized,
-      bottomDockOpen: true,
-      proZenMode: false,
-      proZenRestoreSnapshot: null,
+    set((s) => {
+      const closeTwoRowDock =
+        !bottomDockMaximized &&
+        s.uiMode === 'pro' &&
+        (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+        !s.maximizedSlotId &&
+        typeof window !== 'undefined' &&
+        window.innerHeight > 0 &&
+        window.innerHeight < 900
+      return {
+        bottomDockMaximized,
+        bottomDockFullTableMode: bottomDockMaximized,
+        bottomDockOpen: closeTwoRowDock ? false : true,
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+      }
     })
   },
   toggleBottomDockMaximized: () => {
     const s = get()
     const next = !(s.bottomDockOpen && (s.bottomDockMaximized || s.bottomDockFullTableMode))
+    const closeTwoRowDock =
+      !next &&
+      s.uiMode === 'pro' &&
+      (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+      !s.maximizedSlotId &&
+      typeof window !== 'undefined' &&
+      window.innerHeight > 0 &&
+      window.innerHeight < 900
     set({
       bottomDockMaximized: next,
       bottomDockFullTableMode: next,
-      bottomDockOpen: true,
+      bottomDockOpen: closeTwoRowDock ? false : true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
   },
   setBottomDockFullTableMode: (bottomDockFullTableMode) => {
-    set({
-      bottomDockFullTableMode,
-      bottomDockMaximized: bottomDockFullTableMode,
-      bottomDockOpen: true,
-      proZenMode: false,
-      proZenRestoreSnapshot: null,
+    set((s) => {
+      const closeTwoRowDock =
+        !bottomDockFullTableMode &&
+        s.uiMode === 'pro' &&
+        (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+        !s.maximizedSlotId &&
+        typeof window !== 'undefined' &&
+        window.innerHeight > 0 &&
+        window.innerHeight < 900
+      return {
+        bottomDockFullTableMode,
+        bottomDockMaximized: bottomDockFullTableMode,
+        bottomDockOpen: closeTwoRowDock ? false : true,
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+      }
     })
   },
   toggleBottomDockFullTableMode: () => {
     const s = get()
     const next = !(s.bottomDockOpen && (s.bottomDockMaximized || s.bottomDockFullTableMode))
+    const closeTwoRowDock =
+      !next &&
+      s.uiMode === 'pro' &&
+      (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+      !s.maximizedSlotId &&
+      typeof window !== 'undefined' &&
+      window.innerHeight > 0 &&
+      window.innerHeight < 900
     set({
       bottomDockFullTableMode: next,
       bottomDockMaximized: next,
-      bottomDockOpen: true,
+      bottomDockOpen: closeTwoRowDock ? false : true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
     })
@@ -1965,13 +2017,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       schedulePersistSettings(get())
       return
     }
-    set({
-      bottomDockTab,
-      bottomDockOpen: true,
-      userPickedDockTab: true,
-      proZenMode: false,
-      proZenRestoreSnapshot: null,
-      sumiAgentViewMode: 'drawer',
+    set((s) => {
+      const forceFullTable =
+        s.uiMode === 'pro' &&
+        (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+        !s.maximizedSlotId &&
+        typeof window !== 'undefined' &&
+        window.innerHeight > 0 &&
+        window.innerHeight < 900
+      return {
+        bottomDockTab,
+        bottomDockOpen: true,
+        bottomDockMaximized: forceFullTable ? true : s.bottomDockMaximized,
+        bottomDockFullTableMode: forceFullTable ? true : s.bottomDockFullTableMode,
+        userPickedDockTab: true,
+        proZenMode: false,
+        proZenRestoreSnapshot: null,
+        sumiAgentViewMode: 'drawer',
+      }
     })
     schedulePersistSettings(get())
   },
@@ -3047,10 +3110,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         debriefModalOpen:
           snap.status === 'Completed' && prevStatus !== 'Completed' ? true : s.debriefModalOpen,
         broker: snap.broker ?? s.broker,
-        alerts:
-          firedAlerts.length > 0
-            ? s.alerts.map((a) => firedAlerts.find((f) => f.id === a.id) ?? a)
-            : s.alerts,
         replayResetNonce: hasSteppedMap ? s.replayResetNonce : s.replayResetNonce + 1,
         replaySteppedBar: snap.steppedBar
           ? { bar: snap.steppedBar, nonce: (s.replaySteppedBar?.nonce ?? 0) + 1 }
@@ -3066,7 +3125,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
       for (const f of firedAlerts) {
         notifyAlertTriggered(f)
-        get().pushToast('warning', `🔔 Cảnh báo Replay ${f.ticker}: ${f.message || `Chạm mốc ${f.targetPrice}`}`)
+        get().pushToast(
+          'warning',
+          `🔔 Cảnh báo [Giả lập Replay] ${f.ticker}: ${f.message || `Chạm mốc ${f.targetPrice}`}`,
+        )
       }
       void api.broadcastSyncEvent('sumi:sync_replay', { action: 'step', snapshot: snap })
       if (snap.status === 'Completed' && prevStatus !== 'Completed') {
@@ -4134,31 +4196,42 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     const slot = get().activeSlotId
     const tk = campaign.canonicalTicker || `HOSE:${campaign.symbol}`
-    set((s) => ({
-      yumekoAsOf: null,
-      bottomDockMaximized: false,
-      bottomDockFullTableMode: false,
-      sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
-      inspectedAutonomousCampaign: null,
-      inspectedRealCampaign: campaign,
-      panes: s.panes.map((p) =>
-        p.slotId === slot || (s.uiMode === 'companion' && p.slotId === 'pane-0')
-          ? {
-              ...p,
-              ticker: tk,
-              interval: '1D',
-              showVnBands: resolveEffectiveShowVnBands('1D', tk, p.vnBandsMode, p.showVnBands),
-            }
-          : p,
-      ),
-      scrollToTimestampCmd: {
-        slotId: s.uiMode === 'companion' ? 'pane-0' : slot,
-        timestampMs: campaign.entryTimestampMs,
-        ticker: tk,
-        requiredHistoryBars: 1800,
-        nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
-      },
-    }))
+    const isDeepHistory = campaign.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000
+    set((s) => {
+      const closeTwoRowDock =
+        s.uiMode === 'pro' &&
+        (s.gridLayout === '2h' || s.gridLayout === '3' || s.gridLayout === '4') &&
+        !s.maximizedSlotId &&
+        typeof window !== 'undefined' &&
+        window.innerHeight > 0 &&
+        window.innerHeight < 900
+      return {
+        yumekoAsOf: null,
+        bottomDockMaximized: false,
+        bottomDockFullTableMode: false,
+        bottomDockOpen: closeTwoRowDock ? false : s.bottomDockOpen,
+        sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
+        inspectedAutonomousCampaign: null,
+        inspectedRealCampaign: campaign,
+        panes: s.panes.map((p) =>
+          p.slotId === slot || (s.uiMode === 'companion' && p.slotId === 'pane-0')
+            ? {
+                ...p,
+                ticker: tk,
+                interval: '1D',
+                showVnBands: resolveEffectiveShowVnBands('1D', tk, p.vnBandsMode, p.showVnBands),
+              }
+            : p,
+        ),
+        scrollToTimestampCmd: {
+          slotId: s.uiMode === 'companion' ? 'pane-0' : slot,
+          timestampMs: campaign.entryTimestampMs,
+          ticker: tk,
+          requiredHistoryBars: isDeepHistory ? 5000 : 1800,
+          nonce: (s.scrollToTimestampCmd?.nonce ?? 0) + 1,
+        },
+      }
+    })
     void get().refreshBroker()
     void get().loadYumekoForActiveTicker()
   },

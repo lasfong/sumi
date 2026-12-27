@@ -1181,4 +1181,841 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       useWorkspaceStore.setState(prevSnapshot)
     }
   })
+
+  it('Group H — [P1-VER-01] & [CHART-01..08]: v4.6.0 package version, AFC NaN-proof TailRisk, 2-Row Grid Dock guard, Dense-Pill Priority Culling, 295px 4-SubPane openK=1, VWAP Light/Monthly/Yearly anchor, Medio/Nukida & PA_STRUCTURE label de-overlap, and [D/S/E] popover geometry', async () => {
+    const pkg = (await import('../../package.json')).default
+    expect(pkg.version).toBe('4.6.0')
+
+    // 1. [CHART-01] AFC `probTailDrop6pct` / `probGainGt3pct` lowercase serde & `NaN` resilience
+    const {
+      afcIndicator,
+      clearAfcForecastCache,
+      resolveAfcForecastDisplayMetrics,
+      seedAfcForecastCache,
+      vwapIndicator,
+    } = await import('../chart/indicators/customIndicators')
+
+    const rustCamelMetrics = resolveAfcForecastDisplayMetrics({
+      winRatePct: 61.6,
+      expectedReturnP50Pct: 3.42,
+      skewRatio: 1.84,
+      // Lowercase `p` after digit as emitted by Rust `#[serde(rename_all = "camelCase")]`
+      probGainGt3pct: 42.3,
+      probTailDrop6pct: 13.7,
+    })
+    expect(rustCamelMetrics.winPct).toBe(62)
+    expect(rustCamelMetrics.gainGt3Pct).toBe(42)
+    expect(rustCamelMetrics.tailPct).toBe(14)
+
+    const fallbackWinMetrics = resolveAfcForecastDisplayMetrics({
+      winRatePct: Number.NaN,
+      probGainGt3pct: 38.6,
+      probTailDrop6pct: Number.NaN,
+      expectedReturnP50Pct: Number.NaN,
+      skewRatio: Number.NaN,
+    })
+    expect(fallbackWinMetrics.winPct).toBe(39)
+    expect(fallbackWinMetrics.tailPct).toBe(0)
+    expect(fallbackWinMetrics.p50Pct).toBe(0)
+    expect(fallbackWinMetrics.skewRatio).toBe(1)
+
+    const asOfTs = Date.parse('2026-12-25T07:45:00Z')
+    clearAfcForecastCache()
+    seedAfcForecastCache('HOSE:FPT', '1D', asOfTs, 10, 100, true, {
+      ticker: 'HOSE:FPT',
+      exchange: 'HOSE',
+      symbol: 'FPT',
+      venue: 'HOSE',
+      interval: '1D',
+      supportedInterval: true,
+      replayLocked: false,
+      asOfTimestampMs: asOfTs,
+      asOfDate: '2026-12-25',
+      anchorClose: 138_000,
+      horizon: 10,
+      topK: 100,
+      weightProfile: 'MarketAware',
+      queryLatencyUs: 150,
+      statusMessage: null,
+      forecast: {
+        steps: [
+          {
+            step: 1,
+            projectedTimestampMs: asOfTs + 86_400_000,
+            p10: 134_000,
+            p25: 136_500,
+            p50: 139_500,
+            p75: 141_500,
+            p90: 144_000,
+            p10RetPct: -2.9,
+            p25RetPct: -1.1,
+            p50RetPct: 1.1,
+            p75RetPct: 2.5,
+            p90RetPct: 4.3,
+            cumulativeFloor: 128_340,
+            cumulativeCeiling: 147_660,
+          },
+        ],
+        winRatePct: 63.8,
+        probGainGt3Pct: undefined as unknown as number,
+        probTailDrop6Pct: undefined as unknown as number,
+        probGainGt3pct: 44.2,
+        probTailDrop6pct: 11.6,
+        skewRatio: 1.9,
+        expectedReturnP50Pct: 2.75,
+        expectedReturnMeanPct: 2.5,
+        queryYz20Vol: 0.018,
+        pitCandidateCount: 180,
+        fastCandidateCount: 100,
+        topAnalogs: [
+          {
+            ticker: 'HOSE:FPT',
+            symbol: 'FPT',
+            entryTimestampMs: Date.parse('2024-05-10T00:00:00Z'),
+            entryDate: '2024-05-10',
+            similarityPct: 91.4,
+            distance: 0.21,
+            weight: 0.04,
+            realizedT5RetPct: 3.1,
+            realizedT10RetPct: 5.4,
+          },
+        ],
+      },
+    })
+
+    const mockAfcChart = {
+      getDataList: () => [{ timestamp: asOfTs, open: 137_000, high: 139_000, low: 136_500, close: 138_000 }],
+      getPeriod: () => ({ type: 'day', span: 1 }),
+      getSymbol: () => ({ ticker: 'HOSE:FPT' }),
+      getVisibleRange: () => ({ from: 0, to: 1 }),
+    }
+    const afcTip = afcIndicator.createTooltipDataSource!({
+      chart: mockAfcChart as never,
+      indicator: { paneId: 'candle_pane', calcParams: [10, 100, 1], styles: null } as never,
+    } as never)
+    const legendVal = (afcTip.legends?.[0]?.value as { text?: string })?.text ?? ''
+    expect(legendVal).toContain('Win 64%')
+    expect(legendVal).toContain('TailRisk 12%')
+    expect(legendVal).not.toContain('NaN')
+
+    const drawnAfcStrings: string[] = []
+    const mockAfcCtx = {
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      closePath: () => {},
+      fill: () => {},
+      stroke: () => {},
+      setLineDash: () => {},
+      arc: () => {},
+      roundRect: () => {},
+      measureText: (s: string) => ({ width: s.length * 6 }),
+      fillText: (s: string) => {
+        drawnAfcStrings.push(String(s))
+      },
+      font: '',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      textBaseline: 'middle',
+    }
+    afcIndicator.draw!({
+      ctx: mockAfcCtx as unknown as CanvasRenderingContext2D,
+      chart: mockAfcChart as never,
+      indicator: { visible: true, paneId: 'candle_pane', calcParams: [10, 100, 1], styles: null } as never,
+      bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+      xAxis: { convertToPixel: (idx: number) => 600 + idx * 14 } as never,
+      yAxis: { convertToPixel: () => 160 } as never,
+    })
+    expect(drawnAfcStrings.some((s) => s.includes('TailRisk 12%'))).toBe(true)
+    expect(drawnAfcStrings.every((s) => !s.includes('NaN'))).toBe(true)
+    clearAfcForecastCache()
+
+    // 2. [CHART-02] 2-Row Multi-Chart Grid (`2h`, `3`, `4`) Dock Protection at `window.innerHeight < 900`
+    const prevStoreSnap = {
+      uiMode: useWorkspaceStore.getState().uiMode,
+      gridLayout: useWorkspaceStore.getState().gridLayout,
+      maximizedSlotId: useWorkspaceStore.getState().maximizedSlotId,
+      bottomDockOpen: useWorkspaceStore.getState().bottomDockOpen,
+      bottomDockMaximized: useWorkspaceStore.getState().bottomDockMaximized,
+      bottomDockFullTableMode: useWorkspaceStore.getState().bottomDockFullTableMode,
+      bottomDockTab: useWorkspaceStore.getState().bottomDockTab,
+    }
+    const g = globalThis as unknown as { window?: { innerHeight: number } }
+    const hadWindow = 'window' in g
+    const prevWin = g.window
+    try {
+      g.window = { innerHeight: 760 }
+      for (const twoRowLayout of ['2h', '3', '4'] as const) {
+        useWorkspaceStore.setState({
+          uiMode: 'pro',
+          gridLayout: twoRowLayout,
+          maximizedSlotId: null,
+          bottomDockOpen: false,
+          bottomDockMaximized: false,
+          bottomDockFullTableMode: false,
+        })
+        useWorkspaceStore.getState().setBottomDockOpen(true)
+        expect(useWorkspaceStore.getState().bottomDockOpen).toBe(true)
+        expect(useWorkspaceStore.getState().bottomDockFullTableMode).toBe(true)
+
+        // Restoring chart from Full-Table mode (`📍 Chart` / row double-click) closes split dock cleanly
+        useWorkspaceStore.getState().setBottomDockFullTableMode(false)
+        expect(useWorkspaceStore.getState().bottomDockFullTableMode).toBe(false)
+        expect(useWorkspaceStore.getState().bottomDockOpen).toBe(false)
+
+        // `toggleBottomDock` and `setBottomDockTab` also open directly in 100% Full-Table mode
+        useWorkspaceStore.getState().toggleBottomDock()
+        expect(useWorkspaceStore.getState().bottomDockFullTableMode).toBe(true)
+        useWorkspaceStore.getState().setBottomDockOpen(false)
+        useWorkspaceStore.getState().setBottomDockTab('screener')
+        expect(useWorkspaceStore.getState().bottomDockOpen).toBe(true)
+        expect(useWorkspaceStore.getState().bottomDockFullTableMode).toBe(true)
+      }
+    } finally {
+      if (hadWindow) g.window = prevWin
+      else delete g.window
+      useWorkspaceStore.setState(prevStoreSnap)
+    }
+
+    // 3. [CHART-02] & [CHART-03] `151px` (`T3`) & `152px` (`T2`) bottom reserve (`>= 142px`) + Dense-Pill Priority Culling
+    const {
+      brokerOrderLine,
+      computeActiveHorizontalOverlayPillRects,
+      cullDenseLaneVerticalPills,
+      resolveOverlayPillVerticalBounds,
+      resolveRightOverlayPillAnchorX,
+    } = await import('../chart/overlays/tradingViewOverlays')
+
+    const bounds151 = resolveOverlayPillVerticalBounds(920, 151)
+    const bounds152 = resolveOverlayPillVerticalBounds(920, 152)
+    expect(bounds151.maxBottomY).toBe(109) // 151 - 42 = 109 < 151 - 40 (`111`)
+    expect(bounds152.maxBottomY).toBe(110) // 152 - 42 = 110 < 152 - 40 (`112`)
+    expect(resolveRightOverlayPillAnchorX('primary_order', 920, bounds151.maxBottomY, 151)).toBe(
+      906,
+    )
+
+    // In `151px` pane (`availSpan = 109 - 74 = 35px`), `maxPillsInLane = floor(35 / 18.5) + 1 = 2`:
+    // out of 5 pills (`SL 100`, `GV 90`, `KH 70`, `TP 60`, `CB 50`), only `SL` and `GV` keep text pills!
+    const denseFiveOverlays = [
+      {
+        id: 'ov_cb',
+        name: 'brokerOrderLine',
+        visible: true,
+        points: [{ value: 48_400 }],
+        extendData: { label: '🔔 CB 48,400đ', color: '#F59E0B' },
+      },
+      {
+        id: 'ov_tp',
+        name: 'brokerOrderLine',
+        visible: true,
+        points: [{ value: 52_000 }],
+        extendData: { label: 'TP 52,000đ', color: '#089981' },
+      },
+      {
+        id: 'ov_kh',
+        name: 'brokerOrderLine',
+        visible: true,
+        points: [{ value: 49_000 }],
+        extendData: { label: 'KH Mua 49,000đ', color: '#2962FF' },
+      },
+      {
+        id: 'ov_gv',
+        name: 'brokerOrderLine',
+        visible: true,
+        points: [{ value: 48_800 }],
+        extendData: { label: 'GV 48,800đ', color: '#089981' },
+      },
+      {
+        id: 'ov_sl',
+        name: 'brokerOrderLine',
+        visible: true,
+        points: [{ value: 48_210 }],
+        extendData: { label: 'SL 48,210đ', color: '#F23645' },
+      },
+    ]
+    const culledDirect = cullDenseLaneVerticalPills(
+      [
+        { id: 'ov_cb', rawY: 92, priority: 50, lane: 'primary_order' },
+        { id: 'ov_tp', rawY: 80, priority: 60, lane: 'primary_order' },
+        { id: 'ov_kh', rawY: 88, priority: 70, lane: 'primary_order' },
+        { id: 'ov_gv', rawY: 90, priority: 90, lane: 'primary_order' },
+        { id: 'ov_sl', rawY: 95, priority: 100, lane: 'primary_order' },
+      ],
+      bounds151.minTopY,
+      bounds151.maxBottomY,
+    )
+    expect(culledDirect.map((x) => x.id).sort()).toEqual(['ov_gv', 'ov_sl'])
+
+    const mockDenseChart = {
+      id: 'chart_dense_151',
+      getOverlays: () => denseFiveOverlays,
+      getSymbol: () => ({ pricePrecision: 0 }),
+      getDecimalFold: () => ({ format: (s: string) => s }),
+      getThousandsSeparator: () => ({ format: (s: string) => s }),
+    }
+    const mockDenseYAxis = {
+      convertToPixel: (v: number) => 95 - (v - 48_210) * 0.004,
+      isReverse: () => false,
+    }
+    const activeRects151 = computeActiveHorizontalOverlayPillRects({
+      chart: mockDenseChart as never,
+      yAxis: mockDenseYAxis as never,
+      paneId: 'candle_pane',
+      boundingWidth: 920,
+      boundingHeight: 151,
+    })
+    expect(activeRects151).toHaveLength(2)
+
+    // Culled low-priority `CB` still renders its horizontal ray (`line`), but omits `text` pill (`0px` overlap!)
+    const cbFigs = brokerOrderLine.createPointFigures!({
+      chart: mockDenseChart as never,
+      yAxis: mockDenseYAxis as never,
+      coordinates: [{ x: 400, y: 94 }],
+      bounding: { width: 920, height: 151, left: 0, right: 920, top: 0, bottom: 151 },
+      overlay: { ...denseFiveOverlays[0], paneId: 'candle_pane' } as never,
+    } as never) as Array<{ type: string }>
+    expect(cbFigs.some((f) => f.type === 'line')).toBe(true)
+    expect(cbFigs.some((f) => f.type === 'text')).toBe(false)
+
+    // Kept high-priority `SL` renders BOTH its horizontal ray AND its right-edge `SL 48,210đ` text pill!
+    const slFigs = brokerOrderLine.createPointFigures!({
+      chart: mockDenseChart as never,
+      yAxis: mockDenseYAxis as never,
+      coordinates: [{ x: 400, y: 95 }],
+      bounding: { width: 920, height: 151, left: 0, right: 920, top: 0, bottom: 151 },
+      overlay: { ...denseFiveOverlays[4], paneId: 'candle_pane' } as never,
+    } as never) as Array<{ type: string; attrs?: { x?: number; text?: string } }>
+    const slTextFig = slFigs.find((f) => f.type === 'text')
+    expect(slTextFig?.attrs?.text).toBe('SL 48,210đ')
+    expect(slTextFig?.attrs?.x).toBe(906)
+
+    // 4. [CHART-04] `295px` Split-Dock with 4 sub-panes (`T3 + Khối Ngoại`) keeps `openK = 1` & `candle_pane >= 150px`
+    const split295 = computeSubPaneHeightBudget({
+      containerHeight: 295,
+      isMultiPane: false,
+      preferredOpenSpecId: 'ff',
+      subSpecs: [
+        { id: 'vol', visible: true },
+        { id: 'flow', visible: true },
+        { id: 'am', visible: true },
+        { id: 'ff', visible: true },
+      ],
+    })
+    expect(split295.openSlotsCount).toBe(1)
+    expect(split295.estimatedCandleHeightPx).toBeGreaterThanOrEqual(150)
+    expect(split295.heightsBySpecId.get('ff')?.collapsed).toBe(false)
+    expect(split295.heightsBySpecId.get('ff')?.heightPx).toBeGreaterThanOrEqual(48)
+
+    // 5. [CHART-05] VWAP Light-Mode WCAG AA contrast + Intraday (Day) / Daily (Month) / Weekly (Year) ICT anchors
+    const gDoc = globalThis as unknown as {
+      document?: { documentElement?: { dataset?: Record<string, string> } }
+    }
+    const hadDoc = 'document' in gDoc
+    const prevDoc = gDoc.document
+    try {
+      gDoc.document = { documentElement: { dataset: { theme: 'light' } } }
+      const lightVwapStyle = vwapIndicator.figures?.[0]?.styles?.({
+        indicator: { styles: null },
+      } as never)
+      expect(lightVwapStyle?.color).toBe('#B45309')
+
+      gDoc.document = { documentElement: { dataset: { theme: 'dark' } } }
+      const darkVwapStyle = vwapIndicator.figures?.[0]?.styles?.({
+        indicator: { styles: null },
+      } as never)
+      expect(darkVwapStyle?.color).toBe('#FBC02D')
+    } finally {
+      if (hadDoc) gDoc.document = prevDoc
+      else delete gDoc.document
+    }
+
+    // Daily `1D` bars crossing Nov -> Dec 2026 reset VWAP cleanly at `2026-12-01` (ICT month boundary)
+    const dailyNovDec = [
+      { timestamp: Date.parse('2026-11-27T00:00:00Z'), open: 100, high: 100, low: 100, close: 100, volume: 1000 },
+      { timestamp: Date.parse('2026-11-30T00:00:00Z'), open: 110, high: 110, low: 110, close: 110, volume: 1000 },
+      { timestamp: Date.parse('2026-12-01T00:00:00Z'), open: 150, high: 150, low: 150, close: 150, volume: 1000 },
+    ]
+    const dailyVwapOut = vwapIndicator.calc(dailyNovDec, { calcParams: [1, 2] } as never) as Array<{
+      vwap?: number
+      upper1?: number
+    }>
+    expect(dailyVwapOut[1]?.vwap).toBeCloseTo(105, 5)
+    expect(dailyVwapOut[2]?.vwap).toBeCloseTo(150, 5) // Reset on new ICT month (`2026-12`)!
+    expect(dailyVwapOut[2]?.upper1).toBeCloseTo(150, 5)
+
+    // Weekly `1W` bars crossing 2025 -> 2026 reset VWAP cleanly at `2026` (ICT year boundary)
+    const weeklyCrossYear = [
+      { timestamp: Date.parse('2025-12-15T00:00:00Z'), open: 80, high: 80, low: 80, close: 80, volume: 1000 },
+      { timestamp: Date.parse('2025-12-22T00:00:00Z'), open: 100, high: 100, low: 100, close: 100, volume: 1000 },
+      { timestamp: Date.parse('2026-01-05T00:00:00Z'), open: 200, high: 200, low: 200, close: 200, volume: 1000 },
+    ]
+    const weeklyVwapOut = vwapIndicator.calc(weeklyCrossYear, {
+      calcParams: [1, 2],
+    } as never) as Array<{ vwap?: number }>
+    expect(weeklyVwapOut[1]?.vwap).toBeCloseTo(90, 5)
+    expect(weeklyVwapOut[2]?.vwap).toBeCloseTo(200, 5) // Reset on new ICT year (`2026`)!
+
+    // 6. [CHART-08] `PA_MEDIO_KEYLEVEL` & `PA_NUKIDA_123BO` zoomed-out horizontal tag de-clutter (`4px` pad)
+    const { paMedioKeylevelIndicator, paNukida123BoIndicator } = await import(
+      '../chart/indicators/qmvPaUnifiedIndicators'
+    )
+    const medioDrawn: Array<{ text: string; x: number; y: number }> = []
+    const medioCtx = {
+      save: () => {},
+      restore: () => {},
+      fillRect: () => {},
+      measureText: (s: string) => ({ width: s.length * 6 }),
+      fillText: (text: string, x: number, y: number) => {
+        medioDrawn.push({ text, x, y })
+      },
+      font: '',
+      textAlign: 'center',
+      fillStyle: '',
+    }
+    const denseBars = Array.from({ length: 12 }, (_, idx) => ({
+      timestamp: 1_760_000_000_000 + idx * 86_400_000,
+      open: 50,
+      high: 52,
+      low: 48,
+      close: 51,
+    }))
+    paMedioKeylevelIndicator.draw!({
+      ctx: medioCtx as unknown as CanvasRenderingContext2D,
+      chart: {
+        getDataList: () => denseBars,
+        getVisibleRange: () => ({ from: 0, to: 11 }),
+      } as never,
+      indicator: {
+        result: denseBars.map((_, idx) => ({
+          tag: idx === 11 ? 'CHoCH↑' : 'FB',
+          diamond: false,
+        })),
+      } as never,
+      xAxis: { convertToPixel: (i: number) => 100 + i * 3 } as never, // Zoomed-out 3px per bar
+      yAxis: { convertToPixel: () => 140 } as never,
+      bounding: { width: 800, height: 320, left: 0, right: 800, top: 0, bottom: 320 },
+    })
+    expect(medioDrawn[0]?.text).toBe('CHoCH↑')
+    expect(medioDrawn.length).toBeLessThan(4) // 12 overlapping tags culled cleanly to non-overlapping subset!
+
+    const nukidaDrawn: Array<{ text: string; x: number; y: number }> = []
+    const nukidaCtx = {
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      stroke: () => {},
+      measureText: (s: string) => ({ width: s.length * 6 }),
+      fillText: (text: string, x: number, y: number) => {
+        nukidaDrawn.push({ text, x, y })
+      },
+      font: '',
+      textAlign: 'center',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+    }
+    paNukida123BoIndicator.draw!({
+      ctx: nukidaCtx as unknown as CanvasRenderingContext2D,
+      chart: {
+        getDataList: () => denseBars,
+        getVisibleRange: () => ({ from: 0, to: 11 }),
+      } as never,
+      indicator: {
+        result: denseBars.map(() => ({
+          boSide: 'LONG',
+          p1Idx: 1,
+          p1Price: 49,
+          p1pIdx: 3,
+          p1pPrice: 51,
+          p2Idx: 5,
+          p2Price: 50,
+          p3Idx: 7,
+          p3Price: 50.5,
+          roomToOppR: 2.3,
+          winProb: 68,
+        })),
+      } as never,
+      xAxis: { convertToPixel: (i: number) => 120 + i * 24 } as never,
+      yAxis: { convertToPixel: (p: number) => 220 - (p - 48) * 20 } as never,
+      bounding: { width: 800, height: 320, left: 0, right: 800, top: 0, bottom: 320 },
+    })
+    // Pivot `'1'` is drawn at most once (not 12 stacked times on top of itself!)
+    expect(nukidaDrawn.filter((d) => d.text === '1').length).toBeLessThanOrEqual(1)
+
+    // 7. [CHART-06] `createSumiV4PaStructureCtxProxy` internal `drawnRects` de-overlap + `extraTopLegendClearancePx`
+    const { createSumiV4PaStructureCtxProxy } = await import('../chart/indicators/registerAll')
+    const paCalls: Array<{ text: string; x: number; y: number }> = []
+    const rawPaCtx = {
+      textAlign: 'right',
+      measureText: (s: string) => ({ width: s.length * 6 }),
+      fillText: (text: string, x: number, y: number) => {
+        paCalls.push({ text, x, y })
+      },
+    }
+    const paProxy = createSumiV4PaStructureCtxProxy(
+      rawPaCtx as unknown as CanvasRenderingContext2D,
+      [],
+      false,
+      860,
+      360,
+    )
+    paProxy.fillText('Cản HVN 49,200', 840, 150)
+    paProxy.fillText('Flip-Zone 49,150', 840, 152) // Collides with y=150 -> nudges cleanly!
+    paProxy.fillText('Action Entry 49,180', 840, 151) // Collides -> nudges to next free offset!
+    expect(paCalls).toHaveLength(3)
+    expect(Math.abs(paCalls[0]!.y - paCalls[1]!.y)).toBeGreaterThanOrEqual(16)
+    expect(Math.abs(paCalls[0]!.y - paCalls[2]!.y)).toBeGreaterThanOrEqual(16)
+    expect(Math.abs(paCalls[1]!.y - paCalls[2]!.y)).toBeGreaterThanOrEqual(16)
+
+    const {
+      computeCandlePaneYAxisGap,
+      evaluateKlineYAxisGapClearancePx,
+      resolveCorporateEventPopoverGeometry,
+    } = await import('../chart/subPaneWindowBudget')
+    const multiLegendGap = computeCandlePaneYAxisGap(320, false, false, 24)
+    expect(evaluateKlineYAxisGapClearancePx(multiLegendGap, 320).topPx).toBeGreaterThanOrEqual(
+      91.5,
+    )
+
+    // 8. [CHART-07] `[D/S/E]` Corporate Events popover strictly above `[D/S/E]` (`<= mainBottomPx - 30`)
+    const corp151 = resolveCorporateEventPopoverGeometry(151, 56)
+    expect(corp151.bottomEdgePx).toBe(121)
+    expect(corp151.bottomEdgePx!).toBeLessThanOrEqual(151 - 30)
+    expect(corp151.maxHeightPx).toBe(115) // 151 - 36 = 115 <= 210
+
+    const corp380 = resolveCorporateEventPopoverGeometry(380, 58)
+    expect(corp380.bottomEdgePx).toBe(350)
+    expect(corp380.maxHeightPx).toBe(210)
+  })
+
+  it('Group I — [P1-WS-01..03]: stepReplay preserves live armed alerts, ChartQuickStrip unclips real-campaign chip & hides VN band summary, backtestTradeMarker clamps right edge, and 16y autonomous overlays skip off-screen coordinates', async () => {
+    const apiMod = await import('../api/tauri')
+    const {
+      autonomousCampaignZone,
+      autonomousEventPin,
+      backtestTradeMarker,
+    } = await import('../chart/overlays/tradingViewOverlays')
+
+    // 1. [P1-WS-01] `stepReplay` fires `[Giả lập Replay]` toast WITHOUT overwriting live `workspaceStore.alerts`
+    const prevAlerts = useWorkspaceStore.getState().alerts
+    const prevReplay = useWorkspaceStore.getState().replay
+    const prevToasts = useWorkspaceStore.getState().toasts
+    const liveArmedAlert = {
+      id: 'live_alert_fpt_1',
+      ticker: 'HOSE:FPT',
+      alertKind: 'price' as const,
+      condition: 'CrossingUp' as const,
+      targetPrice: 140_000,
+      status: 'armed' as const,
+      frequency: 'once' as const,
+      cooldownBars: 0,
+      soundEnabled: false,
+      message: 'Vượt đỉnh FPT',
+      createdAtMs: 1_766_000_000_000,
+      triggeredAtMs: null,
+    }
+    const replayStepSpy = vi.spyOn(apiMod, 'replayStep').mockResolvedValue({
+      active: true,
+      status: 'Paused',
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      cursorIndex: 42,
+      totalBars: 180,
+      cutoffTimestampMs: 1_760_100_000_000,
+      speedMultiplier: 1,
+      visibleBars: [],
+      steppedBar: {
+        timestamp: 1_760_100_000_000,
+        open: 139_000,
+        high: 141_000,
+        low: 138_500,
+        close: 140_500,
+        volume: 1_500_000,
+        turnover: 210_000_000_000,
+      },
+      broker: null,
+      triggeredAlerts: [
+        {
+          ...liveArmedAlert,
+          status: 'triggered',
+          triggeredAtMs: 1_760_100_000_000,
+        } as never,
+      ],
+    })
+    const syncSpy = vi.spyOn(apiMod, 'broadcastSyncEvent').mockResolvedValue(undefined as never)
+    try {
+      useWorkspaceStore.setState({
+        alerts: [liveArmedAlert as never],
+        toasts: [],
+        replay: {
+          active: true,
+          status: 'Paused',
+          ticker: 'HOSE:FPT',
+          interval: '1D',
+          cursorIndex: 41,
+          totalBars: 180,
+          cutoffTimestampMs: 1_760_000_000_000,
+          speedMultiplier: 1,
+          visibleBars: [],
+          steppedBar: null,
+          broker: null,
+        },
+      })
+      await useWorkspaceStore.getState().stepReplay(1)
+
+      // Live armed alert in `workspaceStore.alerts` MUST remain `armed`!
+      expect(useWorkspaceStore.getState().alerts[0]?.status).toBe('armed')
+      expect(
+        useWorkspaceStore
+          .getState()
+          .toasts.some((t) => t.message.includes('🔔 Cảnh báo [Giả lập Replay] HOSE:FPT')),
+      ).toBe(true)
+    } finally {
+      replayStepSpy.mockRestore()
+      syncSpy.mockRestore()
+      useWorkspaceStore.setState({
+        alerts: prevAlerts,
+        replay: prevReplay,
+        toasts: prevToasts,
+      })
+    }
+
+    // 2. [P1-WS-02] `backtestTradeMarker` clamps right-edge `★ MUA @ 20,400đ` pill inside canvas while arrow tip stays at `x`
+    const rightEdgeMarkerFigs = backtestTradeMarker.createPointFigures!({
+      coordinates: [{ x: 874, y: 180 }],
+      bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+      overlay: {
+        extendData: { kind: 'buy', label: '★ MUA @ 20,400đ', color: '#089981' },
+      } as never,
+    } as never) as Array<{
+      type: string
+      attrs: { x?: number; coordinates?: Array<{ x: number; y: number }> }
+    }>
+    const arrowFig = rightEdgeMarkerFigs.find((f) => f.type === 'polygon')
+    const pillFig = rightEdgeMarkerFigs.find((f) => f.type === 'text')
+    expect(arrowFig?.attrs.coordinates?.[0]?.x).toBe(874)
+    expect(pillFig?.attrs.x).toBeLessThanOrEqual(880 - 30)
+
+    // `ChartQuickStrip` SSR with `inspectedRealCampaign`: `min-w-0 max-w-[390px]`, `shrink-0` on `🥋 Dojo` & `✕`, `+1` cap on 3 mistakes
+    const campPane: ChartPaneConfig = {
+      slotId: 'pane-0',
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      chartStyle: 'candle_solid',
+      priceScale: 'normal',
+      showVnBands: false,
+      vnBandsMode: 'auto',
+      showPositionPlanLines: true,
+      maximizedPaneId: null,
+      showCountdown: true,
+      indicators: [],
+    }
+    const campStripHtml = renderSsrWithStorePatch(
+      React.createElement(KLineViewport, {
+        pane: campPane,
+        isActive: true,
+        isMultiPane: false,
+        gridLayout: '1',
+        onActivate: () => {},
+      }),
+      {
+        uiMode: 'pro',
+        replay: null,
+        inspectedRealCampaign: {
+          campaignId: 'camp_fpt_2022',
+          symbol: 'FPT',
+          canonicalTicker: 'HOSE:FPT',
+          entryDate: '2022-05-16',
+          exitDate: '2022-08-19',
+          entryTimestampMs: Date.parse('2022-05-16T00:00:00Z'),
+          exitTimestampMs: Date.parse('2022-08-19T00:00:00Z'),
+          realizedNetPnlVnd: 18_450_000,
+          realizedReturnPct: 14.2,
+          mistakeCodes: ['M01_FOMO', 'M04_EARLY_EXIT', 'M07_OVERWEIGHT'],
+          summaryNoteVi: 'Chiến dịch FPT 2022',
+          fills: [],
+        } as never,
+      },
+    )
+    expect(campStripHtml).toContain('quick-strip-real-campaign-chip')
+    expect(campStripHtml).toContain('max-w-[390px]')
+    expect(campStripHtml).toContain('+1')
+    expect(campStripHtml).toContain('🥋 Dojo')
+
+    // 3. [P1-WS-03] `autonomousEventPin` & `autonomousCampaignZone` skip off-screen coordinates and dodge `[D/S/E] [ADJ]`
+    expect(
+      autonomousEventPin.createPointFigures!({
+        chart: { id: 'c1' } as never,
+        coordinates: [{ x: -48, y: 150 }],
+        bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+        overlay: { extendData: { badgeText: 'MUA LÔ 1', placeBelow: true, isFocused: true } } as never,
+      } as never),
+    ).toEqual([])
+    expect(
+      autonomousEventPin.createPointFigures!({
+        chart: { id: 'c1' } as never,
+        coordinates: [{ x: 920, y: 150 }],
+        bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+        overlay: { extendData: { badgeText: 'MUA LÔ 1', placeBelow: true, isFocused: false } } as never,
+      } as never),
+    ).toEqual([])
+    expect(
+      autonomousCampaignZone.createPointFigures!({
+        chart: { id: 'c1' } as never,
+        coordinates: [
+          { x: -320, y: 140 },
+          { x: -180, y: 100 },
+          { x: -250, y: 180 },
+        ],
+        bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+        overlay: { extendData: { headerText: '2010 Campaign', isProfit: true } } as never,
+      } as never),
+    ).toEqual([])
+
+    const nearBottomRightPin = autonomousEventPin.createPointFigures!({
+      chart: { id: 'c1' } as never,
+      coordinates: [{ x: 875, y: 318 }],
+      bounding: { width: 880, height: 340, left: 0, right: 880, top: 0, bottom: 340 },
+      overlay: { extendData: { badgeText: 'CHỐT LỜI', placeBelow: true, isFocused: true } } as never,
+    } as never) as Array<{ type: string; attrs: { x?: number; y?: number } }>
+    const pinBadge = nearBottomRightPin.find((f) => f.type === 'text')
+    expect(pinBadge?.attrs.x).toBeLessThanOrEqual(880 - 8)
+    expect(pinBadge?.attrs.y).toBeLessThan(340 - 38)
+  })
+
+  it('Group J — [P1-WS-04c], [P2-WS-02..05b] & [P2-TZ-05]: ICT timezone-pinned vi-VN dates under UTC- hosts, HSX/VN100/VNXALL ticker parity, alert cooldown visibility, 2.000 MC copy, Shield column truncation & deterministic 7-card Sumi Guide', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { isVnExchangeTicker } = await import('../utils/vnSessionClock')
+    const { formatScissorDate } = await import('../chart/klineDrawingPersistence')
+    const { ReplayControlBar } = await import('../components/ReplayControlBar')
+    const { LabWorkspacePanel } = await import('../components/LabWorkspacePanel')
+    const { RealPortfolioAndForensicsTab } = await import(
+      '../components/dock/RealPortfolioAndForensicsTab'
+    )
+
+    // 1. `isVnExchangeTicker` parity with Rust `market_rules.rs` (`HSX:`, `VN100`, `VNXALL`)
+    expect(isVnExchangeTicker('HSX:FPT')).toBe(true)
+    expect(isVnExchangeTicker('HSX:VNINDEX')).toBe(true)
+    expect(isVnExchangeTicker('VN100')).toBe(true)
+    expect(isVnExchangeTicker('VNXALL')).toBe(true)
+    expect(isVnExchangeTicker('HOSE:VN100')).toBe(true)
+    expect(isVnExchangeTicker('NASDAQ:AAPL')).toBe(false)
+
+    // 2. [P2-TZ-05] `00:00 UTC` `1D` candle dates (`2026-12-25T00:00:00Z`) NEVER shift `-1 day` (`24/12/2026`) under `TZ=America/Los_Angeles`!
+    const utcMidnightDec25 = Date.parse('2026-12-25T00:00:00Z')
+    expect(formatScissorDate(utcMidnightDec25, '1D')).toContain('25/12/2026')
+    const replayBarHtml = renderSsrWithStorePatch(React.createElement(ReplayControlBar), {
+      replay: {
+        active: true,
+        status: 'Paused',
+        ticker: 'HOSE:FPT',
+        interval: '1D',
+        cursorIndex: 88,
+        totalBars: 200,
+        cutoffTimestampMs: utcMidnightDec25,
+        speedMultiplier: 1,
+        visibleBars: [],
+        steppedBar: null,
+        broker: null,
+      },
+    })
+    expect(replayBarHtml).toContain('25/12/2026')
+    expect(replayBarHtml).not.toContain('24/12/2026')
+
+    // 3. `RightWidgetBar` Alerts tab hides unlabeled `alertCooldownBars` input when `alertFrequency === 'once'`
+    const alertsOnceHtml = renderSsrWithStorePatch(React.createElement(RightWidgetBar), {
+      rightPanelOpen: true,
+      rightTab: 'alerts',
+    })
+    expect(alertsOnceHtml).toContain('Chỉ báo 1 lần (Once)')
+    expect(alertsOnceHtml).not.toContain('Số nến nghỉ giữa hai lần báo')
+
+    // 4. `LabWorkspacePanel` matches `2.000 kịch bản xáo trộn Monte Carlo`
+    const labSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/LabWorkspacePanel.tsx'),
+      'utf8',
+    )
+    expect(labSrc).toContain('2.000 kịch bản xáo trộn Monte Carlo')
+    expect(labSrc).not.toContain('1.000 kịch bản xáo trộn Monte Carlo')
+    const labHtml = renderSsrWithStorePatch(React.createElement(LabWorkspacePanel), {
+      uiMode: 'lab',
+      activeLabTool: 'wfo',
+    })
+    expect(labHtml).toContain('Kiểm Định WFO/MC')
+
+    // 5. `RealPortfolioAndForensicsTab` truncates `Khuyến nghị Khiên Bảo Vệ` cleanly with `max-w-[210px] truncate` & `pr-3`
+    const shieldHtml = renderSsrWithStorePatch(React.createElement(RealPortfolioAndForensicsTab), {
+      realPortfolioOverview: {
+        available: true,
+        sourceLabel: 'SQLite',
+        workspace: {
+          asOf: '2026-12-25',
+          navVnd: 1_000_000_000,
+          cashVnd: 400_000_000,
+          buyingPowerVnd: 400_000_000,
+          stockValueVnd: 600_000_000,
+          cashWeightPct: 40,
+          totalUnrealizedPnlVnd: 25_000_000,
+          totalUnrealizedPnlPct: 4.3,
+        },
+        shield: {
+          synced: true,
+          navVnd: 1_000_000_000,
+          cashVnd: 400_000_000,
+          cashRatioPct: 40,
+          overallHealth: 'HEALTHY',
+          summaryHeadlineVi: 'Danh mục an toàn',
+          holdings: [
+            {
+              symbol: 'FPT',
+              canonicalTicker: 'HOSE:FPT',
+              quantity: 4000,
+              sellableQty: 4000,
+              lockedT2Qty: 0,
+              avgCostVnd: 130_000,
+              marketPriceVnd: 138_000,
+              marketValueVnd: 552_000_000,
+              navWeightPct: 55.2,
+              exceedsMaxWeightCap: true,
+              unrealizedPnlVnd: 32_000_000,
+              unrealizedPnlPct: 6.15,
+              stopLossKeylevelVnd: 126_500,
+              distanceToSlPct: 8.33,
+              actionTier: 'HOLD_STRENGTH',
+              shieldNoteVi: 'Giữ chặt trên Keylevel 126,500đ, theo dõi chốt 1/3 nếu quá hưng phấn.',
+              candleLagsVnindex: false,
+              latestCandleDate: '2026-12-25',
+            },
+          ],
+        },
+        campaigns: [],
+        forensics: null,
+      } as never,
+    })
+    expect(shieldHtml).toContain('Khuyến nghị Khiên Bảo Vệ')
+    expect(shieldHtml).toContain('max-w-[210px] truncate')
+
+    // 6. `SymbolSearchModal` 12-char warrant truncation & `SumiAgentDrawer` 7 deterministic guide cards
+    const symModalSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/modals/SymbolSearchModal.tsx'),
+      'utf8',
+    )
+    expect(symModalSrc).toContain('min-w-[6rem] max-w-[9.5rem] truncate shrink-0 mr-2')
+    expect(symModalSrc).toContain('symbol-search-inline-loading')
+
+    const drawerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/SumiAgentDrawer.tsx'),
+      'utf8',
+    )
+    expect(drawerSrc).toContain('opts?.forceDeterministicGuide ? false : preferLiveAcp')
+    expect(
+      drawerSrc.split('sendPrompt(card.label, { forceDeterministicGuide: true })').length - 1,
+    ).toBe(2)
+  })
 })

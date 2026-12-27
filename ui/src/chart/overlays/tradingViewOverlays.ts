@@ -416,18 +416,18 @@ export function resolveRightOverlayPillAnchorX(
   return Math.min(safeMaxX, Math.max(minRightAlignedX, boundingWidth - rightInset))
 }
 
-function resolveOverlayPillVerticalBounds(
+export function resolveOverlayPillVerticalBounds(
   boundingWidth: number,
   boundingHeight: number,
 ): { minTopY: number; maxBottomY: number; unifyNarrowLane: boolean } {
   const isCompactHeaderPane = boundingWidth < 720 || boundingHeight < 270
   const minTopY =
     isCompactHeaderPane && boundingHeight >= 130 ? 74 : isCompactHeaderPane ? 48 : 22
-  // Reserve `ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX + 2` (`42px`) at the bottom of panes >= 155px tall
-  // so right-edge pills stack cleanly above `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` and `13:00 Chiều`
-  // instead of jumping 265px left onto active candlesticks!
+  // Reserve `ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX + 2` (`42px`) at the bottom of panes >= 142px tall
+  // (including `151px` T3 & `152px` T2 Split-Dock panes at `1280×760`) so right-edge pills stack
+  // cleanly above `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` instead of jumping 256px left onto candles!
   const bottomReservePx =
-    boundingHeight >= 155 ? ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX + 2 : 14
+    boundingHeight >= 142 ? ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX + 2 : 14
   const maxBottomY = Math.max(minTopY, boundingHeight - bottomReservePx)
   return {
     minTopY,
@@ -436,7 +436,37 @@ function resolveOverlayPillVerticalBounds(
   }
 }
 
-function resolveCoordinatedHorizontalPillY(params: {
+/**
+ * Ultra-compact dense-pill priority culling (`[CHART-02]`):
+ * When `availSpan = Math.max(0, maxBottomY - minTopY)` in a lane can fit at most
+ * `maxPillsInLane = Math.max(1, Math.floor(availSpan / 18.5) + 1)` non-overlapping `18px` pills,
+ * ranks `laneItems` by `(b.priority - a.priority)` (`SL > TRẦN/SÀN > GV > TC > Order > KH > TP/SL·KH > CB`)
+ * and keeps only the top `maxPillsInLane` highest-priority pills so pills never overlap!
+ */
+export function cullDenseLaneVerticalPills(
+  items: readonly VerticalPillItem[],
+  minTopY: number,
+  maxBottomY: number,
+): VerticalPillItem[] {
+  if (items.length <= 1) return [...items]
+  const availSpan = Math.max(0, maxBottomY - minTopY)
+  const maxPillsInLane = Math.max(1, Math.floor(availSpan / 18.5) + 1)
+  const primary: VerticalPillItem[] = []
+  const secondary: VerticalPillItem[] = []
+  for (const it of items) {
+    if (it.lane === 'secondary_band') secondary.push(it)
+    else primary.push(it)
+  }
+  const keepTop = (laneItems: VerticalPillItem[]): VerticalPillItem[] => {
+    if (laneItems.length <= maxPillsInLane) return laneItems
+    return [...laneItems]
+      .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+      .slice(0, maxPillsInLane)
+  }
+  return [...keepTop(primary), ...keepTop(secondary)]
+}
+
+export function resolveCoordinatedHorizontalPillY(params: {
   chart: Chart
   yAxis: YAxis | null
   paneId: string
@@ -444,7 +474,7 @@ function resolveCoordinatedHorizontalPillY(params: {
   rawY: number
   boundingWidth: number
   boundingHeight: number
-}): number {
+}): number | null {
   const { chart, yAxis, paneId, overlayId, rawY, boundingWidth, boundingHeight } = params
   const { minTopY, maxBottomY, unifyNarrowLane } = resolveOverlayPillVerticalBounds(
     boundingWidth,
@@ -517,12 +547,16 @@ function resolveCoordinatedHorizontalPillY(params: {
   }
 
   if (items.length <= 1) return fallbackClamped
-  const solved = solveVerticalPillCollisions(items, {
+  const keptItems = cullDenseLaneVerticalPills(items, minTopY, maxBottomY)
+  if (!keptItems.some((it) => it.id === overlayId)) {
+    return null
+  }
+  const solved = solveVerticalPillCollisions(keptItems, {
     minGapPx: 20,
     minTopY,
     maxBottomY,
   })
-  return solved.get(overlayId) ?? fallbackClamped
+  return solved.get(overlayId) ?? null
 }
 
 export interface CanvasKeepOutRect {
@@ -631,12 +665,14 @@ export function computeActiveHorizontalOverlayPillRects(params: {
   }
 
   if (items.length === 0) return []
+  const keptItems = cullDenseLaneVerticalPills(items, minTopY, maxBottomY)
+  if (keptItems.length === 0) return []
   const solved =
-    items.length === 1
+    keptItems.length === 1
       ? new Map<string, number>([
-          [items[0]!.id, Math.max(minTopY, Math.min(maxBottomY, items[0]!.rawY))],
+          [keptItems[0]!.id, Math.max(minTopY, Math.min(maxBottomY, keptItems[0]!.rawY))],
         ])
-      : solveVerticalPillCollisions(items, { minGapPx: 20, minTopY, maxBottomY })
+      : solveVerticalPillCollisions(keptItems, { minGapPx: 20, minTopY, maxBottomY })
 
   const keepOutRight = getChartAdjKeepOutRightPx(chart.id)
   const out: CanvasKeepOutRect[] = []
@@ -847,22 +883,6 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
     }
 
     const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
-    const pillRightX = resolveRightOverlayPillAnchorX(
-      'primary_order',
-      bounding.width,
-      pillY,
-      bounding.height,
-      keepOutPx,
-    )
-    const leaderTick = buildDisplacedPillLeaderTick(
-      pillRightX,
-      label,
-      y,
-      pillY,
-      color,
-      bounding.width,
-      bounding.height,
-    )
     const lineStartX = resolveTopLeftLegendRayStartX(y, bounding.width, bounding.height)
     const lineEndX = Math.max(
       lineStartX,
@@ -888,31 +908,49 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
         dashedValue: [5, 3],
       },
     })
-    if (leaderTick) {
-      figures.push(leaderTick)
+    if (pillY !== null && Number.isFinite(pillY)) {
+      const pillRightX = resolveRightOverlayPillAnchorX(
+        'primary_order',
+        bounding.width,
+        pillY,
+        bounding.height,
+        keepOutPx,
+      )
+      const leaderTick = buildDisplacedPillLeaderTick(
+        pillRightX,
+        label,
+        y,
+        pillY,
+        color,
+        bounding.width,
+        bounding.height,
+      )
+      if (leaderTick) {
+        figures.push(leaderTick)
+      }
+      figures.push({
+        type: 'text',
+        attrs: {
+          x: pillRightX,
+          y: pillY,
+          text: label,
+          align: 'right',
+          baseline: 'middle',
+        },
+        styles: {
+          style: 'fill',
+          color: contrastingPillTextColor(color),
+          backgroundColor: color,
+          borderRadius: 3,
+          paddingLeft: 6,
+          paddingRight: 6,
+          paddingTop: 2.5,
+          paddingBottom: 2.5,
+          size: 11,
+          weight: '600',
+        },
+      })
     }
-    figures.push({
-      type: 'text',
-      attrs: {
-        x: pillRightX,
-        y: pillY,
-        text: label,
-        align: 'right',
-        baseline: 'middle',
-      },
-      styles: {
-        style: 'fill',
-        color: contrastingPillTextColor(color),
-        backgroundColor: color,
-        borderRadius: 3,
-        paddingLeft: 6,
-        paddingRight: 6,
-        paddingTop: 2.5,
-        paddingBottom: 2.5,
-        size: 11,
-        weight: '600',
-      },
-    })
     return figures
   },
 }
@@ -951,22 +989,6 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
     const val = overlay.points[0]?.value
     const text = typeof val === 'number' ? `${shortTag} ${formatChartPrice(chart, val)}` : shortTag
     const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
-    const pillRightX = resolveRightOverlayPillAnchorX(
-      'secondary_band',
-      bounding.width,
-      pillY,
-      bounding.height,
-      keepOutPx,
-    )
-    const leaderTick = buildDisplacedPillLeaderTick(
-      pillRightX,
-      text,
-      y,
-      pillY,
-      color,
-      bounding.width,
-      bounding.height,
-    )
     const lineStartX = resolveTopLeftLegendRayStartX(y, bounding.width, bounding.height)
     const lineEndX = Math.max(
       lineStartX,
@@ -993,32 +1015,50 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
         dashedValue: [4, 4],
       },
     })
-    if (leaderTick) {
-      figures.push(leaderTick)
-    }
-    figures.push({
-      type: 'text',
-      ignoreEvent: true,
-      attrs: {
-        x: pillRightX,
-        y: pillY,
+    if (pillY !== null && Number.isFinite(pillY)) {
+      const pillRightX = resolveRightOverlayPillAnchorX(
+        'secondary_band',
+        bounding.width,
+        pillY,
+        bounding.height,
+        keepOutPx,
+      )
+      const leaderTick = buildDisplacedPillLeaderTick(
+        pillRightX,
         text,
-        align: 'right',
-        baseline: 'middle',
-      },
-      styles: {
-        style: 'fill',
-        color: contrastingPillTextColor(color),
-        backgroundColor: color,
-        borderRadius: 2,
-        paddingLeft: 5,
-        paddingRight: 5,
-        paddingTop: 1.5,
-        paddingBottom: 1.5,
-        size: 10.5,
-        weight: '600',
-      },
-    })
+        y,
+        pillY,
+        color,
+        bounding.width,
+        bounding.height,
+      )
+      if (leaderTick) {
+        figures.push(leaderTick)
+      }
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: pillRightX,
+          y: pillY,
+          text,
+          align: 'right',
+          baseline: 'middle',
+        },
+        styles: {
+          style: 'fill',
+          color: contrastingPillTextColor(color),
+          backgroundColor: color,
+          borderRadius: 2,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingTop: 1.5,
+          paddingBottom: 1.5,
+          size: 10.5,
+          weight: '600',
+        },
+      })
+    }
     return figures
   },
 }
@@ -1036,7 +1076,7 @@ export const backtestTradeMarker: OverlayTemplate<BacktestTradeMarkerExtendData>
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, overlay }) => {
+  createPointFigures: ({ coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const { x, y } = coordinates[0]
     const ext = overlay.extendData
@@ -1047,6 +1087,11 @@ export const backtestTradeMarker: OverlayTemplate<BacktestTradeMarkerExtendData>
     const arrowTipY = isBuy ? y + 5 : y - 5
     const arrowBaseY = isBuy ? y + 14 : y - 14
     const textY = isBuy ? y + 17 : y - 17
+    const estHalfW = Math.max(24, Math.round(label.length * 3.1 + 8))
+    const textX =
+      bounding.width > 0
+        ? Math.max(estHalfW + 4, Math.min(x, Math.max(estHalfW + 4, bounding.width - estHalfW - 6)))
+        : x
 
     return [
       {
@@ -1068,7 +1113,7 @@ export const backtestTradeMarker: OverlayTemplate<BacktestTradeMarkerExtendData>
         type: 'text',
         ignoreEvent: true,
         attrs: {
-          x,
+          x: textX,
           y: textY,
           text: label,
           align: 'center',
@@ -1324,7 +1369,7 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length < 3) return []
     const cEntry = coordinates[0]
     const cTpEnd = coordinates[1]
@@ -1333,6 +1378,8 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     const cInitEntry = coordinates[4] ?? cEntry
     const ext = overlay.extendData
 
+    const rawMinX = Math.min(cEntry.x, cTpEnd.x, cExit?.x ?? cEntry.x)
+    const rawMaxX = Math.max(cEntry.x, cTpEnd.x, cExit?.x ?? cTpEnd.x)
     const x1 = Math.min(cEntry.x, cTpEnd.x)
     const x2 = Math.max(Math.max(cEntry.x, cTpEnd.x), x1 + 68)
     const width = x2 - x1
@@ -1345,7 +1392,52 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     const tpHeight = Math.max(2, Math.abs(tpY - entryY))
     const slTop = Math.min(entryY, slY)
     const slHeight = Math.max(2, Math.abs(slY - entryY))
+    const zoneTopY = Math.min(tpTop, slTop)
+    const zoneBotY = Math.max(tpTop + tpHeight, slTop + slHeight)
+
+    if (
+      (bounding.width > 0 && (rawMaxX < -12 || rawMinX > bounding.width + 12)) ||
+      (bounding.height > 0 && (zoneBotY < 0 || zoneTopY > bounding.height))
+    ) {
+      return []
+    }
+
     const isProfit = ext?.isProfit ?? true
+    const adjKeepOutRight = getChartAdjKeepOutRightPx(chart?.id)
+    const resolveZoneBadgePos = (
+      rawX: number,
+      rawY: number,
+      align: 'left' | 'right',
+      text: string,
+    ): { x: number; y: number } | null => {
+      if (
+        !Number.isFinite(rawX) ||
+        !Number.isFinite(rawY) ||
+        rawX < -12 ||
+        (bounding.width > 0 && rawX > bounding.width + 12) ||
+        rawY < 8 ||
+        (bounding.height > 0 && rawY > bounding.height - 8)
+      ) {
+        return null
+      }
+      const estW = Math.max(36, Math.round(text.length * 5.8 + 10))
+      const clampedX =
+        bounding.width > 0
+          ? align === 'right'
+            ? Math.max(estW + 4, Math.min(rawX, bounding.width - 8))
+            : Math.max(4, Math.min(rawX, Math.max(4, bounding.width - estW - 8)))
+          : rawX
+      const rightEdge = align === 'right' ? clampedX : clampedX + estW
+      if (
+        bounding.height > 80 &&
+        bounding.width > 0 &&
+        rawY >= bounding.height - 38 &&
+        rightEdge >= bounding.width - adjKeepOutRight
+      ) {
+        return null
+      }
+      return { x: clampedX, y: rawY }
+    }
 
     const figures: OverlayFigure[] = [
       {
@@ -1407,107 +1499,119 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     }
 
     if (ext?.headerText) {
-      figures.push({
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: x1 + 4,
-          y: Math.max(18, tpTop - 5),
-          text: ext.headerText,
-          align: 'left',
-          baseline: 'bottom',
-        },
-        styles: {
-          style: 'fill',
-          color: '#F8FAFC',
-          backgroundColor: isProfit ? 'rgba(8, 153, 129, 0.92)' : 'rgba(242, 54, 69, 0.92)',
-          borderRadius: 3,
-          paddingLeft: 6,
-          paddingRight: 6,
-          paddingTop: 2.5,
-          paddingBottom: 2.5,
-          size: 10,
-          weight: '700',
-        },
-      })
+      const pos = resolveZoneBadgePos(x1 + 4, Math.max(18, tpTop - 5), 'left', ext.headerText)
+      if (pos) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: pos.x,
+            y: pos.y,
+            text: ext.headerText,
+            align: 'left',
+            baseline: 'bottom',
+          },
+          styles: {
+            style: 'fill',
+            color: '#F8FAFC',
+            backgroundColor: isProfit ? 'rgba(8, 153, 129, 0.92)' : 'rgba(242, 54, 69, 0.92)',
+            borderRadius: 3,
+            paddingLeft: 6,
+            paddingRight: 6,
+            paddingTop: 2.5,
+            paddingBottom: 2.5,
+            size: 10,
+            weight: '700',
+          },
+        })
+      }
     }
 
     if (ext?.tpLabel) {
-      figures.push({
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: x2 - 4,
-          y: tpTop + 3,
-          text: ext.tpLabel,
-          align: 'right',
-          baseline: 'top',
-        },
-        styles: {
-          style: 'fill',
-          color: '#A7F3D0',
-          backgroundColor: 'rgba(15, 23, 42, 0.80)',
-          borderRadius: 2,
-          paddingLeft: 4,
-          paddingRight: 4,
-          paddingTop: 1,
-          paddingBottom: 1,
-          size: 9.5,
-          weight: '600',
-        },
-      })
+      const pos = resolveZoneBadgePos(x2 - 4, tpTop + 3, 'right', ext.tpLabel)
+      if (pos) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: pos.x,
+            y: pos.y,
+            text: ext.tpLabel,
+            align: 'right',
+            baseline: 'top',
+          },
+          styles: {
+            style: 'fill',
+            color: '#A7F3D0',
+            backgroundColor: 'rgba(15, 23, 42, 0.80)',
+            borderRadius: 2,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 1,
+            paddingBottom: 1,
+            size: 9.5,
+            weight: '600',
+          },
+        })
+      }
     }
 
     if (ext?.entryLabel) {
-      figures.push({
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: x2 - 4,
-          y: entryY - 2,
-          text: ext.entryLabel,
-          align: 'right',
-          baseline: 'bottom',
-        },
-        styles: {
-          style: 'fill',
-          color: '#5EEAD4',
-          backgroundColor: 'rgba(15, 23, 42, 0.84)',
-          borderRadius: 2,
-          paddingLeft: 4,
-          paddingRight: 4,
-          paddingTop: 1,
-          paddingBottom: 1,
-          size: 9.5,
-          weight: '600',
-        },
-      })
+      const pos = resolveZoneBadgePos(x2 - 4, entryY - 2, 'right', ext.entryLabel)
+      if (pos) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: pos.x,
+            y: pos.y,
+            text: ext.entryLabel,
+            align: 'right',
+            baseline: 'bottom',
+          },
+          styles: {
+            style: 'fill',
+            color: '#5EEAD4',
+            backgroundColor: 'rgba(15, 23, 42, 0.84)',
+            borderRadius: 2,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 1,
+            paddingBottom: 1,
+            size: 9.5,
+            weight: '600',
+          },
+        })
+      }
     }
 
     if (ext?.slLabel) {
-      figures.push({
-        type: 'text',
-        ignoreEvent: true,
-        attrs: {
-          x: x2 - 4,
-          y: slTop + slHeight - 3,
-          text: ext.slLabel,
-          align: 'right',
-          baseline: 'bottom',
-        },
-        styles: {
-          style: 'fill',
-          color: '#FCA5A5',
-          backgroundColor: 'rgba(15, 23, 42, 0.80)',
-          borderRadius: 2,
-          paddingLeft: 4,
-          paddingRight: 4,
-          paddingTop: 1,
-          paddingBottom: 1,
-          size: 9.5,
-          weight: '600',
-        },
-      })
+      const pos = resolveZoneBadgePos(x2 - 4, slTop + slHeight - 3, 'right', ext.slLabel)
+      if (pos) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: pos.x,
+            y: pos.y,
+            text: ext.slLabel,
+            align: 'right',
+            baseline: 'bottom',
+          },
+          styles: {
+            style: 'fill',
+            color: '#FCA5A5',
+            backgroundColor: 'rgba(15, 23, 42, 0.80)',
+            borderRadius: 2,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 1,
+            paddingBottom: 1,
+            size: 9.5,
+            weight: '600',
+          },
+        })
+      }
     }
 
     return figures
@@ -1525,8 +1629,17 @@ export const autonomousSlRatchetLine: OverlayTemplate<AutonomousSlRatchetExtendD
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length < 2) return []
+    let minX = Infinity
+    let maxX = -Infinity
+    for (const c of coordinates) {
+      if (c.x < minX) minX = c.x
+      if (c.x > maxX) maxX = c.x
+    }
+    if (bounding.width > 0 && (maxX < -12 || minX > bounding.width + 12)) {
+      return []
+    }
     const stepCoords: Array<{ x: number; y: number }> = []
     for (let i = 0; i < coordinates.length; i++) {
       const cur = coordinates[i]
@@ -1551,11 +1664,35 @@ export const autonomousSlRatchetLine: OverlayTemplate<AutonomousSlRatchetExtendD
       },
     ]
 
+    const adjKeepOutRight = getChartAdjKeepOutRightPx(chart?.id)
     const labels = overlay.extendData?.stepLabels ?? []
     for (let i = 1; i < coordinates.length - 1; i++) {
       const lbl = labels[i]
       if (!lbl) continue
       const pt = coordinates[i]
+      if (
+        !Number.isFinite(pt.x) ||
+        !Number.isFinite(pt.y) ||
+        pt.x < -12 ||
+        (bounding.width > 0 && pt.x > bounding.width - 8) ||
+        pt.y < 8 ||
+        (bounding.height > 0 && pt.y > bounding.height - 8)
+      ) {
+        continue
+      }
+      const estW = Math.max(36, Math.round(lbl.length * 5.4 + 8))
+      const clampedX =
+        bounding.width > 0
+          ? Math.max(4, Math.min(pt.x + 4, Math.max(4, bounding.width - estW - 8)))
+          : pt.x + 4
+      if (
+        bounding.height > 80 &&
+        bounding.width > 0 &&
+        pt.y >= bounding.height - 38 &&
+        clampedX + estW >= bounding.width - adjKeepOutRight
+      ) {
+        continue
+      }
       figures.push(
         {
           type: 'circle',
@@ -1572,7 +1709,7 @@ export const autonomousSlRatchetLine: OverlayTemplate<AutonomousSlRatchetExtendD
           type: 'text',
           ignoreEvent: true,
           attrs: {
-            x: pt.x + 4,
+            x: clampedX,
             y: pt.y + 3,
             text: lbl,
             align: 'left',
@@ -1614,19 +1751,56 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
-  createPointFigures: ({ coordinates, bounding, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const { x, y } = coordinates[0]
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      x < -12 ||
+      (bounding.width > 0 && x > bounding.width + 12) ||
+      y < 8 ||
+      (bounding.height > 0 && y > bounding.height - 8)
+    ) {
+      return []
+    }
     const ext = overlay.extendData
-    const placeBelow = ext?.placeBelow ?? true
+    const requestedBelow = ext?.placeBelow ?? true
     const isFocused = Boolean(ext?.isFocused)
     const color = ext?.color ?? '#089981'
     const badgeText = ext?.badgeText ?? ''
+    const fullBadgeText = isFocused ? `★ ${badgeText}` : badgeText
+    const estHalfW = Math.max(20, Math.round(fullBadgeText.length * 3.1 + 7))
+    const adjKeepOutRight = getChartAdjKeepOutRightPx(chart?.id)
     const stackShift = (ext?.stackOffsetIndex ?? 0) * 18
+
+    const wouldCollideBottomRightAdj =
+      requestedBelow &&
+      bounding.height > 80 &&
+      bounding.width > 0 &&
+      y + 18 + stackShift >= bounding.height - 38 &&
+      x + estHalfW >= bounding.width - adjKeepOutRight
+    const placeBelow = wouldCollideBottomRightAdj ? false : requestedBelow
 
     const tipY = placeBelow ? y + 6 + stackShift : y - 6 - stackShift
     const baseY = placeBelow ? tipY + 9 : tipY - 9
-    const textY = placeBelow ? baseY + 3 : baseY - 3
+    const rawTextY = placeBelow ? baseY + 3 : baseY - 3
+    const badgeX =
+      bounding.width > 0
+        ? Math.max(estHalfW + 4, Math.min(x, Math.max(estHalfW + 4, bounding.width - estHalfW - 8)))
+        : x
+    let textY =
+      bounding.height > 0
+        ? Math.max(12, Math.min(rawTextY, Math.max(12, bounding.height - 10)))
+        : rawTextY
+    if (
+      bounding.height > 80 &&
+      bounding.width > 0 &&
+      textY >= bounding.height - 38 &&
+      badgeX + estHalfW >= bounding.width - adjKeepOutRight
+    ) {
+      textY = Math.max(12, bounding.height - 40)
+    }
 
     const figures: OverlayFigure[] = []
 
@@ -1693,9 +1867,9 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
         type: 'text',
         ignoreEvent: true,
         attrs: {
-          x,
+          x: badgeX,
           y: textY,
-          text: isFocused ? `★ ${badgeText}` : badgeText,
+          text: fullBadgeText,
           align: 'center',
           baseline: placeBelow ? 'top' : 'bottom',
         },
@@ -1763,22 +1937,6 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
     const badgeBgColor = ext?.badgeBgColor ?? borderColor
     const label = ext?.label ?? 'Kế hoạch Tuần'
     const keepOutPx = getChartAdjKeepOutRightPx(chart?.id)
-    const pillRightX = resolveRightOverlayPillAnchorX(
-      'primary_order',
-      bounding.width,
-      labelY,
-      bounding.height,
-      keepOutPx,
-    )
-    const leaderTick = buildDisplacedPillLeaderTick(
-      pillRightX,
-      label,
-      rawCenterY,
-      labelY,
-      badgeBgColor,
-      bounding.width,
-      bounding.height,
-    )
     const bandStartX = resolveTopLeftLegendRayStartX(topY, bounding.width, bounding.height)
 
     const figures: OverlayFigure[] = [
@@ -1799,32 +1957,50 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
         },
       },
     ]
-    if (leaderTick) {
-      figures.push(leaderTick)
+    if (labelY !== null && Number.isFinite(labelY)) {
+      const pillRightX = resolveRightOverlayPillAnchorX(
+        'primary_order',
+        bounding.width,
+        labelY,
+        bounding.height,
+        keepOutPx,
+      )
+      const leaderTick = buildDisplacedPillLeaderTick(
+        pillRightX,
+        label,
+        rawCenterY,
+        labelY,
+        badgeBgColor,
+        bounding.width,
+        bounding.height,
+      )
+      if (leaderTick) {
+        figures.push(leaderTick)
+      }
+      figures.push({
+        type: 'text',
+        ignoreEvent: true,
+        attrs: {
+          x: pillRightX,
+          y: labelY,
+          text: label,
+          align: 'right',
+          baseline: 'middle',
+        },
+        styles: {
+          style: 'fill',
+          color: contrastingPillTextColor(badgeBgColor),
+          backgroundColor: badgeBgColor,
+          borderRadius: 3,
+          paddingLeft: 6,
+          paddingRight: 6,
+          paddingTop: 2.5,
+          paddingBottom: 2.5,
+          size: 11,
+          weight: '600',
+        },
+      })
     }
-    figures.push({
-      type: 'text',
-      ignoreEvent: true,
-      attrs: {
-        x: pillRightX,
-        y: labelY,
-        text: label,
-        align: 'right',
-        baseline: 'middle',
-      },
-      styles: {
-        style: 'fill',
-        color: contrastingPillTextColor(badgeBgColor),
-        backgroundColor: badgeBgColor,
-        borderRadius: 3,
-        paddingLeft: 6,
-        paddingRight: 6,
-        paddingTop: 2.5,
-        paddingBottom: 2.5,
-        size: 11,
-        weight: '600',
-      },
-    })
     return figures
   },
 }

@@ -59,7 +59,11 @@ export function computeSubPaneHeightBudget(
   const explicitCollapsedSpecs = subSpecs.filter((s) => Boolean(s.collapsed) || s.visible === false)
   const candidateOpenSpecs = subSpecs.filter((s) => !s.collapsed && s.visible !== false)
   const separatorOverhead = subSpecs.length
-  const minOpenPanePx = isMultiPane ? 50 : 52
+  const minOpenPanePx = isMultiPane
+    ? 50
+    : containerHeight > 0 && containerHeight < 320 && subSpecs.length >= 4
+      ? 48
+      : 52
 
   for (const s of explicitCollapsedSpecs) {
     heightsBySpecId.set(s.id, {
@@ -450,6 +454,7 @@ export function computeCandlePaneYAxisGap(
   candleHeightPx: number,
   isMultiPane: boolean,
   showHighLowPriceMarks = false,
+  extraTopLegendClearancePx = 0,
 ): { top: number; bottom: number } {
   const effH =
     Number.isFinite(candleHeightPx) && candleHeightPx > 0
@@ -457,7 +462,12 @@ export function computeCandlePaneYAxisGap(
       : isMultiPane
         ? 200
         : 320
-  const minTopClearancePx = (isMultiPane ? 72 : 68) + (showHighLowPriceMarks ? 20 : 0)
+  const safeExtraTop =
+    Number.isFinite(extraTopLegendClearancePx) && extraTopLegendClearancePx > 0 && effH >= 230
+      ? extraTopLegendClearancePx
+      : 0
+  const minTopClearancePx =
+    (isMultiPane ? 72 : 68) + (showHighLowPriceMarks ? 20 : 0) + safeExtraTop
   const minBottomClearancePx = isMultiPane ? 20 : effH < 190 ? 22 : 26
   return invertKlineYAxisGapRates(minTopClearancePx, minBottomClearancePx, effH)
 }
@@ -477,4 +487,33 @@ export function computeSubPaneYAxisGap(
   const minTopClearancePx = hasSecondRowFlowHud ? 45 : 26
   const minBottomClearancePx = hasSecondRowFlowHud ? 12 : 5
   return invertKlineYAxisGapRates(minTopClearancePx, minBottomClearancePx, effH)
+}
+
+/**
+ * Computes `[CHART-07]` `[D/S/E]` Corporate Events popover geometry so its bottom edge is ALWAYS
+ * `<= mainBottomPx - 30` (strictly above `[D/S/E]` at `mainBottomPx - 26` and never spilling onto Sub-Pane 1)
+ * while dynamically bounding `maxHeight` within available clearance above the bar.
+ */
+export function resolveCorporateEventPopoverGeometry(
+  mainBottomPx: number,
+  yAxisWidthPx: number,
+): {
+  anchoredAboveBar: boolean
+  bottomEdgePx: number | null
+  rightPx: number
+  maxHeightPx: number
+} {
+  const anchoredAboveBar = Number.isFinite(mainBottomPx) && mainBottomPx > 80
+  const availAboveBar = anchoredAboveBar ? Math.max(92, mainBottomPx - 36) : 200
+  const maxHeightPx = anchoredAboveBar
+    ? Math.min(210, availAboveBar, Math.max(56, mainBottomPx - 34))
+    : Math.min(210, availAboveBar)
+  const bottomEdgePx = anchoredAboveBar ? mainBottomPx - 30 : null
+  const rightPx = (Number.isFinite(yAxisWidthPx) && yAxisWidthPx > 0 ? yAxisWidthPx : 56) + 10
+  return {
+    anchoredAboveBar,
+    bottomEdgePx,
+    rightPx,
+    maxHeightPx,
+  }
 }

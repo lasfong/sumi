@@ -58,7 +58,7 @@ export const LAB_WORKSPACE_TOOLS: readonly LabToolDescriptor[] = [
     shortLabelVi: '🔬 Kiểm Định WFO/MC',
     fullTitleVi: '🔬 Kiểm Định Chiến Lược (WFO/MC)',
     descriptionVi:
-      'Kiểm thử chiến lược qua 5 giai đoạn trượt (Walk-Forward) và 1.000 kịch bản xáo trộn Monte Carlo chống học vẹt quá khứ.',
+      'Kiểm thử chiến lược qua 5 giai đoạn trượt (Walk-Forward) và 2.000 kịch bản xáo trộn Monte Carlo chống học vẹt quá khứ.',
     Icon: FlaskConical,
   },
   {

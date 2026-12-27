@@ -1626,29 +1626,43 @@ export const RightWidgetBar: React.FC = () => {
                 )}
 
                 {/* Cadence + Cooldown */}
-                <div className="grid grid-cols-[1fr_76px] gap-1.5">
+                <div
+                  className={
+                    alertFrequency !== 'once'
+                      ? 'grid grid-cols-[1fr_auto] gap-1.5 items-center'
+                      : 'grid grid-cols-1'
+                  }
+                >
                   <select
                     aria-label="Tần suất kích hoạt"
                     value={alertFrequency}
                     onChange={(e) => setAlertFrequency(e.target.value as 'once' | 'once_per_bar_close')}
-                    className="px-2 py-1 rounded text-[11px]"
+                    className="w-full px-2 py-1 rounded text-[11px]"
                     style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
                   >
                     <option value="once">Chỉ báo 1 lần (Once)</option>
                     <option value="once_per_bar_close">Mỗi lần đóng nến (Lặp lại)</option>
                   </select>
-                  <input
-                    type="number"
-                    aria-label="Số phiên nghỉ giữa hai lần cảnh báo"
-                    min={0}
-                    max={500}
-                    value={alertCooldownBars}
-                    onChange={(e) => setAlertCooldownBars(e.target.value)}
-                    placeholder="Nghỉ nến"
-                    title="Số phiên nghỉ (cooldown bars) giữa 2 lần kích hoạt"
-                    className="px-1.5 py-1 rounded text-[11px] tabular-nums"
-                    style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-                  />
+                  {alertFrequency !== 'once' && (
+                    <label
+                      className="inline-flex items-center gap-1 text-[11px] shrink-0"
+                      style={{ color: 'var(--tv-text-secondary)' }}
+                    >
+                      <span>Nghỉ</span>
+                      <input
+                        type="number"
+                        aria-label="Số nến nghỉ giữa hai lần báo"
+                        min={0}
+                        max={500}
+                        value={alertCooldownBars}
+                        onChange={(e) => setAlertCooldownBars(e.target.value)}
+                        title="Số nến nghỉ (cooldown bars) giữa 2 lần kích hoạt"
+                        className="w-12 px-1.5 py-1 rounded text-[11px] tabular-nums"
+                        style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+                      />
+                      <span>nến</span>
+                    </label>
+                  )}
                 </div>
 
                 <input

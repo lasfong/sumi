@@ -2380,6 +2380,57 @@ interface MedioOverlayPt {
   paradox?: boolean
 }
 
+interface PaDrawnTagRect {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+function paTagRectsOverlap(a: PaDrawnTagRect, b: PaDrawnTagRect): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+function tryReservePaTagRect(
+  drawnTagRects: PaDrawnTagRect[],
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  halfHeightPx = 6.5,
+  padPx = 4,
+): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false
+  const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(text)?.width : 0
+  const width =
+    Number.isFinite(measuredW) && measuredW > 0 ? measuredW : Math.max(12, text.length * 5.8)
+  const align = ctx.textAlign || 'center'
+  const rawLeft =
+    align === 'right' || align === 'end'
+      ? x - width
+      : align === 'left' || align === 'start'
+        ? x
+        : x - width / 2
+  const paddedCandidate: PaDrawnTagRect = {
+    left: rawLeft - padPx,
+    right: rawLeft + width + padPx,
+    top: y - halfHeightPx - padPx,
+    bottom: y + halfHeightPx + padPx,
+  }
+  for (const existing of drawnTagRects) {
+    if (paTagRectsOverlap(paddedCandidate, existing)) {
+      return false
+    }
+  }
+  drawnTagRects.push({
+    left: rawLeft,
+    right: rawLeft + width,
+    top: y - halfHeightPx,
+    bottom: y + halfHeightPx,
+  })
+  return true
+}
+
 export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
   name: 'PA_MEDIO_KEYLEVEL',
   shortName: 'Medio Keylevel',
@@ -2448,18 +2499,38 @@ export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
 
     ctx.font = '700 9.5px Inter, sans-serif'
     ctx.textAlign = 'center'
-    for (let i = from; i <= to; i++) {
+    const drawnTagRects: PaDrawnTagRect[] = []
+    // Pass 1: prioritize actionable `CHoCH` tags from newest bar backward
+    for (let i = to; i >= from; i--) {
+      const pt = res[i]
+      const bar = dataList[i]
+      if (!pt?.tag || !pt.tag.startsWith('CHoCH') || !bar) continue
+      const x = xAxis.convertToPixel(i)
+      const y = yAxis.convertToPixel(bar.high) - 8
+      if (tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, y, 6, 4)) {
+        ctx.fillStyle = '#089981'
+        ctx.fillText(pt.tag, x, y)
+      }
+    }
+    // Pass 2: draw `💎`, `FB`, and `GAP` tags from newest bar backward only when non-overlapping (`4px` pad)
+    for (let i = to; i >= from; i--) {
       const pt = res[i]
       const bar = dataList[i]
       if (!pt || !bar) continue
       const x = xAxis.convertToPixel(i)
       if (pt.diamond) {
-        ctx.fillStyle = warnCol
-        ctx.fillText('💎', x, yAxis.convertToPixel(bar.low) + 14)
+        const dy = yAxis.convertToPixel(bar.low) + 14
+        if (tryReservePaTagRect(drawnTagRects, ctx, '💎', x, dy, 6.5, 4)) {
+          ctx.fillStyle = warnCol
+          ctx.fillText('💎', x, dy)
+        }
       }
-      if (pt.tag) {
-        ctx.fillStyle = pt.tag.startsWith('CHoCH') ? '#089981' : amberCol
-        ctx.fillText(pt.tag, x, yAxis.convertToPixel(bar.high) - 8)
+      if (pt.tag && !pt.tag.startsWith('CHoCH')) {
+        const ty = yAxis.convertToPixel(bar.high) - 8
+        if (tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, ty, 6, 4)) {
+          ctx.fillStyle = amberCol
+          ctx.fillText(pt.tag, x, ty)
+        }
       }
     }
 
@@ -3080,10 +3151,23 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
     ctx.save()
     ctx.font = '700 10px Inter, sans-serif'
     ctx.textAlign = 'center'
+    const drawnTagRects: PaDrawnTagRect[] = []
+    const drawnPolylines = new Set<string>()
+    const visFrom = Math.max(0, range.from)
+    const visTo = Math.min(res.length - 1, range.to)
 
-    for (let i = Math.max(0, range.from); i <= Math.min(res.length - 1, range.to); i++) {
+    // Iterate newest-to-oldest so the latest actionable `123BO` / `🖐 Ngón Tay` breakout & pivot labels win cleanly
+    for (let i = visTo; i >= visFrom; i--) {
       const pt = res[i]
-      if (!pt?.boSide || pt.p1Idx === undefined || pt.p1pIdx === undefined || pt.p2Idx === undefined || pt.p3Idx === undefined) {
+      const bar = dataList[i]
+      if (
+        !pt?.boSide ||
+        !bar ||
+        pt.p1Idx === undefined ||
+        pt.p1pIdx === undefined ||
+        pt.p2Idx === undefined ||
+        pt.p3Idx === undefined
+      ) {
         continue
       }
       const isLong = pt.boSide === 'LONG'
@@ -3098,32 +3182,44 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
         { idx: pt.p1pIdx, p: pt.p1pPrice!, lbl: "1'" },
         { idx: pt.p2Idx, p: pt.p2Price!, lbl: '2' },
         { idx: pt.p3Idx, p: pt.p3Price!, lbl: '3' },
-        { idx: i, p: dataList[i].close, lbl: boLabel },
+        { idx: i, p: bar.close, lbl: boLabel },
       ]
 
-      ctx.beginPath()
-      ctx.strokeStyle = color
-      ctx.lineWidth = pt.isFingerPattern ? 2.0 : 1.4
-      pts.forEach((node, idx) => {
-        const x = xAxis.convertToPixel(node.idx)
-        const y = yAxis.convertToPixel(node.p)
-        if (idx === 0) ctx.moveTo(x, y)
-        else ctx.lineTo(x, y)
-      })
-      ctx.stroke()
+      const polyKey = `${pt.boSide}:${pt.p1Idx}:${pt.p1pIdx}:${pt.p2Idx}:${pt.p3Idx}`
+      if (!drawnPolylines.has(polyKey)) {
+        drawnPolylines.add(polyKey)
+        ctx.beginPath()
+        ctx.strokeStyle = color
+        ctx.lineWidth = pt.isFingerPattern ? 2.0 : 1.4
+        pts.forEach((node, idx) => {
+          const x = xAxis.convertToPixel(node.idx)
+          const y = yAxis.convertToPixel(node.p)
+          if (idx === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        ctx.stroke()
+      }
 
-      pts.forEach((node) => {
+      // Draw `boLabel` first, then `'3'`, `'2'`, `"1'"`, `'1'` only when non-overlapping (`4px` padding)
+      for (let k = pts.length - 1; k >= 0; k--) {
+        const node = pts[k]!
         const x = xAxis.convertToPixel(node.idx)
-        const y = yAxis.convertToPixel(node.p)
-        ctx.fillStyle = color
-        ctx.fillText(node.lbl, x, isLong ? y - 8 : y + 14)
-      })
+        const rawY = yAxis.convertToPixel(node.p)
+        const textY = isLong ? rawY - 8 : rawY + 14
+        if (tryReservePaTagRect(drawnTagRects, ctx, node.lbl, x, textY, 6.5, 4)) {
+          ctx.fillStyle = color
+          ctx.fillText(node.lbl, x, textY)
+        }
+      }
 
       if (pt.wickSweepPenalty) {
         const x = xAxis.convertToPixel(i)
-        const y = yAxis.convertToPixel(dataList[i].close)
-        ctx.fillStyle = amberCol
-        ctx.fillText('⚠ Quét Râu', x, isLong ? y - 20 : y + 26)
+        const rawY = yAxis.convertToPixel(bar.close)
+        const warnY = isLong ? rawY - 22 : rawY + 28
+        if (tryReservePaTagRect(drawnTagRects, ctx, '⚠ Quét Râu', x, warnY, 6.5, 4)) {
+          ctx.fillStyle = amberCol
+          ctx.fillText('⚠ Quét Râu', x, warnY)
+        }
       }
     }
     ctx.restore()

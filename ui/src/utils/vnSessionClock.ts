@@ -196,11 +196,20 @@ export function vnSessionClose1445IctUtcMs(ymd: string): number {
 export function isVnExchangeTicker(tickerOrExchange: string): boolean {
   const up = tickerOrExchange.trim().toUpperCase()
   if (!up) return false
-  if (up.startsWith('HOSE:') || up.startsWith('HNX:') || up.startsWith('UPCOM:')) return true
+  if (
+    up.startsWith('HOSE:') ||
+    up.startsWith('HSX:') ||
+    up.startsWith('HNX:') ||
+    up.startsWith('UPCOM:')
+  ) {
+    return true
+  }
   if (up.includes(':')) return false
   return (
     up === 'VNINDEX' ||
     up === 'VN30' ||
+    up === 'VN100' ||
+    up === 'VNXALL' ||
     up === 'HNXINDEX' ||
     up === 'UPCOMINDEX' ||
     up.startsWith('VN30F') ||

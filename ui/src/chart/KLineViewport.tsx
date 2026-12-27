@@ -85,6 +85,7 @@ import {
   computeSubPaneYAxisGap,
   deriveFailClosedFallbackSlotGearbox,
   filterMountablePaneIndicators,
+  resolveCorporateEventPopoverGeometry,
   resolveValidMaximizedPaneId,
   type SubPaneBudgetEntry,
   type SubPaneHeightBudgetInput,
@@ -163,6 +164,21 @@ interface KLineViewportProps {
   isMultiPane: boolean
   gridLayout: GridLayoutKind
   onActivate: () => void
+}
+
+function resolveExtraTopLegendClearancePx(
+  indicators: ReadonlyArray<ChartPaneConfig['indicators'][number]>,
+  isMultiPane: boolean,
+  candleHeightPx: number,
+): number {
+  if (isMultiPane || candleHeightPx < 230) return 0
+  const hasMultiRowMainStudyLegend = indicators.some(
+    (i) =>
+      i.isMain &&
+      i.visible !== false &&
+      (i.name === 'SUMI_V4_PA_STRUCTURE' || i.name === 'AFC'),
+  )
+  return hasMultiRowMainStudyLegend ? 24 : 0
 }
 
 export const KLineViewport: React.FC<KLineViewportProps> = ({
@@ -672,10 +688,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       chart.getSize('candle_pane', 'root')?.height ??
       0
     const showHl = !isMultiPane && curMainH >= 340
+    const extraTopLegendPx = resolveExtraTopLegendClearancePx(
+      paneRef.current.indicators,
+      isMultiPane,
+      curMainH,
+    )
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl),
+      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl, extraTopLegendPx),
     })
     chart.setBarSpace(8)
     chart.scrollToRealTime(200)
@@ -690,10 +711,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       chart.getSize('candle_pane', 'root')?.height ??
       0
     const showHl = !isMultiPane && curMainH >= 340
+    const extraTopLegendPx = resolveExtraTopLegendClearancePx(
+      paneRef.current.indicators,
+      isMultiPane,
+      curMainH,
+    )
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl),
+      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl, extraTopLegendPx),
     })
     chart.resize()
   }, [isMultiPane])
@@ -844,7 +870,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     )
 
     const initH = el.clientHeight || 480
+    const initEstCandleH = isMultiPane
+      ? Math.max(160, initH - 26)
+      : Math.max(170, Math.floor(initH * 0.56))
     const initialShowHighLowMarks = !isMultiPane && initH >= 400
+    const initExtraTopLegendPx = resolveExtraTopLegendClearancePx(
+      initialPane.indicators,
+      isMultiPane,
+      initEstCandleH,
+    )
     const chart = init(el, {
       timezone: resolveEffectiveTimezone(initialTzMode, initialPane.ticker),
       styles: buildSuperchartsStyles(
@@ -862,9 +896,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           inside: false,
           scrollZoomEnabled: true,
           gap: computeCandlePaneYAxisGap(
-            isMultiPane ? Math.max(160, initH - 26) : Math.max(170, Math.floor(initH * 0.56)),
+            initEstCandleH,
             isMultiPane,
             initialShowHighLowMarks,
+            initExtraTopLegendPx,
           ),
         },
       },
@@ -958,6 +993,62 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         try {
           const queryMode: 'init' | 'forward' | 'backward' =
             type === 'forward' || type === 'backward' ? type : 'init'
+          if (queryMode === 'init') {
+            const stInit = useWorkspaceStore.getState()
+            const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
+            const curUpper = cur.ticker.toUpperCase()
+            const curSymBare = (curUpper.split(':').pop() ?? curUpper).trim()
+            const initScrollCmd =
+              stInit.scrollToTimestampCmd &&
+              stInit.scrollToTimestampCmd.slotId === cur.slotId &&
+              (!stInit.scrollToTimestampCmd.ticker ||
+                stInit.scrollToTimestampCmd.ticker.toUpperCase() === curUpper)
+                ? stInit.scrollToTimestampCmd
+                : null
+            const initAutoCamp =
+              cur.interval === '1D' &&
+              stInit.inspectedAutonomousCampaign &&
+              stInit.inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === curUpper
+                ? stInit.inspectedAutonomousCampaign
+                : null
+            const initRealCamp =
+              cur.interval === '1D' &&
+              stInit.inspectedRealCampaign &&
+              stInit.inspectedRealCampaign.symbol.toUpperCase() === curSymBare
+                ? stInit.inspectedRealCampaign
+                : null
+            const autoTargetTs = initAutoCamp
+              ? (initAutoCamp.events.find((e) => e.seq === initAutoCamp.focusedSeq)?.timestampMs ??
+                  initAutoCamp.campaign.entryTimestampMs)
+              : null
+            const deepCandidateTs =
+              pendingScrollTsRef.current ??
+              initScrollCmd?.timestampMs ??
+              autoTargetTs ??
+              initRealCamp?.entryTimestampMs ??
+              null
+            if (initScrollCmd && initScrollCmd.nonce !== consumedScrollNonceRef.current) {
+              consumedScrollNonceRef.current = initScrollCmd.nonce
+              pendingScrollTsRef.current = initScrollCmd.timestampMs
+            } else if (pendingScrollTsRef.current === null && deepCandidateTs !== null) {
+              pendingScrollTsRef.current = deepCandidateTs
+            }
+            if (
+              initAutoCamp ||
+              (deepCandidateTs !== null && deepCandidateTs < threeYearsAgoMs)
+            ) {
+              historyLimitRef.current = Math.max(
+                historyLimitRef.current,
+                5000,
+                initScrollCmd?.requiredHistoryBars ?? 5000,
+              )
+            } else if (initScrollCmd?.requiredHistoryBars) {
+              historyLimitRef.current = Math.max(
+                historyLimitRef.current,
+                initScrollCmd.requiredHistoryBars,
+              )
+            }
+          }
           const page = await api.getBars({
             ticker: cur.ticker,
             interval: cur.interval,
@@ -1061,13 +1152,34 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }
             }
 
-            // Scroll to requested historical timestamp ONLY after precision sync stabilizes (prevents second `init` from wiping 2010–2016 deep scroll!).
+            // Scroll to requested historical timestamp ONLY after precision sync stabilizes
+            // (keeps `pendingScrollTsRef.current` intact across `willResyncPrecision` pass 1 -> pass 2!).
             if (!willResyncPrecision && pendingScrollTsRef.current !== null) {
               const targetTs = pendingScrollTsRef.current
-              pendingScrollTsRef.current = null
-              window.requestAnimationFrame(() => {
-                chartRef.current?.scrollToTimestamp(targetTs, 240)
-              })
+              const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
+              if (
+                bars.length > 0 &&
+                (targetTs < bars[0]!.timestamp || targetTs < threeYearsAgoMs) &&
+                page.hasOlder &&
+                historyLimitRef.current < 5000
+              ) {
+                historyLimitRef.current = 5000
+                queueMicrotask(() => {
+                  chartRef.current?.resetData()
+                })
+              } else {
+                pendingScrollTsRef.current = null
+                window.requestAnimationFrame(() => {
+                  const c = chartRef.current
+                  if (!c) return
+                  const list = c.getDataList()
+                  const effTs =
+                    list.length > 0 && targetTs < list[0]!.timestamp - 7 * 86_400_000
+                      ? list[0]!.timestamp
+                      : targetTs
+                  c.scrollToTimestamp(effTs, 160)
+                })
+              }
             }
           }
         } catch {
@@ -1333,17 +1445,27 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       autoInsp && autoInsp.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() && pane.interval === '1D'
         ? autoInsp
         : null
+    const paneBareUpper = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+    const matchingRealInsp =
+      ws.inspectedRealCampaign &&
+      ws.inspectedRealCampaign.symbol.toUpperCase() === paneBareUpper &&
+      pane.interval === '1D'
+        ? ws.inspectedRealCampaign
+        : null
+    const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
 
     if (matchingScrollCmd) {
       consumedScrollNonceRef.current = matchingScrollCmd.nonce
-      historyLimitRef.current = Math.max(1000, matchingScrollCmd.requiredHistoryBars ?? 7500)
+      const minDeep = matchingScrollCmd.timestampMs < threeYearsAgoMs ? 5000 : 1000
+      historyLimitRef.current = Math.max(minDeep, matchingScrollCmd.requiredHistoryBars ?? 7500)
       pendingScrollTsRef.current = matchingScrollCmd.timestampMs
     } else if (matchingAutoInsp) {
       historyLimitRef.current = 7500
-      if (adjChanged && !tickerChanged && !intervalChanged) {
-        const focusedEv = matchingAutoInsp.events.find((e) => e.seq === matchingAutoInsp.focusedSeq)
-        pendingScrollTsRef.current = focusedEv?.timestampMs ?? matchingAutoInsp.campaign.entryTimestampMs
-      }
+      const focusedEv = matchingAutoInsp.events.find((e) => e.seq === matchingAutoInsp.focusedSeq)
+      pendingScrollTsRef.current = focusedEv?.timestampMs ?? matchingAutoInsp.campaign.entryTimestampMs
+    } else if (matchingRealInsp) {
+      historyLimitRef.current = matchingRealInsp.entryTimestampMs < threeYearsAgoMs ? 5000 : 1800
+      pendingScrollTsRef.current = matchingRealInsp.entryTimestampMs
     } else {
       historyLimitRef.current = 1000
     }
@@ -1465,6 +1587,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [theme, pane.chartStyle, pane.showCountdown, pane.interval, showHighLowPriceMarks])
 
+  const hasMultiRowMainStudyLegend =
+    !isMultiPane &&
+    pane.indicators.some(
+      (i) =>
+        i.isMain &&
+        i.visible !== false &&
+        (i.name === 'SUMI_V4_PA_STRUCTURE' || i.name === 'AFC'),
+    )
+
   // 4. React to Y-axis scale mode (Normal / % / Logarithm) & measured `candleHeightPx` gap clearance
   useEffect(() => {
     const chart = chartRef.current
@@ -1472,6 +1603,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const subPaneIsMaximized = Boolean(
       pane.maximizedPaneId && pane.maximizedPaneId !== 'candle_pane',
     )
+    const effCandleH =
+      candlePaneAnchor.candleHeightPx > 0 ? candlePaneAnchor.candleHeightPx : 320
+    const extraTopLegendClearancePx =
+      hasMultiRowMainStudyLegend && effCandleH >= 230 ? 24 : 0
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: pane.priceScale,
@@ -1483,6 +1618,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             candlePaneAnchor.candleHeightPx,
             isMultiPane,
             showHighLowPriceMarks,
+            extraTopLegendClearancePx,
           ),
     })
   }, [
@@ -1491,6 +1627,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     candlePaneAnchor.candleHeightPx,
     isMultiPane,
     showHighLowPriceMarks,
+    hasMultiRowMainStudyLegend,
   ])
 
   const fallbackSlotGearbox = useMemo(
@@ -1705,6 +1842,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             effEstCandleH,
             isMultiPane,
             !isMultiPane && effEstCandleH >= 340,
+            hasMultiRowMainStudyLegend && effEstCandleH >= 230 ? 24 : 0,
           ),
     })
 
@@ -1819,6 +1957,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             liveCandleMainH,
             isMultiPane,
             !isMultiPane && liveCandleMainH >= 340,
+            resolveExtraTopLegendClearancePx(
+              paneRef.current.indicators,
+              isMultiPane,
+              liveCandleMainH,
+            ),
           ),
         })
       }
@@ -2512,20 +2655,30 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
     consumedScrollNonceRef.current = scrollToTimestampCmd.nonce
     const targetTs = scrollToTimestampCmd.timestampMs
-    const neededBars = Math.max(2500, scrollToTimestampCmd.requiredHistoryBars ?? 2500)
+    const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
+    const minDeepBars = targetTs < threeYearsAgoMs ? 5000 : 2500
+    const neededBars = Math.max(
+      minDeepBars,
+      scrollToTimestampCmd.requiredHistoryBars ?? minDeepBars,
+    )
     const dataList = chartRef.current.getDataList()
     if (dataList.length === 0) {
       historyLimitRef.current = Math.max(historyLimitRef.current, neededBars)
       pendingScrollTsRef.current = targetTs
       return
     }
-    if (targetTs < dataList[0].timestamp && historyLimitRef.current < neededBars) {
-      historyLimitRef.current = neededBars
+    if (
+      (targetTs < threeYearsAgoMs && historyLimitRef.current < 5000) ||
+      (targetTs < dataList[0]!.timestamp && historyLimitRef.current < neededBars)
+    ) {
+      historyLimitRef.current = Math.max(historyLimitRef.current, neededBars)
       pendingScrollTsRef.current = targetTs
       chartRef.current.resetData()
       return
     }
-    chartRef.current.scrollToTimestamp(targetTs, 260)
+    const effTs =
+      targetTs < dataList[0]!.timestamp - 7 * 86_400_000 ? dataList[0]!.timestamp : targetTs
+    chartRef.current.scrollToTimestamp(effTs, 160)
   }, [scrollToTimestampCmd, pane.slotId, pane.ticker])
 
   // 13b. 16-Year Autonomous Trade Inspector Visual Overlays (`autonomous_inspector` group, dual ADJ / RAW!)
@@ -2545,9 +2698,22 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const dataList = chart.getDataList()
     if (dataList.length === 0) return
 
-    const isAdj = curAdj === 'splits'
     const camp = inspectedAutonomousCampaign.campaign
     const events = inspectedAutonomousCampaign.events
+    const focusedEv = events.find((e) => e.seq === inspectedAutonomousCampaign.focusedSeq)
+    const targetAutoTs = focusedEv?.timestampMs ?? camp.entryTimestampMs
+    if (
+      (camp.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000 ||
+        camp.entryTimestampMs < dataList[0]!.timestamp) &&
+      historyLimitRef.current < 5000
+    ) {
+      historyLimitRef.current = 5000
+      pendingScrollTsRef.current = targetAutoTs
+      chart.resetData()
+      return
+    }
+
+    const isAdj = curAdj === 'splits'
 
     const overlayPlan = buildAutonomousCampaignOverlayPlan({
       camp,
@@ -2665,6 +2831,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       inspectedRealCampaign.symbol.toUpperCase() === paneSym &&
       pane.interval === '1D'
     ) {
+      if (
+        (inspectedRealCampaign.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000 ||
+          inspectedRealCampaign.entryTimestampMs < dataList[0]!.timestamp) &&
+        historyLimitRef.current < 5000
+      ) {
+        historyLimitRef.current = 5000
+        pendingScrollTsRef.current = inspectedRealCampaign.entryTimestampMs
+        chart.resetData()
+        return
+      }
       for (const pinSpec of buildInspectedRealCampaignPinOverlaySpecs({
         campaign: inspectedRealCampaign,
         dataList,
@@ -3354,7 +3530,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   {savedNote ? (
                     <div
                       className={`inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] min-w-0 ${
-                        isMultiPane ? 'max-w-[180px]' : 'max-w-[440px]'
+                        isMultiPane
+                          ? 'max-w-[180px]'
+                          : activeRealCamp || activeAutoCamp
+                            ? 'max-w-[210px] xl:max-w-[360px]'
+                            : 'max-w-[440px]'
                       }`}
                       style={{
                         backgroundColor: 'var(--tv-bg-elevated)',
@@ -3604,7 +3784,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 {activeRealCamp && (
                   <div
                     data-testid="quick-strip-real-campaign-chip"
-                    className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] shrink-0"
+                    className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] min-w-0 max-w-[390px] xl:max-w-[560px]"
                     style={{
                       backgroundColor: 'var(--tv-bg-elevated)',
                       border: '1px solid var(--tv-border)',
@@ -3612,12 +3792,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     }}
                     title={activeRealCamp.summaryNoteVi}
                   >
-                    <span className="font-bold">
+                    <span className="font-bold max-w-[170px] truncate min-w-0">
                       🪞 Chiến Dịch {activeRealCamp.symbol} ({activeRealCamp.entryDate} →{' '}
                       {activeRealCamp.exitDate ?? 'Đang mở'})
                     </span>
                     <strong
-                      className="tabular-nums"
+                      className="tabular-nums shrink-0"
                       style={{
                         color:
                           activeRealCamp.realizedNetPnlVnd >= 0
@@ -3629,17 +3809,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       {(activeRealCamp.realizedNetPnlVnd / 1_000_000).toFixed(2)}tr (
                       {activeRealCamp.realizedReturnPct.toFixed(1)}%)
                     </strong>
-                    {!isMultiPane &&
-                      activeRealCamp.mistakeCodes.slice(0, 2).map((mc) => (
-                        <span
-                          key={mc}
-                          title={formatMistakeChipVi(mc)}
-                          className="px-1 rounded text-[11px] font-bold bg-[#F23645]/20"
-                          style={{ color: 'var(--tv-down-text)' }}
-                        >
-                          {mc.slice(0, 3)}
-                        </span>
-                      ))}
+                    {!isMultiPane && activeRealCamp.mistakeCodes.length > 0 && (
+                      <span className="inline-flex items-center gap-1 max-w-[170px] truncate shrink-0">
+                        {activeRealCamp.mistakeCodes.slice(0, 2).map((mc) => (
+                          <span
+                            key={mc}
+                            title={formatMistakeChipVi(mc)}
+                            className="px-1 rounded text-[11px] font-bold bg-[#F23645]/20 shrink-0"
+                            style={{ color: 'var(--tv-down-text)' }}
+                          >
+                            {mc.slice(0, 3)}
+                          </span>
+                        ))}
+                        {activeRealCamp.mistakeCodes.length > 2 && (
+                          <span
+                            className="px-1 rounded text-[10px] font-bold bg-[#F23645]/15 shrink-0"
+                            style={{ color: 'var(--tv-down-text)' }}
+                          >
+                            +{activeRealCamp.mistakeCodes.length - 2}
+                          </span>
+                        )}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -3650,7 +3841,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           activeRealCamp.entryDate,
                         )
                       }}
-                      className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                      className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0"
                       title="Đánh lại chiến dịch này trong Phòng Tập Mù Dojo"
                     >
                       🥋 Dojo
@@ -3661,7 +3852,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         inspectRealCampaignOnChart(null)
                       }}
-                      className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer"
+                      className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer shrink-0"
                       style={{ color: 'var(--tv-text-secondary)' }}
                       aria-label="Đóng ghim chiến dịch trên biểu đồ"
                       title="Đóng ghim chiến dịch"
@@ -3773,6 +3964,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             <div className="flex items-center gap-1.5 shrink-0">
               {!isMultiPane &&
                 !isBlindUnrevealedNow &&
+                !Boolean(inspectedRealCampaign || activeAutoCamp) &&
                 vnBand &&
                 isVietnamTicker(pane.ticker) &&
                 ['1m', '5m', '15m', '30m', '1h', '4h', '1D'].includes(pane.interval) && (() => {
@@ -3954,10 +4146,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }
               onClick={() => {
                 if (sub.autoCollapsed) {
-                  if (openSubPaneSlotsRef.current >= 1) {
-                    setFocusedSubPaneSpecId(sub.specId)
-                  } else {
-                    toggleChartSubPaneMaximized(pane.slotId, sub.paneId)
+                  setFocusedSubPaneSpecId(sub.specId)
+                  if (pane.indicators.find((i) => i.id === sub.specId)?.collapsed) {
+                    toggleSubPaneCollapsed(pane.slotId, sub.specId)
+                  }
+                  if (openSubPaneSlotsRef.current < 1) {
+                    pushToast(
+                      'info',
+                      `Khung đồ thị đang ưu tiên giữ vùng nến ≥ 150px — dùng nút ⤢ nếu muốn phóng to toàn phần ${sub.name}.`,
+                    )
                   }
                   return
                 }
@@ -4401,70 +4598,83 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {activeCorpEvent && (
-          <div
-            className={`absolute z-20 max-w-xs p-2.5 rounded-md shadow-2xl text-[11px] space-y-1 ${
-              candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-14 right-16'
-            }`}
-            style={{
-              ...(candlePaneAnchor.mainBottomPx > 40
-                ? {
-                    top: `${Math.max(8, candlePaneAnchor.mainBottomPx - 196)}px`,
-                    right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
-                  }
-                : {}),
-              backgroundColor: 'var(--tv-bg-elevated)',
-              border: '1px solid var(--tv-border)',
-              color: 'var(--tv-text-primary)',
-            }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">
-                Sự kiện quyền gần nhất ({corpEvents.length})
-              </span>
-              <button
-                type="button"
-                className="border-0 bg-transparent cursor-pointer text-[var(--tv-text-secondary)]"
-                onClick={() => setActiveCorpEvent(null)}
+        {activeCorpEvent &&
+          (() => {
+            const corpGeom = resolveCorporateEventPopoverGeometry(
+              candlePaneAnchor.mainBottomPx,
+              candlePaneAnchor.yAxisWidthPx,
+            )
+            return (
+              <div
+                data-testid="chart-corp-events-popover"
+                className={`absolute z-20 max-w-xs p-2.5 rounded-md shadow-2xl text-[11px] flex flex-col overflow-hidden gap-1 ${
+                  corpGeom.anchoredAboveBar ? '' : 'bottom-14 right-16'
+                }`}
+                style={{
+                  ...(corpGeom.anchoredAboveBar && corpGeom.bottomEdgePx !== null
+                    ? {
+                        top: `${corpGeom.bottomEdgePx}px`,
+                        right: `${corpGeom.rightPx}px`,
+                        transform: 'translateY(-100%)',
+                      }
+                    : {}),
+                  maxHeight: `${corpGeom.maxHeightPx}px`,
+                  backgroundColor: 'var(--tv-bg-elevated)',
+                  border: '1px solid var(--tv-border)',
+                  color: 'var(--tv-text-primary)',
+                }}
               >
-                ×
-              </button>
-            </div>
-            <div className="max-h-36 overflow-y-auto tv-scroll space-y-1">
-              {[...corpEvents]
-                .reverse()
-                .slice(0, 8)
-                .map((ev, idx) => {
-                  const ts = ev.timestampMs ?? ev.timestamp_ms ?? 0
-                  const k = (ev.kind ?? 'D').toUpperCase()
-                  const isS = k === 'S' || k === 'SPLIT'
-                  const isE = k === 'E' || k === 'EARNINGS'
-                  const tag = isS ? 'S' : isE ? 'E' : 'D'
-                  const color = isS ? '#AB47BC' : isE ? '#2962FF' : '#089981'
-                  return (
-                    <button
-                      key={`${ts}_${idx}`}
-                      type="button"
-                      onClick={() => chartRef.current?.scrollToTimestamp(ts, 220)}
-                      className="w-full text-left px-1.5 py-1 rounded hover:bg-[var(--tv-hover)] border-0 bg-transparent cursor-pointer text-[var(--tv-text-primary)]"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold" style={{ color }}>
-                          [{tag}] {ev.label}
-                        </span>
-                        <span className="text-[10px] tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
-                          {ev.date}
-                        </span>
-                      </div>
-                      <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                        {ev.detail}
-                      </div>
-                    </button>
-                  )
-                })}
-            </div>
-          </div>
-        )}
+                <div className="flex items-center justify-between gap-2 shrink-0">
+                  <span className="font-semibold">
+                    Sự kiện quyền gần nhất ({corpEvents.length})
+                  </span>
+                  <button
+                    type="button"
+                    className="border-0 bg-transparent cursor-pointer text-[var(--tv-text-secondary)]"
+                    onClick={() => setActiveCorpEvent(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto tv-scroll space-y-1">
+                  {[...corpEvents]
+                    .reverse()
+                    .slice(0, 8)
+                    .map((ev, idx) => {
+                      const ts = ev.timestampMs ?? ev.timestamp_ms ?? 0
+                      const k = (ev.kind ?? 'D').toUpperCase()
+                      const isS = k === 'S' || k === 'SPLIT'
+                      const isE = k === 'E' || k === 'EARNINGS'
+                      const tag = isS ? 'S' : isE ? 'E' : 'D'
+                      const color = isS ? '#AB47BC' : isE ? '#2962FF' : '#089981'
+                      return (
+                        <button
+                          key={`${ts}_${idx}`}
+                          type="button"
+                          onClick={() => chartRef.current?.scrollToTimestamp(ts, 220)}
+                          className="w-full text-left px-1.5 py-1 rounded hover:bg-[var(--tv-hover)] border-0 bg-transparent cursor-pointer text-[var(--tv-text-primary)]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold" style={{ color }}>
+                              [{tag}] {ev.label}
+                            </span>
+                            <span
+                              className="text-[10px] tabular-nums"
+                              style={{ color: 'var(--tv-text-secondary)' }}
+                            >
+                              {ev.date}
+                            </span>
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                            {ev.detail}
+                          </div>
+                        </button>
+                      )
+                    })}
+                </div>
+              </div>
+            )
+          })()}
 
         {/* KLineChart v10 Canvas Container */}
         <div ref={containerRef} className="w-full h-full min-w-0 min-h-0" />

@@ -1587,6 +1587,8 @@ export interface AnalogConeForecastDto {
   winRatePct: number
   probGainGt3Pct: number
   probTailDrop6Pct: number
+  probGainGt3pct?: number
+  probTailDrop6pct?: number
   skewRatio: number
   expectedReturnP50Pct: number
   expectedReturnMeanPct: number

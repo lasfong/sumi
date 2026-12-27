@@ -118,7 +118,10 @@ export function createSumiV4PaStructureCtxProxy(
   keepOutRects: readonly CanvasKeepOutRect[],
   suppressCompactRightRulerBox: boolean,
   boundingWidth: number,
+  paneHeight = 360,
 ): CanvasRenderingContext2D {
+  const drawnRects: CanvasKeepOutRect[] = []
+  const effPaneHeight = Number.isFinite(paneHeight) && paneHeight > 0 ? paneHeight : 360
   return new Proxy(ctx, {
     get(target, prop) {
       if (prop === 'fillRect' && suppressCompactRightRulerBox) {
@@ -132,7 +135,12 @@ export function createSumiV4PaStructureCtxProxy(
       if (prop === 'fillText') {
         return (text: string, x: number, y: number, maxWidth?: number) => {
           const str = String(text)
-          const estW = Math.max(24, str.length * 5.9)
+          const measuredW =
+            typeof target.measureText === 'function' ? target.measureText(str)?.width : 0
+          const estW =
+            Number.isFinite(measuredW) && measuredW > 0
+              ? Math.max(20, measuredW)
+              : Math.max(24, str.length * 5.9)
           const align = target.textAlign || 'left'
           const left =
             align === 'right' || align === 'end'
@@ -140,18 +148,50 @@ export function createSumiV4PaStructureCtxProxy(
               : align === 'center'
                 ? x - estW / 2
                 : x
-          const right = left + estW
-          const top = y - 11
-          const bottom = y + 3
-          for (const rect of keepOutRects) {
-            if (rectsOverlap(left, right, top, bottom, rect)) {
-              return undefined
+          const right =
+            align === 'right' || align === 'end'
+              ? x
+              : align === 'center'
+                ? x + estW / 2
+                : x + estW
+
+          const collidesAtY = (candY: number): boolean => {
+            const top = candY - 8
+            const bottom = candY + 8
+            for (const rect of keepOutRects) {
+              if (rectsOverlap(left, right, top, bottom, rect)) return true
+            }
+            for (const rect of drawnRects) {
+              if (rectsOverlap(left, right, top, bottom, rect)) return true
+            }
+            return false
+          }
+
+          let drawY: number | null = !collidesAtY(y) ? y : null
+          if (drawY === null && effPaneHeight > 104) {
+            const minCandidateY = 76
+            const maxCandidateY = effPaneHeight - 28
+            for (const candY of [y - 16, y + 16, y - 30, y + 30]) {
+              if (candY < minCandidateY || candY > maxCandidateY) continue
+              if (!collidesAtY(candY)) {
+                drawY = candY
+                break
+              }
             }
           }
-          if (typeof maxWidth === 'number') {
-            return target.fillText(str, x, y, maxWidth)
+          if (drawY === null) {
+            return undefined
           }
-          return target.fillText(str, x, y)
+          drawnRects.push({
+            left,
+            right,
+            top: drawY - 8,
+            bottom: drawY + 8,
+          })
+          if (typeof maxWidth === 'number') {
+            return target.fillText(str, x, drawY, maxWidth)
+          }
+          return target.fillText(str, x, drawY)
         }
       }
       const val = Reflect.get(target, prop, target)
@@ -357,6 +397,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           keepOutRects,
           isCompactMain && pillRects.length > 0,
           bw,
+          bh,
         )
         return origDraw({
           ...params,

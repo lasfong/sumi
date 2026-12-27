@@ -202,6 +202,15 @@ export const SymbolSearchModal: React.FC = () => {
           style={{ color: 'var(--tv-text-primary)' }}
           autoFocus
         />
+        {loading && results.length > 0 && (
+          <span
+            data-testid="symbol-search-inline-loading"
+            className="text-[11px] shrink-0"
+            style={{ color: 'var(--tv-text-secondary)' }}
+          >
+            Đang tìm…
+          </span>
+        )}
         {query && (
           <button
             type="button"
@@ -305,8 +314,10 @@ export const SymbolSearchModal: React.FC = () => {
               onMouseEnter={() => setHighlightIdx(idx)}
               onClick={() => selectItem(item)}
             >
-              <div className="flex items-center gap-3 min-w-0">
-                <span className="font-bold text-[13px] w-24 shrink-0">{item.symbol}</span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-bold text-[13px] min-w-[6rem] max-w-[9.5rem] truncate shrink-0 mr-2">
+                  {item.symbol}
+                </span>
                 <span className="text-[12px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                   {item.description}
                 </span>

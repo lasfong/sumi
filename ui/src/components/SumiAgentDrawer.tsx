@@ -1018,7 +1018,10 @@ export const SumiAgentDrawer: React.FC<{
     }
   }
 
-  const sendPrompt = async (customText?: string) => {
+  const sendPrompt = async (
+    customText?: string,
+    opts?: { forceDeterministicGuide?: boolean },
+  ) => {
     const q = (customText ?? promptInput).trim()
     if (!q || chatBusy) return
     if (!customText) setPromptInput('')
@@ -1053,7 +1056,7 @@ export const SumiAgentDrawer: React.FC<{
         asOfDate: sendInBlind ? null : yumekoAsOf,
         model: selectedModel,
         thoughtLevel,
-        preferLiveAcp,
+        preferLiveAcp: opts?.forceDeterministicGuide ? false : preferLiveAcp,
         sessionKey: turnSessionKey,
       })
       const resolvedSymbolCtx = sendInBlind
@@ -2414,7 +2417,9 @@ export const SumiAgentDrawer: React.FC<{
                             type="button"
                             data-testid={card.testId}
                             disabled={chatBusy}
-                            onClick={() => void sendPrompt(card.label)}
+                            onClick={() =>
+                              void sendPrompt(card.label, { forceDeterministicGuide: true })
+                            }
                             className="text-left px-2.5 py-2 rounded text-[11.5px] font-medium border cursor-pointer transition-colors hover:border-[#089981] disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--tv-bg-elevated)',
@@ -2439,7 +2444,9 @@ export const SumiAgentDrawer: React.FC<{
                             type="button"
                             data-testid={card.testId}
                             disabled={chatBusy}
-                            onClick={() => void sendPrompt(card.label)}
+                            onClick={() =>
+                              void sendPrompt(card.label, { forceDeterministicGuide: true })
+                            }
                             className="text-left px-2.5 py-1.5 rounded text-[11.5px] font-medium border cursor-pointer transition-colors hover:border-[#2962FF] disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--tv-bg-elevated)',

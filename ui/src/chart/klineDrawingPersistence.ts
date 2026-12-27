@@ -240,7 +240,12 @@ export function buildDrawingStylesPatch(
 export function formatScissorDate(ts: number, interval: IntervalKey): string {
   const d = new Date(ts)
   if (['1D', '1W', '1M'].includes(interval)) {
-    return d.toLocaleDateString('vi-VN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+    return d.toLocaleDateString('vi-VN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      timeZone: 'Asia/Ho_Chi_Minh',
+    })
   }
   return d.toLocaleString('vi-VN', {
     year: 'numeric',
@@ -248,6 +253,7 @@ export function formatScissorDate(ts: number, interval: IntervalKey): string {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    timeZone: 'Asia/Ho_Chi_Minh',
   })
 }
 

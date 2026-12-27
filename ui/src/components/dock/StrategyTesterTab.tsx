@@ -580,7 +580,15 @@ export const StrategyTesterTab: React.FC = () => {
     const startDate = new Date(replay.cutoffTimestampMs - 365 * 86_400_000)
     setFromDate(startDate.toISOString().slice(0, 10))
     setToDate(endDate.toISOString().slice(0, 10))
-    pushToast('info', `Đã lấy khoảng thời gian Backtest theo mốc Replay đến ${endDate.toLocaleDateString('vi-VN')}`)
+    pushToast(
+      'info',
+      `Đã lấy khoảng thời gian Backtest theo mốc Replay đến ${endDate.toLocaleDateString('vi-VN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        timeZone: 'Asia/Ho_Chi_Minh',
+      })}`,
+    )
   }
 
   const buildInput = (): StrategyBacktestInput => {
@@ -2721,10 +2729,22 @@ export const StrategyTesterTab: React.FC = () => {
                       {tr.side}
                     </td>
                     <td className="text-[#2962FF] underline">
-                      {new Date(tr.entryTimestampMs).toLocaleDateString('vi-VN')}
+                      {new Date(tr.entryTimestampMs).toLocaleDateString('vi-VN', {
+                        year: 'numeric',
+                        month: '2-digit',
+                        day: '2-digit',
+                        timeZone: 'Asia/Ho_Chi_Minh',
+                      })}
                     </td>
                     <td>{tr.entryPrice.toLocaleString('en-US')}</td>
-                    <td>{new Date(tr.exitTimestampMs).toLocaleDateString('vi-VN')}</td>
+                    <td>
+                      {new Date(tr.exitTimestampMs).toLocaleDateString('vi-VN', {
+                        year: 'numeric',
+                        month: '2-digit',
+                        day: '2-digit',
+                        timeZone: 'Asia/Ho_Chi_Minh',
+                      })}
+                    </td>
                     <td>{tr.exitPrice.toLocaleString('en-US')}</td>
                     <td style={{ color: tr.netPnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
                       {Math.round(tr.netPnl).toLocaleString('en-US')}
