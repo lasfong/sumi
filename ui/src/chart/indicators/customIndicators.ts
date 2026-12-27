@@ -21,6 +21,18 @@ import type {
 } from 'klinecharts'
 import { computeAnalogCone } from '../../api/tauri'
 import type { AnalogConeResponseDto } from '../../types/market'
+import {
+  computeActiveHorizontalOverlayPillRects,
+  getChartAdjKeepOutRightPx,
+} from '../overlays/tradingViewOverlays'
+import { estimateMainPaneLegendHeightPx } from '../subPaneWindowBudget'
+import {
+  beginIndicatorPaneDraw,
+  extractVisiblePaneIndicators,
+  paneDrawRectsOverlap,
+  resolvePaneScopeKey,
+  type PaneDrawKeepOutRect,
+} from './paneDrawCollisionRegistry'
 
 export interface IchimokuPoint {
   tenkan?: number
@@ -1515,7 +1527,7 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
     ctx.fillStyle = effectiveP50Color
     ctx.fill()
 
-    // 4. Compact right-edge summary badge (`P50 % | Win % | TailRisk %`)
+    // 4. Compact right-edge summary badge (`P50 % | Win % | TailRisk %`) with cross-indicator collision avoidance
     const summaryText = `T+${fc.steps.length}: P50 ${formatSignedPct(p50Pct, 1)} | Win ${winPct}% | TailRisk ${tailPct}%`
     ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
     const padX = 6
@@ -1523,7 +1535,76 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
     const bw = tw + padX * 2
     const bh = 18
     const bx = Math.max(6, Math.min(endPt.x + 6, bounding.width - bw - 4))
-    const by = Math.max(22, Math.min(endPt.p50 - bh / 2, bounding.height - bh - 6))
+
+    const paneScopeKey = resolvePaneScopeKey(chart, indicator.paneId)
+    const paneIndicators = extractVisiblePaneIndicators(chart, indicator.paneId, 'AFC')
+    const isCompactMain = bounding.width < 700 || bounding.height < 230
+    const rawLegendH = estimateMainPaneLegendHeightPx(
+      paneIndicators,
+      bounding.width < 560,
+      bounding.height,
+    )
+    const legendBottomY = isCompactMain
+      ? 68
+      : Math.min(Math.floor(bounding.height * 0.44), Math.max(76, rawLegendH + 14))
+    const legendRightX = Math.min(
+      bounding.width,
+      bounding.width < 700 ? Math.round(bounding.width * 0.75) : Math.min(bounding.width - 84, 740),
+    )
+    const { peerRects, registerRect } = beginIndicatorPaneDraw(
+      paneScopeKey,
+      'AFC',
+      paneIndicators.map((i) => i.name),
+    )
+    const overlayPillRects = computeActiveHorizontalOverlayPillRects({
+      chart,
+      yAxis,
+      paneId: indicator.paneId || 'candle_pane',
+      boundingWidth: bounding.width,
+      boundingHeight: bounding.height,
+    })
+    const obstacles: PaneDrawKeepOutRect[] = [
+      { left: 0, right: legendRightX, top: 0, bottom: legendBottomY },
+      {
+        left: Math.max(0, bounding.width - getChartAdjKeepOutRightPx(chart?.id)),
+        right: bounding.width,
+        top: Math.max(0, bounding.height - 38),
+        bottom: bounding.height,
+      },
+      ...overlayPillRects,
+      ...peerRects,
+    ]
+
+    const baseBy = endPt.p50 - bh / 2
+    const minBy = Math.max(22, legendBottomY + 6)
+    const maxBy = Math.max(minBy, bounding.height - 42 - bh)
+    let by = Math.max(minBy, Math.min(baseBy, maxBy))
+    for (const off of [0, 22, -22, 42, -42, 62, -62, 82, -82]) {
+      const candBy = off === 0 ? Math.max(minBy, Math.min(baseBy, maxBy)) : baseBy + off
+      if (off !== 0 && (candBy < minBy || candBy > maxBy)) continue
+      const candRect: PaneDrawKeepOutRect = {
+        left: bx,
+        right: bx + bw,
+        top: candBy,
+        bottom: candBy + bh,
+      }
+      if (!obstacles.some((obs) => paneDrawRectsOverlap(candRect, obs, 2))) {
+        by = candBy
+        break
+      }
+    }
+
+    if (Math.abs(by + bh / 2 - endPt.p50) >= 10) {
+      ctx.save()
+      ctx.setLineDash([3, 2])
+      ctx.strokeStyle = effectiveP50Color
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(endPt.x, endPt.p50)
+      ctx.lineTo(bx, by + bh / 2)
+      ctx.stroke()
+      ctx.restore()
+    }
 
     ctx.fillStyle = 'rgba(19, 23, 34, 0.88)'
     ctx.strokeStyle = effectiveP50Color
@@ -1536,6 +1617,12 @@ export const afcIndicator: IndicatorTemplate<AfcPoint, number> = {
     ctx.fillStyle = '#F8FAFC'
     ctx.textBaseline = 'middle'
     ctx.fillText(summaryText, bx + padX, by + bh / 2)
+    registerRect({
+      left: bx,
+      right: bx + bw,
+      top: by,
+      bottom: by + bh,
+    })
 
     ctx.restore()
     return false

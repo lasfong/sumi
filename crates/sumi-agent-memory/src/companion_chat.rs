@@ -272,6 +272,12 @@ pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
     // 2. Onboarding / app usage / glossary / UI confusion / step recall follow-ups
     if f.contains("bat dau tu dau")
         || f.contains("cach dung")
+        || f.contains("cach loc")
+        || f.contains("cach ghim")
+        || f.contains("cach luyen tap")
+        || f.contains("doc rrg")
+        || f.contains("phong full")
+        || f.contains("sao luu du lieu")
         || f.contains("huong dan")
         || f.contains("cam nang")
         || f.contains("roi mat")
@@ -870,6 +876,73 @@ impl SumiAgentMemoryStore {
                 msg.created_at_ms,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Atomically persists `(user_msg, assistant_msg)` and updates `companion_chat_sessions`
+    /// in a SINGLE SQLite connection & transaction (`1` WAL commit instead of `3`, `< 3ms`).
+    pub fn persist_companion_turn_pair_atomic(
+        &self,
+        user_msg: &CompanionChatMessageDto,
+        assistant_msg: &CompanionChatMessageDto,
+        user_prompt: &str,
+        touch_now_ms: i64,
+    ) -> MemoryResult<()> {
+        let sk = normalize_companion_session_key(Some(&user_msg.session_key));
+        let default_fallback = if sk == COMPANION_DAILY_SESSION_KEY {
+            DEFAULT_DAILY_SESSION_TITLE_VI
+        } else {
+            DEFAULT_NEW_SESSION_TITLE_VI
+        };
+        let auto_title = derive_companion_session_title_or(user_prompt, default_fallback);
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        for msg in [user_msg, assistant_msg] {
+            tx.execute(
+                "INSERT OR REPLACE INTO companion_chat_messages (
+                    message_id, session_key, role, symbol_context, trading_date,
+                    content_markdown, engine_source, intent_code, action_chips_json,
+                    agent_action_chips_json, referenced_skills_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    msg.message_id,
+                    msg.session_key,
+                    msg.role,
+                    msg.symbol_context,
+                    msg.trading_date,
+                    msg.content_markdown,
+                    msg.engine_source,
+                    msg.intent_code,
+                    serde_json::to_string(&msg.action_chips)?,
+                    serde_json::to_string(&msg.agent_action_chips)?,
+                    serde_json::to_string(&msg.referenced_skills)?,
+                    msg.created_at_ms,
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO companion_chat_sessions (session_key, title, pinned, created_at_ms, updated_at_ms)
+             VALUES (
+                 ?1,
+                 ?2,
+                 0,
+                 COALESCE(
+                     (SELECT MIN(created_at_ms) FROM companion_chat_messages WHERE session_key = ?1),
+                     ?3
+                 ),
+                 ?3
+             )
+             ON CONFLICT(session_key) DO UPDATE SET
+                 title = CASE
+                     WHEN TRIM(companion_chat_sessions.title) = ''
+                       OR companion_chat_sessions.title = ?4
+                     THEN excluded.title
+                     ELSE companion_chat_sessions.title
+                 END,
+                 updated_at_ms = MAX(companion_chat_sessions.updated_at_ms, excluded.updated_at_ms)",
+            params![&sk, &auto_title, touch_now_ms, DEFAULT_NEW_SESSION_TITLE_VI],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1607,120 +1680,7 @@ impl SumiAgentMemoryStore {
 
         match intent {
             CompanionIntentKind::OnboardingAndGuide => {
-                let f_prompt = fold_vn_ascii(user_prompt);
-                let requested_step: Option<usize> =
-                    (1..=6).find(|n| f_prompt.contains(&format!("buoc {n}")));
-                let recent_step_excerpt: Option<String> = requested_step.and_then(|step_n| {
-                    let prefix_num = format!("{step_n}.");
-                    let prefix_buoc = format!("buoc {step_n}");
-                    let msgs = self.list_companion_chat_messages(Some(&sk), 6).ok()?;
-                    msgs.iter()
-                        .rev()
-                        .filter(|m| m.role == "assistant")
-                        .find_map(|m| {
-                            m.content_markdown.lines().map(str::trim).find_map(|l| {
-                                let cleaned = l.trim_start_matches('-').trim();
-                                let lf = fold_vn_ascii(cleaned);
-                                if cleaned.starts_with(&prefix_num) || lf.contains(&prefix_buoc) {
-                                    Some(cleaned.to_owned())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                });
-
-                let hits = self
-                    .search_knowledge(user_prompt, Some("guide"), 3)
-                    .and_then(|h| {
-                        if h.is_empty() || requested_step.is_some() {
-                            self.search_knowledge(
-                                "Quy trình 15 phút mỗi ngày Hôm Nay Kế Hoạch",
-                                Some("guide"),
-                                2,
-                            )
-                            .map(|mut fallback| {
-                                for existing in h {
-                                    if !fallback.iter().any(|x| x.chunk_id == existing.chunk_id) {
-                                        fallback.push(existing);
-                                    }
-                                }
-                                fallback.truncate(3);
-                                fallback
-                            })
-                        } else {
-                            Ok(h)
-                        }
-                    })
-                    .unwrap_or_default();
-                let mut hits = hits;
-                if let Ok(extra) = self.search_knowledge(user_prompt, None, 3) {
-                    for h in extra {
-                        if hits.len() < 5 && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
-                            hits.push(h);
-                        }
-                    }
-                }
-                sort_onboarding_guide_hits_chronologically(&mut hits);
-
-                let mut md =
-                    String::from("### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.6` (`10 – 15 Phút/Ngày`)\n\n");
-                if let (Some(step_n), Some(excerpt)) = (requested_step, recent_step_excerpt) {
-                    md.push_str(&format!(
-                        "- **Nhắc lại Bước {step_n} (từ mạch hội thoại gần nhất):** {excerpt}\n"
-                    ));
-                } else if requested_step == Some(2) {
-                    md.push_str(
-                        "- **Bước 2 (`08:40` Sáng — Rà Khiên Bảo Vệ Danh Mục, 1p30s):** Mở thẻ `💼 Danh Mục` ở không gian `🧭 Hôm Nay` kiểm tra 2 cột `Trong phiên` vs `Tổng vị thế`, đường cắt lỗ `Stop-Loss Keylevel` (`SL`, vạch đỏ đứt nét trên biểu đồ) và mốc chốt lãi một nửa (`>= +24%`).\n",
-                    );
-                }
-                if hits.is_empty() {
-                    md.push_str(
-                        "- **Buổi sáng (`08:40` — 3 phút tại `🧭 Hôm Nay`):** Nhìn `Market Pulse Strip` & Hộp số `0/2/4/6 Slot` -> Đọc `📋 Kế Hoạch` & ghim `📌 Kế hoạch mã` lên biểu đồ -> Rà `💼 Danh Mục` & `🔭 Theo Dõi & Cơ Hội` (`🔔 Cần Chú Ý`).\n\
-                         - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm; bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi đặt lệnh.\n\
-                         - **Sau giờ đóng cửa (`15:10` — 5 phút):** Hệ thống tự chốt nến EOD nền (hoặc bấm `🗄️ Dữ Liệu → Làm Mới Toàn Bộ`) -> Lọc mã tại `📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV` (bấm `[⤢]` phóng full bảng) -> Tập 1 ván `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`.\n",
-                    );
-                } else {
-                    for h in &hits {
-                        let clean_snip = clean_fts_snippet_for_markdown(&h.snippet);
-                        md.push_str(&format!("- **{}:** {}\n", h.heading, clean_snip));
-                    }
-                }
-                md.push_str(
-                    "\n💡 *Mẹo:* Bạn có thể chuyển nhanh giữa **3 Không gian (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)** trên thanh đầu, bấm **`[⤢]` (`⌘⇧J` / `Alt+C`)** để mở **`Sumi AI` Toàn màn hình 100%** (có cột trái `🕘 Lịch sử Session`), hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
-                );
-
-                let chips = vec![
-                    CompanionActionChipDto {
-                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        label: "📖 Mở Cẩm Nang 5 Tập (F1)".to_owned(),
-                        action_kind: "open_guide_f1".to_owned(),
-                        target: Some("guide_01".to_owned()),
-                    },
-                    CompanionActionChipDto {
-                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        label: "📋 Mở Thẻ Kế Hoạch Hôm Nay".to_owned(),
-                        action_kind: "focus_companion_card".to_owned(),
-                        target: Some("plan".to_owned()),
-                    },
-                    CompanionActionChipDto {
-                        chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        label: "🔍 Mở Bộ Lọc Cơ Hội QMV".to_owned(),
-                        action_kind: "open_dock_tab".to_owned(),
-                        target: Some("screener".to_owned()),
-                    },
-                ];
-
-                let xml = format!(
-                    "<personal_coach_context intent=\"onboarding_and_guide\">\n{md}\n</personal_coach_context>"
-                );
-                Ok(RoutedCompanionOutcome {
-                    intent,
-                    injected_context_xml: xml,
-                    offline_reply_markdown: md,
-                    action_chips: chips,
-                    referenced_skills: vec!["sumi-app-onboarding-mentor".to_owned()],
-                })
+                self.synthesize_fast_onboarding_guide_turn(Some(&sk), user_prompt)
             }
 
             CompanionIntentKind::RealPortfolioShield => {
@@ -2061,6 +2021,179 @@ impl SumiAgentMemoryStore {
             }
         }
     }
+
+    /// Sub-15ms pure-memory/SQLite-FTS5 synthesizer for `OnboardingAndGuide` turns (`[DEFECT-2]`).
+    ///
+    /// - Zero `sumi_market.db` / `YumekoReadOnlyBridge` / `9-Ball` universe scan overhead.
+    /// - When `requested_step.is_none()` and a guide chapter matches, loads ALL sequential chunks
+    ///   (`#000 -> #001 -> #002 -> #003 -> #004`) of that SINGLE best-matching `primary_doc`
+    ///   (`list_knowledge_chunks_for_doc(&primary_doc, 6)`) without mixing sibling guides or
+    ///   `SKILL.md` chunks, guaranteeing strict `1. -> 2. -> 3.` reading order!
+    pub fn synthesize_fast_onboarding_guide_turn(
+        &self,
+        session_key: Option<&str>,
+        user_prompt: &str,
+    ) -> MemoryResult<RoutedCompanionOutcome> {
+        let sk = normalize_companion_session_key(session_key);
+        let f_prompt = fold_vn_ascii(user_prompt);
+        let requested_step: Option<usize> =
+            (1..=6).find(|n| f_prompt.contains(&format!("buoc {n}")));
+        let recent_step_excerpt: Option<String> = requested_step.and_then(|step_n| {
+            let prefix_num = format!("{step_n}.");
+            let prefix_buoc = format!("buoc {step_n}");
+            let msgs = self.list_companion_chat_messages(Some(&sk), 6).ok()?;
+            msgs.iter()
+                .rev()
+                .filter(|m| m.role == "assistant")
+                .find_map(|m| {
+                    m.content_markdown.lines().map(str::trim).find_map(|l| {
+                        let cleaned = l.trim_start_matches('-').trim();
+                        let lf = fold_vn_ascii(cleaned);
+                        if cleaned.starts_with(&prefix_num) || lf.contains(&prefix_buoc) {
+                            Some(cleaned.to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                })
+        });
+
+        let embedded_guide_hits =
+            crate::search_embedded_knowledge_in_memory(user_prompt, Some("guide"), 3);
+        let guide_hits = if !embedded_guide_hits.is_empty() {
+            embedded_guide_hits
+        } else {
+            self.search_knowledge(user_prompt, Some("guide"), 3)
+                .unwrap_or_default()
+        };
+        let mut matched_guide_id = "guide_01".to_owned();
+        let hits: Vec<crate::KnowledgeSearchHit> = if let Some(step_n) = requested_step {
+            let primary_doc = guide_hits
+                .first()
+                .map(|h| h.doc_path.clone())
+                .unwrap_or_else(|| "agent_pack/guides/guide_01.md".to_owned());
+            if let Some(gid) = extract_guide_id_from_doc_path(&primary_doc) {
+                matched_guide_id = gid;
+            }
+            let doc_chunks = self
+                .list_knowledge_chunks_for_doc(&primary_doc, 6)
+                .unwrap_or_default();
+            let prefix_num = format!("{step_n}.");
+            let prefix_buoc = format!("buoc {step_n}");
+            let step_filtered: Vec<crate::KnowledgeSearchHit> = doc_chunks
+                .iter()
+                .filter(|c| {
+                    let h_trim = c.heading.trim();
+                    let hf = fold_vn_ascii(h_trim);
+                    h_trim.starts_with(&prefix_num) || hf.contains(&prefix_buoc)
+                })
+                .cloned()
+                .collect();
+            if !step_filtered.is_empty() {
+                step_filtered
+            } else if !doc_chunks.is_empty() {
+                doc_chunks
+            } else {
+                let mut fb = guide_hits;
+                sort_onboarding_guide_hits_chronologically(&mut fb);
+                fb
+            }
+        } else if let Some(top_guide) = guide_hits.first() {
+            let primary_doc = top_guide.doc_path.clone();
+            if let Some(gid) = extract_guide_id_from_doc_path(&primary_doc) {
+                matched_guide_id = gid;
+            }
+            let doc_chunks = self
+                .list_knowledge_chunks_for_doc(&primary_doc, 6)
+                .unwrap_or_default();
+            if !doc_chunks.is_empty() {
+                doc_chunks
+            } else {
+                let mut fb = guide_hits;
+                sort_onboarding_guide_hits_chronologically(&mut fb);
+                fb
+            }
+        } else {
+            let mut fallback = self
+                .search_knowledge(user_prompt, None, 3)
+                .unwrap_or_default();
+            sort_onboarding_guide_hits_chronologically(&mut fallback);
+            fallback
+        };
+
+        let mut md = String::from("### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.6` (`10 – 15 Phút/Ngày`)\n\n");
+        if let (Some(step_n), Some(excerpt)) = (requested_step, recent_step_excerpt) {
+            md.push_str(&format!(
+                "- **Nhắc lại Bước {step_n} (từ mạch hội thoại gần nhất):** {excerpt}\n"
+            ));
+        } else if requested_step == Some(2) {
+            md.push_str(
+                "- **Bước 2 (`08:40` Sáng — Rà Khiên Bảo Vệ Danh Mục, 1p30s):** Mở thẻ `💼 Danh Mục` ở không gian `🧭 Hôm Nay` kiểm tra 2 cột `Trong phiên` vs `Tổng vị thế`, đường cắt lỗ `Stop-Loss Keylevel` (`SL`, vạch đỏ đứt nét trên biểu đồ) và mốc chốt lãi một nửa (`>= +24%`).\n",
+            );
+        }
+        if hits.is_empty() {
+            md.push_str(
+                "- **Buổi sáng (`08:40` — 3 phút tại `🧭 Hôm Nay`):** Nhìn `Market Pulse Strip` & Hộp số `0/2/4/6 Slot` -> Đọc `📋 Kế Hoạch` & ghim `📌 Kế hoạch mã` lên biểu đồ -> Rà `💼 Danh Mục` & `🔭 Theo Dõi & Cơ Hội` (`🔔 Cần Chú Ý`).\n\
+                 - **Trong phiên (`09:00–14:45`):** Chế độ Tĩnh tâm; bấm `🎯 Lập Lệnh` kiểm tra `Pre-Trade Deja-Vu Guard (< 10ms)` trước khi đặt lệnh.\n\
+                 - **Sau giờ đóng cửa (`15:10` — 5 phút):** Hệ thống tự chốt nến EOD nền (hoặc bấm `🗄️ Dữ Liệu → Làm Mới Toàn Bộ`) -> Lọc mã tại `📈 Phân Tích & Lọc Mã → 🔍 Bộ Lọc QMV` (bấm `[⤢]` phóng full bảng) -> Tập 1 ván `🧪 Luyện Tập & Lab → 🥋 Dojo & Giả Lập T+2`.\n",
+            );
+        } else {
+            for h in &hits {
+                let clean_snip = clean_fts_snippet_for_markdown(&h.snippet);
+                md.push_str(&format!("- **{}:** {}\n", h.heading, clean_snip));
+            }
+        }
+        md.push_str(
+            "\n💡 *Mẹo:* Bạn có thể chuyển nhanh giữa **3 Không gian (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)** trên thanh đầu, bấm **`[⤢]` (`⌘⇧J` / `Alt+C`)** để mở **`Sumi AI` Toàn màn hình 100%** (có cột trái `🕘 Lịch sử Session`), hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
+        );
+
+        let chips = vec![
+            CompanionActionChipDto {
+                chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                label: "📖 Mở Cẩm Nang 5 Tập (F1)".to_owned(),
+                action_kind: "open_guide_f1".to_owned(),
+                target: Some(matched_guide_id),
+            },
+            CompanionActionChipDto {
+                chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                label: "📋 Mở Thẻ Kế Hoạch Hôm Nay".to_owned(),
+                action_kind: "focus_companion_card".to_owned(),
+                target: Some("plan".to_owned()),
+            },
+            CompanionActionChipDto {
+                chip_id: format!("chip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                label: "🔍 Mở Bộ Lọc Cơ Hội QMV".to_owned(),
+                action_kind: "open_dock_tab".to_owned(),
+                target: Some("screener".to_owned()),
+            },
+        ];
+
+        let xml = format!(
+            "<personal_coach_context intent=\"onboarding_and_guide\">\n{md}\n</personal_coach_context>"
+        );
+        Ok(RoutedCompanionOutcome {
+            intent: CompanionIntentKind::OnboardingAndGuide,
+            injected_context_xml: xml,
+            offline_reply_markdown: md,
+            action_chips: chips,
+            referenced_skills: vec!["sumi-app-onboarding-mentor".to_owned()],
+        })
+    }
+}
+
+fn extract_guide_id_from_doc_path(doc_path: &str) -> Option<String> {
+    let tail = doc_path.split("guide_").nth(1)?;
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| format!("guide_{digits}"))
+}
+
+/// Fast `< 15ms` offline onboarding guide response helper (`[DEFECT-2]`).
+pub fn build_offline_companion_response(
+    memory: &SumiAgentMemoryStore,
+    user_prompt: &str,
+    session_key: Option<&str>,
+) -> MemoryResult<RoutedCompanionOutcome> {
+    memory.synthesize_fast_onboarding_guide_turn(session_key, user_prompt)
 }
 
 /// Strips internal FTS5 highlight sentinels (`\u{0001}` / `\u{0002}`) while preserving genuine
@@ -3654,6 +3787,75 @@ mod tests {
             assert!(
                 p_morning < p_after_close,
                 "Chronological guide order violated (`1. Buổi Sáng` / `Cẩm Nang 1` must precede `3. Sau Giờ Đóng Cửa`):\n{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn defect2_all_four_default_sumi_ai_guide_cards_return_single_coherent_guide_in_strict_1_2_3_order()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+
+        let default_guide_cards = [
+            "🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay",
+            "📈 Cách lọc cổ phiếu chuẩn QMV, đọc RRG & phóng full bảng Phân Tích",
+            "📌 Cách ghim Kế hoạch lên Biểu đồ & dùng Lập Lệnh kiểm tra lỗi cũ",
+            "🧪 Cách luyện tập mù Dojo, xem lại 141 Chiến dịch & Sao lưu dữ liệu",
+        ];
+
+        for card_prompt in default_guide_cards {
+            assert_eq!(
+                classify_companion_intent(card_prompt),
+                CompanionIntentKind::OnboardingAndGuide,
+                "Default guide card `{card_prompt}` must classify as OnboardingAndGuide"
+            );
+
+            let t0 = std::time::Instant::now();
+            let out = build_offline_companion_response(
+                &store,
+                card_prompt,
+                Some(COMPANION_DAILY_SESSION_KEY),
+            )
+            .unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert!(
+                elapsed_ms < 15.0,
+                "Fast offline guide synthesis for `{card_prompt}` took {elapsed_ms:.2}ms (must be < 15ms)"
+            );
+
+            let md = &out.offline_reply_markdown;
+            let mut numbered_sections: Vec<usize> = Vec::new();
+            let mut cam_nang_headers = 0usize;
+            for line in md.lines() {
+                let Some(rest) = line.strip_prefix("- **") else {
+                    continue;
+                };
+                let Some((heading, _)) = rest.split_once(":**") else {
+                    continue;
+                };
+                let h_trim = heading.trim();
+                if h_trim.starts_with("Cẩm Nang ") {
+                    cam_nang_headers += 1;
+                }
+                let digits: String = h_trim.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && h_trim[digits.len()..].starts_with('.') {
+                    numbered_sections.push(digits.parse::<usize>().unwrap());
+                }
+            }
+
+            assert_eq!(
+                cam_nang_headers, 1,
+                "Reply for `{card_prompt}` must come from strictly 1 coherent guide chapter, got {cam_nang_headers} headers:\n{md}"
+            );
+            assert!(
+                numbered_sections.len() >= 3,
+                "Reply for `{card_prompt}` must include at least sections 1..=3, got {numbered_sections:?}:\n{md}"
+            );
+            let expected_seq: Vec<usize> = (1..=numbered_sections.len()).collect();
+            assert_eq!(
+                numbered_sections, expected_seq,
+                "Numbered sections for `{card_prompt}` must be strictly sequential 1 -> 2 -> 3 (never 3 before 1!), got {numbered_sections:?}:\n{md}"
             );
         }
     }

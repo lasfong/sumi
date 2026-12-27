@@ -1,8 +1,21 @@
 /**
  * Geometry helpers adapted from klinecharts-pro (Apache-2.0) and upgraded for KLineChart v10.1.1.
+ * Pure TypeScript math (`0` runtime `klinecharts` import -> `100%` Node/Vitest SSR-safe).
  */
-import { utils } from 'klinecharts'
 import type { Bounding, Chart, Coordinate, LineAttrs } from 'klinecharts'
+
+function getLinearYFromCoordinates(
+  coordinate1: Coordinate,
+  coordinate2: Coordinate,
+  targetCoordinate: Coordinate,
+): number {
+  if (coordinate1.x === coordinate2.x) return targetCoordinate.y
+  return (
+    ((coordinate1.y - coordinate2.y) / (coordinate1.x - coordinate2.x)) *
+      (targetCoordinate.x - coordinate1.x) +
+    coordinate1.y
+  )
+}
 
 export function getRotateCoordinate(
   coordinate: Coordinate,
@@ -31,7 +44,7 @@ export function getRayLine(coordinates: Coordinate[], bounding: Bounding): LineA
     } else if (coordinates[0].x > coordinates[1].x) {
       coordinate = {
         x: 0,
-        y: utils.getLinearYFromCoordinates(coordinates[0], coordinates[1], {
+        y: getLinearYFromCoordinates(coordinates[0], coordinates[1], {
           x: 0,
           y: coordinates[0].y,
         }),
@@ -39,7 +52,7 @@ export function getRayLine(coordinates: Coordinate[], bounding: Bounding): LineA
     } else {
       coordinate = {
         x: bounding.width,
-        y: utils.getLinearYFromCoordinates(coordinates[0], coordinates[1], {
+        y: getLinearYFromCoordinates(coordinates[0], coordinates[1], {
           x: bounding.width,
           y: coordinates[0].y,
         }),

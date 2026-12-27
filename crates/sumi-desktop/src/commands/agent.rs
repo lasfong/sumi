@@ -21,9 +21,10 @@ use sumi_agent_memory::{
     CompanionChatMessageDto, CompanionChatSessionSummaryDto, CompanionIntentKind,
     ForwardScorecardDashboardDto, ForwardShadowEntryDto, SealBatchReceiptDto, SkillCompactEntry,
     SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore,
-    SumiSkillCuratorTelemetry, WfoValidationInput, current_sumi_boot_instance_id,
-    default_agent_brain_dir, is_canonical_sumi_skill, normalize_companion_session_key, sha256_str,
-    utc_ms_to_ict_datetime, validate_explicit_companion_session_key,
+    SumiSkillCuratorTelemetry, WfoValidationInput, build_offline_companion_response,
+    classify_companion_intent, current_sumi_boot_instance_id, default_agent_brain_dir,
+    is_canonical_sumi_skill, normalize_companion_session_key, sha256_str, utc_ms_to_ict_datetime,
+    validate_explicit_companion_session_key,
 };
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
@@ -61,6 +62,93 @@ fn probe_agy_binary_cached() -> AgyProbeStatus {
         *guard = Some((env_key, Instant::now(), fresh.clone()));
     }
     fresh
+}
+
+fn open_memory_fast_or_init(
+    brain_dir: &std::path::Path,
+) -> Result<SumiAgentMemoryStore, sumi_agent_memory::AgentMemoryError> {
+    SumiAgentMemoryStore::open_fast_if_initialized(brain_dir)
+        .or_else(|_| SumiAgentMemoryStore::open(brain_dir, None))
+}
+
+fn execute_fast_offline_guide_turn(
+    data_dir: &std::path::Path,
+    prompt_in: &str,
+    ticker_in: &str,
+    as_of_in: Option<&str>,
+    resolved_copilot_sk: &str,
+    now_ms: i64,
+) -> DesktopResult<AgentChatTurnResponseDto> {
+    let brain_dir = default_agent_brain_dir(Some(data_dir));
+    let mem =
+        open_memory_fast_or_init(&brain_dir).map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let routed = build_offline_companion_response(&mem, prompt_in, Some(resolved_copilot_sk))
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+    let turn_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let short_nonce = &turn_nonce[..8];
+    let u_id = format!("msg_u_{now_ms}_{short_nonce}");
+    let a_id = format!("msg_a_{}_{short_nonce}", now_ms + 1);
+    let trading_date = as_of_in
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            utc_ms_to_ict_datetime(now_ms)
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+    let tk_ctx = ticker_in.trim().to_owned();
+    let intent_code = Some(routed.intent.code().to_owned());
+
+    let user_msg = CompanionChatMessageDto {
+        message_id: u_id.clone(),
+        session_key: resolved_copilot_sk.to_owned(),
+        role: "user".to_owned(),
+        symbol_context: Some(tk_ctx.clone()),
+        trading_date: trading_date.clone(),
+        content_markdown: prompt_in.to_owned(),
+        engine_source: "user".to_owned(),
+        intent_code: intent_code.clone(),
+        action_chips: Vec::new(),
+        agent_action_chips: Vec::new(),
+        referenced_skills: Vec::new(),
+        created_at_ms: now_ms,
+    };
+    let assistant_msg = CompanionChatMessageDto {
+        message_id: a_id.clone(),
+        session_key: resolved_copilot_sk.to_owned(),
+        role: "assistant".to_owned(),
+        symbol_context: Some(tk_ctx.clone()),
+        trading_date,
+        content_markdown: routed.offline_reply_markdown.clone(),
+        engine_source: "offline_guide_fast".to_owned(),
+        intent_code: intent_code.clone(),
+        action_chips: routed.action_chips.clone(),
+        agent_action_chips: Vec::new(),
+        referenced_skills: routed.referenced_skills.clone(),
+        created_at_ms: now_ms + 1,
+    };
+    let _ =
+        mem.persist_companion_turn_pair_atomic(&user_msg, &assistant_msg, prompt_in, now_ms + 1);
+
+    Ok(AgentChatTurnResponseDto {
+        reply_markdown: routed.offline_reply_markdown,
+        runtime_mode: "offline_guide_fast".to_owned(),
+        model_used: "sumi-rust-guide-fast-v4.6".to_owned(),
+        tool_calls: vec!["sumi_knowledge_search".to_owned()],
+        steering_files: Vec::new(),
+        action_chips: Vec::new(),
+        blind_masked: false,
+        acp_error_note: None,
+        companion_chips: routed.action_chips,
+        session_key: resolved_copilot_sk.to_owned(),
+        intent_code,
+        symbol_context: Some(tk_ctx),
+        user_message_id: Some(u_id),
+        assistant_message_id: Some(a_id),
+    })
 }
 
 struct ActiveTurnCheckpointGuard {
@@ -292,6 +380,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
         })
     };
 
+    let prefer_acp_req = input.prefer_live_acp.unwrap_or(true);
     let mkt_db_path = state.market_store.path().to_path_buf();
     let data_dir = state.data_dir.clone();
     let ticker_in = input.ticker.clone();
@@ -301,6 +390,27 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
     let resolved_copilot_sk = normalize_companion_session_key(input.session_key.as_deref());
     let sk_for_routing = resolved_copilot_sk.clone();
     let now_ms = Utc::now().timestamp_millis();
+
+    // `[DEFECT-2]` Sub-15ms Fast-Path for static Guide cards (`!prefer_acp_req` + `OnboardingAndGuide` outside Replay/Blind):
+    // Bypasses `build_byte_stable_system_prompt()` and `build_advisor_context_and_diagnosis(...)`
+    // (`1,500`-symbol `9-Ball` + OHLCV scan `~2,000ms`), querying `open_fast_if_initialized` directly!
+    if !prefer_acp_req
+        && replay_blind_ctx.is_none()
+        && classify_companion_intent(&prompt_in) == CompanionIntentKind::OnboardingAndGuide
+    {
+        return tokio::task::spawn_blocking(move || {
+            execute_fast_offline_guide_turn(
+                &data_dir,
+                &prompt_in,
+                &ticker_in,
+                as_of_in.as_deref(),
+                &resolved_copilot_sk,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    }
 
     let (
         diag_json,
@@ -313,7 +423,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
         effective_ticker,
         recent_dialogue_xml,
     ) = tokio::task::spawn_blocking(move || -> DesktopResult<_> {
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
+        let mem = open_memory_fast_or_init(&default_agent_brain_dir(Some(&data_dir)))
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let sys_prompt = mem
             .build_byte_stable_system_prompt()
@@ -687,7 +797,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
     };
 
     // FIX-05: Default to live `agy acp` whenever online (including Blind Drill via zero-MCP blind sandbox!).
-    let prefer_acp = input.prefer_live_acp.unwrap_or(true) && !state.is_offline();
+    let prefer_acp = prefer_acp_req && !state.is_offline();
     let mut acp_error_note: Option<String> = None;
 
     let session_key = if blind_masked {
@@ -741,9 +851,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
             let as_of_chk = checkpoint_as_of.clone();
             let clean_q = input.prompt.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mem) =
-                    SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&dd_chk)), None)
-                {
+                if let Ok(mem) = open_memory_fast_or_init(&default_agent_brain_dir(Some(&dd_chk))) {
                     let _ = mem.begin_turn_checkpoint(
                         &tid_chk, &sk_chk, &sym_chk, &as_of_chk, &clean_q, now_ms,
                     );
@@ -832,10 +940,9 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
                             let tid = tid_partial.clone();
                             let ts_ms = Utc::now().timestamp_millis();
                             tokio::task::spawn_blocking(move || {
-                                if let Ok(mem) = SumiAgentMemoryStore::open(
-                                    &default_agent_brain_dir(Some(&dd)),
-                                    None,
-                                ) {
+                                if let Ok(mem) =
+                                    open_memory_fast_or_init(&default_agent_brain_dir(Some(&dd)))
+                                {
                                     let _ = mem.update_turn_checkpoint_partial(
                                         &tid,
                                         &partial_snap,
@@ -1020,7 +1127,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
         let sk_persist = resolved_copilot_sk;
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(mem) =
-                SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir_persist)), None)
+                open_memory_fast_or_init(&default_agent_brain_dir(Some(&data_dir_persist)))
             {
                 let trading_date = as_of_persist
                     .as_deref()
@@ -1875,5 +1982,47 @@ mod tests {
         assert!(scrubbed.contains("VIỆT NAM"));
         assert!(scrubbed.contains("MÃ ẨN"));
         assert!(scrubbed.contains("🔒 Ẩn ngày"));
+    }
+
+    #[test]
+    fn defect2_fast_offline_guide_turn_completes_under_15ms_and_persists_session_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = super::default_agent_brain_dir(Some(tmp.path()));
+        // Initialize brain once (equivalent to warm app startup)
+        let _ = super::SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let resp = super::execute_fast_offline_guide_turn(
+            tmp.path(),
+            "🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay",
+            "HOSE:FPT",
+            Some("2026-12-26"),
+            super::COMPANION_DAILY_SESSION_KEY,
+            1_766_736_000_000,
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert!(
+            elapsed_ms < 15.0,
+            "Fast offline guide turn took {elapsed_ms:.2}ms (must be < 15ms)"
+        );
+        assert_eq!(resp.runtime_mode, "offline_guide_fast");
+        assert!(resp.acp_error_note.is_none());
+        assert_eq!(resp.session_key, super::COMPANION_DAILY_SESSION_KEY);
+        assert_eq!(resp.intent_code.as_deref(), Some("onboarding_and_guide"));
+        assert!(!resp.companion_chips.is_empty());
+
+        // Persisted user + assistant messages & session summary must match standard chat flow 1:1
+        let mem = super::open_memory_fast_or_init(&brain_dir).unwrap();
+        let msgs = mem
+            .list_companion_chat_messages(Some(super::COMPANION_DAILY_SESSION_KEY), 20)
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].engine_source, "offline_guide_fast");
+        let sessions = mem.list_companion_chat_sessions(20).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].message_count, 2);
     }
 }

@@ -10,6 +10,17 @@
  */
 import type { IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
 import type { NativeBbV41ChartPointDto } from '../../types/market'
+import {
+  computeActiveHorizontalOverlayPillRects,
+  getChartAdjKeepOutRightPx,
+} from '../overlays/tradingViewOverlays'
+import { estimateMainPaneLegendHeightPx } from '../subPaneWindowBudget'
+import {
+  beginIndicatorPaneDraw,
+  extractVisiblePaneIndicators,
+  resolvePaneScopeKey,
+  type PaneDrawKeepOutRect,
+} from './paneDrawCollisionRegistry'
 
 export type QmvBbStatusTs = 'TienKhoe' | 'TienDuyTri' | 'TienBaoHoa' | 'TienYeu'
 
@@ -2380,12 +2391,7 @@ interface MedioOverlayPt {
   paradox?: boolean
 }
 
-interface PaDrawnTagRect {
-  left: number
-  right: number
-  top: number
-  bottom: number
-}
+type PaDrawnTagRect = PaneDrawKeepOutRect
 
 function paTagRectsOverlap(a: PaDrawnTagRect, b: PaDrawnTagRect): boolean {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
@@ -2399,8 +2405,8 @@ function tryReservePaTagRect(
   y: number,
   halfHeightPx = 6.5,
   padPx = 4,
-): boolean {
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return false
+): PaDrawnTagRect | null {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
   const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(text)?.width : 0
   const width =
     Number.isFinite(measuredW) && measuredW > 0 ? measuredW : Math.max(12, text.length * 5.8)
@@ -2419,16 +2425,48 @@ function tryReservePaTagRect(
   }
   for (const existing of drawnTagRects) {
     if (paTagRectsOverlap(paddedCandidate, existing)) {
-      return false
+      return null
     }
   }
-  drawnTagRects.push({
+  const reserved: PaDrawnTagRect = {
     left: rawLeft,
     right: rawLeft + width,
     top: y - halfHeightPx,
     bottom: y + halfHeightPx,
-  })
-  return true
+  }
+  drawnTagRects.push(reserved)
+  return reserved
+}
+
+function tryReservePaTagCandidates(
+  drawnTagRects: PaDrawnTagRect[],
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  candidateYs: readonly number[],
+  minY: number,
+  maxY: number,
+  halfHeightPx = 6.5,
+  padPx = 4,
+): { y: number; rect: PaDrawnTagRect } | null {
+  for (let idx = 0; idx < candidateYs.length; idx++) {
+    const rawY = candidateYs[idx]!
+    const candY = idx === 0 ? Math.max(minY, Math.min(rawY, maxY)) : rawY
+    if (idx > 0 && (candY < minY || candY > maxY)) continue
+    const reserved = tryReservePaTagRect(
+      drawnTagRects,
+      ctx,
+      text,
+      x,
+      candY,
+      halfHeightPx,
+      padPx,
+    )
+    if (reserved) {
+      return { y: candY, rect: reserved }
+    }
+  }
+  return null
 }
 
 export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
@@ -2497,9 +2535,48 @@ export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
       ctx.fillRect(0, Math.min(y50, y618), bounding.width, Math.max(2, Math.abs(y618 - y50)))
     }
 
+    const bw = bounding.width
+    const bh = bounding.height
+    const paneScopeKey = resolvePaneScopeKey(chart, indicator.paneId)
+    const paneIndicators = extractVisiblePaneIndicators(
+      chart,
+      indicator.paneId,
+      'PA_MEDIO_KEYLEVEL',
+    )
+    const legendBottomY = Math.min(
+      Math.floor(bh * 0.44),
+      estimateMainPaneLegendHeightPx(paneIndicators, bw < 560, bh) + 4,
+    )
+    const legendRightX = Math.min(
+      bw,
+      bw < 700 ? Math.round(bw * 0.75) : Math.min(bw - 84, 620),
+    )
+    const { peerRects, registerRect } = beginIndicatorPaneDraw(
+      paneScopeKey,
+      'PA_MEDIO_KEYLEVEL',
+      paneIndicators.map((i) => i.name),
+    )
+    const overlayPillRects = computeActiveHorizontalOverlayPillRects({
+      chart,
+      yAxis,
+      paneId: indicator.paneId || 'candle_pane',
+      boundingWidth: bw,
+      boundingHeight: bh,
+    })
+
     ctx.font = '700 9.5px Inter, sans-serif'
     ctx.textAlign = 'center'
-    const drawnTagRects: PaDrawnTagRect[] = []
+    const drawnTagRects: PaDrawnTagRect[] = [
+      { left: 0, right: legendRightX, top: 0, bottom: legendBottomY },
+      {
+        left: Math.max(0, bw - getChartAdjKeepOutRightPx(chart?.id)),
+        right: bw,
+        top: Math.max(0, bh - 38),
+        bottom: bh,
+      },
+      ...overlayPillRects,
+      ...peerRects,
+    ]
     // Pass 1: prioritize actionable `CHoCH` tags from newest bar backward
     for (let i = to; i >= from; i--) {
       const pt = res[i]
@@ -2507,7 +2584,9 @@ export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
       if (!pt?.tag || !pt.tag.startsWith('CHoCH') || !bar) continue
       const x = xAxis.convertToPixel(i)
       const y = yAxis.convertToPixel(bar.high) - 8
-      if (tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, y, 6, 4)) {
+      const reserved = tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, y, 6, 4)
+      if (reserved) {
+        registerRect(reserved)
         ctx.fillStyle = '#089981'
         ctx.fillText(pt.tag, x, y)
       }
@@ -2520,14 +2599,18 @@ export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
       const x = xAxis.convertToPixel(i)
       if (pt.diamond) {
         const dy = yAxis.convertToPixel(bar.low) + 14
-        if (tryReservePaTagRect(drawnTagRects, ctx, '💎', x, dy, 6.5, 4)) {
+        const reserved = tryReservePaTagRect(drawnTagRects, ctx, '💎', x, dy, 6.5, 4)
+        if (reserved) {
+          registerRect(reserved)
           ctx.fillStyle = warnCol
           ctx.fillText('💎', x, dy)
         }
       }
       if (pt.tag && !pt.tag.startsWith('CHoCH')) {
         const ty = yAxis.convertToPixel(bar.high) - 8
-        if (tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, ty, 6, 4)) {
+        const reserved = tryReservePaTagRect(drawnTagRects, ctx, pt.tag, x, ty, 6, 4)
+        if (reserved) {
+          registerRect(reserved)
           ctx.fillStyle = amberCol
           ctx.fillText(pt.tag, x, ty)
         }
@@ -2541,8 +2624,25 @@ export const paMedioKeylevelIndicator: IndicatorTemplate<MedioOverlayPt> = {
       ctx.font = '600 10px Inter, sans-serif'
       ctx.textAlign = 'right'
       ctx.fillStyle = warnCol
-      // Placed at y = 36px strictly below the top-right `Trần/TC/Sàn + Offline` DOM pill (`BUG-V32-013`)
-      ctx.fillText(msg, bounding.width - 10, 36)
+      const baseWarnY = Math.max(legendBottomY + 14, 62)
+      const minWarnY = Math.max(legendBottomY + 8, 56)
+      const maxWarnY = Math.max(minWarnY, bh - 44)
+      const warnHit = tryReservePaTagCandidates(
+        drawnTagRects,
+        ctx,
+        msg,
+        bw - 10,
+        [baseWarnY, baseWarnY + 18, baseWarnY + 36],
+        minWarnY,
+        maxWarnY,
+        6.5,
+        3,
+      )
+      const finalWarnY = warnHit ? warnHit.y : baseWarnY
+      if (warnHit) {
+        registerRect(warnHit.rect)
+      }
+      ctx.fillText(msg, bw - 10, finalWarnY)
     }
     ctx.restore()
     return false
@@ -3141,17 +3241,58 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
       return { touchLine: activeTouch, slLine: activeSl }
     })
   },
-  draw: ({ ctx, chart, indicator, xAxis, yAxis }) => {
+  draw: ({ ctx, chart, indicator, xAxis, yAxis, bounding }) => {
     const res = indicator.result
     const dataList = chart.getDataList()
     const range = chart.getVisibleRange()
     const warnCol = canvasWarnColor()
     const cyanCol = canvasCyanColor()
     const amberCol = canvasAmberColor()
+    const bw = bounding?.width ?? 800
+    const bh = bounding?.height ?? 360
+    const paneScopeKey = resolvePaneScopeKey(chart, indicator.paneId)
+    const paneIndicators = extractVisiblePaneIndicators(
+      chart,
+      indicator.paneId,
+      'PA_NUKIDA_123BO',
+    )
+    const legendBottomY = Math.min(
+      Math.floor(bh * 0.44),
+      estimateMainPaneLegendHeightPx(paneIndicators, bw < 560, bh) + 4,
+    )
+    const legendRightX = Math.min(
+      bw,
+      bw < 700 ? Math.round(bw * 0.75) : Math.min(bw - 84, 620),
+    )
+    const { peerRects, registerRect } = beginIndicatorPaneDraw(
+      paneScopeKey,
+      'PA_NUKIDA_123BO',
+      paneIndicators.map((i) => i.name),
+    )
+    const overlayPillRects = computeActiveHorizontalOverlayPillRects({
+      chart,
+      yAxis,
+      paneId: indicator.paneId || 'candle_pane',
+      boundingWidth: bw,
+      boundingHeight: bh,
+    })
+
     ctx.save()
     ctx.font = '700 10px Inter, sans-serif'
     ctx.textAlign = 'center'
-    const drawnTagRects: PaDrawnTagRect[] = []
+    const drawnTagRects: PaDrawnTagRect[] = [
+      { left: 0, right: legendRightX, top: 0, bottom: legendBottomY },
+      {
+        left: Math.max(0, bw - getChartAdjKeepOutRightPx(chart?.id)),
+        right: bw,
+        top: Math.max(0, bh - 38),
+        bottom: bh,
+      },
+      ...overlayPillRects,
+      ...peerRects,
+    ]
+    const minSafeY = Math.max(18, legendBottomY + 6)
+    const maxSafeY = Math.max(minSafeY + 12, bh - 36)
     const drawnPolylines = new Set<string>()
     const visFrom = Math.max(0, range.from)
     const visTo = Math.min(res.length - 1, range.to)
@@ -3186,39 +3327,84 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
       ]
 
       const polyKey = `${pt.boSide}:${pt.p1Idx}:${pt.p1pIdx}:${pt.p2Idx}:${pt.p3Idx}`
-      if (!drawnPolylines.has(polyKey)) {
-        drawnPolylines.add(polyKey)
-        ctx.beginPath()
-        ctx.strokeStyle = color
-        ctx.lineWidth = pt.isFingerPattern ? 2.0 : 1.4
-        pts.forEach((node, idx) => {
-          const x = xAxis.convertToPixel(node.idx)
-          const y = yAxis.convertToPixel(node.p)
-          if (idx === 0) ctx.moveTo(x, y)
-          else ctx.lineTo(x, y)
-        })
-        ctx.stroke()
+      if (drawnPolylines.has(polyKey)) {
+        continue
       }
+      drawnPolylines.add(polyKey)
+      ctx.beginPath()
+      ctx.strokeStyle = color
+      ctx.lineWidth = pt.isFingerPattern ? 2.0 : 1.4
+      pts.forEach((node, idx) => {
+        const x = xAxis.convertToPixel(node.idx)
+        const y = yAxis.convertToPixel(node.p)
+        if (idx === 0) ctx.moveTo(x, y)
+        else ctx.lineTo(x, y)
+      })
+      ctx.stroke()
 
-      // Draw `boLabel` first, then `'3'`, `'2'`, `"1'"`, `'1'` only when non-overlapping (`4px` padding)
+      // Draw `boLabel` first (nudging vertically away from Medio `💎`/`CHoCH`/`FB` peers instead of overlapping or vanishing!),
+      // followed by `'3'`, `'2'`, `"1'"`, `'1'`
       for (let k = pts.length - 1; k >= 0; k--) {
         const node = pts[k]!
         const x = xAxis.convertToPixel(node.idx)
         const rawY = yAxis.convertToPixel(node.p)
-        const textY = isLong ? rawY - 8 : rawY + 14
-        if (tryReservePaTagRect(drawnTagRects, ctx, node.lbl, x, textY, 6.5, 4)) {
+        const defaultY = isLong ? rawY - 8 : rawY + 14
+        const isPrimaryBoTag = k === pts.length - 1
+        const candidateYs = isPrimaryBoTag
+          ? [
+              defaultY,
+              isLong ? defaultY + 20 : defaultY - 20,
+              isLong ? defaultY - 20 : defaultY + 20,
+              isLong ? defaultY + 38 : defaultY - 38,
+              isLong ? defaultY - 38 : defaultY + 38,
+            ]
+          : [
+              defaultY,
+              isLong ? defaultY - 16 : defaultY + 16,
+              isLong ? defaultY + 16 : defaultY - 16,
+            ]
+        const hit = tryReservePaTagCandidates(
+          drawnTagRects,
+          ctx,
+          node.lbl,
+          x,
+          candidateYs,
+          minSafeY,
+          maxSafeY,
+          6.5,
+          4,
+        )
+        if (hit) {
+          registerRect(hit.rect)
           ctx.fillStyle = color
-          ctx.fillText(node.lbl, x, textY)
+          ctx.fillText(node.lbl, x, hit.y)
         }
       }
 
       if (pt.wickSweepPenalty) {
         const x = xAxis.convertToPixel(i)
         const rawY = yAxis.convertToPixel(bar.close)
-        const warnY = isLong ? rawY - 22 : rawY + 28
-        if (tryReservePaTagRect(drawnTagRects, ctx, '⚠ Quét Râu', x, warnY, 6.5, 4)) {
+        const defaultWarnY = isLong ? rawY - 22 : rawY + 28
+        const warnCandidates = [
+          defaultWarnY,
+          isLong ? defaultWarnY - 18 : defaultWarnY + 18,
+          isLong ? defaultWarnY + 20 : defaultWarnY - 20,
+        ]
+        const warnHit = tryReservePaTagCandidates(
+          drawnTagRects,
+          ctx,
+          '⚠ Quét Râu',
+          x,
+          warnCandidates,
+          minSafeY,
+          maxSafeY,
+          6.5,
+          4,
+        )
+        if (warnHit) {
+          registerRect(warnHit.rect)
           ctx.fillStyle = amberCol
-          ctx.fillText('⚠ Quét Râu', x, warnY)
+          ctx.fillText('⚠ Quét Râu', x, warnHit.y)
         }
       }
     }

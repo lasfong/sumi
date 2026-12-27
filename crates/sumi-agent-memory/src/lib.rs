@@ -1326,6 +1326,73 @@ impl SumiAgentMemoryStore {
         Ok(out)
     }
 
+    /// Lists sequential sections (`ORDER BY chunk_id ASC`) belonging to a single indexed document
+    /// (`doc_path`, e.g. `"agent_pack/guides/guide_01.md"`), preserving strict natural reading order
+    /// (`#000` intro -> `#001` section `1.` -> `#002` section `2.` -> `#003` section `3.`) with
+    /// zero cross-document mixing (`[DEFECT-2]`).
+    pub fn list_knowledge_chunks_for_doc(
+        &self,
+        doc_path: &str,
+        limit: usize,
+    ) -> MemoryResult<Vec<KnowledgeSearchHit>> {
+        let clean_doc = doc_path.trim();
+        if clean_doc.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capped_limit = limit.clamp(1, 32);
+        if clean_doc.starts_with("agent_pack/") {
+            let embedded = list_embedded_knowledge_chunks_for_doc(clean_doc, capped_limit);
+            if !embedded.is_empty() {
+                return Ok(embedded);
+            }
+        }
+        let conn = self.connect()?;
+        let has_chunks = sqlite_table_exists(&conn, "knowledge_chunks")?;
+        if !has_chunks {
+            return Ok(list_embedded_knowledge_chunks_for_doc(
+                clean_doc,
+                capped_limit,
+            ));
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT chunk_id, doc_path, module_tag, heading, content
+             FROM knowledge_chunks
+             WHERE doc_path = ?1
+             ORDER BY chunk_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![clean_doc, capped_limit as i64], |r| {
+            let raw_content: String = r.get(4)?;
+            let compact_line = raw_content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let truncated = truncate_chars_with_space_ellipsis(&compact_line, 240);
+            Ok(KnowledgeSearchHit {
+                chunk_id: r.get(0)?,
+                doc_path: r.get(1)?,
+                module_tag: r.get(2)?,
+                heading: r.get(3)?,
+                snippet: crate::companion_chat::clean_fts_snippet_for_markdown(&truncated),
+                bm25_score: 1.0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        if out.is_empty() && clean_doc.starts_with("agent_pack/") {
+            return Ok(list_embedded_knowledge_chunks_for_doc(
+                clean_doc,
+                capped_limit,
+            ));
+        }
+        Ok(out)
+    }
+
     /// `0-LLM` Point-in-Time (`PIT`) Cross-Session & Decision FTS5 Recall (`module = "session"`):
     /// Queries `companion_chat_messages` (`trading_date <= as_of`), `agent_decisions` (`decision_date <= as_of`),
     /// and `agent_lessons` (`resolved_date <= as_of`) using an ephemeral in-memory SQLite `FTS5`
@@ -2922,27 +2989,7 @@ pub fn view_embedded_or_learned_skill_readonly(
 /// Searches `EMBEDDED_CONSTITUTION_MD`, `EMBEDDED_TRADER_PROFILE_MD`, `EMBEDDED_GUIDE_DOCS`,
 /// `EMBEDDED_CANONICAL_SKILLS`, and `EMBEDDED_STEERING_DOCS` purely in RAM with **0-byte disk writes**.
 #[must_use]
-pub fn search_embedded_knowledge_in_memory(
-    query: &str,
-    module_filter: Option<&str>,
-    limit: usize,
-) -> Vec<KnowledgeSearchHit> {
-    let q_folded = crate::routine_scheduler::fold_vn_ascii(query);
-    let tokens: Vec<String> = q_folded
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .map(str::trim)
-        .filter(|s| s.len() >= 2)
-        .take(10)
-        .map(str::to_owned)
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let mod_filter = module_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-
+fn load_embedded_agent_pack_documents() -> Vec<(String, String, &'static str)> {
     let mut docs: Vec<(String, String, &str)> = Vec::with_capacity(28);
     docs.push((
         "agent_pack/CONSTITUTION.md".to_owned(),
@@ -2975,6 +3022,64 @@ pub fn search_embedded_knowledge_in_memory(
             body,
         ));
     }
+    docs
+}
+
+fn list_embedded_knowledge_chunks_for_doc(doc_path: &str, limit: usize) -> Vec<KnowledgeSearchHit> {
+    let cap = limit.clamp(1, 32);
+    let mut out = Vec::new();
+    for (d_path, module_tag, body) in load_embedded_agent_pack_documents() {
+        if d_path != doc_path {
+            continue;
+        }
+        for (idx, (heading, content)) in split_markdown_sections(body).into_iter().enumerate() {
+            if content.trim().is_empty() {
+                continue;
+            }
+            let compact_line = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let truncated = truncate_chars_with_space_ellipsis(&compact_line, 240);
+            out.push(KnowledgeSearchHit {
+                chunk_id: format!("{d_path}#{idx:03}"),
+                doc_path: d_path.clone(),
+                module_tag: module_tag.clone(),
+                heading,
+                snippet: crate::companion_chat::clean_fts_snippet_for_markdown(&truncated),
+                bm25_score: 1.0,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
+    out.truncate(cap);
+    out
+}
+
+pub fn search_embedded_knowledge_in_memory(
+    query: &str,
+    module_filter: Option<&str>,
+    limit: usize,
+) -> Vec<KnowledgeSearchHit> {
+    let q_folded = crate::routine_scheduler::fold_vn_ascii(query);
+    let tokens: Vec<String> = q_folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|s| s.len() >= 2)
+        .take(10)
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mod_filter = module_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let docs = load_embedded_agent_pack_documents();
 
     let mut hits = Vec::new();
     for (doc_path, module_tag, body) in docs {
@@ -3203,6 +3308,14 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
         out.push('…');
+    }
+    out
+}
+
+fn truncate_chars_with_space_ellipsis(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str(" …");
     }
     out
 }

@@ -84,6 +84,7 @@ import {
   computeSubPaneHeightBudget,
   computeSubPaneYAxisGap,
   deriveFailClosedFallbackSlotGearbox,
+  estimateMainPaneLegendHeightPx,
   filterMountablePaneIndicators,
   resolveCorporateEventPopoverGeometry,
   resolveValidMaximizedPaneId,
@@ -171,14 +172,10 @@ function resolveExtraTopLegendClearancePx(
   isMultiPane: boolean,
   candleHeightPx: number,
 ): number {
-  if (isMultiPane || candleHeightPx < 230) return 0
-  const hasMultiRowMainStudyLegend = indicators.some(
-    (i) =>
-      i.isMain &&
-      i.visible !== false &&
-      (i.name === 'SUMI_V4_PA_STRUCTURE' || i.name === 'AFC'),
-  )
-  return hasMultiRowMainStudyLegend ? 24 : 0
+  if (isMultiPane || candleHeightPx < 215) return 0
+  const legendHeightPx = estimateMainPaneLegendHeightPx(indicators, isMultiPane, candleHeightPx)
+  const capRatio = legendHeightPx >= 100 ? 0.4 : 0.36
+  return Math.min(Math.floor(candleHeightPx * capRatio), Math.max(0, legendHeightPx - 54))
 }
 
 export const KLineViewport: React.FC<KLineViewportProps> = ({
@@ -1587,14 +1584,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [theme, pane.chartStyle, pane.showCountdown, pane.interval, showHighLowPriceMarks])
 
-  const hasMultiRowMainStudyLegend =
-    !isMultiPane &&
-    pane.indicators.some(
-      (i) =>
-        i.isMain &&
-        i.visible !== false &&
-        (i.name === 'SUMI_V4_PA_STRUCTURE' || i.name === 'AFC'),
-    )
+  const effCandleHeightForLegend =
+    candlePaneAnchor.candleHeightPx > 0 ? candlePaneAnchor.candleHeightPx : 320
+  const dynamicExtraTopLegendClearancePx = resolveExtraTopLegendClearancePx(
+    pane.indicators,
+    isMultiPane,
+    effCandleHeightForLegend,
+  )
 
   // 4. React to Y-axis scale mode (Normal / % / Logarithm) & measured `candleHeightPx` gap clearance
   useEffect(() => {
@@ -1603,10 +1599,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const subPaneIsMaximized = Boolean(
       pane.maximizedPaneId && pane.maximizedPaneId !== 'candle_pane',
     )
-    const effCandleH =
-      candlePaneAnchor.candleHeightPx > 0 ? candlePaneAnchor.candleHeightPx : 320
-    const extraTopLegendClearancePx =
-      hasMultiRowMainStudyLegend && effCandleH >= 230 ? 24 : 0
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: pane.priceScale,
@@ -1618,7 +1610,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             candlePaneAnchor.candleHeightPx,
             isMultiPane,
             showHighLowPriceMarks,
-            extraTopLegendClearancePx,
+            dynamicExtraTopLegendClearancePx,
           ),
     })
   }, [
@@ -1627,7 +1619,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     candlePaneAnchor.candleHeightPx,
     isMultiPane,
     showHighLowPriceMarks,
-    hasMultiRowMainStudyLegend,
+    dynamicExtraTopLegendClearancePx,
   ])
 
   const fallbackSlotGearbox = useMemo(
@@ -1842,7 +1834,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             effEstCandleH,
             isMultiPane,
             !isMultiPane && effEstCandleH >= 340,
-            hasMultiRowMainStudyLegend && effEstCandleH >= 230 ? 24 : 0,
+            resolveExtraTopLegendClearancePx(pane.indicators, isMultiPane, effEstCandleH),
           ),
     })
 

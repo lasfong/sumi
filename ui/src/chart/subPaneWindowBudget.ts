@@ -445,10 +445,45 @@ function invertKlineYAxisGapRates(
 }
 
 /**
+ * Pure pixel-height estimator for `candle_pane`'s top-left Header + OHLCV + Main Study Legends (`[DEFECT-3]`):
+ * - `isMultiPane` (2/3/4-Grid): compact `36px` base + `16px` per visible main study (capped at `84px`).
+ * - Single-chart (`!isMultiPane`): `44px` base (`HOSE:MÃ · 1D` + `O H L C Vol`) + per visible main study:
+ *     - `SUMI_V4_PA_STRUCTURE`: `44px` when `candleHeightPx >= 230` (multi-row HUD), else `22px`
+ *     - `AFC`: `24px`
+ *     - `ICHIMOKU`: `28px`
+ *     - Every other main study (`MA`, `EMA`, `BOLL`, `VWAP`, `PA_MEDIO_KEYLEVEL`, `PA_NUKIDA_123BO`, etc.): `20px`
+ */
+export function estimateMainPaneLegendHeightPx(
+  indicators: ReadonlyArray<{ name: string; isMain?: boolean; visible?: boolean }>,
+  isMultiPane: boolean,
+  candleHeightPx: number,
+): number {
+  const visibleMain = indicators.filter(
+    (ind) => ind.isMain !== false && ind.visible !== false,
+  )
+  if (isMultiPane) {
+    return Math.min(84, 36 + visibleMain.length * 16)
+  }
+  let totalPx = 44
+  for (const ind of visibleMain) {
+    if (ind.name === 'SUMI_V4_PA_STRUCTURE') {
+      totalPx += candleHeightPx >= 230 ? 44 : 22
+    } else if (ind.name === 'AFC') {
+      totalPx += 24
+    } else if (ind.name === 'ICHIMOKU') {
+      totalPx += 28
+    } else {
+      totalPx += 20
+    }
+  }
+  return totalPx
+}
+
+/**
  * Computes pixel-safe dynamic `candle_pane` Y-axis `{ top, bottom }` gap values (algebraically inverted
  * for `klinecharts@10.1.1` `YAxisImp.calcRange`) so the highest candle wicks, `MA50` curves, and
- * `priceMark.high` callouts never overwrite the top-left 3-row header/OHLC/indicator legend
- * (`~68px` on wide/Dojo panes, `~72px` on `4-Grid` panes, `+20px` when `showHighLowPriceMarks` is enabled).
+ * `priceMark.high` callouts never overwrite the top-left multi-row header/OHLC/indicator legend
+ * across `T2/T3` split-dock (`>= 215px`), `T4` (5 rows), and `T0 + AFC` (6 rows).
  */
 export function computeCandlePaneYAxisGap(
   candleHeightPx: number,
@@ -462,12 +497,17 @@ export function computeCandlePaneYAxisGap(
       : isMultiPane
         ? 200
         : 320
-  const safeExtraTop =
-    Number.isFinite(extraTopLegendClearancePx) && extraTopLegendClearancePx > 0 && effH >= 230
+  const baseTopPx = (isMultiPane ? 72 : 68) + (showHighLowPriceMarks ? 20 : 0)
+  const rawExtraTop =
+    Number.isFinite(extraTopLegendClearancePx) && extraTopLegendClearancePx > 0 && effH >= 215
       ? extraTopLegendClearancePx
       : 0
-  const minTopClearancePx =
-    (isMultiPane ? 72 : 68) + (showHighLowPriceMarks ? 20 : 0) + safeExtraTop
+  // Allow multi-row legends (>= 5 rows, `rawExtraTop >= 46`) up to 56% on compact 215..260px split-dock panes
+  // so `topPx` always stays `>= legendHeightPx + 10px` without clipping into Row 5 / Row 6!
+  const maxTopFraction = rawExtraTop >= 46 ? 0.56 : 0.48
+  const maxAllowedTopPx =
+    rawExtraTop > 0 ? Math.max(baseTopPx, Math.round(effH * maxTopFraction)) : baseTopPx
+  const minTopClearancePx = Math.min(maxAllowedTopPx, baseTopPx + rawExtraTop)
   const minBottomClearancePx = isMultiPane ? 20 : effH < 190 ? 22 : 26
   return invertKlineYAxisGapRates(minTopClearancePx, minBottomClearancePx, effH)
 }

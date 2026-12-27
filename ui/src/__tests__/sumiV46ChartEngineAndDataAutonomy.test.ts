@@ -1998,8 +1998,10 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
         forensics: null,
       } as never,
     })
-    expect(shieldHtml).toContain('Khuyến nghị Khiên Bảo Vệ')
-    expect(shieldHtml).toContain('max-w-[210px] truncate')
+    expect(shieldHtml).toContain('title="Khuyến nghị Khiên Bảo Vệ"')
+    expect(shieldHtml).toContain('>Khuyến nghị Khiên</div>')
+    expect(shieldHtml).toContain('max-w-[136px] 2xl:max-w-[280px] truncate')
+    expect(shieldHtml).not.toContain('xl:max-w-[300px]')
 
     // 6. `SymbolSearchModal` 12-char warrant truncation & `SumiAgentDrawer` 7 deterministic guide cards
     const symModalSrc = fs.readFileSync(
@@ -2017,5 +2019,348 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     expect(
       drawerSrc.split('sendPrompt(card.label, { forceDeterministicGuide: true })').length - 1,
     ).toBe(2)
+  })
+
+  it('Group K — [DEFECT-1,3,4,5]: estimateMainPaneLegendHeightPx dynamic top gap (T2/T3 236px, T4 5-row, T0+AFC 6-row), evenodd legend clip, and paneDrawCollisionRegistry cross-indicator de-overlap (PA_STRUCTURE × AFC & Medio 💎 × Nukida 123BO)', async () => {
+    const {
+      computeCandlePaneYAxisGap,
+      estimateMainPaneLegendHeightPx,
+      evaluateKlineYAxisGapClearancePx,
+    } = await import('../chart/subPaneWindowBudget')
+    const {
+      beginIndicatorPaneDraw,
+      clearPaneDrawCollisionRegistry,
+      paneDrawRectsOverlap,
+    } = await import('../chart/indicators/paneDrawCollisionRegistry')
+    const { afcIndicator, clearAfcForecastCache, seedAfcForecastCache } = await import(
+      '../chart/indicators/customIndicators'
+    )
+    const { paMedioKeylevelIndicator, paNukida123BoIndicator } = await import(
+      '../chart/indicators/qmvPaUnifiedIndicators'
+    )
+    const { createSumiV4PaStructureCtxProxy, wrapIndicatorPresentationAdapter } = await import(
+      '../chart/indicators/registerAll'
+    )
+
+    // 1. [DEFECT-3] `estimateMainPaneLegendHeightPx` & `computeCandlePaneYAxisGap` across T2/T3 (`236px`), T4 (5 rows), and T0+AFC (6 rows)
+    const t2Specs = [{ name: 'ICHIMOKU', isMain: true, visible: true }]
+    const t2LegendH = estimateMainPaneLegendHeightPx(t2Specs, false, 236)
+    expect(t2LegendH).toBe(72)
+    const t2Extra = Math.min(Math.floor(236 * 0.36), Math.max(0, t2LegendH - 54))
+    const t2Gap236 = computeCandlePaneYAxisGap(236, false, false, t2Extra)
+    expect(evaluateKlineYAxisGapClearancePx(t2Gap236, 236).topPx).toBeGreaterThanOrEqual(
+      t2LegendH + 10,
+    )
+
+    const t4Specs = [
+      { name: 'VWAP', isMain: true, visible: true },
+      { name: 'PA_MEDIO_KEYLEVEL', isMain: true, visible: true },
+      { name: 'PA_NUKIDA_123BO', isMain: true, visible: true },
+    ]
+    const t4LegendH = estimateMainPaneLegendHeightPx(t4Specs, false, 236)
+    expect(t4LegendH).toBe(104)
+    const t4Extra236 = Math.min(Math.floor(236 * 0.4), Math.max(0, t4LegendH - 54))
+    const t4Gap236 = computeCandlePaneYAxisGap(236, false, false, t4Extra236)
+    expect(evaluateKlineYAxisGapClearancePx(t4Gap236, 236).topPx).toBeGreaterThanOrEqual(
+      t4LegendH + 10,
+    )
+    const t4Extra455 = Math.min(Math.floor(455 * 0.4), Math.max(0, t4LegendH - 54))
+    const t4Gap455 = computeCandlePaneYAxisGap(455, false, true, t4Extra455)
+    expect(evaluateKlineYAxisGapClearancePx(t4Gap455, 455).topPx).toBeGreaterThanOrEqual(
+      t4LegendH + 24,
+    )
+
+    const t0AfcSpecs = [
+      { name: 'SUMI_V4_PA_STRUCTURE', isMain: true, visible: true },
+      { name: 'AFC', isMain: true, visible: true },
+    ]
+    const t0AfcLegendH = estimateMainPaneLegendHeightPx(t0AfcSpecs, false, 378)
+    expect(t0AfcLegendH).toBe(112)
+    const t0AfcExtra378 = Math.min(Math.floor(378 * 0.4), Math.max(0, t0AfcLegendH - 54))
+    const t0AfcGap378 = computeCandlePaneYAxisGap(378, false, true, t0AfcExtra378)
+    expect(evaluateKlineYAxisGapClearancePx(t0AfcGap378, 378).topPx).toBeGreaterThanOrEqual(
+      t0AfcLegendH + 24,
+    )
+
+    // Multi-pane 4-Grid cap (`<= 84px`)
+    expect(estimateMainPaneLegendHeightPx([...t4Specs, ...t0AfcSpecs], true, 220)).toBe(84)
+
+    // Verify `SUMI_V4_PA_STRUCTURE` wrapper applies Canvas2D `evenodd` clip excluding top-left legend box
+    const clipCalls: Array<string> = []
+    const rectCalls: Array<[number, number, number, number]> = []
+    const wrappedPa = wrapIndicatorPresentationAdapter({
+      name: 'SUMI_V4_PA_STRUCTURE',
+      series: 'price',
+      calc: () => [],
+      draw: () => false,
+    })
+    wrappedPa.draw!({
+      ctx: {
+        save: () => clipCalls.push('save'),
+        restore: () => clipCalls.push('restore'),
+        beginPath: () => clipCalls.push('beginPath'),
+        rect: (x: number, y: number, w: number, h: number) => rectCalls.push([x, y, w, h]),
+        clip: (rule?: string) => clipCalls.push(`clip:${rule ?? 'nonzero'}`),
+      } as unknown as CanvasRenderingContext2D,
+      chart: {
+        id: 'chart_clip_test',
+        getIndicators: () => [
+          { name: 'SUMI_V4_PA_STRUCTURE', visible: true },
+          { name: 'AFC', visible: true },
+        ],
+        getOverlays: () => [],
+      } as never,
+      indicator: { paneId: 'candle_pane', visible: true } as never,
+      bounding: { width: 880, height: 380, left: 0, right: 880, top: 0, bottom: 380 },
+      xAxis: {} as never,
+      yAxis: { convertToPixel: () => 180 } as never,
+    })
+    expect(clipCalls).toContain('clip:evenodd')
+    expect(rectCalls).toHaveLength(2)
+    expect(rectCalls[1]?.[3]).toBeGreaterThanOrEqual(120) // Dynamic 6-row legend exclusion height
+
+    // 2. [DEFECT-4] Cross-Indicator Collision Registry: `SUMI_V4_PA_STRUCTURE` (`POC 60d`) × `AFC` (`T+10` pill)
+    clearPaneDrawCollisionRegistry()
+    clearAfcForecastCache()
+    const sharedChart = {
+      id: 'chart_cross_pa_afc',
+      getDataList: () => [
+        {
+          timestamp: Date.parse('2026-12-25T07:45:00Z'),
+          open: 46_000,
+          high: 48_000,
+          low: 45_500,
+          close: 47_100,
+        },
+      ],
+      getPeriod: () => ({ type: 'day', span: 1 }),
+      getSymbol: () => ({ ticker: 'HOSE:FPT', pricePrecision: 0 }),
+      getVisibleRange: () => ({ from: 0, to: 1 }),
+      getIndicators: () => [
+        { name: 'SUMI_V4_PA_STRUCTURE', visible: true },
+        { name: 'AFC', visible: true },
+      ],
+      getOverlays: () => [],
+    }
+
+    // Step A: `SUMI_V4_PA_STRUCTURE` draws `POC 60d 47,701` right at `y = 200` (`x = 580..680`)
+    const paSession = beginIndicatorPaneDraw('chart_cross_pa_afc:candle_pane', 'SUMI_V4_PA_STRUCTURE', [
+      'SUMI_V4_PA_STRUCTURE',
+      'AFC',
+    ])
+    const paCtx = createSumiV4PaStructureCtxProxy(
+      {
+        textAlign: 'right',
+        measureText: (s: string) => ({ width: s.length * 6.2 }),
+        fillText: () => {},
+      } as unknown as CanvasRenderingContext2D,
+      [],
+      false,
+      880,
+      380,
+      126,
+      paSession.registerRect,
+    )
+    paCtx.fillText('POC 60d 47,701', 690, 200)
+
+    // Step B: `AFC` draws with `endPt.p50 = 200` (`bx = 626`) -> MUST dodge `POC 60d` (`0` overlap) & register its own rect!
+    const asOfTs = Date.parse('2026-12-25T07:45:00Z')
+    seedAfcForecastCache('HOSE:FPT', '1D', asOfTs, 10, 100, true, {
+      ticker: 'HOSE:FPT',
+      exchange: 'HOSE',
+      symbol: 'FPT',
+      venue: 'HOSE',
+      interval: '1D',
+      supportedInterval: true,
+      replayLocked: false,
+      asOfTimestampMs: asOfTs,
+      asOfDate: '2026-12-25',
+      anchorClose: 47_100,
+      horizon: 10,
+      topK: 100,
+      weightProfile: 'MarketAware',
+      queryLatencyUs: 100,
+      statusMessage: null,
+      forecast: {
+        steps: [
+          {
+            step: 10,
+            projectedTimestampMs: asOfTs + 10 * 86_400_000,
+            p10: 44_000,
+            p25: 45_500,
+            p50: 46_900,
+            p75: 48_500,
+            p90: 50_000,
+            p10RetPct: -6.5,
+            p25RetPct: -3.4,
+            p50RetPct: -0.42,
+            p75RetPct: 2.9,
+            p90RetPct: 6.1,
+            cumulativeFloor: 40_000,
+            cumulativeCeiling: 55_000,
+          },
+        ],
+        winRatePct: 44,
+        probGainGt3Pct: 28,
+        probTailDrop6Pct: 30,
+        skewRatio: 0.8,
+        expectedReturnP50Pct: -0.42,
+        expectedReturnMeanPct: -0.3,
+        queryYz20Vol: 0.02,
+        pitCandidateCount: 140,
+        fastCandidateCount: 100,
+        topAnalogs: [],
+      },
+    })
+    const afcRoundRects: Array<{ x: number; y: number; w: number; h: number }> = []
+    afcIndicator.draw!({
+      ctx: {
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        closePath: () => {},
+        fill: () => {},
+        stroke: () => {},
+        setLineDash: () => {},
+        arc: () => {},
+        roundRect: (x: number, y: number, w: number, h: number) => {
+          afcRoundRects.push({ x, y, w, h })
+        },
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: () => {},
+        font: '',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        textBaseline: 'middle',
+      } as unknown as CanvasRenderingContext2D,
+      chart: sharedChart as never,
+      indicator: { visible: true, paneId: 'candle_pane', calcParams: [10, 100, 1], styles: null } as never,
+      bounding: { width: 880, height: 380, left: 0, right: 880, top: 0, bottom: 380 },
+      xAxis: { convertToPixel: (idx: number) => 560 + idx * 6 } as never,
+      yAxis: { convertToPixel: () => 200 } as never,
+    })
+    expect(afcRoundRects).toHaveLength(1)
+    const afcRect = {
+      left: afcRoundRects[0]!.x,
+      right: afcRoundRects[0]!.x + afcRoundRects[0]!.w,
+      top: afcRoundRects[0]!.y,
+      bottom: afcRoundRects[0]!.y + afcRoundRects[0]!.h,
+    }
+    const pocPeer = beginIndicatorPaneDraw('chart_cross_pa_afc:candle_pane', 'INSPECTOR', [
+      'SUMI_V4_PA_STRUCTURE',
+      'AFC',
+      'INSPECTOR',
+    ]).peerRects
+    const pocRect = pocPeer.find((r) => Math.abs((r.top + r.bottom) / 2 - 200) < 1)!
+    expect(pocRect).toBeDefined()
+    expect(paneDrawRectsOverlap(afcRect, pocRect, 0)).toBe(false)
+
+    // Step C: Toggling off `SUMI_V4_PA_STRUCTURE` purges its stale rects immediately
+    const afterHidePa = beginIndicatorPaneDraw('chart_cross_pa_afc:candle_pane', 'AFC', ['AFC'])
+    expect(afterHidePa.peerRects).toHaveLength(0)
+
+    // 3. [DEFECT-5] `PA_MEDIO_KEYLEVEL` (`💎` & `⚠ Medio TH4` below 5-row T4 legend) × `PA_NUKIDA_123BO` (`123BO ↓` shifts cleanly)
+    const t4Chart = {
+      id: 'chart_t4_medio_nukida',
+      getDataList: () =>
+        Array.from({ length: 10 }, (_, idx) => ({
+          timestamp: 1_766_000_000_000 + idx * 86_400_000,
+          open: 46_000,
+          high: 47_500,
+          low: 45_000,
+          close: 45_000, // `close === low` so Medio `💎` (`yLow + 14`) & Nukida `123BO ↓` (`yClose + 14`) target the exact same Y!
+        })),
+      getVisibleRange: () => ({ from: 0, to: 9 }),
+      getIndicators: () => [
+        { name: 'VWAP', visible: true },
+        { name: 'PA_MEDIO_KEYLEVEL', visible: true },
+        { name: 'PA_NUKIDA_123BO', visible: true },
+      ],
+      getOverlays: () => [],
+    }
+    const medioTexts: Array<{ text: string; x: number; y: number }> = []
+    paMedioKeylevelIndicator.draw!({
+      ctx: {
+        save: () => {},
+        restore: () => {},
+        fillRect: () => {},
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: (text: string, x: number, y: number) => medioTexts.push({ text, x, y }),
+        font: '',
+        textAlign: 'center',
+        fillStyle: '',
+      } as unknown as CanvasRenderingContext2D,
+      chart: t4Chart as never,
+      indicator: {
+        paneId: 'candle_pane',
+        result: Array.from({ length: 10 }, (_, idx) => ({
+          diamond: idx === 9,
+          paradox: idx === 9,
+        })),
+      } as never,
+      xAxis: { convertToPixel: (i: number) => 200 + i * 28 } as never,
+      yAxis: { convertToPixel: () => 250 } as never,
+      bounding: { width: 832, height: 420, left: 0, right: 832, top: 0, bottom: 420 },
+    })
+    const diamondDraw = medioTexts.find((m) => m.text === '💎')!
+    const medioWarnDraw = medioTexts.find((m) => m.text.startsWith('⚠ Medio TH4'))!
+    expect(diamondDraw).toBeDefined()
+    expect(medioWarnDraw).toBeDefined()
+    // `⚠ Medio TH4` moved strictly below 5-row T4 legend (`> 108px`, NEVER at `y = 36` on Row 3 `VWAP`!)
+    expect(medioWarnDraw.y).toBeGreaterThanOrEqual(118)
+
+    const nukidaTexts: Array<{ text: string; x: number; y: number }> = []
+    paNukida123BoIndicator.draw!({
+      ctx: {
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        stroke: () => {},
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: (text: string, x: number, y: number) => nukidaTexts.push({ text, x, y }),
+        font: '',
+        textAlign: 'center',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+      } as unknown as CanvasRenderingContext2D,
+      chart: t4Chart as never,
+      indicator: {
+        paneId: 'candle_pane',
+        result: Array.from({ length: 10 }, (_, idx) =>
+          idx >= 8
+            ? {
+                boSide: 'SHORT',
+                p1Idx: 1,
+                p1Price: 47_200,
+                p1pIdx: 3,
+                p1pPrice: 45_600,
+                p2Idx: 5,
+                p2Price: 46_800,
+                p3Idx: 7,
+                p3Price: 46_200,
+                roomToOppR: 1.5,
+                winProb: 82,
+              }
+            : {},
+        ),
+      } as never,
+      xAxis: { convertToPixel: (i: number) => 200 + i * 28 } as never,
+      yAxis: { convertToPixel: () => 250 } as never,
+      bounding: { width: 832, height: 420, left: 0, right: 832, top: 0, bottom: 420 },
+    })
+    const boDraw = nukidaTexts.find((t) => t.text.startsWith('123BO ↓'))!
+    expect(boDraw).toBeDefined()
+    // `123BO ↓` shifted cleanly away from Medio `💎` (`|Δy| >= 18px`, `0` overlap) and rendered only ONCE for the pattern!
+    expect(Math.abs(boDraw.y - diamondDraw.y)).toBeGreaterThanOrEqual(18)
+    expect(nukidaTexts.filter((t) => t.text.startsWith('123BO ↓'))).toHaveLength(1)
+
+    clearPaneDrawCollisionRegistry()
+    clearAfcForecastCache()
   })
 })

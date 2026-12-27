@@ -13,6 +13,12 @@ import { YUMEKO_REAL_INDICATORS } from './qmvRealIndicators'
 import { SUMI_V4_SIGNATURE_INDICATORS } from './sumiV4SignatureIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
 import {
+  beginIndicatorPaneDraw,
+  extractVisiblePaneIndicators,
+  resolvePaneScopeKey,
+} from './paneDrawCollisionRegistry'
+import { estimateMainPaneLegendHeightPx } from '../subPaneWindowBudget'
+import {
   computeActiveHorizontalOverlayPillRects,
   getChartAdjKeepOutRightPx,
   type CanvasKeepOutRect,
@@ -119,9 +125,13 @@ export function createSumiV4PaStructureCtxProxy(
   suppressCompactRightRulerBox: boolean,
   boundingWidth: number,
   paneHeight = 360,
+  minCandidateY = 76,
+  registerRect?: (rect: CanvasKeepOutRect) => void,
 ): CanvasRenderingContext2D {
   const drawnRects: CanvasKeepOutRect[] = []
   const effPaneHeight = Number.isFinite(paneHeight) && paneHeight > 0 ? paneHeight : 360
+  const effMinCandidateY =
+    Number.isFinite(minCandidateY) && minCandidateY > 16 ? minCandidateY : 76
   return new Proxy(ctx, {
     get(target, prop) {
       if (prop === 'fillRect' && suppressCompactRightRulerBox) {
@@ -155,6 +165,22 @@ export function createSumiV4PaStructureCtxProxy(
                 ? x + estW / 2
                 : x + estW
 
+          // Keep `M2 / M3` text centered inside its already-painted `drawRoundedPill` box while registering its rect
+          if (str.startsWith('M2 ·') || str.startsWith('M3 ·')) {
+            const pillRect: CanvasKeepOutRect = {
+              left: left - 6,
+              right: right + 6,
+              top: y - 9,
+              bottom: y + 9,
+            }
+            drawnRects.push(pillRect)
+            registerRect?.(pillRect)
+            if (typeof maxWidth === 'number') {
+              return target.fillText(str, x, y, maxWidth)
+            }
+            return target.fillText(str, x, y)
+          }
+
           const collidesAtY = (candY: number): boolean => {
             const top = candY - 8
             const bottom = candY + 8
@@ -169,10 +195,9 @@ export function createSumiV4PaStructureCtxProxy(
 
           let drawY: number | null = !collidesAtY(y) ? y : null
           if (drawY === null && effPaneHeight > 104) {
-            const minCandidateY = 76
-            const maxCandidateY = effPaneHeight - 28
-            for (const candY of [y - 16, y + 16, y - 30, y + 30]) {
-              if (candY < minCandidateY || candY > maxCandidateY) continue
+            const maxCandidateY = Math.max(effMinCandidateY, effPaneHeight - 28)
+            for (const candY of [y - 16, y + 16, y - 30, y + 30, y - 44, y + 44]) {
+              if (candY < effMinCandidateY || candY > maxCandidateY) continue
               if (!collidesAtY(candY)) {
                 drawY = candY
                 break
@@ -182,12 +207,14 @@ export function createSumiV4PaStructureCtxProxy(
           if (drawY === null) {
             return undefined
           }
-          drawnRects.push({
+          const finalRect: CanvasKeepOutRect = {
             left,
             right,
             top: drawY - 8,
             bottom: drawY + 8,
-          })
+          }
+          drawnRects.push(finalRect)
+          registerRect?.(finalRect)
           if (typeof maxWidth === 'number') {
             return target.fillText(str, x, drawY, maxWidth)
           }
@@ -368,6 +395,32 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
         const bw = params.bounding.width
         const bh = params.bounding.height
         const isCompactMain = bw < 700 || bh < 240
+        const paneScopeKey = resolvePaneScopeKey(params.chart, params.indicator.paneId)
+        const paneIndicators = extractVisiblePaneIndicators(
+          params.chart,
+          params.indicator.paneId,
+          'SUMI_V4_PA_STRUCTURE',
+        )
+        const rawLegendH = estimateMainPaneLegendHeightPx(paneIndicators, bw < 560, bh)
+        const hasVisibleAfc = !isCompactMain && paneIndicators.some((i) => i.name === 'AFC')
+        const legendBottomY =
+          bw < 700
+            ? 68
+            : isCompactMain
+              ? 62
+              : Math.min(
+                  Math.floor(bh * 0.44),
+                  Math.max(76, rawLegendH + (hasVisibleAfc ? 14 : 4)),
+                )
+        const legendRightX = Math.min(
+          bw,
+          bw < 700 ? Math.round(bw * 0.75) : Math.min(bw - 84, hasVisibleAfc ? 740 : 650),
+        )
+        const { peerRects, registerRect } = beginIndicatorPaneDraw(
+          paneScopeKey,
+          'SUMI_V4_PA_STRUCTURE',
+          paneIndicators.map((i) => i.name),
+        )
         const pillRects = computeActiveHorizontalOverlayPillRects({
           chart: params.chart,
           yAxis: params.yAxis,
@@ -376,12 +429,12 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           boundingHeight: bh,
         })
         const keepOutRects: CanvasKeepOutRect[] = [
-          // Top-left 3-row ticker/OHLC/indicator title keep-out zone
+          // Dynamic top-left multi-row ticker/OHLC/study legend keep-out zone
           {
             left: 0,
-            right: Math.min(bw, bw < 700 ? bw * 0.72 : 365),
+            right: legendRightX,
             top: 0,
-            bottom: bw < 700 ? 68 : isCompactMain ? 62 : 76,
+            bottom: legendBottomY,
           },
           // Bottom-right `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` bar keep-out zone
           {
@@ -391,6 +444,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
             bottom: bh,
           },
           ...pillRects,
+          ...peerRects,
         ]
         const proxiedPaCtx = createSumiV4PaStructureCtxProxy(
           params.ctx,
@@ -398,11 +452,38 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           isCompactMain && pillRects.length > 0,
           bw,
           bh,
+          legendBottomY + 8,
+          registerRect,
         )
-        return origDraw({
-          ...params,
-          ctx: proxiedPaCtx,
-        })
+        // Exclude `(0, 0, legendRightX, legendBottomY)` via Canvas2D `evenodd` clip so historical
+        // `Flip-Zone` horizontal segments (`#0EA5E9`), `VP60` rays/shelves, and `SMA50` curves never cut
+        // through wrapped multi-row study legends (legends render on KLineChart's separate Tooltip layer).
+        const rawCtx = params.ctx
+        const canClip =
+          bw > 0 &&
+          bh > 0 &&
+          typeof rawCtx.save === 'function' &&
+          typeof rawCtx.restore === 'function' &&
+          typeof rawCtx.beginPath === 'function' &&
+          typeof rawCtx.rect === 'function' &&
+          typeof rawCtx.clip === 'function'
+        if (canClip) {
+          rawCtx.save()
+          rawCtx.beginPath()
+          rawCtx.rect(0, 0, bw, bh)
+          rawCtx.rect(0, 0, Math.min(bw, legendRightX), Math.min(bh, legendBottomY))
+          rawCtx.clip('evenodd')
+        }
+        try {
+          return origDraw({
+            ...params,
+            ctx: proxiedPaCtx,
+          })
+        } finally {
+          if (canClip) {
+            rawCtx.restore()
+          }
+        }
       }
       return origDraw(params)
     },
