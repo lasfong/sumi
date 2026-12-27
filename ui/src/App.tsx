@@ -255,12 +255,12 @@ export const App: React.FC = () => {
     }
   }, [activeWatchlistTickersKey, dataStatus?.offlineMode, applyLiveQuote])
 
-  // 2b. Background Watchlist Alerts, Routine Reminder Dispatcher & Autonomous Post-ATC EOD/Backup Settle (+3.5s startup & 60s heartbeat)
+  // 2b. Background Watchlist Alerts, Routine Reminder Dispatcher & Autonomous Post-ATC EOD/Backup Settle (+1.2s startup & 60s heartbeat)
   useEffect(() => {
     if (!api.isTauriRuntime()) return
     const startupSettleTimer = window.setTimeout(() => {
       void useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('startup')
-    }, 3_500)
+    }, 1_200)
     const timer = window.setInterval(() => {
       const st = useWorkspaceStore.getState()
       if (st.replay?.active) return

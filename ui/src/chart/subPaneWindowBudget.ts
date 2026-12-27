@@ -385,15 +385,40 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
   return { extendData, signature }
 }
 
+function invertKlineYAxisGapRates(
+  minTopClearancePx: number,
+  minBottomClearancePx: number,
+  effH: number,
+): { top: number; bottom: number } {
+  const safeH = Math.max(40, effH)
+  let ft = Math.max(0.08, minTopClearancePx / safeH)
+  let fb = Math.max(0.06, minBottomClearancePx / safeH)
+  const maxCombinedFraction = 0.66
+  if (ft + fb > maxCombinedFraction) {
+    const scale = maxCombinedFraction / (ft + fb)
+    ft *= scale
+    fb *= scale
+  }
+  // In `klinecharts@10.1.1` (`YAxisImp.calcRange`), `realTo += realRange * topRate` and
+  // `realFrom -= realRange * bottomRate`, so actual screen fraction is `topRate / (1 + topRate + bottomRate)`.
+  // Inverting algebraically gives `topRate = ft / (1 - ft - fb)` and `bottomRate = fb / (1 - ft - fb)`.
+  const denom = Math.max(0.32, 1 - ft - fb)
+  return {
+    top: Math.round((ft / denom) * 1000) / 1000,
+    bottom: Math.round((fb / denom) * 1000) / 1000,
+  }
+}
+
 /**
- * Computes pixel-safe dynamic `candle_pane` Y-axis `{ top, bottom }` gap ratios so the highest
- * candle wicks & SMA curves never overwrite the top-left 3-row header/OHLC/indicator legend
- * (`~64px` on wide panes, `~72px` on narrow `4-Grid` panes where OHLC wraps to 2 lines),
- * even on compact `150..220px` `Lab` / `Split-Dock` / `4-Grid` viewports.
+ * Computes pixel-safe dynamic `candle_pane` Y-axis `{ top, bottom }` gap rates (algebraically inverted
+ * for `klinecharts@10.1.1` `YAxisImp.calcRange`) so the highest candle wicks, `MA50` curves, and
+ * `priceMark.high` callouts never overwrite the top-left 3-row header/OHLC/indicator legend
+ * (`~68px` on wide panes, `~74px` on `4-Grid` panes, `+20px` when `showHighLowPriceMarks` is enabled).
  */
 export function computeCandlePaneYAxisGap(
   candleHeightPx: number,
   isMultiPane: boolean,
+  showHighLowPriceMarks = false,
 ): { top: number; bottom: number } {
   const effH =
     Number.isFinite(candleHeightPx) && candleHeightPx > 0
@@ -401,12 +426,22 @@ export function computeCandlePaneYAxisGap(
       : isMultiPane
         ? 200
         : 320
-  const minTopClearancePx = isMultiPane ? 72 : 66
+  const minTopClearancePx = (isMultiPane ? 74 : 68) + (showHighLowPriceMarks ? 20 : 0)
   const minBottomClearancePx = isMultiPane ? 24 : 26
-  const top = Math.min(0.43, Math.max(0.28, Math.round((minTopClearancePx / effH) * 1000) / 1000))
-  const bottom = Math.min(
-    0.2,
-    Math.max(0.14, Math.round((minBottomClearancePx / effH) * 1000) / 1000),
-  )
-  return { top, bottom }
+  return invertKlineYAxisGapRates(minTopClearancePx, minBottomClearancePx, effH)
+}
+
+/**
+ * Computes pixel-safe dynamic sub-pane Y-axis `{ top, bottom }` gap rates so oscillator curves
+ * (`VOL`, `SUMI_V4_FLOW_PULSE`, `Cáo-Sói-Thỏ`) stay strictly below the `24px` sub-pane title row
+ * and `SUMI_V4_FLOW_PULSE`'s Row-2 HUD pill (`42px`).
+ */
+export function computeSubPaneYAxisGap(
+  subPaneHeightPx: number,
+  isFlowPulse: boolean,
+): { top: number; bottom: number } {
+  const effH =
+    Number.isFinite(subPaneHeightPx) && subPaneHeightPx > 0 ? Math.max(48, subPaneHeightPx) : 84
+  const minTopClearancePx = isFlowPulse && effH >= 64 ? 42 : 28
+  return invertKlineYAxisGapRates(minTopClearancePx, 8, effH)
 }

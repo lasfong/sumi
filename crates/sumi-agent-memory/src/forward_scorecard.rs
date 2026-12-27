@@ -290,6 +290,91 @@ impl SumiAgentMemoryStore {
         let effective_ymd = format_ms_ymd(last_vni_bar.timestamp);
         let effective_cut_ms = end_of_day_ms(&effective_ymd).unwrap_or(last_vni_bar.timestamp);
         let vni_day = last_vni_bar.timestamp.div_euclid(86_400_000);
+
+        // Fast idempotent short-circuit (`< 8ms`): if the daily batch for `(mode_clean, effective_ymd)`
+        // was already sealed into `forward_shadow_scorecard`, settle any matured `T+3/T+10/T+20` outcomes
+        // and return the sealed receipt immediately without re-scanning 1,600+ symbols!
+        let existing_batch_summary = {
+            let mut summary_opt = None;
+            if let Ok(conn) = self.connect()
+                && let Ok(mut stmt) = conn.prepare(
+                    "SELECT source_actor, verdict_kind, nine_ball_ceiling, guard_change_alert
+                     FROM forward_shadow_scorecard
+                     WHERE seal_mode = ?1
+                       AND seal_date = ?2
+                       AND source_actor IN ('sumi_scanner_top', 'cand_k_armed_t1')",
+                )
+                && let Ok(rows) = stmt.query_map(params![mode_clean, &effective_ymd], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+            {
+                let mut existing_total = 0usize;
+                let mut existing_act = 0usize;
+                let mut existing_wait = 0usize;
+                let mut existing_veto = 0usize;
+                let mut existing_cand_k = 0usize;
+                let mut existing_ceiling = String::from("2/3");
+                let mut existing_guard = false;
+                for item in rows.flatten() {
+                    if existing_total == 0 {
+                        existing_ceiling = item.2;
+                        existing_guard = item.3 != 0;
+                    }
+                    existing_total += 1;
+                    if item.0 == "cand_k_armed_t1" {
+                        existing_cand_k += 1;
+                    }
+                    match item.1.as_str() {
+                        "ACTIONABLE_LONG" => existing_act += 1,
+                        "WAIT_LIMIT" => existing_wait += 1,
+                        "HARD_VETO" => existing_veto += 1,
+                        _ => {}
+                    }
+                }
+                if existing_total > 0 {
+                    summary_opt = Some((
+                        existing_total,
+                        existing_act,
+                        existing_wait,
+                        existing_veto,
+                        existing_cand_k,
+                        existing_ceiling,
+                        existing_guard,
+                    ));
+                }
+            }
+            summary_opt
+        };
+        if let Some((
+            existing_total,
+            existing_act,
+            existing_wait,
+            existing_veto,
+            existing_cand_k,
+            existing_ceiling,
+            existing_guard,
+        )) = existing_batch_summary
+        {
+            let newly_settled = self.settle_forward_shadow_outcomes(market_store, mode_clean)?;
+            return Ok(SealBatchReceiptDto {
+                seal_mode: mode_clean.to_owned(),
+                as_of_date: effective_ymd,
+                nine_ball_ceiling: existing_ceiling,
+                guard_change_alert: existing_guard,
+                sealed_actionable: existing_act,
+                sealed_wait_limit: existing_wait,
+                sealed_hard_veto: existing_veto,
+                newly_settled_entries: newly_settled,
+                pit_universe_scanned: existing_total,
+                cand_k_armed_sealed: existing_cand_k,
+            });
+        }
+
         let vni_candles: Vec<Candle> = vni_bars
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
@@ -306,6 +391,18 @@ impl SumiAgentMemoryStore {
             matched_vni_date: bool,
             candles: Vec<Candle>,
         }
+
+        let min_batch_ts_ms = effective_cut_ms.saturating_sub(560 * 86_400_000);
+        let mut splits_batch = market_store
+            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, Some(effective_cut_ms))
+            .unwrap_or_default();
+        let mut unadj_batch = market_store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                Some(effective_cut_ms),
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default();
 
         let mut loaded: Vec<LoadedSym> = Vec::new();
         let all_syms = market_store
@@ -326,33 +423,46 @@ impl SumiAgentMemoryStore {
             let Ok(key) = SymbolKey::parse(&s.ticker) else {
                 continue;
             };
+            let tk_key = key.ticker();
             let sym_qmode = BarQueryMode::Forward {
                 before_ms: effective_cut_ms.saturating_add(1),
             };
-            let Ok(page) = market_store.query_bars(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                sym_qmode,
-                280,
-            ) else {
-                continue;
-            };
-            if page.bars.len() < 60 {
-                continue;
-            }
-            let last_sym_day = page.bars.last().unwrap().timestamp.div_euclid(86_400_000);
-            let matched_vni_date = last_sym_day == vni_day;
-            let raw_bars = market_store
-                .query_bars(
-                    &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+            let mut split_bars = match splits_batch.remove(&tk_key) {
+                Some(b) if b.len() >= 60 => b,
+                _ => match market_store.query_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
                     sym_qmode,
                     280,
-                )
-                .map(|p| p.bars)
-                .unwrap_or_default();
+                ) {
+                    Ok(p) => p.bars,
+                    Err(_) => continue,
+                },
+            };
+            if split_bars.len() < 60 {
+                continue;
+            }
+            if split_bars.len() > 280 {
+                split_bars.drain(0..(split_bars.len() - 280));
+            }
+            let last_sym_day = split_bars.last().unwrap().timestamp.div_euclid(86_400_000);
+            let matched_vni_date = last_sym_day == vni_day;
+            let mut raw_bars = unadj_batch.remove(&tk_key).unwrap_or_else(|| {
+                market_store
+                    .query_bars(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                        sym_qmode,
+                        280,
+                    )
+                    .map(|p| p.bars)
+                    .unwrap_or_default()
+            });
+            if raw_bars.len() > 280 {
+                raw_bars.drain(0..(raw_bars.len() - 280));
+            }
             let raw_px = raw_bars
                 .last()
                 .map(|b| b.close)
-                .or_else(|| page.bars.last().map(|b| b.close));
+                .or_else(|| split_bars.last().map(|b| b.close));
             let raw_candles: Vec<Candle> = raw_bars
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
@@ -380,8 +490,7 @@ impl SumiAgentMemoryStore {
                 raw_px,
                 raw_candles,
                 matched_vni_date,
-                candles: page
-                    .bars
+                candles: split_bars
                     .iter()
                     .map(|b| b.to_core_candle(Interval::D1))
                     .collect(),

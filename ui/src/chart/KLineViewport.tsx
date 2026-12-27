@@ -82,6 +82,7 @@ import {
   buildPaneIndicatorExtendDataAndSignature,
   computeCandlePaneYAxisGap,
   computeSubPaneHeightBudget,
+  computeSubPaneYAxisGap,
   deriveFailClosedFallbackSlotGearbox,
   filterMountablePaneIndicators,
   resolveValidMaximizedPaneId,
@@ -651,10 +652,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const chart = chartRef.current
     if (!chart) return
     const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
+    const showHl = !isMultiPane && curRootH >= 340
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane),
+      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane, showHl),
     })
     chart.setBarSpace(8)
     chart.scrollToRealTime(200)
@@ -665,10 +667,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const chart = chartRef.current
     if (!chart) return
     const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
+    const showHl = !isMultiPane && curRootH >= 340
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane),
+      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane, showHl),
     })
     chart.resize()
   }, [isMultiPane])
@@ -818,7 +821,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       initialStore.quotesMap[initialPane.ticker.toUpperCase()]?.pricePrecision,
     )
 
-    const initialShowHighLowMarks = !isMultiPane && (el.clientHeight || 480) >= 340
+    const initH = el.clientHeight || 480
+    const initialShowHighLowMarks = !isMultiPane && initH >= 400
     const chart = init(el, {
       timezone: resolveEffectiveTimezone(initialTzMode, initialPane.ticker),
       styles: buildSuperchartsStyles(
@@ -831,7 +835,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       layout: {
         barSpaceLimit: { min: 2, max: 46 },
         pane: { height: 112, minHeight: 54 },
-        yAxis: { position: 'right', inside: false, scrollZoomEnabled: true, gap: { top: 0.28, bottom: 0.14 } },
+        yAxis: {
+          position: 'right',
+          inside: false,
+          scrollZoomEnabled: true,
+          gap: computeCandlePaneYAxisGap(
+            isMultiPane ? Math.max(160, initH - 26) : Math.max(170, Math.floor(initH * 0.56)),
+            isMultiPane,
+            initialShowHighLowMarks,
+          ),
+        },
       },
       thousandsSeparator: { sign: ',' },
       formatter: {
@@ -1406,8 +1419,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const showHighLowPriceMarks =
     !isMultiPane &&
     (candlePaneAnchor.candleHeightPx > 0
-      ? candlePaneAnchor.candleHeightPx >= 280
-      : containerHeightPx >= 340)
+      ? candlePaneAnchor.candleHeightPx >= 340
+      : containerHeightPx >= 400)
   const prevStyleRef = useRef(pane.chartStyle)
   useEffect(() => {
     const chart = chartRef.current
@@ -1430,15 +1443,20 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [theme, pane.chartStyle, pane.showCountdown, pane.interval, showHighLowPriceMarks])
 
-  // 4. React to Y-axis scale mode (Normal / % / Logarithm)
+  // 4. React to Y-axis scale mode (Normal / % / Logarithm) & measured `candleHeightPx` gap clearance
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: pane.priceScale,
+      gap: computeCandlePaneYAxisGap(
+        candlePaneAnchor.candleHeightPx,
+        isMultiPane,
+        showHighLowPriceMarks,
+      ),
     })
-  }, [pane.priceScale])
+  }, [pane.priceScale, candlePaneAnchor.candleHeightPx, isMultiPane, showHighLowPriceMarks])
 
   const fallbackSlotGearbox = useMemo(
     () => deriveFailClosedFallbackSlotGearbox(companionRoutineStatus, yumekoContext),
@@ -1631,6 +1649,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       (ind) => !ind.isMain && activeMap.has(ind.id),
     )
 
+    const effEstCandleH =
+      validMaxPaneId === 'candle_pane' ? liveContainerH - 26 : budget.estimatedCandleHeightPx
     chart.setPaneOptions({
       id: 'candle_pane',
       order: 0,
@@ -1641,8 +1661,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       paneId: 'candle_pane',
       name: pane.priceScale,
       gap: computeCandlePaneYAxisGap(
-        validMaxPaneId === 'candle_pane' ? liveContainerH - 26 : budget.estimatedCandleHeightPx,
+        effEstCandleH,
         isMultiPane,
+        !isMultiPane && effEstCandleH >= 340,
       ),
     })
 
@@ -1701,7 +1722,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         })
         chart.overrideYAxis({
           paneId: targetPaneId,
-          gap: { top: normalH < 110 ? 0.34 : 0.26, bottom: 0.08 },
+          gap: computeSubPaneYAxisGap(normalH, spec.name === 'SUMI_V4_FLOW_PULSE'),
           createTicks: ({ defaultTicks }) => defaultTicks,
         })
         const yDom =

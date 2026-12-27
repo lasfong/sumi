@@ -397,7 +397,7 @@ export function resolveRightOverlayPillAnchorX(
   if (lane === 'secondary_band') {
     const keepOutDelta = inBottomRightAdjKeepOut ? effKeepOutRight - 14 : 0
     const secondaryBaseRightPx =
-      boundingWidth < 560 ? 126 : VN_BAND_SECONDARY_LANE_RIGHT_PX
+      boundingWidth < 720 ? 126 : VN_BAND_SECONDARY_LANE_RIGHT_PX
     const minRightAlignedX = Math.min(safeMaxX, 76)
     return Math.min(
       safeMaxX,
@@ -419,8 +419,9 @@ function resolveCoordinatedHorizontalPillY(params: {
   boundingHeight: number
 }): number {
   const { chart, yAxis, paneId, overlayId, rawY, boundingWidth, boundingHeight } = params
+  const isCompactHeaderPane = boundingWidth < 720 || boundingHeight < 270
   const minTopY =
-    boundingWidth < 560 && boundingHeight >= 140 ? 72 : boundingWidth < 560 ? 44 : 22
+    isCompactHeaderPane && boundingHeight >= 130 ? 74 : isCompactHeaderPane ? 48 : 22
   const maxBottomY = Math.max(minTopY, boundingHeight - 14)
   const fallbackClamped =
     boundingHeight > 60 ? Math.max(minTopY, Math.min(maxBottomY, rawY)) : rawY
@@ -524,8 +525,9 @@ export function computeActiveHorizontalOverlayPillRects(params: {
   const siblings = chart.getOverlays({ paneId })
   if (!Array.isArray(siblings) || siblings.length === 0) return []
 
+  const isCompactHeaderPane = boundingWidth < 720 || boundingHeight < 270
   const minTopY =
-    boundingWidth < 560 && boundingHeight >= 140 ? 72 : boundingWidth < 560 ? 44 : 22
+    isCompactHeaderPane && boundingHeight >= 130 ? 74 : isCompactHeaderPane ? 48 : 22
   const maxBottomY = Math.max(minTopY, boundingHeight - 14)
   const isReverse = Boolean((yAxis as { isReverse?: () => boolean } | null)?.isReverse?.())
   const items: VerticalPillItem[] = []
@@ -925,7 +927,7 @@ export interface VnSessionBreakExtendData {
   kind: 'morning' | 'afternoon' | 'atc'
 }
 
-const SESSION_BREAK_LABEL_MIN_GAP_PX = 58
+const SESSION_BREAK_LABEL_MIN_GAP_PX = 86
 
 function shouldRenderVnSessionBreakLabel(
   chart: Chart,

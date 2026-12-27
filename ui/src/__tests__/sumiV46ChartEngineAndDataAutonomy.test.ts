@@ -1122,6 +1122,22 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       await useWorkspaceStore.getState().maybeRunAutonomousPostAtcSettle('interval_60s')
       expect(sealSpy).toHaveBeenCalledTimes(1)
       expect(syncEodSpy).not.toHaveBeenCalled()
+
+      // Verify exact algebraic inversion of KLineChart v10 `YAxisImp.calcRange` (`top / (1 + top + bottom)`)
+      const { computeCandlePaneYAxisGap, computeSubPaneYAxisGap } = await import(
+        '../chart/subPaneWindowBudget'
+      )
+      const gap168 = computeCandlePaneYAxisGap(168, false, false)
+      const screenTopPx168 = (gap168.top / (1 + gap168.top + gap168.bottom)) * 168
+      expect(screenTopPx168).toBeGreaterThanOrEqual(67.5)
+
+      const gap360Hl = computeCandlePaneYAxisGap(360, false, true)
+      const screenTopPx360 = (gap360Hl.top / (1 + gap360Hl.top + gap360Hl.bottom)) * 360
+      expect(screenTopPx360).toBeGreaterThanOrEqual(87.5)
+
+      const flowGap78 = computeSubPaneYAxisGap(78, true)
+      const flowTopPx78 = (flowGap78.top / (1 + flowGap78.top + flowGap78.bottom)) * 78
+      expect(flowTopPx78).toBeGreaterThanOrEqual(41.5)
     } finally {
       vi.useRealTimers()
       sealSpy.mockRestore()

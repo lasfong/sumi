@@ -226,20 +226,25 @@ const AutonomousEquityCanvas: React.FC<EquityCanvasProps> = ({
     const yNav = (rawVnd: number) =>
       padT + navH - ((valFn(rawVnd) - minV) / spanV) * Math.max(8, navH - 16)
 
-    // Gridlines & right axis labels
+    // Gridlines & right axis labels (adaptive tick density so compact 1280×760 sparklines never stack labels)
     ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.24)' : 'rgba(148, 163, 184, 0.16)'
     ctx.lineWidth = 1
-    for (let g = 0; g <= 3; g++) {
-      const gy = padT + 16 + (Math.max(8, navH - 16) * g) / 3
+    const usableGridH = Math.max(8, navH - 16)
+    const gridSteps = usableGridH < 30 ? 1 : usableGridH < 48 ? 2 : 3
+    for (let g = 0; g <= gridSteps; g++) {
+      const gy = padT + 16 + (usableGridH * g) / gridSteps
       ctx.beginPath()
       ctx.moveTo(padL, gy)
       ctx.lineTo(padL + plotW, gy)
       ctx.stroke()
-      const lv = maxV - (spanV * g) / 3
+      if (usableGridH < 16 && g > 0) {
+        continue
+      }
+      const lv = maxV - (spanV * g) / gridSteps
       const vndBil = scaleMode === 'log' ? Math.exp(lv) : lv
       ctx.fillStyle = isLight ? '#334155' : '#CBD5E1'
-      ctx.font = '500 11px ui-monospace, SFMono-Regular, monospace'
-      ctx.fillText(`${vndBil.toFixed(1)}B`, padL + plotW + 4, gy + 3.5)
+      ctx.font = '500 10.5px ui-monospace, SFMono-Regular, monospace'
+      ctx.fillText(`${vndBil.toFixed(1)}B`, padL + plotW + 4, gy + 3)
     }
 
     // 3. VNINDEX benchmark curve

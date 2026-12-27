@@ -246,7 +246,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
       const suppressMainCustomLegends =
         !isSubPaneSeries &&
         (params.indicator.visible === false ||
-          (paneMainSz != null && (paneMainSz.width < 640 || paneMainSz.height < 210)))
+          (paneMainSz != null && (paneMainSz.width < 700 || paneMainSz.height < 230)))
 
       if (typeof origCreateTooltip === 'function') {
         const base = origCreateTooltip(params)
@@ -296,7 +296,10 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
         if (rawWidth < 500 || params.bounding.height < 48) {
           return false
         }
-        const shiftToSecondRow = rawWidth < 1080
+        // Always place the right-hand HUD pill on Row 2 (`y = 22px`) whenever height >= 52px so
+        // it NEVER collides with Row-1 indicator titles/values (`Sumi v4 Flow · ⚡ Native BB v4.1 (T+2) ... EM03/MPICP`)
+        // or top-right `[↑ ↓ ⌄ ⤢ ✕]` window buttons at any pane width!
+        const shiftToSecondRow = params.bounding.height >= 52 || rawWidth < 1320
         const targetRightEdge = shiftToSecondRow ? rawWidth : Math.max(240, rawWidth - 118)
         const adjWidth = Math.min(targetRightEdge, 879)
         const shiftRightPx = Math.max(0, targetRightEdge - adjWidth)
@@ -313,7 +316,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
       if (isSumiV4PaStructure) {
         const bw = params.bounding.width
         const bh = params.bounding.height
-        const isCompactMain = bw < 640 || bh < 230
+        const isCompactMain = bw < 700 || bh < 240
         const pillRects = computeActiveHorizontalOverlayPillRects({
           chart: params.chart,
           yAxis: params.yAxis,
@@ -325,9 +328,9 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           // Top-left 3-row ticker/OHLC/indicator title keep-out zone
           {
             left: 0,
-            right: Math.min(bw, bw < 560 ? bw * 0.72 : 365),
+            right: Math.min(bw, bw < 700 ? bw * 0.72 : 365),
             top: 0,
-            bottom: bw < 560 ? 64 : isCompactMain ? 58 : 74,
+            bottom: bw < 700 ? 68 : isCompactMain ? 62 : 76,
           },
           // Bottom-right `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` bar keep-out zone
           {
