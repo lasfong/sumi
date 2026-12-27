@@ -1059,11 +1059,12 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
           expectedSessionMs: Date.parse('2026-12-25T07:45:00Z'),
           expectedSessionDate: '2026-12-25',
           totalVnD1Series: 1639,
-          freshSeries: 1639,
-          staleSeries: 0,
+          freshSeries: 724,
+          // Realistic PIT vault: 915 historical delisted `U1` & zero-trade UPCOM series remain older than Friday
+          staleSeries: 915,
           newestCachedDate: '2026-12-25',
-          medianCachedDate: '2026-12-25',
-          maxMissingSessions: 0,
+          medianCachedDate: '2026-12-24',
+          maxMissingSessions: 420,
         },
       }
 

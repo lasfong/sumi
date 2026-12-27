@@ -80,6 +80,7 @@ import {
 import {
   BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
   buildPaneIndicatorExtendDataAndSignature,
+  computeCandlePaneYAxisGap,
   computeSubPaneHeightBudget,
   deriveFailClosedFallbackSlotGearbox,
   filterMountablePaneIndicators,
@@ -649,26 +650,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const handleResetView = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
+    const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: { top: 0.28, bottom: 0.14 },
+      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane),
     })
     chart.setBarSpace(8)
     chart.scrollToRealTime(200)
     chart.resize()
-  }, [])
+  }, [isMultiPane])
 
   const handleAutoFitYAxis = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
+    const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: { top: 0.28, bottom: 0.14 },
+      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane),
     })
     chart.resize()
-  }, [])
+  }, [isMultiPane])
 
   const deleteSelectedDrawingById = useCallback(
     (id: string) => {
@@ -815,6 +818,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       initialStore.quotesMap[initialPane.ticker.toUpperCase()]?.pricePrecision,
     )
 
+    const initialShowHighLowMarks = !isMultiPane && (el.clientHeight || 480) >= 340
     const chart = init(el, {
       timezone: resolveEffectiveTimezone(initialTzMode, initialPane.ticker),
       styles: buildSuperchartsStyles(
@@ -822,6 +826,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         initialPane.chartStyle,
         initialPane.showCountdown,
         initialPane.interval === '1h' ? '1H' : initialPane.interval === '4h' ? '4H' : initialPane.interval,
+        initialShowHighLowMarks,
       ),
       layout: {
         barSpaceLimit: { min: 2, max: 46 },
@@ -1398,19 +1403,32 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   }, [eodSyncCompletedNonce])
 
   // 3. React to theme, chart style, Heikin-Ashi, interval label, and countdown toggle
+  const showHighLowPriceMarks =
+    !isMultiPane &&
+    (candlePaneAnchor.candleHeightPx > 0
+      ? candlePaneAnchor.candleHeightPx >= 280
+      : containerHeightPx >= 340)
   const prevStyleRef = useRef(pane.chartStyle)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
     const ivLabel = pane.interval === '1h' ? '1H' : pane.interval === '4h' ? '4H' : pane.interval
-    chart.setStyles(buildSuperchartsStyles(theme, pane.chartStyle, pane.showCountdown, ivLabel))
+    chart.setStyles(
+      buildSuperchartsStyles(
+        theme,
+        pane.chartStyle,
+        pane.showCountdown,
+        ivLabel,
+        showHighLowPriceMarks,
+      ),
+    )
     const toggledHeikin =
       (prevStyleRef.current === 'heikin_ashi') !== (pane.chartStyle === 'heikin_ashi')
     prevStyleRef.current = pane.chartStyle
     if (toggledHeikin) {
       chart.resetData()
     }
-  }, [theme, pane.chartStyle, pane.showCountdown, pane.interval])
+  }, [theme, pane.chartStyle, pane.showCountdown, pane.interval, showHighLowPriceMarks])
 
   // 4. React to Y-axis scale mode (Normal / % / Logarithm)
   useEffect(() => {
@@ -1618,6 +1636,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       order: 0,
       minHeight: Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.42))),
       state: validMaxPaneId === 'candle_pane' ? 'maximize' : 'normal',
+    })
+    chart.overrideYAxis({
+      paneId: 'candle_pane',
+      name: pane.priceScale,
+      gap: computeCandlePaneYAxisGap(
+        validMaxPaneId === 'candle_pane' ? liveContainerH - 26 : budget.estimatedCandleHeightPx,
+        isMultiPane,
+      ),
     })
 
     mountedSubSpecs.forEach((spec, subIdx) => {

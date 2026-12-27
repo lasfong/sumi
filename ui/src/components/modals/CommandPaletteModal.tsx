@@ -445,9 +445,9 @@ export const CommandPaletteModal: React.FC = () => {
       {
         id: 'cmd-sync-eod',
         category: 'Dữ liệu',
-        title: 'Đồng Bộ Chốt Phiên 15:05 (VNINDEX + Splits/Raw VND + Tờ Lệnh Sáng T+1)',
-        subtitle: 'Cập nhật chốt phiên 15:05 toàn thị trường VN (cả giá chia tách & giá gốc VND) và làm mới Tờ Lệnh Sáng T+1',
-        keywords: 'sync eod 1505 chot phien to lenh sang t+1 cap nhat du lieu nen',
+        title: 'Đồng Bộ Chốt Phiên 15:10 (VNINDEX + Splits/Raw VND + Tờ Lệnh Sáng T+1)',
+        subtitle: 'Cập nhật chốt phiên 15:10 toàn thị trường VN (cả giá chia tách & giá gốc VND) và làm mới Tờ Lệnh Sáng T+1',
+        keywords: 'sync eod 1510 1505 chot phien to lenh sang t+1 cap nhat du lieu nen',
         run: () => {
           close()
           void syncUniverseEod('ALL_VN', 1500)

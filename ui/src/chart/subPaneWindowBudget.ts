@@ -384,3 +384,29 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
 
   return { extendData, signature }
 }
+
+/**
+ * Computes pixel-safe dynamic `candle_pane` Y-axis `{ top, bottom }` gap ratios so the highest
+ * candle wicks & SMA curves never overwrite the top-left 3-row header/OHLC/indicator legend
+ * (`~64px` on wide panes, `~72px` on narrow `4-Grid` panes where OHLC wraps to 2 lines),
+ * even on compact `150..220px` `Lab` / `Split-Dock` / `4-Grid` viewports.
+ */
+export function computeCandlePaneYAxisGap(
+  candleHeightPx: number,
+  isMultiPane: boolean,
+): { top: number; bottom: number } {
+  const effH =
+    Number.isFinite(candleHeightPx) && candleHeightPx > 0
+      ? Math.max(150, candleHeightPx)
+      : isMultiPane
+        ? 200
+        : 320
+  const minTopClearancePx = isMultiPane ? 72 : 66
+  const minBottomClearancePx = isMultiPane ? 24 : 26
+  const top = Math.min(0.43, Math.max(0.28, Math.round((minTopClearancePx / effH) * 1000) / 1000))
+  const bottom = Math.min(
+    0.2,
+    Math.max(0.14, Math.round((minBottomClearancePx / effH) * 1000) / 1000),
+  )
+  return { top, bottom }
+}

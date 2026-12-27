@@ -2841,8 +2841,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       get().pushToast(
         'success',
         stale === 0
-          ? `Đồng Bộ Chốt Phiên 15:05 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}, Tờ Lệnh Sáng T+1 đã làm mới!`
-          : `Đồng Bộ Chốt Phiên 15:05 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}`,
+          ? `Đồng Bộ Chốt Phiên 15:10 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}, Tờ Lệnh Sáng T+1 đã làm mới!`
+          : `Đồng Bộ Chốt Phiên 15:10 xong (+${summary.updatedBars.toLocaleString('en-US')} nến / ${summary.updatedSymbols} mã Splits${rawNote}) — VNINDEX ${vniDate}`,
       )
     } catch (err) {
       set({ syncingEod: false })
@@ -4030,11 +4030,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!ds || ds.offlineMode) return false
 
       const targetCompletedYmd = lastCompletedVnEodSessionYmd(Date.now())
-      const staleCount = ds.freshness?.staleSeries ?? 0
+      const hasDesyncedHoldings = (ds.desyncedHoldingSymbols?.length ?? 0) > 0
       const vniLatest = ds.vnindexLatestDate ?? ds.freshness?.newestCachedDate ?? ''
+      // Note: `ds.freshness.staleSeries` permanently includes ~900 historical delisted `U1`
+      // survivorship-audit stocks and zero-trade UPCOM shells; only trigger autonomous full-universe
+      // EOD sync when the Master Clock (`HOSE:VNINDEX`) lags `targetCompletedYmd` or an open holding
+      // has Split/Raw desync!
       const needsEodSettle =
         get().lastAutonomousEodSettleDate !== targetCompletedYmd &&
-        (staleCount > 0 || vniLatest < targetCompletedYmd)
+        (vniLatest < targetCompletedYmd || hasDesyncedHoldings)
 
       let didSettle = false
       let effectiveVniLatest = vniLatest
@@ -4046,14 +4050,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         if (afterVni) {
           effectiveVniLatest = afterVni
         }
-        if ((afterDs?.freshness?.staleSeries ?? 0) > 0 && afterVni < targetCompletedYmd) {
+        const afterHasDesynced = (afterDs?.desyncedHoldingSymbols?.length ?? 0) > 0
+        if (afterVni < targetCompletedYmd || afterHasDesynced) {
           // Allow retry on a subsequent tick if network was transiently unreachable
           set({ lastAutonomousEodSettleDate: null })
         } else {
           didSettle = true
-          if (afterVni >= targetCompletedYmd || vniLatest >= targetCompletedYmd) {
-            writePersistedAutoSettleYmd(AUTO_EOD_SETTLE_STORAGE_KEY, targetCompletedYmd)
-          }
+          writePersistedAutoSettleYmd(AUTO_EOD_SETTLE_STORAGE_KEY, targetCompletedYmd)
         }
       } else if (Boolean(targetCompletedYmd) && vniLatest >= targetCompletedYmd) {
         if (get().lastAutonomousEodSettleDate !== targetCompletedYmd) {
@@ -4078,15 +4081,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         postEodState.lastAutonomousScorecardSealDate !== targetCompletedYmd
       ) {
         set({ lastAutonomousScorecardSealDate: targetCompletedYmd })
-        void api
-          .forwardScorecardSealBatch({ sealMode: 'live_eod' })
-          .then(() => {
-            writePersistedAutoSettleYmd(AUTO_SCORECARD_SEAL_STORAGE_KEY, targetCompletedYmd)
-          })
-          .catch(() => {
-            // Allow retry on next heartbeat if brain DB was busy
-            set({ lastAutonomousScorecardSealDate: null })
-          })
+        try {
+          await api.forwardScorecardSealBatch({ sealMode: 'live_eod' })
+          writePersistedAutoSettleYmd(AUTO_SCORECARD_SEAL_STORAGE_KEY, targetCompletedYmd)
+        } catch {
+          // Allow retry on next heartbeat if brain DB was transiently busy
+          set({ lastAutonomousScorecardSealDate: null })
+        }
       }
 
       // 4. Also catch up post-ATC portfolio fills (including Friday fills when opened on Saturday!)

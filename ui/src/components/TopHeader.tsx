@@ -1330,7 +1330,7 @@ export const TopHeader: React.FC = () => {
                           borderColor: 'var(--tv-border)',
                           color: 'var(--tv-text-primary)',
                         }}
-                        title="Chỉ đồng bộ nến chốt phiên 15:05 toàn sàn VN (không kéo lại Doraemi Cloud)"
+                        title="Chỉ đồng bộ nến chốt phiên 15:10 toàn sàn VN (không kéo lại Doraemi Cloud)"
                       >
                         <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
                         <span>Chốt phiên EOD sàn VN</span>

@@ -48,8 +48,11 @@ if ! command -v npm >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-VERSION="${VERSION:-4.3.1}"
+VERSION="$(node -e "const fs=require('fs');process.stdout.write(JSON.parse(fs.readFileSync('${REPO_ROOT}/crates/sumi-desktop/tauri.conf.json','utf8')).version||'');" 2>/dev/null || true)"
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
+fi
+VERSION="${VERSION:-4.6.0}"
 echo "==> Building ${DISPLAY_NAME} (${APP_NAME}.app) v${VERSION} for macOS ($(uname -m))"
 
 echo "==> [1/4] Building React UI bundle..."

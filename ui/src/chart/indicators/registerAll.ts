@@ -12,6 +12,11 @@ import { M2_UNIFIED_QMV_PA_INDICATORS } from './qmvPaUnifiedIndicators'
 import { YUMEKO_REAL_INDICATORS } from './qmvRealIndicators'
 import { SUMI_V4_SIGNATURE_INDICATORS } from './sumiV4SignatureIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
+import {
+  computeActiveHorizontalOverlayPillRects,
+  getChartAdjKeepOutRightPx,
+  type CanvasKeepOutRect,
+} from '../overlays/tradingViewOverlays'
 
 let registered = false
 const customRegisteredNames = new Set<string>()
@@ -95,6 +100,66 @@ function createSumiV4FlowCtxProxy(
   })
 }
 
+function rectsOverlap(
+  aLeft: number,
+  aRight: number,
+  aTop: number,
+  aBottom: number,
+  b: CanvasKeepOutRect,
+): boolean {
+  return aLeft < b.right && aRight > b.left && aTop < b.bottom && aBottom > b.top
+}
+
+export function createSumiV4PaStructureCtxProxy(
+  ctx: CanvasRenderingContext2D,
+  keepOutRects: readonly CanvasKeepOutRect[],
+  suppressCompactRightRulerBox: boolean,
+  boundingWidth: number,
+): CanvasRenderingContext2D {
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop === 'fillRect' && suppressCompactRightRulerBox) {
+        return (x: number, y: number, w: number, h: number) => {
+          if (x > boundingWidth * 0.62 && w >= 44 && w <= 130) {
+            return undefined
+          }
+          return target.fillRect(x, y, w, h)
+        }
+      }
+      if (prop === 'fillText') {
+        return (text: string, x: number, y: number, maxWidth?: number) => {
+          const str = String(text)
+          const estW = Math.max(24, str.length * 5.9)
+          const align = target.textAlign || 'left'
+          const left =
+            align === 'right' || align === 'end'
+              ? x - estW
+              : align === 'center'
+                ? x - estW / 2
+                : x
+          const right = left + estW
+          const top = y - 11
+          const bottom = y + 3
+          for (const rect of keepOutRects) {
+            if (rectsOverlap(left, right, top, bottom, rect)) {
+              return undefined
+            }
+          }
+          if (typeof maxWidth === 'number') {
+            return target.fillText(str, x, y, maxWidth)
+          }
+          return target.fillText(str, x, y)
+        }
+      }
+      const val = Reflect.get(target, prop, target)
+      return typeof val === 'function' ? val.bind(target) : val
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target)
+    },
+  })
+}
+
 function extractIndicatorTooltipFeatures(indicator: Indicator<unknown>): never[] {
   return (
     (indicator.styles as { tooltip?: { features?: never[] } } | null | undefined)?.tooltip
@@ -118,6 +183,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
   const origDraw = tpl.draw
   const isSubPaneSeries = tpl.series !== 'price'
   const isSumiV4Flow = tpl.name === 'SUMI_V4_FLOW_PULSE'
+  const isSumiV4PaStructure = tpl.name === 'SUMI_V4_PA_STRUCTURE'
 
   return {
     ...tpl,
@@ -242,6 +308,45 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
             ...params.bounding,
             width: adjWidth,
           },
+        })
+      }
+      if (isSumiV4PaStructure) {
+        const bw = params.bounding.width
+        const bh = params.bounding.height
+        const isCompactMain = bw < 640 || bh < 230
+        const pillRects = computeActiveHorizontalOverlayPillRects({
+          chart: params.chart,
+          yAxis: params.yAxis,
+          paneId: params.indicator.paneId,
+          boundingWidth: bw,
+          boundingHeight: bh,
+        })
+        const keepOutRects: CanvasKeepOutRect[] = [
+          // Top-left 3-row ticker/OHLC/indicator title keep-out zone
+          {
+            left: 0,
+            right: Math.min(bw, bw < 560 ? bw * 0.72 : 365),
+            top: 0,
+            bottom: bw < 560 ? 64 : isCompactMain ? 58 : 74,
+          },
+          // Bottom-right `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]` bar keep-out zone
+          {
+            left: Math.max(0, bw - getChartAdjKeepOutRightPx(params.chart?.id)),
+            right: bw,
+            top: Math.max(0, bh - 38),
+            bottom: bh,
+          },
+          ...pillRects,
+        ]
+        const proxiedPaCtx = createSumiV4PaStructureCtxProxy(
+          params.ctx,
+          keepOutRects,
+          isCompactMain && pillRects.length > 0,
+          bw,
+        )
+        return origDraw({
+          ...params,
+          ctx: proxiedPaCtx,
         })
       }
       return origDraw(params)

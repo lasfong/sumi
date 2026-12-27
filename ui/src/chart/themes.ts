@@ -100,6 +100,7 @@ export function buildSuperchartsStyles(
   chartStyle: ChartStyleKind,
   showCountdown: boolean,
   intervalLabel?: string,
+  showHighLowPriceMarks = true,
 ): DeepPartial<Styles> {
   const isDark = theme === 'dark'
 
@@ -181,7 +182,7 @@ export function buildSuperchartsStyles(
       priceMark: {
         show: true,
         high: {
-          show: true,
+          show: showHighLowPriceMarks,
           color: textSecondary,
           textOffset: 5,
           textSize: 10,
@@ -189,7 +190,7 @@ export function buildSuperchartsStyles(
           textWeight: 'normal',
         },
         low: {
-          show: true,
+          show: showHighLowPriceMarks,
           color: textSecondary,
           textOffset: 5,
           textSize: 10,
@@ -330,9 +331,9 @@ export function buildSuperchartsStyles(
             { style: 'solid', smooth: false, size: 1.6, dashedValue: [2, 2], color: '#B45309' },
           ],
       lastValueMark: {
-        show: true,
+        show: false,
         text: {
-          show: true,
+          show: false,
           style: 'fill',
           color: '#FFFFFF',
           size: 11,

@@ -396,10 +396,12 @@ export function resolveRightOverlayPillAnchorX(
     boundingHeight > 80 && y >= boundingHeight - ADJ_CONTROLS_KEEP_OUT_BOTTOM_PX
   if (lane === 'secondary_band') {
     const keepOutDelta = inBottomRightAdjKeepOut ? effKeepOutRight - 14 : 0
+    const secondaryBaseRightPx =
+      boundingWidth < 560 ? 126 : VN_BAND_SECONDARY_LANE_RIGHT_PX
     const minRightAlignedX = Math.min(safeMaxX, 76)
     return Math.min(
       safeMaxX,
-      Math.max(minRightAlignedX, boundingWidth - (VN_BAND_SECONDARY_LANE_RIGHT_PX + keepOutDelta)),
+      Math.max(minRightAlignedX, boundingWidth - (secondaryBaseRightPx + keepOutDelta)),
     )
   }
   const rightInset = inBottomRightAdjKeepOut ? effKeepOutRight : 14
@@ -418,7 +420,7 @@ function resolveCoordinatedHorizontalPillY(params: {
 }): number {
   const { chart, yAxis, paneId, overlayId, rawY, boundingWidth, boundingHeight } = params
   const minTopY =
-    boundingWidth < 560 && boundingHeight >= 140 ? 56 : boundingWidth < 560 ? 38 : 22
+    boundingWidth < 560 && boundingHeight >= 140 ? 72 : boundingWidth < 560 ? 44 : 22
   const maxBottomY = Math.max(minTopY, boundingHeight - 14)
   const fallbackClamped =
     boundingHeight > 60 ? Math.max(minTopY, Math.min(maxBottomY, rawY)) : rawY
@@ -492,6 +494,134 @@ function resolveCoordinatedHorizontalPillY(params: {
     maxBottomY,
   })
   return solved.get(overlayId) ?? fallbackClamped
+}
+
+export interface CanvasKeepOutRect {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+export function computeActiveHorizontalOverlayPillRects(params: {
+  chart: Chart | null | undefined
+  yAxis: YAxis | null | undefined
+  paneId: string
+  boundingWidth: number
+  boundingHeight: number
+}): CanvasKeepOutRect[] {
+  const { chart, yAxis, paneId, boundingWidth, boundingHeight } = params
+  if (
+    !chart ||
+    !yAxis ||
+    typeof yAxis.convertToPixel !== 'function' ||
+    typeof chart.getOverlays !== 'function' ||
+    boundingWidth <= 0 ||
+    boundingHeight <= 0
+  ) {
+    return []
+  }
+  const siblings = chart.getOverlays({ paneId })
+  if (!Array.isArray(siblings) || siblings.length === 0) return []
+
+  const minTopY =
+    boundingWidth < 560 && boundingHeight >= 140 ? 72 : boundingWidth < 560 ? 44 : 22
+  const maxBottomY = Math.max(minTopY, boundingHeight - 14)
+  const isReverse = Boolean((yAxis as { isReverse?: () => boolean } | null)?.isReverse?.())
+  const items: VerticalPillItem[] = []
+  const metaById = new Map<string, { lane: OverlayPillLane; estW: number }>()
+
+  for (const ov of siblings) {
+    if (!ov || ov.visible === false) continue
+    if (
+      ov.name !== 'brokerOrderLine' &&
+      ov.name !== 'vnPriceBandLine' &&
+      ov.name !== 'weeklyScenarioBand'
+    ) {
+      continue
+    }
+    if (ov.name === 'weeklyScenarioBand') {
+      const v0 = ov.points?.[0]?.value
+      const v1 = ov.points?.[1]?.value
+      if (typeof v0 !== 'number' || typeof v1 !== 'number') continue
+      const py0 = yAxis.convertToPixel(v0)
+      const py1 = yAxis.convertToPixel(v1)
+      if (!Number.isFinite(py0) || !Number.isFinite(py1)) continue
+      const topY = Math.min(py0, py1)
+      const bottomY = Math.max(py0, py1)
+      if (bottomY < 0 || topY > boundingHeight) continue
+      const midVal = (v0 + v1) / 2
+      const ext = ov.extendData as { label?: string; priority?: number } | null | undefined
+      const lbl = ext?.label ?? 'KH'
+      items.push({
+        id: ov.id,
+        rawY: (topY + bottomY) / 2,
+        yOrderKey: isReverse ? midVal : -midVal,
+        priority: inferHorizontalPillPriority(lbl, ext?.priority ?? 70),
+        lane: 'primary_order',
+      })
+      metaById.set(ov.id, {
+        lane: 'primary_order',
+        estW: Math.max(58, Math.round(lbl.length * 6.5 + 16)),
+      })
+    } else {
+      const v0 = ov.points?.[0]?.value
+      if (typeof v0 !== 'number') continue
+      const py = yAxis.convertToPixel(v0)
+      if (!Number.isFinite(py)) continue
+      if (py < -2 || py > boundingHeight + 2) continue
+      const lane: OverlayPillLane =
+        ov.name === 'vnPriceBandLine' ? 'secondary_band' : 'primary_order'
+      const ext = ov.extendData as { label?: string; tag?: string; priority?: number } | null | undefined
+      const lbl = ext?.label ?? ext?.tag ?? 'SL 48,000đ'
+      const priority =
+        lane === 'secondary_band'
+          ? ext?.tag === 'THAM CHIẾU'
+            ? 85
+            : 95
+          : inferHorizontalPillPriority(lbl, ext?.priority)
+      items.push({
+        id: ov.id,
+        rawY: py,
+        yOrderKey: isReverse ? v0 : -v0,
+        priority,
+        lane,
+      })
+      metaById.set(ov.id, {
+        lane,
+        estW: Math.max(62, Math.round(lbl.length * 6.5 + 16)),
+      })
+    }
+  }
+
+  if (items.length === 0) return []
+  const solved =
+    items.length === 1
+      ? new Map<string, number>([
+          [items[0]!.id, Math.max(minTopY, Math.min(maxBottomY, items[0]!.rawY))],
+        ])
+      : solveVerticalPillCollisions(items, { minGapPx: 20, minTopY, maxBottomY })
+
+  const keepOutRight = getChartAdjKeepOutRightPx(chart.id)
+  const out: CanvasKeepOutRect[] = []
+  for (const [id, solvedY] of solved.entries()) {
+    const meta = metaById.get(id)
+    if (!meta) continue
+    const rightX = resolveRightOverlayPillAnchorX(
+      meta.lane,
+      boundingWidth,
+      solvedY,
+      boundingHeight,
+      keepOutRight,
+    )
+    out.push({
+      left: Math.max(0, rightX - meta.estW - 6),
+      right: Math.min(boundingWidth, rightX + 6),
+      top: Math.max(0, solvedY - 13),
+      bottom: Math.min(boundingHeight, solvedY + 13),
+    })
+  }
+  return out
 }
 
 function buildDisplacedPillLeaderTick(

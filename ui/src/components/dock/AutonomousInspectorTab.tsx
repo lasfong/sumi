@@ -1150,7 +1150,7 @@ export const AutonomousInspectorTab: React.FC = () => {
               borderColor: 'var(--tv-border)',
               color: 'var(--tv-text-secondary)',
             }}
-            title="Bật cập nhật BCTC Quý mới an toàn khi chốt 15:05 (append-only, tự nối tối thiểu 8 quý lịch sử liền trước từ SQLite để tính chuẩn EPS YoY / ROE TTM / pha loãng, không ghi đè kỳ cũ)"
+            title="Bật cập nhật BCTC Quý mới an toàn khi chốt phiên 15:10 (append-only, tự nối tối thiểu 8 quý lịch sử liền trước từ SQLite để tính chuẩn EPS YoY / ROE TTM / pha loãng, không ghi đè kỳ cũ)"
           >
             <input
               type="checkbox"
@@ -1167,11 +1167,11 @@ export const AutonomousInspectorTab: React.FC = () => {
             type="button"
             disabled={syncingEod || offlineMode}
             onClick={() => void syncUniverseEod('ALL_VN', 1500, eodSyncIncludePitBctc)}
-            title="Đồng Bộ Chốt Phiên 15:05: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
+            title="Đồng Bộ Chốt Phiên 15:10: HOSE:VNINDEX (Master Clock) + toàn bộ cổ phiếu cơ sở VN (Splits + Raw VND) & tự động làm mới Tờ Lệnh Sáng T+1"
             className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#047857] hover:bg-[#065f46] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${syncingEod ? 'animate-spin' : ''}`} />
-            {syncingEod ? 'Đang chốt 15:05...' : 'Đồng Bộ Chốt Phiên 15:05'}
+            {syncingEod ? 'Đang chốt 15:10...' : 'Đồng Bộ Chốt Phiên 15:10'}
           </button>
 
           <label

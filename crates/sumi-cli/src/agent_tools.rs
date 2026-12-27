@@ -487,9 +487,26 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
     } else {
         String::new()
     };
-    let as_of_key = as_of_clean.unwrap_or("LATEST").to_owned();
+    let wm_head_ms = d1_wm
+        .split(':')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v > 0);
+    let wm_latest_ymd = wm_head_ms.map(|ms| format_ts_sec_ymd(ms.div_euclid(1_000)));
+    // Normalize weekend/holiday/morning wall-clock `as_of` dates (`req_ymd >= wm_ymd`) to `"LATEST"`
+    // because `sumi_market.db` contains zero `1D` bars newer than `wm_ymd`, preventing ~19s cold-boot
+    // disk cache misses on Saturdays, Sundays, holidays, and pre-15:10 weekday mornings!
+    let as_of_key = match (as_of_clean, wm_latest_ymd.as_deref()) {
+        (Some(req_ymd), Some(wm_ymd)) if req_ymd >= wm_ymd => "LATEST".to_owned(),
+        (Some(req_ymd), _) => req_ymd.to_owned(),
+        (None, _) => "LATEST".to_owned(),
+    };
     let disk_key = (d1_wm.clone(), as_of_key.clone());
-    let cache_key = (st.path().display().to_string(), d1_wm, as_of_key);
+    let cache_key = (
+        st.path().display().to_string(),
+        d1_wm.clone(),
+        as_of_key.clone(),
+    );
     if can_cache
         && let Ok(guard) = live_nine_ball_cache().lock()
         && let Some(hit) = guard.get(&cache_key)
@@ -504,7 +521,14 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
     if let Some(ref p) = disk_cache_path
         && let Ok(raw) = std::fs::read_to_string(p)
         && let Ok(parsed) = serde_json::from_str::<NineBallDiskCacheV1>(&raw)
-        && let Some((_, hit)) = parsed.entries.into_iter().find(|(k, _)| k == &disk_key)
+        && let Some((_, hit)) = parsed.entries.into_iter().find(|(k, _)| {
+            k == &disk_key
+                || (as_of_key == "LATEST"
+                    && k.0 == d1_wm
+                    && wm_latest_ymd
+                        .as_deref()
+                        .is_some_and(|wm_ymd| k.1 == "LATEST" || k.1.as_str() >= wm_ymd))
+        })
     {
         if let Ok(mut guard) = live_nine_ball_cache().lock() {
             if guard.len() >= 16 {
