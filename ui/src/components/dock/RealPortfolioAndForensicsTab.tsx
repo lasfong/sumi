@@ -321,16 +321,16 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                 >
                   <thead className="sticky top-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)' }}>
                     <tr className="text-[10.5px] uppercase" style={{ color: 'var(--tv-text-secondary)' }}>
-                      <th scope="col" className="h-[28px] px-2 2xl:px-2.5 whitespace-nowrap sticky left-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderRight: '1px solid color-mix(in srgb, var(--tv-border) 65%, transparent)' }}>Mã</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Tầng Hành Động QMV</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khối lượng</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Giá vốn</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Thị giá</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>% NAV</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>SL Keylevel</th>
-                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Lãi / Lỗ</th>
-                      <th scope="col" className="h-[28px] px-1.5 pr-2.5 2xl:px-2.5 2xl:pr-3 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }} title="Khuyến nghị Khiên Bảo Vệ">
-                        <div className="max-w-[136px] 2xl:max-w-[280px] truncate">Khuyến nghị Khiên</div>
+                      <th scope="col" className="h-[28px] px-1.5 2xl:px-2.5 whitespace-nowrap sticky left-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderRight: '1px solid color-mix(in srgb, var(--tv-border) 65%, transparent)' }}>Mã</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Tầng Hành Động QMV</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Khối lượng</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Giá vốn</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Thị giá</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>% NAV</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>SL Keylevel</th>
+                      <th scope="col" className="h-[28px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>Lãi / Lỗ</th>
+                      <th scope="col" className="h-[28px] px-1 pr-1.5 2xl:px-2.5 2xl:pr-3 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }} title="Khuyến nghị Khiên Bảo Vệ">
+                        <div className="max-w-[122px] 2xl:max-w-[280px] truncate">Khuyến nghị Khiên</div>
                       </th>
                       <th scope="col" className="h-[28px] px-1.5 2xl:px-2.5 text-right whitespace-nowrap sticky right-0 z-20" style={{ backgroundColor: 'var(--tv-bg-toolbar)', borderBottom: '1px solid var(--tv-border)', borderLeft: '1px solid var(--tv-border)' }}>Lệnh</th>
                     </tr>
@@ -369,7 +369,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                           className="group h-[36px] cursor-pointer hover:bg-[var(--tv-hover)]"
                         >
                           <td
-                            className="h-[36px] px-2 2xl:px-2.5 font-bold whitespace-nowrap sticky left-0 z-10 bg-[var(--tv-bg-panel)] group-hover:bg-[var(--tv-hover)]"
+                            className="h-[36px] px-1.5 2xl:px-2.5 font-bold whitespace-nowrap sticky left-0 z-10 bg-[var(--tv-bg-panel)] group-hover:bg-[var(--tv-hover)]"
                             style={{ borderBottom: '1px solid var(--tv-border)', borderRight: '1px solid color-mix(in srgb, var(--tv-border) 65%, transparent)' }}
                           >
                             <div className="inline-flex items-center gap-1.5">
@@ -398,7 +398,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                               )}
                             </div>
                           </td>
-                          <td className="h-[36px] px-1.5 2xl:px-2 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                          <td className="h-[36px] px-1 2xl:px-2 whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                             <span
                               className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold"
                               style={{
@@ -411,7 +411,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                             </span>
                           </td>
                           <td
-                            className="h-[36px] px-1.5 2xl:px-2 text-right whitespace-nowrap"
+                            className="h-[36px] px-1 2xl:px-2 text-right whitespace-nowrap"
                             style={{ borderBottom: '1px solid var(--tv-border)' }}
                             title={
                               lockedQty > 0
@@ -432,9 +432,9 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                               </span>
                             )}
                           </td>
-                          <td className="h-[36px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(h.avgCostVnd)}</td>
-                          <td className="h-[36px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(eff.effMarketPriceVnd)}</td>
-                          <td className="h-[36px] px-1.5 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>
+                          <td className="h-[36px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(h.avgCostVnd)}</td>
+                          <td className="h-[36px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>{fmtVnd(eff.effMarketPriceVnd)}</td>
+                          <td className="h-[36px] px-1 2xl:px-2 text-right whitespace-nowrap" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                             <span
                               className={h.exceedsMaxWeightCap ? 'font-bold' : ''}
                               style={h.exceedsMaxWeightCap ? { color: 'var(--tv-warn-text)' } : undefined}
@@ -442,11 +442,11 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                               {h.navWeightPct.toFixed(1)}%
                             </span>
                           </td>
-                          <td className="h-[36px] px-1.5 2xl:px-2 text-right font-semibold whitespace-nowrap" style={{ color: 'var(--tv-down-text)', borderBottom: '1px solid var(--tv-border)' }}>
+                          <td className="h-[36px] px-1 2xl:px-2 text-right font-semibold whitespace-nowrap" style={{ color: 'var(--tv-down-text)', borderBottom: '1px solid var(--tv-border)' }}>
                             {fmtVnd(h.stopLossKeylevelVnd)}
                           </td>
                           <td
-                            className="h-[36px] px-1.5 2xl:px-2 text-right font-bold whitespace-nowrap"
+                            className="h-[36px] px-1 2xl:px-2 text-right font-bold whitespace-nowrap"
                             style={{
                               color: eff.effUnrealizedPnlPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                               borderBottom: '1px solid var(--tv-border)',
@@ -456,11 +456,11 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                             {eff.effUnrealizedPnlPct.toFixed(2)}% ({fmtMillion(eff.effUnrealizedPnlVnd)})
                           </td>
                           <td
-                            className="h-[36px] px-1.5 pr-2.5 2xl:px-2.5 2xl:pr-3 text-[11px]"
+                            className="h-[36px] px-1 pr-1.5 2xl:px-2.5 2xl:pr-3 text-[11px]"
                             style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}
                             title={h.shieldNoteVi}
                           >
-                            <div className="max-w-[136px] 2xl:max-w-[280px] truncate">{h.shieldNoteVi}</div>
+                            <div className="max-w-[122px] 2xl:max-w-[280px] truncate">{h.shieldNoteVi}</div>
                           </td>
                           <td
                             className="h-[36px] px-1.5 2xl:px-2 text-right whitespace-nowrap sticky right-0 z-10 bg-[var(--tv-bg-panel)] group-hover:bg-[var(--tv-hover)]"

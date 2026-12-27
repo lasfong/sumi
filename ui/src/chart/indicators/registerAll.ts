@@ -407,7 +407,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           bw < 700
             ? 68
             : isCompactMain
-              ? 62
+              ? Math.max(68, Math.min(76, rawLegendH + 4))
               : Math.min(
                   Math.floor(bh * 0.44),
                   Math.max(76, rawLegendH + (hasVisibleAfc ? 14 : 4)),

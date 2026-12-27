@@ -86,6 +86,7 @@ import {
   deriveFailClosedFallbackSlotGearbox,
   estimateMainPaneLegendHeightPx,
   filterMountablePaneIndicators,
+  resolveCenteredScrollDataIndex,
   resolveCorporateEventPopoverGeometry,
   resolveValidMaximizedPaneId,
   type SubPaneBudgetEntry,
@@ -172,10 +173,33 @@ function resolveExtraTopLegendClearancePx(
   isMultiPane: boolean,
   candleHeightPx: number,
 ): number {
-  if (isMultiPane || candleHeightPx < 215) return 0
+  if (isMultiPane || candleHeightPx < 155) return 0
   const legendHeightPx = estimateMainPaneLegendHeightPx(indicators, isMultiPane, candleHeightPx)
   const capRatio = legendHeightPx >= 100 ? 0.4 : 0.36
   return Math.min(Math.floor(candleHeightPx * capRatio), Math.max(0, legendHeightPx - 54))
+}
+
+function scrollChartToTimestampCentered(
+  chart: Chart | null | undefined,
+  targetTsMs: number,
+  rightContextBars = 28,
+): void {
+  if (!chart || !Number.isFinite(targetTsMs)) return
+  const list = typeof chart.getDataList === 'function' ? chart.getDataList() : []
+  if (Array.isArray(list) && list.length > 0 && typeof chart.scrollToDataIndex === 'function') {
+    const effTs =
+      targetTsMs < list[0]!.timestamp - 7 * 86_400_000 ? list[0]!.timestamp : targetTsMs
+    const anchorIdx = resolveCenteredScrollDataIndex(
+      list.map((b) => b.timestamp),
+      effTs,
+      rightContextBars,
+    )
+    if (anchorIdx !== null) {
+      chart.scrollToDataIndex(anchorIdx, 0)
+      return
+    }
+  }
+  chart.scrollToTimestamp(targetTsMs, 0)
 }
 
 export const KLineViewport: React.FC<KLineViewportProps> = ({
@@ -696,7 +720,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl, extraTopLegendPx),
     })
     chart.setBarSpace(8)
-    chart.scrollToRealTime(200)
+    chart.scrollToRealTime(0)
     chart.resize()
   }, [isMultiPane])
 
@@ -1167,14 +1191,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               } else {
                 pendingScrollTsRef.current = null
                 window.requestAnimationFrame(() => {
-                  const c = chartRef.current
-                  if (!c) return
-                  const list = c.getDataList()
-                  const effTs =
-                    list.length > 0 && targetTs < list[0]!.timestamp - 7 * 86_400_000
-                      ? list[0]!.timestamp
-                      : targetTs
-                  c.scrollToTimestamp(effTs, 160)
+                  scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
                 })
               }
             }
@@ -2668,9 +2685,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       chartRef.current.resetData()
       return
     }
-    const effTs =
-      targetTs < dataList[0]!.timestamp - 7 * 86_400_000 ? dataList[0]!.timestamp : targetTs
-    chartRef.current.scrollToTimestamp(effTs, 160)
+    scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
   }, [scrollToTimestampCmd, pane.slotId, pane.ticker])
 
   // 13b. 16-Year Autonomous Trade Inspector Visual Overlays (`autonomous_inspector` group, dual ADJ / RAW!)
@@ -4592,9 +4607,22 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         {activeCorpEvent &&
           (() => {
+            const hasRightOverlayPills = Boolean(
+              effectiveShowPositionPlanLines ||
+                effectiveShowVnBands ||
+                alerts.some(
+                  (a) =>
+                    a.status === 'armed' &&
+                    a.ticker.toUpperCase() === pane.ticker.toUpperCase(),
+                ),
+            )
+            const curPaneWidthPx = containerRef.current?.clientWidth ?? 0
             const corpGeom = resolveCorporateEventPopoverGeometry(
               candlePaneAnchor.mainBottomPx,
               candlePaneAnchor.yAxisWidthPx,
+              hasRightOverlayPills,
+              curPaneWidthPx,
+              320,
             )
             return (
               <div
@@ -4643,7 +4671,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         <button
                           key={`${ts}_${idx}`}
                           type="button"
-                          onClick={() => chartRef.current?.scrollToTimestamp(ts, 220)}
+                          onClick={() => {
+                            chartRef.current?.scrollToTimestamp(ts, 0)
+                            scrollChartToTimestampCentered(chartRef.current, ts, 24)
+                          }}
                           className="w-full text-left px-1.5 py-1 rounded hover:bg-[var(--tv-hover)] border-0 bg-transparent cursor-pointer text-[var(--tv-text-primary)]"
                         >
                           <div className="flex items-center justify-between gap-2">

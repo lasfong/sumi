@@ -2000,7 +2000,7 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     })
     expect(shieldHtml).toContain('title="Khuyến nghị Khiên Bảo Vệ"')
     expect(shieldHtml).toContain('>Khuyến nghị Khiên</div>')
-    expect(shieldHtml).toContain('max-w-[136px] 2xl:max-w-[280px] truncate')
+    expect(shieldHtml).toContain('max-w-[122px] 2xl:max-w-[280px] truncate')
     expect(shieldHtml).not.toContain('xl:max-w-[300px]')
 
     // 6. `SymbolSearchModal` 12-char warrant truncation & `SumiAgentDrawer` 7 deterministic guide cards
@@ -2362,5 +2362,62 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
 
     clearPaneDrawCollisionRegistry()
     clearAfcForecastCache()
+  })
+
+  it('Group L — [BLOCKER-A, B, C]: resolveCenteredScrollDataIndex deterministic 4,923-bar 2010 jump (0 rAF drop), 195px split-dock top legend clearance (>= 155px), and [D/S/E] popover right-pill lane dodge', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const {
+      computeCandlePaneYAxisGap,
+      estimateMainPaneLegendHeightPx,
+      evaluateKlineYAxisGapClearancePx,
+      resolveCenteredScrollDataIndex,
+      resolveCorporateEventPopoverGeometry,
+    } = await import('../chart/subPaneWindowBudget')
+
+    // 1. [BLOCKER-A] `resolveCenteredScrollDataIndex` across `4,923` bars jumping to `2010-02-05` (`targetIdx + 28`)
+    const start2007Ms = Date.parse('2007-06-01T00:00:00Z')
+    const timestamps4923 = Array.from({ length: 4923 }, (_, idx) => start2007Ms + idx * 86_400_000)
+    const targetIdx2010 = 980 // ~2010-02-05
+    const targetTs2010 = timestamps4923[targetIdx2010]!
+    expect(resolveCenteredScrollDataIndex(timestamps4923, targetTs2010, 28)).toBe(
+      targetIdx2010 + 28,
+    )
+    // Near-end clamp (`n - 1`) & empty guard
+    expect(resolveCenteredScrollDataIndex(timestamps4923, timestamps4923[4910]!, 28)).toBe(4922)
+    expect(resolveCenteredScrollDataIndex([], targetTs2010, 28)).toBeNull()
+
+    // Ensure `KLineViewport.tsx` uses 0 positive-duration `scrollToTimestamp(..., >0)` rAF animations
+    const klineSrc = fs.readFileSync(
+      path.resolve(__dirname, '../chart/KLineViewport.tsx'),
+      'utf8',
+    )
+    expect(klineSrc).not.toMatch(/scrollToTimestamp\([^)]+,\s*[1-9]\d*\)/)
+    expect(klineSrc).toContain('chart.scrollToDataIndex(anchorIdx, 0)')
+
+    // 2. [BLOCKER-A] `candleHeightPx = 195` (`>= 155` split-dock with 4 collapsed sub-panes) activates `extraTopLegendClearancePx`
+    const pa195LegendH = estimateMainPaneLegendHeightPx(
+      [{ name: 'SUMI_V4_PA_STRUCTURE', isMain: true, visible: true }],
+      false,
+      195,
+    )
+    expect(pa195LegendH).toBe(66)
+    const extra195 = Math.min(Math.floor(195 * 0.36), Math.max(0, pa195LegendH - 54))
+    expect(extra195).toBe(12)
+    const gap195 = computeCandlePaneYAxisGap(195, false, false, extra195)
+    expect(evaluateKlineYAxisGapClearancePx(gap195, 195).topPx).toBeGreaterThanOrEqual(79.5)
+
+    // 3. [BLOCKER-B] `resolveCorporateEventPopoverGeometry` dodges right-edge `GV / SL` pill lane (`rightPx >= yAxisWidthPx + 104`)
+    const dodgeGeom = resolveCorporateEventPopoverGeometry(240, 56, true, 880, 320)
+    expect(dodgeGeom.rightPx).toBe(164) // 56 + 108 >= 56 + 104
+    expect(dodgeGeom.rightPx).toBeGreaterThanOrEqual(56 + 104)
+    expect(dodgeGeom.bottomEdgePx).toBe(210)
+
+    const clearLaneGeom = resolveCorporateEventPopoverGeometry(240, 56, false, 880, 320)
+    expect(clearLaneGeom.rightPx).toBe(66)
+
+    // Left-edge clamp on compact 380px multi-grid pane (`380 - 320 - 8 = 52px`)
+    const narrowPaneGeom = resolveCorporateEventPopoverGeometry(240, 56, true, 380, 320)
+    expect(narrowPaneGeom.rightPx).toBe(52)
   })
 })

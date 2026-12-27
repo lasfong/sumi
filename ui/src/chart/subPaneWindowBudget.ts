@@ -499,7 +499,9 @@ export function computeCandlePaneYAxisGap(
         : 320
   const baseTopPx = (isMultiPane ? 72 : 68) + (showHighLowPriceMarks ? 20 : 0)
   const rawExtraTop =
-    Number.isFinite(extraTopLegendClearancePx) && extraTopLegendClearancePx > 0 && effH >= 215
+    Number.isFinite(extraTopLegendClearancePx) &&
+    extraTopLegendClearancePx > 0 &&
+    effH >= (isMultiPane ? 215 : 155)
       ? extraTopLegendClearancePx
       : 0
   // Allow multi-row legends (>= 5 rows, `rawExtraTop >= 46`) up to 56% on compact 215..260px split-dock panes
@@ -530,13 +532,52 @@ export function computeSubPaneYAxisGap(
 }
 
 /**
- * Computes `[CHART-07]` `[D/S/E]` Corporate Events popover geometry so its bottom edge is ALWAYS
+ * Resolves the deterministic right-edge `anchorIdx` for `chart.scrollToDataIndex(anchorIdx, 0)` (`[BLOCKER-A]`):
+ * bypasses `klinecharts@10.1.1` `Animation.prototype._loop` dropped final-frame drift on 4,000-bar `2010` jumps
+ * and places `targetIdx` cleanly inside the viewport with `rightContextBars` (`28`) of follow-through context.
+ */
+export function resolveCenteredScrollDataIndex(
+  timestampsMs: ReadonlyArray<number>,
+  targetTsMs: number,
+  rightContextBars = 28,
+): number | null {
+  const n = timestampsMs.length
+  if (n === 0 || !Number.isFinite(targetTsMs)) return null
+  let lo = 0
+  let hi = n - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (timestampsMs[mid]! < targetTsMs) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  let targetIdx = lo
+  if (targetIdx > 0) {
+    const curDiff = Math.abs(timestampsMs[targetIdx]! - targetTsMs)
+    const prevDiff = Math.abs(timestampsMs[targetIdx - 1]! - targetTsMs)
+    if (prevDiff < curDiff) {
+      targetIdx -= 1
+    }
+  }
+  const safePad =
+    Number.isFinite(rightContextBars) && rightContextBars > 0 ? Math.round(rightContextBars) : 0
+  return Math.min(n - 1, Math.max(0, targetIdx + safePad))
+}
+
+/**
+ * Computes `[CHART-07]` / `[BLOCKER-B]` `[D/S/E]` Corporate Events popover geometry so its bottom edge is ALWAYS
  * `<= mainBottomPx - 30` (strictly above `[D/S/E]` at `mainBottomPx - 26` and never spilling onto Sub-Pane 1)
- * while dynamically bounding `maxHeight` within available clearance above the bar.
+ * while shifting `rightPx` to `yAxisWidthPx + 108` when `avoidRightOverlayPillLane` is active so right-edge
+ * `GV / SL / KH / CB` price pills remain 100% visible!
  */
 export function resolveCorporateEventPopoverGeometry(
   mainBottomPx: number,
   yAxisWidthPx: number,
+  avoidRightOverlayPillLane = true,
+  paneWidthPx = 0,
+  maxPopoverWidthPx = 320,
 ): {
   anchoredAboveBar: boolean
   bottomEdgePx: number | null
@@ -549,7 +590,12 @@ export function resolveCorporateEventPopoverGeometry(
     ? Math.min(210, availAboveBar, Math.max(56, mainBottomPx - 34))
     : Math.min(210, availAboveBar)
   const bottomEdgePx = anchoredAboveBar ? mainBottomPx - 30 : null
-  const rightPx = (Number.isFinite(yAxisWidthPx) && yAxisWidthPx > 0 ? yAxisWidthPx : 56) + 10
+  const baseYAxisW = Number.isFinite(yAxisWidthPx) && yAxisWidthPx > 0 ? yAxisWidthPx : 56
+  const rawRightPx = baseYAxisW + (avoidRightOverlayPillLane ? 108 : 10)
+  const rightPx =
+    Number.isFinite(paneWidthPx) && paneWidthPx > 0
+      ? Math.min(rawRightPx, Math.max(8, paneWidthPx - maxPopoverWidthPx - 8))
+      : rawRightPx
   return {
     anchoredAboveBar,
     bottomEdgePx,

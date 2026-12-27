@@ -2058,19 +2058,18 @@ impl SumiAgentMemoryStore {
                 })
         });
 
-        let embedded_guide_hits =
-            crate::search_embedded_knowledge_in_memory(user_prompt, Some("guide"), 3);
-        let guide_hits = if !embedded_guide_hits.is_empty() {
-            embedded_guide_hits
+        let routed_guide_doc = select_best_embedded_guide_doc_path(user_prompt);
+        let guide_hits = if routed_guide_doc.is_some() {
+            Vec::new()
         } else {
             self.search_knowledge(user_prompt, Some("guide"), 3)
                 .unwrap_or_default()
         };
+        let resolved_primary_guide_doc =
+            routed_guide_doc.or_else(|| guide_hits.first().map(|h| h.doc_path.clone()));
         let mut matched_guide_id = "guide_01".to_owned();
         let hits: Vec<crate::KnowledgeSearchHit> = if let Some(step_n) = requested_step {
-            let primary_doc = guide_hits
-                .first()
-                .map(|h| h.doc_path.clone())
+            let primary_doc = resolved_primary_guide_doc
                 .unwrap_or_else(|| "agent_pack/guides/guide_01.md".to_owned());
             if let Some(gid) = extract_guide_id_from_doc_path(&primary_doc) {
                 matched_guide_id = gid;
@@ -2098,8 +2097,7 @@ impl SumiAgentMemoryStore {
                 sort_onboarding_guide_hits_chronologically(&mut fb);
                 fb
             }
-        } else if let Some(top_guide) = guide_hits.first() {
-            let primary_doc = top_guide.doc_path.clone();
+        } else if let Some(primary_doc) = resolved_primary_guide_doc {
             if let Some(gid) = extract_guide_id_from_doc_path(&primary_doc) {
                 matched_guide_id = gid;
             }
@@ -2185,6 +2183,204 @@ fn extract_guide_id_from_doc_path(doc_path: &str) -> Option<String> {
     let tail = doc_path.split("guide_").nth(1)?;
     let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
     (!digits.is_empty()).then(|| format!("guide_{digits}"))
+}
+
+struct PrecomputedEmbeddedGuideEntry {
+    guide_id: &'static str,
+    doc_path: String,
+    heading_words: std::collections::HashSet<String>,
+    body_words: std::collections::HashSet<String>,
+}
+
+struct PrecomputedEmbeddedGuideIndex {
+    entries: Vec<PrecomputedEmbeddedGuideEntry>,
+    doc_freq: std::collections::HashMap<String, usize>,
+}
+
+const GUIDE_QUERY_STOPWORDS: &[&str] = &[
+    "cach", "dung", "len", "muc", "kiem", "tra", "huong", "dan", "xem", "lai", "tren", "cho",
+    "cua", "voi", "khi", "nhu", "the", "nao", "trong", "nut", "va", "hay", "hoac", "sumi", "ai",
+    "co", "phieu", "chuan", "tu", "dau", "gi", "la", "nghia", "toi", "nen", "can", "lam", "sao",
+    "de", "v4", "v46", "app", "phan", "mem",
+];
+
+fn embedded_guide_index() -> &'static PrecomputedEmbeddedGuideIndex {
+    static INDEX: std::sync::OnceLock<PrecomputedEmbeddedGuideIndex> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut entries = Vec::with_capacity(crate::EMBEDDED_GUIDE_DOCS.len());
+        let mut doc_freq: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (gid, title, markdown) in crate::EMBEDDED_GUIDE_DOCS {
+            let mut heading_words = std::collections::HashSet::new();
+            let mut body_words = std::collections::HashSet::new();
+            let folded_title = fold_vn_ascii(title);
+            for w in folded_title
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| s.len() >= 2)
+            {
+                heading_words.insert(w.to_owned());
+                body_words.insert(w.to_owned());
+            }
+            for line in markdown.lines() {
+                let trimmed = line.trim();
+                let is_heading = trimmed.starts_with('#');
+                let folded = fold_vn_ascii(trimmed);
+                for w in folded
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|s| s.len() >= 2)
+                {
+                    if is_heading {
+                        heading_words.insert(w.to_owned());
+                    }
+                    body_words.insert(w.to_owned());
+                }
+            }
+            for w in &body_words {
+                *doc_freq.entry(w.clone()).or_insert(0) += 1;
+            }
+            entries.push(PrecomputedEmbeddedGuideEntry {
+                guide_id: gid,
+                doc_path: format!("agent_pack/guides/{gid}.md"),
+                heading_words,
+                body_words,
+            });
+        }
+        PrecomputedEmbeddedGuideIndex { entries, doc_freq }
+    })
+}
+
+fn guide_domain_phrase_boost(guide_id: &str, f_prompt: &str) -> usize {
+    let rules: &[(&str, usize)] = match guide_id {
+        "guide_01" => &[
+            ("quy trinh", 28),
+            ("15 phut", 32),
+            ("10 - 15 phut", 28),
+            ("moi ngay", 22),
+            ("muc hom nay", 24),
+            ("buoi sang", 22),
+            ("08:40", 24),
+            ("sau gio dong cua", 24),
+            ("bat dau tu dau", 26),
+            ("roi mat", 20),
+        ],
+        "guide_02" => &[
+            ("3 khong gian", 30),
+            ("ba khong gian", 30),
+            ("ban do 3", 28),
+            ("loc co phieu", 28),
+            ("bo loc qmv", 30),
+            ("doc rrg", 32),
+            ("rrg", 18),
+            ("ban do nganh", 28),
+            ("phong full", 28),
+            ("bang phan tich", 28),
+            ("phan tich & loc ma", 28),
+            ("toan man hinh", 24),
+            ("zen chart", 26),
+            ("phim tat", 26),
+        ],
+        "guide_03" => &[
+            ("tu dien", 32),
+            ("thuat ngu", 30),
+            ("binh dan", 24),
+            ("9 qua bong", 28),
+            ("doi gac", 24),
+            ("keylevel", 26),
+            ("no-man", 26),
+            ("123bo", 26),
+            ("tiet cung", 22),
+            ("lvn", 26),
+            ("hvn", 26),
+            ("m1/m2/m3", 30),
+            ("diem mua m1", 28),
+            ("flip-zone", 28),
+            ("action ruler", 30),
+            ("plateau", 26),
+        ],
+        "guide_04" => &[
+            ("ghim ke hoach", 28),
+            ("lap lenh", 32),
+            ("kiem tra loi cu", 36),
+            ("loi cu", 26),
+            ("mistake", 28),
+            ("deja-vu", 32),
+            ("coi gac cong", 28),
+            ("vet xe", 28),
+            ("danh muc", 24),
+            ("khoa lai", 28),
+            ("di tau luon", 28),
+            ("giai phau 141", 28),
+            ("guong sai lam", 28),
+            ("can benh", 26),
+            ("cua chan ban", 26),
+            ("gong lo", 24),
+        ],
+        "guide_05" => &[
+            ("luyen tap", 32),
+            ("tap mu", 32),
+            ("phong tap mu", 34),
+            ("dojo", 36),
+            ("gia lap t+2", 30),
+            ("boc de", 28),
+            ("lat mo de", 28),
+            ("sao luu du lieu", 26),
+            ("da phien", 28),
+            ("multi-session", 28),
+            ("chuoi ky luat", 28),
+            ("chuoi ngay ky luat", 28),
+        ],
+        _ => &[],
+    };
+    rules
+        .iter()
+        .filter(|(phrase, _)| f_prompt.contains(phrase))
+        .map(|(_, pts)| *pts)
+        .sum()
+}
+
+/// Stopword-filtered, whole-word IDF + domain-phrase router across the 5 embedded Vietnamese
+/// Guides (`guide_01..guide_05`) (`[BONUS-D]`). Returns `None` when a technical concept prompt
+/// has weak guide overlap (`< 18` pts) so non-guide QMV research queries fall through cleanly.
+fn select_best_embedded_guide_doc_path(user_prompt: &str) -> Option<String> {
+    const MIN_GUIDE_MATCH_SCORE: usize = 18;
+    let f_prompt = fold_vn_ascii(user_prompt);
+    let mut query_tokens: Vec<String> = Vec::new();
+    for raw_tok in f_prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|s| s.len() >= 2)
+    {
+        if GUIDE_QUERY_STOPWORDS.contains(&raw_tok) {
+            continue;
+        }
+        if !query_tokens.iter().any(|existing| existing == raw_tok) {
+            query_tokens.push(raw_tok.to_owned());
+            if query_tokens.len() >= 32 {
+                break;
+            }
+        }
+    }
+
+    let index = embedded_guide_index();
+    let total_docs = index.entries.len().max(1);
+    let mut best: Option<(&str, usize)> = None;
+    for entry in &index.entries {
+        let mut score = guide_domain_phrase_boost(entry.guide_id, &f_prompt);
+        for tok in &query_tokens {
+            if entry.body_words.contains(tok) {
+                let df = index.doc_freq.get(tok).copied().unwrap_or(total_docs);
+                let specificity = (total_docs + 1).saturating_sub(df).max(1);
+                score += specificity * 3;
+                if entry.heading_words.contains(tok) {
+                    score += specificity * 2;
+                }
+            }
+        }
+        if score >= MIN_GUIDE_MATCH_SCORE && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((entry.doc_path.as_str(), score));
+        }
+    }
+    best.map(|(p, _)| p.to_owned())
 }
 
 /// Fast `< 15ms` offline onboarding guide response helper (`[DEFECT-2]`).
@@ -3798,13 +3994,34 @@ mod tests {
         let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
 
         let default_guide_cards = [
-            "🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay",
-            "📈 Cách lọc cổ phiếu chuẩn QMV, đọc RRG & phóng full bảng Phân Tích",
-            "📌 Cách ghim Kế hoạch lên Biểu đồ & dùng Lập Lệnh kiểm tra lỗi cũ",
-            "🧪 Cách luyện tập mù Dojo, xem lại 141 Chiến dịch & Sao lưu dữ liệu",
+            (
+                "🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay",
+                "guide_01",
+                "Cẩm Nang 1:",
+            ),
+            (
+                "📈 Cách lọc cổ phiếu chuẩn QMV, đọc RRG & phóng full bảng Phân Tích",
+                "guide_02",
+                "Cẩm Nang 2:",
+            ),
+            (
+                "📌 Cách ghim Kế hoạch lên Biểu đồ & dùng Lập Lệnh kiểm tra lỗi cũ",
+                "guide_04",
+                "Cẩm Nang 4:",
+            ),
+            (
+                "🧪 Cách luyện tập mù Dojo, xem lại 141 Chiến dịch & Sao lưu dữ liệu",
+                "guide_05",
+                "Cẩm Nang 5:",
+            ),
         ];
 
-        for card_prompt in default_guide_cards {
+        let mut distinct_guide_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut distinct_cam_nang_titles: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for (card_prompt, expected_guide_id, expected_header_prefix) in default_guide_cards {
             assert_eq!(
                 classify_companion_intent(card_prompt),
                 CompanionIntentKind::OnboardingAndGuide,
@@ -3824,9 +4041,21 @@ mod tests {
                 "Fast offline guide synthesis for `{card_prompt}` took {elapsed_ms:.2}ms (must be < 15ms)"
             );
 
+            let f1_chip_target = out
+                .action_chips
+                .iter()
+                .find(|c| c.action_kind == "open_guide_f1")
+                .and_then(|c| c.target.clone())
+                .expect("must emit open_guide_f1 action chip with matched guide_id");
+            assert_eq!(
+                f1_chip_target, expected_guide_id,
+                "Guide card `{card_prompt}` must route to `{expected_guide_id}`, got `{f1_chip_target}`"
+            );
+            distinct_guide_ids.insert(f1_chip_target);
+
             let md = &out.offline_reply_markdown;
             let mut numbered_sections: Vec<usize> = Vec::new();
-            let mut cam_nang_headers = 0usize;
+            let mut cam_nang_headers: Vec<String> = Vec::new();
             for line in md.lines() {
                 let Some(rest) = line.strip_prefix("- **") else {
                     continue;
@@ -3836,7 +4065,7 @@ mod tests {
                 };
                 let h_trim = heading.trim();
                 if h_trim.starts_with("Cẩm Nang ") {
-                    cam_nang_headers += 1;
+                    cam_nang_headers.push(h_trim.to_owned());
                 }
                 let digits: String = h_trim.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if !digits.is_empty() && h_trim[digits.len()..].starts_with('.') {
@@ -3845,9 +4074,17 @@ mod tests {
             }
 
             assert_eq!(
-                cam_nang_headers, 1,
-                "Reply for `{card_prompt}` must come from strictly 1 coherent guide chapter, got {cam_nang_headers} headers:\n{md}"
+                cam_nang_headers.len(),
+                1,
+                "Reply for `{card_prompt}` must come from strictly 1 coherent guide chapter, got {cam_nang_headers:?}:\n{md}"
             );
+            assert!(
+                cam_nang_headers[0].starts_with(expected_header_prefix),
+                "Guide card `{card_prompt}` expected `{expected_header_prefix}`, got `{}`:\n{md}",
+                cam_nang_headers[0]
+            );
+            distinct_cam_nang_titles.insert(cam_nang_headers.remove(0));
+
             assert!(
                 numbered_sections.len() >= 3,
                 "Reply for `{card_prompt}` must include at least sections 1..=3, got {numbered_sections:?}:\n{md}"
@@ -3858,5 +4095,31 @@ mod tests {
                 "Numbered sections for `{card_prompt}` must be strictly sequential 1 -> 2 -> 3 (never 3 before 1!), got {numbered_sections:?}:\n{md}"
             );
         }
+
+        assert_eq!(
+            distinct_guide_ids.len(),
+            4,
+            "All 4 default Sumi AI guide cards MUST map to 4 distinct guide chapters, got {distinct_guide_ids:?}"
+        );
+        assert_eq!(
+            distinct_cam_nang_titles.len(),
+            4,
+            "All 4 default Sumi AI guide cards MUST render 4 distinct Cẩm Nang titles, got {distinct_cam_nang_titles:?}"
+        );
+
+        // Also verify glossary terminology prompt routes to `guide_03` (`Cẩm Nang 3`)
+        let glossary_out = build_offline_companion_response(
+            &store,
+            "Giải thích thuật ngữ Keylevel, LVN/HVN và Action Ruler là gì?",
+            Some(COMPANION_DAILY_SESSION_KEY),
+        )
+        .unwrap();
+        assert!(
+            glossary_out
+                .offline_reply_markdown
+                .contains("- **Cẩm Nang 3:"),
+            "Terminology prompt must route to Cẩm Nang 3:\n{}",
+            glossary_out.offline_reply_markdown
+        );
     }
 }
