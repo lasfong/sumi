@@ -1123,21 +1123,43 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       expect(sealSpy).toHaveBeenCalledTimes(1)
       expect(syncEodSpy).not.toHaveBeenCalled()
 
-      // Verify exact algebraic inversion of KLineChart v10 `YAxisImp.calcRange` (`top / (1 + top + bottom)`)
-      const { computeCandlePaneYAxisGap, computeSubPaneYAxisGap } = await import(
-        '../chart/subPaneWindowBudget'
+      // Verify exact algebraic inversion of KLineChart v10 `YAxisImp.calcRange`
+      // INCLUDING KLineChart's `if (topRate >= 1) topRate = topRate / height` pixel-unit cliff!
+      const {
+        computeCandlePaneYAxisGap,
+        computeSubPaneYAxisGap,
+        evaluateKlineYAxisGapClearancePx,
+      } = await import('../chart/subPaneWindowBudget')
+      const { resolveTopLeftLegendRayStartX } = await import(
+        '../chart/overlays/tradingViewOverlays'
       )
-      const gap168 = computeCandlePaneYAxisGap(168, false, false)
-      const screenTopPx168 = (gap168.top / (1 + gap168.top + gap168.bottom)) * 168
-      expect(screenTopPx168).toBeGreaterThanOrEqual(67.5)
 
+      // 150px Dojo `candle_pane` (used to collapse to 1.1px when returning bare float 1.214!)
+      const gap150Dojo = computeCandlePaneYAxisGap(150, false, false)
+      expect(evaluateKlineYAxisGapClearancePx(gap150Dojo, 150).topPx).toBeGreaterThanOrEqual(67.5)
+
+      // 168px & 160px `4-Grid` `candle_pane`
+      const gap168Grid = computeCandlePaneYAxisGap(168, true, false)
+      expect(evaluateKlineYAxisGapClearancePx(gap168Grid, 168).topPx).toBeGreaterThanOrEqual(71.5)
+      const gap160Grid = computeCandlePaneYAxisGap(160, true, false)
+      expect(evaluateKlineYAxisGapClearancePx(gap160Grid, 160).topPx).toBeGreaterThanOrEqual(71.5)
+
+      // 360px single-chart `candle_pane` with High/Low price callouts enabled
       const gap360Hl = computeCandlePaneYAxisGap(360, false, true)
-      const screenTopPx360 = (gap360Hl.top / (1 + gap360Hl.top + gap360Hl.bottom)) * 360
-      expect(screenTopPx360).toBeGreaterThanOrEqual(87.5)
+      expect(evaluateKlineYAxisGapClearancePx(gap360Hl, 360).topPx).toBeGreaterThanOrEqual(87.5)
 
-      const flowGap78 = computeSubPaneYAxisGap(78, true)
-      const flowTopPx78 = (flowGap78.top / (1 + flowGap78.top + flowGap78.bottom)) * 78
-      expect(flowTopPx78).toBeGreaterThanOrEqual(41.5)
+      // 84px `SUMI_V4_FLOW_PULSE` sub-pane (used to collapse to 1.2px when returning 1.235!)
+      const flowGap84 = computeSubPaneYAxisGap(84, true)
+      expect(evaluateKlineYAxisGapClearancePx(flowGap84, 84).topPx).toBeGreaterThanOrEqual(44.5)
+
+      // 52px compact `VOL(5,20)` sub-pane in Dojo & `4-Grid` (used to collapse to 1.3px when returning 1.508!)
+      const volGap52 = computeSubPaneYAxisGap(52, false)
+      expect(evaluateKlineYAxisGapClearancePx(volGap52, 52).topPx).toBeGreaterThanOrEqual(25.5)
+
+      // Horizontal dashed rays (`TRẦN`, `SL`, `TP`) never strike through top-left Row 1..4 legends
+      expect(resolveTopLeftLegendRayStartX(28, 540, 168)).toBeGreaterThanOrEqual(350)
+      expect(resolveTopLeftLegendRayStartX(52, 620, 188)).toBeGreaterThanOrEqual(350)
+      expect(resolveTopLeftLegendRayStartX(80, 540, 168)).toBe(0)
     } finally {
       vi.useRealTimers()
       sealSpy.mockRestore()

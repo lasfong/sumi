@@ -655,6 +655,33 @@ function buildDisplacedPillLeaderTick(
   }
 }
 
+/**
+ * Computes the horizontal starting X coordinate (`lineStartX`) for full-width price rays/bands
+ * (`brokerOrderLine`, `vnPriceBandLine`, `weeklyScenarioBand`) so rays that fall inside the
+ * top-left header/OHLC/indicator legend box (`0 <= y < headerKeepOutY`) start cleanly to the
+ * right of the legend text instead of striking horizontally across ticker/OHLC/MA characters.
+ */
+export function resolveTopLeftLegendRayStartX(
+  y: number,
+  boundingWidth: number,
+  boundingHeight: number,
+): number {
+  if (!Number.isFinite(y) || boundingWidth <= 80) return 0
+  const isCompactHeaderPane = boundingWidth < 720 || boundingHeight < 270
+  const headerKeepOutY = isCompactHeaderPane ? 74 : 70
+  if (y < 0 || y >= headerKeepOutY) {
+    return 0
+  }
+  const rawKeepOutX = isCompactHeaderPane
+    ? y < 22
+      ? Math.min(Math.round(boundingWidth * 0.72), 390)
+      : Math.min(Math.round(boundingWidth * 0.68), 365)
+    : y < 40
+      ? Math.min(Math.round(boundingWidth * 0.58), 520)
+      : Math.min(Math.round(boundingWidth * 0.62), 660)
+  return Math.max(0, Math.min(Math.max(0, boundingWidth - 56), rawKeepOutX))
+}
+
 export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
   name: 'brokerOrderLine',
   totalStep: 2,
@@ -716,13 +743,14 @@ export const brokerOrderLine: OverlayTemplate<BrokerOrderExtendData> = {
       keepOutPx,
     )
     const leaderTick = buildDisplacedPillLeaderTick(pillRightX, label, y, pillY, color)
+    const lineStartX = resolveTopLeftLegendRayStartX(y, bounding.width, bounding.height)
 
     const figures: OverlayFigure[] = [
       {
         type: 'line',
         attrs: {
           coordinates: [
-            { x: 0, y },
+            { x: lineStartX, y },
             { x: bounding.width, y },
           ],
         },
@@ -805,6 +833,7 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
       keepOutPx,
     )
     const leaderTick = buildDisplacedPillLeaderTick(pillRightX, text, y, pillY, color)
+    const lineStartX = resolveTopLeftLegendRayStartX(y, bounding.width, bounding.height)
 
     const figures: OverlayFigure[] = [
       {
@@ -812,7 +841,7 @@ export const vnPriceBandLine: OverlayTemplate<VnBandExtendData> = {
         ignoreEvent: true,
         attrs: {
           coordinates: [
-            { x: 0, y },
+            { x: lineStartX, y },
             { x: bounding.width, y },
           ],
         },
@@ -1588,15 +1617,16 @@ export const weeklyScenarioBand: OverlayTemplate<WeeklyScenarioBandExtendData> =
       labelY,
       badgeBgColor,
     )
+    const bandStartX = resolveTopLeftLegendRayStartX(topY, bounding.width, bounding.height)
 
     const figures: OverlayFigure[] = [
       {
         type: 'rect',
         ignoreEvent: true,
         attrs: {
-          x: 0,
+          x: bandStartX,
           y: topY,
-          width: bounding.width,
+          width: Math.max(0, bounding.width - bandStartX),
           height: bandHeight,
         },
         styles: {

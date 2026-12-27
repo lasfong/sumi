@@ -59,6 +59,7 @@ function createSumiV4FlowCtxProxy(
   ctx: CanvasRenderingContext2D,
   shiftHudPillToSecondRow: boolean,
   shiftRightPx: number,
+  suppressHudPill = false,
 ): CanvasRenderingContext2D {
   return new Proxy(ctx, {
     get(target, prop) {
@@ -73,6 +74,7 @@ function createSumiV4FlowCtxProxy(
           h: number,
           radii?: number | DOMPointInit | Array<number | DOMPointInit>,
         ) => {
+          if (suppressHudPill) return
           const isHudPill = shiftHudPillToSecondRow && y < 18
           const adjX = isHudPill ? x + shiftRightPx : x
           const adjY = isHudPill ? 22 : y
@@ -81,6 +83,7 @@ function createSumiV4FlowCtxProxy(
       }
       if (prop === 'fillText') {
         return (text: string, x: number, y: number, maxWidth?: number) => {
+          if (suppressHudPill) return
           const clean = normalizeSumiV4ProvenanceCopy(String(text))
           const isHudText = shiftHudPillToSecondRow && y < 22
           const adjX = isHudText ? x + shiftRightPx : x
@@ -293,17 +296,25 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
       }
       if (isSumiV4Flow) {
         const rawWidth = params.bounding.width
-        if (rawWidth < 500 || params.bounding.height < 48) {
+        if (params.bounding.height < 44) {
           return false
         }
-        // Always place the right-hand HUD pill on Row 2 (`y = 22px`) whenever height >= 52px so
+        // On compact mini-sub-panes (`< 68px` height or `< 560px` width, e.g. 4-Grid), keep the
+        // Money-Box Cloud + bottom `EM03 × VPA` pulse strip while suppressing the Row-2 HUD pill.
+        const suppressHudPill = params.bounding.height < 68 || rawWidth < 560
+        // Always place the right-hand HUD pill on Row 2 (`y = 22px`) whenever height >= 68px so
         // it NEVER collides with Row-1 indicator titles/values (`Sumi v4 Flow · ⚡ Native BB v4.1 (T+2) ... EM03/MPICP`)
         // or top-right `[↑ ↓ ⌄ ⤢ ✕]` window buttons at any pane width!
         const shiftToSecondRow = params.bounding.height >= 52 || rawWidth < 1320
         const targetRightEdge = shiftToSecondRow ? rawWidth : Math.max(240, rawWidth - 118)
         const adjWidth = Math.min(targetRightEdge, 879)
         const shiftRightPx = Math.max(0, targetRightEdge - adjWidth)
-        const proxiedCtx = createSumiV4FlowCtxProxy(params.ctx, shiftToSecondRow, shiftRightPx)
+        const proxiedCtx = createSumiV4FlowCtxProxy(
+          params.ctx,
+          shiftToSecondRow,
+          shiftRightPx,
+          suppressHudPill,
+        )
         return origDraw({
           ...params,
           ctx: proxiedCtx,

@@ -376,6 +376,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const selectedDrawingRef = useRef(selectedDrawing)
   selectedDrawingRef.current = selectedDrawing
   const consumedScrollNonceRef = useRef<number>(0)
+  const appliedSubPaneGapHeightsRef = useRef<Map<string, string>>(new Map())
 
   const syncCandlePaneAnchor = useCallback(() => {
     const chart = chartRef.current
@@ -383,8 +384,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const rootSz = chart.getSize('candle_pane', 'root')
     const mainSz = chart.getSize('candle_pane', 'main')
     const yAxisSz = chart.getSize('candle_pane', 'yAxis')
-    const candleHeightPx = Math.round(rootSz?.height ?? mainSz?.height ?? 0)
-    const mainBottomPx = Math.round((rootSz?.top ?? 0) + candleHeightPx)
+    const candleHeightPx = Math.round(mainSz?.height ?? yAxisSz?.height ?? rootSz?.height ?? 0)
+    const rootHeightPx = Math.round(rootSz?.height ?? candleHeightPx)
+    const mainBottomPx = Math.round((rootSz?.top ?? 0) + rootHeightPx)
     const yAxisWidthPx = Math.round(
       yAxisSz?.width && yAxisSz.width > 0
         ? yAxisSz.width
@@ -429,11 +431,25 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       const tracked = activeMap.get(spec.id)
       if (!tracked) return
       const subRoot = chart.getSize(tracked.paneId, 'root')
+      const subMain = chart.getSize(tracked.paneId, 'main')
       const subYAxis = chart.getSize(tracked.paneId, 'yAxis')
       if (!subRoot || subRoot.height < 18) return
       const roundedH = Math.round(subRoot.height)
+      const measuredMainH = Math.round(subMain?.height ?? subYAxis?.height ?? roundedH)
       const explicitCol = Boolean(spec.collapsed) || spec.visible === false
       const isEffCol = explicitCol || roundedH <= 26
+      const isMaximized = curPane.maximizedPaneId === tracked.paneId
+      if (!isEffCol && !isMaximized && measuredMainH >= 34) {
+        const isFlow = spec.name === 'SUMI_V4_FLOW_PULSE'
+        const gapKey = `${measuredMainH}:${isFlow ? 1 : 0}`
+        if (appliedSubPaneGapHeightsRef.current.get(tracked.paneId) !== gapKey) {
+          appliedSubPaneGapHeightsRef.current.set(tracked.paneId, gapKey)
+          chart.overrideYAxis({
+            paneId: tracked.paneId,
+            gap: computeSubPaneYAxisGap(measuredMainH, isFlow),
+          })
+        }
+      }
       nextBars.push({
         specId: spec.id,
         paneId: tracked.paneId,
@@ -445,7 +461,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ),
         collapsed: isEffCol,
         autoCollapsed: !explicitCol && roundedH <= 26,
-        isMaximized: curPane.maximizedPaneId === tracked.paneId,
+        isMaximized,
         canMoveUp: idx > 0,
         canMoveDown: idx < mountedSubs.length - 1,
       })
@@ -651,12 +667,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const handleResetView = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
-    const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
-    const showHl = !isMultiPane && curRootH >= 340
+    const curMainH =
+      chart.getSize('candle_pane', 'main')?.height ??
+      chart.getSize('candle_pane', 'root')?.height ??
+      0
+    const showHl = !isMultiPane && curMainH >= 340
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane, showHl),
+      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl),
     })
     chart.setBarSpace(8)
     chart.scrollToRealTime(200)
@@ -666,12 +685,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const handleAutoFitYAxis = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
-    const curRootH = chart.getSize('candle_pane', 'root')?.height ?? 0
-    const showHl = !isMultiPane && curRootH >= 340
+    const curMainH =
+      chart.getSize('candle_pane', 'main')?.height ??
+      chart.getSize('candle_pane', 'root')?.height ??
+      0
+    const showHl = !isMultiPane && curMainH >= 340
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: paneRef.current.priceScale,
-      gap: computeCandlePaneYAxisGap(curRootH, isMultiPane, showHl),
+      gap: computeCandlePaneYAxisGap(curMainH, isMultiPane, showHl),
     })
     chart.resize()
   }, [isMultiPane])
@@ -1728,11 +1750,31 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         const yDom =
           typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
         if (yDom) yDom.style.visibility = 'visible'
+        const isFlow = spec.name === 'SUMI_V4_FLOW_PULSE'
+        appliedSubPaneGapHeightsRef.current.set(targetPaneId, `${normalH}:${isFlow ? 1 : 0}`)
       }
     })
 
     queueMicrotask(() => {
       syncCandlePaneAnchor()
+      const c = chartRef.current
+      if (!c || typeof c.getSize !== 'function') return
+      const liveCandleMainH = Math.round(
+        c.getSize('candle_pane', 'main')?.height ??
+          c.getSize('candle_pane', 'root')?.height ??
+          0,
+      )
+      if (liveCandleMainH > 40) {
+        c.overrideYAxis({
+          paneId: 'candle_pane',
+          name: paneRef.current.priceScale,
+          gap: computeCandlePaneYAxisGap(
+            liveCandleMainH,
+            isMultiPane,
+            !isMultiPane && liveCandleMainH >= 340,
+          ),
+        })
+      }
     })
   }, [
     syncCandlePaneAnchor,
