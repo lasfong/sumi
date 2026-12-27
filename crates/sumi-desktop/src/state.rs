@@ -112,6 +112,10 @@ pub struct ReplayRuntime {
     pub controller: ReplayController,
     pub speed_multiplier: f64,
     pub blind_drill: Option<BlindDrillMeta>,
+    /// Alert IDs (`frequency != "once_per_bar_close"`) already fired in memory during this Replay session (`[P1-WS-01]`).
+    pub replay_fired_once_alert_ids: HashSet<String>,
+    /// Per-alert last replay `cursor_index` where the alert fired in memory (for `cooldown_bars`, `[P1-WS-01]`).
+    pub replay_last_fired_bar_idx: HashMap<String, usize>,
 }
 
 /// Active Paper Broker session (either live chart or synchronized with Bar Replay).

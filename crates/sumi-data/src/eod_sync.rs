@@ -233,12 +233,12 @@ pub fn upgrade_and_seed_market_store(
     Ok((merged_rows, pit_upserted))
 }
 
-/// Computes the exact `15:05:00 ICT` (`08:05:00 UTC`) post-close Unix millisecond cutoff
-/// for the Vietnam trading session day represented by `target_session_ms`.
+/// Computes the exact `15:10:00 ICT` (`08:10:00 UTC`) post-close Unix millisecond cutoff
+/// for the Vietnam trading session day represented by `target_session_ms` (`1:1` with `VnSessionClock`).
 #[must_use]
 pub fn vn_session_close_1505_ict_ms(target_session_ms: i64) -> i64 {
     let ict_day = (target_session_ms + 7 * 3_600_000).div_euclid(86_400_000);
-    ict_day.saturating_mul(86_400_000) + (8 * 3_600 + 5 * 60) * 1_000
+    ict_day.saturating_mul(86_400_000) + (8 * 3_600 + 10 * 60) * 1_000
 }
 
 /// Determines whether `sumi sync-eod` / `"Đồng Bộ Chốt Phiên 15:05"` should automatically trigger
@@ -483,7 +483,7 @@ where
 {
     if service.policy().offline_mode {
         return Err(DataError::Offline(
-            "Không thể đồng bộ chốt phiên EOD 15:05 khi đang bật chế độ Offline.".to_owned(),
+            "Không thể đồng bộ chốt phiên EOD 15:10 khi đang bật chế độ Offline.".to_owned(),
         ));
     }
 
@@ -3140,6 +3140,17 @@ mod wake_resilience_tests {
         assert_eq!(
             store.series_meta(&fpt_key).unwrap().unwrap().updated_at_ms,
             tue_ms
+        );
+    }
+
+    #[test]
+    fn vn_eod_finalization_cutoff_matches_1510_ict_session_clock() {
+        let day_utc_ms = sumi_core::data::days_from_civil(2026, 12, 24) * 86_400_000;
+        let cutoff_ms = vn_session_close_1505_ict_ms(day_utc_ms);
+        assert_eq!(
+            cutoff_ms - day_utc_ms,
+            (8 * 3_600 + 10 * 60) * 1_000,
+            "EOD finalization cutoff must be 15:10:00 ICT (08:10:00 UTC) to match VnSessionClock 1:1"
         );
     }
 }

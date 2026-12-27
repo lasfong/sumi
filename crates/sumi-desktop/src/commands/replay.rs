@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -493,6 +493,8 @@ pub async fn replay_start(
             controller,
             speed_multiplier: 1.0,
             blind_drill: None,
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         });
     }
 
@@ -690,6 +692,8 @@ pub async fn replay_start_random_blind_drill(
             controller,
             speed_multiplier: 1.0,
             blind_drill: Some(drill_meta.clone()),
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         });
     }
 
@@ -880,6 +884,8 @@ pub async fn replay_start_campaign_blind_drill(
             controller,
             speed_multiplier: 1.0,
             blind_drill: Some(drill_meta.clone()),
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         });
     }
 
@@ -1012,6 +1018,8 @@ pub async fn replay_step(
         base_bars_clone,
         base_candles,
         blind_drill_meta,
+        fired_once_snapshot,
+        last_fired_idx_snapshot,
     ) = {
         let mut rg = state.replay.lock().await;
         let rt = rg.as_mut().ok_or_else(|| {
@@ -1030,6 +1038,10 @@ pub async fn replay_step(
             .controller
             .base_cursor_index
             .min(rt.base_bars.len().saturating_sub(1));
+        if new_idx < prev_idx {
+            rt.replay_last_fired_bar_idx
+                .retain(|_, &mut idx| idx <= new_idx);
+        }
         let is_single_forward = delta == 1 && new_idx == prev_idx + 1;
         let stepped = if is_single_forward {
             rt.base_bars.get(new_idx).copied()
@@ -1084,6 +1096,8 @@ pub async fn replay_step(
             rt.base_bars.clone(),
             rt.base_candles.clone(),
             masked_blind_drill(rt),
+            rt.replay_fired_once_alert_ids.clone(),
+            rt.replay_last_fired_bar_idx.clone(),
         )
     };
 
@@ -1110,7 +1124,7 @@ pub async fn replay_step(
         build_broker_snapshot(&state, &broker, true)?
     };
 
-    // Evaluate armed Price + Drawing-Line + Indicator (`RSI`/`MACD`/`EMA`) alerts causally during Replay.
+    // Evaluate armed Price + Drawing-Line + Indicator (`RSI`/`MACD`/`EMA`) alerts causally & READ-ONLY during Replay (`[P1-WS-01]`).
     // During an unrevealed Blind Drill, NEVER evaluate alerts belonging to `rt.ticker` — only `display_ticker` (`alias_code`, `W6-03`)!
     let _ = ticker;
     let triggered_alerts = if new_idx > prev_idx
@@ -1119,11 +1133,38 @@ pub async fn replay_step(
         let ws = state.workspace.clone();
         let t = display_ticker.clone();
         let iv_str = iv.as_str().to_owned();
-        tokio::task::spawn_blocking(move || {
-            evaluate_replay_bar_alerts(&ws, &t, prev_c, &bar, &causal_alert_bars, Some(&iv_str))
-        })
-        .await
-        .unwrap_or_default()
+        let mut fired_once = fired_once_snapshot;
+        let mut last_fired_idx = last_fired_idx_snapshot;
+        let (fired, next_fired_once, next_last_fired_idx) =
+            tokio::task::spawn_blocking(move || {
+                let hits = evaluate_replay_bar_alerts(
+                    &ws,
+                    &t,
+                    prev_c,
+                    &bar,
+                    &causal_alert_bars,
+                    Some(&iv_str),
+                    new_idx,
+                    &mut fired_once,
+                    &mut last_fired_idx,
+                );
+                (hits, fired_once, last_fired_idx)
+            })
+            .await
+            .unwrap_or_default();
+        if !fired.is_empty() {
+            let mut rg = state.replay.lock().await;
+            if let Some(rt) = rg.as_mut() {
+                rt.replay_fired_once_alert_ids.extend(next_fired_once);
+                for (aid, bidx) in next_last_fired_idx {
+                    rt.replay_last_fired_bar_idx
+                        .entry(aid)
+                        .and_modify(|cur| *cur = (*cur).max(bidx))
+                        .or_insert(bidx);
+                }
+            }
+        }
+        fired
     } else {
         Vec::new()
     };
@@ -1185,6 +1226,8 @@ pub async fn replay_jump(
             .controller
             .base_cursor_index
             .min(rt.base_bars.len().saturating_sub(1));
+        rt.replay_last_fired_bar_idx
+            .retain(|_, &mut idx| idx <= new_idx);
         let vis = rt.base_bars[..=new_idx].to_vec();
         let cutoff_bar = rt.base_bars.get(new_idx).copied();
         let prev_close = new_idx
@@ -1522,6 +1565,8 @@ pub async fn resume_replay_session(
             controller,
             speed_multiplier: clamped_speed,
             blind_drill: None,
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         });
     }
 
@@ -1629,6 +1674,8 @@ mod tests {
             controller: ctrl,
             speed_multiplier: 1.0,
             blind_drill: None,
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         };
 
         let h4 = materialize_replay_bars(&rt, Interval::H4, &store);
@@ -1794,6 +1841,8 @@ mod tests {
                 cut_date: "2024-01-18".to_owned(),
                 time_shift_ms,
             }),
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
         };
 
         // 1. Save session MUST be blocked while unrevealed
@@ -1833,6 +1882,8 @@ mod tests {
             triggered_at_ms: None,
         })
         .unwrap();
+        let mut fired_once = HashSet::new();
+        let mut last_fired_idx = HashMap::new();
         let fired = evaluate_replay_bar_alerts(
             &ws,
             &display_ticker_for_runtime(&rt),
@@ -1840,10 +1891,151 @@ mod tests {
             &scaled_d1[cut_idx],
             &scaled_d1[..=cut_idx],
             Some("1D"),
+            cut_idx,
+            &mut fired_once,
+            &mut last_fired_idx,
         );
         assert!(
             fired.is_empty(),
             "Real ticker alert must NEVER fire during unrevealed Blind Drill!"
+        );
+    }
+
+    #[test]
+    fn replay_bar_alerts_fire_in_memory_without_mutating_live_sqlite_armed_alerts() {
+        let ws = crate::workspace_db::WorkspaceStore::open_in_memory().unwrap();
+        let t0 = 1_700_000_000_000_i64;
+        let step = 86_400_000_i64;
+
+        // 1. Seed a real live `"once"` armed alert AND a `"once_per_bar_close"` cooldown alert on `HOSE:FPT`
+        ws.upsert_alert(&PriceAlertRecord {
+            id: "al_live_once_fpt".to_owned(),
+            ticker: "HOSE:FPT".to_owned(),
+            alert_kind: "price".to_owned(),
+            condition: "cross_above".to_owned(),
+            target_price: 105_000.0,
+            interval: Some("1D".to_owned()),
+            params_json: None,
+            sound_enabled: true,
+            message: "Breakout 105k".to_owned(),
+            status: "armed".to_owned(),
+            frequency: "once".to_owned(),
+            cooldown_bars: 0,
+            last_fired_bar_ts: None,
+            created_at_ms: t0,
+            triggered_at_ms: None,
+        })
+        .unwrap();
+        ws.upsert_alert(&PriceAlertRecord {
+            id: "al_live_cooldown_fpt".to_owned(),
+            ticker: "HOSE:FPT".to_owned(),
+            alert_kind: "price".to_owned(),
+            condition: "cross_above".to_owned(),
+            target_price: 105_000.0,
+            interval: Some("1D".to_owned()),
+            params_json: None,
+            sound_enabled: true,
+            message: "Repeated 105k".to_owned(),
+            status: "armed".to_owned(),
+            frequency: "once_per_bar_close".to_owned(),
+            cooldown_bars: 1,
+            // Even if live alert fired in 2026 (`t0 + 500 * step`), historical 2023 replay (`t0 + 1..4 * step`) must work!
+            last_fired_bar_ts: Some(t0 + 500 * step),
+            created_at_ms: t0,
+            triggered_at_ms: Some(t0 + 500 * step),
+        })
+        .unwrap();
+
+        let b0 = OhlcvBar::new(t0, 102_000.0, 104_000.0, 101_000.0, 103_500.0, 1_000_000.0);
+        let b1 = OhlcvBar::new(
+            t0 + step,
+            103_500.0,
+            106_500.0,
+            103_000.0,
+            106_000.0,
+            1_200_000.0,
+        );
+        let b2 = OhlcvBar::new(
+            t0 + 2 * step,
+            104_000.0,
+            106_200.0,
+            103_800.0,
+            105_500.0,
+            900_000.0,
+        );
+        let b3 = OhlcvBar::new(
+            t0 + 3 * step,
+            104_200.0,
+            107_000.0,
+            104_000.0,
+            106_800.0,
+            1_500_000.0,
+        );
+
+        let mut fired_once = HashSet::new();
+        let mut last_fired_idx = HashMap::new();
+
+        // Step 1 (`idx = 1`): crosses 105k -> BOTH `once` and `once_per_bar_close` fire in simulated toast output
+        let hits_1 = evaluate_replay_bar_alerts(
+            &ws,
+            "HOSE:FPT",
+            b0.close,
+            &b1,
+            &[b0, b1],
+            Some("1D"),
+            1,
+            &mut fired_once,
+            &mut last_fired_idx,
+        );
+        assert_eq!(hits_1.len(), 2);
+        assert!(hits_1.iter().all(|a| a.status == "armed"));
+
+        // Step 2 (`idx = 2`): prev_close=104k -> 105.5k crosses again, but:
+        // - `al_live_once_fpt` is suppressed by `fired_once`
+        // - `al_live_cooldown_fpt` (`cooldown_bars = 1`, `2 - 1 <= 1`) is suppressed by cooldown
+        let hits_2 = evaluate_replay_bar_alerts(
+            &ws,
+            "HOSE:FPT",
+            104_000.0,
+            &b2,
+            &[b0, b1, b2],
+            Some("1D"),
+            2,
+            &mut fired_once,
+            &mut last_fired_idx,
+        );
+        assert!(hits_2.is_empty());
+
+        // Step 3 (`idx = 3`): `3 - 1 = 2 > 1` -> `al_live_cooldown_fpt` fires again, while `al_live_once_fpt` stays once-per-session
+        let hits_3 = evaluate_replay_bar_alerts(
+            &ws,
+            "HOSE:FPT",
+            104_200.0,
+            &b3,
+            &[b0, b1, b2, b3],
+            Some("1D"),
+            3,
+            &mut fired_once,
+            &mut last_fired_idx,
+        );
+        assert_eq!(hits_3.len(), 1);
+        assert_eq!(hits_3[0].id, "al_live_cooldown_fpt");
+
+        // CRITICAL PROOF (`[P1-WS-01]`): SQLite `WorkspaceStore` remains 100% untouched (`armed`, 0 trigger logs)!
+        let persisted = ws.list_alerts().unwrap();
+        let once_db = persisted
+            .iter()
+            .find(|a| a.id == "al_live_once_fpt")
+            .expect("once alert present");
+        assert_eq!(
+            once_db.status, "armed",
+            "Live SQLite `once` alert MUST stay `armed` after Bar Replay fires!"
+        );
+        assert_eq!(once_db.triggered_at_ms, None);
+        assert_eq!(once_db.last_fired_bar_ts, None);
+        assert!(
+            ws.list_alert_trigger_logs(50).unwrap().is_empty(),
+            "Bar Replay must write 0 rows to live `alert_trigger_logs`!"
         );
     }
 

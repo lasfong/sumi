@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Sumi Supercharts v4.3 — Pure-Rust Local EOD & Derivatives Intraday Sync (`15:25 ICT`, Mon–Fri)
+  Sumi Supercharts v4.6.0 — Pure-Rust Local EOD & Derivatives Intraday Sync (`15:25 ICT`, Mon–Fri)
   - Zero LLM / `agy acp` calls (100% Google Antigravity ToS compliant)
   - Zero VPS / R2 / cloud calls (writes solely to local `~/.local/share/sumi/sumi_market.db`)
 
   OPTIONAL TEMPLATE ONLY — DO NOT INSTALL BY AI AGENTS ON THE DEV MAC (`/Users/mizuhara/workspace`).
-  Sumi operates 100% on-demand in-app on both Windows PC and macOS (`Đồng Bộ Chốt Phiên 15:05`).
+  Sumi operates 100% on-demand in-app on both Windows PC and macOS (`Đồng Bộ Chốt Phiên 15:10`).
   Only a human operator whose primary daily trading workstation is macOS may manually install this:
     sed "s|__HOME__|$HOME|g" scripts/vn.qmv.sumi.eod-sync.plist.example \
       > "$HOME/Library/LaunchAgents/vn.qmv.sumi.eod-sync.plist"

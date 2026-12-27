@@ -1366,6 +1366,142 @@ pub fn matches_vi_search_query(query: &str, fields: &[&str]) -> bool {
     q_norm.split_whitespace().all(|tok| combined.contains(tok))
 }
 
+/// Returns expanded Vietnamese & English sector search keywords for domestic Vietnam equities so
+/// natural queries (`"chung khoan"`, `"ngan hang"`, `"bat dong san"`, `"dau khi"`, `"ban le"`)
+/// match accurately even when a provider symbol description is in English.
+#[must_use]
+pub fn vn_sector_search_keywords(exchange: &str, symbol: &str) -> &'static str {
+    if !matches!(exchange, "HOSE" | "HNX" | "UPCOM") {
+        return "";
+    }
+    let sym_up = symbol.trim().to_ascii_uppercase();
+    if ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
+        || sym_up.starts_with("VN30F")
+        || sym_up.ends_with("F1!")
+    {
+        return "";
+    }
+    let (_, sec) = sumi_core::scanner::resolve_vn_sector_and_group(&sym_up);
+    match sec {
+        sumi_core::scanner::QmvSector::Banking => "Ngân hàng banking bank",
+        sumi_core::scanner::QmvSector::Brokerage => "Chứng khoán brokerage securities",
+        sumi_core::scanner::QmvSector::RealEstate => "BĐS Dân cư bất động sản real estate",
+        sumi_core::scanner::QmvSector::ConstructionSteel => {
+            "XD & VLXD / Thép xây dựng vật liệu thép steel"
+        }
+        sumi_core::scanner::QmvSector::Retail => "Bán lẻ retail",
+        sumi_core::scanner::QmvSector::TechnologyTelecom => {
+            "Công nghệ & Viễn thông phần mềm technology telecom"
+        }
+        sumi_core::scanner::QmvSector::IndustrialLogistics => {
+            "KCN & Cảng / Logistics khu công nghiệp cảng biển vận tải"
+        }
+        sumi_core::scanner::QmvSector::OilGasChemicals => {
+            "Dầu khí & Hóa chất phân bón cao su oil gas"
+        }
+        sumi_core::scanner::QmvSector::ConsumerFnb => "Thực phẩm & Thủy sản (F&B) đồ uống sữa",
+        sumi_core::scanner::QmvSector::UtilitiesDefensive => {
+            "Điện, Nước, Bảo hiểm & Dược dược phẩm y tế"
+        }
+        sumi_core::scanner::QmvSector::OtherCyclical => "Công nghiệp, Dệt may & Khác",
+        sumi_core::scanner::QmvSector::MarketIndex => "Chỉ số & Phái sinh",
+    }
+}
+
+/// Returns QMV bluechip priority rank (`0` = VN30/QMV30 & major VN indices/futures,
+/// `1` = QMV60 / DT1 institutional leaders, `2` = DT2 mid-caps, `3` = DT3 small-caps, `4` = other).
+#[must_use]
+pub fn vn_bluechip_search_rank(symbol: &str) -> u8 {
+    let sym_up = symbol.trim().to_ascii_uppercase();
+    if ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
+        || sym_up.starts_with("VN30F")
+        || sym_up.ends_with("F1!")
+    {
+        return 0;
+    }
+    match sumi_core::scanner::lookup_qmv_profile(&sym_up) {
+        Some(p) if p.in_qmv30 => 0,
+        Some(p) if p.in_qmv60 || p.money_tier == sumi_core::scanner::QmvMoneyTier::Dt1 => 1,
+        Some(p) if p.money_tier == sumi_core::scanner::QmvMoneyTier::Dt2 => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
+/// Word-boundary accent-insensitive Vietnamese symbol & sector matcher (`[P1-WS-04a]`).
+///
+/// Returns `Some(match_rank)` when `query` matches:
+/// - `0`: Exact symbol or exact ticker (`"fpt"`, `"hose:fpt"`)
+/// - `1`: Symbol prefix (`"vc"` -> `"vcb"`, `"vci"`)
+/// - `2`: Ticker prefix (`"hose:vc"` -> `"hose:vcb"`)
+/// - `3`: Exact whole-word match (`word == tok`) for EVERY query token across `(symbol, exchange, text_fields)`
+///   (prevents `"chung khoan"` from ever matching `"Khai khoáng chung"` where `"khoan"` prefixes `"khoang"`!)
+/// - `4`: Single-token prefix match ONLY when `q_tokens.len() == 1 && tok.len() >= 4` (or single-token
+///   symbol substring when `tok.len() >= 3`, e.g. `"usdt"` in `"btcusdt"`).
+#[must_use]
+pub fn match_vi_symbol_search_tokens(
+    query: &str,
+    symbol: &str,
+    exchange: &str,
+    ticker: &str,
+    text_fields: &[&str],
+) -> Option<u8> {
+    let q_norm = normalize_vi_search_ascii(query);
+    let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+    if q_tokens.is_empty() {
+        return Some(0);
+    }
+    let sym_norm = normalize_vi_search_ascii(symbol);
+    let ex_norm = normalize_vi_search_ascii(exchange);
+    let ticker_norm = normalize_vi_search_ascii(ticker);
+
+    if sym_norm == q_norm || ticker_norm == q_norm {
+        return Some(0);
+    }
+    if sym_norm.starts_with(&q_norm) {
+        return Some(1);
+    }
+    if ticker_norm.starts_with(&q_norm) {
+        return Some(2);
+    }
+
+    let mut norm_fields: Vec<String> = Vec::with_capacity(text_fields.len());
+    for f in text_fields {
+        if !f.is_empty() {
+            let n = normalize_vi_search_ascii(f);
+            if !n.is_empty() {
+                norm_fields.push(n);
+            }
+        }
+    }
+
+    let has_exact_word = |tok: &str| -> bool {
+        sym_norm == tok
+            || ex_norm == tok
+            || norm_fields
+                .iter()
+                .flat_map(|s| s.split_whitespace())
+                .any(|w| w == tok)
+    };
+    if q_tokens.iter().all(|tok| has_exact_word(tok)) {
+        return Some(3);
+    }
+
+    if q_tokens.len() == 1 {
+        let tok = q_tokens[0];
+        if (tok.len() >= 3 && sym_norm.contains(tok))
+            || (tok.len() >= 4
+                && norm_fields
+                    .iter()
+                    .flat_map(|s| s.split_whitespace())
+                    .any(|w| w.starts_with(tok)))
+        {
+            return Some(4);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

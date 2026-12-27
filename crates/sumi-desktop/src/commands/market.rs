@@ -512,6 +512,7 @@ fn matches_category(item: &SymbolSearchResult, category: Option<&str>) -> bool {
     let ex = item.exchange.to_ascii_uppercase();
     let mt = item.market_type.to_ascii_lowercase();
     match cat.as_str() {
+        "vn" => matches!(ex.as_str(), "HOSE" | "HNX" | "UPCOM"),
         "hose" => ex == "HOSE",
         "hnx" => ex == "HNX" && mt != "futures" && !item.symbol.starts_with("VN30F"),
         "upcom" => ex == "UPCOM",
@@ -544,15 +545,28 @@ pub async fn search_symbols(
     category: Option<String>,
     limit: Option<usize>,
 ) -> DesktopResult<Vec<SymbolSearchResult>> {
+    search_symbols_inner(&state, query, category, limit).await
+}
+
+pub(crate) async fn search_symbols_inner(
+    state: &AppState,
+    query: String,
+    category: Option<String>,
+    limit: Option<usize>,
+) -> DesktopResult<Vec<SymbolSearchResult>> {
     let max_items = limit.unwrap_or(40).clamp(1, 100);
     let q_trimmed = query.trim().to_owned();
     let q_upper = q_trimmed.to_ascii_uppercase();
 
-    let exchange_filter = match category.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("hose") => Some("HOSE"),
-        Some("hnx") => Some("HNX"),
-        Some("upcom") => Some("UPCOM"),
-        Some("crypto") => Some("BINANCE"),
+    let cat_norm = category
+        .as_deref()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let exchange_filter = match cat_norm.as_str() {
+        "hose" => Some("HOSE"),
+        "hnx" => Some("HNX"),
+        "upcom" => Some("UPCOM"),
+        "crypto" => Some("BINANCE"),
         _ => None,
     };
 
@@ -588,22 +602,27 @@ pub async fn search_symbols(
         if !matches_category(&item, category.as_deref()) {
             continue;
         }
+        let sector_kw = sumi_data::vn_sector_search_keywords(&item.exchange, &item.symbol);
         let hit = q_trimmed.is_empty()
-            || sumi_data::matches_vi_search_query(
+            || sumi_data::match_vi_symbol_search_tokens(
                 &q_for_db,
-                &[&item.symbol, &item.ticker, &item.description],
+                &item.symbol,
+                &item.exchange,
+                &item.ticker,
+                &[&item.description, sector_kw],
             )
-            || (!q_canonical.is_empty() && item.symbol.contains(&q_canonical));
+            .is_some();
         if hit && seen.insert(item.ticker.clone()) {
             combined.push(item);
         }
     }
 
-    // 2. Local SQLite symbols (473+ CafeF Vietnamese equities/indices + cached remote symbols).
+    // 2. Local SQLite symbols (`1,500+` Vietnam equities/indices + cached remote symbols).
     let store = state.market_store.clone();
     let ex_for_db = exchange_filter.map(str::to_owned).or(parsed_ex);
+    let q_for_local = q_for_db.clone();
     let local_hits = tokio::task::spawn_blocking(move || {
-        store.search_local_symbols(&q_for_db, ex_for_db.as_deref(), max_items * 2)
+        store.search_local_symbols(&q_for_local, ex_for_db.as_deref(), max_items * 2)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))??;
@@ -614,8 +633,20 @@ pub async fn search_symbols(
         }
     }
 
-    // 3. Online search when query is non-empty and online mode is active.
-    if !q_trimmed.is_empty() && !state.is_offline() && combined.len() < max_items {
+    // 3. Online TradingView fallback ONLY when local matches are sparse (`< 5`) OR the user
+    //    explicitly targets global/crypto venues or `: / USDT / USD / BTC / ETH` (`[P1-WS-04b]`).
+    let is_global_or_crypto_cat =
+        matches!(cat_norm.as_str(), "crypto" | "global" | "international");
+    let has_global_or_crypto_token = q_trimmed.contains(':')
+        || q_upper.contains("USDT")
+        || q_upper.contains("USD")
+        || q_upper.contains("BTC")
+        || q_upper.contains("ETH");
+    let should_query_remote = !q_trimmed.is_empty()
+        && !state.is_offline()
+        && combined.len() < max_items
+        && (combined.len() < 5 || is_global_or_crypto_cat || has_global_or_crypto_token);
+    if should_query_remote {
         let svc = state.active_market_service();
         if let Ok(remote) = svc
             .search_symbols(&q_trimmed, exchange_filter, max_items)
@@ -630,27 +661,66 @@ pub async fn search_symbols(
         }
     }
 
-    // Rank exact symbol match first, then prefix match, then ticker.
+    // Rank exact symbol match first, then prefix match, then domestic VN venues (`HOSE` > `HNX` > `UPCOM`)
+    // strictly ahead of foreign venues (`EUROTLX`, `SET`, etc.), then VN30/QMV60 bluechip & active coverage!
     if !q_upper.is_empty() {
-        combined.sort_by(|a, b| {
-            let rank = |item: &SymbolSearchResult| -> u8 {
-                if item.symbol == q_upper
-                    || item.ticker == q_upper
-                    || (!q_canonical.is_empty() && item.symbol == q_canonical)
+        let indexed: Vec<(usize, SymbolSearchResult)> = combined.into_iter().enumerate().collect();
+        let mut sorted = indexed;
+        sorted.sort_by(|(idx_a, a), (idx_b, b)| {
+            let match_rank = |item: &SymbolSearchResult| -> u8 {
+                let sym_up = item.symbol.to_ascii_uppercase();
+                let tk_up = item.ticker.to_ascii_uppercase();
+                if sym_up == q_upper
+                    || tk_up == q_upper
+                    || (!q_canonical.is_empty() && sym_up == q_canonical)
                 {
                     0
-                } else if item.symbol.starts_with(&q_upper)
-                    || (!q_canonical.is_empty() && item.symbol.starts_with(&q_canonical))
+                } else if sym_up.starts_with(&q_upper)
+                    || (!q_canonical.is_empty() && sym_up.starts_with(&q_canonical))
                 {
                     1
-                } else if item.ticker.starts_with(&q_upper) {
+                } else if tk_up.starts_with(&q_upper) {
                     2
                 } else {
                     3
                 }
             };
-            rank(a).cmp(&rank(b)).then_with(|| a.symbol.cmp(&b.symbol))
+            let venue_rank = |item: &SymbolSearchResult| -> u8 {
+                match item.exchange.to_ascii_uppercase().as_str() {
+                    "HOSE" => 0,
+                    "HNX" => 1,
+                    "UPCOM" => 2,
+                    _ => 3,
+                }
+            };
+            let bluechip_rank = |item: &SymbolSearchResult| -> u8 {
+                if matches!(
+                    item.exchange.to_ascii_uppercase().as_str(),
+                    "HOSE" | "HNX" | "UPCOM"
+                ) {
+                    sumi_data::vn_bluechip_search_rank(&item.symbol)
+                } else {
+                    4
+                }
+            };
+            let ma = match_rank(a);
+            let mb = match_rank(b);
+            let va = venue_rank(a);
+            let vb = venue_rank(b);
+            let ba = bluechip_rank(a);
+            let bb = bluechip_rank(b);
+            ma.cmp(&mb)
+                .then_with(|| va.cmp(&vb))
+                .then_with(|| ba.cmp(&bb))
+                .then_with(|| {
+                    if ba >= 3 && a.provider_id == "local_cache" && b.provider_id == "local_cache" {
+                        idx_a.cmp(idx_b)
+                    } else {
+                        a.symbol.cmp(&b.symbol)
+                    }
+                })
         });
+        combined = sorted.into_iter().map(|(_, item)| item).collect();
     }
 
     combined.truncate(max_items);
@@ -2176,7 +2246,7 @@ pub async fn sync_universe_eod(
         String::new()
     };
     let note_vi = format!(
-        "Đồng bộ chốt phiên 15:05 hoàn tất (VNINDEX {}, Splits {} mã + Raw {} mã, tự lành {} nến GDKHQ, kho BCTC PIT {} dòng{}).",
+        "Đồng bộ chốt phiên 15:10 hoàn tất (VNINDEX {}, Splits {} mã + Raw {} mã, tự lành {} nến GDKHQ, kho BCTC PIT {} dòng{}).",
         rep.vnindex_latest_date.as_deref().unwrap_or("—"),
         rep.splits_synced_symbols,
         rep.unadjusted_synced_symbols,
@@ -2443,8 +2513,8 @@ pub async fn refresh_priority_symbols_eod_cmd(
 
             let (_target_date, target_session_ms) =
                 sumi_data::latest_expected_vn_trading_session_ms(now_ms);
-            // Post-15:05 ICT (`08:05 UTC`) finalization stamp for `target_session_ms`
-            let finalized_cutoff_ms = target_session_ms + 8 * 3_600_000 + 5 * 60_000;
+            // Post-15:10 ICT (`08:10 UTC`) finalization stamp for `target_session_ms` (`1:1` with `VnSessionClock`)
+            let finalized_cutoff_ms = target_session_ms + 8 * 3_600_000 + 10 * 60_000;
             let post_close_ready = now_ms >= finalized_cutoff_ms;
             let vni_meta = SymbolKey::new("HOSE", "VNINDEX").ok().and_then(|k| {
                 store_norm
@@ -3370,5 +3440,116 @@ mod tests {
         // Prior 20 sessions now include nineteen 600M bars + one 810M bar -> avg = 610.5M
         assert!((avg_preopen.expect("avg_preopen") - 610_500_000.0).abs() < 1e-6);
         assert!((rvol_preopen.expect("rvol_preopen") - 0.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn search_symbols_excludes_khai_khoang_for_chung_khoan_and_ranks_hose_banks_ahead_of_upcom_and_foreign()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(
+            dir.path().join("mkt_search.db"),
+            dir.path().join("ws_search.db"),
+        )
+        .unwrap();
+        state.set_offline(true);
+
+        let mk_sym = |ex: &str, sym: &str, desc: &str, icb: Option<&str>| {
+            let mut r = sumi_data::ResolvedSymbol::from_cafef_vn_ticker(ex, sym, false);
+            r.description = desc.to_owned();
+            r.icb_name = icb.map(str::to_owned);
+            r
+        };
+
+        for s in [
+            mk_sym(
+                "HOSE",
+                "VCI",
+                "Vietcap Securities",
+                Some("Môi giới chứng khoán"),
+            ),
+            mk_sym(
+                "HOSE",
+                "HCM",
+                "Chứng khoán TP.HCM",
+                Some("Môi giới chứng khoán"),
+            ),
+            mk_sym(
+                "HOSE",
+                "VND",
+                "Chứng khoán VNDIRECT",
+                Some("Môi giới chứng khoán"),
+            ),
+            mk_sym("HNX", "AMC", "Khoáng sản Á Châu", Some("Khai khoáng chung")),
+            mk_sym(
+                "UPCOM",
+                "MSR",
+                "Masan High-Tech Materials",
+                Some("Khai khoáng chung"),
+            ),
+            mk_sym(
+                "HOSE",
+                "BID",
+                "Ngân hàng TMCP Đầu tư và Phát triển Việt Nam",
+                Some("Ngân hàng"),
+            ),
+            mk_sym(
+                "HOSE",
+                "CTG",
+                "Ngân hàng TMCP Công thương Việt Nam",
+                Some("Ngân hàng"),
+            ),
+            mk_sym("UPCOM", "ABB", "Ngân hàng TMCP An Bình", Some("Ngân hàng")),
+            mk_sym("EUROTLX", "AAABANK", "Ngân hàng EUROTLX Certificate", None),
+        ] {
+            state.market_store.upsert_symbol(&s).unwrap();
+        }
+
+        let ck = search_symbols_inner(
+            &state,
+            "chung khoan".to_owned(),
+            Some("all".to_owned()),
+            Some(25),
+        )
+        .await
+        .unwrap();
+        let ck_syms: Vec<&str> = ck.iter().map(|r| r.symbol.as_str()).collect();
+        for broker in ["SSI", "VCI", "HCM", "VND", "SHS"] {
+            assert!(
+                ck_syms.contains(&broker),
+                "expected Vietnamese securities broker {broker} in `chung khoan`, got {ck_syms:?}"
+            );
+        }
+        assert!(
+            !ck_syms.contains(&"AMC") && !ck_syms.contains(&"MSR"),
+            "`chung khoan` MUST return 0 `Khai khoáng chung` mining stocks, got {ck_syms:?}"
+        );
+
+        let nh = search_symbols_inner(
+            &state,
+            "ngan hang".to_owned(),
+            Some("all".to_owned()),
+            Some(50),
+        )
+        .await
+        .unwrap();
+        let nh_tickers: Vec<&str> = nh.iter().map(|r| r.ticker.as_str()).collect();
+        // All HOSE banks (`ACB`, `BID`, `CTG`, `MBB`, `TCB`, `VCB`) MUST rank strictly ahead of `UPCOM:ABB` and `EUROTLX:AAABANK`!
+        let abb_idx = nh_tickers.iter().position(|&t| t == "UPCOM:ABB").unwrap();
+        let foreign_idx = nh_tickers
+            .iter()
+            .position(|&t| t == "EUROTLX:AAABANK")
+            .unwrap();
+        for hose_bank in [
+            "HOSE:ACB", "HOSE:BID", "HOSE:CTG", "HOSE:MBB", "HOSE:TCB", "HOSE:VCB",
+        ] {
+            let h_idx = nh_tickers
+                .iter()
+                .position(|&t| t == hose_bank)
+                .unwrap_or_else(|| panic!("missing {hose_bank} in {nh_tickers:?}"));
+            assert!(
+                h_idx < abb_idx && abb_idx < foreign_idx,
+                "{hose_bank} (idx={h_idx}) must rank ahead of UPCOM:ABB ({abb_idx}) and EUROTLX:AAABANK ({foreign_idx})"
+            );
+        }
     }
 }

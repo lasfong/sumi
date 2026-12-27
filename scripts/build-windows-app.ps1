@@ -98,11 +98,13 @@ try {
     # Tauri 2 Cargo OUT_DIR ACL & frontendDist freshness self-healing (prevents 0-capability WebView builds)
     $RelBuildDir = Join-Path $TargetDir "release\build"
     if (Test-Path $RelBuildDir) {
+        $NeedTauriRebuild = -not (Test-Path (Join-Path $TargetDir "release\sumi-desktop.exe"))
         Get-ChildItem -Path $RelBuildDir -Directory -Filter "libsqlite3-sys-*" -ErrorAction SilentlyContinue | ForEach-Object {
             $OutDir = Join-Path $_.FullName "out"
             if ((Test-Path $OutDir) -and -not (Test-Path (Join-Path $OutDir "bindgen.rs"))) {
                 Remove-Item (Join-Path $RelBuildDir "libsqlite3-sys-*") -Recurse -Force -ErrorAction SilentlyContinue
                 Remove-Item (Join-Path $TargetDir "release\.fingerprint\libsqlite3-sys-*") -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item (Join-Path $TargetDir "release\deps\*libsqlite3_sys*") -Force -ErrorAction SilentlyContinue
             }
         }
         Get-ChildItem -Path $RelBuildDir -Directory -Filter "tauri-*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^tauri-[0-9a-f]{16}$' } | ForEach-Object {
@@ -111,20 +113,26 @@ try {
             if ((Test-Path $OutDir) -and ((-not (Test-Path (Join-Path $OutDir "checked_features"))) -or ($PermFiles.Count -eq 0))) {
                 Remove-Item (Join-Path $RelBuildDir "tauri-*") -Recurse -Force -ErrorAction SilentlyContinue
                 Remove-Item (Join-Path $TargetDir "release\.fingerprint\tauri-*") -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item (Join-Path $TargetDir "release\deps\*tauri*") -Force -ErrorAction SilentlyContinue
+                $NeedTauriRebuild = $true
             }
         }
         $UiIndex = Join-Path $RepoRoot "ui\dist\index.html"
-        $NeedTauriRebuild = -not (Test-Path (Join-Path $TargetDir "release\sumi-desktop.exe"))
+        $SdFound = $false
         Get-ChildItem -Path $RelBuildDir -Directory -Filter "sumi-desktop-*" -ErrorAction SilentlyContinue | ForEach-Object {
             $OutDir = Join-Path $_.FullName "out"
             $StampFile = Join-Path $_.FullName "invoked.timestamp"
             if (Test-Path $OutDir) {
+                $SdFound = $true
                 if ((-not (Test-Path (Join-Path $OutDir "acl-manifests.json"))) -or (-not (Test-Path (Join-Path $OutDir "capabilities.json")))) {
                     $NeedTauriRebuild = $true
                 } elseif ((Test-Path $UiIndex) -and (Test-Path $StampFile) -and ((Get-Item $UiIndex).LastWriteTimeUtc -gt (Get-Item $StampFile).LastWriteTimeUtc)) {
                     $NeedTauriRebuild = $true
                 }
             }
+        }
+        if (-not $SdFound) {
+            $NeedTauriRebuild = $true
         }
         if ($NeedTauriRebuild) {
             Remove-Item (Join-Path $RelBuildDir "sumi-desktop-*") -Recurse -Force -ErrorAction SilentlyContinue
@@ -163,11 +171,8 @@ if (-not (Test-Path $CliExe)) { throw "Missing CLI executable: $CliExe" }
 Copy-Item $CliExe (Join-Path $StageDir "sumi.exe")
 
 $LabExe = Join-Path $TargetDir "release\sumi-lab.exe"
-if (Test-Path $LabExe) {
-    Copy-Item $LabExe (Join-Path $StageDir "sumi-lab.exe")
-} else {
-    Write-Warning "Missing sumi-lab.exe: $LabExe"
-}
+if (-not (Test-Path $LabExe)) { throw "Missing sumi-lab.exe at $LabExe" }
+Copy-Item $LabExe (Join-Path $StageDir "sumi-lab.exe")
 
 $QmvDocsSrcDir = Join-Path $RepoRoot "docs\qmv_research"
 if (Test-Path $QmvDocsSrcDir) {
@@ -203,8 +208,8 @@ start "" "%~dp0sumi-desktop.exe" %*
 "@
 Set-Content -Path (Join-Path $StageDir "sumi-desktop.cmd") -Value $LauncherCmd -Encoding ASCII
 
-$ReadmeWin = @"
-Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi AI)
+$ReadmeWin = @'
+Sumi Supercharts v__VERSION__ (Windows x64 — QMV x Medio x Nukida + Sumi AI)
 =========================================================================
 1. Executables (installed to %LOCALAPPDATA%\Programs\Sumi\):
    - "sumi-desktop.exe": Tauri v2 WebView2 Supercharts & 3-Workspace Trading IDE (double-click or use the "Sumi" Desktop shortcut).
@@ -220,7 +225,7 @@ Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi AI)
    - Local config & DPAPI vault directory: %APPDATA%\sumi
    - Automatic < 150ms Dual-DB local backup (`auto_daily`, rolling 7 days): %LOCALAPPDATA%\sumi\backups\ (`sumi_workspace.db` + `agent_brain\sumi_agent_memory.sqlite` + `TRADER_PROFILE.md` + `skills\learned\` + `kt01_verdicts\`).
    - Cross-device sync (`Mac <-> Windows PC`): open Database icon -> "Dong Bo Da May" (0-Login shared `VaultEnvelopeV1` DPAPI SSO with Yumeko via Doraemi `/sync/v1/*`, or Cloud Folder).
-"@
+'@.Replace('__VERSION__', $Version)
 Set-Content -Path (Join-Path $StageDir "README-WINDOWS.txt") -Value $ReadmeWin -Encoding UTF8
 
 if (-not $SkipZip) {
@@ -283,6 +288,13 @@ if ($BuildInstaller) {
     try {
         npx --prefix (Join-Path $RepoRoot "ui") tauri build --bundles nsis,msi
         if ($LASTEXITCODE -ne 0) { throw "tauri build installer failed" }
+        if (-not (Test-Path $DesktopExe)) {
+            throw "FATAL: Expected release executable after tauri build at $DesktopExe"
+        }
+        $InstallerExeAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($DesktopExe))
+        if (-not $InstallerExeAscii.Contains("allow-listen")) {
+            throw "FATAL: Installer-built sumi-desktop.exe is missing embedded Tauri 2 ACL capabilities (allow-listen)!"
+        }
     } finally {
         Pop-Location
     }

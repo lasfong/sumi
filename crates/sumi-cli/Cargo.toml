@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Headless QMV KT01 CLI and JSON-RPC 2.0 stdio MCP server (`sumi-mcp`) for Sumi Supercharts v3.0"
+description = "Headless QMV KT01 CLI and JSON-RPC 2.0 stdio MCP server (`sumi-mcp`) for Sumi Supercharts v4.6.0"
 
 [lib]
 name = "sumi_cli"

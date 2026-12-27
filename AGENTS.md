@@ -1,4 +1,4 @@
-# Sumi Supercharts — Agent Instructions (`v4.3.1` Pure Rust 8-Crate Workspace + Tauri v2 + Sumi Agent)
+# Sumi Supercharts — Agent Instructions (`v4.6.0` Pure Rust 8-Crate Workspace + Tauri v2 + Sumi Agent)
 
 `Sumi` (`/Users/mizuhara/workspace/sumi`, canonical branch `master`) is the dedicated **Technical Analysis (`QMV × Medio × Nukida`), Standalone `59`-Column 3-Statement PIT BCTC & Forensic Engine, Quantitative Confirmation (`KT01`), `7`-Gate Sealed-Holdout Quant Lab (`sumi-lab`), Immutable `SHA-256` Forward Shadow Scorecard & Dojo Companion IDE** paired with `Yumeko` (`v3.7.2+`).
 

@@ -198,6 +198,51 @@ pub(crate) fn derive_companion_session_title_or(raw_prompt: &str, fallback: &str
     }
 }
 
+fn onboarding_guide_sort_key(
+    hit: &crate::KnowledgeSearchHit,
+    original_rank: usize,
+) -> (u8, usize, usize, usize, usize) {
+    let is_guide = hit.module_tag == "guide" || hit.doc_path.contains("agent_pack/guides/guide_");
+    if !is_guide {
+        return (1, usize::MAX, usize::MAX, usize::MAX, original_rank);
+    }
+    let guide_num = hit
+        .doc_path
+        .split("guide_")
+        .nth(1)
+        .map(|tail| {
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<usize>().unwrap_or(usize::MAX)
+        })
+        .unwrap_or(usize::MAX);
+    let chunk_seq = hit
+        .chunk_id
+        .rsplit_once('#')
+        .and_then(|(_, n)| n.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    let heading_seq = {
+        let trimmed = hit.heading.trim();
+        if trimmed.starts_with("Cẩm Nang") || trimmed.starts_with("Cam Nang") {
+            0
+        } else {
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<usize>().unwrap_or(usize::MAX)
+        }
+    };
+    (0, guide_num, chunk_seq, heading_seq, original_rank)
+}
+
+pub(crate) fn sort_onboarding_guide_hits_chronologically(
+    hits: &mut Vec<crate::KnowledgeSearchHit>,
+) {
+    let mut indexed: Vec<(usize, crate::KnowledgeSearchHit)> =
+        std::mem::take(hits).into_iter().enumerate().collect();
+    indexed.sort_by(|(ia, a), (ib, b)| {
+        onboarding_guide_sort_key(a, *ia).cmp(&onboarding_guide_sort_key(b, *ib))
+    });
+    *hits = indexed.into_iter().map(|(_, h)| h).collect();
+}
+
 /// Classifies a Vietnamese or English user prompt into one of the 5 canonical Companion intents.
 #[must_use]
 pub fn classify_companion_intent(user_prompt: &str) -> CompanionIntentKind {
@@ -1616,6 +1661,7 @@ impl SumiAgentMemoryStore {
                         }
                     }
                 }
+                sort_onboarding_guide_hits_chronologically(&mut hits);
 
                 let mut md =
                     String::from("### 🧭 Hướng Dẫn Sử Dụng Sumi `v4.6` (`10 – 15 Phút/Ngày`)\n\n");
@@ -3518,6 +3564,97 @@ mod tests {
                 "leaked token bracket: {cleaned_hit}"
             );
             assert_eq!(cleaned_hit.bytes().filter(|&b| b == b'`').count() % 2, 0);
+        }
+    }
+
+    #[test]
+    fn v46_onboarding_guide_synthesis_sorts_guide_chunks_in_chronological_reading_order() {
+        let mut hits = vec![
+            crate::KnowledgeSearchHit {
+                chunk_id: "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md#002"
+                    .to_owned(),
+                doc_path: "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md"
+                    .to_owned(),
+                module_tag: "onboarding".to_owned(),
+                heading: "2. Bản Đồ 3 Không Gian & `Sumi AI` 3 Nấc".to_owned(),
+                snippet: "Không gian 1..3".to_owned(),
+                bm25_score: 9.5,
+            },
+            crate::KnowledgeSearchHit {
+                chunk_id: "agent_pack/guides/guide_01.md#003".to_owned(),
+                doc_path: "agent_pack/guides/guide_01.md".to_owned(),
+                module_tag: "guide".to_owned(),
+                heading: "3. Sau Giờ Đóng Cửa `15:10`".to_owned(),
+                snippet: "Chốt nến EOD".to_owned(),
+                bm25_score: 9.1,
+            },
+            crate::KnowledgeSearchHit {
+                chunk_id: "agent_pack/guides/guide_02.md#001".to_owned(),
+                doc_path: "agent_pack/guides/guide_02.md".to_owned(),
+                module_tag: "guide".to_owned(),
+                heading: "1. Không Gian 1 — `🧭 Hôm Nay`".to_owned(),
+                snippet: "Market Pulse Strip".to_owned(),
+                bm25_score: 8.8,
+            },
+            crate::KnowledgeSearchHit {
+                chunk_id: "agent_pack/guides/guide_01.md#000".to_owned(),
+                doc_path: "agent_pack/guides/guide_01.md".to_owned(),
+                module_tag: "guide".to_owned(),
+                heading: "Cẩm Nang 1: Quy Trình 15 Phút Mỗi Ngày".to_owned(),
+                snippet: "Tổng quan 15 phút".to_owned(),
+                bm25_score: 8.2,
+            },
+            crate::KnowledgeSearchHit {
+                chunk_id: "agent_pack/guides/guide_01.md#001".to_owned(),
+                doc_path: "agent_pack/guides/guide_01.md".to_owned(),
+                module_tag: "guide".to_owned(),
+                heading: "1. Buổi Sáng `08:40`".to_owned(),
+                snippet: "Mở Hôm Nay".to_owned(),
+                bm25_score: 7.9,
+            },
+        ];
+
+        sort_onboarding_guide_hits_chronologically(&mut hits);
+        let ordered_ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "agent_pack/guides/guide_01.md#000",
+                "agent_pack/guides/guide_01.md#001",
+                "agent_pack/guides/guide_01.md#003",
+                "agent_pack/guides/guide_02.md#001",
+                "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md#002",
+            ]
+        );
+
+        // End-to-end deterministic onboarding reply must render earlier guide sections before later sections!
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SumiAgentMemoryStore::open(tmp.path(), None).unwrap();
+        let routed = store
+            .route_companion_turn(
+                "Hướng dẫn quy trình 15 phút mỗi ngày buổi sáng 08:40 và sau giờ đóng cửa 15:10",
+                "HOSE:FPT",
+                "2/3",
+                false,
+                None,
+                None,
+                None,
+                1_766_736_000_000,
+                false,
+                true,
+            )
+            .unwrap();
+        let reply = &routed.offline_reply_markdown;
+        if let (Some(p_morning), Some(p_after_close)) = (
+            reply
+                .find("1. Buổi Sáng")
+                .or_else(|| reply.find("Cẩm Nang 1")),
+            reply.find("3. Sau Giờ Đóng Cửa"),
+        ) {
+            assert!(
+                p_morning < p_after_close,
+                "Chronological guide order violated (`1. Buổi Sáng` / `Cẩm Nang 1` must precede `3. Sau Giờ Đóng Cửa`):\n{reply}"
+            );
         }
     }
 }

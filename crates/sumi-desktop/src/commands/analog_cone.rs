@@ -57,7 +57,9 @@ pub struct AnalogMatchCaseDto {
 pub struct AnalogConeForecastDto {
     pub steps: Vec<AnalogConeStepDto>,
     pub win_rate_pct: f64,
+    #[serde(rename = "probGainGt3Pct", alias = "probGainGt3pct")]
     pub prob_gain_gt_3pct: f64,
+    #[serde(rename = "probTailDrop6Pct", alias = "probTailDrop6pct")]
     pub prob_tail_drop_6pct: f64,
     pub skew_ratio: f64,
     pub expected_return_p50_pct: f64,
@@ -700,6 +702,8 @@ mod tests {
                 controller: ctrl,
                 speed_multiplier: 1.0,
                 blind_drill: None,
+                replay_fired_once_alert_ids: std::collections::HashSet::new(),
+                replay_last_fired_bar_idx: std::collections::HashMap::new(),
             });
         }
 
@@ -722,6 +726,57 @@ mod tests {
             // Every historical analog's T+10 must have settled ON OR BEFORE `expected_cut_ms`!
             assert!(analog.entry_timestamp_ms < expected_cut_ms);
         }
+    }
+
+    #[test]
+    fn analog_cone_forecast_dto_serializes_exact_camel_case_wire_keys_and_accepts_legacy_aliases() {
+        let dto = AnalogConeForecastDto {
+            steps: Vec::new(),
+            win_rate_pct: 61.5,
+            prob_gain_gt_3pct: 44.2,
+            prob_tail_drop_6pct: 8.7,
+            skew_ratio: 1.65,
+            expected_return_p50_pct: 2.8,
+            expected_return_mean_pct: 3.1,
+            query_yz20_vol: 0.24,
+            pit_candidate_count: 1_240,
+            fast_candidate_count: 120,
+            top_analogs: Vec::new(),
+        };
+
+        let val = serde_json::to_value(&dto).expect("serialize AnalogConeForecastDto");
+        let obj = val.as_object().expect("JSON object");
+        assert!(
+            obj.contains_key("probGainGt3Pct"),
+            "missing exact TS wire key `probGainGt3Pct`: {obj:?}"
+        );
+        assert!(
+            obj.contains_key("probTailDrop6Pct"),
+            "missing exact TS wire key `probTailDrop6Pct`: {obj:?}"
+        );
+        assert!(!obj.contains_key("probGainGt3pct"));
+        assert!(!obj.contains_key("probTailDrop6pct"));
+        assert_eq!(obj["probGainGt3Pct"].as_f64(), Some(44.2));
+        assert_eq!(obj["probTailDrop6Pct"].as_f64(), Some(8.7));
+
+        // Backward-compatible deserialization from legacy `probGainGt3pct` / `probTailDrop6pct`
+        let legacy_json = serde_json::json!({
+            "steps": [],
+            "winRatePct": 58.0,
+            "probGainGt3pct": 39.0,
+            "probTailDrop6pct": 11.5,
+            "skewRatio": 1.2,
+            "expectedReturnP50Pct": 1.5,
+            "expectedReturnMeanPct": 1.8,
+            "queryYz20Vol": 0.2,
+            "pitCandidateCount": 800,
+            "fastCandidateCount": 80,
+            "topAnalogs": []
+        });
+        let parsed: AnalogConeForecastDto =
+            serde_json::from_value(legacy_json).expect("deserialize legacy alias keys");
+        assert!((parsed.prob_gain_gt_3pct - 39.0).abs() < 1e-9);
+        assert!((parsed.prob_tail_drop_6pct - 11.5).abs() < 1e-9);
     }
 
     #[test]

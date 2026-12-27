@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Antigravity ACP v1 pooled stdio worker, OAuth-personal guard, Fail-Closed PermissionPolicy, and DeterministicOfflineAdvisor for Sumi Agent v3.2"
+description = "Antigravity ACP v1 pooled stdio worker, OAuth-personal guard, Fail-Closed PermissionPolicy, and DeterministicOfflineAdvisor for Sumi Agent v4.6.0"
 
 [dependencies]
 serde = { workspace = true }

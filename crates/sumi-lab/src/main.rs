@@ -12,6 +12,10 @@ use sumi_lab::{
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("-V" | "--version")) {
+        println!("sumi-lab {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return ExitCode::SUCCESS;
@@ -421,7 +425,7 @@ fn required_flag_path(args: &[String], flag: &str) -> LabResult<PathBuf> {
 
 fn print_usage() {
     println!(
-        "sumi-lab — Sumi On-Demand Headless Quant Lab (7-Gate Vietnam Microstructure Gauntlet)
+        "sumi-lab v{} — Sumi On-Demand Headless Quant Lab (7-Gate Vietnam Microstructure Gauntlet)
 
 USAGE:
   sumi-lab backfill-derivatives [--intervals 1D,4H,1H,15m,5m] [--import-csv <path>] [--db <path>] [--json]
@@ -432,6 +436,7 @@ USAGE:
   sumi-lab bakeoff [--spec-dir <dir>] [--specs <p1,p2>] [--spec <path.toml>] [--with-ablation] [--overlap-audit] [--out-json <path>] [--threads <N>] [--db <path>] [--lab-dir <dir>] [--json]
   sumi-lab unseal-holdout --lineage <id> --candidate-sha256 <hex> [--allow-contaminated-rerun] [--db <path>] [--lab-dir <dir>] [--json]
   sumi-lab verify --bundle <bundle_dir> [--db <path>] [--no-replay] [--json]
-  sumi-lab promote --bundle <bundle_dir> [--data-dir <sumi_data_dir>] [--lab-dir <dir>] [--json]"
+  sumi-lab promote --bundle <bundle_dir> [--data-dir <sumi_data_dir>] [--lab-dir <dir>] [--json]",
+        env!("CARGO_PKG_VERSION")
     );
 }

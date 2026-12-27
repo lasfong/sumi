@@ -1,4 +1,4 @@
-//! Headless Sumi Supercharts v4.3.1 CLI & 24-Tool MCP Server (`sumi`).
+//! Headless Sumi Supercharts v4.6.0 CLI & 24-Tool MCP Server (`sumi`).
 #![recursion_limit = "256"]
 //!
 //! Usage:
@@ -772,7 +772,7 @@ fn run_sync_eod_cmd(args: &[String]) -> ExitCode {
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else {
-        println!("=== Đồng Bộ Chốt Phiên 15:05 (Sumi EOD Pipeline) ===");
+        println!("=== Đồng Bộ Chốt Phiên 15:10 (Sumi EOD Pipeline) ===");
         println!(
             "  VNINDEX Master Clock: {} (Expected: {})",
             sync_report.vnindex_latest_date.as_deref().unwrap_or("—"),
@@ -1659,7 +1659,7 @@ fn print_help() {
            sumi mcp | --mcp-serve [--readonly]                   Start JSON-RPC 2.0 stdio MCP server (24 tools)\n\
            sumi sync-portfolio [--full] [--no-backfill]          Sync Read-Only Doraemi real portfolio & 2021–2026\n\
                                [--offline] [--db <path>] [--json] trade history + Dual-Plane mistake forensics\n\
-           sumi sync-eod [--scope ALL_VN|QMV60] [--bars 200]     Sync 15:05 EOD close (VNINDEX+VN30F1! Master Clock +\n\
+           sumi sync-eod [--scope ALL_VN|QMV60] [--bars 200]     Sync 15:10 EOD close (VNINDEX+VN30F1! Master Clock +\n\
                          [--max-symbols 1500] [--sync-bctc]      Splits + Unadjusted + PIT BCTC check) & T+1 Order Sheet\n\
                          [--refresh-catalog] [--with-derivatives-intraday] [--use-repo-cache]\n\
            sumi sync-pit-bctc [--csv <path>] [--db <path>]       Sync 2005–2026 PIT quarterly BCTC (VNDirect Finfo v4 +\n\

@@ -1217,7 +1217,13 @@ pub(crate) fn evaluate_bar_alerts_slice(
     fired
 }
 
-/// Replay wrapper called from `replay_step` with strict `interval` filtering (`W6-09`).
+/// Strictly READ-ONLY causal alert evaluator for `Bar Replay` (`[P1-WS-01]` + `W6-09`).
+///
+/// Reads armed alerts from `ws` without ever mutating `sumi_workspace.db` (`0` calls to
+/// `record_alert_fire`, `set_alert_status`, or `upsert_alert`). Tracks simulated `"once"` firings
+/// and per-alert `cooldown_bars` strictly in memory on the active `ReplayRuntime` session so
+/// stepping across historical candles NEVER permanently disarms live SQLite price alerts!
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_replay_bar_alerts(
     ws: &crate::workspace_db::WorkspaceStore,
     ticker: &str,
@@ -1225,8 +1231,72 @@ pub(crate) fn evaluate_replay_bar_alerts(
     bar: &OhlcvBar,
     causal_bars: &[OhlcvBar],
     interval_filter: Option<&str>,
+    cur_bar_idx: usize,
+    replay_fired_once_alert_ids: &mut std::collections::HashSet<String>,
+    replay_last_fired_bar_idx: &mut std::collections::HashMap<String, usize>,
 ) -> Vec<PriceAlertRecord> {
-    evaluate_bar_alerts_slice(ws, ticker, prev_close, bar, causal_bars, interval_filter)
+    let Ok(alerts) = ws.list_alerts() else {
+        return Vec::new();
+    };
+    let norm = ticker.trim().to_ascii_uppercase();
+    let prev_bar_ts =
+        (causal_bars.len() >= 2).then(|| causal_bars[causal_bars.len() - 2].timestamp);
+    let mut fired = Vec::new();
+    for a in alerts {
+        if a.ticker != norm || a.status != "armed" {
+            continue;
+        }
+        if replay_fired_once_alert_ids.contains(&a.id) {
+            continue;
+        }
+        // Strict interval isolation: never allow a 1H bar to trigger a 1D alert (`W6-09`)!
+        if let (Some(a_iv), Some(req_iv)) = (a.interval.as_deref(), interval_filter)
+            && !a_iv.eq_ignore_ascii_case(req_iv)
+        {
+            continue;
+        }
+        if let Some(&last_idx) = replay_last_fired_bar_idx.get(&a.id) {
+            if cur_bar_idx <= last_idx {
+                continue;
+            }
+            let cd = a.cooldown_bars.max(0) as usize;
+            if cur_bar_idx - last_idx <= cd {
+                continue;
+            }
+        }
+        let core_bar = bar.to_core_candle(Interval::D1);
+        let dir = parse_cross_dir(&a.condition);
+        let crossed = match a.alert_kind.as_str() {
+            "drawing" => {
+                if let Some(curr_target) = evaluate_drawing_line_price_at(&a, bar.timestamp) {
+                    let prev_target = prev_bar_ts
+                        .and_then(|pts| evaluate_drawing_line_price_at(&a, pts))
+                        .unwrap_or(curr_target);
+                    let adjusted_prev_close = curr_target + (prev_close - prev_target);
+                    evaluate_4_waypoint_cross(
+                        Some(adjusted_prev_close),
+                        &core_bar,
+                        curr_target,
+                        dir,
+                    )
+                    .is_some()
+                } else {
+                    false
+                }
+            }
+            "indicator" => evaluate_indicator_alert_on_bars(&a, causal_bars),
+            _ => evaluate_4_waypoint_cross(Some(prev_close), &core_bar, a.target_price, dir)
+                .is_some(),
+        };
+        if crossed {
+            if a.frequency != "once_per_bar_close" {
+                replay_fired_once_alert_ids.insert(a.id.clone());
+            }
+            replay_last_fired_bar_idx.insert(a.id.clone(), cur_bar_idx);
+            fired.push(a);
+        }
+    }
+    fired
 }
 
 /// Opens a synchronized detached OS window for multi-monitor setups (`BUG-043`, URL-encoded `W6-02`).

@@ -2494,8 +2494,7 @@ impl RefreshFileLockGuard {
                     .and_then(|raw| raw.trim().parse::<u32>().ok());
                 let should_evict = match lock_pid {
                     Some(pid) => {
-                        !crate::deeplink::is_pid_alive(pid)
-                            || age > REFRESH_FILE_LOCK_SAFETY_CEILING
+                        !sumi_data::is_os_pid_alive(pid) || age > REFRESH_FILE_LOCK_SAFETY_CEILING
                     }
                     None => age > Duration::from_secs(5),
                 };

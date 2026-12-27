@@ -4830,9 +4830,22 @@ impl SqliteMarketStore {
 
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT exchange, symbol, ticker, description, market_type, currency, metadata_json
-            FROM symbols
-            WHERE (?1 IS NULL OR exchange = ?1)
+            SELECT
+                s.exchange,
+                s.symbol,
+                s.ticker,
+                s.description,
+                s.market_type,
+                s.currency,
+                s.metadata_json,
+                COALESCE(sm.bar_count, 0) AS d1_bar_count
+            FROM symbols s
+            LEFT JOIN series_meta sm
+                ON sm.exchange = s.exchange
+               AND sm.symbol = s.symbol
+               AND sm.interval = '1D'
+               AND sm.adjustment = 'splits'
+            WHERE (?1 IS NULL OR s.exchange = ?1)
             "#,
         )?;
         let rows = stmt.query_map(params![ex_filter], |row| {
@@ -4844,79 +4857,77 @@ impl SqliteMarketStore {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
 
-        let mut scored: Vec<(u8, u8, SymbolSearchResult)> = Vec::new();
+        let mut scored: Vec<(u8, u8, u8, u8, SymbolSearchResult)> = Vec::new();
         for item in rows {
-            let (exchange, symbol, ticker, description, raw_market_type, currency, metadata_json) =
-                item?;
+            let (
+                exchange,
+                symbol,
+                ticker,
+                description,
+                raw_market_type,
+                currency,
+                metadata_json,
+                d1_bar_count,
+            ) = item?;
             let sym_up = symbol.trim().to_ascii_uppercase();
-            let sym_norm = crate::types::normalize_vi_search_ascii(&symbol);
-            let ticker_norm = crate::types::normalize_vi_search_ascii(&ticker);
-            let desc_norm = crate::types::normalize_vi_search_ascii(&description);
             let is_vn = matches!(exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
-            let qmv_sector_vi = if is_vn
-                && !crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym_up)
-                && !sym_up.starts_with("VN30F")
-                && !sym_up.ends_with("F1!")
-            {
-                let (_, sec) = sumi_core::scanner::resolve_vn_sector_and_group(&sym_up);
-                sec.label_vi()
-            } else {
-                ""
-            };
-            let sector_norm = crate::types::normalize_vi_search_ascii(qmv_sector_vi);
+            let qmv_sector_kw = crate::types::vn_sector_search_keywords(&exchange, &sym_up);
 
-            let primary_match = q_tokens.iter().all(|tok| {
-                sym_norm.contains(tok)
-                    || ticker_norm.contains(tok)
-                    || desc_norm.contains(tok)
-                    || sector_norm.contains(tok)
-            });
+            let mut match_rank_opt = crate::types::match_vi_symbol_search_tokens(
+                q_trimmed,
+                &symbol,
+                &exchange,
+                &ticker,
+                &[&description, qmv_sector_kw],
+            );
 
-            let meta_match = !primary_match
+            if match_rank_opt.is_none()
                 && (metadata_json.contains("icb_name")
                     || metadata_json.contains("sector")
                     || metadata_json.contains("industry"))
-                && serde_json::from_str::<ResolvedSymbol>(&metadata_json)
-                    .ok()
-                    .is_some_and(|m| {
-                        crate::types::matches_vi_search_query(
-                            q_trimmed,
-                            &[
-                                &symbol,
-                                &ticker,
-                                &description,
-                                qmv_sector_vi,
-                                m.icb_name.as_deref().unwrap_or(""),
-                                m.qmv_sector.as_deref().unwrap_or(""),
-                                m.sector.as_deref().unwrap_or(""),
-                                m.industry.as_deref().unwrap_or(""),
-                            ],
-                        )
-                    });
-
-            if !primary_match && !meta_match {
-                continue;
+                && let Ok(m) = serde_json::from_str::<ResolvedSymbol>(&metadata_json)
+            {
+                match_rank_opt = crate::types::match_vi_symbol_search_tokens(
+                    q_trimmed,
+                    &symbol,
+                    &exchange,
+                    &ticker,
+                    &[
+                        &description,
+                        qmv_sector_kw,
+                        m.icb_name.as_deref().unwrap_or(""),
+                        m.qmv_sector.as_deref().unwrap_or(""),
+                        m.sector.as_deref().unwrap_or(""),
+                        m.industry.as_deref().unwrap_or(""),
+                    ],
+                );
             }
 
-            let match_rank = if sym_norm == q_norm || ticker_norm == q_norm {
-                0
-            } else if sym_norm.starts_with(&q_norm) {
-                1
-            } else if ticker_norm.starts_with(&q_norm) {
-                2
-            } else if q_tokens.iter().all(|tok| desc_norm.contains(tok)) {
-                3
-            } else {
-                4
+            let Some(match_rank) = match_rank_opt else {
+                continue;
             };
+
             let ex_rank = match exchange.as_str() {
                 "HOSE" => 0,
                 "HNX" => 1,
                 "UPCOM" => 2,
                 _ => 3,
+            };
+            let activity_rank = if d1_bar_count >= 50 {
+                0
+            } else if d1_bar_count > 0 {
+                1
+            } else {
+                2
+            };
+            let bluechip_rank = if is_vn {
+                crate::types::vn_bluechip_search_rank(&sym_up)
+            } else {
+                4
             };
             let market_type = if crate::types::ResolvedSymbol::is_vn_market_index_symbol(&sym_up) {
                 "index".to_owned()
@@ -4933,6 +4944,8 @@ impl SqliteMarketStore {
             scored.push((
                 match_rank,
                 ex_rank,
+                activity_rank,
+                bluechip_rank,
                 SymbolSearchResult {
                     ticker,
                     exchange: exchange.clone(),
@@ -4951,10 +4964,12 @@ impl SqliteMarketStore {
         scored.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.symbol.cmp(&b.2.symbol))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.symbol.cmp(&b.4.symbol))
         });
         scored.truncate(max_rows);
-        Ok(scored.into_iter().map(|(_, _, r)| r).collect())
+        Ok(scored.into_iter().map(|(_, _, _, _, r)| r).collect())
     }
 
     /// Merges symbols, OHLCV bars, and `series_meta` from another SQLite market database
@@ -6321,6 +6336,67 @@ mod tests {
         let hnx_hits = store.search_local_symbols("", Some("HNX"), 10).unwrap();
         assert_eq!(hnx_hits.len(), 1);
         assert_eq!(hnx_hits[0].ticker, "HNX:SHS");
+
+        // `[P1-WS-04a]`: Word-boundary Vietnamese sector search — `"chung khoan"` returns brokers
+        // (`SSI`, `VCI`, `HCM`, `VND`, `SHS`) and ZERO `"Khai khoáng chung"` mining stocks!
+        let mut ssi = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "SSI", false);
+        ssi.description = "Công ty Cổ phần Chứng khoán SSI".to_owned();
+        let mut vci = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VCI", false);
+        vci.description = "Vietcap JSC".to_owned();
+        vci.icb_name = Some("Môi giới chứng khoán".to_owned());
+        let mut hcm = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "HCM", false);
+        hcm.description = "Chứng khoán TP.HCM (HSC)".to_owned();
+        let mut vnd = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VND", false);
+        vnd.description = "Chứng khoán VNDIRECT".to_owned();
+        let mut apg_penny = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "APG", false);
+        apg_penny.description = "Chứng khoán APG".to_owned();
+        let mut mining_amc = ResolvedSymbol::from_cafef_vn_ticker("HNX", "AMC", false);
+        mining_amc.description = "Khoáng sản Á Châu - Khai khoáng chung".to_owned();
+        mining_amc.icb_name = Some("Khai khoáng chung".to_owned());
+        let mut mining_msr = ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "MSR", false);
+        mining_msr.description = "Masan High-Tech Materials".to_owned();
+        mining_msr.icb_name = Some("Khai khoáng chung".to_owned());
+
+        for sym in [&ssi, &vci, &hcm, &vnd, &apg_penny, &mining_amc, &mining_msr] {
+            store.upsert_symbol(sym).unwrap();
+        }
+        let ck_hits = store.search_local_symbols("chung khoan", None, 20).unwrap();
+        let ck_syms: Vec<&str> = ck_hits.iter().map(|h| h.symbol.as_str()).collect();
+        for broker in ["SSI", "VCI", "HCM", "VND", "APG", "SHS"] {
+            assert!(
+                ck_syms.contains(&broker),
+                "expected broker {broker} in `chung khoan` results, got {ck_syms:?}"
+            );
+        }
+        assert!(
+            !ck_syms.contains(&"AMC") && !ck_syms.contains(&"MSR"),
+            "`chung khoan` MUST NOT match `Khai khoáng chung` mining stocks (`khoan` != `khoang`), got {ck_syms:?}"
+        );
+        // Within HOSE brokers, QMV30 (`HCM`, `SSI`, `VCI`) & QMV60 (`VND`) leaders rank ahead of DT3 penny (`APG`), ahead of HNX (`SHS`)!
+        assert_eq!(&ck_syms[..5], &["HCM", "SSI", "VCI", "VND", "APG"]);
+
+        // `"ngan hang"` ranks HOSE VN30 banks ahead of UPCOM & foreign symbols, and active bar-covered symbols ahead of dormant 0-bar shells
+        let mut vcb = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "VCB", false);
+        vcb.description = "Ngân hàng TMCP Ngoại thương Việt Nam".to_owned();
+        let mut bid = ResolvedSymbol::from_cafef_vn_ticker("HOSE", "BID", false);
+        bid.description = "Ngân hàng TMCP Đầu tư và Phát triển Việt Nam".to_owned();
+        let mut abb = ResolvedSymbol::from_cafef_vn_ticker("UPCOM", "ABB", false);
+        abb.description = "Ngân hàng TMCP An Bình".to_owned();
+        let mut foreign_cert = ResolvedSymbol::from_cafef_vn_ticker("EUROTLX", "AABANK", false);
+        foreign_cert.description = "Ngân hàng EUROTLX Certificate".to_owned();
+        for sym in [&abb, &foreign_cert, &vcb, &bid] {
+            store.upsert_symbol(sym).unwrap();
+        }
+        let bank_hits = store.search_local_symbols("ngan hang", None, 20).unwrap();
+        let bank_tickers: Vec<&str> = bank_hits.iter().map(|h| h.ticker.as_str()).collect();
+        assert_eq!(bank_tickers[0], "HOSE:BID");
+        assert_eq!(bank_tickers[1], "HOSE:VCB");
+        let abb_pos = bank_tickers.iter().position(|&t| t == "UPCOM:ABB").unwrap();
+        let foreign_pos = bank_tickers
+            .iter()
+            .position(|&t| t == "EUROTLX:AABANK")
+            .unwrap();
+        assert!(2 <= abb_pos && abb_pos < foreign_pos);
     }
 
     #[test]

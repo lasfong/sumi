@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sumi Supercharts v4.3.1 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
+# Sumi Supercharts v4.6.0 — macOS Single-App Release Packager (`~/Applications/Sumi.app`)
 # ==============================================================================
 # Mirrors Yumeko's macOS packaging conventions:
 #   - Builds UI (`npm --prefix ui run build`) + Rust Tauri v2 release binary + `sumi` & `sumi-lab` CLIs
@@ -149,6 +149,9 @@ chmod +x "${STAGE_APP}/Contents/MacOS/sumi-desktop"
 
 cp "${CLI_BIN_PATH}" "${STAGE_APP}/Contents/MacOS/sumi"
 chmod +x "${STAGE_APP}/Contents/MacOS/sumi"
+
+cp "${LAB_BIN_PATH}" "${STAGE_APP}/Contents/MacOS/sumi-lab"
+chmod +x "${STAGE_APP}/Contents/MacOS/sumi-lab"
 
 ICON_SRC="${REPO_ROOT}/crates/sumi-desktop/icons/icon.icns"
 if [[ -f "${ICON_SRC}" ]]; then

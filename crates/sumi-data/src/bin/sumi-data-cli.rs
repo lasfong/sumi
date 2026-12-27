@@ -15,7 +15,7 @@ use sumi_data::{
 #[command(
     name = "sumi-data-cli",
     version,
-    about = "Sumi v2.0 Market Data CLI (TradingView pure-Rust feed + SQLite Cache-First + CafeF Importer)"
+    about = "Sumi v4.6.0 Market Data CLI (TradingView pure-Rust feed + SQLite Cache-First + CafeF Importer)"
 )]
 struct Cli {
     /// Path to local SQLite cache database (defaults to `SUMI_MARKET_DB` or `<SUMI_DATA_DIR>/sumi_market.db`).

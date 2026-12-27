@@ -65,9 +65,14 @@ pub struct BundleVerifyReport {
 }
 
 pub fn resolve_git_commit() -> String {
-    Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--short=12", "HEAD"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())

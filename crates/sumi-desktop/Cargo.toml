@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Sumi v2.0 Supercharts Desktop Application (Tauri v2 + sumi-core + sumi-data)"
+description = "Sumi v4.6.0 Supercharts Desktop Application (Tauri v2 + sumi-core + sumi-data)"
 
 [lib]
 name = "sumi_desktop_lib"

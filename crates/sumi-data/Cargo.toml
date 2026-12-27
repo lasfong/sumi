@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Cache-first pure-Rust market data provider (TradingView rustls-tls, SQLite OHLCV store, CafeF bulk importer) for Sumi v2.0"
+description = "Cache-first pure-Rust market data provider (TradingView rustls-tls, SQLite OHLCV store, CafeF bulk importer) for Sumi v4.6.0"
 
 [lib]
 name = "sumi_data"

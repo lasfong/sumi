@@ -1,7 +1,7 @@
 ---
 name: sumi-personal-habit-and-mistake-coach
 description: Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử 2021–2026 (Sumi v4.3.1): Danh mục Read-Only, True Causal MFE, 10 nhãn M01..M10 & Pre-Trade Deja-Vu Guard (< 3ms).
-triggers: ["danh mục thật", "danh mục", "tài khoản thật", "lịch sử lệnh", "sai lầm", "tật xấu", "học phí", "2021", "M01", "M02", "M03", "M04", "M05", "deja-vu", "tàu lượn", "nhắc tôi", "đặt lịch", "checklist", "streak", "thói quen"]
+triggers: ["danh mục đang giữ", "danh mục", "tài khoản giao dịch", "lịch sử lệnh", "sai lầm", "tật xấu", "học phí", "2021", "M01", "M02", "M03", "M04", "M05", "deja-vu", "tàu lượn", "nhắc tôi", "đặt lịch", "checklist", "streak", "thói quen"]
 ---
 
 # Huấn Luyện Viên Kỷ Luật & Giải Phẫu Lịch Sử `2021–2026` (`Sumi v4.3.1`)

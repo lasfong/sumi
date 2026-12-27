@@ -61,7 +61,7 @@ pub use personal_gateway::{
     SharedResolvedSession, SumiPersonalGatewayClient, classify_vn_personal_instrument,
     compute_unsettled_vsd_t2_buy_volume_as_of, default_doraemi_credential_paths,
     ensure_fresh_personal_session, inspect_personal_scope_status,
-    inspect_personal_scope_status_with_paths, normalize_personal_price_to_vnd,
+    inspect_personal_scope_status_with_paths, is_os_pid_alive, normalize_personal_price_to_vnd,
     parse_advisor_profile_payload, parse_dividends_payload, parse_portfolio_workspace_payload,
     parse_transactions_page, query_stitched_d1_bars_readonly, read_shared_vault_json_readonly,
     reconstruct_pit_holdings_from_ledger_as_of, refresh_pit_vsd_t2_split_for_holdings,
@@ -114,8 +114,9 @@ pub use types::{
     HistoryFetchOutput, Interval, KLinePeriod, LiveBarEvent, LiveQuote, OhlcvBar, ResolvedSymbol,
     SeriesKey, SymbolKey, SymbolSearchResult, VariableTickTable, VariableTickTier,
     VietnamPriceBand, canonicalize_bar_timestamp_ms, compute_price_precision,
-    infer_vn_exchange_for_ticker, matches_vi_search_query, normalize_bars,
-    normalize_exchange_alias, normalize_vi_search_ascii,
+    infer_vn_exchange_for_ticker, match_vi_symbol_search_tokens, matches_vi_search_query,
+    normalize_bars, normalize_exchange_alias, normalize_vi_search_ascii, vn_bluechip_search_rank,
+    vn_sector_search_keywords,
 };
 
 /// Installs the deterministic process-level `ring` [`rustls::crypto::CryptoProvider`] once.

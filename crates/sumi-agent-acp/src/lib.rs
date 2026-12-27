@@ -3068,11 +3068,8 @@ mod tests {
         server_task.await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn v35_sumi_acp_parity_no_auto_auth_streaming_cancel_delta_sig_and_idle_reap() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let cfg = AcpSubprocessConfig::for_agy_acp("agy", tmp.path());
         assert_eq!(cfg.args, vec!["acp", "--disable-telemetry"]);
@@ -3086,60 +3083,132 @@ mod tests {
         assert!(!scrubbed.contains_key("GEMINI_HOME"));
         assert!(!scrubbed.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
 
-        // Mock `agy acp` subprocess proving:
+        // Cross-platform (`Unix` + `Windows MSVC`) Node.js mock `agy acp` subprocess proving:
         // 1. `authenticate` is NEVER called automatically when spawning `PooledAgyAcpWorker`;
         // 2. Follow-up turn with unchanged `grounded_sig` sends ONLY `delta_user_prompt` (~75% token drop);
         // 3. `cancel_active_turn` sends `session/cancel` < 150ms and keeps the pooled worker alive;
-        // 4. `reap_if_idle` gracefully closes `ChildStdin` and reaps idle blind worker.
-        let mock_agy = tmp.path().join("mock-sumi-agy");
+        // 4. `reap_if_idle` gracefully closes `ChildStdin` and reaps idle blind worker
+        //    (exercising `.cmd` resolution & `taskkill /F /T` tree cleanup on Windows too!).
+        let js_path = tmp.path().join("mock_agy.js");
         let log_file = tmp.path().join("prompts.log");
         let cfg_log_file = tmp.path().join("configs.log");
-        let script = r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
-log_p = pathlib.Path(__LOG_PATH__)
-cfg_p = pathlib.Path(__CFG_LOG_PATH__)
-if "--version" in sys.argv:
-    print("mock-agy 1.5.14")
-    sys.exit(0)
-assert "--disable-telemetry" in sys.argv
-sess_seq = 0
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw)
-    m = msg.get("method")
-    rid = msg.get("id")
-    if m == "initialize":
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.14"},"authMethods":[{"id":"oauth-personal","name":"OAuth"}],"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}), flush=True)
-    elif m == "authenticate":
-        raise SystemExit("FORBIDDEN: PooledAgyAcpWorker MUST NOT call authenticate automatically!")
-    elif m == "session/new":
-        sess_seq += 1
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":f"sess_sumi_live_{sess_seq}"}}), flush=True)
-    elif m == "session/set_config_option":
-        p = msg.get("params", {})
-        with cfg_p.open("a", encoding="utf-8") as cf:
-            cf.write(json.dumps({"sessionId": p.get("sessionId"), "configId": p.get("configId"), "value": p.get("value")}) + "\n")
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}}), flush=True)
-    elif m == "session/prompt":
-        sid = msg["params"]["sessionId"]
-        ptxt = msg["params"]["prompt"][0]["text"]
-        with log_p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"sessionId": sid, "len": len(ptxt), "text": ptxt}) + "\n")
-        if "SLOW_CANCEL_TEST" in ptxt:
-            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Đang suy luận..."}}}}), flush=True)
-            # Wait on stdin for session/cancel while keeping process alive!
-            for c_raw in sys.stdin:
-                c_msg = json.loads(c_raw.strip())
-                if c_msg.get("method") == "session/cancel":
-                    print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}}), flush=True)
-                    break
-        else:
-            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\u26a0 Model produced invalid output.\n"}}}}), flush=True)
-            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"&_a_m_p_;_ Phân tích trực tiếp hoàn tất."}}}}), flush=True)
-            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+        let unix_shebang = if std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("node").is_file()))
+        {
+            "#!/usr/bin/env node".to_owned()
+        } else if let Some(nb) = find_agy_in_path("node") {
+            format!("#!{}", nb.display())
+        } else {
+            "#!/usr/bin/env node".to_owned()
+        };
+        let script = r#"__SHEBANG__
+const fs = require("node:fs");
+const readline = require("node:readline");
+const logPath = __LOG_PATH__;
+const cfgPath = __CFG_LOG_PATH__;
+if (process.argv.includes("--version")) {
+    process.stdout.write("mock-agy 1.5.14\n");
+    process.exit(0);
+}
+if (!process.argv.includes("--disable-telemetry")) {
+    process.stderr.write("missing --disable-telemetry\n");
+    process.exit(2);
+}
+let sessSeq = 0;
+let pendingCancelRid = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    const m = msg.method;
+    const rid = msg.id;
+    if (m === "initialize") {
+        process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rid,
+            result: {
+                protocolVersion: 1,
+                agentInfo: { name: "agy", version: "1.5.14" },
+                authMethods: [{ id: "oauth-personal", name: "OAuth" }],
+                agentCapabilities: { sessionCapabilities: { resume: {} } }
+            }
+        }) + "\n");
+    } else if (m === "authenticate") {
+        process.stderr.write("FORBIDDEN: PooledAgyAcpWorker MUST NOT call authenticate automatically!\n");
+        process.exit(1);
+    } else if (m === "session/new") {
+        sessSeq += 1;
+        process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: rid,
+            result: { sessionId: `sess_sumi_live_${sessSeq}` }
+        }) + "\n");
+    } else if (m === "session/set_config_option") {
+        const p = msg.params || {};
+        fs.appendFileSync(
+            cfgPath,
+            JSON.stringify({ sessionId: p.sessionId, configId: p.configId, value: p.value }) + "\n",
+            "utf8"
+        );
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: rid, result: { configOptions: [] } }) + "\n");
+    } else if (m === "session/prompt") {
+        const sid = msg.params.sessionId;
+        const ptxt = msg.params.prompt[0].text;
+        fs.appendFileSync(logPath, JSON.stringify({ sessionId: sid, len: ptxt.length, text: ptxt }) + "\n", "utf8");
+        if (ptxt.includes("SLOW_CANCEL_TEST")) {
+            pendingCancelRid = rid;
+            process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                    sessionId: sid,
+                    update: {
+                        sessionUpdate: "agent_thought_chunk",
+                        content: { type: "text", text: "Đang suy luận..." }
+                    }
+                }
+            }) + "\n");
+        } else {
+            process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                    sessionId: sid,
+                    update: {
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "\n\u26a0 Model produced invalid output.\n" }
+                    }
+                }
+            }) + "\n");
+            process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                    sessionId: sid,
+                    update: {
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "&_a_m_p_;_ Phân tích trực tiếp hoàn tất." }
+                    }
+                }
+            }) + "\n");
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: rid, result: { stopReason: "end_turn" } }) + "\n");
+        }
+    } else if (m === "session/cancel") {
+        if (pendingCancelRid !== null) {
+            const targetRid = pendingCancelRid;
+            pendingCancelRid = null;
+            process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                id: targetRid,
+                result: { stopReason: "cancelled" }
+            }) + "\n");
+        }
+    }
+});
+rl.on("close", () => process.exit(0));
 "#
+        .replace("__SHEBANG__", &unix_shebang)
         .replace(
             "__LOG_PATH__",
             &serde_json::to_string(&log_file.display().to_string()).unwrap(),
@@ -3148,10 +3217,22 @@ for raw in sys.stdin:
             "__CFG_LOG_PATH__",
             &serde_json::to_string(&cfg_log_file.display().to_string()).unwrap(),
         );
-        std::fs::write(&mock_agy, script).unwrap();
-        let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&mock_agy, perms).unwrap();
+        std::fs::write(&js_path, script).unwrap();
+
+        #[cfg(unix)]
+        let mock_agy = {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&js_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&js_path, perms).unwrap();
+            js_path
+        };
+        #[cfg(windows)]
+        let mock_agy = {
+            let cmd_path = tmp.path().join("mock-sumi-agy.cmd");
+            std::fs::write(&cmd_path, "@echo off\r\nnode \"%~dp0mock_agy.js\" %*\r\n").unwrap();
+            cmd_path
+        };
 
         let worker = PooledAgyAcpWorker::new(tmp.path().join("cwd"), Vec::new());
         let heavy_grounded = format!("HEAVY_6KB_DIAG_JSON:{}\nCâu hỏi 1", "X".repeat(5_500));

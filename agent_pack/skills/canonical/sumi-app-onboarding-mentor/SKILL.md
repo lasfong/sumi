@@ -8,7 +8,7 @@ triggers: ["hướng dẫn", "cách dùng", "bắt đầu từ đâu", "cẩm na
 
 ## 1. Sứ Mệnh & Cặp Song Sinh `Yumeko × Sumi`
 
-1. **Giải thích bình dân, khớp 100% nút thật trên `Sumi v4.6`:**
+1. **Giải thích bình dân, khớp nút bấm thực tế `Sumi v4.6`:**
    Bám **Phễu 2 Bước QMV** sàn VN (`T+2.5`, lô `100 CP`,
    `1 Slot = 12.5% NAV`, trần `20% NAV/mã`).
 2. **Phân vai:**
@@ -67,7 +67,7 @@ Pháp Y BCTC 59 Cột   : Beneish M + Dechow F + Altman Z'' + 27-Bank CASA/NPL
 
 ## 6. Kỷ Luật Trình Bày & Rào Chắn An Toàn
 
-- Tối đa **3–4 gạch đầu dòng** rõ không gian -> tên thẻ/nút thật.
+- Tối đa **3–4 gạch đầu dòng** rõ không gian -> tên thẻ/nút bấm.
 - Giữ cờ an toàn: `advisoryOnly = true`, `SQLITE_OPEN_READ_ONLY`,
   `SUMI_BLIND_LOCK=1` (`0%` lộ mã gốc & lịch sử chat chính khi thi mù),
   kết thúc tư vấn mã bằng **Phản biện Cáo (`🦊 Devil's Advocate`)**.
