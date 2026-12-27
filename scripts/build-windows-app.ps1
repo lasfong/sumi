@@ -1,12 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    Sumi Supercharts v4.3.1 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
+    Sumi Supercharts v4.6.0 — Windows 10/11 (x64 WebView2) Single-App Portable + Installer Build Script
 .DESCRIPTION
     Mirrors Yumeko's `scripts/build-windows-app.ps1` architecture:
     - Clean-slate compatible (requires Rust MSVC toolchain + Node.js >= 20 + Edge WebView2; zero hardcoded paths)
     - Uses `npm install --include=optional` to avoid cross-OS `package-lock.json` native binding issues (npm#4828)
-    - Produces a single clean executable `sumi-desktop.exe` + `sumi.exe` CLI in `dist-windows\Sumi\`
+    - Resolves release version primarily from `crates\sumi-desktop\tauri.conf.json` (`4.6.0`), falling back to `Cargo.toml`
+    - Produces clean executables `sumi-desktop.exe`, `sumi.exe` (`24/18`-tool stdio MCP & EOD/BCTC CLI), and `sumi-lab.exe` (`7`-Gate Headless Quant Lab CLI) in `dist-windows\Sumi\`
     - Installs to `%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe` (cleaning up legacy duplicate shortcuts/folders)
+    - 100% in-app post-`15:10 ICT` autonomous EOD, Portfolio & `SHA-256` Forward Scorecard settle (`0` Windows Task Scheduler / background daemon) + `< 150ms` 7-day rolling `auto_daily` Dual-DB local backup (`%LOCALAPPDATA%\sumi\backups\`)
     - Registers `HKCU\Software\Classes\sumi` URI scheme (`sumi://inspect?...`) without admin rights
     - Optional `-BuildInstaller` invokes `tauri build` for NSIS / MSI installers.
 .EXAMPLE
@@ -39,9 +41,23 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
     throw "Node.js / npm not found. Install Node.js >= 20 LTS (https://nodejs.org) and reopen PowerShell."
 }
 
-$CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
-$VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "4.3.1" }
+$Version = $null
+$TauriConfPath = Join-Path $RepoRoot "crates\sumi-desktop\tauri.conf.json"
+if (Test-Path $TauriConfPath) {
+    try {
+        $TauriConf = Get-Content $TauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($TauriConf -and -not [string]::IsNullOrWhiteSpace([string]$TauriConf.version)) {
+            $Version = ([string]$TauriConf.version).Trim()
+        }
+    } catch {
+        $Version = $null
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+    $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+    $Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "4.6.0" }
+}
 
 Write-Host "==> Building Sumi Supercharts v$Version for Windows x64" -ForegroundColor Cyan
 
@@ -69,7 +85,7 @@ try {
     Pop-Location
 }
 
-Write-Host "==> [2/4] Building Rust release binaries (sumi-desktop + sumi CLI)..." -ForegroundColor Cyan
+Write-Host "==> [2/4] Building Rust release binaries (sumi-desktop + sumi + sumi-lab)..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     $CargoMetaJson = cargo metadata --format-version=1 --no-deps
@@ -188,14 +204,22 @@ start "" "%~dp0sumi-desktop.exe" %*
 Set-Content -Path (Join-Path $StageDir "sumi-desktop.cmd") -Value $LauncherCmd -Encoding ASCII
 
 $ReadmeWin = @"
-Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi Agent)
-============================================================================
-- Double-click "sumi-desktop.exe" (or use the "Sumi" Desktop/Start Menu shortcut).
-- Headless CLI & 24-tool MCP server: "sumi.exe" (in the same folder, unshadowed by .cmd).
-- First-time Clean-Slate Bootstrap: click Database icon -> "Dong Bo Chot Phien 15:05" (auto-fetches ~1,500 VN symbols + multi-year 8-Shard PIT BCTC online).
-- Local data directory: %LOCALAPPDATA%\sumi
-- Local config directory: %APPDATA%\sumi
-- Cross-device sync: Open Database icon -> "Dong Bo Da May" (Doraemi 0-Login or Cloud Folder).
+Sumi Supercharts v$Version (Windows x64 — QMV x Medio x Nukida + Sumi AI)
+=========================================================================
+1. Executables (installed to %LOCALAPPDATA%\Programs\Sumi\):
+   - "sumi-desktop.exe": Tauri v2 WebView2 Supercharts & 3-Workspace Trading IDE (double-click or use the "Sumi" Desktop shortcut).
+   - "sumi.exe": Headless CLI (`sync-eod`, `sync-pit-bctc`, `sync`) & 24/18-tool JSON-RPC 2.0 stdio MCP server (`sumi.exe mcp`, < 45 KB schema, unshadowed by .cmd).
+   - "sumi-lab.exe": Standalone 7-Gate Headless Quant Lab CLI (`0-byte` SQLite mutation, `Burn-on-Read` 2025-2026 Sealed Holdout & SHA-256 `PromotionBundleV1`).
+
+2. Clean-Slate Bootstrap & Post-15:10 ICT Autonomous In-App Settle (0 Task Scheduler):
+   - First-time setup: open Database icon -> "Lam Moi Toan Bo (1 Cham)" (auto-fetches ~1,500+ VN symbols + HNX:VN30F1! + 59-column 8-Shard PIT BCTC online).
+   - Autonomous post-15:10 ICT settle: while open (or on next launch after 15:10 ICT / weekends), Sumi automatically settles full-market EOD candles, Portfolio / Portfolio Shield fills, and SHA-256 Forward Scorecard (`live_eod` daily batch seal + T+3/T+10/T+20 outcomes) in-app — zero Windows Task Scheduler or background daemon needed.
+
+3. Local Paths, Rolling 7-Day Dual-DB Auto-Backup & Cross-Device Sync:
+   - Local data directory: %LOCALAPPDATA%\sumi
+   - Local config & DPAPI vault directory: %APPDATA%\sumi
+   - Automatic < 150ms Dual-DB local backup (`auto_daily`, rolling 7 days): %LOCALAPPDATA%\sumi\backups\ (`sumi_workspace.db` + `agent_brain\sumi_agent_memory.sqlite` + `TRADER_PROFILE.md` + `skills\learned\` + `kt01_verdicts\`).
+   - Cross-device sync (`Mac <-> Windows PC`): open Database icon -> "Dong Bo Da May" (0-Login shared `VaultEnvelopeV1` DPAPI SSO with Yumeko via Doraemi `/sync/v1/*`, or Cloud Folder).
 "@
 Set-Content -Path (Join-Path $StageDir "README-WINDOWS.txt") -Value $ReadmeWin -Encoding UTF8
 
