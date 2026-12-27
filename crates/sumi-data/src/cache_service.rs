@@ -1059,21 +1059,42 @@ impl<P: MarketDataProvider + 'static> MarketDataService<P> {
         mode: BarQueryMode,
         limit: usize,
     ) -> Result<(CacheBarsResult, Option<SeriesMeta>, bool)> {
-        if let Some((res, meta)) = self.ram_cache.query_bars(key, mode, limit) {
+        let max_ram = self.policy.ram_max_bars_per_series.max(100);
+        if matches!(mode, BarQueryMode::Init) && limit > max_ram {
+            if let Some((res, meta)) = self.ram_cache.query_bars(key, mode, limit)
+                && !res.has_older
+            {
+                return Ok((res, Some(meta), true));
+            }
+        } else if let Some((res, meta)) = self.ram_cache.query_bars(key, mode, limit) {
             return Ok((res, Some(meta), true));
         }
 
         let store = self.store.clone();
         let key_owned = key.clone();
-        let warm_limit = limit
-            .max(RAM_WARM_MIN_BARS)
-            .min(self.policy.ram_max_bars_per_series);
         let ram = Arc::clone(&self.ram_cache);
 
         let (page, meta) = tokio::task::spawn_blocking(move || -> Result<_> {
             let meta = store.series_meta(&key_owned)?;
             match mode {
+                BarQueryMode::Init if limit > max_ram => {
+                    let full = store.query_bars(&key_owned, BarQueryMode::Init, limit)?;
+                    if !full.bars.is_empty()
+                        && let Some(ref m) = meta
+                    {
+                        let tail_start = full.bars.len().saturating_sub(max_ram);
+                        let ram_has_older = full.has_older || tail_start > 0;
+                        ram.put_series(
+                            key_owned.clone(),
+                            full.bars[tail_start..].to_vec(),
+                            ram_has_older,
+                            m.clone(),
+                        );
+                    }
+                    Ok((full, meta))
+                }
                 BarQueryMode::Init => {
+                    let warm_limit = limit.max(RAM_WARM_MIN_BARS).min(max_ram);
                     let warm = store.query_bars(&key_owned, BarQueryMode::Init, warm_limit)?;
                     if !warm.bars.is_empty()
                         && let Some(ref m) = meta
@@ -1916,5 +1937,85 @@ mod tests {
                 .unwrap()
                 .reached_start
         );
+    }
+
+    #[tokio::test]
+    async fn blocker_a1_deep_16_year_init_limit_7500_returns_all_5000_bars_on_first_call_while_capping_ram_at_4000()
+     {
+        let store = SqliteMarketStore::open_in_memory().unwrap();
+        let sym = SymbolKey::new("HOSE", "SJS").unwrap();
+        let key = SeriesKey::new(&sym, Interval::D1, Adjustment::Splits);
+
+        // 5,000 daily bars starting at 2007-01-02 (`days_from_civil(2007, 1, 2)` .. ~2026)
+        let start_day_2007 = sumi_core::data::days_from_civil(2007, 1, 2);
+        let bars_5000: Vec<OhlcvBar> = (0..5_000_i64)
+            .map(|i| {
+                let ts = (start_day_2007 + i) * 86_400_000;
+                let p = 15_000.0 + (i as f64) * 5.0;
+                OhlcvBar::new(ts, p - 20.0, p + 40.0, p - 40.0, p, 800_000.0)
+            })
+            .collect();
+        let first_2007_ts = bars_5000[0].timestamp;
+        let last_ts = bars_5000[4_999].timestamp;
+
+        store
+            .upsert_bars(&key, &bars_5000, "cafef_adjusted", Some(true))
+            .unwrap();
+
+        let policy = CachePolicy {
+            offline_mode: true,
+            ..CachePolicy::default()
+        };
+        assert_eq!(policy.ram_max_bars_per_series, 4_000);
+        let provider = Arc::new(MockProvider::new(bars_5000.clone()));
+        let svc = MarketDataService::new(provider, store, policy);
+
+        // Step 1: Warm RAM with `limit = 500` (and then `limit = 4_000` so RAM holds `4,000` bars + `has_older = true`)
+        let warm_500 = svc
+            .get_bars_stale_while_revalidate(&BarsRequest::init(key.clone(), 500))
+            .await
+            .unwrap();
+        assert_eq!(warm_500.page.bars.len(), 500);
+        assert!(warm_500.page.has_older);
+
+        let warm_4000 = svc
+            .get_bars_stale_while_revalidate(&BarsRequest::init(key.clone(), 4_000))
+            .await
+            .unwrap();
+        assert_eq!(warm_4000.page.bars.len(), 4_000);
+        assert!(warm_4000.page.has_older);
+
+        // Step 2: Deep 16-year jump (`BarQueryMode::Init`, `limit = 7_500`) MUST return all 5,000 bars
+        // (`2007..2026`) immediately on the very first call (`has_older == false`)!
+        let deep_swr = svc
+            .get_bars_stale_while_revalidate(&BarsRequest::init(key.clone(), 7_500))
+            .await
+            .unwrap();
+        assert_eq!(
+            deep_swr.page.bars.len(),
+            5_000,
+            "First Init(limit=7500) must return all 5,000 bars from 2007..2026 without clamping to 4,000"
+        );
+        assert_eq!(deep_swr.page.bars[0].timestamp, first_2007_ts);
+        assert_eq!(deep_swr.page.bars[4_999].timestamp, last_ts);
+        assert!(!deep_swr.page.has_older);
+
+        // Step 3: Verify `ram_cache` strictly preserved its `<= 4,000` bar memory ceiling!
+        // Querying `ram_cache` directly for `7,500` bars must miss (`None`) because RAM kept only
+        // the newest 4,000 bars with `has_older_on_disk == true`, while querying `4,000` bars hits RAM!
+        assert!(
+            svc.ram_cache()
+                .query_bars(&key, BarQueryMode::Init, 7_500)
+                .is_none(),
+            "ram_cache must NOT retain > 4,000 bars in memory"
+        );
+        let (ram_tail, _) = svc
+            .ram_cache()
+            .query_bars(&key, BarQueryMode::Init, 4_000)
+            .expect("ram_cache must serve up to 4,000 newest bars in memory");
+        assert_eq!(ram_tail.bars.len(), 4_000);
+        assert!(ram_tail.has_older);
+        assert_eq!(ram_tail.bars[0].timestamp, bars_5000[1_000].timestamp);
+        assert_eq!(ram_tail.bars[3_999].timestamp, last_ts);
     }
 }

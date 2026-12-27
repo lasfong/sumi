@@ -165,8 +165,16 @@ export function createSumiV4PaStructureCtxProxy(
                 ? x + estW / 2
                 : x + estW
 
+          const topLeftLegendRect = keepOutRects.find((r) => r.left === 0 && r.top === 0)
+
           // Keep `M2 / M3` text centered inside its already-painted `drawRoundedPill` box while registering its rect
           if (str.startsWith('M2 ·') || str.startsWith('M3 ·')) {
+            if (
+              topLeftLegendRect &&
+              rectsOverlap(left - 6, right + 6, y - 13, y + 9, topLeftLegendRect)
+            ) {
+              return undefined
+            }
             const pillRect: CanvasKeepOutRect = {
               left: left - 6,
               right: right + 6,
@@ -184,8 +192,21 @@ export function createSumiV4PaStructureCtxProxy(
           const collidesAtY = (candY: number): boolean => {
             const top = candY - 8
             const bottom = candY + 8
+            const ascTop = candY - 13
+            const ascBottom = candY + 4
             for (const rect of keepOutRects) {
-              if (rectsOverlap(left, right, top, bottom, rect)) return true
+              const isTopLeftLegend = rect.left === 0 && rect.top === 0
+              if (
+                rectsOverlap(
+                  left,
+                  right,
+                  isTopLeftLegend ? ascTop : top,
+                  isTopLeftLegend ? ascBottom : bottom,
+                  rect,
+                )
+              ) {
+                return true
+              }
             }
             for (const rect of drawnRects) {
               if (rectsOverlap(left, right, top, bottom, rect)) return true
@@ -196,7 +217,7 @@ export function createSumiV4PaStructureCtxProxy(
           let drawY: number | null = !collidesAtY(y) ? y : null
           if (drawY === null && effPaneHeight > 104) {
             const maxCandidateY = Math.max(effMinCandidateY, effPaneHeight - 28)
-            for (const candY of [y - 16, y + 16, y - 30, y + 30, y - 44, y + 44]) {
+            for (const candY of [y - 16, y + 16, y - 30, y + 30, y - 48, y + 48]) {
               if (candY < effMinCandidateY || candY > maxCandidateY) continue
               if (!collidesAtY(candY)) {
                 drawY = candY
@@ -205,6 +226,12 @@ export function createSumiV4PaStructureCtxProxy(
             }
           }
           if (drawY === null) {
+            return undefined
+          }
+          if (
+            topLeftLegendRect &&
+            rectsOverlap(left, right, drawY - 13, drawY + 4, topLeftLegendRect)
+          ) {
             return undefined
           }
           const finalRect: CanvasKeepOutRect = {
@@ -452,7 +479,7 @@ export function wrapIndicatorPresentationAdapter<D = unknown>(
           isCompactMain && pillRects.length > 0,
           bw,
           bh,
-          legendBottomY + 8,
+          legendBottomY + 16,
           registerRect,
         )
         // Exclude `(0, 0, legendRightX, legendBottomY)` via Canvas2D `evenodd` clip so historical

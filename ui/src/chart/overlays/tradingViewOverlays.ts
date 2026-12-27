@@ -364,6 +364,7 @@ export function setChartAdjKeepOutRightPx(chartId: string, rightPx: number): voi
 export function clearChartAdjKeepOutRightPx(chartId: string): void {
   if (!chartId) return
   dynamicAdjKeepOutByChartId.delete(chartId)
+  clearAutonomousOverlayBoxRegistry(chartId)
 }
 
 export function getChartAdjKeepOutRightPx(chartId?: string | null): number {
@@ -1362,6 +1363,73 @@ export interface AutonomousCampaignZoneExtendData {
   isOpen: boolean
 }
 
+const autonomousOverlayBoxRegistry = new Map<string, Map<string, CanvasKeepOutRect[]>>()
+
+export function clearAutonomousOverlayBoxRegistry(chartId?: string): void {
+  if (!chartId) {
+    autonomousOverlayBoxRegistry.clear()
+    return
+  }
+  const prefix = `${chartId}:`
+  for (const key of autonomousOverlayBoxRegistry.keys()) {
+    if (key.startsWith(prefix)) {
+      autonomousOverlayBoxRegistry.delete(key)
+    }
+  }
+}
+
+function resolveAutonomousOverlayScopeMap(
+  chart: Chart | null | undefined,
+  paneId: string | undefined,
+): Map<string, CanvasKeepOutRect[]> {
+  const effPaneId = paneId || 'candle_pane'
+  const scopeKey = `${chart?.id ?? 'default'}:${effPaneId}`
+  let map = autonomousOverlayBoxRegistry.get(scopeKey)
+  if (!map) {
+    map = new Map()
+    autonomousOverlayBoxRegistry.set(scopeKey, map)
+  }
+  if (chart && typeof chart.getOverlays === 'function') {
+    const live = chart.getOverlays({ paneId: effPaneId })
+    if (Array.isArray(live) && live.length > 0) {
+      const liveIds = new Set<string>()
+      for (const item of live) {
+        if (item && typeof item.id === 'string' && item.id.length > 0) {
+          liveIds.add(item.id)
+        }
+      }
+      if (liveIds.size > 0) {
+        for (const existingKey of map.keys()) {
+          if (!existingKey.startsWith('anon:') && !liveIds.has(existingKey)) {
+            map.delete(existingKey)
+          }
+        }
+      }
+    }
+  }
+  return map
+}
+
+function resolveAutonomousLabelMinTopY(leftEdgeX: number, boundingHeight: number): number {
+  return boundingHeight > 140 && leftEdgeX < 360 ? 78 : 26
+}
+
+function autonomousBoxesOverlap(
+  left: number,
+  right: number,
+  top: number,
+  bottom: number,
+  other: CanvasKeepOutRect,
+  padPx = 2,
+): boolean {
+  return (
+    left - padPx < other.right &&
+    right + padPx > other.left &&
+    top - padPx < other.bottom &&
+    bottom + padPx > other.top
+  )
+}
+
 export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExtendData> = {
   name: 'autonomousCampaignZone',
   totalStep: 6,
@@ -1384,6 +1452,12 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     const x2 = Math.max(Math.max(cEntry.x, cTpEnd.x), x1 + 68)
     const width = x2 - x1
 
+    const ovKey =
+      typeof overlay.id === 'string' && overlay.id.length > 0
+        ? overlay.id
+        : `anon:zone:${ext?.headerText ?? ''}:${Math.round(x1)}`
+    const scopeMap = resolveAutonomousOverlayScopeMap(chart, overlay.paneId)
+
     const entryY = cEntry.y
     const tpY = cTpEnd.y
     const slY = cSl.y
@@ -1399,8 +1473,17 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
       (bounding.width > 0 && (rawMaxX < -12 || rawMinX > bounding.width + 12)) ||
       (bounding.height > 0 && (zoneBotY < 0 || zoneTopY > bounding.height))
     ) {
+      scopeMap.delete(ovKey)
       return []
     }
+
+    const peerZoneRects: CanvasKeepOutRect[] = []
+    for (const [k, rects] of scopeMap.entries()) {
+      if (k !== ovKey) {
+        peerZoneRects.push(...rects)
+      }
+    }
+    const zoneRects: CanvasKeepOutRect[] = []
 
     const isProfit = ext?.isProfit ?? true
     const adjKeepOutRight = getChartAdjKeepOutRightPx(chart?.id)
@@ -1408,35 +1491,95 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
       rawX: number,
       rawY: number,
       align: 'left' | 'right',
+      baseline: 'top' | 'bottom',
       text: string,
+      pillH = 17,
+      clampIntoVerticalSafeBand = false,
     ): { x: number; y: number } | null => {
       if (
         !Number.isFinite(rawX) ||
         !Number.isFinite(rawY) ||
         rawX < -12 ||
-        (bounding.width > 0 && rawX > bounding.width + 12) ||
-        rawY < 8 ||
-        (bounding.height > 0 && rawY > bounding.height - 8)
+        (bounding.width > 0 && rawX > bounding.width + 12)
       ) {
         return null
       }
-      const estW = Math.max(36, Math.round(text.length * 5.8 + 10))
+      if (
+        !clampIntoVerticalSafeBand &&
+        (rawY < 8 || (bounding.height > 0 && rawY > bounding.height - 8))
+      ) {
+        return null
+      }
+      const estW = Math.max(36, Math.round(text.length * 5.9 + 12))
       const clampedX =
         bounding.width > 0
           ? align === 'right'
-            ? Math.max(estW + 4, Math.min(rawX, bounding.width - 8))
-            : Math.max(4, Math.min(rawX, Math.max(4, bounding.width - estW - 8)))
+            ? Math.max(estW + 6, Math.min(rawX, bounding.width - 8))
+            : Math.max(6, Math.min(rawX, Math.max(6, bounding.width - estW - 8)))
           : rawX
-      const rightEdge = align === 'right' ? clampedX : clampedX + estW
+      const leftEdge = align === 'right' ? clampedX - estW : clampedX
+      const rightEdge = leftEdge + estW
+      const minTopY = resolveAutonomousLabelMinTopY(leftEdge, bounding.height)
+      const maxBottomY =
+        bounding.height > 0 ? Math.max(minTopY + pillH, bounding.height - 8) : 9999
+      const rawTop = baseline === 'bottom' ? rawY - pillH : rawY
       if (
-        bounding.height > 80 &&
-        bounding.width > 0 &&
-        rawY >= bounding.height - 38 &&
-        rightEdge >= bounding.width - adjKeepOutRight
+        !clampIntoVerticalSafeBand &&
+        (rawTop < 6 || (bounding.height > 0 && rawTop + pillH > bounding.height - 6))
       ) {
         return null
       }
-      return { x: clampedX, y: rawY }
+      const baseTop = Math.max(minTopY, Math.min(rawTop, maxBottomY - pillH))
+      const candTops = clampIntoVerticalSafeBand
+        ? [baseTop, baseTop + 22, baseTop - 22, baseTop + 44]
+        : [baseTop]
+      let chosenTop: number | null = null
+      for (const candTop of candTops) {
+        if (candTop < minTopY || (bounding.height > 0 && candTop + pillH > maxBottomY)) {
+          continue
+        }
+        if (
+          bounding.height > 80 &&
+          bounding.width > 0 &&
+          candTop + pillH >= bounding.height - 38 &&
+          rightEdge >= bounding.width - adjKeepOutRight
+        ) {
+          continue
+        }
+        const collides =
+          zoneRects.some((r) =>
+            autonomousBoxesOverlap(leftEdge, rightEdge, candTop, candTop + pillH, r, 2),
+          ) ||
+          peerZoneRects.some((r) =>
+            autonomousBoxesOverlap(leftEdge, rightEdge, candTop, candTop + pillH, r, 2),
+          )
+        if (!collides) {
+          chosenTop = candTop
+          break
+        }
+      }
+      if (chosenTop === null) {
+        if (!clampIntoVerticalSafeBand) return null
+        if (
+          bounding.height > 80 &&
+          bounding.width > 0 &&
+          baseTop + pillH >= bounding.height - 38 &&
+          rightEdge >= bounding.width - adjKeepOutRight
+        ) {
+          return null
+        }
+        chosenTop = baseTop
+      }
+      zoneRects.push({
+        left: leftEdge,
+        right: rightEdge,
+        top: chosenTop,
+        bottom: chosenTop + pillH,
+      })
+      return {
+        x: clampedX,
+        y: baseline === 'bottom' ? chosenTop + pillH : chosenTop,
+      }
     }
 
     const figures: OverlayFigure[] = [
@@ -1499,7 +1642,15 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     }
 
     if (ext?.headerText) {
-      const pos = resolveZoneBadgePos(x1 + 4, Math.max(18, tpTop - 5), 'left', ext.headerText)
+      const pos = resolveZoneBadgePos(
+        x1 + 4,
+        tpTop - 5,
+        'left',
+        'bottom',
+        ext.headerText,
+        18,
+        true,
+      )
       if (pos) {
         figures.push({
           type: 'text',
@@ -1528,7 +1679,7 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     }
 
     if (ext?.tpLabel) {
-      const pos = resolveZoneBadgePos(x2 - 4, tpTop + 3, 'right', ext.tpLabel)
+      const pos = resolveZoneBadgePos(x2 - 4, tpTop + 3, 'right', 'top', ext.tpLabel, 16, false)
       if (pos) {
         figures.push({
           type: 'text',
@@ -1557,7 +1708,15 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     }
 
     if (ext?.entryLabel) {
-      const pos = resolveZoneBadgePos(x2 - 4, entryY - 2, 'right', ext.entryLabel)
+      const pos = resolveZoneBadgePos(
+        x2 - 4,
+        entryY - 2,
+        'right',
+        'bottom',
+        ext.entryLabel,
+        16,
+        false,
+      )
       if (pos) {
         figures.push({
           type: 'text',
@@ -1586,7 +1745,15 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
     }
 
     if (ext?.slLabel) {
-      const pos = resolveZoneBadgePos(x2 - 4, slTop + slHeight - 3, 'right', ext.slLabel)
+      const pos = resolveZoneBadgePos(
+        x2 - 4,
+        slTop + slHeight - 3,
+        'right',
+        'bottom',
+        ext.slLabel,
+        16,
+        false,
+      )
       if (pos) {
         figures.push({
           type: 'text',
@@ -1614,6 +1781,7 @@ export const autonomousCampaignZone: OverlayTemplate<AutonomousCampaignZoneExten
       }
     }
 
+    scopeMap.set(ovKey, zoneRects)
     return figures
   },
 }
@@ -1754,6 +1922,12 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
   createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length === 0) return []
     const { x, y } = coordinates[0]
+    const ext = overlay.extendData
+    const ovKey =
+      typeof overlay.id === 'string' && overlay.id.length > 0
+        ? overlay.id
+        : `anon:pin:${ext?.badgeText ?? ''}:${Math.round(x)}:${Math.round(y)}`
+    const scopeMap = resolveAutonomousOverlayScopeMap(chart, overlay.paneId)
     if (
       !Number.isFinite(x) ||
       !Number.isFinite(y) ||
@@ -1762,45 +1936,120 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
       y < 8 ||
       (bounding.height > 0 && y > bounding.height - 8)
     ) {
+      scopeMap.delete(ovKey)
       return []
     }
-    const ext = overlay.extendData
+    scopeMap.delete(ovKey)
+    const peerRects: CanvasKeepOutRect[] = []
+    for (const [k, rects] of scopeMap.entries()) {
+      if (k !== ovKey) {
+        peerRects.push(...rects)
+      }
+    }
+
     const requestedBelow = ext?.placeBelow ?? true
     const isFocused = Boolean(ext?.isFocused)
     const color = ext?.color ?? '#089981'
     const badgeText = ext?.badgeText ?? ''
     const fullBadgeText = isFocused ? `★ ${badgeText}` : badgeText
-    const estHalfW = Math.max(20, Math.round(fullBadgeText.length * 3.1 + 7))
+    const pillH = isFocused ? 19 : 17
+    const estHalfW = Math.max(20, Math.round(fullBadgeText.length * 3.15 + 8))
     const adjKeepOutRight = getChartAdjKeepOutRightPx(chart?.id)
-    const stackShift = (ext?.stackOffsetIndex ?? 0) * 18
-
-    const wouldCollideBottomRightAdj =
-      requestedBelow &&
-      bounding.height > 80 &&
-      bounding.width > 0 &&
-      y + 18 + stackShift >= bounding.height - 38 &&
-      x + estHalfW >= bounding.width - adjKeepOutRight
-    const placeBelow = wouldCollideBottomRightAdj ? false : requestedBelow
-
-    const tipY = placeBelow ? y + 6 + stackShift : y - 6 - stackShift
-    const baseY = placeBelow ? tipY + 9 : tipY - 9
-    const rawTextY = placeBelow ? baseY + 3 : baseY - 3
+    const stackShift = (ext?.stackOffsetIndex ?? 0) * 20
     const badgeX =
       bounding.width > 0
-        ? Math.max(estHalfW + 4, Math.min(x, Math.max(estHalfW + 4, bounding.width - estHalfW - 8)))
+        ? Math.max(
+            estHalfW + 6,
+            Math.min(x, Math.max(estHalfW + 6, bounding.width - estHalfW - 8)),
+          )
         : x
-    let textY =
-      bounding.height > 0
-        ? Math.max(12, Math.min(rawTextY, Math.max(12, bounding.height - 10)))
-        : rawTextY
-    if (
+    const badgeLeft = badgeX - estHalfW
+    const badgeRight = badgeX + estHalfW
+    const minTopY = resolveAutonomousLabelMinTopY(badgeLeft, bounding.height)
+    const maxBottomY =
+      bounding.height > 0 ? Math.max(minTopY + pillH, bounding.height - 8) : 9999
+
+    const hitsBottomRightAdj = (candTop: number): boolean =>
       bounding.height > 80 &&
       bounding.width > 0 &&
-      textY >= bounding.height - 38 &&
-      badgeX + estHalfW >= bounding.width - adjKeepOutRight
-    ) {
-      textY = Math.max(12, bounding.height - 40)
+      candTop + pillH >= bounding.height - 38 &&
+      badgeRight >= bounding.width - adjKeepOutRight
+
+    const wouldCollideBottomRightAdj =
+      requestedBelow && hitsBottomRightAdj(y + 18 + stackShift)
+    const prefBelow = wouldCollideBottomRightAdj ? false : requestedBelow
+
+    const unshiftedNaturalTop = prefBelow
+      ? y + 18 + stackShift
+      : y - 18 - stackShift - pillH
+    const baseTop = Math.max(minTopY, Math.min(unshiftedNaturalTop, maxBottomY - pillH))
+    const flipNaturalTop = !prefBelow ? y + 22 : y - 22 - pillH
+    const flipTop = Math.max(minTopY, Math.min(flipNaturalTop, maxBottomY - pillH))
+
+    const dir = prefBelow ? 1 : -1
+    const flipDir = !prefBelow ? 1 : -1
+    const candidates: Array<{ sideBelow: boolean; top: number }> = [
+      { sideBelow: prefBelow, top: baseTop },
+      { sideBelow: prefBelow, top: baseTop + dir * 24 },
+      { sideBelow: !prefBelow, top: flipTop },
+      { sideBelow: prefBelow, top: baseTop + dir * 48 },
+      { sideBelow: !prefBelow, top: flipTop + flipDir * 24 },
+      { sideBelow: prefBelow, top: baseTop - dir * 24 },
+      { sideBelow: prefBelow, top: baseTop + dir * 72 },
+      { sideBelow: !prefBelow, top: flipTop + flipDir * 48 },
+    ]
+
+    const isValidCandidate = (candTop: number): boolean => {
+      if (candTop < minTopY) return false
+      if (bounding.height > 0 && candTop + pillH > maxBottomY) return false
+      if (hitsBottomRightAdj(candTop)) return false
+      return !peerRects.some((r) =>
+        autonomousBoxesOverlap(badgeLeft, badgeRight, candTop, candTop + pillH, r, 2),
+      )
     }
+
+    let chosenSideBelow = prefBelow
+    let chosenTop: number | null = null
+    for (const cand of candidates) {
+      if (isValidCandidate(cand.top)) {
+        chosenSideBelow = cand.sideBelow
+        chosenTop = cand.top
+        break
+      }
+    }
+    if (chosenTop === null && bounding.height > 0) {
+      for (let scanTop = minTopY; scanTop <= maxBottomY - pillH; scanTop += 6) {
+        if (isValidCandidate(scanTop)) {
+          chosenSideBelow = scanTop >= y
+          chosenTop = scanTop
+          break
+        }
+      }
+    }
+    if (chosenTop === null) {
+      chosenSideBelow = prefBelow
+      chosenTop = hitsBottomRightAdj(baseTop)
+        ? Math.max(minTopY, bounding.height - 39 - pillH)
+        : baseTop
+    }
+
+    scopeMap.set(ovKey, [
+      {
+        left: badgeLeft,
+        right: badgeRight,
+        top: chosenTop,
+        bottom: chosenTop + pillH,
+      },
+    ])
+
+    const placeBelow = chosenSideBelow
+    const textY = placeBelow ? chosenTop : chosenTop + pillH
+    const tipY = placeBelow ? y + 6 : y - 6
+    const baseY = placeBelow ? tipY + 9 : tipY - 9
+    const needsConnector =
+      Math.abs(chosenTop - unshiftedNaturalTop) >= 10 ||
+      placeBelow !== prefBelow ||
+      Math.abs(badgeX - x) >= 12
 
     const figures: OverlayFigure[] = []
 
@@ -1834,6 +2083,25 @@ export const autonomousEventPin: OverlayTemplate<AutonomousEventPinExtendData> =
           },
         },
       )
+    }
+
+    if (needsConnector) {
+      figures.push({
+        type: 'line',
+        ignoreEvent: true,
+        attrs: {
+          coordinates: [
+            { x, y },
+            { x: badgeX, y: textY },
+          ],
+        },
+        styles: {
+          style: 'dashed',
+          color: isFocused ? '#FBBF24' : color,
+          size: 1,
+          dashedValue: [3, 2],
+        },
+      })
     }
 
     figures.push(

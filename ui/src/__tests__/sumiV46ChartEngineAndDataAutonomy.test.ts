@@ -2420,4 +2420,424 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
     const narrowPaneGeom = resolveCorporateEventPopoverGeometry(240, 56, true, 380, 320)
     expect(narrowPaneGeom.rightPx).toBe(52)
   })
+
+  it('Group M — [BLOCKER-A1, A2a, A2b]: 2010 liveSplitRatio ADJ reconciliation (77,514 -> 14,465đ), autonomousCampaignZone × autonomousEventPin zero-overlap collision avoidance, PA_STRUCTURE ascender clip guard & Nukida left-edge clamp', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const {
+      buildAutonomousCampaignOverlayPlan,
+      resolveLiveCampaignAdjScale,
+    } = await import('../chart/overlays/autonomousCampaignOverlayPlan')
+    const { buildAutonomousEventPinOverlaySpecs } = await import(
+      '../chart/klineDrawingPersistence'
+    )
+    const {
+      autonomousCampaignZone,
+      autonomousEventPin,
+      clearAutonomousOverlayBoxRegistry,
+    } = await import('../chart/overlays/tradingViewOverlays')
+    const { createSumiV4PaStructureCtxProxy } = await import('../chart/indicators/registerAll')
+    const { paNukida123BoIndicator } = await import('../chart/indicators/qmvPaUnifiedIndicators')
+    const { clearPaneDrawCollisionRegistry } = await import(
+      '../chart/indicators/paneDrawCollisionRegistry'
+    )
+
+    // 1. [BLOCKER-A2a] 2010 `HOSE:SJS` campaign: static JSON had `adjInitialEntry = 22,789` (`raw = 77,514`),
+    //    while live `sumi_market.db` after 43 splits/dividends has `adjClose = 14,465` (`rawClose = 77,514`).
+    const entryTs = Date.parse('2010-02-05T00:00:00Z')
+    const exitTs = Date.parse('2010-02-24T00:00:00Z')
+    const liveAdjBars = [
+      {
+        timestamp: entryTs,
+        open: 14_380,
+        high: 14_620,
+        low: 14_150,
+        close: 14_465,
+        volume: 1_200_000,
+      },
+      {
+        timestamp: exitTs,
+        open: 13_920,
+        high: 14_010,
+        low: 13_680,
+        close: 13_742,
+        volume: 980_000,
+      },
+    ]
+    const liveRawBars = [
+      {
+        timestamp: entryTs,
+        open: 77_058,
+        high: 78_344,
+        low: 75_826,
+        close: 77_514,
+        volume: 224_000,
+      },
+      {
+        timestamp: exitTs,
+        open: 74_593,
+        high: 75_076,
+        low: 73_307,
+        close: 73_640,
+        volume: 183_000,
+      },
+    ]
+    const sjs2010Camp = {
+      campaignId: 12,
+      tradeId: 12,
+      ticker: 'HOSE:SJS',
+      cycleCode: 'C1',
+      playbook: 'S10',
+      pitMoneyTier: 'DT1',
+      nineBallCeilingAtEntry: '2/3',
+      leadingBallAtEntry: 'B1',
+      entryDate: '2010-02-05',
+      entryTimestampMs: entryTs,
+      exitDate: '2010-02-24',
+      exitTimestampMs: exitTs,
+      isOpen: false,
+      barsHeld: 9,
+      maxTrancheReached: 1,
+      scaledOutPartial: false,
+      floorLockDelays: 0,
+      rawInitialEntryVnd: 77_514,
+      adjInitialEntry: 22_789,
+      rawAvgEntryVnd: 77_514,
+      adjAvgEntry: 22_789,
+      rawInitialSlVnd: 73_638,
+      adjInitialSl: 21_650,
+      rawTargetPriceVnd: 89_141,
+      adjTargetPrice: 26_207,
+      rawExitOrMarkPriceVnd: 73_640,
+      adjExitOrMarkPrice: 21_738,
+      highestAdjSinceEntry: 23_100,
+      campaignCostVnd: 77_514_000,
+      netPnlVnd: -3_874_000,
+      returnPct: -5.0,
+      rMultiple: -0.66,
+      exitReasonLabel: 'Cắt lỗ SL',
+      entryRationaleVi: 'Vào Lô 1/3 S10',
+      exitRationaleVi: 'Chạm SL -5.0%',
+      journalSeqs: [101, 102],
+      slRatchetPoints: [],
+    }
+    const sjs2010Events = [
+      {
+        seq: 101,
+        campaignId: 12,
+        date: '2010-02-05',
+        timestampMs: entryTs,
+        signalBarTsMs: null,
+        cycleCode: 'C1',
+        actionKind: 'BUY_LO_1',
+        ticker: 'HOSE:SJS',
+        playbook: 'S10',
+        pitMoneyTier: 'DT1',
+        nineBallCeiling: '2/3',
+        leadingBall: 'B1',
+        trancheLabel: 'Lô 1/3',
+        nominalShares: 1000,
+        rawExecPriceVnd: 77_514,
+        adjExecPrice: 22_789,
+        rawAvgEntryVnd: 77_514,
+        adjAvgEntry: 22_789,
+        rawStopLossVnd: 73_638,
+        adjStopLoss: 21_650,
+        rawTargetPriceVnd: 89_141,
+        adjTargetPrice: 26_207,
+        adjSma50AtBar: null,
+        grossValueVnd: 77_514_000,
+        feeAndTaxVnd: 116_000,
+        realizedPnlVnd: null,
+        realizedReturnPct: null,
+        cashAfterVnd: 922_000_000,
+        navAfterVnd: 1_000_000_000,
+        activePositionsAfter: 1,
+        rationaleVi: 'Mua Lô 1/3',
+      },
+      {
+        seq: 102,
+        campaignId: 12,
+        date: '2010-02-24',
+        timestampMs: exitTs,
+        signalBarTsMs: null,
+        cycleCode: 'C1',
+        actionKind: 'EXIT_ALL',
+        ticker: 'HOSE:SJS',
+        playbook: 'S10',
+        pitMoneyTier: 'DT1',
+        nineBallCeiling: '2/3',
+        leadingBall: 'B1',
+        trancheLabel: 'Thoát hết',
+        nominalShares: 1000,
+        rawExecPriceVnd: 73_640,
+        adjExecPrice: 21_738,
+        rawAvgEntryVnd: 77_514,
+        adjAvgEntry: 22_789,
+        rawStopLossVnd: 73_638,
+        adjStopLoss: 21_650,
+        rawTargetPriceVnd: 89_141,
+        adjTargetPrice: 26_207,
+        adjSma50AtBar: null,
+        grossValueVnd: 73_640_000,
+        feeAndTaxVnd: 184_000,
+        realizedPnlVnd: -3_874_000,
+        realizedReturnPct: -5.0,
+        cashAfterVnd: 996_126_000,
+        navAfterVnd: 996_126_000,
+        activePositionsAfter: 0,
+        rationaleVi: 'Thoát hết chạm SL',
+      },
+    ]
+
+    // Primary `rawBars` path: `77,514 * (14,465 / 77,514) === 14,465` exact to 1 VND!
+    const exactScale = resolveLiveCampaignAdjScale({
+      camp: sjs2010Camp,
+      dataList: liveAdjBars,
+      isAdj: true,
+      rawBars: liveRawBars,
+    })
+    expect(exactScale.entryLiveSplitRatio).toBeCloseTo(14_465 / 77_514, 8)
+    expect(
+      exactScale.resolveAdjOrRawPrice(
+        sjs2010Camp.adjInitialEntry,
+        sjs2010Camp.rawInitialEntryVnd,
+        entryTs,
+      ),
+    ).toBe(14_465)
+
+    const planWithRaw = buildAutonomousCampaignOverlayPlan({
+      camp: sjs2010Camp,
+      events: sjs2010Events,
+      dataList: liveAdjBars,
+      isAdj: true,
+      rawBars: liveRawBars,
+    })
+    expect(planWithRaw.zones).toHaveLength(1)
+    expect(planWithRaw.zones[0]?.points[0]?.value).toBe(14_465)
+    expect(planWithRaw.zones[0]?.points[3]?.value).toBe(13_742)
+    expect(planWithRaw.zones[0]?.extendData.entryLabel).toContain('14,465đ')
+
+    const pinsWithRaw = buildAutonomousEventPinOverlaySpecs({
+      camp: sjs2010Camp,
+      events: sjs2010Events,
+      dataList: liveAdjBars,
+      isAdj: true,
+      focusedSeq: 101,
+      cutoffTs: null,
+      rawBars: liveRawBars,
+    })
+    expect(pinsWithRaw[0]?.extendData.badgeText).toContain('14,465đ')
+    expect(pinsWithRaw[1]?.extendData.badgeText).toContain('13,742đ')
+    // Anchor values sit directly on the live candle low/high (`14,150` & `14,010`), NOT flying at `21,738`!
+    expect(pinsWithRaw[0]?.points[0]?.value).toBe(14_150)
+    expect(pinsWithRaw[1]?.points[0]?.value).toBe(14_010)
+
+    // Fallback `adjBars`-only path (`rawBars: null`): reconciles within candle body & preserves exact R:R!
+    const planFallback = buildAutonomousCampaignOverlayPlan({
+      camp: sjs2010Camp,
+      events: sjs2010Events,
+      dataList: liveAdjBars,
+      isAdj: true,
+      rawBars: null,
+    })
+    const fbEntry = planFallback.zones[0]!.points[0]!.value
+    const fbTp = planFallback.zones[0]!.points[1]!.value
+    const fbSl = planFallback.zones[0]!.points[2]!.value
+    expect(fbEntry).toBeGreaterThanOrEqual(liveAdjBars[0]!.low)
+    expect(fbEntry).toBeLessThanOrEqual(liveAdjBars[0]!.high)
+    const origRr =
+      (sjs2010Camp.adjTargetPrice - sjs2010Camp.adjInitialEntry) /
+      (sjs2010Camp.adjInitialEntry - sjs2010Camp.adjInitialSl)
+    const fbRr = (fbTp - fbEntry) / (fbEntry - fbSl)
+    expect(Math.abs(fbRr - origRr)).toBeLessThan(0.02)
+
+    // 2. [BLOCKER-A2b] `autonomousCampaignZone` header vs `autonomousEventPin` collision avoidance (`0` overlap, `|Δy| >= 20px`)
+    clearAutonomousOverlayBoxRegistry()
+    const mockAutoChart = {
+      id: 'chart_sjs_2010_collision',
+      getOverlays: () => [{ id: 'zone_s10' }, { id: 'pin_exit' }, { id: 'pin_entry' }],
+    }
+    const zoneFigs = autonomousCampaignZone.createPointFigures!({
+      chart: mockAutoChart as never,
+      coordinates: [
+        { x: 240, y: 120 }, // entry (`x < 360` -> under top-left legend column!)
+        { x: 340, y: 72 }, // tpTop (`72` would collide with legend `< 78` if unclamped!)
+        { x: 240, y: 146 }, // sl
+        { x: 330, y: 98 }, // exit
+        { x: 240, y: 120 },
+      ],
+      bounding: { width: 880, height: 320, left: 0, right: 880, top: 0, bottom: 320 },
+      overlay: {
+        id: 'zone_s10',
+        paneId: 'candle_pane',
+        extendData: {
+          headerText: 'S10 · DT1 · 9B 2/3 · -5.0% (-0.66R) [ADJ]',
+          tpLabel: 'TP 16,635đ',
+          entryLabel: 'Giá vốn TB 14,465đ',
+          slLabel: 'SL đầu 13,742đ',
+          isProfit: false,
+          isOpen: false,
+        },
+      } as never,
+    } as never) as Array<{
+      type: string
+      attrs: { x?: number; y?: number; text?: string; baseline?: string }
+    }>
+    const headerFig = zoneFigs.find(
+      (f) => f.type === 'text' && f.attrs.text?.startsWith('S10 · DT1'),
+    )!
+    expect(headerFig).toBeDefined()
+    const headerBottom = headerFig.attrs.y!
+    const headerTop = headerBottom - 18
+    // Under `x < 360`, header top MUST respect `minTopY >= 78` (never `12..18px`!)
+    expect(headerTop).toBeGreaterThanOrEqual(78)
+
+    // Exit pin placed right at `(290, 102)` (`placeBelow: false`) whose natural position `[67..84]` would collide with `headerFig`!
+    const exitPinFigs = autonomousEventPin.createPointFigures!({
+      chart: mockAutoChart as never,
+      coordinates: [{ x: 290, y: 102 }],
+      bounding: { width: 880, height: 320, left: 0, right: 880, top: 0, bottom: 320 },
+      overlay: {
+        id: 'pin_exit',
+        paneId: 'candle_pane',
+        extendData: {
+          actionKind: 'EXIT_ALL',
+          badgeText: 'THOÁT HẾT (-5.0%) @ 13,742đ',
+          color: '#F23645',
+          placeBelow: false,
+          isFocused: false,
+          stackOffsetIndex: 0,
+        },
+      } as never,
+    } as never) as Array<{
+      type: string
+      attrs: { x?: number; y?: number; text?: string; baseline?: string }
+    }>
+    const exitPinText = exitPinFigs.find((f) => f.type === 'text')!
+    expect(exitPinText).toBeDefined()
+    const pinTop =
+      exitPinText.attrs.baseline === 'top' ? exitPinText.attrs.y! : exitPinText.attrs.y! - 17
+    const pinBottom = pinTop + 17
+    expect(pinTop).toBeGreaterThanOrEqual(78)
+    // Zero vertical intersection (`pinBottom <= headerTop` or `pinTop >= headerBottom`) and center separation `>= 20px`!
+    expect(pinBottom <= headerTop || pinTop >= headerBottom).toBe(true)
+    const headerCenterY = (headerTop + headerBottom) / 2
+    const pinCenterY = (pinTop + pinBottom) / 2
+    expect(Math.abs(pinCenterY - headerCenterY)).toBeGreaterThanOrEqual(20)
+    clearAutonomousOverlayBoxRegistry()
+
+    // 3. Pixel Refinements: `createSumiV4PaStructureCtxProxy` `[finalY - 13, finalY + 4]` ascender guard & `PA_NUKIDA_123BO` left clamp
+    const drawnPaLabels: Array<{ text: string; x: number; y: number }> = []
+    const legendBottomY = 70
+    const paAscProxy = createSumiV4PaStructureCtxProxy(
+      {
+        textAlign: 'center',
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: (text: string, x: number, y: number) => drawnPaLabels.push({ text, x, y }),
+      } as unknown as CanvasRenderingContext2D,
+      [{ left: 0, right: 650, top: 0, bottom: legendBottomY }],
+      false,
+      824,
+      198,
+      legendBottomY + 16,
+    )
+    // `y = 77` had `77 - 8 = 69`, or `y = 79` had `79 - 8 = 71 > 70` BUT ascender `79 - 13 = 66 < 70`!
+    // Must shift down to `>= legendBottomY + 16` (`>= 86`, ascender `>= 73 > 70`) so `evenodd` never slices `✕ Gãy Nền`!
+    paAscProxy.fillText('✕ Gãy Nền', 34, 79)
+    expect(drawnPaLabels).toHaveLength(1)
+    expect(drawnPaLabels[0]!.y - 13).toBeGreaterThanOrEqual(legendBottomY)
+
+    // On an ultra-tiny pane (`paneHeight = 96 <= 104`) where no shift slot exists below legend, suppress cleanly instead of half-slicing!
+    const tinyPaLabels: Array<{ text: string; x: number; y: number }> = []
+    const tinyPaProxy = createSumiV4PaStructureCtxProxy(
+      {
+        textAlign: 'center',
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: (text: string, x: number, y: number) => tinyPaLabels.push({ text, x, y }),
+      } as unknown as CanvasRenderingContext2D,
+      [{ left: 0, right: 650, top: 0, bottom: 70 }],
+      false,
+      824,
+      96,
+      86,
+    )
+    tinyPaProxy.fillText('✕ Gãy Nền', 34, 79)
+    expect(tinyPaLabels).toHaveLength(0)
+
+    // `PA_NUKIDA_123BO` clamps `tagX` near left border (`x = 12` -> `leftEdge = tagX - tagW/2 >= 6`)
+    clearPaneDrawCollisionRegistry()
+    const nukidaEdgeCalls: Array<{ text: string; x: number; y: number }> = []
+    const edgeBars = Array.from({ length: 10 }, (_, idx) => ({
+      timestamp: 1_766_000_000_000 + idx * 86_400_000,
+      open: 46_000,
+      high: 47_500,
+      low: 45_000,
+      close: 45_500,
+    }))
+    paNukida123BoIndicator.draw!({
+      ctx: {
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        stroke: () => {},
+        measureText: (s: string) => ({ width: s.length * 6 }),
+        fillText: (text: string, x: number, y: number) => nukidaEdgeCalls.push({ text, x, y }),
+        font: '',
+        textAlign: 'center',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+      } as unknown as CanvasRenderingContext2D,
+      chart: {
+        id: 'chart_nukida_left_clamp',
+        getDataList: () => edgeBars,
+        getVisibleRange: () => ({ from: 4, to: 9 }),
+        getIndicators: () => [{ name: 'PA_NUKIDA_123BO', visible: true }],
+        getOverlays: () => [],
+      } as never,
+      indicator: {
+        paneId: 'candle_pane',
+        result: edgeBars.map((_, idx) =>
+          idx === 4
+            ? {
+                boSide: 'SHORT',
+                p1Idx: 0, // Off-screen left (`x < -4`) -> must NOT stick at `x = 6`!
+                p1Price: 47_200,
+                p1pIdx: 1,
+                p1pPrice: 45_600,
+                p2Idx: 2,
+                p2Price: 46_800,
+                p3Idx: 3,
+                p3Price: 46_200,
+                roomToOppR: 1.5,
+                winProb: 82,
+              }
+            : {},
+        ),
+      } as never,
+      // Bar 4 (`i = 4`, first visible bar) is at `x = 12` near `x = 0`; bars `0..3` are off-screen `< -4`
+      xAxis: { convertToPixel: (i: number) => 12 + (i - 4) * 28 } as never,
+      yAxis: { convertToPixel: () => 220 } as never,
+      bounding: { width: 800, height: 380, left: 0, right: 800, top: 0, bottom: 380 },
+    })
+    const boLeftEdge = nukidaEdgeCalls.find((c) => c.text.startsWith('123BO ↓'))!
+    expect(boLeftEdge).toBeDefined()
+    const estBoWidth = boLeftEdge.text.length * 6
+    expect(boLeftEdge.x - estBoWidth / 2).toBeGreaterThanOrEqual(6)
+    // Off-screen pivot `'1'` at `x = 12 - 112 = -100` was skipped cleanly
+    expect(nukidaEdgeCalls.some((c) => c.text === '1')).toBe(false)
+    clearPaneDrawCollisionRegistry()
+
+    // 4. [BLOCKER-A1] `KLineViewport.tsx` keeps `pendingScrollTsRef` armed across `hasOlder` / `forward` & re-centers within `< 2500ms`
+    const klineViewportSrc = fs.readFileSync(
+      path.resolve(__dirname, '../chart/KLineViewport.tsx'),
+      'utf8',
+    )
+    expect(klineViewportSrc).toContain('lastFocusedTargetTsRef')
+    expect(klineViewportSrc).toContain('recenterActiveFocusIfWithinWindow')
+    expect(klineViewportSrc).toContain("queryMode === 'forward' && pendingScrollTsRef.current !== null")
+  })
 })

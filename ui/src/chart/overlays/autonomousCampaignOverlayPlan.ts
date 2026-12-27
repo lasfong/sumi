@@ -66,6 +66,112 @@ function findFirstBarAtOrAfter(
   return null
 }
 
+function roundReconciledChartPrice(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0
+  return val >= 1000 ? Math.round(val) : Number(val.toFixed(2))
+}
+
+export interface LiveCampaignAdjScaleResult {
+  /** Uniform post-snapshot adjustment multiplier (`liveAdj / staticAdj`); `1` when already in sync or `!isAdj`. */
+  adjReconcileFactor: number
+  /** Exact `adjBar.close / rawBar.close` at `camp.entryTimestampMs` when `rawBars` is available, else `null`. */
+  entryLiveSplitRatio: number | null
+  /** Converts any campaign level or execution price into the live chart's `ADJ` or `RAW` coordinate space. */
+  resolveAdjOrRawPrice: (
+    adjPrice: number,
+    rawPriceVnd: number,
+    timestampMs?: number,
+  ) => number
+}
+
+/**
+ * Reconciles precomputed 16-year campaign `adj*` prices against live `sumi_market.db` split-adjusted candles (`[ADJ]`).
+ * - Primary path (`rawBars` provided): computes exact session `liveSplitRatio = adjBar.close / rawBar.close`
+ *   so `Math.round(rawPrice * liveSplitRatio)` lands 100% on the live adjusted candle body even after new dividends/splits.
+ * - Safe fallback (`rawBars` omitted): if `camp.adjInitialEntry` deviates `> 12%` outside `[entryBar.low * 0.90, entryBar.high * 1.10]`,
+ *   scales all campaign `adj*` levels uniformly by `((entryBar.open + entryBar.close) / 2) / adjRefPrice`, preserving `R:R` & `% SL/TP`.
+ */
+export function resolveLiveCampaignAdjScale(params: {
+  camp: Pick<
+    AutonomousCampaignDto,
+    | 'entryTimestampMs'
+    | 'rawInitialEntryVnd'
+    | 'adjInitialEntry'
+    | 'rawAvgEntryVnd'
+    | 'adjAvgEntry'
+  >
+  dataList: ReadonlyArray<KLineData>
+  isAdj: boolean
+  rawBars?: ReadonlyArray<KLineData> | null
+}): LiveCampaignAdjScaleResult {
+  const { camp, dataList, isAdj, rawBars } = params
+  if (!isAdj || dataList.length === 0) {
+    return {
+      adjReconcileFactor: 1,
+      entryLiveSplitRatio: null,
+      resolveAdjOrRawPrice: (adjPrice, rawPriceVnd) =>
+        isAdj ? (adjPrice > 0 ? adjPrice : rawPriceVnd) : rawPriceVnd,
+    }
+  }
+
+  const asMutable = dataList as KLineData[]
+  const rawMutable = (rawBars ?? []) as KLineData[]
+  const lookupLiveSplitRatioAt = (tsMs: number): number | null => {
+    if (rawMutable.length === 0) return null
+    const aBar = asMutable[snapBarIndexInDataList(asMutable, tsMs)]
+    if (!aBar || !(aBar.close > 0) || !Number.isFinite(aBar.close)) return null
+    const rBar = rawMutable[snapBarIndexInDataList(rawMutable, aBar.timestamp)]
+    if (!rBar || !(rBar.close > 0) || !Number.isFinite(rBar.close)) return null
+    if (Math.abs(rBar.timestamp - aBar.timestamp) > 36 * 3_600_000) return null
+    return aBar.close / rBar.close
+  }
+
+  const entryLiveSplitRatio = lookupLiveSplitRatioAt(camp.entryTimestampMs)
+  if (entryLiveSplitRatio !== null && camp.rawInitialEntryVnd > 0) {
+    const liveEntryAdj = camp.rawInitialEntryVnd * entryLiveSplitRatio
+    const adjReconcileFactor =
+      camp.adjInitialEntry > 0 ? liveEntryAdj / camp.adjInitialEntry : entryLiveSplitRatio
+    return {
+      adjReconcileFactor,
+      entryLiveSplitRatio,
+      resolveAdjOrRawPrice: (adjPrice, rawPriceVnd, timestampMs) => {
+        if (rawPriceVnd > 0) {
+          const ratioAtTs = lookupLiveSplitRatioAt(timestampMs ?? camp.entryTimestampMs)
+          if (ratioAtTs !== null) {
+            return roundReconciledChartPrice(rawPriceVnd * ratioAtTs)
+          }
+          return roundReconciledChartPrice(rawPriceVnd * entryLiveSplitRatio)
+        }
+        return adjPrice > 0 ? roundReconciledChartPrice(adjPrice * adjReconcileFactor) : 0
+      },
+    }
+  }
+
+  const entryBar = asMutable[snapBarIndexInDataList(asMutable, camp.entryTimestampMs)]!
+  const refAdj = camp.adjInitialEntry > 0 ? camp.adjInitialEntry : camp.adjAvgEntry
+  const barMid =
+    entryBar.open > 0 && entryBar.close > 0
+      ? (entryBar.open + entryBar.close) / 2
+      : entryBar.close
+  const lowBound = entryBar.low > 0 ? entryBar.low * 0.9 : 0
+  const highBound = entryBar.high > 0 ? entryBar.high * 1.1 : Number.POSITIVE_INFINITY
+  const needsReconcile =
+    refAdj > 0 &&
+    barMid > 0 &&
+    (refAdj < lowBound || refAdj > highBound) &&
+    Math.abs(refAdj / barMid - 1) > 0.12
+  const adjReconcileFactor = needsReconcile ? barMid / refAdj : 1
+
+  return {
+    adjReconcileFactor,
+    entryLiveSplitRatio: null,
+    resolveAdjOrRawPrice: (adjPrice, rawPriceVnd) => {
+      const base = adjPrice > 0 ? adjPrice : rawPriceVnd
+      return needsReconcile ? roundReconciledChartPrice(base * adjReconcileFactor) : base
+    },
+  }
+}
+
 /**
  * Computes `ADJ` and `RAW` (`Unadjusted`) campaign box & SL ratchet overlay coordinates.
  * Fixes mid-campaign stock splits / cash dividends (`66/432` historical campaigns) in `RAW` mode
@@ -78,8 +184,9 @@ export function buildAutonomousCampaignOverlayPlan(params: {
   dataList: KLineData[]
   isAdj: boolean
   corpEvents?: CorporateEventMarker[]
+  rawBars?: ReadonlyArray<KLineData> | null
 }): AutonomousCampaignOverlayPlan {
-  const { camp, events = [], dataList, isAdj, corpEvents = [] } = params
+  const { camp, events = [], dataList, isAdj, corpEvents = [], rawBars = null } = params
   if (dataList.length === 0) {
     return { hasMidCampaignCorporateAction: false, zones: [], ratchetLines: [] }
   }
@@ -114,15 +221,55 @@ export function buildAutonomousCampaignOverlayPlan(params: {
   const retText = `${camp.returnPct >= 0 ? '+' : ''}${camp.returnPct.toFixed(1)}%`
 
   if (!hasMidSplit) {
-    const initEntry = isAdj ? camp.adjInitialEntry : camp.rawInitialEntryVnd
-    const avgEntry = isAdj ? camp.adjAvgEntry : camp.rawAvgEntryVnd
-    const initSl = isAdj ? camp.adjInitialSl : camp.rawInitialSlVnd
-    const baseTp = isAdj ? camp.adjTargetPrice : camp.rawTargetPriceVnd
+    const liveAdjScale = resolveLiveCampaignAdjScale({
+      camp,
+      dataList,
+      isAdj,
+      rawBars,
+    })
+    const initEntry = isAdj
+      ? liveAdjScale.resolveAdjOrRawPrice(
+          camp.adjInitialEntry,
+          camp.rawInitialEntryVnd,
+          camp.entryTimestampMs,
+        )
+      : camp.rawInitialEntryVnd
+    const avgEntry = isAdj
+      ? camp.rawAvgEntryVnd === camp.rawInitialEntryVnd
+        ? initEntry
+        : Math.abs(liveAdjScale.adjReconcileFactor - 1) > 1e-6
+          ? roundReconciledChartPrice(camp.adjAvgEntry * liveAdjScale.adjReconcileFactor)
+          : camp.adjAvgEntry
+      : camp.rawAvgEntryVnd
+    const initSl = isAdj
+      ? liveAdjScale.resolveAdjOrRawPrice(
+          camp.adjInitialSl,
+          camp.rawInitialSlVnd,
+          camp.entryTimestampMs,
+        )
+      : camp.rawInitialSlVnd
+    const baseTp = isAdj
+      ? liveAdjScale.resolveAdjOrRawPrice(
+          camp.adjTargetPrice,
+          camp.rawTargetPriceVnd,
+          camp.entryTimestampMs,
+        )
+      : camp.rawTargetPriceVnd
     const wavePeak = isAdj
-      ? camp.highestAdjSinceEntry
+      ? Math.abs(liveAdjScale.adjReconcileFactor - 1) > 1e-6
+        ? roundReconciledChartPrice(
+            camp.highestAdjSinceEntry * liveAdjScale.adjReconcileFactor,
+          )
+        : camp.highestAdjSinceEntry
       : Math.max(camp.rawTargetPriceVnd, camp.highestAdjSinceEntry * entryScale)
     const zoneTopPx = Math.max(baseTp, wavePeak, avgEntry * 1.02)
-    const exitOrMark = isAdj ? camp.adjExitOrMarkPrice : camp.rawExitOrMarkPriceVnd
+    const exitOrMark = isAdj
+      ? liveAdjScale.resolveAdjOrRawPrice(
+          camp.adjExitOrMarkPrice,
+          camp.rawExitOrMarkPriceVnd,
+          camp.exitTimestampMs ?? endBar.timestamp,
+        )
+      : camp.rawExitOrMarkPriceVnd
     const modeTag = isAdj ? 'ADJ' : 'RAW'
     const exceededTp = wavePeak > baseTp * 1.005
 
@@ -152,7 +299,9 @@ export function buildAutonomousCampaignOverlayPlan(params: {
       const stepLabels: string[] = []
       for (const sp of camp.slRatchetPoints) {
         const b = dataList[snapBarIndexInDataList(dataList, sp.timestampMs)]
-        const val = isAdj ? sp.adjStopLoss : sp.rawStopLossVnd
+        const val = isAdj
+          ? liveAdjScale.resolveAdjOrRawPrice(sp.adjStopLoss, sp.rawStopLossVnd, sp.timestampMs)
+          : sp.rawStopLossVnd
         if (val <= 0) continue
         slPts.push({ timestamp: b.timestamp, value: val })
         stepLabels.push(sp.label)

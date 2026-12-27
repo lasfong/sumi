@@ -2397,6 +2397,32 @@ function paTagRectsOverlap(a: PaDrawnTagRect, b: PaDrawnTagRect): boolean {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
+function clampCenteredPaTagX(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  rawCenterX: number,
+  boundingWidth: number,
+  edgeMarginPx = 6,
+): number | null {
+  if (!Number.isFinite(rawCenterX)) return null
+  if (rawCenterX < -4 || (boundingWidth > 0 && rawCenterX > boundingWidth + 4)) {
+    return null
+  }
+  if (!(boundingWidth > 0)) return rawCenterX
+  const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(text)?.width : 0
+  const tagW =
+    Number.isFinite(measuredW) && measuredW > 0 ? measuredW : Math.max(12, text.length * 5.8)
+  if (boundingWidth <= tagW + edgeMarginPx * 2) {
+    return boundingWidth / 2
+  }
+  const rawLeft = rawCenterX - tagW / 2
+  const clampedLeft = Math.max(
+    edgeMarginPx,
+    Math.min(boundingWidth - tagW - edgeMarginPx, rawLeft),
+  )
+  return clampedLeft + tagW / 2
+}
+
 function tryReservePaTagRect(
   drawnTagRects: PaDrawnTagRect[],
   ctx: CanvasRenderingContext2D,
@@ -3346,7 +3372,9 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
       // followed by `'3'`, `'2'`, `"1'"`, `'1'`
       for (let k = pts.length - 1; k >= 0; k--) {
         const node = pts[k]!
-        const x = xAxis.convertToPixel(node.idx)
+        const rawX = xAxis.convertToPixel(node.idx)
+        const tagCenterX = clampCenteredPaTagX(ctx, node.lbl, rawX, bw, 6)
+        if (tagCenterX === null) continue
         const rawY = yAxis.convertToPixel(node.p)
         const defaultY = isLong ? rawY - 8 : rawY + 14
         const isPrimaryBoTag = k === pts.length - 1
@@ -3367,7 +3395,7 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
           drawnTagRects,
           ctx,
           node.lbl,
-          x,
+          tagCenterX,
           candidateYs,
           minSafeY,
           maxSafeY,
@@ -3377,34 +3405,37 @@ export const paNukida123BoIndicator: IndicatorTemplate<NukidaOverlayPt> = {
         if (hit) {
           registerRect(hit.rect)
           ctx.fillStyle = color
-          ctx.fillText(node.lbl, x, hit.y)
+          ctx.fillText(node.lbl, tagCenterX, hit.y)
         }
       }
 
       if (pt.wickSweepPenalty) {
-        const x = xAxis.convertToPixel(i)
-        const rawY = yAxis.convertToPixel(bar.close)
-        const defaultWarnY = isLong ? rawY - 22 : rawY + 28
-        const warnCandidates = [
-          defaultWarnY,
-          isLong ? defaultWarnY - 18 : defaultWarnY + 18,
-          isLong ? defaultWarnY + 20 : defaultWarnY - 20,
-        ]
-        const warnHit = tryReservePaTagCandidates(
-          drawnTagRects,
-          ctx,
-          '⚠ Quét Râu',
-          x,
-          warnCandidates,
-          minSafeY,
-          maxSafeY,
-          6.5,
-          4,
-        )
-        if (warnHit) {
-          registerRect(warnHit.rect)
-          ctx.fillStyle = amberCol
-          ctx.fillText('⚠ Quét Râu', x, warnHit.y)
+        const rawX = xAxis.convertToPixel(i)
+        const warnCenterX = clampCenteredPaTagX(ctx, '⚠ Quét Râu', rawX, bw, 6)
+        if (warnCenterX !== null) {
+          const rawY = yAxis.convertToPixel(bar.close)
+          const defaultWarnY = isLong ? rawY - 22 : rawY + 28
+          const warnCandidates = [
+            defaultWarnY,
+            isLong ? defaultWarnY - 18 : defaultWarnY + 18,
+            isLong ? defaultWarnY + 20 : defaultWarnY - 20,
+          ]
+          const warnHit = tryReservePaTagCandidates(
+            drawnTagRects,
+            ctx,
+            '⚠ Quét Râu',
+            warnCenterX,
+            warnCandidates,
+            minSafeY,
+            maxSafeY,
+            6.5,
+            4,
+          )
+          if (warnHit) {
+            registerRect(warnHit.rect)
+            ctx.fillStyle = amberCol
+            ctx.fillText('⚠ Quét Râu', warnCenterX, warnHit.y)
+          }
         }
       }
     }

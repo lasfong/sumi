@@ -245,6 +245,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const redoStackRef = useRef<UndoEntry[]>([])
   const historyLimitRef = useRef<number>(1000)
   const pendingScrollTsRef = useRef<number | null>(null)
+  const hasOlderRef = useRef<boolean>(false)
+  const lastFocusedTargetTsRef = useRef<{
+    ticker: string
+    interval: string
+    targetTsMs: number
+    setAtMs: number
+  } | null>(null)
+  const recordFocusedScrollTarget = useCallback(
+    (ticker: string, interval: string, targetTsMs: number) => {
+      if (!Number.isFinite(targetTsMs)) return
+      lastFocusedTargetTsRef.current = {
+        ticker: ticker.trim().toUpperCase(),
+        interval,
+        targetTsMs,
+        setAtMs: Date.now(),
+      }
+    },
+    [],
+  )
+  const [inspectorRawBarsState, setInspectorRawBarsState] = useState<{
+    key: string
+    bars: KLineData[]
+  }>({ key: '', bars: [] })
 
   const [vnBand, setVnBand] = useState<VnBandLevels | null>(null)
   const [corpEventsState, setCorpEventsState] = useState<{
@@ -525,17 +548,33 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     })
   }, [])
 
+  const recenterActiveFocusIfWithinWindow = useCallback(() => {
+    const c = chartRef.current
+    const focus = lastFocusedTargetTsRef.current
+    if (!c || !focus || pendingScrollTsRef.current !== null) return
+    const cur = paneRef.current
+    if (
+      focus.ticker === cur.ticker.trim().toUpperCase() &&
+      focus.interval === cur.interval &&
+      Date.now() - focus.setAtMs < 2500
+    ) {
+      scrollChartToTimestampCentered(c, focus.targetTsMs, 28)
+    }
+  }, [])
+
   const scheduleSafeResize = useCallback(() => {
     if (typeof window === 'undefined') return
     window.requestAnimationFrame(() => {
       chartRef.current?.resize()
       syncCandlePaneAnchor()
+      recenterActiveFocusIfWithinWindow()
       window.requestAnimationFrame(() => {
         chartRef.current?.resize()
         syncCandlePaneAnchor()
+        recenterActiveFocusIfWithinWindow()
       })
     })
-  }, [syncCandlePaneAnchor])
+  }, [recenterActiveFocusIfWithinWindow, syncCandlePaneAnchor])
 
   useEffect(() => {
     const syncAdjKeepOut = () => {
@@ -548,6 +587,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         if (getChartAdjKeepOutRightPx(chart.id) !== nextKeepOut) {
           setChartAdjKeepOutRightPx(chart.id, nextKeepOut)
           chart.resize()
+          recenterActiveFocusIfWithinWindow()
         }
       }
     }
@@ -558,7 +598,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     })
     ro.observe(adjBarRef.current)
     return () => ro.disconnect()
-  }, [corpEvents.length, isMultiPane, pane.interval, dataReadyNonce])
+  }, [corpEvents.length, isMultiPane, pane.interval, dataReadyNonce, recenterActiveFocusIfWithinWindow])
 
   const suppressOverlayRemovedPersistRef = useRef<number>(0)
   const removeUserOverlaysProgrammatically = useCallback(
@@ -704,6 +744,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const handleResetView = useCallback(() => {
     const chart = chartRef.current
     if (!chart) return
+    pendingScrollTsRef.current = null
+    lastFocusedTargetTsRef.current = null
     const curMainH =
       chart.getSize('candle_pane', 'main')?.height ??
       chart.getSize('candle_pane', 'root')?.height ??
@@ -1051,8 +1093,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             if (initScrollCmd && initScrollCmd.nonce !== consumedScrollNonceRef.current) {
               consumedScrollNonceRef.current = initScrollCmd.nonce
               pendingScrollTsRef.current = initScrollCmd.timestampMs
+              recordFocusedScrollTarget(cur.ticker, cur.interval, initScrollCmd.timestampMs)
             } else if (pendingScrollTsRef.current === null && deepCandidateTs !== null) {
               pendingScrollTsRef.current = deepCandidateTs
+              recordFocusedScrollTarget(cur.ticker, cur.interval, deepCandidateTs)
+            } else if (pendingScrollTsRef.current !== null) {
+              recordFocusedScrollTarget(cur.ticker, cur.interval, pendingScrollTsRef.current)
             }
             if (
               initAutoCamp ||
@@ -1060,8 +1106,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             ) {
               historyLimitRef.current = Math.max(
                 historyLimitRef.current,
-                5000,
-                initScrollCmd?.requiredHistoryBars ?? 5000,
+                7500,
+                initScrollCmd?.requiredHistoryBars ?? 7500,
               )
             } else if (initScrollCmd?.requiredHistoryBars) {
               historyLimitRef.current = Math.max(
@@ -1075,11 +1121,19 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             interval: cur.interval,
             mode: queryMode,
             timestamp: timestamp ?? null,
-            limit: queryMode === 'init' ? historyLimitRef.current : 400,
+            limit:
+              queryMode === 'init'
+                ? historyLimitRef.current
+                : pendingScrollTsRef.current !== null
+                  ? 2500
+                  : 400,
             adjustment: cur.adjustment ?? 'splits',
             asOfDate: useWorkspaceStore.getState().yumekoAsOf,
           })
           if (disposed || !chartRef.current) return
+          if (queryMode === 'init' || queryMode === 'forward') {
+            hasOlderRef.current = Boolean(page.hasOlder)
+          }
           // Update VN price band & badge ONLY on `init` loads so scrolling back in history
           // (`forward`) NEVER overwrites today's Ceiling/Reference/Floor band (`BUG-005`)!
           if (queryMode === 'init') {
@@ -1174,24 +1228,63 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             }
 
             // Scroll to requested historical timestamp ONLY after precision sync stabilizes
-            // (keeps `pendingScrollTsRef.current` intact across `willResyncPrecision` pass 1 -> pass 2!).
-            if (!willResyncPrecision && pendingScrollTsRef.current !== null) {
-              const targetTs = pendingScrollTsRef.current
-              const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
-              if (
-                bars.length > 0 &&
-                (targetTs < bars[0]!.timestamp || targetTs < threeYearsAgoMs) &&
-                page.hasOlder &&
-                historyLimitRef.current < 5000
-              ) {
-                historyLimitRef.current = 5000
-                queueMicrotask(() => {
-                  chartRef.current?.resetData()
-                })
-              } else {
-                pendingScrollTsRef.current = null
+            // (keeps `pendingScrollTsRef.current` intact across `willResyncPrecision` pass 1 -> pass 2
+            // AND across multi-chunk `hasOlder` / `forward` loads and async `corpEvents` arrival!).
+            if (!willResyncPrecision) {
+              const focusNow = lastFocusedTargetTsRef.current
+              const recentFocusTs =
+                focusNow &&
+                focusNow.ticker === cur.ticker.trim().toUpperCase() &&
+                focusNow.interval === cur.interval &&
+                Date.now() - focusNow.setAtMs < 2500
+                  ? focusNow.targetTsMs
+                  : null
+              const targetTs = pendingScrollTsRef.current ?? recentFocusTs
+              if (targetTs !== null) {
+                if (bars.length > 0 && targetTs < bars[0]!.timestamp && hasOlderRef.current) {
+                  pendingScrollTsRef.current = targetTs
+                  recordFocusedScrollTarget(cur.ticker, cur.interval, targetTs)
+                  if (historyLimitRef.current < 7500) {
+                    historyLimitRef.current = 7500
+                    queueMicrotask(() => {
+                      chartRef.current?.resetData()
+                    })
+                  } else if (typeof window !== 'undefined') {
+                    window.requestAnimationFrame(() => {
+                      chartRef.current?.scrollToDataIndex(0, 0)
+                    })
+                  }
+                } else {
+                  pendingScrollTsRef.current = null
+                  recordFocusedScrollTarget(cur.ticker, cur.interval, targetTs)
+                  scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
+                  if (typeof window !== 'undefined') {
+                    window.requestAnimationFrame(() => {
+                      scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
+                    })
+                  }
+                }
+              }
+            }
+          } else if (queryMode === 'forward' && pendingScrollTsRef.current !== null) {
+            const targetTs = pendingScrollTsRef.current
+            const fullList = chartRef.current?.getDataList() ?? bars
+            const oldestLoadedTs =
+              fullList.length > 0 ? fullList[0]!.timestamp : Number.POSITIVE_INFINITY
+            if (targetTs >= oldestLoadedTs || !hasOlderRef.current) {
+              pendingScrollTsRef.current = null
+              recordFocusedScrollTarget(cur.ticker, cur.interval, targetTs)
+              scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
+              if (typeof window !== 'undefined') {
                 window.requestAnimationFrame(() => {
                   scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
+                })
+              }
+            } else {
+              recordFocusedScrollTarget(cur.ticker, cur.interval, targetTs)
+              if (typeof window !== 'undefined') {
+                window.requestAnimationFrame(() => {
+                  chartRef.current?.scrollToDataIndex(0, 0)
                 })
               }
             }
@@ -1411,8 +1504,41 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       candlePaneRo.observe(candleMainDom)
     }
 
+    let userDragStartX: number | null = null
+    const onUserPointerDown = (ev: PointerEvent) => {
+      if (ev.button === 0) {
+        userDragStartX = ev.clientX
+      }
+    }
+    const onUserPointerMove = (ev: PointerEvent) => {
+      if (userDragStartX !== null && (ev.buttons & 1) === 1) {
+        if (Math.abs(ev.clientX - userDragStartX) > 6) {
+          lastFocusedTargetTsRef.current = null
+          pendingScrollTsRef.current = null
+          userDragStartX = null
+        }
+      }
+    }
+    const onUserPointerUp = () => {
+      userDragStartX = null
+    }
+    const onUserWheel = (ev: WheelEvent) => {
+      if (Math.abs(ev.deltaX) > 1 || Math.abs(ev.deltaY) > 1) {
+        lastFocusedTargetTsRef.current = null
+        pendingScrollTsRef.current = null
+      }
+    }
+    el.addEventListener('pointerdown', onUserPointerDown, { passive: true })
+    el.addEventListener('pointermove', onUserPointerMove, { passive: true })
+    el.addEventListener('pointerup', onUserPointerUp, { passive: true })
+    el.addEventListener('wheel', onUserWheel, { passive: true })
+
     return () => {
       disposed = true
+      el.removeEventListener('pointerdown', onUserPointerDown)
+      el.removeEventListener('pointermove', onUserPointerMove)
+      el.removeEventListener('pointerup', onUserPointerUp)
+      el.removeEventListener('wheel', onUserWheel)
       if (paneDragSaveTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(paneDragSaveTimerRef.current)
         paneDragSaveTimerRef.current = null
@@ -1470,18 +1596,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
     if (matchingScrollCmd) {
       consumedScrollNonceRef.current = matchingScrollCmd.nonce
-      const minDeep = matchingScrollCmd.timestampMs < threeYearsAgoMs ? 5000 : 1000
+      const minDeep = matchingScrollCmd.timestampMs < threeYearsAgoMs ? 7500 : 1000
       historyLimitRef.current = Math.max(minDeep, matchingScrollCmd.requiredHistoryBars ?? 7500)
       pendingScrollTsRef.current = matchingScrollCmd.timestampMs
+      recordFocusedScrollTarget(pane.ticker, pane.interval, matchingScrollCmd.timestampMs)
     } else if (matchingAutoInsp) {
       historyLimitRef.current = 7500
       const focusedEv = matchingAutoInsp.events.find((e) => e.seq === matchingAutoInsp.focusedSeq)
-      pendingScrollTsRef.current = focusedEv?.timestampMs ?? matchingAutoInsp.campaign.entryTimestampMs
+      const autoTs = focusedEv?.timestampMs ?? matchingAutoInsp.campaign.entryTimestampMs
+      pendingScrollTsRef.current = autoTs
+      recordFocusedScrollTarget(pane.ticker, pane.interval, autoTs)
     } else if (matchingRealInsp) {
-      historyLimitRef.current = matchingRealInsp.entryTimestampMs < threeYearsAgoMs ? 5000 : 1800
+      historyLimitRef.current = matchingRealInsp.entryTimestampMs < threeYearsAgoMs ? 7500 : 1800
       pendingScrollTsRef.current = matchingRealInsp.entryTimestampMs
-    } else {
+      recordFocusedScrollTarget(pane.ticker, pane.interval, matchingRealInsp.entryTimestampMs)
+    } else if (!adjChanged || tickerChanged || intervalChanged) {
       historyLimitRef.current = 1000
+      pendingScrollTsRef.current = null
+      lastFocusedTargetTsRef.current = null
     }
 
     if (tickerChanged) {
@@ -2017,6 +2149,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         if (!evTicker || evTicker !== expectedTicker) return
         setUnadjSyncedNonce((v) => v + 1)
         if ((ev.payload?.healedSplitsBars ?? 0) > 0 && !replayActiveRef.current) {
+          const focus = lastFocusedTargetTsRef.current
+          if (
+            focus &&
+            focus.ticker === expectedTicker &&
+            focus.interval === paneRef.current.interval &&
+            Date.now() - focus.setAtMs < 2500
+          ) {
+            pendingScrollTsRef.current = focus.targetTsMs
+            recordFocusedScrollTarget(expectedTicker, paneRef.current.interval, focus.targetTsMs)
+          }
           chartRef.current?.resetData()
         }
       },
@@ -2377,7 +2519,16 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         },
       })
     }
-  }, [corpEvents, pane.interval, pane.slotId, dataReadyNonce, isThisPaneReplaying, replay?.cutoffTimestampMs])
+    recenterActiveFocusIfWithinWindow()
+  }, [
+    corpEvents,
+    pane.interval,
+    pane.slotId,
+    dataReadyNonce,
+    isThisPaneReplaying,
+    replay?.cutoffTimestampMs,
+    recenterActiveFocusIfWithinWindow,
+  ])
 
   // 11. Render Replay / Dojo `[Giả lập]` Paper Broker open position & interactive Drag-to-Modify SL / TP / Pending LO lines
   // Strictly hidden on live charts whenever `!replay?.active`!
@@ -2664,8 +2815,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
     consumedScrollNonceRef.current = scrollToTimestampCmd.nonce
     const targetTs = scrollToTimestampCmd.timestampMs
+    recordFocusedScrollTarget(pane.ticker, pane.interval, targetTs)
     const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
-    const minDeepBars = targetTs < threeYearsAgoMs ? 5000 : 2500
+    const minDeepBars = targetTs < threeYearsAgoMs ? 7500 : 2500
     const neededBars = Math.max(
       minDeepBars,
       scrollToTimestampCmd.requiredHistoryBars ?? minDeepBars,
@@ -2678,15 +2830,56 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
     if (
       (targetTs < threeYearsAgoMs && historyLimitRef.current < 5000) ||
-      (targetTs < dataList[0]!.timestamp && historyLimitRef.current < neededBars)
+      (targetTs < dataList[0]!.timestamp && (historyLimitRef.current < neededBars || hasOlderRef.current))
     ) {
       historyLimitRef.current = Math.max(historyLimitRef.current, neededBars)
       pendingScrollTsRef.current = targetTs
-      chartRef.current.resetData()
+      if (targetTs < dataList[0]!.timestamp && historyLimitRef.current >= neededBars && hasOlderRef.current) {
+        chartRef.current.scrollToDataIndex(0, 0)
+      } else {
+        chartRef.current.resetData()
+      }
       return
     }
     scrollChartToTimestampCentered(chartRef.current, targetTs, 28)
-  }, [scrollToTimestampCmd, pane.slotId, pane.ticker])
+  }, [recordFocusedScrollTarget, scrollToTimestampCmd, pane.interval, pane.slotId, pane.ticker])
+
+  // 13a. Load local unadjusted (`adjustment: 'none'`) 1D bars on demand when inspecting historical
+  // campaigns in `[ADJ]` mode so `liveSplitRatio = adjBar.close / rawBar.close` matches 100% to 1 VND!
+  const paneBareSymUpper = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+  const needsInspectorRawBars =
+    pane.interval === '1D' &&
+    curAdj === 'splits' &&
+    Boolean(
+      (inspectedAutonomousCampaign &&
+        inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase()) ||
+        (inspectedRealCampaign && inspectedRealCampaign.symbol.toUpperCase() === paneBareSymUpper),
+    )
+  const inspectorRawKey = `${pane.ticker.toUpperCase()}|${yumekoAsOf ?? ''}`
+  useEffect(() => {
+    if (!needsInspectorRawBars) return
+    let cancelled = false
+    void api
+      .getBars({
+        ticker: pane.ticker,
+        interval: '1D',
+        mode: 'init',
+        limit: Math.max(historyLimitRef.current, 7500),
+        adjustment: 'none',
+        asOfDate: yumekoAsOf,
+      })
+      .then((res) => {
+        if (!cancelled && res.bars.length > 0) {
+          setInspectorRawBarsState({ key: inspectorRawKey, bars: res.bars })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [needsInspectorRawBars, inspectorRawKey, pane.ticker, yumekoAsOf, unadjSyncedNonce])
+  const activeInspectorRawBars =
+    inspectorRawBarsState.key === inspectorRawKey ? inspectorRawBarsState.bars : null
 
   // 13b. 16-Year Autonomous Trade Inspector Visual Overlays (`autonomous_inspector` group, dual ADJ / RAW!)
   useEffect(() => {
@@ -2712,10 +2905,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (
       (camp.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000 ||
         camp.entryTimestampMs < dataList[0]!.timestamp) &&
-      historyLimitRef.current < 5000
+      historyLimitRef.current < 7500
     ) {
-      historyLimitRef.current = 5000
+      historyLimitRef.current = 7500
       pendingScrollTsRef.current = targetAutoTs
+      recordFocusedScrollTarget(pane.ticker, pane.interval, targetAutoTs)
       chart.resetData()
       return
     }
@@ -2728,6 +2922,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       dataList,
       isAdj,
       corpEvents,
+      rawBars: activeInspectorRawBars,
     })
 
     for (const z of overlayPlan.zones) {
@@ -2759,18 +2954,23 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       isAdj,
       focusedSeq: inspectedAutonomousCampaign.focusedSeq,
       cutoffTs: isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null,
+      rawBars: activeInspectorRawBars,
     })) {
       chart.createOverlay(pinSpec)
     }
+    recenterActiveFocusIfWithinWindow()
   }, [
     inspectedAutonomousCampaign,
     pane.ticker,
     pane.interval,
     curAdj,
     corpEvents,
+    activeInspectorRawBars,
     dataReadyNonce,
     isThisPaneReplaying,
     replay?.cutoffTimestampMs,
+    recordFocusedScrollTarget,
+    recenterActiveFocusIfWithinWindow,
   ])
 
   // 13c. Personal Companion Overlays (`personal_companion_overlay`):
@@ -2841,10 +3041,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (
         (inspectedRealCampaign.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000 ||
           inspectedRealCampaign.entryTimestampMs < dataList[0]!.timestamp) &&
-        historyLimitRef.current < 5000
+        historyLimitRef.current < 7500
       ) {
-        historyLimitRef.current = 5000
+        historyLimitRef.current = 7500
         pendingScrollTsRef.current = inspectedRealCampaign.entryTimestampMs
+        recordFocusedScrollTarget(pane.ticker, pane.interval, inspectedRealCampaign.entryTimestampMs)
         chart.resetData()
         return
       }
@@ -2854,6 +3055,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         isAdj,
         cutoffTs: isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null,
         yumekoAsOf,
+        rawBars: activeInspectorRawBars,
       })) {
         chart.createOverlay(pinSpec)
       }
@@ -2863,6 +3065,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     realPortfolioOverview,
     symbolPlanNotes,
     inspectedRealCampaign,
+    activeInspectorRawBars,
+    recordFocusedScrollTarget,
     pane.ticker,
     pane.interval,
     curAdj,

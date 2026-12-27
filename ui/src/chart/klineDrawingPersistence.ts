@@ -14,6 +14,7 @@ import type {
   WeeklyScenarioPlanV1,
 } from '../types/market'
 import { formatPlanPriceLabel, isVietnamTicker, isVn30FuturesTicker } from '../utils/vnMarket'
+import { resolveLiveCampaignAdjScale } from './overlays/autonomousCampaignOverlayPlan'
 
 export type DrawingLineStyleKind = 'solid' | 'dashed' | 'dotted'
 
@@ -765,13 +766,20 @@ export function buildAutonomousEventPinOverlaySpecs(params: {
   isAdj: boolean
   focusedSeq: number
   cutoffTs: number | null
+  rawBars?: ReadonlyArray<KLineData> | null
 }): AutonomousEventPinOverlaySpec[] {
-  const { camp, events, dataList, isAdj, focusedSeq, cutoffTs } = params
+  const { camp, events, dataList, isAdj, focusedSeq, cutoffTs, rawBars = null } = params
   if (dataList.length === 0) return []
   const fmtPx = (v: number) =>
     v >= 1000
       ? `${Math.round(v).toLocaleString('en-US')}đ`
       : v.toLocaleString('en-US', { maximumFractionDigits: 2 })
+  const liveAdjScale = resolveLiveCampaignAdjScale({
+    camp,
+    dataList,
+    isAdj,
+    rawBars,
+  })
 
   const barStackCount = new Map<string, number>()
   const out: AutonomousEventPinOverlaySpec[] = []
@@ -813,7 +821,9 @@ export function buildAutonomousEventPinOverlaySpecs(params: {
       shortAction = `THOÁT HẾT${retSuffix}`
     }
 
-    const execPx = isAdj ? ev.adjExecPrice : ev.rawExecPriceVnd
+    const execPx = isAdj
+      ? liveAdjScale.resolveAdjOrRawPrice(ev.adjExecPrice, ev.rawExecPriceVnd, ev.timestampMs)
+      : ev.rawExecPriceVnd
     const anchorVal = isBuySide
       ? Math.min(b.low, execPx > 0 ? execPx : b.low)
       : Math.max(b.high, execPx > 0 ? execPx : b.high)
@@ -843,8 +853,9 @@ export function buildInspectedRealCampaignPinOverlaySpecs(params: {
   isAdj: boolean
   cutoffTs: number | null
   yumekoAsOf?: string | null
+  rawBars?: ReadonlyArray<KLineData> | null
 }): AutonomousEventPinOverlaySpec[] {
-  const { campaign, dataList, isAdj, cutoffTs, yumekoAsOf } = params
+  const { campaign, dataList, isAdj, cutoffTs, yumekoAsOf, rawBars = null } = params
   if (dataList.length === 0) return []
   const fmtPx = (v: number) =>
     v >= 1000
@@ -862,7 +873,24 @@ export function buildInspectedRealCampaignPinOverlaySpecs(params: {
     const sIdx = stackMap.get(sKey) ?? 0
     stackMap.set(sKey, sIdx + 1)
 
-    const plotPx = isAdj ? leg.priceSplits : leg.priceVnd
+    let plotPx = isAdj ? leg.priceSplits : leg.priceVnd
+    if (isAdj && leg.priceVnd > 0 && b.close > 0) {
+      const rBar =
+        rawBars && rawBars.length > 0 ? snapNearestBarByTimestamp(rawBars, b.timestamp) : null
+      if (rBar && rBar.close > 0 && Math.abs(rBar.timestamp - b.timestamp) <= 36 * 3_600_000) {
+        plotPx = Math.round(leg.priceVnd * (b.close / rBar.close))
+      } else {
+        const bMid = b.open > 0 && b.close > 0 ? (b.open + b.close) / 2 : b.close
+        if (
+          plotPx > 0 &&
+          bMid > 0 &&
+          (plotPx < b.low * 0.9 || plotPx > b.high * 1.1) &&
+          Math.abs(plotPx / bMid - 1) > 0.12
+        ) {
+          plotPx = Math.round(bMid)
+        }
+      }
+    }
     const anchorVal = isBuy
       ? Math.min(b.low, plotPx > 0 ? plotPx : b.low)
       : Math.max(b.high, plotPx > 0 ? plotPx : b.high)
