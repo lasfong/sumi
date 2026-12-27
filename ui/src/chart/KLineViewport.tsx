@@ -4302,8 +4302,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
                   style={{
                     backgroundColor: effectiveShowVnBands
-                      ? 'rgba(126, 34, 206, 0.16)'
-                      : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                      ? 'color-mix(in srgb, var(--tv-vn-ceil) 18%, var(--tv-bg-panel))'
+                      : 'var(--tv-bg-panel)',
                     borderColor: effectiveShowVnBands ? 'var(--tv-vn-ceil)' : 'var(--tv-border)',
                     color: effectiveShowVnBands ? 'var(--tv-vn-ceil)' : 'var(--tv-text-secondary)',
                   }}
@@ -4339,8 +4339,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
                   style={{
                     backgroundColor: effectiveShowPositionPlanLines
-                      ? 'rgba(8, 153, 129, 0.14)'
-                      : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                      ? 'color-mix(in srgb, #089981 18%, var(--tv-bg-panel))'
+                      : 'var(--tv-bg-panel)',
                     borderColor: effectiveShowPositionPlanLines ? '#089981' : 'var(--tv-border)',
                     color: effectiveShowPositionPlanLines
                       ? 'var(--tv-up-text)'
@@ -4366,7 +4366,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 }}
                 className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tabular-nums"
                 style={{
-                  backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                  backgroundColor: 'var(--tv-bg-panel)',
                   borderColor: 'var(--tv-border)',
                   color: 'var(--tv-up-text)',
                 }}
@@ -4385,8 +4385,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               style={{
                 backgroundColor:
                   curAdj === 'splits'
-                    ? 'var(--tv-accent-soft)'
-                    : 'color-mix(in srgb, var(--tv-bg-panel) 90%, transparent)',
+                    ? 'color-mix(in srgb, var(--tv-accent) 18%, var(--tv-bg-panel))'
+                    : 'var(--tv-bg-panel)',
                 borderColor: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-border)',
                 color: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-warn-text)',
               }}

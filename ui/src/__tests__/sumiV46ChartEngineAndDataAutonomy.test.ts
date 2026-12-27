@@ -1159,11 +1159,12 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       expect(evaluateKlineYAxisGapClearancePx(volGap52, 52).topPx).toBeGreaterThanOrEqual(25.5)
 
       // Horizontal dashed rays (`TRẦN`, `SL`, `TP`) never strike through top-left Row 1..4 legends
-      // even on narrow 386px `1280×760` 4-Grid cells or 466px `1440×820` 4-Grid cells!
-      expect(resolveTopLeftLegendRayStartX(28, 386, 234)).toBeGreaterThanOrEqual(365)
-      expect(resolveTopLeftLegendRayStartX(52, 466, 264)).toBeGreaterThanOrEqual(365)
-      expect(resolveTopLeftLegendRayStartX(28, 540, 168)).toBeGreaterThanOrEqual(365)
-      expect(resolveTopLeftLegendRayStartX(52, 620, 188)).toBeGreaterThanOrEqual(365)
+      // even on narrow 386px `1280×760` 4-Grid cells or 458px `1440×820` 4-Grid cells with unwrapped `MA200`!
+      expect(resolveTopLeftLegendRayStartX(12, 458, 264)).toBe(236)
+      expect(resolveTopLeftLegendRayStartX(28, 386, 234)).toBeGreaterThanOrEqual(380)
+      expect(resolveTopLeftLegendRayStartX(52, 458, 264)).toBeGreaterThanOrEqual(450)
+      expect(resolveTopLeftLegendRayStartX(28, 540, 168)).toBeGreaterThanOrEqual(390)
+      expect(resolveTopLeftLegendRayStartX(52, 620, 188)).toBeGreaterThanOrEqual(455)
       expect(resolveTopLeftLegendRayStartX(80, 540, 168)).toBe(0)
 
       // Horizontal rays near the bottom stop cleanly before `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]`

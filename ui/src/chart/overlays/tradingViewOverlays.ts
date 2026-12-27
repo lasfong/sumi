@@ -662,7 +662,7 @@ export function computeActiveHorizontalOverlayPillRects(params: {
 
 function buildDisplacedPillLeaderTick(
   pillRightX: number,
-  labelText: string,
+  _labelText: string,
   rawY: number,
   solvedY: number,
   color: string,
@@ -670,26 +670,29 @@ function buildDisplacedPillLeaderTick(
   boundingHeight = 0,
 ): OverlayFigure | null {
   if (Math.abs(solvedY - rawY) < 3) return null
-  const estPillWidth = Math.max(44, Math.round(labelText.length * 6.4 + 12))
-  const rawPillLeftX = Math.max(6, pillRightX - estPillWidth)
+  // Route the L-shaped leader bracket through the right-edge margin (`pillRightX + 5`, right beside
+  // the Y-axis border) instead of the pill's left edge so vertical leader bars NEVER cross top-left
+  // OHLC / MA(20,50,200) legend text or float across active candlesticks!
+  const rightTickX =
+    boundingWidth > 0 ? Math.min(boundingWidth - 3, pillRightX + 5) : pillRightX + 5
+  if (rightTickX <= pillRightX + 1) {
+    return null
+  }
   const legendKeepOutX =
     boundingWidth > 0 && boundingHeight > 0
       ? resolveTopLeftLegendRayStartX(Math.min(rawY, solvedY), boundingWidth, boundingHeight)
       : 0
-  // Never draw a vertical leader bar down through the top-left OHLC/MA legend block!
-  if (legendKeepOutX > pillRightX - 4) {
+  if (rightTickX < legendKeepOutX) {
     return null
   }
-  const tickX = Math.max(rawPillLeftX, legendKeepOutX)
-  const tickEndX = Math.min(pillRightX, tickX + 6)
   return {
     type: 'line',
     ignoreEvent: true,
     attrs: {
       coordinates: [
-        { x: tickX, y: rawY },
-        { x: tickX, y: solvedY },
-        { x: tickEndX, y: solvedY },
+        { x: rightTickX, y: rawY },
+        { x: rightTickX, y: solvedY },
+        { x: pillRightX + 1, y: solvedY },
       ],
     },
     styles: {
@@ -703,8 +706,9 @@ function buildDisplacedPillLeaderTick(
 /**
  * Computes the horizontal starting X coordinate (`lineStartX`) for full-width price rays/bands
  * (`brokerOrderLine`, `vnPriceBandLine`, `weeklyScenarioBand`) so rays that fall inside the
- * top-left header/OHLC/indicator legend box (`0 <= y < headerKeepOutY`) start cleanly to the
- * right of fixed `11px` legend text (`~368px` wide) instead of striking across ticker/OHLC/MA text.
+ * top-left header/OHLC/indicator legend box (`0 <= y < maxHeaderY`) start cleanly to the right
+ * of each row's fixed `11px` text (`Row 1 ~230px`, `Row 2 OHLC ~392px`, `Row 3 MA(20,50,200) ~456px`,
+ * and wrapped `Row 4 MA200 ~140px` on `< 440px` mini-cells).
  */
 export function resolveTopLeftLegendRayStartX(
   y: number,
@@ -718,13 +722,17 @@ export function resolveTopLeftLegendRayStartX(
     return 0
   }
   const rawKeepOutX = isCompactHeaderPane
-    ? y < 76
-      ? 368
-      : 135
+    ? y < 22
+      ? 236
+      : y < 42
+        ? 392
+        : y < 76
+          ? 456
+          : 140
     : y < 40
       ? Math.min(Math.round(boundingWidth * 0.58), 520)
       : Math.min(Math.round(boundingWidth * 0.62), 660)
-  return Math.max(0, Math.min(Math.max(0, boundingWidth - 18), rawKeepOutX))
+  return Math.max(0, Math.min(Math.max(0, boundingWidth - 6), rawKeepOutX))
 }
 
 export function resolveBottomRightControlsRayEndX(
@@ -772,7 +780,7 @@ function buildClippedHorizontalRayFigures(params: {
     segments = next
   }
   return segments
-    .filter(([s, e]) => e - s >= 5)
+    .filter(([s, e]) => e - s >= 7)
     .map(([s, e]) => ({
       type: 'line',
       ...(ignoreEvent ? { ignoreEvent: true } : {}),
