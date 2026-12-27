@@ -1469,16 +1469,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
+    const subPaneIsMaximized = Boolean(
+      pane.maximizedPaneId && pane.maximizedPaneId !== 'candle_pane',
+    )
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: pane.priceScale,
-      gap: computeCandlePaneYAxisGap(
-        candlePaneAnchor.candleHeightPx,
-        isMultiPane,
-        showHighLowPriceMarks,
-      ),
+      // When a sub-pane is maximized, `candle_pane` has `height = 0` inside `klinecharts._layout()`;
+      // keep `gap < 1` so `YAxisImp.calcRange` never divides pixel gap by `height = 0` (`Infinity`)!
+      gap: subPaneIsMaximized
+        ? { top: 0.12, bottom: 0.08 }
+        : computeCandlePaneYAxisGap(
+            candlePaneAnchor.candleHeightPx,
+            isMultiPane,
+            showHighLowPriceMarks,
+          ),
     })
-  }, [pane.priceScale, candlePaneAnchor.candleHeightPx, isMultiPane, showHighLowPriceMarks])
+  }, [
+    pane.priceScale,
+    pane.maximizedPaneId,
+    candlePaneAnchor.candleHeightPx,
+    isMultiPane,
+    showHighLowPriceMarks,
+  ])
 
   const fallbackSlotGearbox = useMemo(
     () => deriveFailClosedFallbackSlotGearbox(companionRoutineStatus, yumekoContext),
@@ -1671,22 +1684,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       (ind) => !ind.isMain && activeMap.has(ind.id),
     )
 
+    const subPaneMaximizedActive = Boolean(validMaxPaneId && validMaxPaneId !== 'candle_pane')
     const effEstCandleH =
       validMaxPaneId === 'candle_pane' ? liveContainerH - 26 : budget.estimatedCandleHeightPx
     chart.setPaneOptions({
       id: 'candle_pane',
       order: 0,
-      minHeight: Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.42))),
+      minHeight: subPaneMaximizedActive
+        ? 0
+        : Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.42))),
       state: validMaxPaneId === 'candle_pane' ? 'maximize' : 'normal',
     })
     chart.overrideYAxis({
       paneId: 'candle_pane',
       name: pane.priceScale,
-      gap: computeCandlePaneYAxisGap(
-        effEstCandleH,
-        isMultiPane,
-        !isMultiPane && effEstCandleH >= 340,
-      ),
+      // Never pass pixel-unit `gap >= 1` to `candle_pane` while hidden (`height = 0`) under a maximized sub-pane!
+      gap: subPaneMaximizedActive
+        ? { top: 0.12, bottom: 0.08 }
+        : computeCandlePaneYAxisGap(
+            effEstCandleH,
+            isMultiPane,
+            !isMultiPane && effEstCandleH >= 340,
+          ),
     })
 
     mountedSubSpecs.forEach((spec, subIdx) => {
@@ -1695,12 +1714,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       const targetPaneId = tracked.paneId
       const entry = budget.heightsBySpecId.get(spec.id)
       const isMax = validMaxPaneId === targetPaneId
+      const isHiddenBehindAnotherMaximizedPane = Boolean(validMaxPaneId && !isMax)
       const isCollapsed =
         !isMax &&
+        !isHiddenBehindAnotherMaximizedPane &&
         (Boolean(entry?.collapsed) || Boolean(spec.collapsed) || spec.visible === false)
       const order = (subIdx + 1) * 10
 
       if (isMax) {
+        const maxPaneH = Math.max(220, liveContainerH - 26)
         chart.setPaneOptions({
           id: targetPaneId,
           order,
@@ -1710,12 +1732,32 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         })
         chart.overrideYAxis({
           paneId: targetPaneId,
-          gap: { top: 0.22, bottom: 0.08 },
+          gap: computeSubPaneYAxisGap(maxPaneH, spec.name === 'SUMI_V4_FLOW_PULSE'),
           createTicks: ({ defaultTicks }) => defaultTicks,
         })
         const yDom =
           typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
         if (yDom) yDom.style.visibility = 'visible'
+        appliedSubPaneGapHeightsRef.current.delete(targetPaneId)
+      } else if (isHiddenBehindAnotherMaximizedPane) {
+        // Another pane (`candle_pane` or sibling sub-pane) is maximized (`height = 0` on this pane):
+        // MUST use dimensionless `gap < 1` so `klinecharts` `YAxisImp.calcRange` never divides `gap / 0`!
+        chart.setPaneOptions({
+          id: targetPaneId,
+          order,
+          minHeight: 0,
+          state: 'normal',
+          dragEnabled: false,
+        })
+        chart.overrideYAxis({
+          paneId: targetPaneId,
+          gap: { top: 0.1, bottom: 0.1 },
+          createTicks: () => [],
+        })
+        const yDom =
+          typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
+        if (yDom) yDom.style.visibility = 'hidden'
+        appliedSubPaneGapHeightsRef.current.delete(targetPaneId)
       } else if (isCollapsed) {
         chart.setPaneOptions({
           id: targetPaneId,
@@ -1727,11 +1769,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         })
         chart.overrideYAxis({
           paneId: targetPaneId,
+          gap: { top: 0.1, bottom: 0.1 },
           createTicks: () => [],
         })
         const yDom =
           typeof chart.getDom === 'function' ? chart.getDom(targetPaneId, 'yAxis') : null
         if (yDom) yDom.style.visibility = 'hidden'
+        appliedSubPaneGapHeightsRef.current.delete(targetPaneId)
       } else {
         const normalH = entry?.heightPx ?? (isMultiPane ? 52 : 84)
         chart.setPaneOptions({
@@ -1759,6 +1803,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       syncCandlePaneAnchor()
       const c = chartRef.current
       if (!c || typeof c.getSize !== 'function') return
+      if (paneRef.current.maximizedPaneId && paneRef.current.maximizedPaneId !== 'candle_pane') {
+        return
+      }
       const liveCandleMainH = Math.round(
         c.getSize('candle_pane', 'main')?.height ??
           c.getSize('candle_pane', 'root')?.height ??

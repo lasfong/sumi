@@ -1130,9 +1130,11 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
         computeSubPaneYAxisGap,
         evaluateKlineYAxisGapClearancePx,
       } = await import('../chart/subPaneWindowBudget')
-      const { resolveTopLeftLegendRayStartX } = await import(
-        '../chart/overlays/tradingViewOverlays'
-      )
+      const {
+        resolveBottomRightControlsRayEndX,
+        resolveRightOverlayPillAnchorX,
+        resolveTopLeftLegendRayStartX,
+      } = await import('../chart/overlays/tradingViewOverlays')
 
       // 150px Dojo `candle_pane` (used to collapse to 1.1px when returning bare float 1.214!)
       const gap150Dojo = computeCandlePaneYAxisGap(150, false, false)
@@ -1157,9 +1159,19 @@ describe('Sumi Supercharts v4.6.0 — Holistic Chart Engine, Sub-Pane Window Man
       expect(evaluateKlineYAxisGapClearancePx(volGap52, 52).topPx).toBeGreaterThanOrEqual(25.5)
 
       // Horizontal dashed rays (`TRẦN`, `SL`, `TP`) never strike through top-left Row 1..4 legends
-      expect(resolveTopLeftLegendRayStartX(28, 540, 168)).toBeGreaterThanOrEqual(350)
-      expect(resolveTopLeftLegendRayStartX(52, 620, 188)).toBeGreaterThanOrEqual(350)
+      // even on narrow 386px `1280×760` 4-Grid cells or 466px `1440×820` 4-Grid cells!
+      expect(resolveTopLeftLegendRayStartX(28, 386, 234)).toBeGreaterThanOrEqual(365)
+      expect(resolveTopLeftLegendRayStartX(52, 466, 264)).toBeGreaterThanOrEqual(365)
+      expect(resolveTopLeftLegendRayStartX(28, 540, 168)).toBeGreaterThanOrEqual(365)
+      expect(resolveTopLeftLegendRayStartX(52, 620, 188)).toBeGreaterThanOrEqual(365)
       expect(resolveTopLeftLegendRayStartX(80, 540, 168)).toBe(0)
+
+      // Horizontal rays near the bottom stop cleanly before `[Trần/Sàn] [Vị thế/KH] [D/S/E] [ADJ]`
+      expect(resolveBottomRightControlsRayEndX(220, 386, 234, 80)).toBeLessThanOrEqual(316)
+      expect(resolveBottomRightControlsRayEndX(120, 386, 234, 80)).toBe(386)
+
+      // Narrow 4-Grid cells (`< 560px`) align `secondary_band` (`TRẦN / TC`) cleanly at the right edge
+      expect(resolveRightOverlayPillAnchorX('secondary_band', 466, 120, 264)).toBe(452)
     } finally {
       vi.useRealTimers()
       sealSpy.mockRestore()

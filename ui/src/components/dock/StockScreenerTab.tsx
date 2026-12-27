@@ -1032,7 +1032,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
 
   const renderSortHeader = (
     col: SortKey,
-    label: string,
+    label: React.ReactNode,
     alignRight = false,
     title?: string,
     stickySide?: 'left' | 'right',
@@ -1055,7 +1055,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             }
           : stickySide === 'right'
             ? {
-                boxShadow: hasScrollRight ? '-8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+                boxShadow: hasScrollRight ? '-12px 0 16px -6px rgba(0, 0, 0, 0.5)' : undefined,
               }
             : undefined
       }
@@ -2384,7 +2384,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               {renderSortHeader('rvol20', 'RVol(20)', true)}
               {renderSortHeader(
                 'nativeBbPriorityScore',
-                'Điểm Ưu Tiên Vốn (BB v4.1 0–100)',
+                <>
+                  <span className="sr-only-live">Điểm Ưu Tiên Vốn (BB v4.1 0–100)</span>
+                  <span aria-hidden="true">Ưu tiên BB v4</span>
+                </>,
                 true,
                 'Điểm Ưu Tiên Vốn Sumi Native BB v4.1 (Tie-Breaker 0–100): Trạng thái Dòng tiền Vật lý T+2 + EM03 + RS20',
               )}
@@ -2502,7 +2505,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                       </div>
                     </td>
-                    <td className="text-[11px] max-w-[145px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <td className="text-[11px] max-w-[128px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
                       {row.qmvSectorLabel ?? '—'}
                     </td>
                     <td>
@@ -2539,7 +2542,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     >
                       {row.rvol20 != null ? `${row.rvol20.toFixed(2)}x` : '—'}
                     </td>
-                    <td className="text-right text-[10.5px]">
+                    <td className="text-right text-[10.5px] pr-3">
                       <div className="inline-flex items-center gap-1 justify-end">
                         <strong
                           style={{
@@ -2834,7 +2837,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       data-testid="screener-sticky-forensic-col"
                       className="sticky right-0 tv-sticky-col-right text-right text-[11px]"
                       style={{
-                        boxShadow: hasScrollRight ? '-8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
+                        boxShadow: hasScrollRight ? '-12px 0 16px -6px rgba(0, 0, 0, 0.5)' : undefined,
                       }}
                     >
                       <div className="inline-flex items-center gap-1 justify-end">

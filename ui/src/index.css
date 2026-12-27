@@ -459,20 +459,28 @@ dialog.tv-dialog::backdrop {
 
   table.tv-table th.tv-sticky-col-right,
   table.tv-table td.tv-sticky-col-right {
-    padding-left: 10px;
-    border-left: 1px solid var(--tv-border);
+    padding-left: 14px;
+    border-left: 2px solid var(--tv-border);
   }
 
-  table.tv-table th.tv-sticky-col-left,
-  table.tv-table th.tv-sticky-col-right {
+  table.tv-table th.tv-sticky-col-left {
     z-index: 4;
     background-color: var(--tv-bg-panel);
   }
 
-  table.tv-table td.tv-sticky-col-left,
-  table.tv-table td.tv-sticky-col-right {
+  table.tv-table th.tv-sticky-col-right {
+    z-index: 4;
+    background-color: var(--tv-bg-elevated);
+  }
+
+  table.tv-table td.tv-sticky-col-left {
     z-index: 1;
     background-color: var(--tv-bg-panel);
+  }
+
+  table.tv-table td.tv-sticky-col-right {
+    z-index: 2;
+    background-color: var(--tv-bg-elevated);
   }
 
   table.tv-table tbody tr:hover td.tv-sticky-col-left,
