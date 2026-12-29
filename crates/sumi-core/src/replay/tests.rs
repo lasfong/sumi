@@ -167,7 +167,7 @@ fn playback_accumulator_respects_speed_burst_cap_and_end_of_data() {
     let base = build_1m_series(25);
     let mut replay = ReplayController::new();
     replay.start_at_base_index(&base, 10);
-    replay.speed = ReplaySpeed::X20; // 20 steps/s => 0.05s per step
+    replay.set_speed(ReplaySpeed::X20); // 20 steps/s => 0.05s per step
     replay.step_unit = ReplayStepUnit::BaseBar;
     assert!(replay.toggle_play_pause(&base));
 
@@ -212,7 +212,7 @@ fn sanitize_deserialized_pauses_playing_and_clamps_indices() {
     replay.selecting_cut_bar = true;
     replay.start_base_index = 500;
     replay.base_cursor_index = 999;
-    replay.speed = ReplaySpeed::X5;
+    replay.set_speed(ReplaySpeed::X5);
     replay.step_unit = ReplayStepUnit::BaseBar;
     let serialized = serde_json::to_string(&replay).expect("serialize replay");
     let mut restored: ReplayController =
@@ -535,4 +535,46 @@ fn critic_r07_regression_causal_undo_redo_clear_unlocked_whitespace_drag_and_den
     assert_ne!(winner.drawing_id, 134);
     assert_ne!(winner.drawing_id, 135);
     assert!(winner.drawing_id == visible_bottom_id || (100..134).contains(&winner.drawing_id));
+}
+
+#[test]
+fn set_speed_while_playing_resets_playback_accumulator_preventing_burst_jump() {
+    let base = build_1m_series(30);
+    let mut replay = ReplayController::new();
+    replay.start_at_base_index(&base, 10);
+    replay.set_speed(ReplaySpeed::X1); // 1 step/s => 1.0s per step
+    replay.step_unit = ReplayStepUnit::BaseBar;
+    assert!(replay.toggle_play_pause(&base));
+
+    // Accumulate 0.90s (4 frames * 0.225s) without crossing the 1.0s threshold.
+    for _ in 0..4 {
+        assert!(
+            replay
+                .advance_playback_dt(0.225, &base, Timeframe::M1)
+                .is_none()
+        );
+    }
+    assert!((replay.playback_accumulator_secs() - 0.90).abs() < 1e-9);
+    assert_eq!(replay.base_cursor_index, 10);
+
+    // Same speed is a no-op on the accumulator.
+    replay.set_speed(ReplaySpeed::X1);
+    assert!((replay.playback_accumulator_secs() - 0.90).abs() < 1e-9);
+
+    // Switching to 10x (0.10s per step) MUST reset the accumulator to 0.0 instead of bursting 8+ bars.
+    replay.set_speed(ReplaySpeed::X10);
+    assert_eq!(replay.speed(), ReplaySpeed::X10);
+    assert_eq!(replay.playback_accumulator_secs(), 0.0);
+    assert!(
+        replay
+            .advance_playback_dt(0.04, &base, Timeframe::M1)
+            .is_none()
+    );
+    assert_eq!(replay.base_cursor_index, 10);
+
+    let step = replay
+        .advance_playback_dt(0.07, &base, Timeframe::M1)
+        .expect("single 10x step after 0.11s");
+    assert_eq!(step.prev_base_index, 10);
+    assert_eq!(step.new_base_index, 11);
 }

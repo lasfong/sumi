@@ -1148,7 +1148,7 @@ pub async fn replay_set_speed(
     let mut rg = state.replay.lock().await;
     if let Some(rt) = rg.as_mut() {
         rt.speed_multiplier = clamped;
-        rt.controller.speed = map_speed(clamped);
+        rt.controller.set_speed(map_speed(clamped));
     }
     Ok(clamped)
 }
@@ -1373,7 +1373,7 @@ pub async fn resume_replay_session(
     let mut controller = ReplayController::new();
     controller.start_at_base_index(&base_candles, cut_idx);
     let clamped_speed = saved.speed_multiplier.clamp(0.5, 20.0);
-    controller.speed = map_speed(clamped_speed);
+    controller.set_speed(map_speed(clamped_speed));
 
     let visible_bars = bars[..=cut_idx].to_vec();
     let cutoff_bar = bars.get(cut_idx).copied();

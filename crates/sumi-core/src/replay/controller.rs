@@ -150,7 +150,7 @@ pub struct ReplayController {
     pub selecting_cut_bar: bool,
     pub start_base_index: usize,
     pub base_cursor_index: usize,
-    pub speed: ReplaySpeed,
+    speed: ReplaySpeed,
     pub step_unit: ReplayStepUnit,
 
     #[serde(skip)]
@@ -202,6 +202,23 @@ impl ReplayController {
     #[must_use]
     pub fn is_playing(&self) -> bool {
         self.status == ReplayStatus::Playing
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn speed(&self) -> ReplaySpeed {
+        self.speed
+    }
+
+    /// Updates the automatic playback speed preset, resetting `playback_accumulator_secs` when the
+    /// speed changes so switching from a slow preset (`1x`) to a fast preset (`10x`/`20x`) mid-play
+    /// never triggers an unintended multi-bar burst jump.
+    #[inline]
+    pub fn set_speed(&mut self, speed: ReplaySpeed) {
+        if self.speed != speed {
+            self.speed = speed;
+            self.playback_accumulator_secs = 0.0;
+        }
     }
 
     #[inline]
