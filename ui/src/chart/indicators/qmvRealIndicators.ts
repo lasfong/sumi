@@ -6,19 +6,23 @@
  *   - `QMV_FOREIGN_FLOW` (Real foreign institutional net value histogram `BuyValue - SellValue`)
  */
 import type { Indicator, IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
-import type { MarketSlotGearboxSnapshotDto, QmvRealChartSeriesDto } from '../../types/market'
+import {
+  clearQmvRealSeriesCache,
+  ensureQmvFallbackSlotGearbox,
+  getQmvRealSeriesCache,
+  setQmvRealSeriesCache,
+} from '../../utils/indicatorSeriesCache'
 import { isVn30FuturesTicker } from '../../utils/vnMarket'
 import {
   computeQmvBlackboxProxyV2,
   registerBackendNativeBbV41Lookup,
 } from './qmvPaUnifiedIndicators'
 
-const qmvSeriesBySymbol = new Map<string, QmvRealChartSeriesDto>()
-
-function bareSym(ticker: string): string {
-  const up = ticker.trim().toUpperCase()
-  const idx = up.lastIndexOf(':')
-  return idx >= 0 ? up.slice(idx + 1) : up
+export {
+  clearQmvRealSeriesCache,
+  ensureQmvFallbackSlotGearbox,
+  getQmvRealSeriesCache,
+  setQmvRealSeriesCache,
 }
 
 function barDateKeyUtc(timestampMs: number): string {
@@ -27,52 +31,6 @@ function barDateKeyUtc(timestampMs: number): string {
   const m = String(d.getUTCMonth() + 1).padStart(2, '0')
   const day = String(d.getUTCDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
-}
-
-export function setQmvRealSeriesCache(ticker: string, series: QmvRealChartSeriesDto): void {
-  const key = bareSym(ticker)
-  const prev = qmvSeriesBySymbol.get(key)
-  qmvSeriesBySymbol.set(
-    key,
-    series.marketSlotGearbox == null && prev?.marketSlotGearbox != null
-      ? { ...series, marketSlotGearbox: prev.marketSlotGearbox }
-      : series,
-  )
-}
-
-export function ensureQmvFallbackSlotGearbox(
-  ticker: string,
-  gearbox: MarketSlotGearboxSnapshotDto | null | undefined,
-): void {
-  if (!ticker || !gearbox) return
-  const key = bareSym(ticker)
-  if (!key) return
-  const existing = qmvSeriesBySymbol.get(key)
-  if (!existing) {
-    qmvSeriesBySymbol.set(key, {
-      symbol: key,
-      asOf: null,
-      isProviderProprietary: false,
-      sourceProvenance: 'local_proxy',
-      stockBb: [],
-      activeMoney: [],
-      foreignFlow: [],
-      marketSlotGearbox: gearbox,
-    })
-  } else if (existing.marketSlotGearbox == null) {
-    qmvSeriesBySymbol.set(key, {
-      ...existing,
-      marketSlotGearbox: gearbox,
-    })
-  }
-}
-
-export function getQmvRealSeriesCache(ticker: string): QmvRealChartSeriesDto | undefined {
-  return qmvSeriesBySymbol.get(bareSym(ticker))
-}
-
-export function clearQmvRealSeriesCache(): void {
-  qmvSeriesBySymbol.clear()
 }
 
 registerBackendNativeBbV41Lookup((ticker) => getQmvRealSeriesCache(ticker)?.nativeBbV41)

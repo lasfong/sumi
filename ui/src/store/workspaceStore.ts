@@ -53,8 +53,7 @@ import type {
   YumekoBridgeStatus,
 } from '../types/market'
 import * as api from '../api/tauri'
-import { setFundamentalsCache } from '../chart/indicators/fundamentalIndicators'
-import { setQmvRealSeriesCache } from '../chart/indicators/qmvRealIndicators'
+import { setFundamentalsCache, setQmvRealSeriesCache } from '../utils/indicatorSeriesCache'
 import { notifyAlertTriggered, setOsNotificationEnabled } from '../utils/alertSound'
 import {
   isSyntheticFormulaTicker,

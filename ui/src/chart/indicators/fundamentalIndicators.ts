@@ -6,12 +6,15 @@
  * remain unit-testable in Node/Vitest without DOM `window`.
  */
 import type { Indicator, IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
-import type {
-  CompareSeriesResponse,
-  SymbolFundamentalsResponse,
-  ValuationQuarterDto,
-} from '../../types/market'
+import type { CompareSeriesResponse, ValuationQuarterDto } from '../../types/market'
+import {
+  clearFundamentalsCache,
+  getFundamentalsCache,
+  setFundamentalsCache,
+} from '../../utils/indicatorSeriesCache'
 import { isVn30FuturesTicker } from '../../utils/vnMarket'
+
+export { clearFundamentalsCache, getFundamentalsCache, setFundamentalsCache }
 
 export const COMPARE_COLORS = [
   '#FF9800',
@@ -22,26 +25,7 @@ export const COMPARE_COLORS = [
   '#EF5350',
 ] as const
 
-const fundamentalsBySymbol = new Map<string, SymbolFundamentalsResponse>()
 const compareBySlot = new Map<string, CompareSeriesResponse>()
-
-function bareSym(ticker: string): string {
-  const up = ticker.trim().toUpperCase()
-  const idx = up.lastIndexOf(':')
-  return idx >= 0 ? up.slice(idx + 1) : up
-}
-
-export function setFundamentalsCache(ticker: string, data: SymbolFundamentalsResponse): void {
-  fundamentalsBySymbol.set(bareSym(ticker), data)
-}
-
-export function getFundamentalsCache(ticker: string): SymbolFundamentalsResponse | undefined {
-  return fundamentalsBySymbol.get(bareSym(ticker))
-}
-
-export function clearFundamentalsCache(): void {
-  fundamentalsBySymbol.clear()
-}
 
 export function setCompareSeriesCache(slotId: string, resp: CompareSeriesResponse | null): void {
   if (!resp || resp.series.length === 0) {

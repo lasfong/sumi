@@ -2,6 +2,29 @@ export type ThemeMode = 'dark' | 'light'
 
 export type IntervalKey = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1D' | '1W' | '1M'
 
+export function intervalToDurationMs(interval: IntervalKey): number {
+  switch (interval) {
+    case '1m':
+      return 60_000
+    case '5m':
+      return 300_000
+    case '15m':
+      return 900_000
+    case '30m':
+      return 1_800_000
+    case '1h':
+      return 3_600_000
+    case '4h':
+      return 14_400_000
+    case '1D':
+      return 86_400_000
+    case '1W':
+      return 604_800_000
+    case '1M':
+      return 2_592_000_000
+  }
+}
+
 export type ChartStyleKind = 'candle_solid' | 'candle_stroke' | 'heikin_ashi' | 'ohlc' | 'line' | 'area'
 
 export type PriceScaleKind = 'normal' | 'percentage' | 'logarithm'

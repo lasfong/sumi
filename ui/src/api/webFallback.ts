@@ -41,7 +41,7 @@ import type {
   CompanionChatSessionSummaryDto,
   SumiBackupSnapshotSummaryDto,
 } from '../types/market'
-import { intervalToDurationMs } from '../chart/periods'
+import { intervalToDurationMs } from '../types/market'
 import { lastCompletedVnEodSessionYmd, vnSessionClose1445IctUtcMs } from '../utils/vnSessionClock'
 
 const WEB_DAILY_SESSION_KEY = 'copilot:daily_companion'

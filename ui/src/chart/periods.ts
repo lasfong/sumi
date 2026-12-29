@@ -1,5 +1,7 @@
 import type { Period } from 'klinecharts'
-import type { IntervalKey } from '../types/market'
+import { intervalToDurationMs, type IntervalKey } from '../types/market'
+
+export { intervalToDurationMs }
 
 export const ALL_INTERVALS: Array<{
   key: IntervalKey
@@ -39,29 +41,6 @@ export function intervalToKLinePeriod(interval: IntervalKey): Period {
       return { span: 1, type: 'week' }
     case '1M':
       return { span: 1, type: 'month' }
-  }
-}
-
-export function intervalToDurationMs(interval: IntervalKey): number {
-  switch (interval) {
-    case '1m':
-      return 60_000
-    case '5m':
-      return 300_000
-    case '15m':
-      return 900_000
-    case '30m':
-      return 1_800_000
-    case '1h':
-      return 3_600_000
-    case '4h':
-      return 14_400_000
-    case '1D':
-      return 86_400_000
-    case '1W':
-      return 604_800_000
-    case '1M':
-      return 2_592_000_000
   }
 }
 
