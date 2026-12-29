@@ -589,7 +589,7 @@ fn build_embedded_spy_csv() -> String {
     for d in 0..280 {
         let day = start_day + d;
         let (y, m, dm) = super::calendar::civil_from_days(day);
-        if weekday_from_days(day) >= 5 || super::audit::is_us_nyse_holiday_ymd(y, m, dm) {
+        if weekday_from_days(day) >= 5 || super::calendar::is_us_nyse_holiday_ymd(y, m, dm) {
             continue;
         }
         let ts = day * 86_400 + 14 * 3_600 + 30 * 60;

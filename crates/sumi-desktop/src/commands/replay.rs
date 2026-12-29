@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sumi_core::data::Timeframe;
 use sumi_core::model::Candle;
@@ -21,7 +21,9 @@ use crate::commands::market::{
 };
 use crate::commands::workspace::evaluate_replay_bar_alerts;
 use crate::error::{DesktopError, DesktopResult};
-use crate::state::{AppState, BlindDrillMeta, ReplayRuntime};
+use crate::state::{
+    AppState, BlindDrillMeta, ReplayRuntime, aggregate_monthly_causal, scale_and_shift_ohlcv_bars,
+};
 use crate::workspace_db::{PriceAlertRecord, SavedReplaySessionRecord};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,35 +124,6 @@ pub(crate) fn compute_causal_blind_volume_scale(raw_bars: &[OhlcvBar], cut_idx: 
     }
 }
 
-fn scale_and_shift_ohlcv_bars(
-    bars: &[OhlcvBar],
-    price_scale: f64,
-    volume_scale: f64,
-    time_shift_ms: i64,
-) -> Vec<OhlcvBar> {
-    let eff_vol_scale = if volume_scale.is_finite() && volume_scale > 0.0 {
-        volume_scale
-    } else {
-        1.0
-    };
-    let round2 = |v: f64| (v * price_scale * 100.0).round() / 100.0;
-    bars.iter()
-        .map(|b| OhlcvBar {
-            timestamp: b.timestamp.saturating_sub(time_shift_ms),
-            open: round2(b.open),
-            high: round2(b.high),
-            low: round2(b.low),
-            close: round2(b.close),
-            volume: if b.volume.is_finite() && b.volume >= 0.0 {
-                (b.volume * eff_vol_scale).round().max(0.0)
-            } else {
-                0.0
-            },
-            turnover: b.turnover * price_scale * eff_vol_scale,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 fn scale_ohlcv_bars(bars: &[OhlcvBar], scale: f64) -> Vec<OhlcvBar> {
     scale_and_shift_ohlcv_bars(bars, scale, 1.0, 0)
@@ -181,109 +154,6 @@ pub(crate) fn resolve_replay_cut_index(bars: &[OhlcvBar], cut_timestamp_ms: Opti
     } else {
         default_cut
     }
-}
-
-/// Causally materializes the visible bar sequence for `target_iv` under an active `ReplayRuntime`,
-/// enforcing strict `DEF-001` zero-lookahead across ALL timeframes (`1h` -> `4h`, `1D`, `1W`, `1M`, etc.).
-pub(crate) fn materialize_replay_bars(
-    rt: &ReplayRuntime,
-    target_iv: Interval,
-    store: &SqliteMarketStore,
-) -> Vec<OhlcvBar> {
-    if rt.base_bars.is_empty() {
-        return Vec::new();
-    }
-    let cutoff_idx = rt
-        .controller
-        .base_cursor_index
-        .min(rt.base_bars.len().saturating_sub(1));
-    let cutoff_ms = rt.base_bars[cutoff_idx].timestamp;
-
-    let active_blind = rt.blind_drill.as_ref().filter(|b| b.enabled && !b.revealed);
-
-    if target_iv == rt.interval {
-        return rt.base_bars[..=cutoff_idx].to_vec();
-    }
-
-    // Coarser target timeframe (e.g. base = `1h`, target = `4h` or `1D`):
-    // Aggregate strictly from `base_candles[..=cutoff_idx]` via `ReplayController::materialize_candles`
-    // so the forming higher-TF candle reflects ONLY revealed lower-TF bars (zero intra-bar lookahead!).
-    if target_iv.duration_ms() > rt.interval.duration_ms() {
-        let aggregated: Vec<OhlcvBar> = match (
-            rt.interval.to_core_timeframe(),
-            target_iv.to_core_timeframe(),
-        ) {
-            (Some(base_tf), Some(target_tf)) if base_tf.can_aggregate_to(target_tf) => rt
-                .controller
-                .materialize_candles(&rt.base_candles, base_tf, target_tf)
-                .map(|cs| cs.iter().map(OhlcvBar::from_core_candle).collect())
-                .unwrap_or_default(),
-            _ if target_iv == Interval::MN1 => {
-                aggregate_monthly_causal(&rt.base_bars[..=cutoff_idx])
-            }
-            _ => Vec::new(),
-        };
-
-        if !aggregated.is_empty() {
-            // Seamlessly prepend older cached target_iv bars strictly before the aggregated window
-            // so higher-TF panes retain deep multi-year context with zero future leakage.
-            // When Blind Drill is active, convert back to real timestamps for SQLite lookup and
-            // apply `bd.price_scale` + `bd.time_shift_ms` identically (`W6-03`)!
-            let first_agg_ts = aggregated[0].timestamp;
-            let real_before_ms =
-                first_agg_ts.saturating_add(active_blind.map_or(0, |b| b.time_shift_ms));
-            if let Ok(sym) = SymbolKey::parse(&rt.ticker) {
-                let series = SeriesKey::new(&sym, target_iv, Adjustment::Splits);
-                if let Ok(older) = store.query_bars(
-                    &series,
-                    BarQueryMode::Forward {
-                        before_ms: real_before_ms,
-                    },
-                    2_500,
-                ) && !older.bars.is_empty()
-                {
-                    let mut combined = match active_blind {
-                        Some(bd) => scale_and_shift_ohlcv_bars(
-                            &older.bars,
-                            bd.price_scale,
-                            bd.volume_scale,
-                            bd.time_shift_ms,
-                        ),
-                        None => older.bars,
-                    };
-                    combined.extend(aggregated);
-                    return combined;
-                }
-            }
-            return aggregated;
-        }
-    }
-
-    // Finer target timeframe (opened after replay started on a coarser base) or fallback:
-    // Load cached target_iv bars and strictly slice `timestamp <= cutoff_ms` (DEF-001 zero lookahead).
-    if let Ok(sym) = SymbolKey::parse(&rt.ticker) {
-        let series = SeriesKey::new(&sym, target_iv, Adjustment::Splits);
-        let real_cutoff_ms = cutoff_ms.saturating_add(active_blind.map_or(0, |b| b.time_shift_ms));
-        if let Ok(res) = store.query_bars(
-            &series,
-            BarQueryMode::Forward {
-                before_ms: real_cutoff_ms.saturating_add(1),
-            },
-            4_000,
-        ) {
-            return match active_blind {
-                Some(bd) => scale_and_shift_ohlcv_bars(
-                    &res.bars,
-                    bd.price_scale,
-                    bd.volume_scale,
-                    bd.time_shift_ms,
-                ),
-                None => res.bars,
-            };
-        }
-    }
-
-    Vec::new()
 }
 
 /// Computes the causal latest bar for every tracked timeframe when stepping `+1` (`< 0.3ms`).
@@ -323,50 +193,16 @@ fn compute_stepped_bars_by_interval(
                     let tail_bars = &rt.base_bars[start..=cutoff_idx];
                     aggregate_monthly_causal(tail_bars).into_iter().last()
                 }
-                _ => materialize_replay_bars(rt, iv, store).into_iter().last(),
+                _ => rt.materialize_bars(iv, store).into_iter().last(),
             };
             if let Some(bar) = last_bar {
                 out.insert(iv.as_str().to_owned(), bar);
             }
-        } else if let Some(bar) = materialize_replay_bars(rt, iv, store).into_iter().last() {
+        } else if let Some(bar) = rt.materialize_bars(iv, store).into_iter().last() {
             out.insert(iv.as_str().to_owned(), bar);
         }
     }
 
-    out
-}
-
-fn aggregate_monthly_causal(bars: &[OhlcvBar]) -> Vec<OhlcvBar> {
-    let mut out: Vec<OhlcvBar> = Vec::new();
-    let mut cur_ym: Option<(i32, u32)> = None;
-    for b in bars {
-        let Some(dt) = Utc.timestamp_millis_opt(b.timestamp).single() else {
-            continue;
-        };
-        let ym = (dt.year(), dt.month());
-        if cur_ym != Some(ym) {
-            cur_ym = Some(ym);
-            let bucket_ts = Utc
-                .with_ymd_and_hms(ym.0, ym.1, 1, 0, 0, 0)
-                .single()
-                .map_or(b.timestamp, |d| d.timestamp_millis());
-            out.push(OhlcvBar {
-                timestamp: bucket_ts,
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-                volume: b.volume,
-                turnover: b.turnover,
-            });
-        } else if let Some(last) = out.last_mut() {
-            last.high = last.high.max(b.high);
-            last.low = last.low.min(b.low);
-            last.close = b.close;
-            last.volume += b.volume;
-            last.turnover += b.turnover;
-        }
-    }
     out
 }
 
@@ -1678,7 +1514,7 @@ mod tests {
             replay_last_fired_bar_idx: HashMap::new(),
         };
 
-        let h4 = materialize_replay_bars(&rt, Interval::H4, &store);
+        let h4 = rt.materialize_bars(Interval::H4, &store);
         assert_eq!(h4.len(), 2, "must emit 1 complete + 1 partial 4h bucket");
         assert!(
             h4[1].high < 200.0,
@@ -1849,7 +1685,7 @@ mod tests {
         assert!(guard_save_replay_session_allowed(&rt).is_err());
 
         // 2. Coarser 1W materialization MUST scale prepended older bars to ~100.0 (never raw 125,000!)
-        let w1_bars = materialize_replay_bars(&rt, Interval::W1, &store);
+        let w1_bars = rt.materialize_bars(Interval::W1, &store);
         assert!(w1_bars.len() >= 2);
         assert!(
             w1_bars.iter().all(|b| b.close > 80.0 && b.close < 120.0),
@@ -1858,7 +1694,7 @@ mod tests {
         );
 
         // 3. Finer 1H materialization MUST scale bars to ~100.0 AND cut future 1H bar strictly!
-        let h1_bars = materialize_replay_bars(&rt, Interval::H1, &store);
+        let h1_bars = rt.materialize_bars(Interval::H1, &store);
         assert_eq!(h1_bars.len(), 1, "Future 1H bar must be cut strictly");
         assert!((h1_bars[0].close - 100.0).abs() < 1e-6);
 

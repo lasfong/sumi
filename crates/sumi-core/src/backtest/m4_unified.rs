@@ -19,7 +19,7 @@ use super::engine::{BacktestRunOptions, run_backtest_with_options};
 use super::metrics::{
     BacktestEquityPoint, BacktestExitReason, BacktestTearsheet, BacktestTrade, compute_tearsheet,
 };
-use super::strategy::BacktestConfig;
+use super::strategy::{BacktestConfig, detect_causal_liquidity_sweep_before_123bo};
 
 // ============================================================================
 // 1. Six-Part Inventory Rotation Simulator (`Đảo Kho 6 Phần QMV`)
@@ -383,82 +383,6 @@ impl Default for TwoWayDerivativesConfig {
             use_retest_limit_with_1_5r_cancel: false,
             target_rr: 2.5,
             s11_relax_htf_bias_on_sweep: false,
-        }
-    }
-}
-
-/// Strictly causal $O(1)$ detector for a Liquidity Sweep of nearest prior swing high/low
-/// followed by a confirmed Nukida `123BO` breakout at `breakout_idx` (`Mũi A Dial 3`).
-pub(crate) fn detect_causal_liquidity_sweep_before_123bo(
-    candles: &[Candle],
-    bo: &crate::indicators::Nukida123BoPattern,
-    breakout_idx: usize,
-) -> bool {
-    if breakout_idx >= candles.len() || bo.p1_idx >= breakout_idx || bo.p1_prime_idx >= breakout_idx
-    {
-        return false;
-    }
-    let struct_start = bo.p1_idx.saturating_sub(8);
-    let prior_end = struct_start;
-    let prior_start = prior_end.saturating_sub(35);
-    match bo.direction {
-        NukidaDirection::Long => {
-            let recent_trough = candles[struct_start..=bo.p1_prime_idx]
-                .iter()
-                .map(|c| c.low)
-                .fold(f64::INFINITY, f64::min);
-            let external_sweep = if prior_start < prior_end {
-                let prior_swing_low = candles[prior_start..prior_end]
-                    .iter()
-                    .map(|c| c.low)
-                    .fold(f64::INFINITY, f64::min);
-                prior_swing_low.is_finite()
-                    && recent_trough < prior_swing_low
-                    && candles[breakout_idx].close > prior_swing_low
-            } else {
-                false
-            };
-            let internal_sweep = if struct_start < bo.p1_idx {
-                let pre_p1_low = candles[struct_start..bo.p1_idx]
-                    .iter()
-                    .map(|c| c.low)
-                    .fold(f64::INFINITY, f64::min);
-                pre_p1_low.is_finite()
-                    && bo.p1_prime_price < pre_p1_low
-                    && candles[bo.p1_prime_idx].close >= pre_p1_low
-            } else {
-                false
-            };
-            external_sweep || internal_sweep
-        }
-        NukidaDirection::Short => {
-            let recent_peak = candles[struct_start..=bo.p1_prime_idx]
-                .iter()
-                .map(|c| c.high)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let external_sweep = if prior_start < prior_end {
-                let prior_swing_high = candles[prior_start..prior_end]
-                    .iter()
-                    .map(|c| c.high)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                prior_swing_high.is_finite()
-                    && recent_peak > prior_swing_high
-                    && candles[breakout_idx].close < prior_swing_high
-            } else {
-                false
-            };
-            let internal_sweep = if struct_start < bo.p1_idx {
-                let pre_p1_high = candles[struct_start..bo.p1_idx]
-                    .iter()
-                    .map(|c| c.high)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                pre_p1_high.is_finite()
-                    && bo.p1_prime_price > pre_p1_high
-                    && candles[bo.p1_prime_idx].close <= pre_p1_high
-            } else {
-                false
-            };
-            external_sweep || internal_sweep
         }
     }
 }

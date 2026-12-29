@@ -10,7 +10,7 @@ use crate::journal::{
 };
 use crate::model::Candle;
 
-use super::calendar::{civil_from_days, days_from_civil, format_utc_date, weekday_from_days};
+use super::calendar::{civil_from_days, format_utc_date, weekday_from_days};
 use super::presets::{DataSourcePreset, WatchlistFeedEntry};
 use super::timeframe::Timeframe;
 
@@ -313,106 +313,7 @@ pub struct UniverseDataReadinessSummary {
     pub feed_audits: Vec<UniverseFeedAuditRow>,
 }
 
-/// Computes Gregorian Easter Sunday `(month, day)` via the Anonymous Gregorian Computus (`1900..=2199`).
-#[inline]
-fn easter_sunday_month_day(year: i32) -> (u32, u32) {
-    let a = year.rem_euclid(19);
-    let b = year.div_euclid(100);
-    let c = year.rem_euclid(100);
-    let d = b.div_euclid(4);
-    let e = b.rem_euclid(4);
-    let f = (b + 8).div_euclid(25);
-    let g = (b - f + 1).div_euclid(3);
-    let h = (19 * a + b - d - g + 15).rem_euclid(30);
-    let i = c.div_euclid(4);
-    let k = c.rem_euclid(4);
-    let l = (32 + 2 * e + 2 * i - h - k).rem_euclid(7);
-    let m = (a + 11 * h + 22 * l).div_euclid(451);
-    let month = ((h + l - 7 * m + 114).div_euclid(31)) as u32;
-    let day = (((h + l - 7 * m + 114).rem_euclid(31)) + 1) as u32;
-    (month, day)
-}
-
-/// Full NYSE weekday holiday & historical unscheduled closure check (`1990..=2099`).
-#[must_use]
-pub fn is_us_nyse_holiday_ymd(year: i32, month: u32, day: u32) -> bool {
-    let d = days_from_civil(year, month, day);
-    let wd = weekday_from_days(d);
-    if wd >= 5 {
-        return false;
-    }
-
-    // Historical unscheduled NYSE full-day closures (`1994..=2025`):
-    let packed = year
-        .saturating_mul(10_000)
-        .saturating_add((month as i32) * 100)
-        .saturating_add(day as i32);
-    if matches!(
-        packed,
-        19_940_427 // President Nixon funeral
-            | 20_010_911
-            | 20_010_912
-            | 20_010_913
-            | 20_010_914 // Sept 11 closures
-            | 20_040_611 // President Reagan funeral
-            | 20_070_102 // President Ford funeral
-            | 20_121_029
-            | 20_121_030 // Hurricane Sandy
-            | 20_181_205 // President G.H.W. Bush funeral
-            | 20_250_109 // President Carter funeral
-    ) {
-        return true;
-    }
-
-    // 1. New Year's Day (NYSE Rule 7.2: Jan 1, or Mon Jan 2 when Jan 1 is Sunday; Sat Jan 1 is NOT observed on Dec 31):
-    if month == 1 && (day == 1 || (day == 2 && weekday_from_days(days_from_civil(year, 1, 1)) == 6))
-    {
-        return true;
-    }
-    // 2. Martin Luther King Jr. Day (`1998+`: 3rd Monday of January):
-    if year >= 1998 && month == 1 && wd == 0 && (15..=21).contains(&day) {
-        return true;
-    }
-    // 3. Washington's Birthday / Presidents' Day (3rd Monday of February):
-    if month == 2 && wd == 0 && (15..=21).contains(&day) {
-        return true;
-    }
-    // 4. Good Friday (2 days before Easter Sunday; NYSE closed every Good Friday):
-    if (1900..=2199).contains(&year) && (month == 3 || month == 4) {
-        let (em, ed) = easter_sunday_month_day(year);
-        if d == days_from_civil(year, em, ed) - 2 {
-            return true;
-        }
-    }
-    // 5. Memorial Day (last Monday of May):
-    if month == 5 && wd == 0 && day >= 25 {
-        return true;
-    }
-    // 6. Juneteenth (`2022+`: June 19, observed Fri June 18 or Mon June 20):
-    // 7. Independence Day (July 4, observed Fri July 3 or Mon July 5):
-    // 8. Christmas Day (Dec 25, observed Fri Dec 24 or Mon Dec 26):
-    let fixed: &[(u32, u32)] = if year >= 2022 {
-        &[(6, 19), (7, 4), (12, 25)]
-    } else {
-        &[(7, 4), (12, 25)]
-    };
-    for &(fm, fd) in fixed {
-        if month == fm && day == fd {
-            return true;
-        }
-        let h_days = days_from_civil(year, fm, fd);
-        let h_wd = weekday_from_days(h_days);
-        if (h_wd == 5 && d == h_days - 1) || (h_wd == 6 && d == h_days + 1) {
-            return true;
-        }
-    }
-    // 9. Labor Day (1st Monday of September):
-    if month == 9 && wd == 0 && day <= 7 {
-        return true;
-    }
-    // 10. Thanksgiving Day (4th Thursday of November):
-    month == 11 && wd == 3 && (22..=28).contains(&day)
-}
+pub use super::calendar::is_us_nyse_holiday_ymd;
 
 #[inline]
 fn format_ict_days(ict_days: i64) -> String {

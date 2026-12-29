@@ -133,22 +133,7 @@ pub struct QmvStockBlackboxSnapshotDto {
     pub in_qmv60: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ValuationQuarterDto {
-    pub period: String,
-    pub content_date: Option<String>,
-    pub source_family: String,
-    pub pe: Option<f64>,
-    pub pb: Option<f64>,
-    pub ps: Option<f64>,
-    pub ev_ebitda: Option<f64>,
-    pub eps: Option<f64>,
-    pub bvps: Option<f64>,
-    pub roe: Option<f64>,
-    pub roa: Option<f64>,
-    pub debt_to_equity: Option<f64>,
-}
+pub use crate::contract::{QmvStockBbPointDto, ValuationQuarterDto};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,27 +213,6 @@ pub struct TopDownSymbolContextDto {
 // ============================================================================
 // Chart Time-Series DTOs for Real QMV Indicators (`QMV_STOCK_BB`, `ACTIVE_MONEY`, `FOREIGN_FLOW`)
 // ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QmvStockBbPointDto {
-    pub date: String,
-    pub timestamp_ms: i64,
-    pub close_vnd: Option<f64>,
-    pub tmc: Option<f64>,
-    pub tma20: Option<f64>,
-    pub tma50: Option<f64>,
-    pub dspi: Option<f64>,
-    pub dspi_ma5: Option<f64>,
-    pub dspi_ma20: Option<f64>,
-    pub mpicp_all: Option<f64>,
-    pub mpicp_z: Option<f64>,
-    pub dm: Option<f64>,
-    pub ds: Option<f64>,
-    pub stop_loss_vnd: Option<f64>,
-    pub tp1_vnd: Option<f64>,
-    pub tp2_vnd: Option<f64>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

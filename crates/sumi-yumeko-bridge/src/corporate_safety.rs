@@ -20,10 +20,10 @@ use sumi_core::scanner::qmv_universe::{
 use sumi_data::{Interval, OhlcvBar};
 
 use crate::contract::{
-    BridgeResult, QuantityUnit, is_index_or_futures_symbol, normalize_price_to_sumi_vnd,
-    strip_exchange_prefix,
+    BridgeResult, QmvStockBbPointDto, QuantityUnit, ValuationQuarterDto,
+    is_index_or_futures_symbol, normalize_price_to_sumi_vnd, strip_exchange_prefix,
+    vn_as_of_end_of_day_ms,
 };
-use crate::reader::QmvStockBbPointDto;
 
 /// Five non-negotiable QMV `"Không được chết"` anti-delisting financial safety criteria (`DN01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2619,7 +2619,7 @@ pub fn evaluate_full_pit_rows_corporate_safety(
     icb_name: Option<&str>,
 ) -> CorporateSafetyAuditDto {
     let sym = strip_exchange_prefix(symbol).to_ascii_uppercase();
-    let cutoff_ms = as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms);
+    let cutoff_ms = as_of.and_then(vn_as_of_end_of_day_ms);
     let mut visible: Vec<&sumi_data::PitThreeStatementQuarterRow> = rows
         .iter()
         .filter(|r| cutoff_ms.is_none_or(|cut| r.base.public_visible_ts_ms <= cut))
@@ -2667,7 +2667,7 @@ pub fn evaluate_market_store_corporate_safety(
 ) -> BridgeResult<CorporateSafetyAuditDto> {
     let sym = strip_exchange_prefix(ticker_or_symbol).to_ascii_uppercase();
     let cutoff_ms = as_of
-        .and_then(crate::evidence::vn_as_of_end_of_day_ms)
+        .and_then(vn_as_of_end_of_day_ms)
         .unwrap_or(i64::MAX / 4);
     let (icb_code, icb_name) = lookup_market_store_icb(store, &sym);
     let rows = store
@@ -2718,9 +2718,9 @@ pub fn build_market_store_quarterly_valuations(
     store: &sumi_data::SqliteMarketStore,
     sym: &sumi_data::SymbolKey,
     as_of: Option<&str>,
-) -> BridgeResult<Vec<crate::reader::ValuationQuarterDto>> {
+) -> BridgeResult<Vec<ValuationQuarterDto>> {
     let cutoff_ms = as_of
-        .and_then(crate::evidence::vn_as_of_end_of_day_ms)
+        .and_then(vn_as_of_end_of_day_ms)
         .unwrap_or(i64::MAX / 4);
     let mut full_rows = store
         .query_full_pit_quarterly_fundamentals_at(&sym.symbol, cutoff_ms)
@@ -2741,7 +2741,7 @@ pub fn build_market_store_quarterly_valuations(
     let splits_bars = store
         .query_sourced_daily_valuation_bars(
             &sumi_data::SeriesKey::new(sym, sumi_data::Interval::D1, sumi_data::Adjustment::Splits),
-            as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms),
+            as_of.and_then(vn_as_of_end_of_day_ms),
             3_000,
         )
         .unwrap_or_default();
@@ -2752,7 +2752,7 @@ pub fn build_market_store_quarterly_valuations(
                 sumi_data::Interval::D1,
                 sumi_data::Adjustment::Unadjusted,
             ),
-            as_of.and_then(crate::evidence::vn_as_of_end_of_day_ms),
+            as_of.and_then(vn_as_of_end_of_day_ms),
             3_000,
         )
         .unwrap_or_default();
@@ -2801,7 +2801,7 @@ pub fn build_market_store_quarterly_valuations(
             }
             _ => None,
         };
-        out.push(crate::reader::ValuationQuarterDto {
+        out.push(ValuationQuarterDto {
             period: format!("Q{}/{}", r.fiscal_quarter, r.fiscal_year),
             content_date: Some(sumi_data::format_ymd_utc(r.public_visible_ts_ms)),
             source_family: "sumi_pit_bctc".to_owned(),

@@ -1029,13 +1029,11 @@ pub async fn compute_volume_structure(
                 && !bd.revealed
                 && (bd.alias_code == ticker || rt.ticker.eq_ignore_ascii_case(&ticker))
             {
-                let bars =
-                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                let bars = rt.materialize_bars(iv, &state.market_store);
                 return Some((bd.alias_code.clone(), bars));
             }
             if rt.ticker.eq_ignore_ascii_case(ticker.trim()) {
-                let bars =
-                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                let bars = rt.materialize_bars(iv, &state.market_store);
                 return Some((rt.ticker.clone(), bars));
             }
             None
@@ -1817,13 +1815,11 @@ pub async fn compute_qmv_pa_copilot_cmd(
                 && !bd.revealed
                 && (bd.alias_code == ticker || rt.ticker.eq_ignore_ascii_case(&ticker))
             {
-                let bars =
-                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                let bars = rt.materialize_bars(iv, &state.market_store);
                 return Some((bd.alias_code.clone(), true, bars));
             }
             if rt.ticker.eq_ignore_ascii_case(ticker.trim()) {
-                let bars =
-                    crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+                let bars = rt.materialize_bars(iv, &state.market_store);
                 return Some((rt.ticker.clone(), false, bars));
             }
             None

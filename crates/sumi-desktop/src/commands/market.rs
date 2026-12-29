@@ -944,8 +944,7 @@ pub async fn get_bars<R: tauri::Runtime>(
             && !bd.revealed
             && (bd.alias_code == ticker || rt.ticker.eq_ignore_ascii_case(&ticker))
         {
-            let visible =
-                crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+            let visible = rt.materialize_bars(iv, &state.market_store);
             let mode_lower = mode.to_ascii_lowercase();
             let bars: Vec<OhlcvBar> = match mode_lower.as_str() {
                 "forward" => {
@@ -1076,8 +1075,7 @@ pub async fn get_bars<R: tauri::Runtime>(
                 rt.tracked_intervals.push(iv);
                 rt.tracked_intervals.sort_by_key(|i| i.duration_ms());
             }
-            let visible =
-                crate::commands::replay::materialize_replay_bars(rt, iv, &state.market_store);
+            let visible = rt.materialize_bars(iv, &state.market_store);
             let mode_lower = mode.to_ascii_lowercase();
             let bars: Vec<OhlcvBar> = match mode_lower.as_str() {
                 "forward" => {

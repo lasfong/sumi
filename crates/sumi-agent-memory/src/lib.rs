@@ -25,6 +25,7 @@ pub mod routine_scheduler;
 pub mod skill_curator;
 pub mod skills_guard;
 pub mod turn_checkpoints;
+pub mod vn_text;
 
 pub use companion_chat::*;
 pub use forward_scorecard::*;

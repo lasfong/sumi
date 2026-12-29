@@ -5760,7 +5760,7 @@ fn evaluate_preset_signals_at_bar(
                         && n.room_to_opp_r >= 1.5
                         && n.active_123bo.is_some_and(|pat| {
                             pat.direction == crate::indicators::NukidaDirection::Long
-                                && super::m4_unified::detect_causal_liquidity_sweep_before_123bo(
+                                && super::strategy::detect_causal_liquidity_sweep_before_123bo(
                                     candles, &pat, i,
                                 )
                         })
@@ -5771,7 +5771,7 @@ fn evaluate_preset_signals_at_bar(
                         && n.room_to_opp_r >= 1.5
                         && n.active_123bo.is_some_and(|pat| {
                             pat.direction == crate::indicators::NukidaDirection::Short
-                                && super::m4_unified::detect_causal_liquidity_sweep_before_123bo(
+                                && super::strategy::detect_causal_liquidity_sweep_before_123bo(
                                     candles, &pat, i,
                                 )
                         })

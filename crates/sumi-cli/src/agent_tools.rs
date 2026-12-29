@@ -55,7 +55,7 @@ use sumi_yumeko_bridge::{
 };
 use uuid::Uuid;
 
-use crate::engine::default_market_db_path;
+use crate::default_market_db_path;
 
 /// Strict `< 6 KB` (`6,000` bytes) wire budget for every `Sumi Agent` MCP tool payload.
 pub const MAX_AGENT_MCP_BYTES: usize = 6_000;
@@ -4278,7 +4278,7 @@ pub fn dispatch_agent_mcp_tool(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("HOSE:FPT");
             let use_qmv_real_opt = args.get("use_yumeko_qmv_real").and_then(Value::as_bool);
-            let want_qmv_real = crate::engine::resolve_use_yumeko_qmv_real(use_qmv_real_opt);
+            let want_qmv_real = crate::resolve_use_yumeko_qmv_real(use_qmv_real_opt);
 
             let cutoff_ms = as_of.and_then(vn_as_of_end_of_day_ms);
             let qmode = match cutoff_ms {

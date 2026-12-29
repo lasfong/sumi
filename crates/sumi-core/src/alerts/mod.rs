@@ -287,15 +287,7 @@ impl AlertTriggerEvent {
     }
 }
 
-/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 code-point boundary (`[CRITICAL-01]`),
-/// preventing panics when multi-byte characters (Vietnamese diacritics or directional glyphs) straddle `max_bytes`.
-#[inline]
-pub fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let cut = s.floor_char_boundary(max_bytes);
-        s.truncate(cut);
-    }
-}
+pub use crate::model::truncate_utf8_bytes;
 
 /// Validation errors returned when creating or mutating an [`AlertRule`].
 #[derive(Debug, Clone, PartialEq, Eq)]

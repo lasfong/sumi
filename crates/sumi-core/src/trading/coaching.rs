@@ -6,11 +6,11 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::alerts::truncate_utf8_bytes;
 use crate::backtest::PNL_BREAKEVEN_EPS;
 use crate::data::{DataSourcePreset, Timeframe};
 use crate::journal::{ChecklistState, JournalEntry, JournalEntrySource, MistakeTag, SetupTag};
 use crate::model::Candle;
+use crate::model::truncate_utf8_bytes;
 use crate::scanner::{
     HistoricalSignalHit, MarketRegime, ScanSignalKind, ScannerFilter, ScannerReplayIntent,
     ScannerSignalContext, SignalDirection, WatchlistSortColumn,

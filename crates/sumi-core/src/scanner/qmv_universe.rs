@@ -11511,8 +11511,7 @@ impl PitQuarterlyUniverseTable {
                     .filter(|b| b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004)
                     .count();
                 let pinned_manipulation = pinned_bars * 100 >= adj_win.len().max(1) * 35;
-                let is_bo_cung = super::qmv_9ball::detect_bo_cung_manipulation(adj_prefix)
-                    .is_bo_cung
+                let is_bo_cung = super::detect_bo_cung_manipulation(adj_prefix).is_bo_cung
                     || dormant_pump_shell
                     || pinned_manipulation;
 

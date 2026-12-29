@@ -442,11 +442,7 @@ pub(crate) async fn compute_analog_cone_inner(
                 (None, rep_ms) => rep_ms,
                 (req_ms, None) => req_ms,
             };
-            let materialized = crate::commands::replay::materialize_replay_bars(
-                rt,
-                Interval::D1,
-                &state.market_store,
-            );
+            let materialized = rt.materialize_bars(Interval::D1, &state.market_store);
             (true, materialized, locked_cut_ms)
         } else {
             (false, Vec::new(), as_of_timestamp_ms)

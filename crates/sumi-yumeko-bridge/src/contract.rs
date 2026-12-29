@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -576,6 +576,58 @@ pub struct KT01GateVerdictV1 {
     pub caveats: Vec<String>,
     pub evidence_bundle: Option<TechnicalEvidenceBundleV1>,
     pub verdict_sha256: String,
+}
+
+/// Converts a `YYYY-MM-DD` `as_of` date to Vietnam (`UTC+7`) end-of-day cutoff in epoch milliseconds
+/// (`23:59:59.999+07:00` = `16:59:59.999Z`), cleanly including all `1D` (`00:00Z`) and `1H` VN intraday
+/// sessions on `as_of` while excluding every bar of `as_of + 1` (`W6-04`).
+#[must_use]
+pub fn vn_as_of_end_of_day_ms(as_of: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d").ok()?;
+    let vn_tz = FixedOffset::east_opt(7 * 3_600)?;
+    let local_end = d.and_hms_milli_opt(23, 59, 59, 999)?;
+    vn_tz
+        .from_local_datetime(&local_end)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuationQuarterDto {
+    pub period: String,
+    pub content_date: Option<String>,
+    pub source_family: String,
+    pub pe: Option<f64>,
+    pub pb: Option<f64>,
+    pub ps: Option<f64>,
+    pub ev_ebitda: Option<f64>,
+    pub eps: Option<f64>,
+    pub bvps: Option<f64>,
+    pub roe: Option<f64>,
+    pub roa: Option<f64>,
+    pub debt_to_equity: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QmvStockBbPointDto {
+    pub date: String,
+    pub timestamp_ms: i64,
+    pub close_vnd: Option<f64>,
+    pub tmc: Option<f64>,
+    pub tma20: Option<f64>,
+    pub tma50: Option<f64>,
+    pub dspi: Option<f64>,
+    pub dspi_ma5: Option<f64>,
+    pub dspi_ma20: Option<f64>,
+    pub mpicp_all: Option<f64>,
+    pub mpicp_z: Option<f64>,
+    pub dm: Option<f64>,
+    pub ds: Option<f64>,
+    pub stop_loss_vnd: Option<f64>,
+    pub tp1_vnd: Option<f64>,
+    pub tp2_vnd: Option<f64>,
 }
 
 #[cfg(test)]
