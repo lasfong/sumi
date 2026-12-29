@@ -231,8 +231,6 @@ pub(crate) async fn rescale_replay_broker_on_blind_reveal(
     cursor_idx: usize,
     price_scale: f64,
 ) -> DesktopResult<BrokerStateSnapshot> {
-    use sumi_core::trading::{OrderKind, RecordedCommand, RecordedCommandKind};
-
     let inv_scale = if price_scale.is_finite() && price_scale > 1e-12 {
         1.0 / price_scale
     } else {
@@ -252,43 +250,6 @@ pub(crate) async fn rescale_replay_broker_on_blind_reveal(
     }
     cfg.sanitize();
 
-    let start_idx = broker.session.session_start_base_index.min(cursor_idx);
-    let rescaled_commands: Vec<RecordedCommand> = broker
-        .session
-        .commands
-        .iter()
-        .cloned()
-        .map(|mut cmd| {
-            match &mut cmd.kind {
-                RecordedCommandKind::SubmitOrder(req) => {
-                    req.kind = match req.kind {
-                        OrderKind::Market => OrderKind::Market,
-                        OrderKind::Limit { limit_price } => OrderKind::Limit {
-                            limit_price: limit_price * inv_scale,
-                        },
-                        OrderKind::Stop { stop_price } => OrderKind::Stop {
-                            stop_price: stop_price * inv_scale,
-                        },
-                    };
-                    req.stop_loss = req.stop_loss.map(|v| v * inv_scale);
-                    req.take_profit = req.take_profit.map(|v| v * inv_scale);
-                }
-                RecordedCommandKind::ModifyOrderPrice { new_price, .. } => {
-                    *new_price *= inv_scale;
-                }
-                RecordedCommandKind::UpdateBrackets {
-                    stop_loss,
-                    take_profit,
-                } => {
-                    *stop_loss = stop_loss.map(|v| v * inv_scale);
-                    *take_profit = take_profit.map(|v| v * inv_scale);
-                }
-                RecordedCommandKind::CancelOrder { .. } | RecordedCommandKind::FlattenPosition => {}
-            }
-            cmd
-        })
-        .collect();
-
     broker.ticker = real_ticker.to_owned();
     broker.interval = iv;
     broker.base_bars = raw_bars;
@@ -296,7 +257,7 @@ pub(crate) async fn rescale_replay_broker_on_blind_reveal(
     broker.cursor_index = cursor_idx;
     broker
         .session
-        .restore_session(cfg, start_idx, rescaled_commands, &raw_candles, cursor_idx);
+        .rescale_for_blind_reveal(cfg, inv_scale, &raw_candles, cursor_idx);
     build_broker_snapshot(state, &broker, true)
 }
 

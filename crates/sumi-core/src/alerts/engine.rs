@@ -298,7 +298,7 @@ fn validate_condition(
                 return Err(AlertError::DrawingNotFound(0));
             }
             if let Some(store) = drawings {
-                let Some(d) = store.drawings.iter().find(|d| d.id == drawing_id) else {
+                let Some(d) = store.find_drawing(drawing_id) else {
                     return Err(AlertError::DrawingNotFound(drawing_id));
                 };
                 if d.pane != DrawingPaneTarget::Main {
@@ -1283,19 +1283,13 @@ impl AlertEngine {
                     drawing_id,
                     direction,
                 } => {
-                    let Some(raw_drawing) = drawings.drawings.iter().find(|d| d.id == drawing_id)
-                    else {
+                    let Some(raw_drawing) = drawings.causal_main_drawing_at(
+                        drawing_id,
+                        replay_cutoff_timestamp,
+                        active_candles.len().max(1),
+                    ) else {
                         continue;
                     };
-                    if !raw_drawing.visible
-                        || raw_drawing.pane != DrawingPaneTarget::Main
-                        || !raw_drawing.is_causally_visible(
-                            replay_cutoff_timestamp,
-                            active_candles.len().max(1),
-                        )
-                    {
-                        continue;
-                    }
 
                     // Horizontal lines are invariant to timeframe (`y == anchor.value`), so evaluate
                     // directly on `base_prefix` for bit-exact `1m == 15m` sub-bar parity (`[CRITICAL-03]`)!
@@ -1361,18 +1355,13 @@ impl AlertEngine {
                             &remapped_store
                         };
 
-                    let Some(target_drawing) =
-                        eval_store.drawings.iter().find(|d| d.id == drawing_id)
-                    else {
+                    let Some(target_drawing) = eval_store.causal_main_drawing_at(
+                        drawing_id,
+                        replay_cutoff_timestamp,
+                        series_candles.len(),
+                    ) else {
                         continue;
                     };
-                    if !target_drawing.visible
-                        || target_drawing.pane != DrawingPaneTarget::Main
-                        || !target_drawing
-                            .is_causally_visible(replay_cutoff_timestamp, series_candles.len())
-                    {
-                        continue;
-                    }
 
                     let tail_incomplete = rule.timeframe > base_tf
                         && is_bucket_incomplete_at_close_for_symbol(

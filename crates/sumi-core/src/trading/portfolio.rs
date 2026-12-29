@@ -600,6 +600,60 @@ impl TradingSession {
         self.sanitize_and_rebuild(base_candles, cursor_base_index);
     }
 
+    /// Rescales all recorded order/bracket prices by `inv_scale` and deterministically rebuilds
+    /// the session against unmasked `base_candles` upon Blind Drill reveal.
+    pub fn rescale_for_blind_reveal(
+        &mut self,
+        config: AccountConfig,
+        inv_scale: f64,
+        base_candles: &[Candle],
+        cursor_base_index: usize,
+    ) {
+        let start_idx = self.session_start_base_index.min(cursor_base_index);
+        let rescaled_commands: Vec<RecordedCommand> = self
+            .commands
+            .iter()
+            .cloned()
+            .map(|mut cmd| {
+                match &mut cmd.kind {
+                    RecordedCommandKind::SubmitOrder(req) => {
+                        req.kind = match req.kind {
+                            OrderKind::Market => OrderKind::Market,
+                            OrderKind::Limit { limit_price } => OrderKind::Limit {
+                                limit_price: limit_price * inv_scale,
+                            },
+                            OrderKind::Stop { stop_price } => OrderKind::Stop {
+                                stop_price: stop_price * inv_scale,
+                            },
+                        };
+                        req.stop_loss = req.stop_loss.map(|v| v * inv_scale);
+                        req.take_profit = req.take_profit.map(|v| v * inv_scale);
+                    }
+                    RecordedCommandKind::ModifyOrderPrice { new_price, .. } => {
+                        *new_price *= inv_scale;
+                    }
+                    RecordedCommandKind::UpdateBrackets {
+                        stop_loss,
+                        take_profit,
+                    } => {
+                        *stop_loss = stop_loss.map(|v| v * inv_scale);
+                        *take_profit = take_profit.map(|v| v * inv_scale);
+                    }
+                    RecordedCommandKind::CancelOrder { .. }
+                    | RecordedCommandKind::FlattenPosition => {}
+                }
+                cmd
+            })
+            .collect();
+        self.restore_session(
+            config,
+            start_idx,
+            rescaled_commands,
+            base_candles,
+            cursor_base_index,
+        );
+    }
+
     /// Computes a complete snapshot of portfolio performance metrics at `mark_price`.
     #[must_use]
     pub fn metrics(&self, mark_price: f64) -> PortfolioMetrics {

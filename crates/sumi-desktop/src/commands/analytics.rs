@@ -1470,6 +1470,7 @@ fn hydrate_journal_entries(
         .collect();
 
     let mut store = TradeJournalStore::new();
+    let mut hydrated = Vec::with_capacity(broker.session.closed_trades().len());
     let venue = broker.session.config.venue;
     for tr in broker.session.closed_trades() {
         let ann = anns.get(&tr.trade_id);
@@ -1512,9 +1513,9 @@ fn hydrate_journal_entries(
             checklist,
             notes,
         };
-        store.entries.push(entry);
+        hydrated.push(entry);
     }
-    store.sanitize_deserialized();
+    store.replace_hydrated_entries(hydrated);
     let entries = store.entries.clone();
     (store, entries)
 }

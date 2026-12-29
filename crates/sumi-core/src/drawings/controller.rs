@@ -219,6 +219,30 @@ impl DrawingStore {
         }
     }
 
+    /// Looks up a persisted drawing by `drawing_id`.
+    #[inline]
+    #[must_use]
+    pub fn find_drawing(&self, drawing_id: DrawingId) -> Option<&Drawing> {
+        self.drawings.iter().find(|d| d.id == drawing_id)
+    }
+
+    /// Returns a visible `Main`-pane drawing matching `drawing_id` iff it is causally visible at
+    /// `(replay_cutoff_timestamp, visible_candles)`.
+    #[inline]
+    #[must_use]
+    pub fn causal_main_drawing_at(
+        &self,
+        drawing_id: DrawingId,
+        replay_cutoff_timestamp: Option<i64>,
+        visible_candles: usize,
+    ) -> Option<&Drawing> {
+        self.find_drawing(drawing_id).filter(|d| {
+            d.visible
+                && d.pane == DrawingPaneTarget::Main
+                && d.is_causally_visible(replay_cutoff_timestamp, visible_candles)
+        })
+    }
+
     /// Sanitizes state loaded from `serde` storage (`eframe` persistence), dropping invalid/duplicate entries
     /// and compacting near-`u64::MAX` identifiers so `alloc_id` never collides with `PREVIEW_DRAWING_ID`.
     pub fn sanitize_deserialized(&mut self) {

@@ -334,6 +334,13 @@ impl TradeJournalStore {
         }
     }
 
+    /// Replaces the store's journal entries with `entries` and immediately enforces capacity,
+    /// uniqueness, finite PnL/price guards, and monotonic `next_id` invariants.
+    pub fn replace_hydrated_entries(&mut self, entries: Vec<JournalEntry>) {
+        self.entries = entries;
+        self.sanitize_deserialized();
+    }
+
     pub fn sanitize_deserialized(&mut self) {
         if self.entries.len() > MAX_JOURNAL_ENTRIES {
             let drop_n = self.entries.len() - MAX_JOURNAL_ENTRIES;
