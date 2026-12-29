@@ -1055,3 +1055,84 @@ fn v46_dual_cutoff_vn_session_clock_and_quote_timestamp_clamp() {
         sat_1030
     );
 }
+
+#[test]
+fn replace_hydrated_entries_enforces_dedup_nan_filter_and_monotonic_next_id() {
+    use super::{JournalEntry, JournalEntrySource, JournalEntryStatus};
+
+    let make_entry = |id: u64, trade_id: u64, net_pnl: f64| JournalEntry {
+        id,
+        source: JournalEntrySource::PaperTrade {
+            symbol: "HOSE:FPT".to_owned(),
+            trade_id,
+            entry_timestamp: 1_700_000_000,
+        },
+        status: JournalEntryStatus::Closed,
+        symbol: "HOSE:FPT".to_owned(),
+        venue: ExchangeVenue::Hose,
+        side: PositionSide::Long,
+        created_at_timestamp: 1_700_086_400,
+        entry_timestamp: 1_700_000_000,
+        exit_timestamp: Some(1_699_900_000), // intentionally < entry_timestamp to verify clamp
+        planned_entry: Some(-10.0),          // invalid negative -> filtered to None
+        planned_stop: Some(f64::NAN),        // NaN -> filtered to None
+        planned_target: Some(120.0),
+        planned_quantity: Some(100.0),
+        planned_net_r: Some(2.5),
+        executed_entry: Some(100.0),
+        executed_exit: Some(110.0),
+        executed_quantity: Some(100.0),
+        gross_pnl: net_pnl,
+        fees_and_taxes: 0.0,
+        net_pnl,
+        realized_r: Some(f64::INFINITY), // non-finite -> filtered to None
+        setup: SetupTag::SqueezeBreakout,
+        mistake: MistakeTag::None,
+        conviction: 99, // clamped to 5
+        checklist: ChecklistState::default(),
+        notes: "Hydrated entry".to_owned(),
+    };
+
+    let mut store = TradeJournalStore::new();
+    store.replace_hydrated_entries(vec![
+        make_entry(0, 1, 500.0),      // rejected: id == 0
+        make_entry(42, 10, 1_000.0),  // kept
+        make_entry(42, 11, 2_000.0),  // rejected: duplicate id 42
+        make_entry(43, 10, 3_000.0),  // rejected: duplicate PaperTrade source (trade_id 10)
+        make_entry(44, 12, f64::NAN), // rejected: NaN net_pnl
+    ]);
+
+    assert_eq!(store.entries.len(), 1);
+    let kept = &store.entries[0];
+    assert_eq!(kept.id, 42);
+    assert_eq!(kept.exit_timestamp, Some(kept.entry_timestamp));
+    assert_eq!(kept.planned_entry, None);
+    assert_eq!(kept.planned_stop, None);
+    assert_eq!(kept.planned_target, Some(120.0));
+    assert_eq!(kept.realized_r, None);
+    assert_eq!(kept.conviction, 5);
+
+    // Subsequent allocations must advance monotonically past `max_id = 42` (`id >= 43`).
+    let closed = [ClosedTrade {
+        trade_id: 99,
+        side: PositionSide::Long,
+        quantity: 100.0,
+        entry_price: 100.0,
+        exit_price: 105.0,
+        entry_base_index: 0,
+        exit_base_index: 1,
+        entry_timestamp: 1_700_100_000,
+        exit_timestamp: 1_700_186_400,
+        exit_reason: crate::trading::FillReason::TakeProfitExit,
+        initial_stop_loss: Some(98.0),
+        had_initial_sl_at_open: true,
+        gross_pnl: 500.0,
+        total_fees: 0.0,
+        net_pnl: 500.0,
+        return_pct: 5.0,
+        r_multiple: Some(2.5),
+    }];
+    store.sync_paper_closed_trades("HOSE:VCB", ExchangeVenue::Hose, &closed);
+    assert_eq!(store.entries.len(), 2);
+    assert_eq!(store.entries[1].id, 43);
+}

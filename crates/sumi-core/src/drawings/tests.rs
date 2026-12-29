@@ -2423,3 +2423,65 @@ fn v1_1_wave2_price_date_range_measure_metrics_and_nan_resilience() {
     let m_zero = compute_price_date_range_metrics(zero_start, a1, Some(&candles));
     assert!(m_zero.price_pct.is_none());
 }
+
+#[test]
+fn find_drawing_and_causal_main_drawing_at_enforce_pane_visibility_and_pit_cutoff() {
+    let mut store = DrawingStore::new();
+
+    let main_visible = Drawing::new(
+        10,
+        DrawingPaneTarget::Main,
+        DrawingGeometry::HorizontalLine {
+            anchor: DrawingAnchor::with_timestamp(5.0, 100.0, 1_700_050_000.0),
+        },
+        DrawingStyle::default_for_tool(DrawingTool::HorizontalLine),
+    );
+    let mut main_hidden = Drawing::new(
+        11,
+        DrawingPaneTarget::Main,
+        DrawingGeometry::HorizontalLine {
+            anchor: DrawingAnchor::with_timestamp(2.0, 95.0, 1_700_020_000.0),
+        },
+        DrawingStyle::default_for_tool(DrawingTool::HorizontalLine),
+    );
+    main_hidden.visible = false;
+
+    let osc_visible = Drawing::new(
+        12,
+        DrawingPaneTarget::Oscillator(OscillatorPaneId::Rsi),
+        DrawingGeometry::HorizontalLine {
+            anchor: DrawingAnchor::with_timestamp(2.0, 70.0, 1_700_020_000.0),
+        },
+        DrawingStyle::default_for_tool(DrawingTool::HorizontalLine),
+    );
+
+    store.drawings = vec![main_visible, main_hidden, osc_visible];
+    store.sanitize_deserialized();
+
+    assert_eq!(store.find_drawing(10).map(|d| d.id), Some(10));
+    assert_eq!(store.find_drawing(11).map(|d| d.id), Some(11));
+    assert_eq!(store.find_drawing(12).map(|d| d.id), Some(12));
+    assert!(store.find_drawing(999).is_none());
+
+    // PIT cutoff earlier than 1_700_050_000 hides drawing 10; at/after cutoff reveals it.
+    assert!(
+        store
+            .causal_main_drawing_at(10, Some(1_700_049_999), 5)
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .causal_main_drawing_at(10, Some(1_700_050_000), 6)
+            .map(|d| d.id),
+        Some(10)
+    );
+    assert_eq!(
+        store.causal_main_drawing_at(10, None, 10).map(|d| d.id),
+        Some(10)
+    );
+
+    // Hidden Main drawing and visible Oscillator drawing are both excluded from `causal_main_drawing_at`.
+    assert!(store.causal_main_drawing_at(11, None, 10).is_none());
+    assert!(store.causal_main_drawing_at(12, None, 10).is_none());
+    assert!(store.causal_main_drawing_at(999, None, 10).is_none());
+}

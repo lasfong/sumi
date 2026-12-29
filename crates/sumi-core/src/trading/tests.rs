@@ -1959,3 +1959,78 @@ fn limit_orders_fill_at_exact_limit_price_despite_nonzero_slippage_audit_fix_5()
     opt_in.advance_through_bars(&candles, 1, 1);
     assert!(opt_in.fills()[0].price > 96.0);
 }
+
+#[test]
+fn rescale_for_blind_reveal_rescales_commands_and_guards_invalid_inv_scale() {
+    let masked_candles = vec![
+        candle(1_000, 100.0, 101.0, 99.0, 100.0),
+        candle(1_060, 100.0, 101.0, 98.5, 99.0),
+        candle(1_120, 99.0, 100.0, 94.0, 96.0),
+        candle(1_180, 96.0, 105.0, 95.5, 104.0),
+    ];
+    let mut session = TradingSession::new(zero_friction_config());
+    session.reset_at(&masked_candles, 0);
+
+    // Place pending Buy Limit @ 98.0 (with SL 92.0, TP 108.0) at bar 0, modify to 95.0 at bar 1
+    // (before bar 2 touches 94.0 -> fills @ 95.0), then update brackets at bar 2 to (91.0, 110.0).
+    let oid = session
+        .submit_order(
+            OrderRequest {
+                side: OrderSide::Buy,
+                kind: OrderKind::Limit { limit_price: 98.0 },
+                quantity: 10.0,
+                stop_loss: Some(92.0),
+                take_profit: Some(108.0),
+            },
+            &masked_candles,
+            0,
+        )
+        .unwrap();
+    session
+        .modify_order_price(oid, 95.0, &masked_candles, 1)
+        .unwrap();
+    session.advance_through_bars(&masked_candles, 2, 2);
+    assert_eq!(session.fills().len(), 1);
+    session
+        .update_position_brackets(Some(91.0), Some(110.0), &masked_candles, 2)
+        .unwrap();
+    session.advance_through_bars(&masked_candles, 3, 3);
+
+    // Non-positive or non-finite `inv_scale` (`0.0`, `-2.0`, `NaN`, `INFINITY`) must fall back to `1.0`
+    // and never poison `session.commands` with `0.0`, negative, `NaN`, or `Inf` prices.
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        let mut clone_sess = session.clone();
+        clone_sess.rescale_for_blind_reveal(zero_friction_config(), bad_scale, &masked_candles, 3);
+        assert_eq!(clone_sess.fills().len(), 1);
+        assert!((clone_sess.fills()[0].price - 95.0).abs() < 1e-9);
+        let pos = clone_sess
+            .open_position()
+            .expect("open position preserved on fallback");
+        assert_eq!(pos.stop_loss, Some(91.0));
+        assert_eq!(pos.take_profit, Some(110.0));
+    }
+
+    // Valid reveal (`inv_scale = 500.0`, e.g. 100.0 -> 50,000 VND) rescales every recorded order/bracket.
+    let real_candles: Vec<Candle> = masked_candles
+        .iter()
+        .map(|c| {
+            candle(
+                c.timestamp + 86_400,
+                c.open * 500.0,
+                c.high * 500.0,
+                c.low * 500.0,
+                c.close * 500.0,
+            )
+        })
+        .collect();
+    let mut real_cfg = zero_friction_config();
+    real_cfg.initial_cash *= 500.0;
+    session.rescale_for_blind_reveal(real_cfg, 500.0, &real_candles, 3);
+    assert_eq!(session.fills().len(), 1);
+    assert!((session.fills()[0].price - 47_500.0).abs() < 1e-6);
+    let pos = session
+        .open_position()
+        .expect("rescaled open position rebuilt");
+    assert_eq!(pos.stop_loss, Some(45_500.0));
+    assert_eq!(pos.take_profit, Some(55_000.0));
+}

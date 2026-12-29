@@ -83,6 +83,7 @@ if leaked_prompts:
 parity_files = sorted((root / "agent_pack/guides").glob("guide_0*.md")) + [
     root / "agent_pack/skills/canonical/sumi-app-onboarding-mentor/SKILL.md",
     root / "crates/sumi-agent-memory/src/companion_chat.rs",
+    root / "crates/sumi-agent-memory/src/vn_text.rs",
     root / "crates/sumi-agent-acp/src/lib.rs",
     root / "ui/src/components/modals/HelpAndGuideModal.tsx",
     root / "ui/src/components/modals/CommandPaletteModal.tsx",
